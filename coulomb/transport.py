@@ -1,0 +1,210 @@
+"""Fetchers (reading remote repositories) and targets (publishing files).
+
+Core code never talks to the network directly: it takes a Fetcher, so hostile
+byte streams are testable offline (design §13).
+"""
+
+from __future__ import annotations
+
+import datetime
+import hashlib
+import hmac
+import os
+import subprocess
+import time
+import urllib.parse
+import urllib.error
+import urllib.request
+from pathlib import Path
+from typing import Protocol
+
+
+class FetchError(IOError):
+    pass
+
+
+class Fetcher(Protocol):
+    def get(self, url: str, mutable: bool = False) -> bytes | None:
+        """Bytes at url, None for not-found; raise FetchError otherwise."""
+
+
+class DirFetcher:
+    """Maps location base URLs to local directories (tests, file mirrors).
+    Records every request in .log so tests can assert what was fetched."""
+
+    def __init__(self, mapping: dict[str, str | Path]):
+        self.mapping = {k: Path(v) for k, v in mapping.items()}
+        self.log: list[str] = []
+
+    def get(self, url: str, mutable: bool = False) -> bytes | None:
+        self.log.append(url)
+        for base, d in self.mapping.items():
+            if url.startswith(base):
+                p = d / url[len(base) :]
+                try:
+                    return p.read_bytes()
+                except FileNotFoundError:
+                    return None
+        if url.startswith("file://"):
+            try:
+                return Path(url[7:]).read_bytes()
+            except FileNotFoundError:
+                return None
+        raise FetchError(f"no mapping for {url}")
+
+
+class HttpFetcher:
+    def __init__(self, timeout: float = 30, user_agent: str = "coulomb/0.9"):
+        self.timeout = timeout
+        self.user_agent = user_agent
+        self.log: list[str] = []
+
+    def get(self, url: str, mutable: bool = False) -> bytes | None:
+        self.log.append(url)
+        if url.startswith("file://"):
+            try:
+                return Path(url[7:]).read_bytes()
+            except FileNotFoundError:
+                return None
+        if mutable:  # defeat caches that ignore Cache-Control on mutable heads
+            url += ("&" if "?" in url else "?") + f"_={int(time.time() * 1000)}"
+        req = urllib.request.Request(url, headers={"User-Agent": self.user_agent})
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout) as r:
+                return r.read()
+        except urllib.error.HTTPError as e:
+            if e.code in (404, 410):
+                return None
+            raise FetchError(f"{url}: HTTP {e.code}") from e
+        except (urllib.error.URLError, TimeoutError) as e:
+            raise FetchError(f"{url}: {e}") from e
+
+
+class Target(Protocol):
+    name: str
+
+    def put(self, path: str, data: bytes) -> None: ...
+    def delete(self, path: str) -> None: ...
+
+
+class DirTarget:
+    """Publish into a local directory (servable by any static host, or a git tree)."""
+
+    def __init__(self, path: str | Path, name: str | None = None):
+        self.root = Path(path)
+        self.name = name or f"dir:{self.root.resolve()}"
+        self.writes: list[str] = []
+        self.deletes: list[str] = []
+
+    def put(self, path: str, data: bytes) -> None:
+        p = self.root / path
+        p.parent.mkdir(parents=True, exist_ok=True)
+        tmp = p.with_name(p.name + ".tmp")
+        tmp.write_bytes(data)
+        os.replace(tmp, p)
+        self.writes.append(path)
+
+    def delete(self, path: str) -> None:
+        try:
+            (self.root / path).unlink()
+            self.deletes.append(path)
+        except FileNotFoundError:
+            pass
+
+
+class GitTarget(DirTarget):
+    """A directory inside a git working tree (e.g. a GitHub Pages repo);
+    `finish()` commits (and optionally pushes) if anything changed."""
+
+    def __init__(self, path, name=None, message="coulomb publish", push: bool = False):
+        super().__init__(path, name or f"git:{Path(path).resolve()}")
+        self.message, self.push = message, push
+
+    def finish(self):
+        if not (self.writes or self.deletes):
+            return False
+        git = ["git", "-C", str(self.root)]
+        subprocess.run([*git, "add", "-A", "."], check=True, capture_output=True)
+        r = subprocess.run([*git, "commit", "-q", "-m", self.message], capture_output=True)
+        if r.returncode != 0 and b"nothing to commit" not in r.stdout + r.stderr:
+            raise IOError(r.stderr.decode() or r.stdout.decode())
+        if self.push:
+            subprocess.run([*git, "push", "-q"], check=True, capture_output=True)
+        self.writes, self.deletes = [], []
+        return True
+
+
+def sigv4_headers(method: str, url: str, headers: dict, payload_hash: str, region: str, service: str,
+                  access_key: str, secret_key: str, amz_date: str) -> dict:
+    """AWS Signature Version 4 (header form). Signs host, x-amz-* and the given
+    headers. Returns headers including Authorization."""
+    u = urllib.parse.urlsplit(url)
+    hdrs = {k.lower(): str(v).strip() for k, v in headers.items()}
+    hdrs["host"] = u.netloc
+    hdrs["x-amz-date"] = amz_date
+    hdrs["x-amz-content-sha256"] = payload_hash
+    signed = sorted(hdrs)
+    canonical_uri = urllib.parse.quote(u.path or "/", safe="/~")
+    q = urllib.parse.parse_qsl(u.query, keep_blank_values=True)
+    canonical_query = "&".join(
+        f"{urllib.parse.quote(k, safe='~')}={urllib.parse.quote(v, safe='~')}" for k, v in sorted(q))
+    canonical = "\n".join([
+        method, canonical_uri, canonical_query,
+        "".join(f"{h}:{hdrs[h]}\n" for h in signed), ";".join(signed), payload_hash,
+    ])
+    date = amz_date[:8]
+    scope = f"{date}/{region}/{service}/aws4_request"
+    to_sign = "\n".join(["AWS4-HMAC-SHA256", amz_date, scope, hashlib.sha256(canonical.encode()).hexdigest()])
+    k = ("AWS4" + secret_key).encode()
+    for part in (date, region, service, "aws4_request"):
+        k = hmac.new(k, part.encode(), hashlib.sha256).digest()
+    sig = hmac.new(k, to_sign.encode(), hashlib.sha256).hexdigest()
+    hdrs["authorization"] = (f"AWS4-HMAC-SHA256 Credential={access_key}/{scope}, "
+                             f"SignedHeaders={';'.join(signed)}, Signature={sig}")
+    return hdrs
+
+
+class S3Target:
+    """S3-compatible object storage (AWS S3, Cloudflare R2, MinIO, ...), path-style
+    URLs: {endpoint}/{bucket}/{prefix}{path}. Sets Cache-Control per path class."""
+
+    def __init__(self, endpoint: str, bucket: str, access_key: str, secret_key: str, region: str = "us-east-1",
+                 prefix: str = "", name: str | None = None, timeout: float = 60, clock=None):
+        self.endpoint, self.bucket, self.prefix = endpoint.rstrip("/"), bucket, prefix
+        self.ak, self.sk, self.region, self.timeout = access_key, secret_key, region, timeout
+        self.name = name or f"s3:{self.endpoint}/{bucket}/{prefix}"
+        self.clock = clock or (lambda: datetime.datetime.now(datetime.timezone.utc))
+        self.writes: list[str] = []
+        self.deletes: list[str] = []
+
+    def _request(self, method: str, path: str, data: bytes = b"", extra: dict | None = None):
+        from . import layout
+
+        url = f"{self.endpoint}/{self.bucket}/{self.prefix}{urllib.parse.quote(path, safe='/')}"
+        amz_date = self.clock().strftime("%Y%m%dT%H%M%SZ")
+        headers = sigv4_headers(method, url, extra or {}, hashlib.sha256(data).hexdigest(), self.region, "s3",
+                                self.ak, self.sk, amz_date)
+        headers.pop("host")
+        if method == "PUT":
+            headers["cache-control"] = layout.cache_control(path)  # unsigned: proxies may rewrite
+        req = urllib.request.Request(url, data=data if method == "PUT" else None, method=method, headers=headers)
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout) as r:
+                r.read()
+        except urllib.error.HTTPError as e:
+            if not (method == "DELETE" and e.code == 404):
+                raise FetchError(f"{method} {url}: HTTP {e.code} {e.read()[:200]!r}") from e
+
+    def put(self, path: str, data: bytes) -> None:
+        from . import layout
+
+        self._request("PUT", path, data, {"content-type": layout.content_type(path)})
+        self.writes.append(path)
+
+    def delete(self, path: str) -> None:
+        self._request("DELETE", path)
+        self.deletes.append(path)
+
+
+def file_digest(data: bytes) -> bytes:
+    return hashlib.sha256(data).digest()

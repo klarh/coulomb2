@@ -1,0 +1,119 @@
+# Coulomb
+
+A small, decentralized core for social apps: **authenticated IDs, content, and
+verification**, plus the primitives apps need to build **derived views,
+indexes, and pagination** on top. Repositories are plain static files, so any
+static host (GitHub Pages, S3, a directory) is a complete deployment.
+
+Design: [`coulomb_design_v0_9.md`](coulomb_design_v0_9.md). Python is the
+reference implementation; `tests/vectors/v1.json` pins the wire format for
+other-language implementations.
+
+```
+uv venv && uv pip install -e '.[dev]'
+.venv/bin/python -m pytest
+```
+
+## The model in five lines
+
+- An **identity** is the hash of an immutable genesis; its current authority (devices, publishers, locations) verifies in one fetch.
+- Each **device** appends signed **commits** carrying `create` / `edit` / `delete` ops. No coordination between devices.
+- An **entity** (post, profile, bookmark…) is named by the content hash of its **original record**; edits and deletes keep that ID.
+- A **publisher** signs a **checkpoint**: the roots of authenticated trees (`archive` + indexes) and exactly which commits they cover.
+- Others **sync selectively** ("Bob's replies to me") with complete, verified range reads, without replaying history or fetching transitively.
+
+## Layers
+
+| Module | What it gives you |
+|---|---|
+| `codec`, `crypto`, `ids` | strict canonical CBOR, tagged hashing/signing, IDs, `ckey` ordered tuple keys |
+| `identity`, `writer`, `fold` | envelopes, recovery, commits, revocation/forks, the create/edit/delete fold |
+| `tree`, `checkpoint` | content-defined authenticated maps (range proofs = visited nodes), signed checkpoints |
+| `store`, `index` | local verified state (SQLite); index rules → maintained indexes with retractions |
+| `sync`, `transport`, `layout` | history catch-up, selective proof-carrying sync, verified `lookup`, `audit_source`; static layout; fetchers; dir / git / S3 targets |
+| `pack`, `hints` | commit/node/record packs + catalog for few-request transfers; unsigned push hints |
+| `derive`, `pages` | incremental view engine with query-shaped deps and early cutoff; stable pagination |
+| `repo`, `cli` | owner-side workflow: post/edit/delete, build+sign, publish, follow/sync |
+
+## Building an app on it
+
+`examples/microblog.py` is a complete Twitter-like static site in ~130 lines. The pieces:
+
+**Records** are CBOR maps with a `type`. Core-recognized fields: `links`
+(`[[rel, target], …]`, where target is an object ID, identity ID, URL or tag), `embeds`
+(blobs), `nonce`.
+
+```python
+repo, recovery_keys = Repo.new("alice-device", ["https://alice.example/"])
+post = repo.create({"type": "coulomb.microblog.post@1", "text": "hello"})
+reply = repo.create({"type": "coulomb.microblog.post@1", "text": "hi", "links": [["reply", post]]})
+repo.edit(post, {"type": "coulomb.microblog.post@1", "text": "hello, edited"})
+repo.delete(reply)
+repo.build()                         # fold, index, erase, sign checkpoint
+repo.publish(DirTarget("public/"))   # only changed files are written
+```
+
+**Indexes.** Every repo maintains `archive`, `time` (`type, created, entity`)
+and `links` (`rel, target…, created, entity`). These cover feeds, replies,
+threads, mentions, tags and URL discussions. Apps can add their own:
+
+```python
+@index_rule("by-lang")
+def by_lang(e):                      # must be pure; key must end with the entity id
+    if e.live and e.record.get("lang"):
+        yield ckey(e.record["lang"], e.created, *split_oid(e.id)), None
+store.add_rule(by_lang)              # re-emits for existing entities
+```
+
+**Selective sync** subscribes to index prefixes on someone else's repository:
+
+```python
+repo.follow(bob_id, ["https://bob.example/"], [Selection("links", links_prefix("reply", repo.iid))])
+repo.sync(HttpFetcher())             # verified; fetches only matching entries and payloads
+```
+
+**Derived views** are pure rules. Every read through `ctx` is recorded, so
+changes invalidate only what depends on them, including queries that were
+empty before:
+
+```python
+eng = Engine(store)
+
+@eng.rule("thread@1")
+def thread(ctx, post_id):
+    replies = ctx.range("links", *prefix_range(links_prefix("reply", post_id)))
+    return render(ctx.entity(post_id), [ctx.entity(entity_of_key(k)) for k, _ in replies])
+
+files = eng.outputs("site@1")        # {path: bytes}
+publish_files(store, target, files)  # strict no-op: unchanged pages are not rewritten
+```
+
+**Pagination** uses `pages.paginate(keys, target)`. Boundaries are
+content-defined, so inserting an old item changes only its own page (or the
+run of pages it sits in), and pages keep stable names.
+
+**Unresolved references**: `lookup(store, object_id, fetcher, locations)`
+returns `live` / `deleted` / `unavailable` / `absent` / `not_covered`, verified
+against the owner's current checkpoint, without importing anything.
+
+## CLI
+
+```
+coulomb -C alice init --location https://alice.example/
+coulomb -C alice post "hello"            # prints the post's c1o… id
+coulomb -C alice build && coulomb -C alice publish ./public
+coulomb -C alice follow c1i… https://bob.example/      # replies-to-me (or --all)
+coulomb -C alice sync && coulomb -C alice ls
+coulomb -C laptop join c1i… https://alice.example/     # second device → writer-grant → refresh
+coulomb -C alice publish ./pages --git --push          # or: publish --s3 https://endpoint/bucket
+coulomb -C alice lookup c1o… https://bob.example/      # five-way verified lookup
+coulomb -C alice audit c1i… https://bob.example/       # replay history, check signed roots
+coulomb -C alice gc
+```
+
+## Status
+
+Milestones M0–M5 of the design are implemented and tested (`tests/test_m*.py`).
+`python -m bench.m5` reproduces the M5 measurements. Appendix C of the design
+doc has implementation notes, measured results, and the wire-format changes
+the measurements suggest for a v2.

@@ -1,0 +1,213 @@
+"""Identity genesis, controller certificates, authority states, and constant-depth
+envelope verification (design §3, §II.5)."""
+
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass, field
+
+from .codec import decode, encode
+from .crypto import (
+    HASH_SHA256,
+    SigningKey,
+    check_pubkey,
+    struct_digest,
+    tagged_hash,
+    verify,
+    verify_struct,
+)
+
+ENVELOPE_MAX = 256 * 1024
+WRITER_ID_LEN = 16
+
+
+class IdentityError(ValueError):
+    pass
+
+
+class RollbackError(IdentityError):
+    """Envelope is older than one already seen."""
+
+
+class ConflictError(IdentityError):
+    """Same (generation, revision) as a seen state but different content."""
+
+
+def _require(cond, msg):
+    if not cond:
+        raise IdentityError(msg)
+
+
+# --- construction -------------------------------------------------------------
+
+
+def make_genesis(recovery_keys, k, controller, locations, at, nonce=None, alg=HASH_SHA256):
+    return {
+        "t": "coulomb.genesis",
+        "v": 1,
+        "h": alg,
+        "nonce": nonce or os.urandom(16),
+        "recovery": {"keys": list(recovery_keys), "k": k},
+        "controller": controller,
+        "locations": list(locations),
+        "at": at,
+    }
+
+
+def identity_id(genesis: dict) -> bytes:
+    return tagged_hash("identity-genesis", encode(genesis), genesis["h"])
+
+
+def make_controller_cert(iid, gen, key, at, recovery_signers):
+    """recovery_signers: list of (index into genesis recovery keys, SigningKey)."""
+    body = {"t": "coulomb.controller", "id": iid, "gen": gen, "key": key, "at": at}
+    sigs = sorted([i, sk.sign("controller-cert", body)] for i, sk in recovery_signers)
+    return {**body, "sigs": sigs}
+
+
+def make_writer_grant(key, label, at, end=None):
+    return {"key": key, "label": label, "at": at, "end": end}
+
+
+def make_authority(iid, gen, rev, locations, writers, publishers, prev, at, controller: SigningKey):
+    """writers: {writer_id: grant}; publishers: {pubkey: [views]}."""
+    body = {
+        "t": "coulomb.authority",
+        "id": iid,
+        "gen": gen,
+        "rev": rev,
+        "locations": list(locations),
+        "writers": [[w, writers[w]] for w in sorted(writers)],
+        "publishers": [[p, {"views": sorted(publishers[p])}] for p in sorted(publishers)],
+        "prev": prev,
+        "at": at,
+    }
+    return controller.sign_struct("authority", body)
+
+
+def make_envelope(genesis, cert, authority):
+    return {"genesis": genesis, "cert": cert, "auth": authority}
+
+
+# --- verification -------------------------------------------------------------
+
+
+@dataclass
+class VerifiedAuthority:
+    id: bytes
+    gen: int
+    rev: int
+    digest: bytes
+    locations: list
+    writers: dict  # writer_id -> grant
+    publishers: dict  # pubkey -> set(views)
+    controller: bytes
+    envelope: dict = field(repr=False)
+
+    def publisher_may_sign(self, key: bytes, view: str) -> bool:
+        views = self.publishers.get(key)
+        return views is not None and ("*" in views or view in views)
+
+    @property
+    def seen(self) -> tuple:
+        return (self.gen, self.rev, self.digest)
+
+
+def _check_location(u):
+    _require(isinstance(u, str), "location must be text")
+    _require(
+        u.endswith("/") and (u.startswith(("https://", "http://localhost", "http://127.0.0.1", "file:"))),
+        f"bad location {u!r}",
+    )
+
+
+def _sorted_unique(pairs, what):
+    keys = [p[0] for p in pairs]
+    _require(keys == sorted(keys) and len(set(keys)) == len(keys), f"{what} not sorted/unique")
+
+
+def verify_identity(env, expected_id: bytes, last_seen=None) -> VerifiedAuthority:
+    """Verify an envelope (dict or bytes) against an expected IdentityId.
+
+    last_seen: optional (gen, rev, digest) previously accepted for this identity.
+    Raises IdentityError / RollbackError / ConflictError.
+    """
+    if isinstance(env, (bytes, bytearray)):
+        env = decode(env, ENVELOPE_MAX)
+    _require(isinstance(env, dict) and set(env) == {"genesis", "cert", "auth"}, "malformed envelope")
+    g, cert, auth = env["genesis"], env["cert"], env["auth"]
+
+    # 1. genesis names the identity
+    _require(isinstance(g, dict) and g.get("t") == "coulomb.genesis" and g.get("v") == 1, "bad genesis")
+    _require(g.get("h") == HASH_SHA256, "unsupported identity hash algorithm")
+    _require(identity_id(g) == expected_id, "genesis does not match expected identity")
+    rec = g["recovery"]
+    _require(1 <= rec["k"] <= len(rec["keys"]), "bad recovery threshold")
+    for k in rec["keys"]:
+        check_pubkey(k)
+    for u in g["locations"]:
+        _check_location(u)
+
+    # 2. current controller
+    _require(isinstance(auth, dict) and auth.get("t") == "coulomb.authority", "bad authority")
+    gen = auth["gen"]
+    if gen == 0:
+        _require(cert is None, "generation 0 must not carry a controller certificate")
+        controller = g["controller"]
+    else:
+        _require(isinstance(cert, dict) and cert.get("t") == "coulomb.controller", "missing controller cert")
+        _require(cert["id"] == expected_id and cert["gen"] == gen, "controller cert does not match")
+        body = {k: v for k, v in cert.items() if k != "sigs"}
+        good = set()
+        for idx, sig in cert["sigs"]:
+            if 0 <= idx < len(rec["keys"]) and verify(rec["keys"][idx], "controller-cert", body, sig):
+                good.add(idx)
+        _require(len(good) >= rec["k"], "insufficient recovery signatures")
+        controller = cert["key"]
+    check_pubkey(controller)
+
+    # 3. authority signed by controller
+    _require(auth["id"] == expected_id, "authority for a different identity")
+    _require(verify_struct(controller, "authority", auth), "bad authority signature")
+
+    # 4. well-formedness
+    _sorted_unique(auth["writers"], "writers")
+    _sorted_unique(auth["publishers"], "publishers")
+    writers = {}
+    for wid, grant in auth["writers"]:
+        _require(isinstance(wid, bytes) and len(wid) == WRITER_ID_LEN, "bad writer id")
+        check_pubkey(grant["key"])
+        end = grant.get("end")
+        _require(
+            end is None or end == "none" or (isinstance(end, list) and len(end) == 2 and end[0] >= 1),
+            "bad writer end",
+        )
+        writers[wid] = grant
+    publishers = {}
+    for key, scope in auth["publishers"]:
+        check_pubkey(key)
+        publishers[key] = set(scope["views"])
+    for u in auth["locations"]:
+        _check_location(u)
+
+    digest = struct_digest("authority", auth)
+
+    # 5. monotonicity
+    if last_seen is not None:
+        lgen, lrev, ldig = last_seen
+        if (gen, auth["rev"]) < (lgen, lrev):
+            raise RollbackError(f"authority {(gen, auth['rev'])} older than seen {(lgen, lrev)}")
+        if (gen, auth["rev"]) == (lgen, lrev) and digest != ldig:
+            raise ConflictError("conflicting authority states at the same revision")
+
+    return VerifiedAuthority(
+        id=expected_id,
+        gen=gen,
+        rev=auth["rev"],
+        digest=digest,
+        locations=list(auth["locations"]),
+        writers=writers,
+        publishers=publishers,
+        controller=controller,
+        envelope=env,
+    )

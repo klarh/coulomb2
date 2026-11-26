@@ -1,0 +1,55 @@
+import pytest
+
+from coulomb.repo import Repo
+from coulomb.transport import DirFetcher, DirTarget
+
+POST = "coulomb.microblog.post@1"
+
+
+class Clock:
+    def __init__(self, t=1_700_000_000_000):
+        self.t = t
+
+    def __call__(self):
+        self.t += 1
+        return self.t
+
+
+class World:
+    """A few identities, each publishing to its own directory 'host'."""
+
+    def __init__(self, tmp_path):
+        self.tmp = tmp_path
+        self.clock = Clock()
+        self.hosts = {}
+        self.fetcher = DirFetcher({})
+
+    def url(self, name):
+        return f"https://{name}.example/"
+
+    def host(self, name):
+        if name not in self.hosts:
+            d = self.tmp / "hosts" / name
+            d.mkdir(parents=True)
+            self.hosts[name] = DirTarget(d)
+            self.fetcher.mapping[self.url(name)] = d
+        return self.hosts[name]
+
+    def identity(self, name, **kw):
+        self.host(name)
+        repo, rec = Repo.new(self.tmp / "devices" / name, [self.url(name)], clock=self.clock, **kw)
+        repo.recovery = rec
+        return repo
+
+    def publish(self, repo, name, **kw):
+        return repo.publish(self.host(name), **kw)
+
+    def build_publish(self, repo, name):
+        r = repo.build()
+        self.publish(repo, name)
+        return r
+
+
+@pytest.fixture
+def world(tmp_path):
+    return World(tmp_path)

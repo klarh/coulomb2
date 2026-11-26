@@ -1,0 +1,463 @@
+"""Synchronization (design §7, §8, §II.13).
+
+Two paths:
+  * history catch-up (`pull_writer`): fetch and verify a writer's commits; used
+    by an owner's builder to collect its other devices' commits, and by auditors.
+  * selective current-state sync (`sync_source`): verify a source's identity and
+    checkpoint, then read only the selected index ranges (verified against the
+    signed roots) and the matching archive entries and payloads.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+
+from . import layout, tree
+from .checkpoint import verify_checkpoint
+from .codec import decode, encode
+from .identity import VerifiedAuthority, verify_identity
+from .pack import CATALOG, open_pack, pack_path, read_catalog, view_chain
+from .ids import entity_key, entity_of_key, object_id, prefix_range, split_oid
+from .store import Store
+from .transport import Fetcher, FetchError
+from .writer import check_commit
+
+RECORD_MAX = 256 * 1024
+
+
+class SyncError(Exception):
+    pass
+
+
+# --- identity / checkpoint ---------------------------------------------------------
+
+
+def fetch_identity(store: Store, iid: bytes, locations, fetcher: Fetcher) -> tuple[VerifiedAuthority, str]:
+    """Try locations in order; the first one serving an envelope that verifies
+    against `iid` (and isn't a rollback) wins. Saves it; returns (auth, base)."""
+    errors = []
+    known = []
+    env = store.envelope(iid)
+    if env:
+        known = env["auth"]["locations"]
+    for base in dict.fromkeys([*locations, *known]):
+        try:
+            data = fetcher.get(base + layout.IDENTITY, mutable=True)
+            if data is None:
+                errors.append(f"{base}: not found")
+                continue
+            auth = verify_identity(data, iid, store.last_seen(iid))
+        except (FetchError, ValueError) as e:
+            errors.append(f"{base}: {e}")
+            continue
+        store.save_identity(auth)
+        return auth, base
+    raise SyncError("no location served a valid identity: " + "; ".join(errors))
+
+
+def fetch_checkpoint(store: Store, auth: VerifiedAuthority, base: str, fetcher: Fetcher, view="mine"):
+    data = fetcher.get(base + layout.view_head(view), mutable=True)
+    if data is None:
+        raise SyncError(f"{base}: no {view} checkpoint")
+    last, last_d = store.latest_checkpoint(auth.id, view)
+    cp, d = verify_checkpoint(data, auth, view, (last["seq"], last_d) if last else None)
+    return cp, d
+
+
+class NodeFetcher:
+    """fetch(digest) for tree reads: local node store first, then the remote base.
+    Remote nodes are digest-checked before being stored, and remembered as
+    evidence for `source`."""
+
+    def __init__(self, store: Store, base: str, fetcher: Fetcher, source: bytes | None):
+        self.store, self.base, self.fetcher, self.source = store, base, fetcher, source
+        self.remote = 0
+
+    def __call__(self, d: bytes) -> bytes:
+        try:
+            data = self.store.fetch_node(d)
+        except tree.MissingNode:
+            data = self.fetcher.get(self.base + layout.node(d))
+            if data is None or tree.node_digest(data, d[0]) != d:
+                raise tree.MissingNode(d) from None
+            self.store.put_node(data)
+            self.remote += 1
+        if self.source is not None:
+            self.store.db.execute("INSERT OR IGNORE INTO source_nodes VALUES(?,?)", (self.source, d))
+        return data
+
+
+def fetch_object(fetcher: Fetcher, base: str, oid: bytes, kind: str, max_size: int) -> bytes | None:
+    owner = split_oid(oid)[0]
+    data = fetcher.get(base + layout.obj(oid))
+    if data is None or len(data) > max_size:
+        return None
+    if object_id(owner, kind, data) != oid:
+        raise SyncError(f"object bytes do not match id at {base + layout.obj(oid)}")
+    return data
+
+
+# --- packs ----------------------------------------------------------------------------------
+
+
+def fetch_catalog(fetcher: Fetcher, base: str) -> list[dict]:
+    try:
+        return read_catalog(fetcher.get(base + CATALOG, mutable=True))
+    except FetchError:
+        return []
+
+
+def fetch_pack(fetcher: Fetcher, base: str, entry: dict) -> list[tuple[str, bytes]] | None:
+    """A verified pack's items, or None (packs are only hints: callers fall back)."""
+    try:
+        data = fetcher.get(base + pack_path(entry["d"]))
+        return open_pack(data, entry["d"]) if data is not None else None
+    except (FetchError, ValueError):
+        return None
+
+
+# --- history catch-up ----------------------------------------------------------------
+
+
+def pull_writer(store: Store, auth: VerifiedAuthority, wid: bytes, base: str, fetcher: Fetcher,
+                fetch_values=True, catalog: list[dict] | None = None) -> dict:
+    """Fetch new commits of one writer (and the records they introduce), using
+    commit-range packs from `catalog` where they cover the missing range."""
+    report = {"new": 0, "fork": 0, "missing_values": 0, "packs": 0}
+    head = fetcher.get(base + layout.writer_head(wid), mutable=True)
+    if head is None:
+        return report
+    head, _ = check_commit(head, auth)
+    if head["w"] != wid:
+        raise SyncError("writer head belongs to another writer")
+    blocks = sorted((e for e in catalog or [] if e.get("writer") == wid), key=lambda e: e["from"])
+    for e in blocks:
+        nxt = store.head_seq(auth.id, wid) + 1
+        if not e["from"] <= nxt <= e["to"] or nxt > head["seq"]:
+            continue
+        items = fetch_pack(fetcher, base, e)
+        if items is None:
+            break
+        try:
+            commits = sorted((check_commit(b, auth) for k, b in items if k == "commit"), key=lambda cd: cd[0]["seq"])
+        except ValueError:
+            break  # a bad pack is ignored; individual fetches follow
+        report["packs"] += 1
+        stop = False
+        for c, d in commits:
+            if c["w"] != wid or c["seq"] < nxt:
+                continue
+            status = store.insert_commit(c, d)
+            report[status] = report.get(status, 0) + 1
+            if status in ("fork", "gap"):
+                stop = True
+                break
+        if stop:
+            break
+    for seq in range(store.head_seq(auth.id, wid) + 1, head["seq"] + 1):
+        data = fetcher.get(base + layout.commit(wid, seq))
+        if data is None:
+            break
+        c, d = check_commit(data, auth)
+        if c["w"] != wid or c["seq"] != seq:
+            raise SyncError("commit at wrong path")
+        status = store.insert_commit(c, d)
+        report[status] = report.get(status, 0) + 1
+        if status in ("fork", "gap"):
+            break
+    if fetch_values:
+        # values of not-yet-covered ops that we still lack (including ones that
+        # were missing on an earlier pull, e.g. a partially uploaded commit)
+        cov = store.covered(auth.id).get(wid, 0)
+        for (body,) in store.q("SELECT body FROM ops WHERE owner=? AND writer=? AND seq>?", auth.id, wid, cov):
+            v = decode(body).get("v")
+            if v is None or store.has_object(v):
+                continue
+            data = fetch_object(fetcher, base, v, "record", RECORD_MAX)
+            if data is None:
+                report["missing_values"] += 1
+                continue
+            store.put_object(v, "record", data)
+            for emb in decode(data).get("embeds") or []:
+                bid = emb.get("id") if isinstance(emb, dict) else None
+                if isinstance(bid, bytes) and not store.has_object(bid):
+                    blob = fetch_object(fetcher, base, bid, "blob", 64 * 1024 * 1024)
+                    if blob is not None:
+                        store.put_object(bid, "blob", blob)
+    return report
+
+
+# --- selective current-state sync -------------------------------------------------------
+
+
+@dataclass
+class Selection:
+    map: str
+    prefix: bytes = b""
+
+    def to_cbor(self):
+        return {"map": self.map, "prefix": self.prefix}
+
+    @classmethod
+    def from_cbor(cls, d):
+        return cls(d["map"], d["prefix"])
+
+
+ALL = Selection("archive", b"")
+
+
+@dataclass
+class SyncReport:
+    source: bytes
+    checkpoint_seq: int | None = None
+    unchanged: bool = False
+    added: list = field(default_factory=list)
+    updated: list = field(default_factory=list)
+    deleted: list = field(default_factory=list)
+    dropped: list = field(default_factory=list)
+    unavailable: list = field(default_factory=list)
+    nodes_fetched: int = 0
+    packs: int = 0
+
+
+def follow(store: Store, iid: bytes, locations: list[str], selections: list[Selection]):
+    """Subscribe to a source. Selections are explicit and non-transitive."""
+    with store.tx():
+        old = store.q1("SELECT body FROM subs WHERE id=?", iid)
+        store.db.execute(
+            "INSERT OR REPLACE INTO subs VALUES(?,?)",
+            (iid, encode({"locations": list(locations), "selections": [s.to_cbor() for s in selections]})),
+        )
+        if old is not None and decode(old[0])["selections"] != [s.to_cbor() for s in selections]:
+            # selection changed: forget per-selection state so next sync recomputes it
+            store.db.execute("DELETE FROM sub_keys WHERE source=?", (iid,))
+            store.set_meta("sub_cp:" + iid.hex(), None)
+        store.log("config", "subs", iid)
+
+
+def unfollow(store: Store, iid: bytes):
+    with store.tx():
+        store.db.execute("DELETE FROM subs WHERE id=?", (iid,))
+        store.db.execute("DELETE FROM sub_keys WHERE source=?", (iid,))
+        for (eid,) in store.q("SELECT id FROM entities WHERE owner=? AND src IS NOT NULL", iid):
+            _drop(store, eid)
+        store.log("config", "subs", iid)
+
+
+def subscriptions(store: Store) -> dict[bytes, dict]:
+    out = {}
+    for iid, body in store.q("SELECT id, body FROM subs"):
+        b = decode(body)
+        out[iid] = {"locations": b["locations"], "selections": [Selection.from_cbor(s) for s in b["selections"]]}
+    return out
+
+
+def _drop(store: Store, eid: bytes):
+    ent = store.entity(eid)
+    store.set_entity(eid, None, None)
+    if ent and ent.live:
+        store.db.execute("DELETE FROM objects WHERE id=?", (ent.entry["v"],))
+
+
+def sync_source(store: Store, iid: bytes, fetcher: Fetcher, fetch_embeds: bool = False,
+                use_packs: bool = True) -> SyncReport:
+    sub = subscriptions(store).get(iid)
+    if sub is None:
+        raise SyncError("not subscribed")
+    report = SyncReport(iid)
+    auth, base = fetch_identity(store, iid, sub["locations"], fetcher)
+    cp, cpd = fetch_checkpoint(store, auth, base, fetcher)
+    report.checkpoint_seq = cp["seq"]
+    prev_cpd = store.get_meta("sub_cp:" + iid.hex())
+    if prev_cpd == cpd:
+        report.unchanged = True
+        return report
+    prev_cp = store.checkpoint_by_digest(prev_cpd) if prev_cpd else None
+    nf = NodeFetcher(store, base, fetcher, iid)
+    records: dict[bytes, bytes] = {}
+    if use_packs and any(sel.prefix == b"" for sel in sub["selections"]):
+        # whole-map selections: prefetch the view's node snapshot/delta packs and
+        # any record packs not fetched before (unchanged chunks keep their digest)
+        catalog = fetch_catalog(fetcher, base)
+        chain = view_chain(catalog, "mine", prev_cp["seq"] if prev_cp else None, cp["seq"]) or []
+        seen_packs = set(store.get_meta("packs_seen:" + iid.hex(), []))
+        rec_packs = [e for e in catalog if e.get("view") == "mine" and e.get("kind") == "records"
+                     and e["d"] not in seen_packs]
+        for e in [*chain, *rec_packs]:
+            items = fetch_pack(fetcher, base, e)
+            if items is None:
+                continue  # just a hint: whatever is missing is fetched individually
+            report.packs += 1
+            if e.get("kind") == "records":
+                seen_packs.add(e["d"])
+            for kind, data in items:
+                if kind == "node":
+                    store.put_node(data)  # stored under its own digest: safe
+                elif kind == "record" and len(data) <= RECORD_MAX:
+                    records[object_id(iid, "record", data)] = data
+        store.set_meta("packs_seen:" + iid.hex(), sorted(seen_packs))
+
+    with store.tx():
+        store.save_checkpoint(cp, cpd)
+        # 1. selected ranges: compare verified new range with what we held
+        affected: set[bytes] = set()
+        selected: set[bytes] = set()
+        for i, sel in enumerate(sub["selections"]):
+            if sel.map not in cp["roots"]:
+                raise SyncError(f"source has no index {sel.map!r}")
+            lo, hi = prefix_range(sel.prefix)
+            new = dict(tree.walk(cp["roots"][sel.map], nf, lo, hi))
+            old = {k: v for k, v in store.q("SELECT key, value FROM sub_keys WHERE source=? AND sel=?", iid, i)}
+            for k in old.keys() - new.keys():
+                store.db.execute("DELETE FROM sub_keys WHERE source=? AND sel=? AND key=?", (iid, i, k))
+                affected.add(entity_of_key(k))
+            for k, v in new.items():
+                ev = encode(v)
+                if old.get(k) != ev:
+                    store.db.execute("INSERT OR REPLACE INTO sub_keys VALUES(?,?,?,?)", (iid, i, k, ev))
+                    affected.add(entity_of_key(k))
+                selected.add(entity_of_key(k))
+        # selected entities we failed to import earlier are retried
+        affected |= {e for e in selected if store.entity(e) is None}
+        # 2. if the archive changed, held entities may have been edited/deleted
+        #    without any change to their selected index keys (tombstones are final)
+        if prev_cp is None or prev_cp["roots"].get("archive") != cp["roots"]["archive"]:
+            for (e, entry) in store.q("SELECT id, entry FROM entities WHERE owner=? AND src IS NOT NULL", iid):
+                if decode(entry)["s"] != "del":
+                    affected.add(e)
+        # 3. verified archive entries + payloads for affected entities
+        for eid in affected:
+            cur = store.entity(eid)
+            if cur is not None and cur.src is None:
+                continue  # never overwrite own state with imported state
+            entry = tree.get(cp["roots"]["archive"], entity_key(eid), nf)
+            if entry is not tree.MISSING and (not isinstance(entry, dict) or entry.get("s") not in ("live", "del")):
+                raise SyncError("malformed archive entry")
+            if entry is not tree.MISSING:
+                entry = {k: v for k, v in entry.items() if k != "src"}
+            if entry is not tree.MISSING and entry["s"] == "del":
+                # authenticated tombstone: retract, purge bytes, keep the tombstone
+                if cur is None or cur.entry != entry:
+                    if cur is not None and cur.live:
+                        store.db.execute("DELETE FROM objects WHERE id=?", (cur.entry["v"],))
+                    store.set_entity(eid, entry, cpd)
+                    report.deleted.append(eid)
+                continue
+            if eid not in selected:
+                if cur is not None:  # live (or absent) but no longer selected
+                    _drop(store, eid)
+                    report.dropped.append(eid)
+                continue
+            if entry is tree.MISSING:
+                report.unavailable.append(eid)  # index references an entity the archive lacks
+                continue
+            if cur is not None and cur.entry == entry:
+                continue
+            if not store.has_object(entry["v"]) or store.get_object(entry["v"]) is None:
+                data = records.get(entry["v"]) or fetch_object(fetcher, base, entry["v"], "record", RECORD_MAX)
+                if data is None:
+                    report.unavailable.append(eid)
+                    continue
+                store.put_object(entry["v"], "record", data)
+                if fetch_embeds:
+                    for emb in decode(data).get("embeds") or []:
+                        bid = emb.get("id") if isinstance(emb, dict) else None
+                        if isinstance(bid, bytes):
+                            blob = fetch_object(fetcher, base, bid, "blob", 64 * 1024 * 1024)
+                            if blob is not None:
+                                store.put_object(bid, "blob", blob)
+            if cur is not None and cur.live and cur.entry["v"] != entry["v"]:
+                store.db.execute("DELETE FROM objects WHERE id=?", (cur.entry["v"],))
+            (report.updated if cur is not None else report.added).append(eid)
+            store.set_entity(eid, entry, cpd)
+        # incomplete imports leave the checkpoint unmarked so the next sync retries
+        store.set_meta("sub_cp:" + iid.hex(), None if report.unavailable else cpd)
+    report.nodes_fetched = nf.remote
+    return report
+
+
+# --- single-object lookup (lazy resolution of foreign references) ------------------------
+
+LIVE, DELETED, UNAVAILABLE, ABSENT, NOT_COVERED = "live", "deleted", "unavailable", "absent", "not_covered"
+
+
+@dataclass
+class Lookup:
+    status: str  # one of LIVE, DELETED, UNAVAILABLE, ABSENT, NOT_COVERED (design §5)
+    entry: dict | None = None
+    record: dict | None = None
+    checkpoint_seq: int | None = None
+    reason: str = ""
+
+
+def lookup(store: Store, eid: bytes, fetcher: Fetcher, locations: list[str] | None = None) -> Lookup:
+    """Verified point lookup of one entity in its owner's current `mine` view,
+    without importing it (e.g. to render an unresolved reply parent). Never
+    infers deletion from a missing file: only the signed archive says so."""
+    owner = split_oid(eid)[0]
+    try:
+        auth, base = fetch_identity(store, owner, locations or [], fetcher)
+        cp, cpd = fetch_checkpoint(store, auth, base, fetcher)
+    except (SyncError, ValueError, FetchError) as e:
+        return Lookup(NOT_COVERED, reason=str(e))
+    store.save_checkpoint(cp, cpd)
+    nf = NodeFetcher(store, base, fetcher, None)
+    try:
+        entry = tree.get(cp["roots"]["archive"], entity_key(eid), nf)
+    except tree.TreeError as e:
+        return Lookup(UNAVAILABLE, checkpoint_seq=cp["seq"], reason=str(e))
+    if entry is tree.MISSING:
+        return Lookup(ABSENT, checkpoint_seq=cp["seq"])
+    if entry.get("s") == "del":
+        return Lookup(DELETED, entry, checkpoint_seq=cp["seq"])
+    try:
+        data = fetch_object(fetcher, base, entry["v"], "record", RECORD_MAX)
+    except (SyncError, FetchError) as e:
+        return Lookup(UNAVAILABLE, entry, checkpoint_seq=cp["seq"], reason=str(e))
+    if data is None:
+        return Lookup(UNAVAILABLE, entry, checkpoint_seq=cp["seq"], reason="payload not served")
+    return Lookup(LIVE, entry, decode(data, RECORD_MAX), cp["seq"])
+
+
+# --- auditing a publisher -------------------------------------------------------------------
+
+
+@dataclass
+class AuditReport:
+    ok: bool
+    checkpoint_seq: int | None = None
+    mismatched: list = field(default_factory=list)  # maps whose recomputed root differs
+    unchecked: list = field(default_factory=list)  # maps with rules we don't know
+    problems: list = field(default_factory=list)
+
+
+def audit_source(iid: bytes, locations: list[str], fetcher: Fetcher, rules=()) -> AuditReport:
+    """Replay a source's full writer history (through the checkpoint's stated
+    frontier) and recompute its roots. A selective client *delegates* index
+    correctness to the publisher (design §6); an auditor checks it."""
+    st = Store(":memory:", rules)
+    auth, base = fetch_identity(st, iid, locations, fetcher)
+    cp, _ = fetch_checkpoint(st, auth, base, fetcher)
+    rep = AuditReport(True, cp["seq"])
+    catalog = fetch_catalog(fetcher, base)
+    limits = {}
+    for wid, seq, digest in cp["frontier"]:
+        limits[wid] = seq
+        if seq == 0:
+            continue
+        pull_writer(st, auth, wid, base, fetcher, catalog=catalog)
+        if st.chain(iid, wid).get(seq) != digest:
+            rep.problems.append(f"writer {wid.hex()}: frontier commit {seq} not found or different")
+    missing = set(auth.writers) - set(limits)
+    if missing:
+        rep.problems.append(f"{len(missing)} authorized writer(s) absent from the frontier")
+    st.advance(iid, limits)
+    if st.covered(iid) != {w: s for w, s in limits.items()}:
+        rep.problems.append("could not reach the stated frontier (missing commits or payloads)")
+    for m, root in cp["roots"].items():
+        if m not in st.rules:
+            rep.unchecked.append(m)
+        elif st.build_root(m, own=True) != root:
+            rep.mismatched.append(m)
+    rep.ok = not (rep.problems or rep.mismatched)
+    return rep
