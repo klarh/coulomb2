@@ -37,7 +37,7 @@ uv venv && uv pip install -e '.[dev]'
 
 ## Building an app on it
 
-`examples/microblog.py` is a complete Twitter-like static site in ~130 lines. The pieces:
+`examples/mini_site.py` is a minimal static site in ~130 lines; `microblog/` is the full Twitter-like app (below). The pieces:
 
 **Records** are CBOR maps with a `type`. Core-recognized fields: `links`
 (`[[rel, target], …]`, where target is an object ID, identity ID, URL or tag), `embeds`
@@ -110,6 +110,13 @@ coulomb -C alice lookup c1o… https://bob.example/      # five-way verified loo
 coulomb -C alice audit c1i… https://bob.example/       # replay history, check signed roots
 coulomb -C alice gc
 ```
+
+## The microblog app
+
+`microblog/` is a Twitter-like app (posts, replies, quotes, reposts, likes,
+follows, tags, profiles, notifications, a static site with Atom) built only on
+the public API: `mb -C me init --name … --location …`, then `post`, `follow`,
+`sync`, `timeline`, `build`, `publish`. See [`microblog/README.md`](microblog/README.md).
 
 ## Status
 

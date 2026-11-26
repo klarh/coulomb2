@@ -740,7 +740,7 @@ Start with the smallest verifiable `mine` checkpoint, the three core maps, one f
 
 # Appendix C — Implementation notes (prototype, November 2026)
 
-M0–M5 are implemented in `coulomb/` and tested in `tests/test_m{0..5}_*.py`; `bench/m5.py` reproduces the measurements below. `examples/microblog.py` is a downstream app built only from the public primitives. Decisions and simplifications made while implementing:
+M0–M5 are implemented in `coulomb/` and tested in `tests/test_m{0..5}_*.py`; `bench/m5.py` reproduces the measurements below. `examples/mini_site.py` and the `microblog/` app are downstream apps built only from the public primitives. Decisions and simplifications made while implementing:
 
 **Store.** All local state, *including objects and tree nodes*, lives in one SQLite file. This gives local atomicity for free (invariant 11): a sync that fails part-way leaves nothing behind. `PRAGMA secure_delete` overwrites erased payload pages. An erased object keeps its row with `data = NULL`, so "seen and erased" is distinct from "never seen". Builder coverage relies on this distinction.
 
@@ -835,9 +835,11 @@ Commits, checkpoints and objects are never deleted just because they left the cu
 
 The remaining selective cold-sync requests are almost all one object fetch per matching record. A record pack per selection would remove them, but a static host can't build selection-specific packs, so that is left to range reads or to hosts that serve packs on demand.
 
-**Core additions:**
+**Core additions driven by the microblog app** (`microblog/`, Appendix C):
 - **Own writes apply locally at once.** `Repo.fold()` runs after every local commit and every `pull`, so `create` returns an id the app can read back, link and render immediately. `build()` still does the publication work: roots, erasure, checkpoints and packs.
 - **Windowed selections.** `Selection(map, prefix, start)` restricts a selection to keys ≥ `start`. With `start = ckey(type, since)` on `time`, that is "their last N days". Packs are only used for unwindowed whole-map selections.
+
+The app needed no app-specific index. Replies, quotes, mentions, tags, likes, reposts and follows are all `links` relations, and feeds are `time` ranges. That is evidence the two generic core indexes are the right primitives.
 
 **Still not implemented:**
 - HTTP range reads;

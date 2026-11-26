@@ -1,0 +1,177 @@
+"""The Twitter-like app (microblog/) end to end on top of the core."""
+
+import pytest
+
+from coulomb.ids import object_text
+from microblog import schema
+from microblog.app import DAY_MS, App
+from microblog.text import render_text
+from microblog.views import post_path, tag_slug
+
+
+@pytest.fixture
+def ab(world):
+    alice = App(world.identity("alice"), world.fetcher)
+    bob = App(world.identity("bob"), world.fetcher)
+    alice.set_profile("Alice", "writes about #coulomb")
+    bob.set_profile("Bob")
+    return world, alice, bob
+
+
+def publish(world, app, name):
+    app.build()
+    return app.publish(world.host(name))
+
+
+def page(world, name, path):
+    return (world.hosts[name].root / path).read_text()
+
+
+def test_post_reply_like_notifications_and_site(ab):
+    world, alice, bob = ab
+    p = alice.post("hello #Coulomb world")
+    assert schema.link_targets(alice.store.entity(p).record, "tag") == ["coulomb"]
+    publish(world, alice, "alice")
+
+    bob.follow(alice.me, world.url("alice"))
+    bob.sync()
+    assert [e.id for e in bob.timeline()] == [p]
+    r = bob.post("hi alice!", reply_to=p)
+    bob.like(p)
+    assert bob.like(p) == bob.like(p)  # idempotent
+    publish(world, bob, "bob")
+
+    alice.follow(bob.me, world.url("bob"))
+    alice.sync()
+    kinds = sorted(n.kind for n in alice.notifications())
+    assert kinds == ["follow", "like", "reply"]
+    anc, post, replies = alice.thread(r)
+    assert anc == [p] and [x.id for x in alice.thread(p)[2]] == [r]
+
+    publish(world, alice, "alice")
+    home = page(world, "alice", "index.html")
+    assert "Alice" in home and "hello" in home and 'href="tag/coulomb.html"' in home
+    pp = page(world, "alice", post_path(p))
+    assert "hi alice!" in pp and "1 like<" in pp and "1 reply<" in pp
+    assert 'href="../style.css"' in pp  # relative links: works under any path prefix
+    assert "Content-Security-Policy" in pp and "<script" not in pp
+    assert "hello" in page(world, "alice", f"tag/{tag_slug('coulomb')}.html")
+    assert object_text(p) in page(world, "alice", "feed.xml")
+    # Bob's reply card links back to Bob's site (location from Alice's follow record)
+    assert world.url("bob") + post_path(r) in pp
+
+
+def test_incremental_publish_touches_only_affected_pages(ab):
+    world, alice, bob = ab
+    posts = [alice.post(f"post {i}") for i in range(60)]
+    publish(world, alice, "alice")
+    bob.follow(alice.me, world.url("alice"))
+    bob.sync()
+    bob.like(posts[10])  # an old post
+    publish(world, bob, "bob")
+    alice.follow(bob.me, world.url("bob"))
+    alice.sync()
+    out = publish(world, alice, "alice")
+    html = [p for p in out["written"] if p.endswith(".html")]
+    # the liked post's page, and the one feed page showing it -- not the other 59 posts
+    assert post_path(posts[10]) in html
+    assert len([p for p in html if p.startswith("post/")]) == 1
+    assert len([p for p in html if p.startswith("page/")]) == 1
+    assert "index.html" not in html  # newest page unaffected by a like on an old post
+    # nothing changed -> nothing written
+    alice.sync()
+    out = publish(world, alice, "alice")
+    assert not [p for p in out["written"] if not p.startswith("coulomb/")]
+
+
+def test_deletes_and_unlikes_propagate(ab):
+    world, alice, bob = ab
+    p = alice.post("original")
+    publish(world, alice, "alice")
+    bob.follow(alice.me, world.url("alice"))
+    bob.sync()
+    r = bob.post("a reply I will regret", reply_to=p)
+    bob.like(p)
+    publish(world, bob, "bob")
+    alice.follow(bob.me, world.url("bob"))
+    alice.sync()
+    publish(world, alice, "alice")
+    assert "regret" in page(world, "alice", post_path(p))
+
+    bob.delete(r)
+    bob.unlike(p)
+    publish(world, bob, "bob")
+    rep = alice.sync()[bob.me]
+    assert r in rep.deleted
+    publish(world, alice, "alice")
+    pp = page(world, "alice", post_path(p))
+    assert "regret" not in pp and "0 likes" in pp and "0 replies" in pp
+    assert not [n for n in alice.notifications() if n.kind in ("reply", "like")]
+
+
+def test_repost_and_quote(ab):
+    world, alice, bob = ab
+    p = alice.post("quotable")
+    publish(world, alice, "alice")
+    bob.follow(alice.me, world.url("alice"))
+    bob.sync()
+    bob.repost(p)
+    q = bob.post("so true", quote=p)
+    publish(world, bob, "bob")
+    home = page(world, "bob", "index.html")
+    assert "↻ Bob reposted" in home and "quotable" in home and "so true" in home
+    alice.follow(bob.me, world.url("bob"))
+    alice.sync()
+    assert {n.kind for n in alice.notifications()} >= {"repost", "quote"}
+    publish(world, alice, "alice")
+    assert "1 repost<" in page(world, "alice", post_path(p))
+    bob.unrepost(p)
+    publish(world, bob, "bob")
+    assert "reposted" not in page(world, "bob", "index.html")
+    assert q in [e.id for e in bob.timeline()]
+
+
+def test_recent_window_follow(ab):
+    world, alice, bob = ab
+    now = world.clock.t
+    old = alice.repo.create(schema.post("ancient history"), at=now - 30 * DAY_MS)
+    new = alice.post("fresh")
+    publish(world, alice, "alice")
+    bob.follow(alice.me, world.url("alice"), recent_days=7)
+    bob.sync()
+    held = {e.id for e in bob.timeline()}
+    assert new in held and old not in held
+    assert bob.name(alice.me) == "Alice"  # profiles are synced regardless of window
+    # replies to me are synced even if old
+    b = bob.post("bob's old post")
+    publish(world, bob, "bob")
+    alice.follow(bob.me, world.url("bob"), recent_days=7)
+    alice.sync()
+    reply = alice.repo.create(schema.post("old reply", reply_to=b), at=now - 20 * DAY_MS)
+    publish(world, alice, "alice")
+    bob.sync()
+    assert any(n.entity.id == reply for n in bob.notifications())
+
+
+def test_follows_replicate_to_subscriptions(ab):
+    """Follow records are the source of truth; sync() derives subscriptions."""
+    world, alice, bob = ab
+    alice.post("x")
+    publish(world, alice, "alice")
+    bob.repo.create(schema.follow(alice.me, [world.url("alice")]))  # e.g. made on another device
+    assert alice.me in bob.following()
+    bob.sync()
+    assert bob.timeline()
+    bob.unfollow(alice.me)
+    bob.sync()
+    assert not bob.following() and not [e for e in bob.timeline() if e.owner == alice.me]
+
+
+def test_text_rendering_is_escaped():
+    out = render_text('<script>alert(1)</script> **b** *e* `<i>` https://x.example/a?b=1&c="2" #tag',
+                      lambda t: f"tag/{t}.html")
+    assert "<script" not in out and "&lt;script&gt;" in out
+    assert "<strong>b</strong>" in out and "<em>e</em>" in out and "<code>&lt;i&gt;</code>" in out
+    assert 'href="https://x.example/a?b=1&amp;c=' in out and 'href="tag/tag.html"' in out
+    # only http(s) URLs ever become links; anything else stays inert text
+    assert "<a" not in render_text("[x](javascript:alert(1)) javascript:alert(1) data:text/html,<b>")

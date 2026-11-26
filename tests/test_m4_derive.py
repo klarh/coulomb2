@@ -10,7 +10,7 @@ from coulomb.repo import publish_files
 from coulomb.store import Store
 from coulomb.sync import ALL, Selection, follow, sync_source
 from coulomb.transport import DirTarget
-from microblog import POST, make_engine, post_path
+from mini_site import POST, make_engine, post_path
 
 from .conftest import POST as POST_T
 
