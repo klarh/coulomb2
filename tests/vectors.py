@@ -1,6 +1,9 @@
 """Deterministic cross-implementation test vectors.
 
-    python -m tests.vectors > tests/vectors/v1.json   # regenerate (only on purpose!)
+    python -m tests.vectors > tests/vectors/v2.json   # regenerate (only on purpose!)
+
+v2 = hashing/signing domains coulomb/v1 (unchanged) + checkpoint rules @2
+(compact archive entries, entry-carrying core indexes).
 
 Byte strings are hex. Other implementations should reproduce every value.
 """
@@ -10,7 +13,9 @@ import json
 from coulomb.codec import encode
 from coulomb.crypto import SigningKey, tagged_hash
 from coulomb.identity import identity_id, make_authority, make_genesis, make_writer_grant
-from coulomb.ids import ckey, object_id, object_text
+from coulomb.checkpoint import RULE_FULL, RULE_MINE
+from coulomb.ids import ckey, object_id, object_text, split_oid
+from coulomb.index import Entity, links_rule, time_rule, wire_entry
 from coulomb.tree import MemoryNodes, boundary, build
 from coulomb.writer import make_commit, op_create
 
@@ -60,6 +65,25 @@ def generate() -> dict:
     out["ckey"] = [
         {"elements": ["reply", "0x00ab00", 5], "hex": ckey("reply", b"\x00\xab\x00", 5).hex()},
     ]
+    oid2 = object_id(iid, "record", encode({**record, "text": "edited"}))
+    opd = c["ops"][0]
+    from coulomb.writer import op_id
+
+    o1 = op_id(iid, opd)
+    live = {"s": "live", "v": rid, "c": 2, "m": 2, "op": o1}
+    edited = {"s": "live", "v": oid2, "c": 2, "m": 7, "op": o1}
+    dead = {"s": "del", "op": o1, "d": 9}
+    out["rules"] = [RULE_MINE, RULE_FULL]
+    out["archive_entry"] = [
+        {"entity": rid.hex(), "expanded": _hex(e), "wire_cbor": encode(wire_entry(rid, e)).hex()}
+        for e in (live, edited, dead)
+    ]
+    ent = Entity(rid, iid, live, {**record, "links": [["reply", rid]]})
+    out["core_index"] = [
+        {"map": r.name, "key": k.hex(), "value_cbor": encode(v).hex()}
+        for r in (time_rule, links_rule) for k, v in r.fn(ent)
+    ]
+    assert split_oid(rid)[0] == iid
     entries = [(ckey("k", i), i) for i in range(200)]
     s = MemoryNodes()
     out["tree"] = {

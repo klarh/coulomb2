@@ -10,7 +10,7 @@ from pathlib import Path
 
 from coulomb import tree
 from coulomb.ids import ckey
-from coulomb.index import links_prefix
+from coulomb.index import links_prefix, wire_entry
 from coulomb.store import Store
 from coulomb.sync import ALL, Selection, fetch_catalog, fetch_identity, follow, pull_writer, sync_source
 from tests.conftest import POST, World
@@ -46,7 +46,7 @@ def tree_shape(n=20000):
         d = bytes([1]) + rnd.randbytes(32)
         entry = {"s": "live", "v": owner + d, "c": 1_700_000_000_000, "m": 1_700_000_000_000,
                  "op": owner + bytes([1]) + rnd.randbytes(32)}
-        entries.append((ckey(owner, d), entry))
+        entries.append((ckey(owner, d), wire_entry(owner + d, entry)))
     entries.sort()
     print("| Q | depth | nodes | leaf bytes p50 / p95 / max | lookup proof: nodes, bytes | 1 value change: bytes rewritten | 10 random inserts: bytes |")
     print("|---|---|---|---|---|---|---|")

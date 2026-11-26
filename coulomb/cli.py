@@ -12,7 +12,7 @@ from .ids import b32, identity_text, object_text, parse_identity, parse_object, 
 from .index import links_prefix
 from .repo import Repo
 from .sync import ALL, Selection, audit_source, lookup
-from .transport import DirTarget, GitTarget, HttpFetcher, S3Target
+from .transport import HttpFetcher, make_target
 
 POST = "coulomb.microblog.post@1"
 
@@ -76,16 +76,10 @@ def cmd_build(args):
 
 
 def _target(args):
-    if args.s3:
-        endpoint, _, bucket = args.s3.rpartition("/")
-        ak, sk = os.environ.get("COULOMB_S3_ACCESS_KEY"), os.environ.get("COULOMB_S3_SECRET_KEY")
-        if not (endpoint and bucket and ak and sk):
-            sys.exit("--s3 ENDPOINT/BUCKET with COULOMB_S3_ACCESS_KEY / COULOMB_S3_SECRET_KEY set")
-        return S3Target(endpoint, bucket, ak, sk, region=os.environ.get("COULOMB_S3_REGION", "us-east-1"),
-                        prefix=args.prefix)
-    if not args.out:
-        sys.exit("give an output directory, or --s3")
-    return GitTarget(args.out, push=args.push) if args.git else DirTarget(args.out)
+    try:
+        return make_target(args.out, git=args.git, push=args.push, s3=args.s3, prefix=args.prefix)
+    except ValueError as e:
+        sys.exit(str(e))
 
 
 def cmd_publish(args):

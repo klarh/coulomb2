@@ -16,6 +16,7 @@ from . import layout, tree
 from .checkpoint import verify_checkpoint
 from .codec import decode, encode
 from .identity import VerifiedAuthority, verify_identity
+from .index import EntryError, parse_entry
 from .pack import CATALOG, open_pack, pack_path, read_catalog, view_chain
 from .ids import entity_key, entity_of_key, object_id, prefix_range, split_oid
 from .store import Store
@@ -192,15 +193,27 @@ def pull_writer(store: Store, auth: VerifiedAuthority, wid: bytes, base: str, fe
 
 @dataclass
 class Selection:
+    """Keys of one index starting with `prefix`; if `start` is set, only keys
+    >= start (e.g. a time window: start = ckey(type, since_ms)). Changing a
+    selection re-walks its range; entities that leave it are dropped."""
+
     map: str
     prefix: bytes = b""
+    start: bytes | None = None
+
+    def range(self) -> tuple[bytes, bytes]:
+        lo, hi = prefix_range(self.prefix)
+        return (max(lo, self.start) if self.start is not None else lo), hi
 
     def to_cbor(self):
-        return {"map": self.map, "prefix": self.prefix}
+        d = {"map": self.map, "prefix": self.prefix}
+        if self.start is not None:
+            d["start"] = self.start
+        return d
 
     @classmethod
     def from_cbor(cls, d):
-        return cls(d["map"], d["prefix"])
+        return cls(d["map"], d["prefix"], d.get("start"))
 
 
 ALL = Selection("archive", b"")
@@ -275,7 +288,7 @@ def sync_source(store: Store, iid: bytes, fetcher: Fetcher, fetch_embeds: bool =
     prev_cp = store.checkpoint_by_digest(prev_cpd) if prev_cpd else None
     nf = NodeFetcher(store, base, fetcher, iid)
     records: dict[bytes, bytes] = {}
-    if use_packs and any(sel.prefix == b"" for sel in sub["selections"]):
+    if use_packs and any(sel.prefix == b"" and sel.start is None for sel in sub["selections"]):
         # whole-map selections: prefetch the view's node snapshot/delta packs and
         # any record packs not fetched before (unchanged chunks keep their digest)
         catalog = fetch_catalog(fetcher, base)
@@ -305,7 +318,7 @@ def sync_source(store: Store, iid: bytes, fetcher: Fetcher, fetch_embeds: bool =
         for i, sel in enumerate(sub["selections"]):
             if sel.map not in cp["roots"]:
                 raise SyncError(f"source has no index {sel.map!r}")
-            lo, hi = prefix_range(sel.prefix)
+            lo, hi = sel.range()
             new = dict(tree.walk(cp["roots"][sel.map], nf, lo, hi))
             old = {k: v for k, v in store.q("SELECT key, value FROM sub_keys WHERE source=? AND sel=?", iid, i)}
             for k in old.keys() - new.keys():
@@ -319,22 +332,43 @@ def sync_source(store: Store, iid: bytes, fetcher: Fetcher, fetch_embeds: bool =
                 selected.add(entity_of_key(k))
         # selected entities we failed to import earlier are retried
         affected |= {e for e in selected if store.entity(e) is None}
-        # 2. if the archive changed, held entities may have been edited/deleted
-        #    without any change to their selected index keys (tombstones are final)
+        # entries carried in selected index values (core indexes carry them) are
+        # verified by the same checkpoint as the archive; conflicting ones fall
+        # back to the archive
+        carried: dict[bytes, dict] = {}
+        conflict: set[bytes] = set()
+        for i, _ in enumerate(sub["selections"]):
+            for k, v in store.q("SELECT key, value FROM sub_keys WHERE source=? AND sel=?", iid, i):
+                eid = entity_of_key(k)
+                try:
+                    entry, _ = parse_entry(eid, decode(v))
+                except (EntryError, ValueError):
+                    conflict.add(eid)
+                    continue
+                if carried.setdefault(eid, entry) != entry:
+                    conflict.add(eid)
+        for eid in conflict:
+            carried.pop(eid, None)
+        # 2. if the archive changed, held entities not covered by a carried entry
+        #    may have been edited/deleted without any change to selected keys
+        #    (any edit changes a carried value; tombstones are final)
         if prev_cp is None or prev_cp["roots"].get("archive") != cp["roots"]["archive"]:
             for (e, entry) in store.q("SELECT id, entry FROM entities WHERE owner=? AND src IS NOT NULL", iid):
-                if decode(entry)["s"] != "del":
+                if decode(entry)["s"] != "del" and e not in carried:
                     affected.add(e)
         # 3. verified archive entries + payloads for affected entities
         for eid in affected:
             cur = store.entity(eid)
             if cur is not None and cur.src is None:
                 continue  # never overwrite own state with imported state
-            entry = tree.get(cp["roots"]["archive"], entity_key(eid), nf)
-            if entry is not tree.MISSING and (not isinstance(entry, dict) or entry.get("s") not in ("live", "del")):
-                raise SyncError("malformed archive entry")
-            if entry is not tree.MISSING:
-                entry = {k: v for k, v in entry.items() if k != "src"}
+            if eid in carried:
+                entry = carried[eid]
+            else:
+                raw = tree.get(cp["roots"]["archive"], entity_key(eid), nf)
+                try:
+                    entry = raw if raw is tree.MISSING else parse_entry(eid, raw)[0]
+                except EntryError as e:
+                    raise SyncError(f"malformed archive entry: {e}") from e
             if entry is not tree.MISSING and entry["s"] == "del":
                 # authenticated tombstone: retract, purge bytes, keep the tombstone
                 if cur is None or cur.entry != entry:
@@ -376,6 +410,25 @@ def sync_source(store: Store, iid: bytes, fetcher: Fetcher, fetch_embeds: bool =
     return report
 
 
+def verify_import(cp: dict, eid: bytes, entry: dict, record: dict | None, fetch) -> bool:
+    """Check that source checkpoint `cp` (already verified) proves `entry` for
+    `eid`, using whichever core-index path `fetch` can supply: the archive key,
+    or a time/links key computed from the record. This is how a third party
+    checks a full view's provenance evidence without contacting the source."""
+    from .index import Entity, core_keys
+
+    for map_, key in core_keys(Entity(eid, split_oid(eid)[0], entry, record)):
+        if map_ not in cp["roots"]:
+            continue
+        try:
+            v = tree.get(cp["roots"][map_], key, fetch)
+            if v is not tree.MISSING and parse_entry(eid, v)[0] == entry:
+                return True
+        except (tree.TreeError, EntryError, ValueError, OSError):
+            continue
+    return False
+
+
 # --- single-object lookup (lazy resolution of foreign references) ------------------------
 
 LIVE, DELETED, UNAVAILABLE, ABSENT, NOT_COVERED = "live", "deleted", "unavailable", "absent", "not_covered"
@@ -408,7 +461,11 @@ def lookup(store: Store, eid: bytes, fetcher: Fetcher, locations: list[str] | No
         return Lookup(UNAVAILABLE, checkpoint_seq=cp["seq"], reason=str(e))
     if entry is tree.MISSING:
         return Lookup(ABSENT, checkpoint_seq=cp["seq"])
-    if entry.get("s") == "del":
+    try:
+        entry, _ = parse_entry(eid, entry)
+    except EntryError as e:
+        return Lookup(UNAVAILABLE, checkpoint_seq=cp["seq"], reason=str(e))
+    if entry["s"] == "del":
         return Lookup(DELETED, entry, checkpoint_seq=cp["seq"])
     try:
         data = fetch_object(fetcher, base, entry["v"], "record", RECORD_MAX)

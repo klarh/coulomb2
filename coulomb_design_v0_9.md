@@ -1,6 +1,6 @@
 # Coulomb: Authenticated Synchronization and Incremental Derivation
 **Implementation-oriented working design · v0.9 · November 2026**
-**Status:** v0.8 architecture plus a concrete *v1-prototype* specification, implemented through M5 (see Appendix C): wire formats, schemas, authenticated map, derivation engine, layout, and a Python implementation plan. The v1 wire format is still allowed to change until M3 passes; after that, changes require a version bump.
+**Status:** v0.8 architecture plus a concrete *v1-prototype* specification, implemented through M5 (see Appendix C): wire formats, schemas, authenticated map, derivation engine, layout, and a Python implementation plan. Wire-format changes require a version bump. The current format is v2: hashing and signing domains are unchanged (`coulomb/v1`), and the checkpoint rules are `coulomb.mine@2` / `coulomb.full@2`, which use compact archive entries and core indexes that carry each entity's entry (§5, §II.9; vectors in `tests/vectors/v2.json`).
 **Replaces:** v0.8 (kept alongside for reference). Changes from v0.8 are listed in Appendix A.
 
 Part I restates the architecture (normative intent). Part II is the concrete v1 prototype spec (normative bytes). Part III is the implementation plan. Where Part II makes a concrete choice, it wins over looser wording in Part I.
@@ -138,6 +138,16 @@ ArchiveEntry = {"s": "live", "v": value_id, "c": created_at, "m": modified_at, "
              | {"s": "del",  "op": delete_op, "d": deleted_at}
 Archive: EntityId -> ArchiveEntry           # authenticated ordered map (§II.7)
 ```
+
+On the wire (rule `@2`) every id in an entry belongs to the entity's owner, so only the 33-byte digests are stored, and default values are omitted. Each state has exactly one encoding, and a non-canonical one is rejected:
+
+```python
+WireEntry = {"c": created_at, "op": op_digest, ? "m": modified_at /* only if != c */, ? "v": value_digest /* only if != entity */}
+          | {"d": deleted_at, "op": op_digest}
+          (+ "src": checkpoint_digest on imported entities in a full view)
+```
+
+An unedited entry is 42 bytes; under rule `@1`, which stored full ids, it was about 170.
 
 Deleting changes the entry, hence the **archive root**, while the ID stays. Edits change `v`; the client validates payload bytes against `v`, never against the entity ID.
 
@@ -497,13 +507,13 @@ target = ObjectId (bytes, 66) | IdentityId (bytes, 33) | URL (text)
 | `about` | URL | discussion/bookmark/annotation of a URL (normalize: lowercase scheme+host, drop fragment) |
 | `tag` | text | hashtag (lowercased; target is text) |
 
-**Core indexes** (rule `coulomb.mine@1` always emits these; apps may add more):
+**Core indexes** (rule `coulomb.mine@2` always emits these; apps may add more):
 
 | Map | Key | Value | Emitted for |
 |---|---|---|---|
-| `archive` | `ckey(owner, digest)` of entity | ArchiveEntry | every entity with a create or delete |
-| `time` | `ckey(type, c, owner, digest)` | `null` | live entities (`c` = created_at) |
-| `links` | `ckey(rel, target…, c, owner, digest)` | `null` | each link of each live entity |
+| `archive` | `ckey(owner, digest)` of entity | WireEntry | every entity with a create or delete |
+| `time` | `ckey(type, c, owner, digest)` | WireEntry (no `src`) | live entities (`c` = created_at) |
+| `links` | `ckey(rel, target…, c, owner, digest)` | WireEntry (no `src`) | each link of each live entity |
 
 Target encoding in `links` keys: ObjectId → two bytes elements; IdentityId → one bytes element; URL/tag → one text element. Hence:
 - replies to anything of Alice: prefix `ckey("reply", Alice)`
@@ -511,7 +521,16 @@ Target encoding in `links` keys: ObjectId → two bytes elements; IdentityId →
 - discussion of a URL: prefix `ckey("about", url)`
 - Alice's posts newest-last: prefix `ckey("coulomb.microblog.post@1")` on `time`.
 
-Index values are `null` so that erasure never requires scrubbing plaintext out of index nodes; apps that put plaintext into index values (e.g. search tokens) must handle erasure by repacking.
+**Entry-carrying indexes.** `time` and `links` values are the entity's own WireEntry, which holds ids and timestamps but no plaintext, so erasure still never requires scrubbing index nodes. A selective reader therefore gets the verified current state from the matched index entry itself:
+- it fetches no archive path for additions;
+- it does no re-check of held entities when the archive root changes, because any edit changes the carried value;
+- it consults the archive only for keys that vanished, to tell deletion (a tombstone) from leaving the selection.
+
+App rules can opt in with `index.entry_value(e)`. Values that disagree for the same entity, or don't parse, fall back to the archive.
+
+**Provenance.** A full view's evidence for an import is whichever path the importer walked: archive or index. A third party checks it with `sync.verify_import`. The candidate keys (`index.core_keys`) are all computable from the claimed entry and record, so no locator is stored.
+
+Apps that put plaintext into index values (e.g. search tokens) must handle erasure by repacking.
 
 **Initial app record types:**
 
@@ -529,7 +548,7 @@ Checkpoint = {
     "view": "mine",
     "seq": int,                          # strictly increasing per (id, view)
     "prev": Digest | None,               # previous checkpoint of this view
-    "rule": "coulomb.mine@1",
+    "rule": "coulomb.mine@2",
     "schema": "coulomb.tree@1",
     "auth": [gen, rev, Digest],          # authority state the signer was validated against
     "frontier": [[WriterId, seq, Digest], ...],     # sorted; seq 0 / digest None = covered nothing yet
@@ -659,7 +678,7 @@ coulomb/
   checkpoint.py   checkpoint body/sign/verify
   store.py        SQLite schema + content store, atomic commits
   derive.py       engine: index rules, view rules, deps, early cutoff, manifests
-  rules/core.py   coulomb.mine@1: archive, time, links
+  index.py        coulomb.mine@2 core rules: archive, time, links; wire entries
   sync.py         Fetcher, sync_source, history catch-up
   publish.py      layout, directory/git targets, staged ordering, erasure
   pack.py         packs and catalogs
@@ -754,7 +773,7 @@ Commits, checkpoints and objects are never deleted just because they left the cu
 
 **Packs** (`pack.py`; catalog at `coulomb/p/catalog.cbor`, an unsigned hint). Every pack item self-verifies; a bad pack is skipped and the reader falls back to individual files.
 - *Commit-range packs*: aligned blocks of 64 commits per writer, so a full block's pack never changes. Used by history catch-up (`pull_writer`, `audit_source`).
-- *Node packs*: a snapshot of every node reachable from the latest `mine` checkpoint plus a chain of deltas (new nodes since the previous checkpoint). A new snapshot is cut when the deltas exceed half its size. Nodes carry no plaintext (archive entries are ids and timestamps, core index values are null), so erasure never forces these to be rebuilt.
+- *Node packs*: a snapshot of every node reachable from the latest `mine` checkpoint plus a chain of deltas (new nodes since the previous checkpoint). A new snapshot is cut when the deltas exceed half its size. Nodes carry no plaintext (archive entries and the entries carried by core indexes are ids and timestamps), so erasure never forces these to be rebuilt.
 - *Record packs*: live records in content-defined chunks over record ids (`RECORD_CHUNK = 64`, same boundary scheme as pages). A new or erased record changes only its own chunk (or splits it); all other chunks keep their digest and are never re-uploaded.
 - Readers use node and record packs for whole-map (`ALL`) selections and remember which record packs they've seen; narrow selections fetch individual nodes, since a pack would carry mostly unwanted data.
 
@@ -796,13 +815,29 @@ Commits, checkpoints and objects are never deleted just because they left the cu
 - **Pages**: target 20, with a max-size cut at 3× target. Without the cap the max was 4× target. A forced cut re-synchronizes at the very next natural boundary, so an insert only affects pages inside the one natural run that contains it. Min-size merging gives fewer tiny pages, but an insert can then ripple into neighboring pages, so it's opt-in (`paginate(..., min_size=)`). Locality is the promise that matters most for static hosting.
 - **Records are packed separately from nodes.** This cut the cost of erasing one post by 18× (534 KB → 29 KB of repacked data).
 
-**Findings that point at v2 wire changes** (not applied, because the v1 format is frozen by the test vectors):
-1. **Archive entries are large.** About 170 bytes, two-thirds of it two 66-byte ids. Leaf size, not depth, dominates proof and update bytes (the table above). Two changes would bring entries to about 70 bytes and leaves and proofs about 2.5× smaller:
-   - omit `v` when it equals the entity id (unedited entities);
-   - store `op` as an owner-less 33-byte digest.
-2. **Selective sync pays one archive lookup per matched entity.** With 10% selectivity that touches most archive leaves; that's the bulk of the 279k cold-sync bytes. Carrying the current value digest in index values would let readers skip the archive lookup for additions. The cost is that full-view provenance evidence would then be index nodes rather than archive nodes.
-3. **Chunk sizes follow a geometric distribution** (p95 ≈ 4× median) at every level. That is inherent to key-only boundaries, which are what make updates local. Bounding leaf size would need boundaries that depend on position, which gives up history independence.
-4. **Mirror packs carry every index tree.** A mirror that only wants the archive downloads about 55% more bytes than per-file fetching, in exchange for about 30× fewer requests. A per-map node pack split would fix this if it matters.
+**Findings from the measurements, and what v2 did with them:**
+1. **Archive entries were large** (about 170 bytes, two-thirds of it two full ids), and leaf size dominated proof and update bytes. v2 stores digests only and omits defaults, so an entry is 42–60 bytes.
+2. **Selective sync paid one archive lookup per matched entity.** At 10% selectivity that touched most archive leaves. v2's entry-carrying core indexes remove those lookups (see the v2 table below).
+3. **Chunk sizes follow a geometric distribution** (p95 ≈ 4× median) at every level. This is inherent to key-only boundaries, which are what keep updates local. Bounding leaf size would require position-dependent boundaries and so give up history independence. Not changed.
+4. **Mirror packs carry every index tree.** In v2 those trees carry entries, so a mirror downloads about 85% more bytes than per-file fetching, in exchange for about 50× fewer requests. A per-map node-pack split would fix this if it matters.
+
+**After v2** (same benchmark; Q = 32):
+
+| | v1 | v2 |
+|---|---|---|
+| leaf bytes p50 / p95 (20k archive entries) | 6.1k / 26k | 3.4k / 15k |
+| archive lookup proof bytes | 29k | 21k |
+| selective cold: replies to me (100 of 1000) | 143 req / 279k | 107 req / 45k |
+| selective incremental: +1 reply | 9 req / 37k | 5 req / 3.9k |
+| selective incremental: +1 unrelated post | 5 req / 30k | 2 req / 1.1k |
+| mirror cold, no packs / packs | 1044 / 31 req, 394k / 616k | 1034 / 22 req, 271k / 503k |
+| hosted size, 1000 posts | 1.67 MB | 1.53 MB |
+
+The remaining selective cold-sync requests are almost all one object fetch per matching record. A record pack per selection would remove them, but a static host can't build selection-specific packs, so that is left to range reads or to hosts that serve packs on demand.
+
+**Core additions:**
+- **Own writes apply locally at once.** `Repo.fold()` runs after every local commit and every `pull`, so `create` returns an id the app can read back, link and render immediately. `build()` still does the publication work: roots, erasure, checkpoints and packs.
+- **Windowed selections.** `Selection(map, prefix, start)` restricts a selection to keys ≥ `start`. With `start = ckey(type, since)` on `time`, that is "their last N days". Packs are only used for unwindowed whole-map selections.
 
 **Still not implemented:**
 - HTTP range reads;

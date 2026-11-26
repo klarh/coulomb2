@@ -8,8 +8,8 @@ from .identity import VerifiedAuthority
 from .tree import SCHEMA
 
 CHECKPOINT_MAX = 256 * 1024
-RULE_MINE = "coulomb.mine@1"
-RULE_FULL = "coulomb.full@1"
+RULE_MINE = "coulomb.mine@2"  # @2: compact archive entries, entry-carrying core indexes
+RULE_FULL = "coulomb.full@2"
 SUPPORTED_RULES = {RULE_MINE, RULE_FULL}
 
 

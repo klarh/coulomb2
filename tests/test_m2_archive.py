@@ -9,6 +9,7 @@ from coulomb import layout, tree
 from coulomb.checkpoint import CheckpointError, verify_checkpoint
 from coulomb.codec import decode, encode
 from coulomb.fold import AcceptedOp, fold
+from coulomb.index import parse_entry
 from coulomb.ids import entity_key
 from coulomb.writer import check_commit
 
@@ -147,7 +148,8 @@ def test_create_edit_delete_archive(world):
     assert alice.get(p).entry["s"] == "del"
     # checkpoint archive proves the tombstone
     cp, _ = alice.store.latest_checkpoint(alice.iid)
-    assert tree.get(cp["roots"]["archive"], entity_key(p), alice.store.fetch_node)["s"] == "del"
+    wire = tree.get(cp["roots"]["archive"], entity_key(p), alice.store.fetch_node)
+    assert set(wire) == {"d", "op"} and parse_entry(p, wire)[0]["s"] == "del"
     assert cp["seq"] == 4
 
 
@@ -184,7 +186,8 @@ def test_erasure_on_host_and_commits_still_verify(world):
         check_commit((host / layout.commit(wid, seq)).read_bytes(), alice.authority)
     # a bare 404 is not a deletion: only the signed archive says so
     cp = decode((host / layout.view_head("mine")).read_bytes())
-    entry = tree.get(cp["roots"]["archive"], entity_key(p), lambda d: (host / layout.node(d)).read_bytes())
+    entry, _ = parse_entry(p, tree.get(cp["roots"]["archive"], entity_key(p),
+                                       lambda d: (host / layout.node(d)).read_bytes()))
     assert entry["s"] == "del"
 
 
@@ -214,3 +217,31 @@ def test_lagging_builder_coverage(world):
     r = alice.build()
     assert {w: s for w, s, _ in r.checkpoint["frontier"]}[lwid] == 2
     assert alice.get(p2).live
+
+
+def test_wire_entry_compact_and_canonical():
+    from coulomb.codec import encode as enc
+    from coulomb.index import EntryError, wire_entry
+
+    owner = bytes([1]) + bytes(32)
+    eid, v2, op = (owner + bytes([1]) + bytes([i]) * 32 for i in (1, 2, 3))
+    fresh = {"s": "live", "v": eid, "c": 5, "m": 5, "op": op}
+    edited = {"s": "live", "v": v2, "c": 5, "m": 9, "op": op}
+    dead = {"s": "del", "op": op, "d": 11}
+    for e in (fresh, edited, dead):
+        w = wire_entry(eid, e)
+        assert parse_entry(eid, w) == (e, None)
+        src = bytes([1]) + bytes([7]) * 32  # a checkpoint digest
+        assert parse_entry(eid, wire_entry(eid, e, src=src)) == (e, src)
+    assert set(wire_entry(eid, fresh)) == {"c", "op"} and len(enc(wire_entry(eid, fresh))) < 50
+    for bad in (
+        {"c": 5, "op": op[33:], "m": 5},  # m == c must be omitted
+        {"c": 5, "op": op[33:], "v": eid[33:]},  # v == entity must be omitted
+        {"c": 5, "op": op[33:], "m": 4},
+        {"c": 5, "d": 6, "op": op[33:]},
+        {"c": -1, "op": op[33:]},
+        {"c": 5, "op": op},  # full ObjectId instead of a digest
+        {"c": 5, "op": op[33:], "x": 1},
+    ):
+        with pytest.raises(EntryError):
+            parse_entry(eid, bad)

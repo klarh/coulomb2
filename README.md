@@ -6,7 +6,7 @@ indexes, and pagination** on top. Repositories are plain static files, so any
 static host (GitHub Pages, S3, a directory) is a complete deployment.
 
 Design: [`coulomb_design_v0_9.md`](coulomb_design_v0_9.md). Python is the
-reference implementation; `tests/vectors/v1.json` pins the wire format for
+reference implementation; `tests/vectors/v2.json` pins the wire format for
 other-language implementations.
 
 ```
@@ -33,7 +33,7 @@ uv venv && uv pip install -e '.[dev]'
 | `sync`, `transport`, `layout` | history catch-up, selective proof-carrying sync, verified `lookup`, `audit_source`; static layout; fetchers; dir / git / S3 targets |
 | `pack`, `hints` | commit/node/record packs + catalog for few-request transfers; unsigned push hints |
 | `derive`, `pages` | incremental view engine with query-shaped deps and early cutoff; stable pagination |
-| `repo`, `cli` | owner-side workflow: post/edit/delete, build+sign, publish, follow/sync |
+| `repo`, `cli` | owner-side workflow: post/edit/delete (applied locally at once), build+sign, publish, follow/sync |
 
 ## Building an app on it
 

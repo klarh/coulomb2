@@ -208,3 +208,21 @@ class S3Target:
 
 def file_digest(data: bytes) -> bytes:
     return hashlib.sha256(data).digest()
+
+
+def make_target(out: str | None, git: bool = False, push: bool = False, s3: str | None = None, prefix: str = ""):
+    """Publish target from CLI-style options: a directory, a git working tree
+    (commit, optionally push), or `s3="https://endpoint/bucket"` with
+    credentials in COULOMB_S3_ACCESS_KEY / COULOMB_S3_SECRET_KEY (/ _REGION)."""
+    import os
+
+    if s3:
+        endpoint, _, bucket = s3.rstrip("/").rpartition("/")
+        ak, sk = os.environ.get("COULOMB_S3_ACCESS_KEY"), os.environ.get("COULOMB_S3_SECRET_KEY")
+        if not (endpoint and bucket and ak and sk):
+            raise ValueError("s3 target: ENDPOINT/BUCKET with COULOMB_S3_ACCESS_KEY / COULOMB_S3_SECRET_KEY set")
+        return S3Target(endpoint, bucket, ak, sk, region=os.environ.get("COULOMB_S3_REGION", "us-east-1"),
+                        prefix=prefix)
+    if not out:
+        raise ValueError("give an output directory, or an s3 target")
+    return GitTarget(out, push=push) if git else DirTarget(out)

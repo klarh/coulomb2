@@ -265,7 +265,23 @@ class Repo:
         status = self.store.insert_commit(c, d)
         if status != "new":
             raise RepoError(f"local commit not appended: {status}")
+        self.fold()  # own writes are visible locally at once; build() publishes them
         return c
+
+    def fold(self) -> set:
+        """Fold accepted ops of this identity into local entity state and
+        indexes (cheap: only affected entities). Runs after every local commit
+        and pull; build() adds roots, erasure, checkpoints and packs."""
+        st = self.store
+        limits = {
+            w: accepted_limit(g, st.chain(self.iid, w), st.fork_seq(self.iid, w))
+            for w, g in self.authority.writers.items()
+        }
+        changed = st.advance(self.iid, limits)
+        if changed:
+            pending = set(st.get_meta("unbuilt", []))
+            st.set_meta("unbuilt", sorted(pending | changed))
+        return changed
 
     def create(self, record: dict, at: int | None = None) -> bytes:
         """Create an entity. Its stable ID is the record's content-addressed ID."""
@@ -294,6 +310,7 @@ class Repo:
         for wid in auth.writers:
             if wid != self.keys.get("wid"):
                 out[wid] = pull_writer(self.store, auth, wid, base, fetcher, catalog=catalog)
+        self.fold()
         return out
 
     # --- sources -------------------------------------------------------------------------------
@@ -312,10 +329,9 @@ class Repo:
         Signing is skipped when nothing a checkpoint attests has changed."""
         st = self.store
         auth = self.authority
-        limits = {
-            w: accepted_limit(g, st.chain(self.iid, w), st.fork_seq(self.iid, w)) for w, g in auth.writers.items()
-        }
-        changed = st.advance(self.iid, limits)
+        self.fold()
+        changed = set(st.get_meta("unbuilt", []))
+        st.set_meta("unbuilt", [])
         erased = self._erase()
         covered = st.covered(self.iid)
         frontier = {w: (covered.get(w, 0), st.chain(self.iid, w).get(covered.get(w, 0))) for w in auth.writers}

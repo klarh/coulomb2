@@ -6,10 +6,11 @@ from coulomb import layout, tree
 from coulomb.checkpoint import CheckpointError
 from coulomb.codec import decode, encode
 from coulomb.identity import verify_identity
+from coulomb.index import parse_entry
 from coulomb.ids import entity_key
 from coulomb.index import links_prefix
 from coulomb.store import Store
-from coulomb.sync import ALL, Selection, SyncError, follow, sync_source
+from coulomb.sync import ALL, Selection, SyncError, follow, sync_source, verify_import
 
 from .conftest import POST
 
@@ -64,6 +65,35 @@ def test_unrelated_change_fetches_little(abc):
     rep = alice.sync(world.fetcher)[bob.iid]
     assert not rep.added and not rep.deleted
     assert not any("/o/" in u for u in world.fetcher.log)
+    # links root unchanged and held entries are carried by it: no archive re-check
+    assert not any("/n/" in u for u in world.fetcher.log)
+
+
+def _archive_urls(world, who):
+    cp, _ = who.store.latest_checkpoint(who.iid)
+    return {layout.node(d) for d in tree.all_nodes(cp["roots"]["archive"], who.store.fetch_node)}
+
+
+def test_selective_sync_skips_archive_via_carried_entries(abc):
+    world, alice, bob, carol, post42, reply = abc
+    world.fetcher.log.clear()
+    alice.sync(world.fetcher)
+    archive = _archive_urls(world, bob)
+    assert not any(u.endswith(a) for u in world.fetcher.log for a in archive)
+    # an edit changes the carried value in the selected index: still no archive
+    bob.edit(reply, {"type": POST, "text": "edited", "links": [["reply", post42]]})
+    world.build_publish(bob, "bob")
+    world.fetcher.log.clear()
+    assert alice.sync(world.fetcher)[bob.iid].updated == [reply]
+    archive = _archive_urls(world, bob)
+    assert not any(u.endswith(a) for u in world.fetcher.log for a in archive)
+    # a deletion removes the key; the archive (tombstone) is consulted then
+    bob.delete(reply)
+    world.build_publish(bob, "bob")
+    world.fetcher.log.clear()
+    assert alice.sync(world.fetcher)[bob.iid].deleted == [reply]
+    archive = _archive_urls(world, bob)
+    assert any(u.endswith(a) for u in world.fetcher.log for a in archive)
 
 
 def test_example_b_delete_is_authenticated_tombstone(abc):
@@ -162,18 +192,20 @@ def test_example_d_full_view_carries_provenance(abc):
     host = world.hosts["alice"].root
     # a third party reads Alice's full view...
     fetch_alice = lambda d: (host / layout.node(d)).read_bytes()
-    entry = tree.get(full["roots"]["archive"], entity_key(reply), fetch_alice)
-    assert entry["s"] == "live" and "src" in entry
+    entry, src = parse_entry(reply, tree.get(full["roots"]["archive"], entity_key(reply), fetch_alice))
+    assert entry["s"] == "live" and src is not None
     # ...and verifies Bob's authorship from evidence Alice serves, against Bob's identity
     pre = host / layout.source_prefix(bob.iid)
     bob_auth = verify_identity((pre / layout.IDENTITY).read_bytes(), bob.iid)
     from coulomb.checkpoint import verify_checkpoint
 
     bob_cp, d = verify_checkpoint((pre / layout.view_head("mine")).read_bytes(), bob_auth, "mine")
-    assert d == entry["src"]
+    assert d == src
     fetch_src = lambda d: (pre / layout.node(d)).read_bytes()
-    bob_entry = tree.get(bob_cp["roots"]["archive"], entity_key(reply), fetch_src)
-    assert bob_entry["v"] == entry["v"]
-    assert (pre / layout.obj(entry["v"])).exists()
+    record = decode((pre / layout.obj(entry["v"])).read_bytes())
+    # the evidence is the index path Alice walked (replies-to-me), which carries
+    # the entry; the key is computed from the record, no contact with Bob needed
+    assert verify_import(bob_cp, reply, entry, record, fetch_src)
+    assert not verify_import(bob_cp, reply, {**entry, "m": entry["m"] + 1}, record, fetch_src)
     # Alice's mine view does not include Bob's post
     assert tree.get(r.checkpoint["roots"]["archive"], entity_key(reply), alice.store.fetch_node) is tree.MISSING
