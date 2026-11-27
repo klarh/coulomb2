@@ -28,17 +28,18 @@ from .identity import (
     make_writer_grant,
     verify_identity,
 )
-from .ids import object_id, owner_of
+from .ids import b32, object_id, owner_of
 from .hints import make_hint, send_hint
-from .index import IndexRule
-from .pages import paginate
+from .index import CORE_RULES, IndexRule
 from .pack import CATALOG, COMMIT_BLOCK, make_catalog, make_pack, pack_path
 from .store import Store
 from .sync import Selection, fetch_catalog, fetch_identity, follow, pull_writer, subscriptions, sync_source
-from .transport import Fetcher, Target, file_digest
+from .files import DirFiles
+from .transport import Fetcher, Target
 from .writer import accepted_limit, check_commit, make_commit, op_create, op_delete, op_edit
 
 RECORD_MAX = 256 * 1024
+CORE_RULE_NAMES = {r.name for r in CORE_RULES}
 NODE_RETAIN = 3  # checkpoints per view whose tree nodes stay hosted
 RECORD_CHUNK = 64  # target records per record pack
 
@@ -68,15 +69,20 @@ class Repo:
         self.clock = clock
         self.iid: bytes = keys["identity"]
         self._batch: list | None = None
+        self._auth: tuple[bytes, VerifiedAuthority] | None = None
 
     # --- construction ---------------------------------------------------------------
 
     @staticmethod
-    def _open_store(path, rules):
+    def _open_store(path, rules, owner):
+        """Device layout: files/ (content at published paths: a partial clone),
+        cache/ (device-private derived data), index.sqlite (rebuildable index)."""
         if path is None:
-            return Store(":memory:", rules)
-        Path(path).mkdir(parents=True, exist_ok=True)
-        return Store(str(Path(path) / "state.db"), rules)
+            return Store(":memory:", rules, owner=owner)
+        p = Path(path)
+        p.mkdir(parents=True, exist_ok=True)
+        return Store(str(p / "index.sqlite"), rules, files=DirFiles(p / "files"), cache=DirFiles(p / "cache"),
+                     owner=owner)
 
     @classmethod
     def new(cls, path, locations: list[str], *, recovery: int = 1, threshold: int = 1, label: str = "primary",
@@ -93,7 +99,7 @@ class Repo:
             iid, 0, 0, locations, {wid: make_writer_grant(writer.public, label, at)},
             {publisher.public: ["*"]}, None, at, controller,
         )
-        store = cls._open_store(path, rules)
+        store = cls._open_store(path, rules, iid)
         store.save_identity(verify_identity(make_envelope(g, None, auth), iid))
         keys = {"identity": iid, "controller": controller.seed, "writer": writer.seed, "wid": wid,
                 "publisher": publisher.seed}
@@ -104,13 +110,13 @@ class Repo:
     @classmethod
     def open(cls, path, rules: Iterable[IndexRule] = (), clock=now_ms) -> Repo:
         keys = decode((Path(path) / "keys.cbor").read_bytes())
-        return cls(path, cls._open_store(path, rules), keys, clock)
+        return cls(path, cls._open_store(path, rules, keys["identity"]), keys, clock)
 
     @classmethod
     def join(cls, path, iid: bytes, envelope, label: str = "device", rules=(), clock=now_ms) -> Repo:
         """A new device for an existing identity. It holds only a fresh writer key
         until the controller grants it (see `writer_request` / `grant_writer`)."""
-        store = cls._open_store(path, rules)
+        store = cls._open_store(path, rules, iid)
         store.save_identity(verify_identity(envelope, iid))
         keys = {"identity": iid, "controller": None, "writer": SigningKey.generate().seed, "wid": None,
                 "publisher": None, "label": label}
@@ -139,8 +145,11 @@ class Repo:
 
     @property
     def authority(self) -> VerifiedAuthority:
-        env = self.store.envelope(self.iid)
-        return verify_identity(env, self.iid)
+        """Our verified authority (cached per stored envelope revision)."""
+        seen = self.store.last_seen(self.iid)
+        if self._auth is None or self._auth[0] != seen:
+            self._auth = (seen, verify_identity(self.store.envelope(self.iid), self.iid))
+        return self._auth[1]
 
     @property
     def envelope_bytes(self) -> bytes:
@@ -180,7 +189,7 @@ class Repo:
         writers = dict(self.authority.writers)
         if end == "auto":
             seq = self.store.head_seq(self.iid, wid)
-            end = [seq, self.store.chain(self.iid, wid)[seq]] if seq else "none"
+            end = [seq, self.store.commit_digest(self.iid, wid, seq)] if seq else "none"
         writers[wid] = {**writers[wid], "end": end}
         self._publish_authority(writers=writers)
 
@@ -259,12 +268,14 @@ class Repo:
         if wid is None:
             raise RepoError("this device's writer has not been granted yet")
         seq = self.store.head_seq(self.iid, wid) + 1
-        prev = self.store.chain(self.iid, wid).get(seq - 1)
+        prev = self.store.commit_digest(self.iid, wid, seq - 1)
         c = make_commit(self.iid, wid, seq, prev, self.clock(), ops, self.writer_key)
         c, d = check_commit(c, self.authority)
-        status = self.store.insert_commit(c, d)
-        if status != "new":
-            raise RepoError(f"local commit not appended: {status}")
+        with self.store.tx():
+            status = self.store.insert_commit(c, d)
+            if status != "new":
+                raise RepoError(f"local commit not appended: {status}")
+            self.store.write_file(layout.writer_head(wid), encode(c))
         self.fold()  # own writes are visible locally at once; build() publishes them
         return c
 
@@ -273,15 +284,23 @@ class Repo:
         indexes (cheap: only affected entities). Runs after every local commit
         and pull; build() adds roots, erasure, checkpoints and packs."""
         st = self.store
-        limits = {
-            w: accepted_limit(g, st.chain(self.iid, w), st.fork_seq(self.iid, w))
-            for w, g in self.authority.writers.items()
-        }
-        changed = st.advance(self.iid, limits)
+        changed = st.advance(self.iid, self._limits())
         if changed:
             pending = set(st.get_meta("unbuilt", []))
             st.set_meta("unbuilt", sorted(pending | changed))
         return changed
+
+    def _limits(self) -> dict[bytes, int]:
+        """Accepted seq per writer. The common case (no revocation terminal, no
+        fork) is the chain head, which insert_commit keeps gap-free: O(1)."""
+        st, out = self.store, {}
+        for w, g in self.authority.writers.items():
+            fork = st.fork_seq(self.iid, w)
+            if g.get("end") is None and fork is None:
+                out[w] = st.head_seq(self.iid, w)
+            else:
+                out[w] = accepted_limit(g, st.chain(self.iid, w), fork)
+        return out
 
     def create(self, record: dict, at: int | None = None) -> bytes:
         """Create an entity. Its stable ID is the record's content-addressed ID."""
@@ -313,6 +332,144 @@ class Repo:
         self.fold()
         return out
 
+    # --- index recovery ---------------------------------------------------------------------
+
+    def rebuild_index(self) -> Store:
+        """Recreate the SQLite index from the files alone (O(local content)).
+
+        Own state is refolded from our signed commits and records; tree node
+        reference counts are recounted from the retained checkpoints; imported
+        state is re-verified from the source evidence we hold (their signed
+        heads, nodes and records under coulomb/src/<id>/), with no network.
+        Derived-view memos are not recovered (they are a cache): create
+        engines/apps again on the returned store."""
+        old = self.store
+        rules = [r for name, r in old.rules.items() if name not in CORE_RULE_NAMES]
+        files, cache = old.files, old.cache
+        try:  # targets fully caught up stay so (if the old index is readable at all)
+            top = old.q1("SELECT MAX(seq) FROM journal")[0] or 0
+            synced = [n for n, c in old.q("SELECT name, cursor FROM targets") if c >= top]
+        except Exception:  # noqa: BLE001 - a damaged index is the reason to rebuild
+            synced = []
+        old.db.close()
+        if old.path != ":memory:":
+            for suffix in ("", "-wal", "-shm"):
+                Path(old.path + suffix).unlink(missing_ok=True)
+        st = Store(old.path, rules, files=files, cache=cache, owner=self.iid)
+        self.store, self._auth = st, None
+        for path in list(cache.list("memo/")):
+            cache.delete(path)
+        with st.tx():
+            auth = verify_identity(files.get(layout.IDENTITY), self.iid)
+            st.save_identity(auth)
+            for wid in auth.writers:
+                seq = 1
+                while (data := files.get(layout.commit(wid, seq))) is not None:
+                    c, d = check_commit(data, auth)
+                    if st.insert_commit(c, d) != "new":
+                        break
+                    seq += 1
+            self._rebuild_checkpoints(auth)
+            cps = [st.latest_checkpoint(self.iid, v)[0] for v in ("mine", "full")]
+            signed = {}
+            for cp in filter(None, cps):
+                for w, sq, _d in cp["frontier"]:
+                    signed[w] = max(signed.get(w, 0), sq)
+            for v, w, sq in st.q("SELECT v, writer, MAX(seq) FROM ops WHERE owner=? AND v IS NOT NULL GROUP BY v",
+                                 self.iid):
+                data = files.get(layout.obj(v))
+                if data is not None:
+                    st.put_object(v, "record", data)
+                    for emb in decode(data).get("embeds") or []:
+                        if isinstance(emb, dict) and isinstance(emb.get("id"), bytes):
+                            blob = files.get(layout.obj(emb["id"]))
+                            if blob is not None:
+                                st.put_object(emb["id"], "blob", blob)
+                elif sq <= signed.get(w, 0):
+                    # we signed coverage of it, so it was held and since erased
+                    st.db.execute("INSERT OR IGNORE INTO objects VALUES(?,?,0)", (v, "record"))
+        self.fold()
+        reachable = self._recount_nodes()
+        keep = {layout.node(d) for d in reachable}
+        for path in list(files.list(layout.ROOT + "n/")):
+            if path not in keep:
+                st.delete_file(path)  # orphans from a crash between write and index
+        for m in sorted(st.rules):
+            st.build_root(m, own=True)
+        self._rebuild_packs()
+        st.db.execute("DELETE FROM new_nodes")
+        st.db.execute("DELETE FROM erase_queue")
+        st.db.execute("DELETE FROM records_dirty")
+        # imported state: re-verify from local evidence
+        local = LocalEvidence(st)
+        for iid, body in decode(cache.get("subs.cbor") or encode([])):
+            body = decode(body)
+            sels = [Selection.from_cbor(x) for x in body["selections"]]
+            follow(st, iid, body["locations"], sels)
+            local.bases[iid] = body["locations"]
+            sync_source(st, iid, local)
+        for m in sorted(st.rules):
+            st.build_root(m)
+        st.set_meta("unbuilt", [])
+        # files were identical, so the journal holds only real changes (orphan deletions)
+        for name in synced:
+            st.set_target_cursor(name, 0)
+        return st
+
+    def _rebuild_checkpoints(self, auth):
+        st = self.store
+        for view in ("mine", "full"):
+            seq, prev = 1, None
+            while (data := st.files.get(layout.view_checkpoint(view, seq))) is not None:
+                cp, d = verify_checkpoint(data, auth, view, prev)
+                st.save_checkpoint(cp, d)
+                prev, seq = (cp["seq"], d), seq + 1
+
+    def _recount_nodes(self) -> set[bytes]:
+        """Re-insert own nodes reachable from retained checkpoint roots, children
+        first, so reference counts come out exactly as incremental upkeep has them."""
+        st, done = self.store, set()
+
+        def visit(d):
+            if d in done:
+                return
+            data = st.files.get(st.node_path(d))
+            if data is None:
+                return
+            node = decode(data)
+            if node.get("l", 0) > 0:
+                for e in node["e"]:
+                    visit(e[1])
+            st.put_node(data)
+            done.add(d)
+
+        with st.tx():
+            for view in ("mine", "full"):
+                for cp in st.recent_checkpoints(self.iid, view, NODE_RETAIN):
+                    for r in cp["roots"].values():
+                        visit(r)
+                        st.pin_node(r)
+        return done
+
+    def _rebuild_packs(self):
+        from .pack import read_catalog
+
+        st = self.store
+        try:
+            catalog = read_catalog(st.files.get(CATALOG))
+        except ValueError:
+            catalog = []
+        with st.tx():
+            for e in catalog:
+                meta = {k: v for k, v in e.items() if k != "d"}
+                if st.files.exists(pack_path(e["d"])):
+                    st.db.execute("INSERT OR REPLACE INTO packs VALUES(?,?,?,?,?,?)",
+                                  (e["d"], encode(meta), encode([]), meta.get("kind"), meta.get("first"),
+                                   meta.get("last")))
+                    if "writer" in meta:
+                        k = "commitpack:" + meta["writer"].hex()
+                        st.set_meta(k, max(st.get_meta(k, 1), meta["to"] + 1))
+
     # --- sources -------------------------------------------------------------------------------
 
     def follow(self, iid: bytes, locations: list[str], selections: list[Selection]):
@@ -326,7 +483,11 @@ class Repo:
     def build(self, sign: bool = True) -> BuildResult:
         """Fold accepted ops into the archive, update indexes and trees, erase
         unreachable content, and (if this device is a publisher) sign checkpoints.
-        Signing is skipped when nothing a checkpoint attests has changed."""
+        Signing is skipped when nothing a checkpoint attests has changed.
+
+        Every step is incremental: roots fold only `tree_dirty` keys (touching
+        only the paths they change), erasure drains `erase_queue`, packs drain
+        `new_nodes` / `records_dirty`, and retention moves pins."""
         st = self.store
         auth = self.authority
         self.fold()
@@ -334,7 +495,7 @@ class Repo:
         st.set_meta("unbuilt", [])
         erased = self._erase()
         covered = st.covered(self.iid)
-        frontier = {w: (covered.get(w, 0), st.chain(self.iid, w).get(covered.get(w, 0))) for w in auth.writers}
+        frontier = {w: (covered.get(w, 0), st.commit_digest(self.iid, w, covered.get(w, 0))) for w in auth.writers}
         roots = {m: st.build_root(m, own=True) for m in sorted(st.rules)}
         res = BuildResult(changed, roots, erased=erased)
         if sign and self.keys.get("publisher"):
@@ -350,6 +511,8 @@ class Repo:
                 full_roots = {m: st.build_root(m) for m in sorted(st.rules)}
                 res.full_checkpoint = self._checkpoint("full", RULE_FULL, frontier, sources, full_roots)
             self._update_packs()
+        self.gc()  # O(garbage): nodes that just left the retention window
+        st.prune_changes()
         return res
 
     def _checkpoint(self, view, rule, frontier, sources, roots):
@@ -362,222 +525,191 @@ class Repo:
         cp = make_checkpoint(auth, view, (last["seq"] + 1) if last else 1, last_d, rule, frontier, sources, roots,
                              self.clock(), self._key("publisher"))
         cp, d = verify_checkpoint(cp, auth, view, (last["seq"], last_d) if last else None)
-        st.save_checkpoint(cp, d)
+        with st.tx():
+            st.save_checkpoint(cp, d)
+            st.write_file(layout.view_head(view), encode(cp))
+            # retention: nodes of the last NODE_RETAIN checkpoints stay (locally
+            # and on hosts) so readers mid-sync across a head change find them
+            for r in cp["roots"].values():
+                st.pin_node(r)
+            old = st.checkpoint_by_seq(self.iid, view, cp["seq"] - NODE_RETAIN)
+            if old is not None:
+                for r in old["roots"].values():
+                    st.unpin_node(r)
         return cp
 
     # --- packs and garbage collection ------------------------------------------------------
 
     def packs(self) -> list[tuple[bytes, dict, bytes, list]]:
-        return [(d, decode(m), data, decode(o)) for d, m, data, o in self.store.q("SELECT * FROM packs")]
+        st = self.store
+        return [(d, m, st.pack_data(d), st.pack_objects(d)) for d, m in st.packs()]
 
     def _add_pack(self, items, meta, objects) -> int:
         d, data = make_pack(items)
-        self.store.db.execute("INSERT OR REPLACE INTO packs VALUES(?,?,?,?)", (d, encode(meta), data, encode(objects)))
+        self.store.add_pack(d, data, meta, objects)
         return len(data)
 
-    def _view_nodes(self, cp) -> set:
+    def _update_packs(self):
+        """Maintain derived transfer packs, each step proportional to what changed:
+        * commit-range packs: aligned blocks of COMMIT_BLOCK per writer (never
+          change once full), resumed from the last packed block;
+        * mine-view node packs: a snapshot plus a chain of deltas of the nodes
+          created since (from `new_nodes`); a new snapshot (one full walk) only
+          when the deltas reach half its size, so its cost is amortized O(1);
+        * record packs: live records in content-defined runs over record ids
+          (`records_dirty`); only runs containing a changed record are rebuilt.
+        Nodes hold no plaintext, so erasure never forces a node pack rebuild."""
         st = self.store
+        with st.tx():
+            changed = False
+            for w in self.authority.writers:
+                head = st.head_seq(self.iid, w)
+                start = st.get_meta("commitpack:" + w.hex(), 1)
+                while start + COMMIT_BLOCK - 1 <= head:
+                    items = [("commit", st.commit_body(self.iid, w, s)) for s in range(start, start + COMMIT_BLOCK)]
+                    self._add_pack(items, {"writer": w, "from": start, "to": start + COMMIT_BLOCK - 1}, [])
+                    start += COMMIT_BLOCK
+                    st.set_meta("commitpack:" + w.hex(), start)
+                    changed = True
+            cp, _ = st.latest_checkpoint(self.iid, "mine")
+            if cp is not None:
+                changed |= self._update_record_packs(cp["seq"])
+                changed |= self._update_node_packs(cp)
+            if changed:
+                # O(#packs) metadata (≈ N/64 entries), no pack bytes read
+                catalog = [{**m, "d": d} for d, m in st.packs()]
+                st.write_file(CATALOG, make_catalog(catalog))
+
+    def _update_node_packs(self, cp) -> bool:
+        st = self.store
+        views = [(d, m) for d, m in st.packs(("snapshot", "delta")) if m.get("view") == "mine"]
+        latest = max((m["seq"] for _, m in views), default=None)
+        if latest == cp["seq"]:
+            return False
+        new = [d for (d,) in st.q("SELECT digest FROM new_nodes")]
+        st.db.execute("DELETE FROM new_nodes")
+        snapshot = next(((d, m) for d, m in views if m["kind"] == "snapshot"), None)
+        if snapshot is not None:
+            items = [("node", data) for data in (st.files.get(st.node_path(d)) for d in sorted(new)) if data]
+            d, data = make_pack(items)
+            chain = sum(m.get("size", 0) for _, m in views if m["kind"] == "delta") + len(data)
+            if chain <= snapshot[1].get("size", 0) // 2:
+                st.add_pack(d, data, {"view": "mine", "kind": "delta", "base": latest, "seq": cp["seq"],
+                                      "size": len(data)}, [])
+                return True
+        for d, _ in views:
+            st.delete_pack(d)
         nodes = set()
         for r in cp["roots"].values():
             nodes |= tree.all_nodes(r, st.fetch_node)
-        return nodes
+        d, data = make_pack([("node", st.fetch_node(n)) for n in sorted(nodes)])
+        st.add_pack(d, data, {"view": "mine", "kind": "snapshot", "base": None, "seq": cp["seq"],
+                              "size": len(data)}, [])
+        return True
 
-    def _update_packs(self):
-        """Maintain derived transfer packs:
-        * commit-range packs (aligned blocks per writer, never change once full);
-        * mine-view node packs: a snapshot plus a short chain of deltas. Nodes
-          hold no plaintext (archive entries are ids/timestamps, core index
-          values are null), so erasure never forces these to be rebuilt;
-        * mine-view record packs: live records in content-defined chunks over
-          record ids. A new or erased record changes only its own chunk; every
-          other chunk keeps its digest and is never re-uploaded."""
+    def _update_record_packs(self, seq) -> bool:
         st = self.store
-        with st.tx():
-            packs = self.packs()
-            have = {(m["writer"], m["from"]) for _, m, _, _ in packs if "writer" in m}
-            for w in self.authority.writers:
-                head = st.head_seq(self.iid, w)
-                for start in range(1, head - COMMIT_BLOCK + 2, COMMIT_BLOCK):
-                    if (w, start) not in have:
-                        items = [("commit", st.commit_body(self.iid, w, s)) for s in range(start, start + COMMIT_BLOCK)]
-                        self._add_pack(items, {"writer": w, "from": start, "to": start + COMMIT_BLOCK - 1}, [])
-            cp, _ = st.latest_checkpoint(self.iid, "mine")
-            if cp is None:
-                return
-            self._update_record_packs(packs, cp["seq"])
-            views = [(d, m, data) for d, m, data, _ in packs if m.get("view") == "mine" and m["kind"] != "records"]
-            latest = max((m["seq"] for _, m, _ in views), default=None)
-            if latest == cp["seq"]:
-                return
-            nodes = self._view_nodes(cp)
-            snapshot = next(((d, m, data) for d, m, data in views if m["kind"] == "snapshot"), None)
-            if snapshot:
-                try:
-                    base_nodes = self._view_nodes(st.checkpoint_by_seq(self.iid, "mine", latest))
-                    items = [("node", st.fetch_node(n)) for n in sorted(nodes - base_nodes)]
-                    d, data = make_pack(items)
-                    chain = sum(len(x[2]) for x in views if x[1]["kind"] == "delta") + len(data)
-                    if chain <= len(snapshot[2]) // 2:
-                        self._add_pack(items, {"view": "mine", "kind": "delta", "base": latest, "seq": cp["seq"]}, [])
-                        return
-                except tree.MissingNode:
-                    pass
-            # cut a new snapshot; old snapshot and deltas are dropped (and deleted
-            # from hosts on the next publish)
-            for d, *_ in views:
-                st.db.execute("DELETE FROM packs WHERE digest=?", (d,))
-            items = [("node", st.fetch_node(n)) for n in sorted(nodes)]
-            self._add_pack(items, {"view": "mine", "kind": "snapshot", "base": None, "seq": cp["seq"]}, [])
-
-    def _update_record_packs(self, packs, seq):
-        st = self.store
-        live = []
-        for (eid,) in st.q("SELECT id FROM entities WHERE owner=? AND src IS NULL", self.iid):
-            e = st.entity(eid)
-            if e and e.live and st.get_object(e.entry["v"]) is not None:
-                live.append(e.entry["v"])
-        live.sort()
-        chunks = paginate(live, RECORD_CHUNK)
-        old = {d: m for d, m, _, _ in packs if m.get("kind") == "records"}
-        keep = set()
-        for c in chunks:
-            d, _ = make_pack([("record", st.get_object(v)) for v in c])
-            keep.add(d)
-            if d not in old:
-                self._add_pack([("record", st.get_object(v)) for v in c],
-                               {"view": "mine", "kind": "records", "seq": seq, "first": c[0]}, c)
-        for d in set(old) - keep:
-            st.db.execute("DELETE FROM packs WHERE digest=?", (d,))
+        dirty = [v for (v,) in st.q("SELECT v FROM records_dirty")]
+        st.db.execute("DELETE FROM records_dirty")
+        if not dirty:
+            return False
+        own = "owner=? AND src IS NULL"
+        done = set()
+        for x in sorted(dirty):
+            r = st.q1(f"SELECT MAX(v) FROM entities WHERE {own} AND vb=1 AND v<?", self.iid, x)
+            lo = r[0] if r else None
+            r = st.q1(f"SELECT MIN(v) FROM entities WHERE {own} AND vb=1 AND v>=?", self.iid, x)
+            hi = r[0] if r else None
+            if (lo, hi) in done:
+                continue
+            done.add((lo, hi))
+            # old packs overlapping this run (runs merge/split as boundary records come and go)
+            for (d,) in st.q("SELECT digest FROM packs WHERE kind='records' AND last>? AND (? IS NULL OR first<=?)",
+                             lo or b"", hi, hi):
+                st.delete_pack(d)
+            sql = f"SELECT v FROM entities WHERE {own} AND v IS NOT NULL" + (" AND v>?" if lo else "") + \
+                (" AND v<=?" if hi else "") + " ORDER BY v"
+            args = [self.iid] + ([lo] if lo else []) + ([hi] if hi else [])
+            run = [(v, data) for (v,) in st.q(sql, *args) if (data := st.get_object(v)) is not None]
+            for i in range(0, len(run), 3 * RECORD_CHUNK):
+                part = run[i:i + 3 * RECORD_CHUNK]
+                self._add_pack([("record", data) for _, data in part],
+                               {"view": "mine", "kind": "records", "seq": seq, "first": part[0][0],
+                                "last": part[-1][0]}, [v for v, _ in part])
+        return True
 
     def gc(self) -> int:
-        """Drop local tree nodes not needed by recent checkpoints, current roots,
-        or retained source evidence. Returns the number of nodes removed."""
-        st = self.store
-        roots = []
-        for view in ("mine", "full"):
-            for cp in st.recent_checkpoints(self.iid, view, NODE_RETAIN):
-                roots.extend(cp["roots"].values())
-        roots += [decode(v) for k, v in st.q("SELECT k, v FROM meta WHERE k LIKE 'root:%'")]
-        keep = set()
-        for r in roots:
-            if st.has_node(r):
-                keep |= tree.all_nodes(r, st.fetch_node)
-        return st.gc_nodes(keep)
+        """Delete own tree nodes that no retained checkpoint, cached root, or
+        other node references (reference counts: O(garbage)). Deletions are
+        journaled, so the next publish removes them from hosts too."""
+        return self.store.collect_nodes()
 
     def _erase(self) -> list:
-        """Erase own payloads/blobs that covered ops introduced but that are no
-        longer reachable from any live entity (deleted or superseded)."""
+        """Erase own payloads/blobs that lost their last reference from current
+        state (deleted or superseded), draining `erase_queue`. Values of ops not
+        yet covered are kept until coverage reaches them."""
         st = self.store
-        reachable = set()
-        for (eid,) in st.q("SELECT id FROM entities WHERE owner=? AND src IS NULL", self.iid):
-            e = st.entity(eid)
-            if e and e.live:
-                reachable.add(e.entry["v"])
-                for emb in (e.record or {}).get("embeds") or []:
-                    reachable.add(emb["id"])
         covered = st.covered(self.iid)
         erased = []
         with st.tx():
-            for w, s in covered.items():
-                for (body,) in st.q("SELECT body FROM ops WHERE owner=? AND writer=? AND seq<=?", self.iid, w, s):
-                    op = decode(body)
-                    v = op.get("v")
-                    if v is None or v in reachable:
+            while True:
+                batch = [o for (o,) in st.q("SELECT oid FROM erase_queue LIMIT 512")]
+                if not batch:
+                    break
+                for oid in batch:
+                    st.db.execute("DELETE FROM erase_queue WHERE oid=?", (oid,))
+                    if owner_of(oid) != self.iid or st.referenced(oid) or st.get_object(oid) is None:
                         continue
-                    data = st.get_object(v)
-                    if data is None:
+                    pending = st.q("SELECT writer, seq FROM ops WHERE owner=? AND v=?", self.iid, oid)
+                    if any(seq > covered.get(w, 0) for w, seq in pending):
                         continue
-                    for emb in decode(data).get("embeds") or []:
-                        if emb["id"] not in reachable and st.get_object(emb["id"]) is not None:
-                            st.erase_object(emb["id"])
-                            erased.append(emb["id"])
-                    st.erase_object(v)
-                    erased.append(v)
+                    data = st.get_object(oid)
+                    if pending:  # a record: its embeds may now be unreferenced too
+                        for emb in decode(data).get("embeds") or []:
+                            if isinstance(emb, dict) and isinstance(emb.get("id"), bytes):
+                                st.db.execute("INSERT OR IGNORE INTO erase_queue VALUES(?)", (emb["id"],))
+                    st.erase_object(oid)
+                    erased.append(oid)
         return erased
 
     # --- publish ---------------------------------------------------------------------------------
 
-    def publication(self) -> tuple[dict[str, bytes], list[str]]:
-        """Files this device is responsible for on the shared location, and
-        paths to erase. Only paths this device owns are included."""
-        st = self.store
-        files: dict[str, bytes] = {}
-        erase: list[str] = []
-        if self.keys.get("controller"):
-            files[layout.IDENTITY] = self.envelope_bytes
-        wid = self.keys.get("wid")
-        if wid:
-            head = st.head_seq(self.iid, wid)
-            for seq in range(1, head + 1):
-                files[layout.commit(wid, seq)] = st.commit_body(self.iid, wid, seq)
-            if head:
-                files[layout.writer_head(wid)] = st.commit_body(self.iid, wid, head)
-            # objects introduced by this writer's ops (erased ones are removed)
-            for (body,) in st.q("SELECT body FROM ops WHERE owner=? AND writer=?", self.iid, wid):
-                v = decode(body).get("v")
-                if v is None:
-                    continue
-                data = st.get_object(v)
-                if data is None:
-                    erase.append(layout.obj(v))
-                    continue
-                files[layout.obj(v)] = data
-                for emb in decode(data).get("embeds") or []:
-                    b = st.get_object(emb["id"])
-                    if b is not None:
-                        files[layout.obj(emb["id"])] = b
-        if self.keys.get("publisher"):
-            # builder also erases anything it knows is erased (e.g. another device's post)
-            for (oid,) in st.q("SELECT id FROM objects WHERE data IS NULL"):
-                if owner_of(oid) == self.iid:
-                    erase.append(layout.obj(oid))
-            for view in ("mine", "full"):
-                recent = st.recent_checkpoints(self.iid, view, NODE_RETAIN)
-                if not recent:
-                    continue
-                # nodes of the last few checkpoints stay hosted so that readers in
-                # the middle of a sync across a head change still find them
-                for c in recent:
-                    for r in c["roots"].values():
-                        try:
-                            for n in tree.all_nodes(r, st.fetch_node):
-                                files[layout.node(n)] = st.fetch_node(n)
-                        except tree.MissingNode:
-                            pass  # older nodes already collected locally
-                cp = recent[0]
-                for (body,) in st.q("SELECT body FROM checkpoints WHERE owner=? AND view=?", self.iid, view):
-                    c = decode(body)
-                    files[layout.view_checkpoint(view, c["seq"])] = body
-                files[layout.view_head(view)] = encode(cp)
-                if view == "full":
-                    files.update(self._source_evidence(cp))
-            catalog = []
-            for d, meta, data, _ in self.packs():
-                files[pack_path(d)] = data
-                catalog.append({**meta, "d": d, "size": len(data)})
-            files[CATALOG] = make_catalog(catalog)
-        return files, sorted(set(erase) - set(files))
+    def publishable(self, path: str) -> bool:
+        """Which files this device may publish. Content-addressed or signed
+        immutable files are safe from anyone; mutable files only from the role
+        that produces them (a stale copy would otherwise roll a location back)."""
+        if not path.startswith(layout.ROOT):
+            return True  # rendered site files written on this device
+        if path == layout.IDENTITY:
+            return bool(self.keys.get("controller"))
+        if path.startswith(layout.ROOT + "w/"):
+            if path.endswith(layout.MUTABLE_SUFFIX):
+                wid = self.keys.get("wid")
+                return wid is not None and path == layout.writer_head(wid)
+            return True
+        if path.startswith(layout.ROOT + "o/"):
+            return True
+        if path.startswith(layout.ROOT + "src/") and self.keys.get("publisher"):
+            # evidence for sources we follow (a lookup's leftovers are not served)
+            return path.split("/", 3)[2] in {b32(s) for s in subscriptions(self.store)} or \
+                self.store.files.get(path) is None
+        return bool(self.keys.get("publisher"))  # views, nodes, packs, catalog
 
-    def _source_evidence(self, full_cp) -> dict[str, bytes]:
-        """Serve imported sources' evidence so `full` is verifiable by others:
-        source envelope, checkpoints, proof nodes, and imported payloads."""
+    def write_site(self, files: dict[str, bytes]):
+        """Replace the set of rendered site files with `files` (only changed
+        bytes are written; vanished paths are deleted). For apps that render
+        everything each time; incremental apps use `apply_outputs`."""
+        write_site(self.store, files)
+
+    def apply_outputs(self, changes: dict[str, bytes | None]):
+        """Apply incremental site changes {path: bytes | None (delete)}."""
         st = self.store
-        files = {}
-        for sid, view, _seq, d in full_cp["sources"]:
-            pre = layout.source_prefix(sid)
-            files[pre + layout.IDENTITY] = encode(st.envelope(sid))
-            for (cpd,) in st.q("SELECT DISTINCT src FROM entities WHERE owner=? AND src IS NOT NULL", sid):
-                cp = st.checkpoint_by_digest(cpd)
-                files[pre + layout.view_checkpoint(cp["view"], cp["seq"])] = encode(cp)
-            cp = st.checkpoint_by_digest(d)
-            files[pre + layout.view_head(view)] = encode(cp)
-            for (n,) in st.q("SELECT digest FROM source_nodes WHERE source=?", sid):
-                files[pre + layout.node(n)] = st.fetch_node(n)
-            for (eid,) in st.q("SELECT id FROM entities WHERE owner=? AND src IS NOT NULL", sid):
-                e = st.entity(eid)
-                if e.live and e.record is not None:
-                    files[pre + layout.obj(e.entry["v"])] = st.get_object(e.entry["v"])
-        return files
+        with st.tx():
+            for p, data in changes.items():
+                if data is None:
+                    st.delete_file(p)
+                else:
+                    st.write_file(p, data)
 
     def notify(self, endpoints: list[str], view: str = "mine") -> int:
         """Send push hints for the latest checkpoint. Returns how many were accepted."""
@@ -588,42 +720,74 @@ class Repo:
         return sum(send_hint(e, h) for e in endpoints)
 
     def publish(self, target: Target, extra: dict[str, bytes] | None = None) -> dict:
-        files, erase = self.publication()
-        if extra:
-            files.update(extra)
-        return publish_files(self.store, target, files, erase)
+        """Mirror this device's publishable files to `target`, replaying only the
+        paths changed since that target's cursor (a target seen for the first
+        time gets a full listing once)."""
+        if extra is not None:
+            self.write_site(extra)
+        return publish_journal(self.store, target, self.publishable)
 
 
-# derived protocol artifacts that are garbage-collected from hosts when they
-# leave the published set (old tree nodes past the retention window, old packs)
-GC_PREFIXES = (layout.ROOT + "n/", layout.ROOT + "p/")
+class LocalEvidence:
+    """A Fetcher that serves a source's locations from the evidence we hold
+    for it (coulomb/src/<id>/...): re-verification without network."""
+
+    def __init__(self, store: Store):
+        self.store = store
+        self.bases: dict[bytes, list[str]] = {}
+
+    def get(self, url: str, mutable: bool = False) -> bytes | None:
+        for iid, bases in self.bases.items():
+            for b in bases:
+                if url.startswith(b):
+                    return self.store.files.get(self.store.prefix(iid) + url[len(b):])
+        return None
 
 
-def publish_files(store: Store, target: Target, files: dict[str, bytes], erase: Iterable[str] = ()) -> dict:
-    """Manifest-based publication with strict no-op: write only paths whose
-    bytes changed since the last publish to this target; delete paths we
-    previously published that are gone. Staging order: immutable artifacts,
-    then mutable heads, then deletions (erasure after the new checkpoint)."""
-    old = {p: d for p, d in store.q("SELECT path, digest FROM published WHERE target=?", target.name)}
-    new = {p: file_digest(b) for p, b in files.items()}
-    order = sorted(files, key=lambda p: (layout.is_mutable(p), p == layout.view_head("mine"), p))
-    written = []
-    for p in order:
-        if old.get(p) != new[p]:
-            target.put(p, files[p])
-            written.append(p)
-            store.db.execute("INSERT OR REPLACE INTO published VALUES(?,?,?)", (target.name, p, new[p]))
-    deleted = []
-    # Protocol artifacts (commits, nodes, checkpoints, objects) are only removed
-    # by explicit erasure; vanished derived files (pages etc.) are removed.
-    vanished = {p for p in set(old) - set(files) if not p.startswith(layout.ROOT) or p.startswith(GC_PREFIXES)}
-    for p in sorted(vanished | set(erase)):
-        if old.get(p) == b"":
-            continue  # already erased
+def write_site(store: Store, files: dict[str, bytes]):
+    old = set(store.get_meta("site_paths", []))
+    with store.tx():
+        for p, data in files.items():
+            store.write_file(p, data)
+        for p in old - set(files):
+            store.delete_file(p)
+        store.set_meta("site_paths", sorted(files))
+
+
+def publish_files(store: Store, target: Target, files: dict[str, bytes]) -> dict:
+    """Render-everything apps: set the site files, then publish what of them changed."""
+    write_site(store, files)
+    return publish_journal(store, target, lambda p: not p.startswith(layout.ROOT))
+
+
+def publish_journal(store: Store, target: Target, publishable=lambda p: True) -> dict:
+    """Bring `target` up to date with the store's files: writes for paths that
+    exist, deletes for paths that are gone. Order: immutable content first,
+    then mutable heads (the `mine` head last), then deletions, so readers never
+    see a head before what it references, and erasure follows the new head."""
+    cursor = store.target_cursor(target.name)
+    if cursor is None:
+        paths = list(store.files.list())
+        top = store.q1("SELECT MAX(seq) FROM journal")[0] or 0
+    else:
+        paths, top = store.journal_since(cursor)
+    puts, dels = {}, []
+    for p in paths:
+        if not publishable(p):
+            continue
+        data = store.files.get(p)
+        if data is None:
+            dels.append(p)
+        else:
+            puts[p] = data
+    written = sorted(puts, key=lambda p: (layout.is_mutable(p), p == layout.view_head("mine"), p))
+    for p in written:
+        target.put(p, puts[p])
+    for p in sorted(dels):
         target.delete(p)
-        deleted.append(p)
-        store.db.execute("INSERT OR REPLACE INTO published VALUES(?,?,?)", (target.name, p, b""))
     finish = getattr(target, "finish", None)
     if finish is not None:
         finish()
-    return {"written": written, "deleted": deleted}
+    with store.tx():
+        store.set_target_cursor(target.name, top)
+    return {"written": written, "deleted": sorted(dels)}

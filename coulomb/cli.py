@@ -94,6 +94,12 @@ def cmd_gc(args):
     print(f"removed {_repo(args).gc()} unreferenced local tree nodes")
 
 
+def cmd_reindex(args):
+    st = _repo(args).rebuild_index()
+    n = st.q1("SELECT COUNT(*) FROM entities")[0]
+    print(f"rebuilt index.sqlite from files/: {n} entities")
+
+
 def cmd_lookup(args):
     repo = _repo(args)
     r = lookup(repo.store, parse_object(args.id), HttpFetcher(), args.url)
@@ -218,6 +224,7 @@ def main(argv=None):
     s.set_defaults(fn=cmd_publish)
 
     sub.add_parser("gc", help="drop unreferenced local tree nodes").set_defaults(fn=cmd_gc)
+    sub.add_parser("reindex", help="rebuild the SQLite index from the files (no network)").set_defaults(fn=cmd_reindex)
 
     s = sub.add_parser("lookup", help="verified lookup of one object in its owner's repository")
     s.add_argument("id")

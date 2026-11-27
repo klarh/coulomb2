@@ -204,8 +204,9 @@ def test_node_retention_and_gc(world):
     assert all(hosted(d) for d in retained)  # retention window fully hosted
     stale = [r for r in roots[:-3] if r not in retained]  # (identical nodes may be shared)
     assert stale and not any(hosted(r) for r in stale)  # older nodes collected
-    removed = bob.gc()
-    assert removed > 0
+    # build() already collected them locally (reference counts, O(garbage))
+    assert not any(bob.store.has_node(r) for r in stale)
+    assert bob.gc() == 0
     bob.create({"type": POST, "text": "after gc"})
     world.build_publish(bob, "bob")  # incremental build still works
     assert audit_source(bob.iid, [world.url("bob")], world.fetcher).ok

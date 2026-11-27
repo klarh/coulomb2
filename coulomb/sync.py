@@ -33,7 +33,8 @@ class SyncError(Exception):
 # --- identity / checkpoint ---------------------------------------------------------
 
 
-def fetch_identity(store: Store, iid: bytes, locations, fetcher: Fetcher) -> tuple[VerifiedAuthority, str]:
+def fetch_identity(store: Store, iid: bytes, locations, fetcher: Fetcher,
+                   keep_file: bool = True) -> tuple[VerifiedAuthority, str]:
     """Try locations in order; the first one serving an envelope that verifies
     against `iid` (and isn't a rollback) wins. Saves it; returns (auth, base)."""
     errors = []
@@ -51,7 +52,7 @@ def fetch_identity(store: Store, iid: bytes, locations, fetcher: Fetcher) -> tup
         except (FetchError, ValueError) as e:
             errors.append(f"{base}: {e}")
             continue
-        store.save_identity(auth)
+        store.save_identity(auth, keep_file=keep_file)
         return auth, base
     raise SyncError("no location served a valid identity: " + "; ".join(errors))
 
@@ -66,25 +67,32 @@ def fetch_checkpoint(store: Store, auth: VerifiedAuthority, base: str, fetcher: 
 
 
 class NodeFetcher:
-    """fetch(digest) for tree reads: local node store first, then the remote base.
-    Remote nodes are digest-checked before being stored, and remembered as
-    evidence for `source`."""
+    """fetch(digest) for tree reads of `source`'s trees: our copy first (under
+    that source's evidence prefix), then the remote base. Remote nodes are
+    digest-checked; they are kept as evidence for `source` (and so published
+    with our full view), or only in memory when source is None (lookups)."""
 
     def __init__(self, store: Store, base: str, fetcher: Fetcher, source: bytes | None):
         self.store, self.base, self.fetcher, self.source = store, base, fetcher, source
         self.remote = 0
+        self._mem: dict[bytes, bytes] = {}
 
     def __call__(self, d: bytes) -> bytes:
-        try:
-            data = self.store.fetch_node(d)
-        except tree.MissingNode:
-            data = self.fetcher.get(self.base + layout.node(d))
-            if data is None or tree.node_digest(data, d[0]) != d:
-                raise tree.MissingNode(d) from None
-            self.store.put_node(data)
-            self.remote += 1
         if self.source is not None:
-            self.store.db.execute("INSERT OR IGNORE INTO source_nodes VALUES(?,?)", (self.source, d))
+            try:
+                return self.store.fetch_node(d, self.source)
+            except tree.MissingNode:
+                pass
+        elif d in self._mem:
+            return self._mem[d]
+        data = self.fetcher.get(self.base + layout.node(d))
+        if data is None or tree.node_digest(data, d[0]) != d:
+            raise tree.MissingNode(d) from None
+        self.remote += 1
+        if self.source is not None:
+            self.store.put_node(data, self.source)
+        else:
+            self._mem[d] = data
         return data
 
 
@@ -242,19 +250,36 @@ def follow(store: Store, iid: bytes, locations: list[str], selections: list[Sele
             (iid, encode({"locations": list(locations), "selections": [s.to_cbor() for s in selections]})),
         )
         if old is not None and decode(old[0])["selections"] != [s.to_cbor() for s in selections]:
-            # selection changed: forget per-selection state so next sync recomputes it
-            store.db.execute("DELETE FROM sub_keys WHERE source=?", (iid,))
-            store.set_meta("sub_cp:" + iid.hex(), None)
+            # selection changed: forget per-selection state so the next sync
+            # recomputes it, and re-evaluate everything held under the old one
+            held = {e for (e,) in store.q("SELECT DISTINCT entity FROM sub_keys WHERE source=?", iid)}
+            store.set_meta("sub_retry:" + iid.hex(), sorted(held | set(store.get_meta("sub_retry:" + iid.hex(), []))))
+            _forget_selection_state(store, iid)
         store.log("config", "subs", iid)
+    _mirror_subs(store)
+
+
+def _mirror_subs(store: Store):
+    """Subscriptions are device configuration, not derived data: keep a copy
+    outside the index so a rebuilt index can re-import from local evidence."""
+    store.cache.put("subs.cbor", encode([[k, v] for k, v in store.q("SELECT id, body FROM subs ORDER BY id")]))
 
 
 def unfollow(store: Store, iid: bytes):
     with store.tx():
         store.db.execute("DELETE FROM subs WHERE id=?", (iid,))
-        store.db.execute("DELETE FROM sub_keys WHERE source=?", (iid,))
+        _forget_selection_state(store, iid)
+        store.set_meta("sub_retry:" + iid.hex(), None)
         for (eid,) in store.q("SELECT id FROM entities WHERE owner=? AND src IS NOT NULL", iid):
             _drop(store, eid)
         store.log("config", "subs", iid)
+    _mirror_subs(store)
+
+
+def _forget_selection_state(store: Store, iid: bytes):
+    store.db.execute("DELETE FROM sub_keys WHERE source=?", (iid,))
+    store.db.execute("DELETE FROM meta WHERE k LIKE ?", (f"sub_root:{iid.hex()}:%",))
+    store.set_meta("sub_cp:" + iid.hex(), None)
 
 
 def subscriptions(store: Store) -> dict[bytes, dict]:
@@ -269,7 +294,7 @@ def _drop(store: Store, eid: bytes):
     ent = store.entity(eid)
     store.set_entity(eid, None, None)
     if ent and ent.live:
-        store.db.execute("DELETE FROM objects WHERE id=?", (ent.entry["v"],))
+        store.forget_object(ent.entry["v"])
 
 
 def sync_source(store: Store, iid: bytes, fetcher: Fetcher, fetch_embeds: bool = False,
@@ -305,65 +330,37 @@ def sync_source(store: Store, iid: bytes, fetcher: Fetcher, fetch_embeds: bool =
                 seen_packs.add(e["d"])
             for kind, data in items:
                 if kind == "node":
-                    store.put_node(data)  # stored under its own digest: safe
+                    store.put_node(data, iid)  # stored under its own digest: safe
                 elif kind == "record" and len(data) <= RECORD_MAX:
                     records[object_id(iid, "record", data)] = data
         store.set_meta("packs_seen:" + iid.hex(), sorted(seen_packs))
 
     with store.tx():
         store.save_checkpoint(cp, cpd)
-        # 1. selected ranges: compare verified new range with what we held
-        affected: set[bytes] = set()
-        selected: set[bytes] = set()
+        # 1. selected ranges: apply the verified changes since the root our
+        #    sub_keys reflect (a diff that skips unchanged subtrees), or walk
+        #    the range in full the first time / if old nodes are gone
+        affected: set[bytes] = set(store.get_meta("sub_retry:" + iid.hex(), []))
         for i, sel in enumerate(sub["selections"]):
             if sel.map not in cp["roots"]:
                 raise SyncError(f"source has no index {sel.map!r}")
-            lo, hi = sel.range()
-            new = dict(tree.walk(cp["roots"][sel.map], nf, lo, hi))
-            old = {k: v for k, v in store.q("SELECT key, value FROM sub_keys WHERE source=? AND sel=?", iid, i)}
-            for k in old.keys() - new.keys():
-                store.db.execute("DELETE FROM sub_keys WHERE source=? AND sel=? AND key=?", (iid, i, k))
-                affected.add(entity_of_key(k))
-            for k, v in new.items():
-                ev = encode(v)
-                if old.get(k) != ev:
-                    store.db.execute("INSERT OR REPLACE INTO sub_keys VALUES(?,?,?,?)", (iid, i, k, ev))
-                    affected.add(entity_of_key(k))
-                selected.add(entity_of_key(k))
-        # selected entities we failed to import earlier are retried
-        affected |= {e for e in selected if store.entity(e) is None}
-        # entries carried in selected index values (core indexes carry them) are
-        # verified by the same checkpoint as the archive; conflicting ones fall
-        # back to the archive
-        carried: dict[bytes, dict] = {}
-        conflict: set[bytes] = set()
-        for i, _ in enumerate(sub["selections"]):
-            for k, v in store.q("SELECT key, value FROM sub_keys WHERE source=? AND sel=?", iid, i):
-                eid = entity_of_key(k)
-                try:
-                    entry, _ = parse_entry(eid, decode(v))
-                except (EntryError, ValueError):
-                    conflict.add(eid)
-                    continue
-                if carried.setdefault(eid, entry) != entry:
-                    conflict.add(eid)
-        for eid in conflict:
-            carried.pop(eid, None)
-        # 2. if the archive changed, held entities not covered by a carried entry
-        #    may have been edited/deleted without any change to selected keys
-        #    (any edit changes a carried value; tombstones are final)
+            affected |= _sync_selection(store, iid, i, sel, cp["roots"][sel.map], nf)
+        # 2. selections whose values don't carry entries (app indexes) can miss
+        #    edits that leave their keys alone: re-check their entities if the
+        #    archive changed. Core-index selections never need this.
         if prev_cp is None or prev_cp["roots"].get("archive") != cp["roots"]["archive"]:
-            for (e, entry) in store.q("SELECT id, entry FROM entities WHERE owner=? AND src IS NOT NULL", iid):
-                if decode(entry)["s"] != "del" and e not in carried:
-                    affected.add(e)
+            for i, sel in enumerate(sub["selections"]):
+                if sel.map not in CARRYING_MAPS:
+                    affected |= {e for (e,) in store.q(
+                        "SELECT DISTINCT entity FROM sub_keys WHERE source=? AND sel=?", iid, i)}
         # 3. verified archive entries + payloads for affected entities
-        for eid in affected:
+        for eid in sorted(affected):
             cur = store.entity(eid)
             if cur is not None and cur.src is None:
                 continue  # never overwrite own state with imported state
-            if eid in carried:
-                entry = carried[eid]
-            else:
+            selected = _selected(store, iid, eid)
+            entry = _carried(store, iid, eid, sub["selections"])
+            if entry is None:
                 raw = tree.get(cp["roots"]["archive"], entity_key(eid), nf)
                 try:
                     entry = raw if raw is tree.MISSING else parse_entry(eid, raw)[0]
@@ -373,11 +370,11 @@ def sync_source(store: Store, iid: bytes, fetcher: Fetcher, fetch_embeds: bool =
                 # authenticated tombstone: retract, purge bytes, keep the tombstone
                 if cur is None or cur.entry != entry:
                     if cur is not None and cur.live:
-                        store.db.execute("DELETE FROM objects WHERE id=?", (cur.entry["v"],))
+                        store.forget_object(cur.entry["v"])
                     store.set_entity(eid, entry, cpd)
                     report.deleted.append(eid)
                 continue
-            if eid not in selected:
+            if not selected:
                 if cur is not None:  # live (or absent) but no longer selected
                     _drop(store, eid)
                     report.dropped.append(eid)
@@ -401,11 +398,15 @@ def sync_source(store: Store, iid: bytes, fetcher: Fetcher, fetch_embeds: bool =
                             if blob is not None:
                                 store.put_object(bid, "blob", blob)
             if cur is not None and cur.live and cur.entry["v"] != entry["v"]:
-                store.db.execute("DELETE FROM objects WHERE id=?", (cur.entry["v"],))
+                store.forget_object(cur.entry["v"])
             (report.updated if cur is not None else report.added).append(eid)
             store.set_entity(eid, entry, cpd)
-        # incomplete imports leave the checkpoint unmarked so the next sync retries
+        # incomplete imports leave the checkpoint unmarked so the next sync retries them
+        store.set_meta("sub_retry:" + iid.hex(), sorted(report.unavailable))
         store.set_meta("sub_cp:" + iid.hex(), None if report.unavailable else cpd)
+        if not report.unavailable:
+            # the source head we import from is served with our full view (evidence)
+            store.write_file(store.prefix(iid) + layout.view_head(cp["view"]), encode(cp))
     report.nodes_fetched = nf.remote
     return report
 
@@ -429,6 +430,60 @@ def verify_import(cp: dict, eid: bytes, entry: dict, record: dict | None, fetch)
     return False
 
 
+CARRYING_MAPS = ("archive", "time", "links")  # core indexes: values are the entity's entry
+
+
+def _sync_selection(store: Store, iid: bytes, i: int, sel: Selection, root: bytes, nf) -> set[bytes]:
+    """Bring sub_keys for selection i up to `root`; returns affected entities."""
+    lo, hi = sel.range()
+    mk = f"sub_root:{iid.hex()}:{i}"
+    old_root = store.get_meta(mk)
+    if old_root == root:
+        return set()
+    changes = None
+    if old_root is not None:
+        try:
+            changes = {k: new for k, (_old, new) in tree.diff(old_root, root, nf, lo, hi).items()}
+        except tree.MissingNode:
+            changes = None  # old nodes collected at the source: fall back to a full walk
+    if changes is None:
+        new = dict(tree.walk(root, nf, lo, hi))
+        old = {k: v for k, v in store.q("SELECT key, value FROM sub_keys WHERE source=? AND sel=?", iid, i)}
+        changes = {k: tree.MISSING for k in old.keys() - new.keys()}
+        changes.update({k: v for k, v in new.items() if old.get(k) != encode(v)})
+    affected = set()
+    for k, v in changes.items():
+        eid = entity_of_key(k)
+        affected.add(eid)
+        if v is tree.MISSING:
+            store.db.execute("DELETE FROM sub_keys WHERE source=? AND sel=? AND key=?", (iid, i, k))
+        else:
+            store.db.execute("INSERT OR REPLACE INTO sub_keys VALUES(?,?,?,?,?)", (iid, i, k, encode(v), eid))
+    store.set_meta(mk, root)
+    return affected
+
+
+def _selected(store: Store, iid: bytes, eid: bytes) -> bool:
+    return store.q1("SELECT 1 FROM sub_keys WHERE source=? AND entity=? LIMIT 1", iid, eid) is not None
+
+
+def _carried(store: Store, iid: bytes, eid: bytes, selections) -> dict | None:
+    """The entity's entry as carried by selected core-index values, if they all
+    agree (the same checkpoint signs them and the archive); else None."""
+    found = None
+    for sel_i, v in store.q("SELECT sel, value FROM sub_keys WHERE source=? AND entity=?", iid, eid):
+        if selections[sel_i].map not in CARRYING_MAPS:
+            continue
+        try:
+            entry, _ = parse_entry(eid, decode(v))
+        except (EntryError, ValueError):
+            return None
+        if found is not None and found != entry:
+            return None
+        found = entry
+    return found
+
+
 # --- single-object lookup (lazy resolution of foreign references) ------------------------
 
 LIVE, DELETED, UNAVAILABLE, ABSENT, NOT_COVERED = "live", "deleted", "unavailable", "absent", "not_covered"
@@ -449,7 +504,7 @@ def lookup(store: Store, eid: bytes, fetcher: Fetcher, locations: list[str] | No
     infers deletion from a missing file: only the signed archive says so."""
     owner = split_oid(eid)[0]
     try:
-        auth, base = fetch_identity(store, owner, locations or [], fetcher)
+        auth, base = fetch_identity(store, owner, locations or [], fetcher, keep_file=False)
         cp, cpd = fetch_checkpoint(store, auth, base, fetcher)
     except (SyncError, ValueError, FetchError) as e:
         return Lookup(NOT_COVERED, reason=str(e))

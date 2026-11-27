@@ -19,6 +19,14 @@ def is_boundary(key: bytes, target: int) -> bool:
     return int.from_bytes(h[:8], "big") < (2**64) // target
 
 
+def mark_level(key: bytes) -> int:
+    """Leading zero bits of the key's boundary hash: is_boundary(key, 2**j)
+    iff mark_level(key) >= j. Stored with index keys so boundaries can be
+    ranged over directly (pages of any power-of-two target, O(pages))."""
+    h = int.from_bytes(hashlib.sha256(b"coulomb/v1\x00page-boundary\x00" + key).digest()[:8], "big")
+    return 64 - h.bit_length()
+
+
 def paginate(keys: list[bytes], target: int = 20, min_size: int | None = None,
              max_size: int | None = None) -> list[list[bytes]]:
     """Split sorted keys into content-defined pages (~target items each).

@@ -203,7 +203,7 @@ def test_lagging_builder_coverage(world):
     laptop.create({"type": POST, "text": "one"})
     world.publish(laptop, "alice")
     p2 = laptop.create({"type": POST, "text": "two"})
-    files, _ = laptop.publication()
+    files = {p: laptop.store.files.get(p) for p in laptop.store.files.list() if laptop.publishable(p)}
     # simulate a partial upload: commit 2 is visible but its payload isn't
     for path, data in files.items():
         if path != layout.obj(p2):

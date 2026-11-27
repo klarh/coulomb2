@@ -6,8 +6,15 @@ touches:
   * a post card (`card`) depends on the post, its author's profile, and the
     "replies/likes/reposts of this post" ranges -- a like arriving from a
     followed account re-renders that card and the pages that embed it;
-  * list pages (profile feed, tag pages) are content-defined, so a new or
-    backdated post rewrites only the page it lands on (plus navigation);
+  * list pages (profile feed, tag pages) are content-defined: a page starts
+    at each key whose boundary hash has log2(PAGE_TARGET) leading zero bits.
+    The page list is a range over boundary keys only (`marks=`), so it costs
+    O(pages) and is not even revisited when a non-boundary post arrives;
+  * the site manifest is partitioned (one sub-manifest per feed page, listing
+    that page and its posts' pages; one per tag), so a new post re-lists one
+    partition, never every post;
+  * distinct tags are found by seeking (one limit-1 read per tag), and each
+    tag's count is its own memo;
   * nothing outside a page's own bounds can invalidate it.
 
 Published site (all links relative, so it works under any path prefix):
@@ -27,15 +34,15 @@ from datetime import datetime, timezone
 
 from coulomb import layout
 from coulomb.derive import Ctx, Engine
-from coulomb.ids import b32, entity_of_key, identity_text, object_text, owner_of, prefix_range
+from coulomb.ids import b32, entity_of_key, identity_text, object_text, owner_of, prefix_range, unckey
 from coulomb.index import links_prefix, time_prefix
-from coulomb.pages import page_bounds, paginate
+from coulomb.pages import page_name
 from coulomb.store import Store
 
-from .schema import FOLLOW, POST, PROFILE, REPOST, first_oid, link_targets
+from .schema import FOLLOW, POST, PROFILE, REPOST, first_oid
 from .text import esc, identicon, render_text
 
-PAGE_TARGET = 20
+PAGE_TARGET = 16  # power of two: pages are runs between keys with mark_level >= log2(target)
 ATOM_ENTRIES = 20
 THREAD_DEPTH = 12
 
@@ -111,13 +118,17 @@ def _sources(spec) -> list[tuple[str, bytes]]:
     raise ValueError(f"unknown list {spec!r}")
 
 
-def _list_range(ctx: Ctx, spec, me: bytes, lo: bytes | None = None, hi: bytes | None = None):
-    """[(suffix_key, entity)] for my items in [lo, hi) of the list, oldest first."""
+def _list_range(ctx: Ctx, spec, me: bytes, lo: bytes | None = None, hi: bytes | None = None,
+                limit: int | None = None, only: str | None = None):
+    """[(suffix_key, entity)] for my items in [lo, hi) of the list, oldest first
+    (with a limit: at least the first `limit` per source)."""
     out = []
     for map_, prefix in _sources(spec):
+        if only is not None and prefix != time_prefix(only):
+            continue
         plo, phi = prefix_range(prefix)
         rows = ctx.range(map_, prefix + lo if lo is not None else plo, prefix + hi if hi is not None else phi,
-                         owner=me)
+                         owner=me, limit=limit)
         out += [(k[len(prefix):], entity_of_key(k)) for k, _ in rows]
     return sorted(out)
 
@@ -243,34 +254,71 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
 
     # --- paged lists --------------------------------------------------------------------
 
+    marks = page_target.bit_length() - 1
+    if 1 << marks != page_target:
+        raise ValueError("page_target must be a power of two")
+
     @eng.rule("microblog.pages@1")
     def pages(ctx: Ctx, spec):
-        """[[name, lo, hi]] oldest first; boundaries are content-defined over
-        the list's keys, so historical pages keep their names and contents."""
-        keys = [k for k, _ in _list_range(ctx, spec, me)]
-        return [[n, a, b] for n, a, b in page_bounds(paginate(keys, page_target))]
+        """[[name, start]] oldest first. A page starts at each boundary key
+        (and the first page at the list's start), so historical pages keep
+        their names and contents. Reads only boundary keys: O(pages)."""
+        starts = []
+        for map_, prefix in _sources(spec):
+            rows = ctx.range(map_, *prefix_range(prefix), owner=me, marks=marks)
+            starts += [k[len(prefix):] for k, _ in rows]
+        starts.sort()
+        first = starts[0] if starts else None
+        if not starts or _list_range(ctx, spec, me, None, first, limit=1):
+            starts.insert(0, b"")  # items before the first boundary (or no boundary yet)
+        if starts == [b""] and not _list_range(ctx, spec, me, limit=1):
+            return []
+        return [[page_name(lo), lo] for lo in starts]
+
+    def _seek(ctx: Ctx, spec, lo: bytes, hi: bytes | None, reverse: bool):
+        """Nearest boundary suffix in [lo, hi) of the list (lowest, or highest if reverse)."""
+        best = None
+        for map_, prefix in _sources(spec):
+            rows = ctx.range(map_, prefix + lo, prefix + hi if hi is not None else prefix_range(prefix)[1],
+                             owner=me, marks=marks, limit=1, reverse=reverse)
+            if rows:
+                k = rows[0][0][len(prefix):]
+                if best is None or (k > best if reverse else k < best):
+                    best = k
+        return best
+
+    def _nonempty(ctx: Ctx, spec, lo: bytes, hi: bytes | None) -> bool:
+        return bool(_list_range(ctx, spec, me, lo, hi, limit=1))
 
     @eng.rule("microblog.bounds@1")
     def bounds(ctx: Ctx, key):
-        """One page's [lo, hi, older, newer]; changes only when that page's own
-        extent or neighbors change, cutting off every other page."""
-        spec, name = key
-        ps = ctx.get("microblog.pages@1", spec)
-        for i, (n, lo, hi) in enumerate(ps):
-            if n == name:
-                return [lo, hi, ps[i - 1][0] if i else None, ps[i + 1][0] if i + 1 < len(ps) else None]
-        return None
+        """[lo, hi, older, newer] for the page starting at `lo` (b"" is the
+        first page; older/newer are page starts or None). Found by seeking to
+        the neighboring boundaries, so the dependencies are just the gaps
+        around this page: a new boundary key changes the bounds of the two
+        pages it falls between and nothing else. None if no such page."""
+        spec, lo = key
+        if lo and _seek(ctx, spec, lo, lo + b"\x00", False) is None:
+            return None  # no longer a boundary
+        hi = _seek(ctx, spec, lo + b"\x00" if lo else b"", None, False)
+        if not lo:
+            if hi == b"" or not _nonempty(ctx, spec, b"", hi):
+                return None  # the list is empty or starts at a boundary
+            return [lo, hi, None, hi]
+        prev = _seek(ctx, spec, b"", lo, True)
+        older = prev if prev is not None else (b"" if _nonempty(ctx, spec, b"", lo) else None)
+        return [lo, hi, older, hi]
 
-    def list_body(ctx: Ctx, spec, name: str, depth: int) -> str:
-        b = ctx.get("microblog.bounds@1", [spec, name])
+    def list_body(ctx: Ctx, spec, start: bytes, depth: int) -> str:
+        b = ctx.get("microblog.bounds@1", [spec, start])
         if b is None:
             return "<p class=gone>Nothing here yet.</p>"
         lo, hi, older, newer = b
         rows = reversed(_list_range(ctx, spec, me, lo, hi))
         items = [ctx.get("microblog.card@1", [eid, depth, False]) for _, eid in rows]
         rel = _rel(depth)
-        newer_a = _a(rel + _list_path(spec, newer), "← newer") if newer else ""
-        older_a = _a(rel + _list_path(spec, older), "older →") if older else ""
+        newer_a = _a(rel + _list_path(spec, page_name(newer)), "← newer") if newer is not None else ""
+        older_a = _a(rel + _list_path(spec, page_name(older)), "older →") if older is not None else ""
         nav = f"<nav class=pager><span>{newer_a}</span><span>{older_a}</span></nav>"
         return "".join(items) + nav
 
@@ -284,17 +332,18 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
 
     @eng.rule("microblog.page@1")
     def list_page(ctx: Ctx, key):
-        spec, name = key
+        spec, start = key
         depth = 2 if spec[0] == "tag" else 1
-        return list_chrome(ctx, spec, list_body(ctx, spec, name, depth), depth)
+        return list_chrome(ctx, spec, list_body(ctx, spec, start, depth), depth)
 
     @eng.rule("microblog.list-head@1")
     def list_head(ctx: Ctx, spec):
         """Newest page of a list at a fixed path (index.html, tag/<slug>.html)."""
-        ps = ctx.get("microblog.pages@1", spec)
         depth = 1 if spec[0] == "tag" else 0
-        body = list_body(ctx, spec, ps[-1][0], depth) if ps else "<p class=gone>No posts yet.</p>"
-        return list_chrome(ctx, spec, body, depth)
+        newest = _seek(ctx, spec, b"", None, True)  # the last boundary, if any
+        if newest is None and not _nonempty(ctx, spec, b"", None):
+            return list_chrome(ctx, spec, "<p class=gone>No posts yet.</p>", depth)
+        return list_chrome(ctx, spec, list_body(ctx, spec, newest or b"", depth), depth)
 
     # --- post pages ---------------------------------------------------------------------
 
@@ -326,13 +375,24 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
 
     @eng.rule("microblog.tags@1")
     def tags(ctx: Ctx, _):
-        counts: dict[str, int] = {}
-        for k, _v in ctx.range("links", *prefix_range(links_prefix("tag")), owner=me):
-            e = ctx.entity(entity_of_key(k))
-            for t in link_targets(e.record if e else None, "tag"):
-                if isinstance(t, str) and k.startswith(links_prefix("tag", t)):
-                    counts[t] = counts.get(t, 0) + 1
-        return dict(sorted(counts.items()))
+        """{tag: count} of my tags. Distinct tags by seeking: one limit-1 read
+        per tag, each depending only on the gap before that tag's first key,
+        so posting with an existing tag re-reads nothing here but its count."""
+        out: dict[str, int] = {}
+        lo, hi = prefix_range(links_prefix("tag"))
+        while True:
+            rows = ctx.range("links", lo, hi, owner=me, limit=1)
+            if not rows:
+                break
+            t = unckey(rows[0][0])[1]
+            if isinstance(t, str):
+                out[t] = ctx.get("microblog.tag-count@1", t)
+            lo = prefix_range(links_prefix("tag", t))[1]
+        return out
+
+    @eng.rule("microblog.tag-count@1")
+    def tag_count(ctx: Ctx, t: str):
+        return ctx.count("links", *prefix_range(links_prefix("tag", t)), owner=me)
 
     @eng.rule("microblog.tags-page@1")
     def tags_page(ctx: Ctx, _):
@@ -372,20 +432,31 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
 
     @eng.rule("microblog.site@1")
     def site(ctx: Ctx, _):
+        """Root manifest: fixed files plus one sub-manifest per feed page and per tag."""
         files = {"index.html": ["microblog.list-head@1", ["feed"]], "tags.html": ["microblog.tags-page@1", None],
                  "feed.xml": ["microblog.atom@1", None], "style.css": ["microblog.static@1", "style.css"],
                  ".nojekyll": ["microblog.static@1", ".nojekyll"]}
-        for n, _lo, _hi in ctx.get("microblog.pages@1", ["feed"]):
-            files[_list_path(["feed"], n)] = ["microblog.page@1", [["feed"], n]]
-        for k, _ in ctx.range("time", *prefix_range(time_prefix(POST)), owner=me):
-            eid = entity_of_key(k)
-            files[post_path(eid)] = ["microblog.post@1", eid]
-        for t in ctx.get("microblog.tags@1"):
-            spec = ["tag", t]
-            files[f"tag/{tag_slug(t)}.html"] = ["microblog.list-head@1", spec]
-            for n, _lo, _hi in ctx.get("microblog.pages@1", spec):
-                files[_list_path(spec, n)] = ["microblog.page@1", [spec, n]]
-        return files
+        subs = [["microblog.feed-files@1", start] for _n, start in ctx.get("microblog.pages@1", ["feed"])]
+        subs += [["microblog.tag-files@1", t] for t in ctx.get("microblog.tags@1")]
+        return {"files": files, "subs": subs}
+
+    @eng.rule("microblog.feed-files@1")
+    def feed_files(ctx: Ctx, start: bytes):
+        """One feed page and the post pages of the posts on it."""
+        files = {_list_path(["feed"], page_name(start)): ["microblog.page@1", [["feed"], start]]}
+        b = ctx.get("microblog.bounds@1", [["feed"], start])
+        if b is not None:
+            for _, eid in _list_range(ctx, ["feed"], me, b[0], b[1], only=POST):
+                files[post_path(eid)] = ["microblog.post@1", eid]
+        return {"files": files}
+
+    @eng.rule("microblog.tag-files@1")
+    def tag_files(ctx: Ctx, t: str):
+        spec = ["tag", t]
+        files = {f"tag/{tag_slug(t)}.html": ["microblog.list-head@1", spec]}
+        for n, start in ctx.get("microblog.pages@1", spec):
+            files[_list_path(spec, n)] = ["microblog.page@1", [spec, start]]
+        return {"files": files}
 
     # --- private, local-only views (never published) ------------------------------------
 

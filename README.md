@@ -29,10 +29,10 @@ uv venv && uv pip install -e '.[dev]'
 | `codec`, `crypto`, `ids` | strict canonical CBOR, tagged hashing/signing, IDs, `ckey` ordered tuple keys |
 | `identity`, `writer`, `fold` | envelopes, recovery, commits, revocation/forks, the create/edit/delete fold |
 | `tree`, `checkpoint` | content-defined authenticated maps (range proofs = visited nodes), signed checkpoints |
-| `store`, `index` | local verified state (SQLite); index rules → maintained indexes with retractions |
+| `files`, `store`, `index` | content as files at their published paths (a partial clone); SQLite as a rebuildable index; index rules → maintained indexes with retractions |
 | `sync`, `transport`, `layout` | history catch-up, selective proof-carrying sync, verified `lookup`, `audit_source`; static layout; fetchers; dir / git / S3 targets |
 | `pack`, `hints` | commit/node/record packs + catalog for few-request transfers; unsigned push hints |
-| `derive`, `pages` | incremental view engine with query-shaped deps and early cutoff; stable pagination |
+| `derive`, `pages` | incremental view engine: push-marked deps, early cutoff, partitioned output manifests, rule revisions; boundary-key pagination |
 | `repo`, `cli` | owner-side workflow: post/edit/delete (applied locally at once), build+sign, publish, follow/sync |
 
 ## Building an app on it
@@ -121,6 +121,9 @@ the public API: `mb -C me init --name … --location …`, then `post`, `follow`
 ## Status
 
 Milestones M0–M5 of the design are implemented and tested (`tests/test_m*.py`).
-`python -m bench.m5` reproduces the M5 measurements. Appendix C of the design
+`python -m bench.m5` reproduces the M5 measurements; `python -m bench.scaling`
+shows that per-post cost stays flat as an account grows. A device directory is
+`files/` (the content, laid out like a published location), `cache/`, and
+`index.sqlite`, which `Repo.rebuild_index()` can recreate from the files. Appendix C of the design
 doc has implementation notes, measured results, and the wire-format changes
 the measurements suggest for a v2.

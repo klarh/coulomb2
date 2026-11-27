@@ -52,6 +52,8 @@ only what a change touches:
 - A new or backdated post rewrites its own page and its feed page, plus navigation.
 - An unrelated sync writes nothing.
 
+No step touches the whole site. Feed pages start at "boundary" posts (content-defined), and the page list ranges over boundary keys only. The site manifest is split into one partition per feed page (that page plus its posts' pages) and one per tag. Tags are found by seeking. `App.publish` renders only what changed (`engine.sync_outputs`) and publishes only journaled changes. Adding a post costs about the same at 4,000 posts as at 200 (`python -m bench.scaling`).
+
 All links are relative, so the site works under any path prefix, e.g. GitHub
 Pages project sites. Pages carry a CSP meta tag (no scripts at all), and post
 text is rendered from escaped text only. Only `http(s)` URLs become links.

@@ -234,12 +234,21 @@ class App:
         return self.repo.build()
 
     def site_files(self) -> dict[str, bytes]:
+        """Every rendered file (O(site); for inspection -- publishing is incremental)."""
         return self.engine.outputs("microblog.site@1")
 
+    def render(self) -> dict[str, bytes | None]:
+        """Bring the rendered site in the device's files up to date; returns
+        what changed. Only pages whose inputs changed are re-rendered."""
+        changes = self.engine.sync_outputs("microblog.site@1")
+        self.repo.apply_outputs(changes)
+        return changes
+
     def publish(self, target) -> dict:
-        """Publish protocol files and the rendered site in one manifest-based
-        pass: unchanged files are not rewritten, vanished pages are deleted."""
-        return self.repo.publish(target, extra=self.site_files())
+        """Render what changed, then mirror changed files (protocol and site)
+        to the target: work is proportional to the change, not the site."""
+        self.render()
+        return self.repo.publish(target)
 
     def local_view(self, n: int = 100) -> dict[str, bytes]:
         """Private home timeline as static HTML (never published)."""

@@ -742,30 +742,30 @@ Start with the smallest verifiable `mine` checkpoint, the three core maps, one f
 
 M0–M5 are implemented in `coulomb/` and tested in `tests/test_m{0..5}_*.py`; `bench/m5.py` reproduces the measurements below. `examples/mini_site.py` and the `microblog/` app are downstream apps built only from the public primitives. Decisions and simplifications made while implementing:
 
-**Store.** All local state, *including objects and tree nodes*, lives in one SQLite file. This gives local atomicity for free (invariant 11): a sync that fails part-way leaves nothing behind. `PRAGMA secure_delete` overwrites erased payload pages. An erased object keeps its row with `data = NULL`, so "seen and erased" is distinct from "never seen". Builder coverage relies on this distinction.
+**Store.** Content is plain files; SQLite is only an index (see C.F below). A device directory holds `files/` (laid out exactly like a published location: a partial clone), `cache/` (device-private derived data) and `index.sqlite`. An erased object keeps its index row with `held = 0` and loses its file, so "seen and erased" is distinct from "never seen". Builder coverage relies on this distinction.
 
 **Who publishes what** on a shared location:
 - The controller device writes `identity.cbor`.
 - Every device writes its own writer paths, plus the objects its own ops introduced that are still reachable.
 - The publisher writes views, nodes and source evidence, and deletes every own object it knows to be erased, including payloads another device introduced.
 
-Commits, checkpoints and objects are never deleted just because they left the current file set; only explicit erasure removes objects. Tree nodes and packs are derived: nodes reachable from the last `NODE_RETAIN = 3` checkpoints of each view stay hosted (so readers mid-sync across a head change still find them) and older ones are garbage-collected from hosts on publish; `Repo.gc()` does the same locally while keeping source evidence. Derived app files (HTML) are deleted when they vanish.
+Commits, checkpoints and objects are never deleted just because they left the current file set; only explicit erasure removes objects. Tree nodes and packs are derived: nodes reachable from the last `NODE_RETAIN = 3` checkpoints of each view stay hosted (so readers mid-sync across a head change still find them). Own nodes are reference-counted (parents + pins from cached and retained roots); `build()` collects the ones that reach zero, in O(garbage), and the deletions reach hosts through the publish journal. Derived app files (HTML) are deleted when they vanish. `Repo.publishable(path)` decides which device may publish which path: immutable content from anyone, a mutable head only from its producer.
 
 **Coverage cap.** `Store.advance` folds toward each writer's accepted limit. When an entity's resulting current value is not held locally, it lowers that writer's coverage below the op that set it, and repeats. A checkpoint therefore never covers a commit whose content the builder couldn't index (Appendix A.10). History catch-up retries missing payloads of uncovered ops on every pull.
 
-**Sync range reads.** `sync_source` re-walks each selected range in full against the new root, through a node fetcher that consults the local store first. Network cost is proportional to changed nodes. Local CPU is proportional to the range size. This is simpler than the two-tree digest-skipping diff and keeps full verification of every key in the range. Per-selection results are stored (`sub_keys`), so changing a selection or recovering from a partial import needs no old tree.
+**Sync range reads.** `sync_source` applies `tree.diff(old_root, new_root)` to each selected range: both trees are expanded level by level and node pairs present on both sides are skipped (with content-defined chunking a shared node means identical entries). Network and CPU are proportional to changed nodes. The first sync of a selection, or one whose old nodes are gone, walks the range in full. Per-selection results are stored (`sub_keys`), so changing a selection or recovering from a partial import needs no old tree.
 
 **Imported entity lifecycle:**
 - A held entity that leaves the selected ranges is looked up in the source archive. A tombstone is kept (a tiny, terminal entry; bytes purged). A live entry is dropped.
-- If the source archive root changed, all held non-tombstoned entities are re-checked, which catches edits that don't touch index keys.
+- Core-index values carry the entity's entry, so any edit changes a selected key's value and shows up in the diff. Only selections over app indexes (whose values don't carry entries) re-check their entities when the source archive root changes.
 - An import that is missing payload bytes reports `unavailable` and leaves the checkpoint unmarked, so the next sync retries.
 - `src` records the source checkpoint at which the entry last changed (not the latest one), so re-syncing doesn't churn every imported entity's index emissions.
 
 **Index rules** are enforced to emit keys ending in the entity's `(owner, digest)` elements. `Store.add_rule` re-emits for all entities when a rule's version changes. Every index gets a tree in both `mine` (own entities) and `full` (all held entities).
 
-**Trees are updated incrementally** (`tree.update`): index changes are tracked per scope (`tree_dirty`), and each level is re-chunked only from the first affected node until a chunk closes on a boundary the old chunking also had. Inner levels (≈ n/Q refs) are loaded, leaves only where changed. The result is property-tested to equal a full `build` (including q = 2, 3 for deep trees). 20k entries: full build 51 ms, single-key update 1.3 ms.
+**Trees are updated path-locally** (`tree.update`): index changes are tracked per scope (`tree_dirty`). Only nodes on the paths to changed keys are loaded, plus a right neighbor when a chunk no longer closes where it used to. Each level is re-chunked from the first affected node until a chunk closes on a boundary the old chunking also had, and the removed/added child refs become the changes for the level above. Two changes in 200k entries load 14 of 6,536 nodes. Property-tested (with `diff`) against a full `build` for q = 2…32.
 
-**Derivation engine.** Memos and dependency rows are stored in the same SQLite file. `refresh()` consumes the store's change log: entity changes, index key changes and config changes. It marks direct dependents dirty. Derived-value dependencies are re-validated lazily by hash (red/green with early cutoff). There is one engine per store, because the change log is deleted once consumed. In the microblog example, a backdated post re-renders exactly one feed page and one post page. An unrelated source frontier change recomputes nothing and writes nothing.
+**Derivation engine.** See C.F. In the microblog app, a backdated post re-renders exactly one feed page and one post page. An unrelated source frontier change recomputes nothing and writes nothing.
 
 **Writer terminals.** If a revocation terminal names a commit the store doesn't hold, only the part of the chain before any known fork is accepted (or nothing, if no fork is known). This is conservative. Builders normally hold the terminal because they pull all writers.
 
@@ -848,6 +848,53 @@ The app needed no app-specific index. Replies, quotes, mentions, tags, likes, re
 - passphrase-protected key storage;
 - recovery-key rotation;
 - encrypted messages.
+
+## C.F — Files as the source of truth; work proportional to change
+
+**Layout.** Everything that matters is a file at its published path: identity, writer commits and heads, objects, own tree nodes, checkpoints and view heads, packs and catalog, rendered site files. Imported evidence lives under `coulomb/src/<id>/…` (their signed head, the nodes we verified, their records). This is exactly what we publish, so a device directory *is* a partial clone of a location. Any subset is valid, because everything is content-addressed or signed, and anything missing can be fetched from a location at the same path. Device-private data (engine values, the subscription list) lives in `cache/`.
+
+**SQLite is an accelerator.** `index.sqlite` holds rows that point into the files (entities, emissions, commit and op rows, node refcounts, the publish journal, engine memos and deps). `Repo.rebuild_index()` recreates it from files alone, with no network:
+- own state is refolded from our signed commits and records;
+- node refcounts are recounted from the retained checkpoints;
+- imported state is re-verified by running `sync_source` against a fetcher that serves our own evidence (`LocalEvidence`).
+
+The test compares entities, emissions, roots and node refcounts before and after, and checks that the next build signs nothing new. Engine memos are a cache and are not recovered.
+
+**Publish journal.** Every file write or delete appends to a journal. Each target has a cursor, so `publish` sends exactly the paths changed since that target's last publish (a new target gets a full listing once). Order: immutable content, then mutable heads with `mine` last, then deletes. Nothing hashes or enumerates the whole file set.
+
+**Build is incremental end to end.**
+- Fold limits are O(1) per writer when there is no fork or terminal.
+- Erasure drains an `erase_queue` (values whose last reference went away).
+- Record packs are content-defined runs over record ids (`vb` boundary flag): a changed record rebuilds the one run it is in.
+- Node packs append deltas from a `new_nodes` queue. A new snapshot (one full walk) is made only when the deltas reach half its size, so it is amortized O(1).
+- Commit packs resume from a per-writer cursor.
+- Retention moves pins; GC is O(garbage).
+
+**Derivation engine.**
+- *Push marking.* Each engine reads the change log through its own cursor (`consumers`; the log is pruned to the slowest consumer), so several engines can share a store. Changes mark directly affected memos DIRTY. Marking propagates CHECK through reverse edges and flags the outputs and manifests built from those memos. Clean memos are never visited.
+- *Pull with early cutoff.* A CHECK memo re-validates its derived inputs by hash.
+- *Query-shaped range deps.* They record `owner=` (other people's keys can't touch an owner-scoped read). With `limit=` they are narrowed to the part actually returned, so "latest 5" ignores edits to post 100. `marks=j` restricts both the read and the dependency to keys whose boundary hash has ≥ j leading zero bits. Range deps are bucketed by the common prefix of their bounds, so a key change looks up only matching buckets. `ctx.count` is a range dependency answered by SQL COUNT.
+- *Values* above 1 KiB are content-addressed files in `cache/memo/` (refcounted). Memos that nothing depends on (no dependents, not an output, not a manifest) are collected incrementally from a candidate queue.
+- *Purity.* While a rule runs, direct store reads raise `PurityError`, and `Ctx` exposes no store. `Engine.verify()` recomputes clean memos and reports mismatches (hidden inputs or missed invalidation).
+- *Partitioned outputs.* A manifest returns `{"files": {path: [rule, key]}, "subs": [[rule, key]…]}`. `sync_outputs(root)` re-evaluates only flagged manifests and files and returns `{path: bytes | None}`.
+- *Versioning without breaking caches.* A rule can be registered with a `revision`: old memos stay valid until their inputs change, and `upgrade(rule)` forces them. `ctx.config(name, lazy=True)` reads a config value without depending on later changes, so a new template applies to pages as they are rebuilt for other reasons. `touch_config(name)` rolls it out everywhere. A new rule ID is a new rule; `prune()` drops memos of unregistered rules.
+
+**Pagination by boundary keys.** Index emissions store `mark_level(key)` (leading zero bits of the page-boundary hash, so `is_boundary(k, 2**j)` iff `mark ≥ j`). A page starts at each boundary key.
+- The page list is a `marks=` range, O(pages), and a non-boundary post doesn't even revisit it.
+- A page's bounds come from limit-1 seeks to the neighboring boundaries, so a new boundary changes only the two pages it falls between.
+- Pages have no maximum size: the geometric tail beyond 4.6× target is ≈1%.
+
+`bench/scaling.py` measures adding one post (fold + build + render + publish) to the microblog app, median over 40 posts:
+
+| N posts | ms | memos recomputed | files written | files published |
+|---|---|---|---|---|
+| 200 | 16 | 14 | 21 | 28 |
+| 1,000 | 19 | 14 | 22 | 30 |
+| 4,000 | 21 | 14 | 24 | 34 |
+
+What is still O(N/64) per change: the pack catalog (one file listing every pack) and, on boundary posts only, the site's list of feed pages. Both are small and could be partitioned the same way.
+
+**Shallow clients.** A reader (web, mobile) needs only the heads and the paths it reads: selective sync, `lookup` and the diff fetch nodes on demand into `coulomb/src/<id>/`, and nothing requires history. A *writer* still needs, per entity it edits, the ops in its own index, because fold precedence `(at, writer, op_id)` names the writer, and archive entries don't carry it. So a writer can't fold an edit from the published entry alone, and an edit can arrive before its create. Shallow writers therefore need either a v3 entry that carries the winning op's precedence, or a fetch of the entity's ops (found via the commit index) before editing. This is deferred to the next protocol revision.
 
 ---
 

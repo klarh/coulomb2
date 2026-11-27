@@ -63,17 +63,17 @@ def test_post_reply_like_notifications_and_site(ab):
 
 def test_incremental_publish_touches_only_affected_pages(ab):
     world, alice, bob = ab
-    posts = [alice.post(f"post {i}") for i in range(60)]
+    posts = [alice.post(f"post {i}") for i in range(200)]
     publish(world, alice, "alice")
     bob.follow(alice.me, world.url("alice"))
     bob.sync()
-    bob.like(posts[10])  # an old post
+    bob.like(posts[10])  # an old post: ~190 newer posts, so not on the newest page
     publish(world, bob, "bob")
     alice.follow(bob.me, world.url("bob"))
     alice.sync()
     out = publish(world, alice, "alice")
     html = [p for p in out["written"] if p.endswith(".html")]
-    # the liked post's page, and the one feed page showing it -- not the other 59 posts
+    # the liked post's page, and the one feed page showing it -- not the other 199 posts
     assert post_path(posts[10]) in html
     assert len([p for p in html if p.startswith("post/")]) == 1
     assert len([p for p in html if p.startswith("page/")]) == 1
@@ -118,8 +118,8 @@ def test_repost_and_quote(ab):
     bob.repost(p)
     q = bob.post("so true", quote=p)
     publish(world, bob, "bob")
-    home = page(world, "bob", "index.html")
-    assert "↻ Bob reposted" in home and "quotable" in home and "so true" in home
+    feed = "".join(f.read_text() for f in (world.hosts["bob"].root / "page").glob("*.html"))
+    assert "↻ Bob reposted" in feed and "quotable" in feed and "so true" in feed
     alice.follow(bob.me, world.url("bob"))
     alice.sync()
     assert {n.kind for n in alice.notifications()} >= {"repost", "quote"}
@@ -127,7 +127,8 @@ def test_repost_and_quote(ab):
     assert "1 repost<" in page(world, "alice", post_path(p))
     bob.unrepost(p)
     publish(world, bob, "bob")
-    assert "reposted" not in page(world, "bob", "index.html")
+    feed = "".join(f.read_text() for f in (world.hosts["bob"].root / "page").glob("*.html"))
+    assert "reposted" not in feed
     assert q in [e.id for e in bob.timeline()]
 
 

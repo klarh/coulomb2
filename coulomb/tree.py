@@ -101,88 +101,127 @@ def update(root: bytes, changes: dict, fetch: Fetch, put: Put, q: int = Q) -> by
     """Apply {key: new_value | MISSING} to the tree at `root`, returning the
     root that `build` would produce for the resulting entries.
 
-    Work is proportional to the inner levels (≈ n/q node refs, all small) plus
-    the leaves that actually change: boundaries depend only on keys, so each
-    level is re-chunked only from the first affected node until a chunk closes
-    at a boundary that the old chunking also had.
+    Path-local: only nodes on the paths to changed keys are loaded (plus a
+    right neighbor when a chunk no longer closes at its old end). Boundaries
+    depend only on keys, so each level is re-chunked from the first affected
+    node until a chunk closes at a boundary the old chunking also had, and the
+    resulting removed/added child refs become the changes for the level above.
+    Cost: O(changes × depth) node loads, independent of tree size.
     """
     if not changes:
         return root
-    top = load(fetch, root)
+    nav = _Nav(root, fetch)
+    top = nav.top
     if top["l"] >= FORCE_LEVEL - 1 or (top["l"] == 0 and not top["e"]):
         return _rebuild(root, changes, fetch, put, q)
-    # node refs per level: levels[L] = [[first_key, digest, count], ...] in key order
-    levels = {top["l"]: [[top["e"][0][0], root, None]]}
-    for lvl in range(top["l"], 0, -1):
-        refs = []
-        for _fk, d, _c in levels[lvl]:
-            refs.extend(load(fetch, d)["e"])
-        levels[lvl - 1] = refs
     ch = dict(changes)
     level = 0
     while True:
-        refs = levels[level]
-        out, removed, added = _rechunk(level, refs, ch, fetch, put, q)
-        if level == 0 and not out:
-            return put(EMPTY_NODE)
-        if len(out) == 1:
-            return out[0][1]
+        removed, added = _rechunk(nav, level, ch, put, q)
         if level == top["l"]:
-            return _build_from(level + 1, out, put, q)
-        ch = {r[0]: MISSING for r in removed}
-        for r in added:
-            ch[r[0]] = r
+            # the top level is the root node alone, so `added` is the whole new level
+            if not added:
+                return put(EMPTY_NODE)
+            new_root = added[0][1] if len(added) == 1 else _build_from(level + 1, added, put, q)
+            while True:  # a root with a single child is not canonical: descend
+                node = load(fetch, new_root)
+                if node["l"] == 0 or len(node["e"]) != 1:
+                    return new_root
+                new_root = node["e"][0][1]
         old_by_fk = {r[0]: r for r in removed}
-        ch = {k: v for k, v in ch.items() if v is MISSING or old_by_fk.get(k) != v}
+        up = {r[0]: MISSING for r in removed}
+        for r in added:
+            up[r[0]] = r
+        ch = {k: v for k, v in up.items() if v is MISSING or old_by_fk.get(k) != v}
         if not ch:
-            return root
+            return root  # nothing above changes
         level += 1
 
 
-def _rechunk(level, refs, ch, fetch, put, q):
-    """Re-chunk the affected regions of one level. Returns (new refs for the
-    level, removed old refs, added new refs)."""
-    from bisect import bisect_right
+class _Nav:
+    """Lazy, cached navigation of an existing tree by level and key."""
 
-    fks = [r[0] for r in refs]
-    affected = sorted({max(0, bisect_right(fks, k) - 1) for k in ch})
-    out, removed, added = [], [], []
-    pos = ai = 0
-    while ai < len(affected):
-        start = affected[ai]
-        out.extend(refs[pos:start])
-        j, cur, chunks = start, [], []
+    def __init__(self, root: bytes, fetch: Fetch):
+        self.root, self.fetch, self.cache = root, fetch, {}
+        self.top = self.load(root)
+
+    def load(self, d: bytes) -> dict:
+        n = self.cache.get(d)
+        if n is None:
+            n = self.cache[d] = load(self.fetch, d)
+        return n
+
+    def _path(self, level: int, key: bytes):
+        """Parents (node, chosen index) from the root down to `level`'s node containing key."""
+        from bisect import bisect_right
+
+        node, stack = self.top, []
+        while node["l"] > level:
+            es = node["e"]
+            i = max(0, bisect_right([e[0] for e in es], key) - 1)
+            stack.append((node, i))
+            node = self.load(es[i][1])
+        return stack
+
+    def ref_at(self, level: int, key: bytes) -> list:
+        """Ref [first_key, digest, count] of the node at `level` holding `key`
+        (the first node, for keys below every existing key)."""
+        stack = self._path(level, key)
+        if not stack:
+            return [self.top["e"][0][0] if self.top["e"] else b"", self.root, None]
+        node, i = stack[-1]
+        return node["e"][i]
+
+    def next_ref(self, level: int, ref: list) -> list | None:
+        stack = self._path(level, ref[0])
+        while stack:
+            node, i = stack.pop()
+            if i + 1 < len(node["e"]):
+                r = node["e"][i + 1]
+                child = self.load(r[1])
+                while child["l"] > level:
+                    r = child["e"][0]
+                    child = self.load(r[1])
+                return r
+        return None
+
+
+def _rechunk(nav: _Nav, level: int, ch: dict, put, q):
+    """Re-chunk the affected nodes of one level. Returns (removed old refs,
+    added new refs)."""
+    owner = {k: nav.ref_at(level, k)[0] for k in ch}
+    starts: dict[bytes, list] = {}
+    for k in ch:
+        r = nav.ref_at(level, k)
+        starts[r[0]] = r
+    removed, added, done = [], [], set()
+    for fk in sorted(starts):
+        if fk in done:
+            continue
+        ref, cur, chunks = starts[fk], [], []
         while True:
-            lo = fks[j] if j > 0 else None
-            hi = fks[j + 1] if j + 1 < len(refs) else None
-            merged = {e[0]: e for e in load(fetch, refs[j][1])["e"]}
+            done.add(ref[0])
+            merged = {e[0]: e for e in nav.load(ref[1])["e"]}
             for k, v in ch.items():
-                if (lo is None or k >= lo) and (hi is None or k < hi):
+                if owner[k] == ref[0]:
                     if v is MISSING:
                         merged.pop(k, None)
                     else:
                         merged[k] = [k, v] if level == 0 else v
             for k in sorted(merged):
                 cur.append(merged[k])
-                if boundary(level, k, q):
+                if level < FORCE_LEVEL and boundary(level, k, q):
                     chunks.append(cur)
                     cur = []
-            removed.append(refs[j])
-            j += 1
-            while ai < len(affected) and affected[ai] < j:
-                ai += 1
-            if j >= len(refs):
+            removed.append(ref)
+            nxt = nav.next_ref(level, ref) if ref[1] != nav.root else None
+            if nxt is None or (not cur and nxt[0] not in starts):
                 break
-            if not cur and not (ai < len(affected) and affected[ai] == j):
-                break
+            ref = nxt  # spill into (or continue with an affected) right neighbor
         if cur:
             chunks.append(cur)
-        new = [_ref(level, c, put) for c in chunks]
-        added.extend(new)
-        out.extend(new)
-        pos = j
-    out.extend(refs[pos:])
-    return out, removed, added
+        added.extend(_ref(level, c, put) for c in chunks)
+    return removed, added
 
 
 def _rebuild(root, changes, fetch, put, q):
@@ -298,16 +337,49 @@ def all_nodes(root: bytes, fetch: Fetch) -> set:
 
 def diff(old_root: bytes | None, new_root: bytes, fetch: Fetch, lo=None, hi=None) -> dict:
     """{key: (old_value|MISSING, new_value|MISSING)} for keys in [lo, hi) that
-    differ. `fetch` should consult a local cache before the network so that only
-    changed nodes are transferred."""
-    old = dict(walk(old_root, fetch, lo, hi)) if old_root else {}
-    new = dict(walk(new_root, fetch, lo, hi))
+    differ, loading only nodes that differ: both trees are expanded level by
+    level, and a node present on both sides at the same level holds exactly
+    the same entries (content-defined chunking), so the pair is skipped.
+    `fetch` should consult a local cache before the network."""
+    if old_root == new_root:
+        return {}
+    la, ar = _frontier(old_root, fetch) if old_root is not None else (0, [])
+    lb, br = _frontier(new_root, fetch)
+    while True:
+        if la == lb:
+            common = {r[1] for r in ar} & {r[1] for r in br}
+            ar = [r for r in ar if r[1] not in common and _intersects(r[0], r[2], lo, hi)]
+            br = [r for r in br if r[1] not in common and _intersects(r[0], r[2], lo, hi)]
+            if la == 0:
+                break
+            ar, br, la, lb = _children(ar, fetch), _children(br, fetch), la - 1, lb - 1
+        elif la > lb:
+            ar, la = [r for r in _children(ar, fetch) if _intersects(r[0], r[2], lo, hi)], la - 1
+        else:
+            br, lb = [r for r in _children(br, fetch) if _intersects(r[0], r[2], lo, hi)], lb - 1
+    old = {k: v for r in ar for k, v in load(fetch, r[1])["e"] if (lo is None or k >= lo) and (hi is None or k < hi)}
+    new = {k: v for r in br for k, v in load(fetch, r[1])["e"] if (lo is None or k >= lo) and (hi is None or k < hi)}
     changes = {}
     for k in old.keys() | new.keys():
-        a, b = old.get(k, MISSING), new.get(k, MISSING)
-        if a is MISSING or b is MISSING or encode(a) != encode(b):
-            changes[k] = (a, b)
+        x, y = old.get(k, MISSING), new.get(k, MISSING)
+        if x is MISSING or y is MISSING or encode(x) != encode(y):
+            changes[k] = (x, y)
     return changes
+
+
+def _frontier(root: bytes, fetch: Fetch):
+    """(level, [(first_key, digest, upper_bound)]) for a root."""
+    node = load(fetch, root)
+    return node["l"], [(node["e"][0][0] if node["e"] else b"", root, None)]
+
+
+def _children(refs: list, fetch: Fetch) -> list:
+    out = []
+    for _fk, d, upper in refs:
+        es = load(fetch, d)["e"]
+        for i, e in enumerate(es):
+            out.append((e[0], e[1], es[i + 1][0] if i + 1 < len(es) else upper))
+    return out
 
 
 def audit(root: bytes, fetch: Fetch, q: int = Q) -> bool:
