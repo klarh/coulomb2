@@ -1,0 +1,310 @@
+"""Multi-device builders (v4, design C.D): admin certificates, pull-bump-push
+rounds, parallel pushes with and without compare-and-swap, shallow phones that
+build and publish, and readers that tolerate sibling checkpoints."""
+
+import pytest
+
+from coulomb import layout
+from coulomb.codec import decode, encode
+from coulomb.identity import (
+    RollbackError,
+    make_authority,
+    make_envelope,
+    verify_identity,
+)
+from coulomb.repo import Repo, RepoError
+from coulomb.sync import ALL
+from coulomb.transport import DirTarget
+
+POST = "coulomb.microblog.post@1"
+
+
+class NoCas(DirTarget):
+    """A static host without conditional writes (plain overwrite)."""
+
+    put_if = None
+
+
+def post(text):
+    return {"type": POST, "text": text}
+
+
+def join(world, owner, name, admin=None):
+    """A new device of `owner`'s identity, granted (as a writer + publisher) by `admin`."""
+    admin = admin or owner
+    d = Repo.join(world.tmp / "devices" / name, owner.iid, owner.envelope_bytes, name, clock=world.clock)
+    admin.grant_device(d.device_request())
+    world.publish(admin, "alice")
+    d.refresh_identity(world.fetcher)
+    return d
+
+
+def live_head(world):
+    data = (world.tmp / "hosts" / "alice" / layout.view_head("mine")).read_bytes()
+    return decode(data)
+
+
+def replayed_roots(world, owner, name):
+    """Roots a fresh device computes by replaying every published commit:
+    what the live head's roots must be."""
+    r = Repo.join(world.tmp / "devices" / name, owner.iid, owner.envelope_bytes, name, clock=world.clock)
+    r.pull(world.fetcher)
+    return r.build(sign=False).roots
+
+
+def frontier(cp):
+    return {w: s for w, s, _ in cp["frontier"]}
+
+
+# --- admin certificates ---------------------------------------------------------------------------
+
+
+def test_admin_devices_administer_and_revocation_sticks(world):
+    alice = world.identity("alice")
+    assert alice.is_admin and alice.keys["admin_cert"] is not None
+    world.build_publish(alice, "alice")
+    phone = join(world, alice, "phone")
+    assert not phone.is_admin
+    with pytest.raises(RepoError):
+        phone.grant_device({"key": b"\x01" * 32, "label": "x"})
+    phone.install_admin(alice.issue_admin(phone.device_request()))
+    assert phone.is_admin
+
+    # the phone (no controller key) adds a tablet; its envelope carries its admin cert
+    tablet = Repo.join(world.tmp / "devices" / "tablet", alice.iid, alice.envelope_bytes, "tablet", clock=world.clock)
+    twid = phone.grant_device(tablet.device_request())
+    env = decode(phone.envelope_bytes)
+    assert env["admin"]["key"] == phone.device_key
+    v = verify_identity(phone.envelope_bytes, alice.iid)
+    assert v.signer == phone.device_key and twid in v.writers and tablet.device_key in v.publishers
+    assert phone.publishable(layout.IDENTITY)
+    world.publish(phone, "alice")
+    alice.refresh_identity(world.fetcher)
+    assert twid in alice.authority.writers
+
+    # the laptop revokes the phone's admin key (and publisher grant)
+    alice.revoke_admin(phone.device_key)
+    world.publish(alice, "alice")
+    phone.refresh_identity(world.fetcher)
+    assert not phone.is_admin and not phone.is_publisher()
+    with pytest.raises(RepoError):
+        phone.grant_device({"key": b"\x02" * 32, "label": "y"})
+
+    # a revoked admin signing an authority that un-revokes itself: rejected by
+    # anyone who saw the revocation, accepted only on first contact (§3)
+    cur = alice.authority
+    forged = make_authority(alice.iid, cur.gen, cur.rev + 1, cur.locations, cur.writers,
+                            {k: sorted(v) for k, v in cur.publishers.items()}, cur.digest, world.clock(),
+                            phone._key("publisher"), cur.retired, revoked=())
+    env = make_envelope(decode(alice.envelope_bytes)["genesis"], None, forged, phone.keys["admin_cert"])
+    with pytest.raises(RollbackError):
+        verify_identity(encode(env), alice.iid, alice.store.last_seen(alice.iid))
+    assert verify_identity(encode(env), alice.iid).signer == phone.device_key  # first contact
+
+    # a generation bump (recovery keys) voids every admin cert of the old generation
+    alice.recover([(0, alice.recovery[0])])
+    assert alice.is_admin and alice.keys["admin_cert"]["gen"] == alice.authority.gen
+
+
+# --- parallel pushes --------------------------------------------------------------------------------
+
+
+def two_builders(world):
+    """alice's laptop (controller, history) and a desktop (history replay), both builders."""
+    alice = world.identity("alice")
+    world.host("alice")
+    for i in range(5):
+        alice.create(post(f"old {i}"))
+    alice.sync_publish(world.fetcher, world.host("alice"), backoff=0)
+    desk = join(world, alice, "desk")
+    desk.pull(world.fetcher)
+    desk.refresh(world.fetcher)
+    return alice, desk
+
+
+def test_parallel_pushes_converge_without_cas(world):
+    alice, desk = two_builders(world)
+    host = NoCas(world.tmp / "hosts" / "alice")
+    a = alice.create(post("from the laptop"))
+    d = desk.create(post("from the desk"))
+    pa = alice.prepare_round(world.fetcher)
+    pd = desk.prepare_round(world.fetcher)
+    assert pa["checkpoint"]["seq"] == pd["checkpoint"]["seq"] and pa["digest"] != pd["digest"]  # siblings
+    assert alice.push_round(host, pa)["head_written"]
+    assert desk.push_round(host, pd)["head_written"]  # plain overwrite: the desk's sibling is live
+    assert not alice.confirm_round(world.fetcher, host, pa)["confirmed"]  # our head was replaced
+    cd = desk.confirm_round(world.fetcher, host, pd)
+    assert not cd["confirmed"] and "ahead" in cd["reason"]  # the laptop's commit isn't covered
+    alice.sync_publish(world.fetcher, host, backoff=0)
+    desk.sync_publish(world.fetcher, host, backoff=0)
+    head = live_head(world)
+    assert frontier(head)[alice.keys["wid"]] == alice.store.head_seq(alice.iid, alice.keys["wid"])
+    assert frontier(head)[desk.keys["wid"]] == desk.store.head_seq(alice.iid, desk.keys["wid"])
+    assert head["roots"] == replayed_roots(world, alice, "replay")
+    for dev in (alice, desk):
+        dev.refresh(world.fetcher)
+        assert dev.get(a).live and dev.get(d).live
+
+
+def test_parallel_pushes_with_cas_lose_cleanly(world):
+    alice, desk = two_builders(world)
+    host = world.host("alice")  # DirTarget: put_if under a lock
+    alice.create(post("from the laptop"))
+    desk.create(post("from the desk"))
+    pa = alice.prepare_round(world.fetcher)
+    pd = desk.prepare_round(world.fetcher)
+    assert alice.push_round(host, pa)["head_written"]
+    lost = desk.push_round(host, pd)
+    assert not lost["head_written"] and lost["reason"] == "head changed"
+    assert alice.confirm_round(world.fetcher, host, pa)["confirmed"] is False  # the desk's commit is ahead
+    rep = desk.sync_publish(world.fetcher, host, backoff=0)
+    assert rep["rounds"] == 1
+    alice.sync_publish(world.fetcher, host, backoff=0)
+    assert live_head(world)["roots"] == replayed_roots(world, alice, "replay")
+
+
+def test_readers_tolerate_sibling_heads(world):
+    alice, desk = two_builders(world)
+    bob = world.identity("bob")
+    bob.follow(alice.iid, [world.url("alice")], [ALL])
+    host = NoCas(world.tmp / "hosts" / "alice")
+    alice.create(post("laptop"))
+    desk.create(post("desk"))
+    pa, pd = alice.prepare_round(world.fetcher), desk.prepare_round(world.fetcher)
+    alice.push_round(host, pa)
+    bob.sync(world.fetcher)  # sees the laptop's sibling
+    desk.push_round(host, pd)
+    assert bob.sync(world.fetcher)[alice.iid].unchanged  # the desk's sibling is not newer, not an error
+    desk.sync_publish(world.fetcher, host, backoff=0)
+    alice.sync_publish(world.fetcher, host, backoff=0)
+    bob.sync(world.fetcher)
+    texts = {e.record["text"] for e in (bob.store.entity(x) for (x,) in bob.store.q(
+        "SELECT id FROM entities WHERE owner=?", alice.iid)) if e.live}
+    assert {"laptop", "desk"} <= texts
+
+
+# --- shallow phones build too -----------------------------------------------------------------------
+
+
+def test_shallow_phone_builds_and_publishes(world):
+    alice = world.identity("alice")
+    host = world.host("alice")
+    posts = [alice.create(post(f"post {i} #old")) for i in range(40)]
+    alice.sync_publish(world.fetcher, host, backoff=0)
+    phone = join(world, alice, "phone")
+    phone.bootstrap(world.fetcher)
+    assert phone.store.q1("SELECT COUNT(*) FROM entities")[0] == 0  # holds nothing yet
+
+    new = phone.create(post("hello from the phone"))
+    phone.edit(posts[3], post("post 3, edited on the phone"))
+    phone.delete(posts[5])
+    rep = phone.sync_publish(world.fetcher, host, backoff=0)
+    assert rep["rounds"] == 1
+    head = live_head(world)
+    assert frontier(head)[phone.keys["wid"]] == 3
+    assert head["roots"] == replayed_roots(world, alice, "replay1")  # path-local tree updates are exact
+    held = phone.store.q1("SELECT COUNT(*) FROM entities")[0]
+    assert held <= 4  # it touched three entities (plus nothing else)
+    # the deleted post's payload left the host, but only after the confirmed round
+    assert not (world.tmp / "hosts" / "alice" / layout.obj(posts[5])).exists()
+
+    # the laptop catches up: pulling the phone's commits gives exactly the head's state
+    alice.refresh(world.fetcher)
+    assert alice.get(new).live and alice.get(posts[5]).entry["s"] == "del"
+    r = alice.build()
+    assert r.checkpoint["roots"] == head["roots"]
+
+    # and the laptop posts again; the phone merges that head before its next round
+    alice.create(post("laptop again"))
+    alice.sync_publish(world.fetcher, host, backoff=0)
+    phone.edit(new, post("hello again from the phone"))
+    phone.sync_publish(world.fetcher, host, backoff=0)
+    assert live_head(world)["roots"] == replayed_roots(world, alice, "replay2")
+
+
+def test_shallow_phone_races_the_laptop(world):
+    alice = world.identity("alice")
+    host = NoCas(world.tmp / "hosts" / "alice")
+    world.host("alice")
+    posts = [alice.create(post(f"post {i}")) for i in range(20)]
+    alice.sync_publish(world.fetcher, host, backoff=0)
+    phone = join(world, alice, "phone")
+    phone.bootstrap(world.fetcher)
+
+    for rnd in range(3):
+        # both edit the same post and each add one, then push in parallel
+        alice.edit(posts[0], post(f"laptop edit {rnd}"))
+        alice.create(post(f"laptop {rnd}"))
+        phone.edit(posts[0], post(f"phone edit {rnd}"))
+        phone.create(post(f"phone {rnd}"))
+        first, second = (alice, phone) if rnd % 2 else (phone, alice)
+        p1, p2 = first.prepare_round(world.fetcher), second.prepare_round(world.fetcher)
+        first.push_round(host, p1)
+        second.push_round(host, p2)  # overwrites: a sibling that lacks the other's commits
+        for dev in (first, second):
+            dev.sync_publish(world.fetcher, host, backoff=0)
+        head = live_head(world)
+        assert head["roots"] == replayed_roots(world, alice, f"replay{rnd}")
+        for dev in (alice, phone):  # every commit of both devices is covered
+            assert frontier(head)[dev.keys["wid"]] == dev.store.head_seq(alice.iid, dev.keys["wid"])
+        alice.refresh(world.fetcher)
+        phone.refresh(world.fetcher)
+        assert alice.get(posts[0]).entry == phone.get(posts[0]).entry  # one winner, by precedence
+
+
+# --- a shallow phone renders the site (routes, on-demand reads) -------------------------------------
+
+
+def site_on_host(world, name):
+    root = world.tmp / "hosts" / name
+    return {str(p.relative_to(root)): p.read_bytes() for p in root.rglob("*")
+            if p.is_file() and not str(p.relative_to(root)).startswith(("coulomb/", ".coulomb"))}
+
+
+def test_shallow_phone_renders_exactly_the_full_site(world):
+    import random
+
+    from microblog import schema
+    from microblog.app import App
+
+    rng = random.Random(7)
+    lap = App(world.identity("alice"), world.fetcher)
+    bob = App(world.identity("bob"), world.fetcher)
+    lap.set_profile("Alice", "bio")
+    bob.set_profile("Bob")
+    host = world.host("alice")
+    render = (lambda app: lambda _repo: app.render())
+    posts = [lap.post(f"post {i} #t{i % 3}") for i in range(120)]
+    lap.repo.sync_publish(world.fetcher, host, render=render(lap), backoff=0)
+    bob.follow(lap.me, world.url("alice"))
+    bob.sync()
+    bob.post("hi", reply_to=posts[-2])
+    bob.like(posts[-1])
+    bob.build()
+    bob.publish(world.host("bob"))
+
+    phone = join(world, lap.repo, "phone")
+    phone.bootstrap(world.fetcher)
+    papp = App(phone, world.fetcher)
+    papp.follow(bob.me, world.url("bob"))
+    mine = []
+    for rnd in range(6):
+        papp.sync()
+        for _ in range(3):
+            op = rng.random()
+            if op < 0.45 or not mine:
+                mine.append(papp.post(f"phone {rnd} #t{rng.randrange(5)}"))
+            elif op < 0.6:
+                papp.repo.edit(mine[-1], schema.post(f"edited {rnd} #t{rng.randrange(5)}", None, None, None, [], []))
+            elif op < 0.75:
+                papp.repo.delete(mine.pop(rng.randrange(len(mine))))
+            elif op < 0.85:
+                papp.repo.delete(posts.pop(rng.randrange(len(posts))))  # an old post, never held before
+            else:
+                papp.like(rng.choice(posts))
+        phone.sync_publish(world.fetcher, host, render=render(papp), backoff=0)
+        assert papp._routed()  # never fell back to the whole site
+        lap.repo.refresh(world.fetcher)
+        lap.sync()
+        lap.render()
+        assert site_on_host(world, "alice") == lap.site_files(), f"round {rnd}"

@@ -1,6 +1,6 @@
 # Coulomb: Authenticated Synchronization and Incremental Derivation
 **Implementation-oriented working design · v0.9 · November 2026**
-**Status:** v0.8 architecture plus a concrete *v1-prototype* specification, implemented through M5 (see Appendix C): wire formats, schemas, authenticated map, derivation engine, layout, and a Python implementation plan. Wire-format changes require a version bump. The current format is v3: hashing and signing domains are unchanged (`coulomb/v1`, plus `retired`). The checkpoint rules are `coulomb.mine@3` / `coulomb.full@3`: compact archive entries and core indexes that carry each entity's entry (§5, §II.9). Since @3, fold precedence is `(at, op_id)`, so an entry folds with later ops on its own (§4, C.S). Writer grants gain an optional `inbox` and `scope`, and the authority gains `retired` (§II.5). Vectors are in `tests/vectors/v3.json`.
+**Status:** v0.8 architecture plus a concrete *v1-prototype* specification, implemented through M5 (see Appendix C): wire formats, schemas, authenticated map, derivation engine, layout, and a Python implementation plan. Wire-format changes require a version bump. The current format is v3: hashing and signing domains are unchanged (`coulomb/v1`, plus `retired`). The checkpoint rules are `coulomb.mine@3` / `coulomb.full@3`: compact archive entries and core indexes that carry each entity's entry (§5, §II.9). Since @3, fold precedence is `(at, op_id)`, so an entry folds with later ops on its own (§4, C.S). Writer grants gain an optional `inbox` and `scope`, and the authority gains `retired` (§II.5). v4 adds multi-device builders (C.D): every device is a writer *and* a publisher. Admin certificates let any admin device sign authority updates (§3, §II.5: `admin` domain, envelope `admin`, authority `revoked`). Checkpoint files are content-addressed (`views/<v>/cp/<d>.cbor`), so parallel pushes never overwrite each other's checkpoints (§II.10, §II.11). Vectors are in `tests/vectors/v4.json`.
 **Replaces:** v0.8 (kept alongside for reference). Changes from v0.8 are listed in Appendix A.
 
 Part I restates the architecture (normative intent). Part II is the concrete v1 prototype spec (normative bytes). Part III is the implementation plan. Where Part II makes a concrete choice, it wins over looser wording in Part I.
@@ -101,7 +101,13 @@ This is **constant-depth in the number of historical authority changes**; envelo
 
 Freshness limits (unchanged from v0.8): an untrusted host can replay an old valid envelope; clients remember the highest `(generation, revision)` seen per identity and flag same-`(generation, revision)`-different-digest as a **conflict** (freeze, require higher authority). A new URL can present a self-consistent identity, but binding it to a person requires out-of-band trust or deliberate TOFU. If all canonical locations disappear, the ID alone cannot rediscover a new one.
 
-**Authority policy:** the controller grants device writers (key, capabilities) and checkpoint publishers (key, view scopes). It revokes a writer by naming an **exact terminal commit** `(seq, digest)` (or `none` to reject all commits). Recovery-key rotation is a later extension; do not introduce delegation chains.
+**Authority policy:** an *authority signer* grants device writers (key, capabilities) and checkpoint publishers (key, view scopes). It revokes a writer by naming an **exact terminal commit** `(seq, digest)` (or `none` to reject all commits). The authority signer is the controller, or an **admin**: a device key holding an `AdminCert` that the controller of the current generation signed (§II.5). The envelope carries the signer's cert, so verification stays fixed-depth: genesis, then controller cert, then admin cert, then authority. This is exactly one level. Admins cannot issue admin certs, so there are no delegation chains.
+
+- The controller only issues admin certs and can stay offline, like the recovery keys. Everyday administration happens on any admin device: adding a phone, revoking a lost laptop, changing locations.
+- An admin is revoked by listing its key in the authority's `revoked` set, which any authority signer may do.
+- Within a generation `revoked` only grows. A client rejects an authority signed by a key it has seen revoked, and one whose `revoked` set omits such a key. A revoked admin therefore can't un-revoke itself towards clients that saw the revocation; first contact is the usual limit (below).
+- A compromised admin can revoke the other admins: that is denial of service, not takeover. The fix is a generation bump with the recovery keys, which voids every admin cert of the old generation.
+- Recovery-key rotation is a later extension.
 
 ## 4. Writers, commits and operations
 
@@ -176,6 +182,8 @@ A **checkpoint** binds: owner, view name, rule ID, authority it was signed under
 
 The frontier states *what input was covered*; roots state *what resulted*. Advancing the frontier with irrelevant ops may leave roots unchanged, and derived artifacts must not be rewritten (strict no-op). A checkpoint may lag writers; it must never claim coverage it doesn't have. Writers absent from the frontier are **not covered**.
 
+**Several publishers per view** (C.D). Any device holding a publisher grant may extend a view's checkpoint chain. It does so with *pull-bump-push*: read the live head, fold everything it covers plus every newer commit, then sign `seq = head.seq + 1` and `prev = head`. Two devices that push in parallel produce **siblings**: two checkpoints with the same `seq` and `prev`. Only the head pointer is contended, because checkpoint files are content-addressed. A client that has accepted one sibling treats the other as *not newer*, not as a conflict. The chain continues from whichever head survived. Because the fold is a join over op sets (§4), merging a sibling's state needs no history.
+
 `full` signed by Alice authenticates *what Alice's repository contains*, **not** that Alice authored Bob's posts. Imported entries carry provenance (Bob's checkpoint digest), and Alice retains/serves Bob's evidence.
 
 ## 7. Selective and bulk synchronization
@@ -211,15 +219,18 @@ The same engine derives: archive and index roots, delta/commit packs, `mine`/`fu
 
 ## 10. Static hosting lifecycle
 
-Concrete layout in §II.11. Each device writes only **its own** writer paths plus content-addressed objects, so devices never clobber each other; the builder writes views/nodes/packs; the controller writes identity. Order of operations:
+Concrete layout in §II.11. Each device writes **its own** writer paths plus content-addressed objects, nodes and checkpoints, so those never clobber each other. Every device is also a builder (C.D): when you hit "post", the phone derives the pages its change affects and pushes them. The contended paths are view heads, rendered pages and the catalog; an authority signer writes identity. One **round** (pull-bump-push) is:
 
-1. Upload payloads/blobs.
-2. Upload commit; then advance that writer's `head.cbor`.
-3. Builder fetches all writers' heads/commits/payloads, derives.
-4. Upload new immutable nodes/packs/pages.
-5. Publisher signs checkpoint; write `views/<v>/head.cbor` **last**.
-6. After a tombstone checkpoint is live, erase unreachable payloads/blobs and obsolete packs.
-7. Clients tolerate inconsistent reads across pointer changes (retry, verify, commit locally atomically).
+1. Upload own payloads/blobs, then own commits, then advance own `w/<writer>/head.cbor`.
+2. Read the live view head and every writer's head; adopt the head (merge its state) and fetch newer commits.
+3. Derive: fold, update trees, sign `seq = head.seq + 1`, `prev = head`, render affected pages.
+4. Upload new immutable nodes/checkpoint/records, then pages.
+5. Write `views/<v>/head.cbor` **last**: compare-and-swap against the head read in step 2 where the host supports it (S3 `If-Match`, a git push), a plain write otherwise.
+6. **Confirm:** re-read the view head and all writer heads. If the head isn't ours, or any writer head is ahead of our frontier, run another round (with backoff).
+7. Only after a confirmed round: erase unreachable payloads/blobs, delete collected nodes, vanished pages and obsolete packs.
+8. Clients tolerate inconsistent reads across pointer changes (retry, verify, commit locally atomically).
+
+Confirmation makes parallel pushes converge (C.D): whoever wrote the head last confirms afterwards. Every commit published before that check is either covered or triggers another round, and every commit published after it belongs to a device that will run its own round.
 
 A builder may only claim coverage of a commit once every payload/blob that commit's ops reference is available to it (otherwise its indexes would be silently incomplete).
 
@@ -388,8 +399,16 @@ RetiredWriters = {                           # coulomb/retired/<d>.cbor, d = tag
     "writers": [[WriterId, WriterGrant], ...],   # revoked writers whose terminal a checkpoint covered
 }
 
-IdentityEnvelope = {"genesis": IdentityGenesis, "cert": ControllerCert | None, "auth": AuthorityState}
+AdminCert = {                                # v4; signed by the controller of "gen", domain "admin"
+    "t": "coulomb.admin", "id": IdentityId, "gen": int, "key": PublicKey, "label": text, "at": int,
+    "sig": Signature,
+}
+
+IdentityEnvelope = {"genesis": IdentityGenesis, "cert": ControllerCert | None, "auth": AuthorityState,
+                    ? "admin": AdminCert}       # present iff an admin (not the controller) signed "auth"
 ```
+
+AuthorityState (v4) gains `? "revoked": [PublicKey, ...]` (sorted, unique): admin keys revoked in this generation.
 
 (Lists of pairs replace maps because map keys must be text.)
 
@@ -397,9 +416,10 @@ IdentityEnvelope = {"genesis": IdentityGenesis, "cert": ControllerCert | None, "
 
 1. `tagged_hash(genesis.h, "identity-genesis", cbor(env.genesis)) == expected_id`.
 2. If `auth.gen == 0`: `cert` must be null; controller = `genesis.controller`. Else `cert.id == expected_id`, `cert.gen == auth.gen`, ≥ `k` **distinct** valid recovery signatures; controller = `cert.key`.
-3. `auth.id == expected_id`; `auth.sig` valid under controller.
+3. `auth.id == expected_id`. Signer = controller if `admin` is absent. Otherwise `admin.id == expected_id`, `admin.gen == auth.gen`, `admin.sig` is valid under the controller, `admin.key ∉ auth.revoked`, and the signer is `admin.key`. `auth.sig` must be valid under the signer.
 4. Writers/publishers sorted, unique, well-formed; locations are `https://` (or `http://localhost`, `file:` in dev mode).
 5. Against `last_seen = (gen, rev, digest)`: lower `(gen, rev)` → **Rollback** (keep last_seen); equal `(gen, rev)` with different digest → **Conflict** (freeze identity); otherwise accept and remember.
+6. Against the remembered revoked admin keys of this generation: if the signer is one of them, or `auth.revoked` omits one → **Rollback**. A new generation starts a fresh set.
 
 ## II.6 Commits and ops
 
@@ -569,7 +589,7 @@ Checkpoint = {
 }
 ```
 
-**verify_checkpoint(cp, verified_authority, last_seen)**: `cp.id` matches; `signer` is a publisher in the **current** verified authority with `view` in scope; signature valid; `cp.auth` `(gen, rev)` ≤ current; `seq` ≥ last seen for this view (equal seq + different digest ⇒ Conflict); `rule`/`schema` supported.
+**verify_checkpoint(cp, verified_authority, last_seen)**: `cp.id` matches; `signer` is a publisher in the **current** verified authority with `view` in scope; signature valid; `cp.auth` `(gen, rev)` ≤ current; `seq` ≥ last seen for this view; `rule`/`schema` supported. Equal seq with a different digest is a **Sibling** (v4; was Conflict): a parallel push by another publisher. The client keeps what it has and waits for a higher seq. A builder extending the chain signs `seq = max(head.seq, own latest seq) + 1`, `prev = digest(head)`, and a frontier ≥ the head's frontier for every writer. It never pushes a frontier lower than the live head's.
 
 ## II.11 Static layout
 
@@ -579,7 +599,7 @@ Paths are relative to each location base URL (which ends in `/`). `<d>` = b32 of
 |---|---|---|
 | `coulomb/identity.cbor` | IdentityEnvelope | mutable · `no-cache` |
 | `coulomb/views/<view>/head.cbor` | latest Checkpoint | mutable · `no-cache` |
-| `coulomb/views/<view>/cp/<seq>.cbor` | historical checkpoints (optional retention) | immutable |
+| `coulomb/views/<view>/cp/<d>.cbor` | historical checkpoints by digest (v4; parallel pushes never collide) | immutable |
 | `coulomb/w/<writer>/head.cbor` | copy of that writer's latest Commit | mutable · `no-cache` |
 | `coulomb/w/<writer>/c/<seq>.cbor` | Commit | immutable |
 | `coulomb/n/<sh>/<d>` | tree node | immutable |
@@ -660,7 +680,7 @@ sync_source(sub, store) -> SyncReport:
 ## II.14 Keys and devices (prototype)
 
 - `coulomb init` generates genesis with `n` recovery keys and threshold `k` (default 1-of-1 for dev; recommend 2-of-3), a controller key, and a first writer + publisher grant on the same device. Recovery secrets are exported to files the user is told to move offline.
-- Adding a device: new device generates a writer key and prints a request (b32 CBOR); controller device runs `coulomb writer grant <request>` and publishes a new authority revision.
+- Adding a device: the new device generates a writer key and a device key, and prints a request (b32 CBOR). Any admin device runs `coulomb device-grant <request>`, which grants the writer plus a `mine` publisher for the device key and publishes a new authority revision. To make the new device an admin too, the controller signs an `AdminCert` for its device key (`coulomb admin-cert <request>`), and the device installs it (`coulomb admin-install`). `init` makes the first device an admin as well as the controller.
 - Secret keys are stored under `.coulomb/keys/` with 0600 permissions, **unencrypted in the prototype** (to be replaced by OS keystore / passphrase encryption).
 
 ---
@@ -741,7 +761,7 @@ Start with the smallest verifiable `mine` checkpoint, the three core maps, one f
 | Page chunking parameter | target 20, max 3×target, min-size merging opt-in (M5 measurement) | app UX feedback |
 | Secret key storage | plaintext 0600 files | before any non-developer use |
 | Recovery-key rotation | not supported (new identity) | after M4 |
-| Multiple competing publishers per view | one designated publisher | if multi-device builders become common |
+| Multiple competing publishers per view | **decided (v4, C.D):** every device publishes `mine` by pull-bump-push; siblings are tolerated; confirmation guarantees convergence. `full` stays with the publishers its scope names | — |
 | Notification/inbox for unknown repliers | out of scope (follow-based only) | Stage 1 design |
 | Encrypted/private messages | out of scope | separate design |
 | Profile as singleton | latest `coulomb.profile@1` by `time` | if apps need other singletons |
@@ -754,10 +774,16 @@ M0–M5 are implemented in `coulomb/` and tested in `tests/test_m{0..5}_*.py`; `
 
 **Store.** Content is plain files; SQLite is only an index (see C.F below). A device directory holds `files/` (laid out exactly like a published location: a partial clone), `cache/` (device-private derived data) and `index.sqlite`. An erased object keeps its index row with `held = 0` and loses its file, so "seen and erased" is distinct from "never seen". Builder coverage relies on this distinction.
 
-**Who publishes what** on a shared location:
-- The controller device writes `identity.cbor`.
-- Every device writes its own writer paths, plus the objects its own ops introduced that are still reachable.
-- The publisher writes views, nodes and source evidence, and deletes every own object it knows to be erased, including payloads another device introduced.
+**Who publishes what** on a shared location (v4, C.D):
+- An authority signer (the controller or an admin) writes `identity.cbor`.
+- Every device writes:
+  - its own writer paths;
+  - the objects its own ops introduced that are still reachable;
+  - the commits and objects of inbox writers it pulled (republishing them to the location);
+  - nodes, checkpoints, view heads and rendered pages.
+- Devices holding the whole current state (history or a complete anchor) also maintain packs and the catalog.
+- Devices with subscriptions and a `full` publisher scope publish `full` and source evidence.
+- Every device deletes the own objects it knows to be erased (after a confirmed round), including payloads another device introduced.
 
 Commits, checkpoints and objects are never deleted just because they left the current file set; only explicit erasure removes objects. Tree nodes and packs are derived: nodes reachable from the last `NODE_RETAIN = 3` checkpoints of each view stay hosted (so readers mid-sync across a head change still find them). Own nodes are reference-counted (parents + pins from cached and retained roots); `build()` collects the ones that reach zero, in O(garbage), and the deletions reach hosts through the publish journal. Derived app files (HTML) are deleted when they vanish. `Repo.publishable(path)` decides which device may publish which path: immutable content from anyone, a mutable head only from its producer.
 
@@ -939,11 +965,72 @@ What is still O(N/64) per change: the pack catalog (one file listing every pack)
 | 2000 | 2051 / 935 | 28 / 30 | 4 / 16 | 53 / 926 |
 
 **Not covered here:**
-- **One designated publisher per view** (Appendix B). Writers are decentralized, but checkpoints come from one builder at a time, and nothing appears on the site until it runs.
+- ~~One designated publisher per view~~: superseded by multi-device builders (C.D).
 - **Offline shallow edits are provisional.** Edits made offline to entities never seen are folded as "absent" until a fetcher resolves them; the builder's result is authoritative either way.
 - **A shallow rebuild forgets verified absences.** It re-resolves them on the next online fold.
 - **A cold `full` bootstrap starts without sources.** It must re-sync followed sources (O(selected source state)), and it doesn't collect retained nodes of checkpoints older than the one it started from (bounded: `NODE_RETAIN` checkpoints' worth).
 - **Duplicate creates now count for the value.** A later duplicate create of the same bytes now wins over earlier edits. The reference client always adds a random nonce, so identical bytes are only re-sent deliberately (e.g. idempotent likes, whose value never changes).
+
+## C.D — Multi-device builders (v4)
+
+**Model.** Each device is its own writer *and* builder. When you hit "post", the phone commits, derives what its change affects (trees, checkpoint, the affected HTML pages) and pushes it to the static host. No device is special for everyday work:
+- any admin device administers (§3);
+- the controller only issues admin certs;
+- the recovery keys only bump generations.
+
+**Roles and grants.**
+- `Repo.join` makes a writer key and a device key, and `device_request()` carries both.
+- `grant_device(request)` (any admin) grants the writer and a publisher for `mine`.
+- `issue_admin(request)` (controller) returns an `AdminCert` for the device key; `install_admin(cert)` stores it on the device.
+- From then on the device signs authority updates itself, and the envelope carries its cert.
+- `revoke_admin(key)` adds the key to `revoked`.
+
+**A round** (`Repo.sync_publish(fetcher, target, render=None)`, the steps of §10):
+1. Push own commits/objects and the own writer head.
+2. Read the live `mine` head *H* and pull every writer above our coverage.
+3. If *H* isn't our own latest checkpoint, **merge** it (below).
+4. Build: fold, trees, checkpoint (`seq = max(H.seq, ours) + 1`, `prev = H`, frontier ≥ *H*'s).
+5. `render(repo)`: the app writes its changed pages.
+6. Put immutable files, then pages, then the head. The head write is a compare-and-swap when the target has `put_if` (`DirTarget` with a lock file, `S3Target` with `If-Match`/`If-None-Match`). A `GitTarget` push that's rejected resets to the remote and counts as a lost race.
+7. Confirm by re-reading the head and all writer heads. A lost race, a foreign head, or a writer head ahead of our frontier means another round, with jittered backoff and at most `max_rounds`.
+8. After a confirmed round: deferred deletions (erasure, collected nodes, vanished pages, obsolete packs), and the target cursor advances. Until then a target's journal is replayed in full on the next round; puts are idempotent.
+
+**Why parallel pushes always converge.** Commits never conflict: each device appends only to its own chain, and checkpoints are content-addressed. The only shared mutable state is derived: view heads, pages and the catalog.
+- Let *X* be the last device to write the head. *X* confirms after that write, so it sees every writer head published before its check. Each such commit is either covered or makes *X* run another round.
+- A commit published after *X*'s check belongs to a device that will write the head later itself, which contradicts *X* being last.
+- So once head writes stop, the live head covers every published commit.
+- Pages follow the same argument. A device that wrote page *P* from state *S* keeps running rounds until the live head is its own and covers every writer head. Any change *c* to *P*'s inputs that is missing from *S* is either seen by that device's confirmation (so it re-renders *P*), or published later by a device that merges the live head (⊇ *S*) and re-renders *P* itself.
+- Lost races cost one extra round and a briefly stale page, never lost data.
+
+**Merging a head** (anchored devices: shallow phones, cold builders). With @3 the fold is a join over op sets: creates take the min, the winner is the max-precedence op, deletes take the min and dominate. So merging another builder's state needs no history:
+- *D* = `tree.diff(our cached archive root, H.archive)`. For each changed entity, `base := join(old, new)`.
+- Held entities whose covered ops lie between the old anchor and *H* get `base :=` their current entry.
+- The anchor moves to the pointwise max of the two frontiers, with *H* as the checkpoint for point lookups. This is valid: an entity outside *D* has the same entry in both.
+- The cached tree roots switch to *H*'s. Held entities in *D* are first set to their *H* state without marking trees dirty, then refolded, so only their real change reaches the trees.
+- Re-applying an op already reflected in a base is harmless, because the join is idempotent.
+- Devices with full history just pull: they already hold every op that *H* covers.
+
+**Shallow builds.** Tree updates fetch missing nodes from the location, verified by digest. Fetched nodes are kept but not re-published. Packs and the catalog are skipped by devices that don't hold the whole state; the next complete device's round refreshes them, and readers already treat packs as hints.
+
+**Rendering on a shallow device.** The site is a derivation of the merged `mine` state plus the device's imported (followed) entries, so any device may render it. Two pieces make that O(change) on a device that holds almost nothing:
+- **On-demand reads.** The store's own-data reads complete themselves from the anchor's signed trees before answering (`Repo.Materializer`):
+  - A `range` walks the cached own tree lazily (`tree.iter_range`, forward or reverse) and stops after `limit` matches. A seek for a page boundary costs O(depth + page), not O(list).
+  - An `entity` is a verified point lookup plus its record.
+  - A `count` uses the tree nodes' child counts (`tree.count_range`, O(depth × fanout)), corrected for keys changed locally since the last fold.
+  - Learned rows are recorded silently: they change nothing, so no tree is marked and no engine is told.
+  - The covered intervals are kept in `held_ranges`. A merged head diffs them (`tree.diff` restricted to each interval) so they stay exact, and those diffs are logged as changes, so pages that read them re-derive.
+- **Routes.** A device that never evaluated the root manifest can't tell which outputs a change affects. The app supplies `engine.routes(changed keys) -> (sub-manifests, files, deletions, full)`, and `Engine.sync_routed` evaluates exactly those (seeded manifests are roots, so a parent the device never evaluated can't drop them).
+  - The microblog routes cover the post page, the feed and tag pages that list the post, `index.html`, `feed.xml` and `tags.html`. They also cover every page showing the card of a changed or linked-to item: the post page, the list pages, the parent's page, descendants' pages, and pages of my reposts and quotes. Boundary keys add pages, or delete the page they started, and re-render the page before them.
+  - A foreign profile or an own follow re-routes that author's cards. Only an own profile change (every page's header) returns `full`, which falls back to one whole-site render.
+  - Tag sub-manifests (an O(list) boundary scan) are never seeded. Routes name tag pages directly.
+  - Over-approximating only re-uploads identical bytes. Under-approximating would leave a stale page, so `test_shallow_phone_renders_exactly_the_full_site` checks that after every round of random posts, edits, deletes and likes, the host's pages equal a complete device's full render byte for byte.
+- Measured: a phone posting to a 600–1500-post site holds about 50 entities, reads at most a few pages of tree entries, and writes 7 site files per post (`test_shallow_phone_post_reads_a_fraction_of_the_site`).
+- **Limits.** A device renders imported data (counts, replies) from what *it* follows and has synced. Data imported only by another device appears once that device's round re-renders the page. Routes are app code: a new page type must be added to them, and the property test is the safety net.
+
+**Not covered here:**
+- First contact still can't detect a replayed old envelope (§3), and that now includes a revoked admin's.
+- Deletions wait for a confirmed round. A stale sibling can briefly reference a payload a confirmed round erased: readers see *Unavailable* until that sibling's own confirm fails and it re-merges.
+- `NODE_RETAIN` counts checkpoints, so a device building on a head more than `NODE_RETAIN` rounds old may reference nodes another device has collected. Its confirm then fails and it rebuilds on the live head.
 
 ---
 

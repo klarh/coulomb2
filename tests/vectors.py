@@ -1,11 +1,13 @@
 """Deterministic cross-implementation test vectors.
 
-    python -m tests.vectors > tests/vectors/v3.json   # regenerate (only on purpose!)
+    python -m tests.vectors > tests/vectors/v4.json   # regenerate (only on purpose!)
 
-v3 = hashing/signing domains coulomb/v1 (unchanged) + checkpoint rules @3:
-compact archive entries and entry-carrying core indexes (@2), plus fold
+v4 = hashing/signing domains coulomb/v1 (unchanged, plus `admin`) + checkpoint
+rules @3: compact archive entries and entry-carrying core indexes (@2), fold
 precedence (at, op_id) so an archive entry folds with later ops on its own
-(`fold`), scoped/inbox writer grants and the retired-writers chain.
+(`fold`), scoped/inbox writer grants, the retired-writers chain, and (v4)
+admin certificates: an envelope whose authority an admin signed, with a
+`revoked` set (`admin_envelope`), and content-addressed checkpoint paths.
 
 Byte strings are hex. Other implementations should reproduce every value.
 """
@@ -17,7 +19,9 @@ from coulomb.codec import encode
 from coulomb.crypto import SigningKey, tagged_hash
 from coulomb.identity import (
     identity_id,
+    make_admin_cert,
     make_authority,
+    make_envelope,
     make_genesis,
     make_retired,
     make_writer_grant,
@@ -94,6 +98,16 @@ def generate() -> dict:
                                                  scope={"types": ["coulomb.microblog.*"], "delete": False}))
     rd, rbody = make_retired(iid, None, {wid: make_writer_grant(wk.public, "old", 1, end=[1, b"\x01" * 33])})
     out["retired"] = {"cbor": encode(rbody).hex(), "digest": rd.hex()}
+    # v4: the controller certifies an admin (key SEEDS[3]); the admin signs rev 1,
+    # revoking another key; checkpoint files are named by digest
+    adm = SigningKey(SEEDS[3])
+    cert = make_admin_cert(iid, 0, adm.public, "laptop", 4, ctl)
+    auth1 = make_authority(iid, 0, 1, g["locations"], {wid: make_writer_grant(wk.public, "phone", 1)},
+                           {pub.public: ["*"], adm.public: ["mine"]}, None, 5, adm, revoked=[rec.public])
+    out["admin_envelope"] = {"cbor": encode(make_envelope(g, None, auth1, cert)).hex()}
+    from coulomb import layout
+
+    out["checkpoint_path"] = {"digest": ("01" + "ab" * 32), "path": layout.view_checkpoint("mine", b"\x01" + b"\xab" * 32)}
     out["archive_entry"] = [
         {"entity": rid.hex(), "expanded": _hex(e), "wire_cbor": encode(wire_entry(rid, e)).hex()}
         for e in (live, edited, dead)

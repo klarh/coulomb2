@@ -33,10 +33,19 @@ import re
 from datetime import datetime, timezone
 
 from coulomb import layout
+from coulomb.codec import encode
 from coulomb.derive import Ctx, Engine
-from coulomb.ids import b32, entity_of_key, identity_text, object_text, owner_of, prefix_range, unckey
+from coulomb.ids import (
+    b32,
+    entity_of_key,
+    identity_text,
+    object_text,
+    owner_of,
+    prefix_range,
+    unckey,
+)
 from coulomb.index import links_prefix, time_prefix
-from coulomb.pages import page_name
+from coulomb.pages import mark_level, page_name
 from coulomb.store import Store
 
 from .schema import FOLLOW, POST, PROFILE, REPOST, first_oid
@@ -137,6 +146,11 @@ def _list_path(spec, name: str | None) -> str:
     if spec[0] == "feed":
         return f"page/{name}.html"
     return f"tag/{tag_slug(spec[1])}/{name}.html"
+
+
+def _time_type(key: bytes):
+    el = unckey(key)
+    return el[0] if el and isinstance(el[0], str) else None
 
 
 def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engine:
@@ -457,6 +471,165 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
         for n, start in ctx.get("microblog.pages@1", spec):
             files[_list_path(spec, n)] = ["microblog.page@1", [spec, start]]
         return {"files": files}
+
+    # --- routes: what a change can affect (shallow devices, design C.D) -----------------
+
+    @eng.rule("microblog.page-of@1")
+    def page_of(ctx: Ctx, key):
+        """Start of the page of list `spec` holding sort key `suffix` (the
+        nearest boundary at or below it -- strictly below with a third
+        element true -- else the first page)."""
+        spec, suffix = key[0], key[1]
+        b = _seek(ctx, spec, b"", suffix if len(key) > 2 and key[2] else suffix + b"\x00", True)
+        return b if b is not None else b""
+
+    def routes(changed) -> tuple[list, list, list, bool]:
+        """For changed index keys [(map, key)] (own, and imported), the
+        sub-manifests and files to re-derive and the files that are gone --
+        on a device that never evaluated the whole site. Over-approximates
+        (an unaffected page re-renders to the same bytes); `full` = a change
+        every page shows (a profile, a follow's location)."""
+        mans: dict = {}
+        files: dict = {}
+        dels: set = set()
+        full = False
+
+        def add_file(path, rule, key):
+            files[path] = (path, rule, key)
+
+        def head(spec):
+            path = "index.html" if spec[0] == "feed" else f"tag/{tag_slug(spec[1])}.html"
+            add_file(path, "microblog.list-head@1", spec)
+
+        def sub(spec, start):
+            """The files listed with the page at `start`: a feed page's post
+            pages (page-bounded). A tag page lists only itself; its sub-manifest
+            (all of the tag's pages, an O(list) boundary scan here) isn't used."""
+            if spec[0] == "feed":
+                mans[("microblog.feed-files@1", encode(start))] = ("microblog.feed-files@1", start)
+            else:
+                add_file(_list_path(spec, page_name(start)), "microblog.page@1", [spec, start])
+
+        def page_file(spec, suffix):
+            start = eng.get("microblog.page-of@1", [spec, suffix])
+            add_file(_list_path(spec, page_name(start)), "microblog.page@1", [spec, start])
+            head(spec)
+
+        def list_change(spec, prefix, suffix):
+            """`suffix` was added to, removed from, or changed in list `spec`."""
+            if spec[0] == "tag" and not store.range("links", *prefix_range(prefix), owner=me, limit=1):
+                # the tag is gone: its files go (pages started at removed boundaries go below)
+                dels.add(f"tag/{tag_slug(spec[1])}.html")
+                dels.add(_list_path(spec, page_name(b"")))
+            else:
+                start = eng.get("microblog.page-of@1", [spec, suffix])
+                sub(spec, start)
+                page_file(spec, suffix)
+            if mark_level(prefix + suffix) >= marks:  # a boundary: the page it starts appears or vanishes
+                if eng.get("microblog.bounds@1", [spec, suffix]) is None:
+                    dels.add(_list_path(spec, page_name(suffix)))
+                else:
+                    sub(spec, suffix)
+                # the page before it gains or loses the posts after it
+                before = _prev_start(spec, suffix)
+                sub(spec, before)
+                page_file(spec, before)
+
+        def time_suffixes(x):
+            return [(k, t) for k, t in ((k, _time_type(k)) for k, _ in store.q(
+                "SELECT key, value FROM emissions WHERE map='time' AND entity=?", x)) if t in (POST, REPOST)]
+
+        def card_locations(x, depth=0, seen=None):
+            """Pages that show x's card: its post page, the feed and tag pages
+            listing it, its parent's page (as a reply), its descendants' pages
+            (as an ancestor), and pages of my reposts and quotes of it."""
+            seen = set() if seen is None else seen
+            if x in seen:
+                return
+            seen.add(x)
+            e = store.entity(x)
+            own = owner_of(x) == me
+            if own and e is not None:
+                if e.record is not None and e.record.get("type") == POST:
+                    add_file(post_path(x), "microblog.post@1", x)
+                for k, t in time_suffixes(x):
+                    page_file(["feed"], k[len(time_prefix(t)):])
+                for k, _ in store.q("SELECT key, value FROM emissions WHERE map='links' AND entity=?", x):
+                    el = unckey(k)
+                    if el[0] == "tag" and isinstance(el[1], str):
+                        page_file(["tag", el[1]], k[len(links_prefix("tag", el[1])):])
+            if e is not None and e.record is not None:
+                parent = first_oid(e.record, "reply")
+                if parent is not None and owner_of(parent) == me:
+                    add_file(post_path(parent), "microblog.post@1", parent)
+            frontier = [x]
+            for _ in range(THREAD_DEPTH):
+                nxt = []
+                for n in frontier:
+                    for k, _ in store.range("links", *prefix_range(links_prefix("reply", n))):
+                        c = entity_of_key(k)
+                        if owner_of(c) == me:
+                            add_file(post_path(c), "microblog.post@1", c)
+                        nxt.append(c)
+                frontier = nxt
+                if not frontier:
+                    break
+            for rel in ("repost", "quote"):
+                for k, _ in store.range("links", *prefix_range(links_prefix(rel, x)), owner=me):
+                    r = entity_of_key(k)
+                    if depth == 0:
+                        card_locations(r, depth + 1, seen)
+
+        def author_cards(author):
+            """Pages showing cards of `author`'s items: imported items are held
+            in full, so this is O(their items that link to mine)."""
+            if author == me:
+                return
+            for (x,) in store.q("SELECT DISTINCT entity FROM emissions WHERE map='links' AND owner=?", author):
+                card_locations(x)
+
+        for map_, k in changed:
+            try:
+                eid = entity_of_key(k)
+            except ValueError:
+                continue
+            own = owner_of(eid) == me
+            if map_ == "time":
+                t = _time_type(k)
+                if t == PROFILE:
+                    if own:
+                        full = True  # every page's header
+                    else:
+                        author_cards(owner_of(eid))
+                elif t in (POST, REPOST):
+                    if own:
+                        list_change(["feed"], time_prefix(t), k[len(time_prefix(t)):])
+                        if t == POST:
+                            add_file("feed.xml", "microblog.atom@1", None)
+                            ent = store.entity(eid)
+                            if ent is None or not ent.live:
+                                dels.add(post_path(eid))
+                    card_locations(eid)
+            elif map_ == "links":
+                el = unckey(k)
+                rel = el[0]
+                if rel == "tag" and own and isinstance(el[1], str):
+                    list_change(["tag", el[1]], links_prefix("tag", el[1]), k[len(links_prefix("tag", el[1])):])
+                    add_file("tags.html", "microblog.tags-page@1", None)
+                elif rel in ("reply", "like", "repost", "quote") and len(el) >= 6 \
+                        and isinstance(el[1], bytes) and isinstance(el[2], bytes):
+                    card_locations(el[1] + el[2])
+                elif rel == "follow" and own and isinstance(el[1], bytes):
+                    author_cards(el[1])  # the followed author's cards link to its location
+        for path in dels:
+            files.pop(path, None)
+        return list(mans.values()), list(files.values()), sorted(dels), full
+
+    def _prev_start(spec, suffix):
+        """Start of the page holding the keys just below `suffix`."""
+        return eng.get("microblog.page-of@1", [spec, suffix, True]) if suffix else b""
+
+    eng.routes = routes
 
     # --- private, local-only views (never published) ------------------------------------
 

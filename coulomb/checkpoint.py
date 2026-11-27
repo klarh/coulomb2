@@ -21,6 +21,11 @@ class CheckpointError(ValueError):
     pass
 
 
+class SiblingCheckpoint(CheckpointError):
+    """A different checkpoint at the seq already seen: a parallel push by
+    another publisher (v4). Not newer -- keep what we have."""
+
+
 def make_checkpoint(
     auth: VerifiedAuthority,
     view: str,
@@ -87,7 +92,7 @@ def verify_checkpoint(cp, auth: VerifiedAuthority, view: str | None = None, last
         if cp["seq"] < lseq:
             raise CheckpointError(f"checkpoint rollback: seq {cp['seq']} < seen {lseq}")
         if cp["seq"] == lseq and digest != ldig:
-            raise CheckpointError("conflicting checkpoints at the same seq")
+            raise SiblingCheckpoint("a sibling of the checkpoint already seen at this seq")
     return cp, digest
 
 

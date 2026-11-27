@@ -38,7 +38,7 @@ RECORD_CHUNK = 64  # target records per record pack (content-defined over record
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v BLOB);
-CREATE TABLE IF NOT EXISTS identities(id BLOB PRIMARY KEY, gen INT, rev INT, digest BLOB);
+CREATE TABLE IF NOT EXISTS identities(id BLOB PRIMARY KEY, gen INT, rev INT, digest BLOB, revoked BLOB);
 CREATE TABLE IF NOT EXISTS commits(owner BLOB, writer BLOB, seq INT, digest BLOB, PRIMARY KEY(owner, writer, seq));
 CREATE TABLE IF NOT EXISTS forks(owner BLOB, writer BLOB, seq INT, body BLOB, PRIMARY KEY(owner, writer, seq));
 CREATE TABLE IF NOT EXISTS ops(op_id BLOB, owner BLOB, writer BLOB, seq INT, entity BLOB, v BLOB, body BLOB,
@@ -63,8 +63,8 @@ CREATE INDEX IF NOT EXISTS emissions_marks ON emissions(map, key) WHERE mark >= 
 CREATE TABLE IF NOT EXISTS tree_dirty(scope TEXT, map TEXT, key BLOB, PRIMARY KEY(scope, map, key));
 CREATE TABLE IF NOT EXISTS changes(rev INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT, map TEXT, key BLOB);
 CREATE TABLE IF NOT EXISTS consumers(name TEXT PRIMARY KEY, rev INT);
-CREATE TABLE IF NOT EXISTS checkpoints(owner BLOB, view TEXT, seq INT, digest BLOB, PRIMARY KEY(owner, view, seq));
-CREATE INDEX IF NOT EXISTS checkpoints_digest ON checkpoints(digest);
+CREATE TABLE IF NOT EXISTS checkpoints(owner BLOB, view TEXT, seq INT, digest BLOB PRIMARY KEY, pos INTEGER);
+CREATE INDEX IF NOT EXISTS checkpoints_view ON checkpoints(owner, view, pos);
 CREATE TABLE IF NOT EXISTS subs(id BLOB PRIMARY KEY, body BLOB);
 CREATE TABLE IF NOT EXISTS sub_keys(source BLOB, sel INT, key BLOB, value BLOB, entity BLOB,
     PRIMARY KEY(source, sel, key));
@@ -79,6 +79,7 @@ CREATE TABLE IF NOT EXISTS records_dirty(v BLOB PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS base(entity BLOB PRIMARY KEY, owner BLOB, entry BLOB);
 CREATE TABLE IF NOT EXISTS scoped(op BLOB PRIMARY KEY, ok INT);
 CREATE TABLE IF NOT EXISTS authored(path TEXT PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS held_ranges(map TEXT, lo BLOB, hi BLOB);
 """
 
 
@@ -102,6 +103,8 @@ class Store:
             self.set_meta("owner", owner)
         self.owner: bytes | None = self.get_meta("owner")
         self._anchors: dict[bytes, dict] = {}
+        self.remote_nodes = None  # fetch(digest) for own nodes not held (set by a shallow Repo)
+        self.materializer = None  # a shallow Repo's on-demand reader (ensure_range / ensure_entity)
         self._rejects = self.q1("SELECT 1 FROM scoped WHERE ok=0 LIMIT 1") is not None
         self.rules: dict[str, IndexRule] = {r.name: r for r in CORE_RULES}
         for r in rules:
@@ -166,9 +169,12 @@ class Store:
         self._check()
         return self.files.get(path)
 
-    def write_file(self, path: str, data: bytes) -> bool:
+    def write_file(self, path: str, data: bytes, journal: bool = True) -> bool:
+        """journal=False: a copy of something already published (e.g. a tree
+        node fetched from our own location) -- kept, never re-uploaded."""
         if self.files.put(path, data):
-            self.db.execute("INSERT INTO journal(path) VALUES(?)", (path,))
+            if journal:
+                self.db.execute("INSERT INTO journal(path) VALUES(?)", (path,))
             return True
         return False
 
@@ -203,11 +209,13 @@ class Store:
     # --- identities -----------------------------------------------------------
 
     def last_seen(self, iid):
-        r = self.q1("SELECT gen, rev, digest FROM identities WHERE id=?", iid)
-        return tuple(r) if r else None
+        """(gen, rev, digest, revoked admin keys of that generation) or None."""
+        r = self.q1("SELECT gen, rev, digest, revoked FROM identities WHERE id=?", iid)
+        return (r[0], r[1], r[2], decode(r[3]) if r[3] else []) if r else None
 
     def save_identity(self, auth, keep_file: bool = True):
-        self.db.execute("INSERT OR REPLACE INTO identities VALUES(?,?,?,?)", (auth.id, auth.gen, auth.rev, auth.digest))
+        self.db.execute("INSERT OR REPLACE INTO identities VALUES(?,?,?,?,?)",
+                        (auth.id, auth.gen, auth.rev, auth.digest, encode(sorted(auth.revoked))))
         if keep_file:
             self.write_file(self.prefix(auth.id) + layout.IDENTITY, encode(auth.envelope))
 
@@ -259,16 +267,19 @@ class Store:
     def node_path(self, d: bytes, scope: bytes | None = None) -> str:
         return self.prefix(scope) + layout.node(d)
 
-    def put_node(self, data: bytes, scope: bytes | None = None) -> bytes:
+    def put_node(self, data: bytes, scope: bytes | None = None, fetched: bool = False) -> bytes:
+        """fetched=True: a copy of one of our own published nodes (a shallow
+        device reading its trees): kept but not journaled or packed again."""
         d = node_digest(data)
         if scope is not None and scope != self.owner:
             self.write_file(self.node_path(d, scope), data)
             return d
         if self.q1("SELECT 1 FROM nodes WHERE digest=?", d) is not None and self.files.exists(self.node_path(d)):
             return d
-        self.write_file(self.node_path(d), data)
+        self.write_file(self.node_path(d), data, journal=not fetched)
         self.db.execute("INSERT OR IGNORE INTO nodes VALUES(?,0)", (d,))
-        self.db.execute("INSERT OR IGNORE INTO new_nodes VALUES(?)", (d,))
+        if not fetched:
+            self.db.execute("INSERT OR IGNORE INTO new_nodes VALUES(?)", (d,))
         node = decode(data)
         if node.get("l", 0) > 0:
             for e in node["e"]:
@@ -286,10 +297,14 @@ class Store:
     def unpin_node(self, d: bytes):
         self._ref(d, -1)
 
-    def fetch_node(self, d: bytes, scope: bytes | None = None) -> bytes:
+    def fetch_node(self, d: bytes, scope: bytes | None = None, remote: bool = True) -> bytes:
+        """Local copy; for our own nodes, falls back to `remote_nodes` (a
+        shallow device updates trees whose untouched nodes it never fetched)."""
         self._check()
         data = self.files.get(self.node_path(d, scope))
         if data is None:
+            if remote and self.remote_nodes is not None and (scope is None or scope == self.owner):
+                return self.remote_nodes(d)
             raise MissingNode(d)
         return data
 
@@ -497,6 +512,7 @@ class Store:
                     self.db.execute("INSERT OR IGNORE INTO erase_queue SELECT v FROM ops WHERE owner=? AND writer=? "
                                     "AND seq>? AND seq<=? AND v IS NOT NULL", (owner, w, old.get(w, 0), s))
             for e, entry in states.items():
+                self._first_hold(owner, e)
                 if self.set_entity(e, entry, None):
                     changed.add(e)
         return changed
@@ -508,9 +524,24 @@ class Store:
         with self.tx():
             for e in eids:
                 entry, _cap = self._fold_entity(owner, e, cov, scopes)
+                self._first_hold(owner, e)
                 if self.set_entity(e, entry, None):
                     changed.add(e)
         return changed
+
+    def held(self, eid: bytes) -> bool:
+        return self.q1("SELECT 1 FROM entities WHERE id=? AND src IS NULL", eid) is not None
+
+    def _first_hold(self, owner: bytes, e: bytes):
+        """An incomplete anchor's cached tree roots are the anchor checkpoint's
+        trees (C.D). Before an entity is first held, its emissions are set to
+        its entry there without marking trees, so a fold marks only the real
+        change (an edit's old tag key is retracted from the tree)."""
+        if owner != self.owner or not self.anchor(owner) or self.anchor_complete(owner) or self.held(e):
+            return
+        known, b = self.base(e)
+        if known and b is not None and (b["s"] != "live" or self.has_object(b["v"])):
+            self.set_entity(e, b, None, silent=True)
 
     def _fold_entity(self, owner, e, limits, scopes=None):
         """(entry, cap): cap = (writer, seq) to lower coverage to, or None."""
@@ -565,15 +596,23 @@ class Store:
 
     def entity(self, eid: bytes) -> Entity | None:
         r = self.q1("SELECT owner, entry, src FROM entities WHERE id=?", eid)
+        if r is None and self.materializer is not None and owner_of(eid) == self.owner:
+            self.materializer.ensure_entity(eid)  # a shallow device: learn it from the anchor
+            r = self.q1("SELECT owner, entry, src FROM entities WHERE id=?", eid)
         if r is None:
             return None
         entry = decode(r[1])
         rec = self.record(entry["v"]) if entry["s"] == "live" else None
         return Entity(eid, r[0], entry, rec, r[2])
 
-    def set_entity(self, eid: bytes, entry: dict | None, src: bytes | None) -> bool:
+    def set_entity(self, eid: bytes, entry: dict | None, src: bytes | None, silent: bool = False,
+                   log: bool = True) -> bool:
         """Set (or remove, if entry is None) an entity's state and re-emit its
-        index entries. Returns True if anything changed."""
+        index entries. Returns True if anything changed. silent=True: the
+        state the cached tree roots already hold (a shallow device learning
+        an entity it didn't hold): emissions change, trees aren't marked.
+        log=False (with silent): nothing changed at all, we only learned it --
+        derivation engines aren't told either."""
         r = self.q1("SELECT entry, src, v FROM entities WHERE id=?", eid)
         new = None if entry is None else (encode(entry), src)
         if (None if r is None else (r[0], r[1])) == new:
@@ -596,19 +635,20 @@ class Store:
                 for emb in (rec or {}).get("embeds") or []:
                     if isinstance(emb, dict) and isinstance(emb.get("id"), bytes):
                         self.db.execute("INSERT OR IGNORE INTO refs VALUES(?,?)", (emb["id"], eid))
-            if owner == self.owner and src is None:
+            if owner == self.owner and src is None and log:
                 for o in old_refs:
                     self.db.execute("INSERT OR IGNORE INTO erase_queue VALUES(?)", (o,))
                 for x in {r[2] if r else None, v} - {None}:
                     self.db.execute("INSERT OR IGNORE INTO records_dirty VALUES(?)", (x,))
-            self.log("entity", None, eid)
-            self.reindex(eid)
+            if log:
+                self.log("entity", None, eid)
+            self.reindex(eid, silent=silent, log=log)
         return True
 
     def referenced(self, oid: bytes) -> bool:
         return self.q1("SELECT 1 FROM refs WHERE obj=? LIMIT 1", oid) is not None
 
-    def reindex(self, eid: bytes, maps: Iterable[str] | None = None):
+    def reindex(self, eid: bytes, maps: Iterable[str] | None = None, silent: bool = False, log: bool = True):
         ent = self.entity(eid)
         maps = set(maps) if maps is not None else set(self.rules)
         new = {}
@@ -627,17 +667,21 @@ class Store:
         with self.tx():
             for mk in old.keys() - new.keys():
                 self.db.execute("DELETE FROM emissions WHERE map=? AND key=?", mk)
-                self._key_changed(mk, own or was_own)
+                if log:
+                    self._key_changed(mk, own or was_own, silent)
             for mk, v in new.items():
                 if old.get(mk) != v:
                     self.db.execute(
                         "INSERT OR REPLACE INTO emissions VALUES(?,?,?,?,?,?,?)",
                         (*mk, v, eid, owner_of(eid), own, mark_level(mk[1]))
                     )
-                    self._key_changed(mk, own or was_own)
+                    if log:
+                        self._key_changed(mk, own or was_own, silent)
 
-    def _key_changed(self, mk, own):
+    def _key_changed(self, mk, own, silent=False):
         self.log("key", *mk)
+        if silent:
+            return
         self.db.execute("INSERT OR IGNORE INTO tree_dirty VALUES('all',?,?)", mk)
         if own:
             self.db.execute("INSERT OR IGNORE INTO tree_dirty VALUES('own',?,?)", mk)
@@ -656,8 +700,12 @@ class Store:
     def range(self, map_: str, lo: bytes | None = None, hi: bytes | None = None, owner: bytes | None = None,
               limit: int | None = None, reverse: bool = False, marks: int | None = None):
         """Local (already verified) index range read: [(key, value)]. marks=j
-        returns only keys with mark_level >= j (page boundaries of target 2**j)."""
+        returns only keys with mark_level >= j (page boundaries of target 2**j).
+        On a shallow device, own keys not held yet are first read from the
+        signed trees (`materializer`), so the result is complete."""
         self._check()
+        if self.materializer is not None and (owner is None or owner == self.owner):
+            self.materializer.ensure_range(map_, lo, hi, limit, reverse, marks)
         sql = "SELECT key, value FROM emissions WHERE map=?"
         args: list = [map_]
         if marks is not None:
@@ -680,12 +728,78 @@ class Store:
 
     def count(self, map_: str, lo: bytes | None = None, hi: bytes | None = None, owner: bytes | None = None) -> int:
         self._check()
+        own_n = None
+        if self.materializer is not None and (owner is None or owner == self.owner):
+            own_n = self.materializer.count(map_, lo, hi)  # from the trees' counts, or None
         sql, args = "SELECT COUNT(*) FROM emissions WHERE map=?", [map_]
+        if own_n is not None:
+            if owner is not None:
+                return own_n
+            sql += " AND owner!=?"
+            args.append(self.owner)
         for cond, v in (("key>=?", lo), ("key<?", hi), ("owner=?", owner)):
             if v is not None:
                 sql += " AND " + cond
                 args.append(v)
-        return self.db.execute(sql, args).fetchone()[0]
+        return self.db.execute(sql, args).fetchone()[0] + (own_n or 0)
+
+    # --- held ranges (shallow devices) -----------------------------------------
+    #
+    # [lo, hi) of an own index whose keys at the anchor's trees are all present
+    # locally: held entities' emissions, plus "learned" rows for entities not
+    # held (exactly the tree's entries, never marked dirty). Kept exact across
+    # anchor moves by diffing the held intervals (Repo._merge_head).
+
+    def held_intervals(self, map_: str) -> list[tuple[bytes, bytes | None]]:
+        return sorted(self.q("SELECT lo, hi FROM held_ranges WHERE map=?", map_), key=lambda x: x[0])
+
+    def range_held(self, map_: str, lo: bytes, hi: bytes | None) -> bool:
+        for a, b in self.held_intervals(map_):
+            if a <= lo and (b is None or (hi is not None and hi <= b)):
+                return True
+        return False
+
+    def add_held(self, map_: str, lo: bytes, hi: bytes | None):
+        """Add [lo, hi) to the held set of `map_`, merging overlapping intervals."""
+        ivs = self.held_intervals(map_) + [(lo, hi)]
+        ivs.sort(key=lambda x: x[0])
+        merged: list[list] = []
+        for a, b in ivs:
+            if merged and (merged[-1][1] is None or a <= merged[-1][1]):
+                if merged[-1][1] is not None and (b is None or b > merged[-1][1]):
+                    merged[-1][1] = b
+            else:
+                merged.append([a, b])
+        self.db.execute("DELETE FROM held_ranges WHERE map=?", (map_,))
+        self.db.executemany("INSERT INTO held_ranges VALUES(?,?,?)", [(map_, a, b) for a, b in merged])
+
+    def drop_held(self, map_: str):
+        """Forget the held set of `map_` and the learned rows in it."""
+        self.db.execute("DELETE FROM held_ranges WHERE map=?", (map_,))
+        self.db.execute("DELETE FROM emissions WHERE map=? AND owner=? AND entity NOT IN "
+                        "(SELECT id FROM entities)", (map_, self.owner))
+
+    def learn_emission(self, map_: str, key: bytes, value, log: bool = False) -> bool:
+        """Record an own tree entry of an entity we don't hold (value=MISSING:
+        it left the tree). Held entities' rows are theirs; returns whether a
+        row was added, changed or removed."""
+        eid = entity_of_key(key)
+        if self.held(eid):
+            return False
+        changed = False
+        if value is MISSING:
+            cur = self.db.execute("DELETE FROM emissions WHERE map=? AND key=?", (map_, key))
+            changed = cur.rowcount > 0
+        else:
+            vb = encode(value)
+            r = self.q1("SELECT value FROM emissions WHERE map=? AND key=?", map_, key)
+            changed = r is None or r[0] != vb
+            if changed:
+                self.db.execute("INSERT OR REPLACE INTO emissions VALUES(?,?,?,?,?,?,?)",
+                                (map_, key, vb, eid, owner_of(eid), 1, mark_level(key)))
+        if changed and log:
+            self.log("key", map_, key)
+        return changed
 
     def build_root(self, map_: str, own: bool = False) -> bytes:
         """Authenticated tree root over an index: own entities only (the `mine`
@@ -694,7 +808,7 @@ class Store:
         meta = f"root:{scope}:{map_}"
         cached = self.get_meta(meta)
         with self.tx():
-            if cached is not None and self.has_node(cached):
+            if cached is not None and (self.has_node(cached) or (own and self.remote_nodes is not None)):
                 changes = {}
                 for (k,) in self.q("SELECT key FROM tree_dirty WHERE scope=? AND map=?", scope, map_):
                     r = self.q1("SELECT value, own FROM emissions WHERE map=? AND key=?", map_, k)
@@ -751,36 +865,50 @@ class Store:
 
     # --- checkpoints ------------------------------------------------------------
 
-    def checkpoint_path(self, owner, view, seq) -> str:
-        return self.prefix(owner) + layout.view_checkpoint(view, seq)
+    # Checkpoints are content-addressed files; several publishers may sign
+    # siblings (same seq). `pos` orders the ones this device adopted or built:
+    # the latest is the head of our local chain (v4, C.D).
 
-    def save_checkpoint(self, cp: dict, digest: bytes):
-        if self.q1("SELECT 1 FROM checkpoints WHERE owner=? AND view=? AND seq=?", cp["id"], cp["view"], cp["seq"]):
-            return
-        self.write_file(self.checkpoint_path(cp["id"], cp["view"], cp["seq"]), encode(cp))
-        self.db.execute("INSERT OR IGNORE INTO checkpoints VALUES(?,?,?,?)", (cp["id"], cp["view"], cp["seq"], digest))
+    def checkpoint_path(self, owner, view, digest) -> str:
+        return self.prefix(owner) + layout.view_checkpoint(view, digest)
 
-    def _cp(self, owner, view, seq):
-        data = self.files.get(self.checkpoint_path(owner, view, seq))
+    def save_checkpoint(self, cp: dict, digest: bytes, adopt: bool = True):
+        """Store a verified checkpoint; `adopt` makes it our latest for its view."""
+        known = self.q1("SELECT pos FROM checkpoints WHERE digest=?", digest)
+        if known is None:
+            self.write_file(self.checkpoint_path(cp["id"], cp["view"], digest), encode(cp))
+            self.db.execute("INSERT INTO checkpoints VALUES(?,?,?,?,NULL)", (cp["id"], cp["view"], cp["seq"], digest))
+        if adopt:
+            top = self.q1("SELECT MAX(pos) FROM checkpoints WHERE owner=? AND view=?", cp["id"], cp["view"])[0]
+            cur = self.q1("SELECT digest FROM checkpoints WHERE owner=? AND view=? AND pos=?", cp["id"], cp["view"],
+                          top) if top is not None else None
+            if cur is None or cur[0] != digest:
+                self.db.execute("UPDATE checkpoints SET pos=? WHERE digest=?", ((top or 0) + 1, digest))
+
+    def _cp(self, owner, view, digest):
+        data = self.files.get(self.checkpoint_path(owner, view, digest))
         return decode(data) if data else None
 
     def latest_checkpoint(self, owner, view="mine"):
-        r = self.q1("SELECT seq, digest FROM checkpoints WHERE owner=? AND view=? ORDER BY seq DESC LIMIT 1",
-                    owner, view)
-        return (self._cp(owner, view, r[0]), r[1]) if r else (None, None)
+        r = self.q1("SELECT digest FROM checkpoints WHERE owner=? AND view=? AND pos IS NOT NULL ORDER BY pos DESC "
+                    "LIMIT 1", owner, view)
+        return (self._cp(owner, view, r[0]), r[0]) if r else (None, None)
 
     def recent_checkpoints(self, owner, view, n):
-        return [self._cp(owner, view, s) for (s,) in self.q(
-            "SELECT seq FROM checkpoints WHERE owner=? AND view=? ORDER BY seq DESC LIMIT ?", owner, view, n)]
+        """Our last n adopted checkpoints of a view, newest first."""
+        return [self._cp(owner, view, d) for (d,) in self.q(
+            "SELECT digest FROM checkpoints WHERE owner=? AND view=? AND pos IS NOT NULL ORDER BY pos DESC LIMIT ?",
+            owner, view, n)]
 
-    def checkpoint_by_seq(self, owner, view, seq):
-        if self.q1("SELECT 1 FROM checkpoints WHERE owner=? AND view=? AND seq=?", owner, view, seq) is None:
-            return None
-        return self._cp(owner, view, seq)
+    def checkpoint_back(self, owner, view, n):
+        """The adopted checkpoint n positions before our latest (retention), or None."""
+        r = self.q("SELECT digest FROM checkpoints WHERE owner=? AND view=? AND pos IS NOT NULL ORDER BY pos DESC "
+                   "LIMIT 1 OFFSET ?", owner, view, n)
+        return self._cp(owner, view, r[0][0]) if r else None
 
     def checkpoint_by_digest(self, digest):
-        r = self.q1("SELECT owner, view, seq FROM checkpoints WHERE digest=?", digest)
-        return self._cp(*r) if r else None
+        r = self.q1("SELECT owner, view FROM checkpoints WHERE digest=?", digest)
+        return self._cp(r[0], r[1], digest) if r else None
 
     # --- packs ----------------------------------------------------------------------
 

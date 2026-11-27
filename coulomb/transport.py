@@ -23,6 +23,11 @@ class FetchError(IOError):
     pass
 
 
+class PushRejected(IOError):
+    """The target refused an update because it changed underneath us (a git
+    push that isn't a fast-forward): another device won a race (C.D)."""
+
+
 class Fetcher(Protocol):
     def get(self, url: str, mutable: bool = False) -> bytes | None:
         """Bytes at url, None for not-found; raise FetchError otherwise."""
@@ -81,6 +86,10 @@ class HttpFetcher:
 
 
 class Target(Protocol):
+    """Where a device publishes. Optional: `put_if(path, data, expect)` --
+    write only if the current bytes are `expect` (None: absent); returns
+    whether it wrote (compare-and-swap for view heads, C.D)."""
+
     name: str
 
     def put(self, path: str, data: bytes) -> None: ...
@@ -111,6 +120,25 @@ class DirTarget:
         except FileNotFoundError:
             pass
 
+    def put_if(self, path: str, data: bytes, expect: bytes | None) -> bool:
+        """Compare-and-swap under an exclusive lock file next to the target
+        (atomic among processes sharing this directory)."""
+        import fcntl
+
+        lock = self.root / ".coulomb-lock"
+        self.root.mkdir(parents=True, exist_ok=True)
+        with open(lock, "a+b") as f:
+            fcntl.flock(f, fcntl.LOCK_EX)
+            try:
+                p = self.root / path
+                cur = p.read_bytes() if p.exists() else None
+                if cur != expect:
+                    return False
+                self.put(path, data)
+                return True
+            finally:
+                fcntl.flock(f, fcntl.LOCK_UN)
+
 
 class GitTarget(DirTarget):
     """A directory inside a git working tree (e.g. a GitHub Pages repo);
@@ -120,7 +148,12 @@ class GitTarget(DirTarget):
         super().__init__(path, name or f"git:{Path(path).resolve()}")
         self.message, self.push = message, push
 
+    put_if = None  # the push is the compare-and-swap: a rejected push raises PushRejected
+
     def finish(self):
+        """Commit; with push=True, push. A rejected push (someone else pushed
+        first) resets the working tree to the remote and raises PushRejected:
+        the round lost, and the next one re-sends from the confirmed cursor."""
         if not (self.writes or self.deletes):
             return False
         git = ["git", "-C", str(self.root)]
@@ -128,9 +161,13 @@ class GitTarget(DirTarget):
         r = subprocess.run([*git, "commit", "-q", "-m", self.message], capture_output=True)
         if r.returncode != 0 and b"nothing to commit" not in r.stdout + r.stderr:
             raise IOError(r.stderr.decode() or r.stdout.decode())
-        if self.push:
-            subprocess.run([*git, "push", "-q"], check=True, capture_output=True)
         self.writes, self.deletes = [], []
+        if self.push:
+            r = subprocess.run([*git, "push", "-q"], capture_output=True)
+            if r.returncode != 0:
+                subprocess.run([*git, "fetch", "-q"], check=True, capture_output=True)
+                subprocess.run([*git, "reset", "-q", "--hard", "@{u}"], check=True, capture_output=True)
+                raise PushRejected(r.stderr.decode().strip())
         return True
 
 
@@ -177,7 +214,8 @@ class S3Target:
         self.writes: list[str] = []
         self.deletes: list[str] = []
 
-    def _request(self, method: str, path: str, data: bytes = b"", extra: dict | None = None):
+    def _request(self, method: str, path: str, data: bytes = b"", extra: dict | None = None,
+                 conditional: dict | None = None) -> bool:
         from . import layout
 
         url = f"{self.endpoint}/{self.bucket}/{self.prefix}{urllib.parse.quote(path, safe='/')}"
@@ -187,13 +225,17 @@ class S3Target:
         headers.pop("host")
         if method == "PUT":
             headers["cache-control"] = layout.cache_control(path)  # unsigned: proxies may rewrite
+        headers.update(conditional or {})
         req = urllib.request.Request(url, data=data if method == "PUT" else None, method=method, headers=headers)
         try:
             with urllib.request.urlopen(req, timeout=self.timeout) as r:
                 r.read()
         except urllib.error.HTTPError as e:
+            if conditional and e.code in (409, 412):
+                return False  # precondition failed: someone else wrote first
             if not (method == "DELETE" and e.code == 404):
                 raise FetchError(f"{method} {url}: HTTP {e.code} {e.read()[:200]!r}") from e
+        return True
 
     def put(self, path: str, data: bytes) -> None:
         from . import layout
@@ -204,6 +246,18 @@ class S3Target:
     def delete(self, path: str) -> None:
         self._request("DELETE", path)
         self.deletes.append(path)
+
+    def put_if(self, path: str, data: bytes, expect: bytes | None) -> bool:
+        """Conditional write (S3/R2 conditional writes): If-Match the ETag of
+        `expect` (MD5 of the bytes for a single-part PUT), or If-None-Match: *
+        when the path should be absent."""
+        from . import layout
+
+        cond = {"if-none-match": "*"} if expect is None else {"if-match": f'"{hashlib.md5(expect).hexdigest()}"'}
+        ok = self._request("PUT", path, data, {"content-type": layout.content_type(path)}, conditional=cond)
+        if ok:
+            self.writes.append(path)
+        return ok
 
 
 def file_digest(data: bytes) -> bytes:

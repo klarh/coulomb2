@@ -13,8 +13,9 @@ def view_head(view: str) -> str:
     return f"{ROOT}views/{view}/head.cbor"
 
 
-def view_checkpoint(view: str, seq: int) -> str:
-    return f"{ROOT}views/{view}/cp/{seq}.cbor"
+def view_checkpoint(view: str, digest: bytes) -> str:
+    """Content-addressed (v4): parallel publishers' siblings never collide."""
+    return f"{ROOT}views/{view}/cp/{b32(digest)}.cbor"
 
 
 def writer_head(wid: bytes) -> str:

@@ -315,6 +315,57 @@ def get(root: bytes, key: bytes, fetch: Fetch, visited: set | None = None):
     return MISSING
 
 
+def iter_range(root: bytes, fetch: Fetch, lo: bytes | None = None, hi: bytes | None = None,
+               reverse: bool = False):
+    """Lazily yield (key, value) with lo <= key < hi in key order (descending
+    if reverse), loading only the nodes on the way: a caller that stops after
+    n entries costs O(depth + n / fanout) node loads. Entries are authentic
+    (content-addressed path from the root); consuming the whole range is as
+    complete as `walk`."""
+
+    def rec(d, level):
+        node = load(fetch, d)
+        if level is not None and node["l"] != level:
+            raise TreeError("node at wrong level")
+        es = node["e"]
+        if node["l"] == 0:
+            items = [(k, v) for k, v in es if (lo is None or k >= lo) and (hi is None or k < hi)]
+            yield from (reversed(items) if reverse else items)
+            return
+        kids = []
+        for i, (fk, child, _count) in enumerate(es):
+            cu = es[i + 1][0] if i + 1 < len(es) else None
+            if _intersects(fk, cu, lo, hi):
+                kids.append(child)
+        for child in (reversed(kids) if reverse else kids):
+            yield from rec(child, node["l"] - 1)
+
+    yield from rec(root, None)
+
+
+def count_range(root: bytes, fetch: Fetch, lo: bytes | None = None, hi: bytes | None = None) -> int:
+    """Number of keys in [lo, hi), from the nodes' child counts: loads only the
+    two boundary paths, O(depth * fanout) -- not the entries in between."""
+
+    def rec(d, lower, upper):
+        node = load(fetch, d)
+        es = node["e"]
+        if node["l"] == 0:
+            return sum(1 for k, _ in es if (lo is None or k >= lo) and (hi is None or k < hi))
+        n = 0
+        for i, (fk, child, c) in enumerate(es):
+            cu = es[i + 1][0] if i + 1 < len(es) else upper
+            if not _intersects(fk, cu, lo, hi):
+                continue
+            if (lo is None or fk >= lo) and (hi is None or (cu is not None and cu <= hi)):
+                n += c  # wholly inside
+            else:
+                n += rec(child, fk, cu)
+        return n
+
+    return rec(root, None, None)
+
+
 def walk_held(root: bytes, fetch: Fetch) -> list:
     """Entries under `root` in the nodes we hold (a partial clone): subtrees
     whose nodes are missing are skipped. Every entry returned is authentic

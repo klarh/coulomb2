@@ -14,7 +14,7 @@ from dataclasses import dataclass, field
 from dataclasses import replace as dc_replace
 
 from . import layout, tree
-from .checkpoint import verify_checkpoint
+from .checkpoint import SiblingCheckpoint, verify_checkpoint
 from .codec import decode, encode
 from .identity import VerifiedAuthority, retired_digest, verify_identity
 from .ids import entity_key, entity_of_key, object_id, prefix_range, split_oid
@@ -81,7 +81,7 @@ class NodeFetcher:
     def __call__(self, d: bytes) -> bytes:
         if self.source is not None:
             try:
-                return self.store.fetch_node(d, self.source)
+                return self.store.fetch_node(d, self.source, remote=False)
             except tree.MissingNode:
                 pass
         elif d in self._mem:
@@ -91,7 +91,8 @@ class NodeFetcher:
             raise tree.MissingNode(d) from None
         self.remote += 1
         if self.source is not None:
-            self.store.put_node(data, self.source)
+            # our own nodes read back from our location: kept, not re-published
+            self.store.put_node(data, self.source, fetched=self.source == self.store.owner)
         else:
             self._mem[d] = data
         return data
@@ -374,7 +375,11 @@ def sync_source(store: Store, iid: bytes, fetcher: Fetcher, fetch_embeds: bool =
         raise SyncError("not subscribed")
     report = SyncReport(iid)
     auth, base = fetch_identity(store, iid, sub["locations"], fetcher)
-    cp, cpd = fetch_checkpoint(store, auth, base, fetcher)
+    try:
+        cp, cpd = fetch_checkpoint(store, auth, base, fetcher)
+    except SiblingCheckpoint:  # a parallel push by another of their devices: not newer (C.D)
+        report.unchanged = True
+        return report
     report.checkpoint_seq = cp["seq"]
     prev_cpd = store.get_meta("sub_cp:" + iid.hex())
     if prev_cpd == cpd:

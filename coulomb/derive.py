@@ -375,6 +375,50 @@ class Engine:
         self.gc()
         return changes
 
+    def sync_routed(self, manifests=(), files=(), deletes=()) -> dict[str, bytes | None]:
+        """For a device that never evaluated the root manifest (a shallow
+        device, C.D): bring up to date only the sub-manifests and files the
+        app's routes name for what changed, plus anything already known here
+        that the change log marked. `manifests`: [(rule, key)], evaluated and
+        all their files written; `files`: [(path, rule, key)]; `deletes`:
+        paths the routes decided are gone. Returns {path: bytes | None}."""
+        st, ns = self.store, self.ns
+        self.refresh()
+        changes: dict[str, bytes | None] = {}
+        with st.tx():
+            for r, k in manifests:
+                kb = encode(k)
+                if self._x("SELECT 1 FROM manifests WHERE ns=? AND rule=? AND key=?", ns, r, kb).fetchone() is None:
+                    # root=1: a seeded manifest is never dropped by a parent we don't evaluate
+                    self._x("INSERT INTO manifests VALUES(?,?,?,NULL,?,?,1)", ns, r, kb, encode({}), encode([]))
+                self._x("INSERT OR IGNORE INTO dirty_manifests VALUES(?,?,?)", ns, r, kb)
+            for path, r, k in files:
+                row = self._x("SELECT rule, key FROM outputs WHERE ns=? AND path=?", ns, path).fetchone()
+                if row is None or row != (r, encode(k)):
+                    self._x("INSERT OR REPLACE INTO outputs VALUES(?,?,?,?,NULL,NULL,NULL)", ns, path, r, encode(k))
+                self._x("INSERT OR IGNORE INTO dirty_outputs VALUES(?,?)", ns, path)
+            for path in deletes:
+                self._drop_output(path, None)
+                self._x("DELETE FROM dirty_outputs WHERE ns=? AND path=?", ns, path)
+                changes[path] = None
+            while True:
+                row = self._x("SELECT rule, key FROM dirty_manifests WHERE ns=? LIMIT 1", ns).fetchone()
+                if row is None:
+                    break
+                self._x("DELETE FROM dirty_manifests WHERE ns=? AND rule=? AND key=?", ns, *row)
+                self._apply_manifest(row[0], row[1], changes)
+            for (path,) in self._x("SELECT path FROM dirty_outputs WHERE ns=?", ns).fetchall():
+                self._x("DELETE FROM dirty_outputs WHERE ns=? AND path=?", ns, path)
+                out = self._x("SELECT rule, key, hash FROM outputs WHERE ns=? AND path=?", ns, path).fetchone()
+                if out is None:
+                    continue
+                value, h = self._get(out[0], decode(out[1]))
+                if h != out[2]:
+                    changes[path] = value.encode("utf-8") if isinstance(value, str) else value
+                    self._x("UPDATE outputs SET hash=? WHERE ns=? AND path=?", h, ns, path)
+        self.gc()
+        return changes
+
     def _apply_manifest(self, rule: str, kb: bytes, changes: dict):
         ns = self.ns
         row = self._x("SELECT hash, files, subs FROM manifests WHERE ns=? AND rule=? AND key=?", ns, rule, kb).fetchone()

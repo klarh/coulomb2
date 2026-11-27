@@ -18,6 +18,7 @@ from . import layout, tree
 from .checkpoint import (
     RULE_FULL,
     RULE_MINE,
+    checkpoint_digest,
     frontier_of,
     make_checkpoint,
     verify_checkpoint,
@@ -29,6 +30,7 @@ from .hints import handle_hint, make_hint, send_hint
 from .identity import (
     VerifiedAuthority,
     identity_id,
+    make_admin_cert,
     make_authority,
     make_controller_cert,
     make_envelope,
@@ -40,6 +42,7 @@ from .identity import (
 from .ids import b32, entity_key, entity_of_key, object_id, owner_of
 from .index import CORE_RULES, EntryError, IndexRule, parse_entry
 from .pack import CATALOG, COMMIT_BLOCK, make_catalog, make_pack, pack_path
+from .pages import mark_level
 from .store import Store
 from .sync import (
     NodeFetcher,
@@ -54,12 +57,13 @@ from .sync import (
     fetch_object,
     fetch_pack,
     follow,
+    get_any,
     pull_writer,
     subscriptions,
     sync_source,
     writer_bases,
 )
-from .transport import Fetcher, Target
+from .transport import Fetcher, PushRejected, Target
 from .writer import (
     accepted_limit,
     check_commit,
@@ -77,6 +81,10 @@ RECORD_CHUNK = 64  # target records per record pack
 
 class RepoError(Exception):
     pass
+
+
+class PublishConflict(RepoError):
+    """No confirmed round within the allowed attempts (sustained contention)."""
 
 
 class WriterStateError(RepoError):
@@ -97,6 +105,104 @@ class BuildResult:
     erased: list = field(default_factory=list)
 
 
+class Materializer:
+    """A shallow device's on-demand reader (C.D): before the store answers a
+    read of our own data, missing parts are read from the anchor's signed
+    trees -- a range (lazily, stopping after `limit` matches) or an entity
+    (point lookup + its record). Only learning: nothing is marked changed."""
+
+    def __init__(self, repo: Repo):
+        self.repo = repo
+        self.busy = False
+        self.fetched = 0  # distinct tree entries learned (tests/metrics)
+
+    def _active(self) -> bool:
+        st = self.repo.store
+        return not self.busy and self.repo.fetcher is not None and bool(st.anchor(self.repo.iid)) \
+            and not st.anchor_complete(self.repo.iid)
+
+    def ensure_range(self, map_, lo, hi, limit, reverse, marks):
+        st = self.repo.store
+        if not self._active() or map_ not in st.rules:
+            return
+        lo_ = lo or b""
+        if st.range_held(map_, lo_, hi):
+            return
+        root = st.get_meta(f"root:own:{map_}")
+        if root is None:
+            return
+        self.busy = True
+        try:
+            with st.unguarded(), st.tx():
+                n, last, done = 0, None, True
+                for k, v in tree.iter_range(root, st.fetch_node, lo, hi, reverse):
+                    self.fetched += st.learn_emission(map_, k, v)
+                    last = k
+                    if marks is None or mark_level(k) >= marks:
+                        n += 1
+                        if limit is not None and n >= limit:
+                            done = False
+                            break
+                if done:
+                    st.add_held(map_, lo_, hi)
+                elif reverse:
+                    st.add_held(map_, last, hi)
+                else:
+                    st.add_held(map_, lo_, last + b"\x00")
+        finally:
+            self.busy = False
+
+    def count(self, map_, lo, hi) -> int | None:
+        """Own keys in [lo, hi) without reading them: the cached tree's node
+        counts, corrected by keys changed locally since the last fold (only
+        held entities change, so their local rows are the truth). None: count
+        locally (complete device, held range, or unknown map)."""
+        st = self.repo.store
+        if not self._active() or map_ not in st.rules or st.range_held(map_, lo or b"", hi):
+            return None
+        root = st.get_meta(f"root:own:{map_}")
+        if root is None:
+            return None
+        self.busy = True
+        try:
+            n = tree.count_range(root, st.fetch_node, lo, hi)
+            sql, args = "SELECT key FROM tree_dirty WHERE scope='own' AND map=?", [map_]
+            for cond, v in (("key>=?", lo), ("key<?", hi)):
+                if v is not None:
+                    sql += " AND " + cond
+                    args.append(v)
+            for (k,) in st.q(sql, *args):
+                in_tree = tree.get(root, k, st.fetch_node) is not tree.MISSING
+                here = st.q1("SELECT 1 FROM emissions WHERE map=? AND key=?", map_, k) is not None
+                n += here - in_tree
+            return n
+        finally:
+            self.busy = False
+
+    def ensure_entity(self, eid: bytes):
+        st, repo = self.repo.store, self.repo
+        if not self._active():
+            return
+        self.busy = True
+        try:
+            with st.unguarded(), st.tx():
+                known, entry = st.base(eid)
+                if not known:
+                    cp = st.checkpoint_by_digest(st.get_meta("anchor_cp:" + repo.iid.hex()))
+                    raw = tree.get(cp["roots"]["archive"], entity_key(eid), st.fetch_node)
+                    entry = None if raw is tree.MISSING else parse_entry(eid, raw)[0]
+                    st.set_base(eid, entry)
+                if entry is None:
+                    return
+                base = st.get_meta("own_base") or repo.authority.locations[0]
+                repo._fetch_value(entry, base, repo.fetcher)
+                if entry["s"] == "live" and not st.has_object(entry["v"]):
+                    return  # unavailable: not held
+                st.set_entity(eid, entry, None, silent=True, log=False)
+        finally:
+            self.busy = False
+
+
 class Repo:
     def __init__(self, path: str | Path | None, store: Store, keys: dict, clock=now_ms):
         self.path = Path(path) if path else None
@@ -107,6 +213,7 @@ class Repo:
         self._batch: list | None = None
         self._auth: tuple[bytes, VerifiedAuthority] | None = None
         self.fetcher: Fetcher | None = None  # set by bootstrap/pull; lets a shallow device resolve on demand
+        store.materializer = Materializer(self)
 
     # --- construction ---------------------------------------------------------------
 
@@ -139,7 +246,8 @@ class Repo:
         store = cls._open_store(path, rules, iid)
         store.save_identity(verify_identity(make_envelope(g, None, auth), iid))
         keys = {"identity": iid, "controller": controller.seed, "writer": writer.seed, "wid": wid,
-                "publisher": publisher.seed, "locations": list(locations)}
+                "publisher": publisher.seed, "locations": list(locations), "label": label,
+                "admin_cert": make_admin_cert(iid, 0, publisher.public, label, at, controller)}
         repo = cls(path, store, keys, clock)
         repo._save_keys()
         return repo, rec
@@ -157,7 +265,8 @@ class Repo:
         auth = verify_identity(envelope, iid)
         store.save_identity(auth)
         keys = {"identity": iid, "controller": None, "writer": SigningKey.generate().seed, "wid": None,
-                "publisher": None, "label": label, "locations": list(auth.locations)}
+                "publisher": SigningKey.generate().seed, "label": label, "locations": list(auth.locations),
+                "admin_cert": None}
         repo = cls(path, store, keys, clock)
         repo._save_keys()
         return repo
@@ -193,42 +302,128 @@ class Repo:
     def envelope_bytes(self) -> bytes:
         return encode(self.store.envelope(self.iid))
 
+    @property
+    def device_key(self) -> bytes | None:
+        """This device's public publisher/admin key."""
+        seed = self.keys.get("publisher")
+        if seed is None:
+            return None
+        if getattr(self, "_device_pub", (None,))[0] != seed:
+            self._device_pub = (seed, SigningKey(seed).public)
+        return self._device_pub[1]
+
+    def is_publisher(self, view: str = "mine") -> bool:
+        """Does the authority grant this device's key publishing `view`?"""
+        key = self.device_key
+        return key is not None and self.authority.publisher_may_sign(key, view)
+
+    @property
+    def is_admin(self) -> bool:
+        """Can this device sign authority updates (controller, or a valid admin cert)?"""
+        if self.keys.get("controller"):
+            return True
+        key = self.device_key
+        return key is not None and self.authority.may_sign_authority(key, self.keys.get("admin_cert"))
+
+    def _authority_signer(self, gen: int):
+        """(signing key, admin cert or None) for an authority of generation `gen`."""
+        if self.keys.get("controller"):
+            return self._key("controller"), None
+        cert = self.keys.get("admin_cert")
+        if cert is None or cert["gen"] != gen:
+            raise RepoError("this device is not an admin (it needs an admin cert for this generation)")
+        if cert["key"] in self.authority.revoked:
+            raise RepoError("this device's admin key has been revoked")
+        return self._key("publisher"), cert
+
     def _publish_authority(self, *, writers=None, publishers=None, locations=None, gen=None, cert="keep",
-                           controller: SigningKey | None = None, retired="keep"):
+                           controller: SigningKey | None = None, retired="keep", revoked=None):
+        """Sign and store the next authority state, as the controller or as an
+        admin (the envelope then carries this device's admin cert)."""
         cur = self.authority
         env = self.store.envelope(self.iid)
         gen = cur.gen if gen is None else gen
+        if controller is not None:
+            key, admin = controller, None
+        else:
+            key, admin = self._authority_signer(gen)
+        if revoked is None:
+            revoked = cur.revoked if gen == cur.gen else ()
         auth = make_authority(
             self.iid, gen, cur.rev + 1,
             cur.locations if locations is None else locations,
             cur.writers if writers is None else writers,
             {k: sorted(v) for k, v in (cur.publishers if publishers is None else publishers).items()},
-            cur.digest, self.clock(), controller or self._key("controller"),
+            cur.digest, self.clock(), key,
             cur.retired if retired == "keep" else retired,
+            revoked,
         )
-        new_env = make_envelope(env["genesis"], env["cert"] if cert == "keep" else cert, auth)
+        new_env = make_envelope(env["genesis"], env["cert"] if cert == "keep" else cert, auth, admin)
         verified = verify_identity(new_env, self.iid, cur.seen)
         self.store.save_identity(verified)
         return verified
 
-    def writer_request(self, inbox: list[str] | None = None) -> dict:
-        """What a new device hands to the controller device. `inbox`: where
-        this device will upload its commits and objects, if not to the
-        identity's locations (e.g. a bucket prefix only it can write)."""
+    def device_request(self, inbox: list[str] | None = None) -> dict:
+        """What a new device hands to an admin device: its writer key and its
+        device key (publisher, and admin once certified). `inbox`: where this
+        device will upload its commits and objects, if not to the identity's
+        locations (e.g. a bucket prefix only it can write)."""
         req = {"key": self.writer_key.public, "label": self.keys.get("label", "device")}
+        if self.keys.get("publisher"):
+            req["device"] = self._key("publisher").public
         if inbox:
             req["inbox"] = list(inbox)
         return req
 
-    def grant_writer(self, request: dict, scope: dict | None = None) -> bytes:
-        """Grant a writer. `scope` ({"types": [...], "delete": bool}) limits
-        what its ops may introduce (e.g. a posting-only web session)."""
+    writer_request = device_request
+
+    def grant_device(self, request: dict, scope: dict | None = None, views=("mine",)) -> bytes:
+        """(Admin.) Grant a device: its writer, plus a publisher grant for its
+        device key over `views` (every device builds and publishes `mine`,
+        C.D; views=() grants only the writer). `scope` ({"types": [...],
+        "delete": bool}) limits what its ops may introduce (e.g. a
+        posting-only web session). Scoped devices and devices with an inbox
+        (no credentials for the location) get no publisher grant."""
         wid = os.urandom(16)
         writers = dict(self.authority.writers)
         writers[wid] = make_writer_grant(request["key"], request["label"], self.clock(),
                                          inbox=request.get("inbox"), scope=scope)
-        self._publish_authority(writers=writers)
+        pubs = dict(self.authority.publishers)
+        if request.get("device") and views and scope is None and not request.get("inbox"):
+            pubs[request["device"]] = set(pubs.get(request["device"], set())) | set(views)
+        self._publish_authority(writers=writers, publishers=pubs)
         return wid
+
+    grant_writer = grant_device
+
+    def issue_admin(self, request: dict) -> dict:
+        """(Controller.) An admin cert for a device key: that device may then
+        sign authority updates itself (grant and revoke devices, change
+        locations). Hand it to the device, which calls `install_admin`."""
+        cur = self.authority
+        return make_admin_cert(self.iid, cur.gen, request["device"], request.get("label", "device"), self.clock(),
+                               self._key("controller"))
+
+    def install_admin(self, cert: dict):
+        """Store an admin cert for this device's key (checked against the
+        current authority: signed by its controller, this generation, not revoked)."""
+        from .crypto import verify_struct
+
+        auth = self.authority
+        pub = self._key("publisher").public
+        if cert.get("key") != pub or cert.get("id") != self.iid or cert.get("gen") != auth.gen \
+                or not verify_struct(auth.controller, "admin", cert) or pub in auth.revoked:
+            raise RepoError("admin cert does not match this device, identity or controller generation")
+        self.keys["admin_cert"] = cert
+        self._save_keys()
+
+    def revoke_admin(self, key: bytes, publisher: bool = True):
+        """(Admin.) Revoke an admin key for this generation (and, by default,
+        its publisher grant). Clients that saw this never accept an authority
+        signed by it, or one that drops it from `revoked` (§3)."""
+        cur = self.authority
+        pubs = {k: v for k, v in cur.publishers.items() if not (publisher and k == key)}
+        self._publish_authority(publishers=pubs, revoked=sorted(set(cur.revoked) | {key}))
 
     def set_writer_inbox(self, wid: bytes, inbox: list[str] | None):
         writers = dict(self.authority.writers)
@@ -271,6 +466,7 @@ class Repo:
         self._publish_authority(writers=writers)
 
     def grant_publisher(self, key: bytes, views=("*",)):
+        """(Admin.) A publisher grant for `key` over `views`."""
         pubs = dict(self.authority.publishers)
         pubs[key] = set(views)
         self._publish_authority(publishers=pubs)
@@ -286,6 +482,9 @@ class Repo:
         cert = make_controller_cert(self.iid, cur.gen + 1, new_controller.public, self.clock(), recovery_signers)
         self._publish_authority(gen=cur.gen + 1, cert=cert, controller=new_controller)
         self.keys["controller"] = new_controller.seed
+        if self.keys.get("publisher"):  # every admin cert of the old generation is void; re-certify ourselves
+            self.keys["admin_cert"] = make_admin_cert(self.iid, cur.gen + 1, self._key("publisher").public,
+                                                      self.keys.get("label", "device"), self.clock(), new_controller)
         self._save_keys()
 
     def refresh_identity(self, fetcher: Fetcher):
@@ -507,10 +706,21 @@ class Repo:
         catalog = fetch_catalog(fetcher, base)
         out = {}
         own = self.keys.get("wid")
+        st = self.store
         for wid in auth.writers if writers is None else [w for w in writers if w in auth.writers]:
-            out[wid] = pull_writer(self.store, auth, wid, writer_bases(auth, wid, base), fetcher, catalog=catalog)
+            before = st.head_seq(self.iid, wid)
+            out[wid] = pull_writer(st, auth, wid, writer_bases(auth, wid, base), fetcher, catalog=catalog)
             if wid == own and out[wid].get("fork"):
                 raise WriterStateError("this device's writer chain conflicts with its published chain (forked)")
+            if auth.writers[wid].get("inbox") and wid != own:
+                # an inbox writer can't write the location: builders republish its objects
+                with st.tx():
+                    for (v,) in st.q("SELECT v FROM ops WHERE owner=? AND writer=? AND seq>? AND v IS NOT NULL",
+                                     self.iid, wid, before):
+                        st.db.execute("INSERT OR IGNORE INTO authored VALUES(?)", (layout.obj(v),))
+                        for emb in (st.record(v) or {}).get("embeds") or []:
+                            if isinstance(emb, dict) and isinstance(emb.get("id"), bytes):
+                                st.db.execute("INSERT OR IGNORE INTO authored VALUES(?)", (layout.obj(emb["id"]),))
         self.fold()
         return out
 
@@ -539,6 +749,8 @@ class Repo:
         auth, base = self._fetch_own(fetcher)
         cp, cpd = fetch_checkpoint(st, auth, base, fetcher)
         nf = NodeFetcher(st, base, fetcher, self.iid)
+        if not full:
+            st.remote_nodes = nf
         report = {"checkpoint": cp["seq"], "entities": 0, "packs": 0}
         with st.tx():
             st.save_checkpoint(cp, cpd)
@@ -548,6 +760,7 @@ class Repo:
                 report.update(self._load_state(cp, cpd, base, fetcher, nf))
             else:
                 st.set_anchor(self.iid, cp, cpd, complete=False)
+                self._switch_roots(cp)
         self._save_anchor_info(selections)
         if selections:
             self.sync_self(list(selections))
@@ -694,53 +907,269 @@ class Repo:
         return changed
 
     def refresh(self, fetcher: Fetcher | None = None) -> dict:
-        """Shallow device: move the anchor to the latest signed checkpoint
-        (updating held base entries from the archive diff: O(changes)), pull
-        new commits and re-read our selections."""
+        """Catch up with the identity's live `mine` head and every writer:
+        pull new commits, then (if the head isn't ours) merge it. A shallow
+        device moves its anchor there (O(changes), see `_merge_head`) and
+        re-reads its selections."""
         st = self.store
+        fetcher = self._use_fetcher(fetcher)
+        _auth, base = self._fetch_own(fetcher)
+        out = {"pull": self.pull(fetcher)}
+        head = self._live_head(base, fetcher)
+        if head is None:
+            out["checkpoint"], out["moved"] = None, False
+            return out
+        cp, d, _raw = head
+        out["checkpoint"] = cp["seq"]
+        out["moved"] = st.latest_checkpoint(self.iid, "mine")[1] != d
+        if out["moved"]:
+            self._merge_head(cp, d, base, fetcher)
+        return out
+
+    def _use_fetcher(self, fetcher: Fetcher | None) -> Fetcher | None:
         fetcher = fetcher or self.fetcher
         self.fetcher = fetcher
-        auth, base = self._fetch_own(fetcher)
-        cp, cpd = fetch_checkpoint(st, auth, base, fetcher)
-        old_cpd = st.get_meta("anchor_cp:" + self.iid.hex())
-        out = {"checkpoint": cp["seq"], "moved": old_cpd != cpd}
-        if old_cpd != cpd:
-            old = st.checkpoint_by_digest(old_cpd)
-            nf = NodeFetcher(st, base, fetcher, self.iid)
-            held = {e for (e,) in st.q("SELECT entity FROM base WHERE owner=?", self.iid)}
-            try:
-                diff = tree.diff(old["roots"]["archive"], cp["roots"]["archive"], nf)
-                changes = {entity_of_key(k): new for k, (_o, new) in diff.items()}
-            except tree.MissingNode:  # old nodes gone at the host: point lookups for what we hold
-                changes = {e: tree.get(cp["roots"]["archive"], entity_key(e), nf) for e in held}
-            old_anchor = st.anchor(self.iid)
-            between = set()
-            for w, s, _d in cp["frontier"]:
-                between |= {e for (e,) in st.q("SELECT DISTINCT entity FROM ops WHERE owner=? AND writer=? AND seq>? "
-                                               "AND seq<=?", self.iid, w, old_anchor.get(w, 0), s)}
-            with st.tx():
-                st.save_checkpoint(cp, cpd)
-                for r in cp["roots"].values():
-                    st.pin_node(r)
-                for r in old["roots"].values():
-                    st.unpin_node(r)
-                for e, v in changes.items():
-                    if e in held:
-                        st.set_base(e, None if v is tree.MISSING else parse_entry(e, v)[0])
-                # ops now under the anchor are inside the new base entries
-                for e in between - held:
-                    st.db.execute("DELETE FROM base WHERE entity=?", (e,))
-                st.set_anchor(self.iid, cp, cpd, complete=False)
-            self.resolve(between - held)
-            st.refold(self.iid, (set(changes) & held) | between, self._scopes())
-            sels = st.get_meta("self_sel")
-            if sels:
-                self.sync_self([Selection.from_cbor(x) for x in sels], fetcher)
-            # only now: until the new trees were read, nodes they share with the
-            # old ones had no other reference
-            st.collect_nodes()
-        out["pull"] = self.pull(fetcher)
+        st = self.store
+        if fetcher is not None and st.anchor(self.iid) and not st.anchor_complete(self.iid):
+            base = st.get_meta("own_base") or self.authority.locations[0]
+            st.remote_nodes = NodeFetcher(st, base, fetcher, self.iid)
+        return fetcher
+
+    def _live_head(self, base: str, fetcher: Fetcher):
+        """(checkpoint, digest, raw bytes) of the location's `mine` head, or
+        None. A sibling or an older head is returned too: a round builds on
+        whatever is live (our latest may have lost a race)."""
+        raw = fetcher.get(base + layout.view_head("mine"), mutable=True)
+        if raw is None:
+            return None
+        cp, d = verify_checkpoint(raw, self.authority, "mine")
+        return cp, d, raw
+
+    def _switch_roots(self, cp):
+        """Make `cp`'s trees our cached roots (incomplete anchors build on the
+        anchor checkpoint's trees; held entities agree with them, see
+        Store._first_hold)."""
+        st = self.store
+        for m in sorted(st.rules):
+            r = cp["roots"].get(m)
+            if r is None:
+                continue
+            old = st.get_meta(f"root:own:{m}")
+            if old != r:
+                st.pin_node(r)
+                if old is not None:
+                    st.unpin_node(old)
+                st.set_meta(f"root:own:{m}", r)
+
+    def _range_entities(self, a: dict, b: dict) -> set:
+        """Own entities with ops between two frontiers, per writer either way."""
+        st, out = self.store, set()
+        for w in set(a) | set(b):
+            lo, hi = sorted((a.get(w, 0), b.get(w, 0)))
+            if lo != hi:
+                out |= {e for (e,) in st.q("SELECT DISTINCT entity FROM ops WHERE owner=? AND writer=? AND seq>? "
+                                           "AND seq<=?", self.iid, w, lo, hi)}
         return out
+
+    def _merge_head(self, cp, d, base, fetcher):
+        """Adopt the live head `cp` as the checkpoint our next one extends.
+
+        A device with history or a complete anchor already holds every op the
+        head covers once it has pulled (writer chains are published), so its
+        own trees are right: it only records the head. A shallow device
+        re-anchors on the head -- the head's entries are its new base, and
+        ops above it (ours, or ones a sibling covered and this head lacks) are
+        folded on top; the fold is a join, so nothing is lost either way
+        (C.D) -- and switches its cached trees to the head's."""
+        st = self.store
+        if not st.anchor(self.iid) or st.anchor_complete(self.iid):
+            with st.tx():
+                st.save_checkpoint(cp, d)
+            return
+        old_cp = st.checkpoint_by_digest(st.get_meta("anchor_cp:" + self.iid.hex()))
+        nf = NodeFetcher(st, base, fetcher, self.iid)
+        held = {e for (e,) in st.q("SELECT id FROM entities WHERE owner=? AND src IS NULL", self.iid)}
+        held |= {e for (e,) in st.q("SELECT entity FROM base WHERE owner=?", self.iid)}
+        try:
+            diff = tree.diff(old_cp["roots"]["archive"], cp["roots"]["archive"], nf)
+            head_entries = {entity_of_key(k): new for k, (_o, new) in diff.items()}
+            changed = set(head_entries) & held
+        except tree.MissingNode:  # the old trees are gone at the host: point lookups for what we hold
+            head_entries = {e: tree.get(cp["roots"]["archive"], entity_key(e), nf) for e in held}
+            changed = held
+        between = self._range_entities(st.anchor(self.iid), {w: s for w, s, _ in cp["frontier"]})
+        with st.tx():
+            st.save_checkpoint(cp, d)
+            for e in changed:
+                raw = head_entries[e]
+                entry = None if raw is tree.MISSING else parse_entry(e, raw)[0]
+                st.set_base(e, entry)
+                if st.held(e):
+                    self._fetch_value(entry, base, fetcher)
+                    st.set_entity(e, entry, None, silent=True)  # what the head's trees say
+            # entities with ops between the two frontiers: their base is
+            # re-read at the new anchor (unless just set from the diff)
+            for e in between - changed:
+                if not st.held(e):
+                    st.db.execute("DELETE FROM base WHERE entity=?", (e,))
+            st.set_anchor(self.iid, cp, d, complete=False)
+            old_roots = {m: st.get_meta(f"root:own:{m}") for m in st.rules}
+            self._switch_roots(cp)
+            self._update_held(old_roots, cp, nf)
+        self.resolve(between - changed)
+        st.refold(self.iid, changed | between, self._scopes())
+        sels = st.get_meta("self_sel")
+        if sels:
+            self.sync_self([Selection.from_cbor(x) for x in sels], fetcher)
+        # only now: until the new trees were read, nodes they share with the
+        # old ones had no other reference
+        st.collect_nodes()
+
+    def _update_held(self, old_roots: dict, cp, nf):
+        """Keep held ranges exact across an anchor move: apply the trees' diff
+        inside each held interval to the learned rows (logged, so pages that
+        read them are re-derived; trees aren't marked: they are the head's)."""
+        st = self.store
+        for m in st.rules:
+            ivs = st.held_intervals(m)
+            new = cp["roots"].get(m)
+            if not ivs or new is None or old_roots.get(m) in (None, new):
+                continue
+            try:
+                for lo, hi in ivs:
+                    for k, (_o, v) in tree.diff(old_roots[m], new, nf, lo or None, hi).items():
+                        st.learn_emission(m, k, v, log=True)
+            except tree.MissingNode:  # old nodes gone: forget, re-read on demand
+                st.drop_held(m)
+
+    def _adopt_own(self, cp, d):
+        """A shallow device re-anchors on the checkpoint it just signed: its
+        trees are our cached roots, and the entries of entities we folded
+        since the old anchor are the new base."""
+        st = self.store
+        between = self._range_entities(st.anchor(self.iid), {w: s for w, s, _ in cp["frontier"]})
+        with st.tx():
+            for e in between:
+                ent = st.entity(e)
+                if ent is not None and ent.src is None:
+                    st.set_base(e, ent.entry)
+                else:
+                    st.db.execute("DELETE FROM base WHERE entity=?", (e,))
+            st.set_anchor(self.iid, cp, d, complete=False)
+
+    # --- multi-device builders: pull-bump-push (C.D) ------------------------------------------
+
+    def sync_publish(self, fetcher: Fetcher, target: Target, render=None, max_rounds: int = 8,
+                     backoff: float = 0.05) -> dict:
+        """Publish this device's changes the multi-builder way: rounds of
+        pull, merge the live head, build, `render(self)` (the app writes its
+        changed pages), push, confirm -- until a round is confirmed (the live
+        head is ours and covers every writer head). Parallel pushes from other
+        devices only cost extra rounds. Returns a report."""
+        import random
+
+        report = {"rounds": 0, "lost": 0}
+        for i in range(max_rounds):
+            report["rounds"] += 1
+            r = self.publish_round(fetcher, target, render)
+            report["last"] = r
+            if r["confirmed"]:
+                return report
+            report["lost"] += 1
+            if backoff:
+                time.sleep(backoff * (1 + random.random()) * 2 ** min(i, 5))
+        raise PublishConflict(f"no confirmed round after {max_rounds} attempts: {report['last']}")
+
+    def publish_round(self, fetcher: Fetcher, target: Target, render=None, push=True) -> dict:
+        """One round (steps of §10). Split for tests: `prepare_round` then
+        `push_round` then `confirm_round`."""
+        prep = self.prepare_round(fetcher, render)
+        if not push:
+            return prep
+        pushed = self.push_round(target, prep)
+        if not pushed["head_written"]:
+            return {**prep, **pushed, "confirmed": False}
+        return {**prep, **pushed, **self.confirm_round(fetcher, target, prep)}
+
+    def prepare_round(self, fetcher: Fetcher, render=None) -> dict:
+        """Pull every writer, merge the live head, build and render."""
+        st = self.store
+        fetcher = self._use_fetcher(fetcher)
+        try:
+            _auth, base = self._fetch_own(fetcher)
+        except SyncError:
+            if not (self.is_admin and self.store.envelope(self.iid)):
+                raise
+            base = self.authority.locations[0]  # a new identity: this round publishes it
+            self.store.set_meta("own_base", base)
+            self.fetcher = fetcher
+            head = None
+        else:
+            self.pull(fetcher)
+            head = self._live_head(base, fetcher)
+        if head is not None and head[1] != st.latest_checkpoint(self.iid, "mine")[1]:
+            self._merge_head(head[0], head[1], base, fetcher)
+        res = self.build()
+        if render is not None:
+            render(self)
+        cp, d = st.latest_checkpoint(self.iid, "mine")
+        return {"expect": head[2] if head else None, "checkpoint": cp, "digest": d, "build": res}
+
+    def push_round(self, target: Target, prep: dict) -> dict:
+        """Upload what changed (deletions wait for a confirmed round), with
+        the `mine` head last and, where the target supports it, as a
+        compare-and-swap against the head the round started from."""
+        head_path = layout.view_head("mine")
+        cp = prep["checkpoint"]
+        new = encode(cp) if cp is not None else None
+        try:
+            written = publish_journal(self.store, target, self.publishable, deletes=False, advance=False,
+                                      skip=(head_path,))
+        except PushRejected:
+            return {"head_written": False, "written": [], "reason": "push rejected"}
+        if new is None or new == prep["expect"]:
+            return {"head_written": True, "written": written["written"]}
+        put_if = getattr(target, "put_if", None)
+        if put_if is not None:
+            if not put_if(head_path, new, prep["expect"]):
+                return {"head_written": False, "written": written["written"], "reason": "head changed"}
+        else:
+            target.put(head_path, new)
+            try:
+                finish = getattr(target, "finish", None)
+                if finish is not None:
+                    finish()
+            except PushRejected:
+                return {"head_written": False, "written": written["written"], "reason": "push rejected"}
+        return {"head_written": True, "written": written["written"] + [head_path]}
+
+    def confirm_round(self, fetcher: Fetcher, target: Target, prep: dict) -> dict:
+        """Re-read the live head and every writer head. Confirmed iff the head
+        is the one we built on or pushed and no writer is ahead of its
+        frontier; then deferred deletions go out and the target's cursor moves."""
+        auth, base = self._fetch_own(fetcher)
+        head = self._live_head(base, fetcher)
+        if head is None or head[1] != prep["digest"]:
+            return {"confirmed": False, "reason": "head replaced"}
+        fr = frontier_of(head[0])
+        for w, g in auth.writers.items():
+            data = get_any(fetcher, writer_bases(auth, w, base), layout.writer_head(w), mutable=True)
+            if data is None:
+                continue
+            try:
+                h, _ = check_commit(data, auth)
+            except ValueError:
+                continue
+            limit = h["seq"]
+            end = g.get("end")
+            if end == "none":
+                continue
+            if isinstance(end, list):
+                limit = min(limit, end[0])
+            if limit > fr.get(w, (0, None))[0]:
+                return {"confirmed": False, "reason": f"writer {b32(w)[:8]} ahead"}
+        done = publish_journal(self.store, target, self.publishable, puts=False)
+        return {"confirmed": True, "deleted": done["deleted"]}
 
     # --- writers and their builder ---------------------------------------------------------
 
@@ -908,15 +1337,28 @@ class Repo:
         return st
 
     def _rebuild_checkpoints(self, auth):
+        """Re-index held checkpoint files. Our chain is the one the held view
+        head reaches through `prev`; siblings off it are kept unadopted."""
         st = self.store
         for view in ("mine", "full"):
-            prefix = layout.view_checkpoint(view, 0)[: -len("0.cbor")]
-            seqs = sorted(int(p[len(prefix):-len(".cbor")]) for p in st.files.list(prefix))
-            prev = None
-            for seq in seqs:  # a shallow device holds only the ones it anchored on
-                cp, d = verify_checkpoint(st.files.get(layout.view_checkpoint(view, seq)), auth, view, prev)
-                st.save_checkpoint(cp, d)
-                prev = (cp["seq"], d)
+            prefix = layout.view_checkpoint(view, b"\x00")[: -len(b32(b"\x00") + ".cbor")]
+            cps = {}
+            for p in st.files.list(prefix):
+                cp, d = verify_checkpoint(st.files.get(p), auth, view)
+                cps[d] = cp
+            if not cps:
+                continue
+            head = st.files.get(layout.view_head(view))
+            cur = checkpoint_digest(decode(head)) if head else max(cps, key=lambda d: cps[d]["seq"])
+            chain = []
+            while cur in cps:
+                chain.append(cur)
+                cur = cps[cur]["prev"]
+            for d, cp in sorted(cps.items(), key=lambda x: x[1]["seq"]):
+                if d not in chain:
+                    st.save_checkpoint(cp, d, adopt=False)
+            for d in reversed(chain):
+                st.save_checkpoint(cps[d], d)
 
     def _recount_nodes(self) -> set[bytes]:
         """Re-insert own nodes reachable from retained checkpoint roots, children
@@ -991,10 +1433,19 @@ class Repo:
         frontier = {w: (covered.get(w, 0), st.commit_digest(self.iid, w, covered.get(w, 0))) for w in auth.writers}
         roots = {m: st.build_root(m, own=True) for m in sorted(st.rules)}
         res = BuildResult(changed, roots, erased=erased)
-        if sign and self.keys.get("publisher"):
+        if sign and self.is_publisher():
+            before = st.latest_checkpoint(self.iid, "mine")[1]
             res.checkpoint = self._checkpoint("mine", RULE_MINE, frontier, [], roots)
+            shallow = st.anchor(self.iid) and not st.anchor_complete(self.iid)
+            if shallow:
+                cp, d = st.latest_checkpoint(self.iid, "mine")
+                if d != before:
+                    self._adopt_own(cp, d)
+                self.gc()
+                st.prune_changes()
+                return res  # no full view or packs: they need the whole state
             subs = subscriptions(st)
-            if subs:
+            if subs and self.is_publisher("full"):
                 sources = []
                 for sid in sorted(subs):
                     d = st.get_meta("sub_cp:" + sid.hex())
@@ -1009,13 +1460,22 @@ class Repo:
         return res
 
     def _checkpoint(self, view, rule, frontier, sources, roots):
+        """Sign the next checkpoint of `view` on top of our latest one (which a
+        round first sets to the live head, see `sync_publish`): seq above both
+        it and anything we signed, prev = it. Skipped if nothing changed."""
         st, auth = self.store, self.authority
         last, last_d = st.latest_checkpoint(self.iid, view)
         fr = [[w, s, d] for w, (s, d) in sorted(frontier.items())]
         if last and last["frontier"] == fr and last["roots"] == roots and last["sources"] == sorted(sources) \
                 and last["auth"][2] == auth.digest:
             return last
-        cp = make_checkpoint(auth, view, (last["seq"] + 1) if last else 1, last_d, rule, frontier, sources, roots,
+        if last is not None:
+            low = [w for w, s, _ in last["frontier"] if w in auth.writers and s > frontier.get(w, (0, None))[0]]
+            if low:
+                raise RepoError("refusing to sign a frontier below the checkpoint it extends (writers "
+                                f"{[b32(w)[:8] for w in low]}): pull them first")
+        top = st.q1("SELECT MAX(seq) FROM checkpoints WHERE owner=? AND view=?", self.iid, view)[0] or 0
+        cp = make_checkpoint(auth, view, top + 1, last_d, rule, frontier, sources, roots,
                              self.clock(), self._key("publisher"))
         cp, d = verify_checkpoint(cp, auth, view, (last["seq"], last_d) if last else None)
         with st.tx():
@@ -1025,7 +1485,7 @@ class Repo:
             # and on hosts) so readers mid-sync across a head change find them
             for r in cp["roots"].values():
                 st.pin_node(r)
-            old = st.checkpoint_by_seq(self.iid, view, cp["seq"] - NODE_RETAIN)
+            old = st.checkpoint_back(self.iid, view, NODE_RETAIN)
             if old is not None:
                 for r in old["roots"].values():
                     st.unpin_node(r)
@@ -1143,8 +1603,12 @@ class Repo:
         state (deleted or superseded), draining `erase_queue`. Values of ops not
         yet covered are kept until coverage reaches them."""
         st = self.store
-        if st.anchor(self.iid) and not st.anchor_complete(self.iid):
-            return []  # a shallow device can't know every reference: erasure is the builder's
+        # A shallow device knows every reference to a *record* of an entity it
+        # folded (a record belongs to one entity: it carries a random nonce),
+        # but not to a blob several records may embed: blobs are erased by the
+        # next device holding the whole state (it queues them when it folds
+        # the same ops).
+        shallow = bool(st.anchor(self.iid)) and not st.anchor_complete(self.iid)
         covered = st.covered(self.iid)
         erased = []
         with st.tx():
@@ -1159,6 +1623,8 @@ class Repo:
                     pending = st.q("SELECT writer, seq FROM ops WHERE owner=? AND v=?", self.iid, oid)
                     if any(seq > covered.get(w, 0) for w, seq in pending):
                         continue
+                    if shallow and st.q1("SELECT kind FROM objects WHERE id=?", oid)[0] != "record":
+                        continue  # a blob: other records may embed it
                     data = st.get_object(oid)
                     if pending:  # a record: its embeds may now be unreferenced too
                         for emb in decode(data).get("embeds") or []:
@@ -1171,32 +1637,37 @@ class Repo:
     # --- publish ---------------------------------------------------------------------------------
 
     def publishable(self, path: str) -> bool:
-        """Which files this device may publish. Content-addressed or signed
-        immutable files are safe from anyone; mutable files only from the role
-        that produces them (a stale copy would otherwise roll a location back)."""
+        """Which files this device may publish (v4, C.D). Content-addressed or
+        signed immutable files are safe from anyone; mutable files only from
+        the role that produces them (a stale copy would otherwise roll a
+        location back). Every device with a publisher grant builds: views,
+        nodes, checkpoints and rendered pages."""
         if not path.startswith(layout.ROOT):
             return True  # rendered site files written on this device
         if path == layout.IDENTITY:
-            return bool(self.keys.get("controller"))
-        publisher = bool(self.keys.get("publisher"))
+            return self.is_admin
+        publisher = self.is_publisher()
         if path.startswith(layout.ROOT + "w/"):
             wid = self.keys.get("wid")
             own = wid is not None and path.startswith(layout.writer_head(wid)[: -len(layout.MUTABLE_SUFFIX)])
             if path.endswith(layout.MUTABLE_SUFFIX):
                 return own
-            return own or publisher  # the builder republishes inbox writers' commits
+            return own or publisher  # signed commits: builders republish inbox writers'
         if path.startswith(layout.ROOT + "o/"):
-            # a writer uploads what its own ops introduced (to its inbox or the
-            # location); only the builder republishes others' -- a writer
-            # re-uploading a fetched copy could resurrect an erased payload
-            return publisher or self.store.q1("SELECT 1 FROM authored WHERE path=?", path) is not None
+            # puts: what our own ops introduced, and what we pulled from inbox
+            # writers (republished to the location); never another fetched copy
+            # -- it could resurrect a payload another device erased. Deletions
+            # (erasure, after a confirmed round) from any publisher.
+            if self.store.q1("SELECT 1 FROM authored WHERE path=?", path) is not None:
+                return True
+            return publisher and not self.store.files.exists(path)
         if path.startswith(layout.ROOT + "retired/"):
             return True  # content-addressed, referenced by the signed authority
-        if path.startswith(layout.ROOT + "src/") and self.keys.get("publisher"):
+        if path.startswith(layout.ROOT + "src/"):
             # evidence for sources we follow (a lookup's leftovers are not served)
-            return path.split("/", 3)[2] in {b32(s) for s in subscriptions(self.store)} or \
-                self.store.files.get(path) is None
-        return bool(self.keys.get("publisher"))  # views, nodes, packs, catalog
+            return publisher and (path.split("/", 3)[2] in {b32(s) for s in subscriptions(self.store)}
+                                  or self.store.files.get(path) is None)
+        return publisher  # views, checkpoints, nodes, packs, catalog
 
     def write_site(self, files: dict[str, bytes]):
         """Replace the set of rendered site files with `files` (only changed
@@ -1263,34 +1734,40 @@ def publish_files(store: Store, target: Target, files: dict[str, bytes]) -> dict
     return publish_journal(store, target, lambda p: not p.startswith(layout.ROOT))
 
 
-def publish_journal(store: Store, target: Target, publishable=lambda p: True) -> dict:
+def publish_journal(store: Store, target: Target, publishable=lambda p: True, *, puts: bool = True,
+                    deletes: bool = True, advance: bool = True, skip=()) -> dict:
     """Bring `target` up to date with the store's files: writes for paths that
     exist, deletes for paths that are gone. Order: immutable content first,
     then mutable heads (the `mine` head last), then deletions, so readers never
-    see a head before what it references, and erasure follows the new head."""
+    see a head before what it references, and erasure follows the new head.
+    A publish round (C.D) splits this: puts without deletions or cursor
+    movement (`skip`: the head, written by compare-and-swap), then, once the
+    round is confirmed, deletions and the cursor."""
     cursor = store.target_cursor(target.name)
-    if cursor is None:
-        paths = list(store.files.list())
-        top = store.q1("SELECT MAX(seq) FROM journal")[0] or 0
+    if cursor is None:  # every held file, plus journaled deletions (a listing has none)
+        journaled, top = store.journal_since(0)
+        paths = list(dict.fromkeys([*store.files.list(), *journaled]))
     else:
         paths, top = store.journal_since(cursor)
-    puts, dels = {}, []
+    put, dels = {}, []
     for p in paths:
-        if not publishable(p):
+        if p in skip or not publishable(p):
             continue
         data = store.files.get(p)
         if data is None:
             dels.append(p)
         else:
-            puts[p] = data
-    written = sorted(puts, key=lambda p: (layout.is_mutable(p), p == layout.view_head("mine"), p))
+            put[p] = data
+    written = sorted(put, key=lambda p: (layout.is_mutable(p), p == layout.view_head("mine"), p)) if puts else []
     for p in written:
-        target.put(p, puts[p])
-    for p in sorted(dels):
-        target.delete(p)
+        target.put(p, put[p])
+    if deletes:
+        for p in sorted(dels):
+            target.delete(p)
     finish = getattr(target, "finish", None)
     if finish is not None:
         finish()
-    with store.tx():
-        store.set_target_cursor(target.name, top)
-    return {"written": written, "deleted": sorted(dels)}
+    if advance:
+        with store.tx():
+            store.set_target_cursor(target.name, top)
+    return {"written": written, "deleted": sorted(dels) if deletes else []}

@@ -219,3 +219,31 @@ def test_microblog_new_post_work_is_bounded(world):
     pages = alice.engine.get("microblog.pages@1", ["feed"])
     assert 10 <= len(pages) <= 60
     assert eng.verify() == []
+
+
+def test_shallow_phone_post_reads_a_fraction_of_the_site(world):
+    """A shallow phone posting to a 600-post site (every post in one tag, so
+    the feed and the tag list are both long) renders exactly the full site
+    while holding and reading only the pages it re-renders (design C.D)."""
+    from tests.test_multidevice import join, site_on_host
+
+    n = 600
+    lap = App(world.identity("alice"), world.fetcher)
+    lap.set_profile("Alice")
+    for i in range(n):
+        lap.post(f"post {i} #all")
+    host = world.host("alice")
+    lap.repo.sync_publish(world.fetcher, host, render=lambda _r: lap.render(), backoff=0)
+    phone = join(world, lap.repo, "phone")
+    phone.bootstrap(world.fetcher)
+    papp = App(phone, world.fetcher)
+    for i in range(2):
+        papp.post(f"from the phone {i} #all")
+        phone.sync_publish(world.fetcher, host, render=lambda _r: papp.render(), backoff=0)
+    assert papp._routed()
+    held = phone.store.q1("SELECT COUNT(*) FROM entities")[0]
+    learned = phone.store.materializer.fetched
+    assert held < n // 5 and learned < n // 2, (held, learned)
+    lap.repo.refresh(world.fetcher)
+    lap.render()
+    assert site_on_host(world, "alice") == lap.site_files()

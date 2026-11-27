@@ -240,9 +240,31 @@ class App:
     def render(self) -> dict[str, bytes | None]:
         """Bring the rendered site in the device's files up to date; returns
         what changed. Only pages whose inputs changed are re-rendered."""
-        changes = self.engine.sync_outputs("microblog.site@1")
+        if self._routed():
+            changes = self._render_routed()
+        else:
+            changes = self.engine.sync_outputs("microblog.site@1")
         self.repo.apply_outputs(changes)
         return changes
+
+    def _routed(self) -> bool:
+        """A shallow device that never evaluated the whole site renders by
+        routes (design C.D): what its own change can affect, O(change)."""
+        st = self.store
+        if not (st.anchor(self.me) and not st.anchor_complete(self.me)):
+            return False
+        return st.db.execute("SELECT 1 FROM manifests WHERE ns=? AND rule='microblog.site@1'",
+                             (self.engine.ns,)).fetchone() is None
+
+    def _render_routed(self) -> dict[str, bytes | None]:
+        st, eng = self.store, self.engine
+        last = st.consumer_rev(eng.ns) or 0
+        changed = sorted({(m, k) for _r, kind, m, k in st.changes_since(last) if kind == "key"})
+        eng.refresh()
+        mans, files, dels, full = eng.routes(changed)
+        if full:  # a change every page shows (profile): the whole site, once
+            return eng.sync_outputs("microblog.site@1")
+        return eng.sync_routed(mans, files, dels)
 
     def publish(self, target) -> dict:
         """Render what changed, then mirror changed files (protocol and site)

@@ -65,6 +65,13 @@ def make_controller_cert(iid, gen, key, at, recovery_signers):
     return {**body, "sigs": sigs}
 
 
+def make_admin_cert(iid, gen, key, label, at, controller: SigningKey):
+    """The controller of generation `gen` makes `key` an admin: it may sign
+    authority states of that generation (one fixed level, no chains)."""
+    body = {"t": "coulomb.admin", "id": iid, "gen": gen, "key": key, "label": label, "at": at}
+    return controller.sign_struct("admin", body)
+
+
 def make_writer_grant(key, label, at, end=None, inbox=None, scope=None):
     """inbox: locations this writer uploads its commits/objects to (builders
     pull from there; default: the identity's locations). scope: restricts
@@ -91,9 +98,12 @@ def retired_digest(body: dict) -> bytes:
     return tagged_hash("retired", encode(body))
 
 
-def make_authority(iid, gen, rev, locations, writers, publishers, prev, at, controller: SigningKey, retired=None):
+def make_authority(iid, gen, rev, locations, writers, publishers, prev, at, controller: SigningKey, retired=None,
+                   revoked=()):
     """writers: {writer_id: grant}; publishers: {pubkey: [views]};
-    retired: digest of the latest retired-writers link, if any."""
+    retired: digest of the latest retired-writers link, if any; revoked: admin
+    keys revoked in this generation. `controller`: the signing key -- the
+    controller, or an admin (then the envelope must carry its AdminCert)."""
     body = {
         "t": "coulomb.authority",
         "id": iid,
@@ -107,11 +117,16 @@ def make_authority(iid, gen, rev, locations, writers, publishers, prev, at, cont
     }
     if retired is not None:
         body["retired"] = retired
+    if revoked:
+        body["revoked"] = sorted(set(revoked))
     return controller.sign_struct("authority", body)
 
 
-def make_envelope(genesis, cert, authority):
-    return {"genesis": genesis, "cert": cert, "auth": authority}
+def make_envelope(genesis, cert, authority, admin=None):
+    env = {"genesis": genesis, "cert": cert, "auth": authority}
+    if admin is not None:
+        env["admin"] = admin
+    return env
 
 
 # --- verification -------------------------------------------------------------
@@ -129,6 +144,14 @@ class VerifiedAuthority:
     controller: bytes
     envelope: dict = field(repr=False)
     retired: bytes | None = None
+    revoked: frozenset = frozenset()  # admin keys revoked in this generation
+    signer: bytes | None = None  # key that signed the authority (controller or an admin)
+
+    def may_sign_authority(self, key: bytes, cert: dict | None) -> bool:
+        """Can `key` sign the next authority state (with `cert` if an admin)?"""
+        if key == self.controller:
+            return True
+        return cert is not None and cert["key"] == key and cert["gen"] == self.gen and key not in self.revoked
 
     def publisher_may_sign(self, key: bytes, view: str) -> bool:
         views = self.publishers.get(key)
@@ -136,7 +159,7 @@ class VerifiedAuthority:
 
     @property
     def seen(self) -> tuple:
-        return (self.gen, self.rev, self.digest)
+        return (self.gen, self.rev, self.digest, sorted(self.revoked))
 
 
 def _check_location(u):
@@ -155,12 +178,13 @@ def _sorted_unique(pairs, what):
 def verify_identity(env, expected_id: bytes, last_seen=None) -> VerifiedAuthority:
     """Verify an envelope (dict or bytes) against an expected IdentityId.
 
-    last_seen: optional (gen, rev, digest) previously accepted for this identity.
-    Raises IdentityError / RollbackError / ConflictError.
+    last_seen: optional (gen, rev, digest[, revoked admin keys]) previously
+    accepted for this identity. Raises IdentityError / RollbackError / ConflictError.
     """
     if isinstance(env, (bytes, bytearray)):
         env = decode(env, ENVELOPE_MAX)
-    _require(isinstance(env, dict) and set(env) == {"genesis", "cert", "auth"}, "malformed envelope")
+    _require(isinstance(env, dict) and set(env) in ({"genesis", "cert", "auth"}, {"genesis", "cert", "auth", "admin"}),
+             "malformed envelope")
     g, cert, auth = env["genesis"], env["cert"], env["auth"]
 
     # 1. genesis names the identity
@@ -192,9 +216,23 @@ def verify_identity(env, expected_id: bytes, last_seen=None) -> VerifiedAuthorit
         controller = cert["key"]
     check_pubkey(controller)
 
-    # 3. authority signed by controller
+    # 3. authority signed by the controller, or by an admin it certified
     _require(auth["id"] == expected_id, "authority for a different identity")
-    _require(verify_struct(controller, "authority", auth), "bad authority signature")
+    revoked = auth.get("revoked", [])
+    _require(isinstance(revoked, list) and revoked == sorted(set(revoked)), "revoked not sorted/unique")
+    for k in revoked:
+        check_pubkey(k)
+    signer = controller
+    adm = env.get("admin")
+    if adm is not None:
+        _require(isinstance(adm, dict) and adm.get("t") == "coulomb.admin"
+                 and set(adm) == {"t", "id", "gen", "key", "label", "at", "sig"}, "bad admin cert")
+        _require(adm["id"] == expected_id and adm["gen"] == gen, "admin cert does not match")
+        _require(verify_struct(controller, "admin", adm), "bad admin cert signature")
+        check_pubkey(adm["key"])
+        _require(adm["key"] not in revoked, "authority signed by a revoked admin")
+        signer = adm["key"]
+    _require(verify_struct(signer, "authority", auth), "bad authority signature")
 
     # 4. well-formedness
     _sorted_unique(auth["writers"], "writers")
@@ -230,13 +268,16 @@ def verify_identity(env, expected_id: bytes, last_seen=None) -> VerifiedAuthorit
 
     digest = struct_digest("authority", auth)
 
-    # 5. monotonicity
+    # 5. monotonicity; within a generation, revoked admins stay revoked
     if last_seen is not None:
-        lgen, lrev, ldig = last_seen
+        lgen, lrev, ldig = last_seen[:3]
         if (gen, auth["rev"]) < (lgen, lrev):
             raise RollbackError(f"authority {(gen, auth['rev'])} older than seen {(lgen, lrev)}")
         if (gen, auth["rev"]) == (lgen, lrev) and digest != ldig:
             raise ConflictError("conflicting authority states at the same revision")
+        seen_revoked = set(last_seen[3]) if len(last_seen) > 3 and lgen == gen else set()
+        if signer in seen_revoked or not seen_revoked <= set(revoked):
+            raise RollbackError("authority signed by, or un-revoking, an admin seen revoked")
 
     return VerifiedAuthority(
         id=expected_id,
@@ -249,4 +290,6 @@ def verify_identity(env, expected_id: bytes, last_seen=None) -> VerifiedAuthorit
         controller=controller,
         envelope=env,
         retired=retired,
+        revoked=frozenset(revoked),
+        signer=signer,
     )
