@@ -10,8 +10,19 @@ mb -C me like ID / repost ID / delete ID  # unlike / unrepost
 mb -C me follow c1i… https://bob.example/ [--recent 30]
 mb -C me sync
 mb -C me timeline / notifications / thread ID
-mb -C me build && mb -C me publish ./site [--git --push | --s3 URL]
+mb -C me publish ./site [--git --push | --s3 URL]   # a publish round: build, render, push, confirm
 mb -C me view ./private                   # local HTML timeline, never published
+```
+
+Every device posts *and* publishes. A phone joins, gets granted, starts from
+the latest checkpoint, and from then on pushes its own posts and the pages
+they affect:
+
+```
+coulomb -C phone join c1i… https://alice.example/     # → request
+coulomb -C me device-grant <request> && mb -C me publish ./site
+coulomb -C phone refresh && coulomb -C phone bootstrap
+mb -C phone post "from the phone" && mb -C phone publish ./site
 ```
 
 ## Records (`schema.py`)
@@ -53,6 +64,8 @@ only what a change touches:
 - An unrelated sync writes nothing.
 
 No step touches the whole site. Feed pages start at "boundary" posts (content-defined), and the page list ranges over boundary keys only. The site manifest is split into one partition per feed page (that page plus its posts' pages) and one per tag. Tags are found by seeking. `App.publish` renders only what changed (`engine.sync_outputs`) and publishes only journaled changes. Adding a post costs about the same at 4,000 posts as at 200 (`python -m bench.scaling`).
+
+A shallow device (a phone that holds almost nothing) never evaluated the site manifest, so it renders by **routes** (`routes` in `views.py`). Routes map each changed index key to the pages it can affect: the post page, the feed and tag pages listing it, `index.html`, `feed.xml`, `tags.html`, and every page showing a changed card. Missing data is read on demand from the signed trees. A new page type must get a route: `test_shallow_phone_renders_exactly_the_full_site` compares a phone's routed renders with a full render, byte for byte.
 
 All links are relative, so the site works under any path prefix, e.g. GitHub
 Pages project sites. Pages carry a CSP meta tag (no scripts at all), and post

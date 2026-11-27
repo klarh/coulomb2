@@ -13,7 +13,7 @@ from .ids import b32, identity_text, object_text, parse_identity, parse_object, 
 from .index import links_prefix
 from .repo import Repo
 from .sync import ALL, Selection, audit_source, lookup
-from .transport import HttpFetcher, make_target
+from .transport import HttpFetcher, make_target, round_fetcher
 
 POST = "coulomb.microblog.post@1"
 
@@ -37,6 +37,8 @@ def cmd_whoami(args):
     a = repo.authority
     print(identity_text(repo.iid))
     print(f"generation {a.gen} revision {a.rev}")
+    print(f"device key {b32(repo.device_key)}" + (" (admin)" if repo.is_admin else "")
+          + (" (publisher)" if repo.is_publisher() else ""))
     for loc in a.locations:
         print(f"location {loc}")
     for wid, g in a.writers.items():
@@ -83,10 +85,28 @@ def _target(args):
         sys.exit(str(e))
 
 
+def publish_round(repo: Repo, target, render=None, fetcher=None) -> dict:
+    """One multi-device publish (C.D): rounds until the live head is ours and
+    covers every device's commits. Returns the last round's report."""
+    from .repo import PublishConflict
+
+    try:
+        rep = repo.sync_publish(round_fetcher(target, repo.authority.locations, fetcher), target, render=render)
+    except PublishConflict as e:
+        sys.exit(f"gave up: {e} (another device keeps publishing; try again)")
+    last = rep["last"]
+    print(f"wrote {len(last.get('written', []))}, deleted {len(last.get('deleted', []))}"
+          + (f" ({rep['rounds']} rounds)" if rep["rounds"] > 1 else ""))
+    return rep
+
+
 def cmd_publish(args):
     repo = _repo(args)
-    out = repo.publish(_target(args))
-    print(f"wrote {len(out['written'])}, deleted {len(out['deleted'])}")
+    if args.simple:
+        out = repo.publish(_target(args))
+        print(f"wrote {len(out['written'])}, deleted {len(out['deleted'])}")
+    else:
+        publish_round(repo, _target(args))
     if args.notify:
         print(f"hints accepted by {repo.notify(args.notify)}/{len(args.notify)} endpoint(s)")
 
@@ -167,15 +187,37 @@ def cmd_join(args):
     if data is None:
         sys.exit("no identity at that location")
     repo = Repo.join(args.dir, iid, decode(data), args.label)
-    print("give this request to the controller device (coulomb writer-grant):")
-    print(b32(encode(repo.writer_request(args.inbox or None))))
+    print("give this request to an admin device (coulomb device-grant):")
+    print(b32(encode(repo.device_request(args.inbox or None))))
 
 
-def cmd_writer_grant(args):
+def cmd_device_grant(args):
     repo = _repo(args)
+    req = decode(unb32(args.request))
     scope = {"types": args.types, "delete": args.allow_delete} if args.types else None
-    print(b32(repo.grant_writer(decode(unb32(args.request)), scope=scope)))
+    wid = repo.grant_device(req, scope=scope)
+    print(f"granted writer {b32(wid)}", file=sys.stderr)
+    if args.admin:
+        print("admin cert (on the new device: coulomb admin-install <cert>):", file=sys.stderr)
+        print(b32(encode(repo.issue_admin(req))))
     print("now publish, then on the new device run: coulomb refresh", file=sys.stderr)
+
+
+def cmd_admin_cert(args):
+    print(b32(encode(_repo(args).issue_admin(decode(unb32(args.request))))))
+
+
+def cmd_admin_install(args):
+    repo = _repo(args)
+    repo.refresh_identity(HttpFetcher())
+    repo.install_admin(decode(unb32(args.cert)))
+    print("this device is now an admin")
+
+
+def cmd_admin_revoke(args):
+    repo = _repo(args)
+    repo.revoke_admin(unb32(args.key), publisher=not args.keep_publisher)
+    print("revoked; publish to make it stick", file=sys.stderr)
 
 
 def cmd_refresh(args):
@@ -253,6 +295,8 @@ def main(argv=None):
     s.add_argument("--s3", metavar="ENDPOINT/BUCKET", help="S3-compatible target (credentials from env)")
     s.add_argument("--prefix", default="", help="key prefix within the bucket")
     s.add_argument("--notify", action="append", default=[], metavar="URL", help="send a push hint afterwards")
+    s.add_argument("--simple", action="store_true",
+                   help="mirror files only, no publish round (a single publishing device)")
     s.set_defaults(fn=cmd_publish)
 
     sub.add_parser("gc", help="drop unreferenced local tree nodes").set_defaults(fn=cmd_gc)
@@ -289,11 +333,26 @@ def main(argv=None):
     s.add_argument("--inbox", action="append", help="URL this device uploads to (instead of the location)")
     s.set_defaults(fn=cmd_join)
 
-    s = sub.add_parser("writer-grant")
+    for name in ("device-grant", "writer-grant"):
+        s = sub.add_parser(name, help="(admin) grant a joining device: writer + publisher" if name == "device-grant"
+                           else "alias of device-grant")
+        s.add_argument("request")
+        s.add_argument("--types", action="append",
+                       help="scope: record types (or prefix*) the writer may introduce (no publisher grant)")
+        s.add_argument("--allow-delete", action="store_true", help="scope: the writer may delete")
+        s.add_argument("--admin", action="store_true", help="(controller) also issue an admin cert")
+        s.set_defaults(fn=cmd_device_grant)
+
+    s = sub.add_parser("admin-cert", help="(controller) certify a device key as an admin")
     s.add_argument("request")
-    s.add_argument("--types", action="append", help="scope: record types (or prefix*) the writer may introduce")
-    s.add_argument("--allow-delete", action="store_true", help="scope: the writer may delete")
-    s.set_defaults(fn=cmd_writer_grant)
+    s.set_defaults(fn=cmd_admin_cert)
+    s = sub.add_parser("admin-install", help="store an admin cert issued for this device")
+    s.add_argument("cert")
+    s.set_defaults(fn=cmd_admin_install)
+    s = sub.add_parser("admin-revoke", help="(admin) revoke a device key's admin cert")
+    s.add_argument("key", help="device key (coulomb whoami)")
+    s.add_argument("--keep-publisher", action="store_true")
+    s.set_defaults(fn=cmd_admin_revoke)
 
     sub.add_parser("refresh", help="pick up grants; a shallow device also moves to the latest checkpoint").set_defaults(
         fn=cmd_refresh)

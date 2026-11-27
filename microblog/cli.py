@@ -4,10 +4,14 @@
     mb -C me post "hello #coulomb"
     mb -C me follow c1i… https://bob.example/ [--recent 30]
     mb -C me sync && mb -C me timeline
-    mb -C me build && mb -C me publish ./site [--git --push | --s3 URL]
+    mb -C me publish ./site [--git --push | --s3 URL]
 
 The device directory is a normal Coulomb repo: `coulomb -C me …` works on it
-too (extra devices: coulomb join / writer-grant / refresh).
+too. Extra devices (each builds and publishes the pages its posts affect):
+    coulomb -C phone join c1i… https://alice.example/   → a request
+    coulomb -C me device-grant <request> && mb -C me publish ./site
+    coulomb -C phone refresh && coulomb -C phone bootstrap
+    mb -C phone post "from the phone" && mb -C phone publish ./site
 """
 
 from __future__ import annotations
@@ -152,8 +156,13 @@ def cmd_publish(args):
         target = make_target(args.out, git=args.git, push=args.push, s3=args.s3, prefix=args.prefix)
     except ValueError as e:
         sys.exit(str(e))
-    out = app.publish(target)
-    print(f"wrote {len(out['written'])}, deleted {len(out['deleted'])}")
+    if args.simple:
+        out = app.publish(target)
+        print(f"wrote {len(out['written'])}, deleted {len(out['deleted'])}")
+    else:
+        from coulomb.cli import publish_round
+
+        publish_round(app.repo, target, render=lambda _repo: app.render())
 
 
 def cmd_view(args):
@@ -220,6 +229,7 @@ def main(argv=None):
     s.add_argument("--push", action="store_true")
     s.add_argument("--s3", metavar="ENDPOINT/BUCKET")
     s.add_argument("--prefix", default="")
+    s.add_argument("--simple", action="store_true", help="mirror only, no publish round (one publishing device)")
     s.set_defaults(fn=cmd_publish)
     s = sub.add_parser("view", help="write a private local HTML timeline")
     s.add_argument("out")

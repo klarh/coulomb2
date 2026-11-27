@@ -6,7 +6,7 @@ indexes, and pagination** on top. Repositories are plain static files, so any
 static host (GitHub Pages, S3, a directory) is a complete deployment.
 
 Design: [`coulomb_design_v0_9.md`](coulomb_design_v0_9.md). Python is the
-reference implementation; `tests/vectors/v2.json` pins the wire format for
+reference implementation; `tests/vectors/v4.json` pins the wire format for
 other-language implementations.
 
 ```
@@ -19,7 +19,7 @@ uv venv && uv pip install -e '.[dev]'
 - An **identity** is the hash of an immutable genesis; its current authority (devices, publishers, locations) verifies in one fetch.
 - Each **device** appends signed **commits** carrying `create` / `edit` / `delete` ops. No coordination between devices.
 - An **entity** (post, profile, bookmark…) is named by the content hash of its **original record**; edits and deletes keep that ID.
-- A **publisher** signs a **checkpoint**: the roots of authenticated trees (`archive` + indexes) and exactly which commits they cover.
+- A **publisher** signs a **checkpoint**: the roots of authenticated trees (`archive` + indexes) and exactly which commits they cover. Every device is a publisher: when you post, *that* device builds the checkpoint and the pages its post affects, and pushes them.
 - Others **sync selectively** ("Bob's replies to me") with complete, verified range reads, without replaying history or fetching transitively.
 
 ## Layers
@@ -33,7 +33,7 @@ uv venv && uv pip install -e '.[dev]'
 | `sync`, `transport`, `layout` | history catch-up, selective proof-carrying sync, verified `lookup`, `audit_source`; static layout; fetchers; dir / git / S3 targets |
 | `pack`, `hints` | commit/node/record packs + catalog for few-request transfers; unsigned push hints |
 | `derive`, `pages` | incremental view engine: push-marked deps, early cutoff, partitioned output manifests, rule revisions; boundary-key pagination |
-| `repo`, `cli` | owner-side workflow: post/edit/delete (applied locally at once), build+sign, publish, follow/sync; shallow devices (`bootstrap` from a checkpoint, `refresh`), writer inboxes/hints/recovery/retirement |
+| `repo`, `cli` | owner-side workflow: post/edit/delete (applied locally at once), build+sign, publish rounds, follow/sync; device grants and admin certs; shallow devices (`bootstrap` from a checkpoint, on-demand reads), writer inboxes/hints/recovery/retirement |
 
 ## Building an app on it
 
@@ -51,6 +51,17 @@ repo.edit(post, {"type": "coulomb.microblog.post@1", "text": "hello, edited"})
 repo.delete(reply)
 repo.build()                         # fold, index, erase, sign checkpoint
 repo.publish(DirTarget("public/"))   # only changed files are written
+```
+
+With several devices, publish in **rounds** instead (design C.D): pull the
+other devices' commits, merge the live head, build, render, push, and confirm
+that the live head is ours and covers every device's commits, retrying with
+backoff if another device pushed in between. Parallel pushes always converge,
+with or without compare-and-swap on the host:
+
+```python
+target = DirTarget("public/")
+repo.sync_publish(round_fetcher(target, repo.authority.locations), target, render=lambda r: app.render())
 ```
 
 **Indexes.** Every repo maintains `archive`, `time` (`type, created, entity`)
@@ -101,12 +112,16 @@ against the owner's current checkpoint, without importing anything.
 ```
 coulomb -C alice init --location https://alice.example/
 coulomb -C alice post "hello"            # prints the post's c1o… id
-coulomb -C alice build && coulomb -C alice publish ./public
+coulomb -C alice publish ./public        # a publish round (--simple: mirror only, one device)
 coulomb -C alice follow c1i… https://bob.example/      # replies-to-me (or --all)
 coulomb -C alice sync && coulomb -C alice ls
-coulomb -C laptop join c1i… https://alice.example/     # second device → writer-grant → refresh
-coulomb -C phone join c1i… https://alice.example/ --inbox https://phone-inbox.example/
-coulomb -C alice writer-grant <request> --types 'coulomb.microblog.*'   # scoped writer
+coulomb -C phone join c1i… https://alice.example/      # prints a device request
+coulomb -C alice device-grant <request> [--admin]      # writer + publisher (+ admin cert); then publish
+coulomb -C phone refresh && coulomb -C phone bootstrap # granted; start from the checkpoint
+coulomb -C phone admin-install <cert>                  # the phone may now grant devices itself
+coulomb -C alice admin-revoke <device key>             # sticky for every reader who saw it
+coulomb -C tab join c1i… https://alice.example/ --inbox https://tab-inbox.example/
+coulomb -C alice device-grant <request> --types 'coulomb.microblog.*'   # scoped writer, not a publisher
 coulomb -C phone bootstrap --recent-days 7             # shallow: start from the checkpoint, no history
 coulomb -C ci bootstrap --full                         # a builder without history
 coulomb -C phone recover-writer                        # after losing local state (never forks)
@@ -134,4 +149,11 @@ Rule @3 makes a checkpoint's archive entry a sufficient statistic of the ops it 
 writers and builders can start from a signed checkpoint instead of history (`python -m bench.shallow`:
 a new phone needs ~28 requests to start writing, whether the account has 500 posts or 2000).
 Appendix C of the design doc has implementation notes and measured results; C.S covers
-shallow and decentralized writers.
+shallow and decentralized writers, C.D multi-device builders.
+
+Wire format v4 makes every device a builder: per-device admin certs, content-addressed
+checkpoints, and publish rounds. A shallow phone renders the pages its post affects in
+O(change): store reads complete themselves from the signed trees on demand, and the app's
+routes name the affected pages. Posting to a 600–1500-post site, a phone holds ~50 entities
+and writes 7 site files, byte-identical to a full render
+(`tests/test_multidevice.py`, `tests/test_scaling.py`).

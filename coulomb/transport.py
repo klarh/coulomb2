@@ -96,6 +96,31 @@ class Target(Protocol):
     def delete(self, path: str) -> None: ...
 
 
+class MirrorFetcher:
+    """Reads URLs under one of `locations` from a local directory instead
+    (the target a device publishes to): a publish round confirms against what
+    it just wrote, with no CDN cache in between. Other URLs go to `inner`."""
+
+    def __init__(self, inner, locations: list[str], root: str | Path):
+        self.inner, self.root = inner, Path(root).resolve()
+        self.locations = [u if u.endswith("/") else u + "/" for u in locations]
+        self.log = getattr(inner, "log", [])
+
+    def get(self, url: str, mutable: bool = False) -> bytes | None:
+        for base in self.locations:
+            if url.startswith(base):
+                return self.inner.get(f"file://{self.root / url[len(base):]}", mutable)
+        return self.inner.get(url, mutable)
+
+
+def round_fetcher(target, locations: list[str], inner=None):
+    """The fetcher for `Repo.sync_publish` to `target`: a directory (or git
+    working tree) target is read directly; others through `inner` over HTTP."""
+    inner = inner or HttpFetcher()
+    root = getattr(target, "root", None)
+    return MirrorFetcher(inner, locations, root) if root is not None else inner
+
+
 class DirTarget:
     """Publish into a local directory (servable by any static host, or a git tree)."""
 
