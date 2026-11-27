@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import os
 import sys
+import time
 from pathlib import Path
 
 from .codec import decode, encode
@@ -167,19 +168,50 @@ def cmd_join(args):
         sys.exit("no identity at that location")
     repo = Repo.join(args.dir, iid, decode(data), args.label)
     print("give this request to the controller device (coulomb writer-grant):")
-    print(b32(encode(repo.writer_request())))
+    print(b32(encode(repo.writer_request(args.inbox or None))))
 
 
 def cmd_writer_grant(args):
     repo = _repo(args)
-    print(b32(repo.grant_writer(decode(unb32(args.request)))))
+    scope = {"types": args.types, "delete": args.allow_delete} if args.types else None
+    print(b32(repo.grant_writer(decode(unb32(args.request)), scope=scope)))
     print("now publish, then on the new device run: coulomb refresh", file=sys.stderr)
 
 
 def cmd_refresh(args):
     repo = _repo(args)
     repo.refresh_identity(HttpFetcher())
+    if repo.store.anchor(repo.iid) and not repo.store.anchor_complete(repo.iid):
+        r = repo.refresh(HttpFetcher())
+        print(f"anchored at checkpoint {r['checkpoint']}" + (" (moved)" if r["moved"] else ""))
     print("writer granted" if repo.keys.get("wid") else "not granted yet")
+
+
+def cmd_bootstrap(args):
+    from .ids import ckey
+    from .index import time_prefix
+
+    repo = _repo(args)
+    sels = []
+    if args.recent_days:
+        since = int(time.time() * 1000) - args.recent_days * 86_400_000
+        sels = [Selection("time", time_prefix(t), start=ckey(t, since)) for t in args.type]
+    r = repo.bootstrap(HttpFetcher(), full=args.full, selections=sels)
+    print(f"anchored at checkpoint {r['checkpoint']}" + (f", {r['entities']} entities" if args.full else ""))
+
+
+def cmd_recover_writer(args):
+    print(_repo(args).recover_writer(HttpFetcher()))
+
+
+def cmd_retire(args):
+    for w in _repo(args).retire_writers():
+        print(f"retired writer {b32(w)}")
+
+
+def cmd_trim_inbox(args):
+    repo = _repo(args)
+    print(f"deleted {repo.trim_inbox(make_target(args.out, s3=args.s3), HttpFetcher())} covered files from the inbox")
 
 
 def main(argv=None):
@@ -254,13 +286,32 @@ def main(argv=None):
     s.add_argument("identity")
     s.add_argument("url")
     s.add_argument("--label", default="device")
+    s.add_argument("--inbox", action="append", help="URL this device uploads to (instead of the location)")
     s.set_defaults(fn=cmd_join)
 
     s = sub.add_parser("writer-grant")
     s.add_argument("request")
+    s.add_argument("--types", action="append", help="scope: record types (or prefix*) the writer may introduce")
+    s.add_argument("--allow-delete", action="store_true", help="scope: the writer may delete")
     s.set_defaults(fn=cmd_writer_grant)
 
-    sub.add_parser("refresh").set_defaults(fn=cmd_refresh)
+    sub.add_parser("refresh", help="pick up grants; a shallow device also moves to the latest checkpoint").set_defaults(
+        fn=cmd_refresh)
+
+    s = sub.add_parser("bootstrap", help="start this device from the latest checkpoint, not history")
+    s.add_argument("--full", action="store_true", help="hold the whole current state (a builder)")
+    s.add_argument("--recent-days", type=int, default=0, help="shallow: hold posts of the last N days")
+    s.add_argument("--type", action="append", default=["coulomb.microblog.post@1"])
+    s.set_defaults(fn=cmd_bootstrap)
+
+    sub.add_parser("recover-writer", help="after losing local state: adopt this writer's published chain").set_defaults(
+        fn=cmd_recover_writer)
+    sub.add_parser("retire", help="drop fully covered revoked writers from the authority").set_defaults(fn=cmd_retire)
+
+    s = sub.add_parser("trim-inbox", help="delete covered commits/objects from this writer's inbox")
+    s.add_argument("out", nargs="?")
+    s.add_argument("--s3")
+    s.set_defaults(fn=cmd_trim_inbox)
 
     args = p.parse_args(argv)
     args.fn(args)

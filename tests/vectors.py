@@ -1,19 +1,27 @@
 """Deterministic cross-implementation test vectors.
 
-    python -m tests.vectors > tests/vectors/v2.json   # regenerate (only on purpose!)
+    python -m tests.vectors > tests/vectors/v3.json   # regenerate (only on purpose!)
 
-v2 = hashing/signing domains coulomb/v1 (unchanged) + checkpoint rules @2
-(compact archive entries, entry-carrying core indexes).
+v3 = hashing/signing domains coulomb/v1 (unchanged) + checkpoint rules @3:
+compact archive entries and entry-carrying core indexes (@2), plus fold
+precedence (at, op_id) so an archive entry folds with later ops on its own
+(`fold`), scoped/inbox writer grants and the retired-writers chain.
 
 Byte strings are hex. Other implementations should reproduce every value.
 """
 
 import json
 
+from coulomb.checkpoint import RULE_FULL, RULE_MINE
 from coulomb.codec import encode
 from coulomb.crypto import SigningKey, tagged_hash
-from coulomb.identity import identity_id, make_authority, make_genesis, make_writer_grant
-from coulomb.checkpoint import RULE_FULL, RULE_MINE
+from coulomb.identity import (
+    identity_id,
+    make_authority,
+    make_genesis,
+    make_retired,
+    make_writer_grant,
+)
 from coulomb.ids import ckey, object_id, object_text, split_oid
 from coulomb.index import Entity, links_rule, time_rule, wire_entry
 from coulomb.tree import MemoryNodes, boundary, build
@@ -74,6 +82,18 @@ def generate() -> dict:
     edited = {"s": "live", "v": oid2, "c": 2, "m": 7, "op": o1}
     dead = {"s": "del", "op": o1, "d": 9}
     out["rules"] = [RULE_MINE, RULE_FULL]
+    # fold on top of a checkpoint entry: base `edited` + a later edit and an
+    # earlier duplicate create (c moves back, the value follows the later edit)
+    from coulomb.fold import AcceptedOp, fold
+
+    late = {"op": "edit", "e": rid, "v": rid, "at": 8}
+    dup = {"op": "create", "v": rid, "at": 1}
+    merged = fold([AcceptedOp(late, wid, op_id(iid, late)), AcceptedOp(dup, wid, op_id(iid, dup))], base=edited)
+    out["fold"] = {"base": _hex(edited), "ops": [_hex(late), _hex(dup)], "result": _hex(merged)}
+    out["writer_grant"] = _hex(make_writer_grant(wk.public, "web", 3, inbox=["https://inbox.example/w/"],
+                                                 scope={"types": ["coulomb.microblog.*"], "delete": False}))
+    rd, rbody = make_retired(iid, None, {wid: make_writer_grant(wk.public, "old", 1, end=[1, b"\x01" * 33])})
+    out["retired"] = {"cbor": encode(rbody).hex(), "digest": rd.hex()}
     out["archive_entry"] = [
         {"entity": rid.hex(), "expanded": _hex(e), "wire_cbor": encode(wire_entry(rid, e)).hex()}
         for e in (live, edited, dead)

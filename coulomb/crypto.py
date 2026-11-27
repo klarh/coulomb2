@@ -28,6 +28,7 @@ DOMAINS = frozenset(
         "tree-node",
         "tree-boundary",
         "pack",
+        "retired",
     }
 )
 

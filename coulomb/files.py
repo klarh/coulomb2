@@ -99,7 +99,8 @@ class DirFiles(Files):
 
     def list(self, prefix=""):
         base = self.root
-        for dirpath, _dirs, names in os.walk(base):
+        start = base / prefix.rsplit("/", 1)[0] if "/" in prefix else base  # walk only below the prefix's directory
+        for dirpath, _dirs, names in os.walk(start):
             for n in names:
                 if n.endswith(".tmp"):
                     continue

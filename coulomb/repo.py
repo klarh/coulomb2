@@ -15,9 +15,17 @@ from pathlib import Path
 from typing import Iterable
 
 from . import layout, tree
-from .checkpoint import RULE_FULL, RULE_MINE, make_checkpoint, verify_checkpoint
+from .checkpoint import (
+    RULE_FULL,
+    RULE_MINE,
+    frontier_of,
+    make_checkpoint,
+    verify_checkpoint,
+)
 from .codec import decode, encode
 from .crypto import SigningKey
+from .files import DirFiles
+from .hints import handle_hint, make_hint, send_hint
 from .identity import (
     VerifiedAuthority,
     identity_id,
@@ -25,18 +33,41 @@ from .identity import (
     make_controller_cert,
     make_envelope,
     make_genesis,
+    make_retired,
     make_writer_grant,
     verify_identity,
 )
-from .ids import b32, object_id, owner_of
-from .hints import make_hint, send_hint
-from .index import CORE_RULES, IndexRule
+from .ids import b32, entity_key, entity_of_key, object_id, owner_of
+from .index import CORE_RULES, EntryError, IndexRule, parse_entry
 from .pack import CATALOG, COMMIT_BLOCK, make_catalog, make_pack, pack_path
 from .store import Store
-from .sync import Selection, fetch_catalog, fetch_identity, follow, pull_writer, subscriptions, sync_source
-from .files import DirFiles
+from .sync import (
+    NodeFetcher,
+    Selection,
+    SyncError,
+    _carried,
+    _forget_selection_state,
+    _sync_selection,
+    fetch_catalog,
+    fetch_checkpoint,
+    fetch_identity,
+    fetch_object,
+    fetch_pack,
+    follow,
+    pull_writer,
+    subscriptions,
+    sync_source,
+    writer_bases,
+)
 from .transport import Fetcher, Target
-from .writer import accepted_limit, check_commit, make_commit, op_create, op_delete, op_edit
+from .writer import (
+    accepted_limit,
+    check_commit,
+    make_commit,
+    op_create,
+    op_delete,
+    op_edit,
+)
 
 RECORD_MAX = 256 * 1024
 CORE_RULE_NAMES = {r.name for r in CORE_RULES}
@@ -46,6 +77,11 @@ RECORD_CHUNK = 64  # target records per record pack
 
 class RepoError(Exception):
     pass
+
+
+class WriterStateError(RepoError):
+    """This device's writer chain is behind what it has signed (lost local
+    state): signing again would fork the writer. See `recover_writer`."""
 
 
 def now_ms() -> int:
@@ -70,6 +106,7 @@ class Repo:
         self.iid: bytes = keys["identity"]
         self._batch: list | None = None
         self._auth: tuple[bytes, VerifiedAuthority] | None = None
+        self.fetcher: Fetcher | None = None  # set by bootstrap/pull; lets a shallow device resolve on demand
 
     # --- construction ---------------------------------------------------------------
 
@@ -102,7 +139,7 @@ class Repo:
         store = cls._open_store(path, rules, iid)
         store.save_identity(verify_identity(make_envelope(g, None, auth), iid))
         keys = {"identity": iid, "controller": controller.seed, "writer": writer.seed, "wid": wid,
-                "publisher": publisher.seed}
+                "publisher": publisher.seed, "locations": list(locations)}
         repo = cls(path, store, keys, clock)
         repo._save_keys()
         return repo, rec
@@ -117,9 +154,10 @@ class Repo:
         """A new device for an existing identity. It holds only a fresh writer key
         until the controller grants it (see `writer_request` / `grant_writer`)."""
         store = cls._open_store(path, rules, iid)
-        store.save_identity(verify_identity(envelope, iid))
+        auth = verify_identity(envelope, iid)
+        store.save_identity(auth)
         keys = {"identity": iid, "controller": None, "writer": SigningKey.generate().seed, "wid": None,
-                "publisher": None, "label": label}
+                "publisher": None, "label": label, "locations": list(auth.locations)}
         repo = cls(path, store, keys, clock)
         repo._save_keys()
         return repo
@@ -156,7 +194,7 @@ class Repo:
         return encode(self.store.envelope(self.iid))
 
     def _publish_authority(self, *, writers=None, publishers=None, locations=None, gen=None, cert="keep",
-                           controller: SigningKey | None = None):
+                           controller: SigningKey | None = None, retired="keep"):
         cur = self.authority
         env = self.store.envelope(self.iid)
         gen = cur.gen if gen is None else gen
@@ -166,22 +204,61 @@ class Repo:
             cur.writers if writers is None else writers,
             {k: sorted(v) for k, v in (cur.publishers if publishers is None else publishers).items()},
             cur.digest, self.clock(), controller or self._key("controller"),
+            cur.retired if retired == "keep" else retired,
         )
         new_env = make_envelope(env["genesis"], env["cert"] if cert == "keep" else cert, auth)
         verified = verify_identity(new_env, self.iid, cur.seen)
         self.store.save_identity(verified)
         return verified
 
-    def writer_request(self) -> dict:
-        """What a new device hands to the controller device."""
-        return {"key": self.writer_key.public, "label": self.keys.get("label", "device")}
+    def writer_request(self, inbox: list[str] | None = None) -> dict:
+        """What a new device hands to the controller device. `inbox`: where
+        this device will upload its commits and objects, if not to the
+        identity's locations (e.g. a bucket prefix only it can write)."""
+        req = {"key": self.writer_key.public, "label": self.keys.get("label", "device")}
+        if inbox:
+            req["inbox"] = list(inbox)
+        return req
 
-    def grant_writer(self, request: dict) -> bytes:
+    def grant_writer(self, request: dict, scope: dict | None = None) -> bytes:
+        """Grant a writer. `scope` ({"types": [...], "delete": bool}) limits
+        what its ops may introduce (e.g. a posting-only web session)."""
         wid = os.urandom(16)
         writers = dict(self.authority.writers)
-        writers[wid] = make_writer_grant(request["key"], request["label"], self.clock())
+        writers[wid] = make_writer_grant(request["key"], request["label"], self.clock(),
+                                         inbox=request.get("inbox"), scope=scope)
         self._publish_authority(writers=writers)
         return wid
+
+    def set_writer_inbox(self, wid: bytes, inbox: list[str] | None):
+        writers = dict(self.authority.writers)
+        g = {k: v for k, v in writers[wid].items() if k != "inbox"}
+        if inbox:
+            g["inbox"] = list(inbox)
+        writers[wid] = g
+        self._publish_authority(writers=writers)
+
+    def retire_writers(self) -> list[bytes]:
+        """Drop revoked writers whose every accepted commit is covered by our
+        latest `mine` checkpoint from the authority (into the retired chain,
+        kept for auditors), so the authority, checkpoint frontiers and builder
+        work stay proportional to active writers. Returns the retired ids."""
+        cp, _ = self.store.latest_checkpoint(self.iid, "mine")
+        if cp is None:
+            return []
+        fr, auth = frontier_of(cp), self.authority
+        done = {}
+        for w, g in auth.writers.items():
+            end = g.get("end")
+            if end == "none" or (isinstance(end, list) and fr.get(w) == (end[0], end[1])):
+                done[w] = g
+        if not done:
+            return []
+        d, body = make_retired(self.iid, auth.retired, done)
+        with self.store.tx():
+            self.store.write_file(layout.retired(d), encode(body))
+        self._publish_authority(writers={w: g for w, g in auth.writers.items() if w not in done}, retired=d)
+        return sorted(done)
 
     def revoke_writer(self, wid: bytes, end="auto"):
         """Revoke a writer, accepting its commits up to an exact terminal commit.
@@ -212,19 +289,30 @@ class Repo:
         self._save_keys()
 
     def refresh_identity(self, fetcher: Fetcher):
-        auth, _ = fetch_identity(self.store, self.iid, self.authority.locations, fetcher)
+        return self._fetch_own(fetcher)[0]
+
+    def _fetch_own(self, fetcher: Fetcher) -> tuple[VerifiedAuthority, str]:
+        # after losing local state the envelope may be gone too: the keys
+        # file remembers where the identity lives
+        locs = self.authority.locations if self.store.envelope(self.iid) else self.keys.get("locations", [])
+        auth, base = fetch_identity(self.store, self.iid, locs, fetcher)
+        if self.keys.get("locations") != auth.locations:
+            self.keys["locations"] = list(auth.locations)
+            self._save_keys()
+        self.store.set_meta("own_base", base)
         if self.keys.get("wid") is None:
             for wid, g in auth.writers.items():
                 if g["key"] == self.writer_key.public:
                     self.keys["wid"] = wid
                     self._save_keys()
-        return auth
+        return auth, base
 
     # --- writing content ---------------------------------------------------------------
 
     def put_blob(self, data: bytes) -> bytes:
         oid = object_id(self.iid, "blob", data)
         self.store.put_object(oid, "blob", bytes(data))
+        self.store.db.execute("INSERT OR IGNORE INTO authored VALUES(?)", (layout.obj(oid),))
         return oid
 
     def _put_record(self, record: dict) -> bytes:
@@ -240,6 +328,7 @@ class Repo:
                 raise RepoError("embeds must reference this identity's stored blobs")
         oid = object_id(self.iid, "record", data)
         self.store.put_object(oid, "record", data)
+        self.store.db.execute("INSERT OR IGNORE INTO authored VALUES(?)", (layout.obj(oid),))
         return oid
 
     @contextmanager
@@ -268,7 +357,14 @@ class Repo:
         if wid is None:
             raise RepoError("this device's writer has not been granted yet")
         seq = self.store.head_seq(self.iid, wid) + 1
+        signed = self._signed_seq()
+        if signed >= seq:
+            raise WriterStateError(f"this writer already signed commit {signed}, but local state ends at {seq - 1}: "
+                                   "call recover_writer(fetcher) before writing")
         prev = self.store.commit_digest(self.iid, wid, seq - 1)
+        if seq > 1 and prev is None:
+            raise WriterStateError("the writer chain's base is missing: bootstrap or recover_writer first")
+        self._note_signed(seq)  # write-ahead: a lost index can never make us sign this seq twice
         c = make_commit(self.iid, wid, seq, prev, self.clock(), ops, self.writer_key)
         c, d = check_commit(c, self.authority)
         with self.store.tx():
@@ -279,39 +375,118 @@ class Repo:
         self.fold()  # own writes are visible locally at once; build() publishes them
         return c
 
+    # --- the writer's own chain (never sign a seq twice) ------------------------------------
+
+    def _signed_seq(self) -> int:
+        """Highest seq this device's writer key has signed (kept next to the
+        key, outside the index: losing the index must not lose this)."""
+        wid = self.keys.get("wid")
+        if self.path is None:
+            return self.keys.get("wseq", 0) if self.keys.get("wseq_wid") == wid else 0
+        p = self.path / "writer.cbor"
+        if not p.exists():
+            return 0
+        d = decode(p.read_bytes())
+        return d["seq"] if d.get("wid") == wid else 0
+
+    def _note_signed(self, seq: int):
+        wid = self.keys.get("wid")
+        if self.path is None:
+            self.keys["wseq"], self.keys["wseq_wid"] = seq, wid
+            return
+        tmp = self.path / "writer.cbor.tmp"
+        with open(tmp, "wb") as f:
+            f.write(encode({"wid": wid, "seq": seq}))
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, self.path / "writer.cbor")
+
+    def recover_writer(self, fetcher: Fetcher) -> dict:
+        """After losing local state (a cleared browser store, a restored
+        backup): fetch this writer's own published chain so the next commit
+        extends it. Raises WriterStateError if a commit we signed is published
+        nowhere (signing that seq again would fork the writer: get a new grant)."""
+        auth, base = self._fetch_own(fetcher)
+        wid = self.keys.get("wid")
+        if wid is None or wid not in auth.writers:
+            raise RepoError("this device's writer is not granted")
+        rep = pull_writer(self.store, auth, wid, writer_bases(auth, wid, base), fetcher,
+                          catalog=fetch_catalog(fetcher, base))
+        if rep.get("fork"):
+            raise WriterStateError("this writer's published chain conflicts with ours (forked): revoke it")
+        head = self.store.head_seq(self.iid, wid)
+        if self._signed_seq() > head:
+            raise WriterStateError(f"commit {self._signed_seq()} was signed but is published nowhere; "
+                                   "revoke this writer and grant a new one")
+        self.fold()
+        return rep
+
+    # --- folding -----------------------------------------------------------------------------
+
     def fold(self) -> set:
         """Fold accepted ops of this identity into local entity state and
         indexes (cheap: only affected entities). Runs after every local commit
-        and pull; build() adds roots, erasure, checkpoints and packs."""
+        and pull; build() adds roots, erasure, checkpoints and packs.
+        A shallow device first resolves the checkpoint entries of entities it
+        hasn't seen (point lookups; provisional until a fetcher is available)."""
         st = self.store
-        changed = st.advance(self.iid, self._limits())
+        limits = self._limits()
+        if st.anchor(self.iid) and not st.anchor_complete(self.iid):
+            pend = st.pending_entities(self.iid, limits) | set(st.get_meta("unresolved", []))
+            if pend:
+                self.resolve(pend)
+                st.set_meta("unresolved", sorted(st.unresolved(self.iid, pend)))
+        changed = st.advance(self.iid, limits, self._scopes())
         if changed:
             pending = set(st.get_meta("unbuilt", []))
             st.set_meta("unbuilt", sorted(pending | changed))
         return changed
 
+    def _scopes(self) -> dict:
+        return {w: g["scope"] for w, g in self.authority.writers.items() if "scope" in g}
+
     def _limits(self) -> dict[bytes, int]:
         """Accepted seq per writer. The common case (no revocation terminal, no
-        fork) is the chain head, which insert_commit keeps gap-free: O(1)."""
+        fork) is the chain head, which insert_commit keeps gap-free: O(1).
+        Retired writers (no longer in the authority) keep their final coverage."""
         st, out = self.store, {}
+        anchor = st.anchor(self.iid)
         for w, g in self.authority.writers.items():
             fork = st.fork_seq(self.iid, w)
             if g.get("end") is None and fork is None:
-                out[w] = st.head_seq(self.iid, w)
+                out[w] = max(st.head_seq(self.iid, w), anchor.get(w, 0))
             else:
-                out[w] = accepted_limit(g, st.chain(self.iid, w), fork)
+                out[w] = accepted_limit(g, st.chain(self.iid, w), fork, anchor.get(w, 0))
+        for w, s in st.covered(self.iid).items():
+            out.setdefault(w, s)
         return out
 
     def create(self, record: dict, at: int | None = None) -> bytes:
         """Create an entity. Its stable ID is the record's content-addressed ID."""
+        fresh = "nonce" not in record
         oid = self._put_record(record)
+        if fresh and self.store.unresolved(self.iid, [oid]):
+            self.store.set_base(oid, None)  # a fresh random nonce: certainly a new entity
         self._emit(op_create(oid, self.clock() if at is None else at))
         return oid
 
     def edit(self, entity: bytes, record: dict, at: int | None = None) -> bytes:
+        """Edit an entity. The default time is after the current value's, so an
+        edit made on a device whose clock runs behind still wins (precedence
+        is by time: a hybrid logical clock)."""
+        if at is None:
+            at = self.clock()
+            cur = self._current(entity)
+            if cur is not None and cur.live and cur.entry["m"] >= at:
+                at = cur.entry["m"] + 1
         oid = self._put_record(record)
-        self._emit(op_edit(entity, oid, self.clock() if at is None else at))
+        self._emit(op_edit(entity, oid, at))
         return oid
+
+    def _current(self, entity: bytes):
+        if self.store.unresolved(self.iid, [entity]):
+            self.resolve([entity])
+        return self.store.entity(entity)
 
     def delete(self, entity: bytes, at: int | None = None):
         self._emit(op_delete(entity, self.clock() if at is None else at))
@@ -321,16 +496,301 @@ class Repo:
 
     # --- own other devices -------------------------------------------------------------------
 
-    def pull(self, fetcher: Fetcher) -> dict:
-        """History catch-up of this identity's other writers from its locations."""
-        auth, base = fetch_identity(self.store, self.iid, self.authority.locations, fetcher)
+    def pull(self, fetcher: Fetcher, writers: Iterable[bytes] | None = None) -> dict:
+        """Catch up with this identity's writers (each from its inbox, then the
+        locations), above what we hold -- for an anchored device, above its
+        checkpoint. Our own writer is included: if its published chain is
+        ahead of local state we adopt it, and a conflicting one is an error.
+        `writers`: only these (e.g. from a writer hint)."""
+        self.fetcher = fetcher
+        auth, base = self._fetch_own(fetcher)
         catalog = fetch_catalog(fetcher, base)
         out = {}
-        for wid in auth.writers:
-            if wid != self.keys.get("wid"):
-                out[wid] = pull_writer(self.store, auth, wid, base, fetcher, catalog=catalog)
+        own = self.keys.get("wid")
+        for wid in auth.writers if writers is None else [w for w in writers if w in auth.writers]:
+            out[wid] = pull_writer(self.store, auth, wid, writer_bases(auth, wid, base), fetcher, catalog=catalog)
+            if wid == own and out[wid].get("fork"):
+                raise WriterStateError("this device's writer chain conflicts with its published chain (forked)")
         self.fold()
         return out
+
+    # --- shallow devices: start from a signed checkpoint ------------------------------------
+
+    def bootstrap(self, fetcher: Fetcher, full: bool = False, selections: Iterable[Selection] = (),
+                  targets: Iterable[str] = ()) -> dict:
+        """Start this (fresh) device from the identity's latest signed `mine`
+        checkpoint instead of replaying history.
+
+        * shallow (default): a writer that holds only what it reads. Entries of
+          entities it touches are resolved by verified point lookups, and
+          `selections` (ranges of our own indexes, e.g. the newest posts) are
+          read like a followed source's. Cost: O(selection + new commits).
+        * full=True: a builder without history (e.g. CI with no cached index):
+          loads the whole current state (node/record packs), so erasure and
+          every index are exact. Cost: O(current state), never O(history).
+
+        Then pulls every writer's commits above the checkpoint frontier.
+        `targets`: names of publish targets that already mirror the location
+        (so the first publish sends only what changes from here)."""
+        st = self.store
+        if st.covered(self.iid) or st.anchor(self.iid):
+            raise RepoError("bootstrap needs a fresh device")
+        self.fetcher = fetcher
+        auth, base = self._fetch_own(fetcher)
+        cp, cpd = fetch_checkpoint(st, auth, base, fetcher)
+        nf = NodeFetcher(st, base, fetcher, self.iid)
+        report = {"checkpoint": cp["seq"], "entities": 0, "packs": 0}
+        with st.tx():
+            st.save_checkpoint(cp, cpd)
+            for r in cp["roots"].values():
+                st.pin_node(r)  # retention: what we fetch under these roots stays
+            if full:
+                report.update(self._load_state(cp, cpd, base, fetcher, nf))
+            else:
+                st.set_anchor(self.iid, cp, cpd, complete=False)
+        self._save_anchor_info(selections)
+        if selections:
+            self.sync_self(list(selections))
+        report["pull"] = self.pull(fetcher)
+        if self._signed_seq() > st.head_seq(self.iid, self.keys.get("wid") or b""):
+            raise WriterStateError("this writer signed commits that are published nowhere: revoke it")
+        top = st.q1("SELECT MAX(seq) FROM journal")[0] or 0
+        with st.tx():
+            for t in targets:
+                st.set_target_cursor(t, top)
+        return report
+
+    def _save_anchor_info(self, selections=None):
+        st = self.store
+        info = decode(st.cache.get("anchor.cbor") or encode({}))
+        info["complete"] = st.anchor_complete(self.iid)
+        if selections is not None:
+            info["selections"] = [s.to_cbor() for s in selections]
+        st.cache.put("anchor.cbor", encode(info))
+
+    def _load_state(self, cp, cpd, base, fetcher, nf) -> dict:
+        """Full bootstrap: the checkpoint's whole archive as base entries, live
+        records, and pack/catalog bookkeeping (so the first build neither
+        re-packs nor re-publishes what the location already has)."""
+        from .pack import view_chain
+
+        st = self.store
+        catalog = fetch_catalog(fetcher, base)
+        records, packs = {}, 0
+        for e in [*(view_chain(catalog, "mine", None, cp["seq"]) or []),
+                  *[e for e in catalog if e.get("kind") == "records"]]:
+            items = fetch_pack(fetcher, base, e)
+            if items is None:
+                continue
+            packs += 1
+            for kind, data in items:
+                if kind == "node":
+                    st.put_node(data, self.iid)
+                elif kind == "record":
+                    records[object_id(self.iid, "record", data)] = data
+        eids = []
+        for k, v in tree.walk(cp["roots"]["archive"], nf):
+            eid = entity_of_key(k)
+            entry, _ = parse_entry(eid, v)
+            st.set_base(eid, entry)
+            eids.append(eid)
+            if entry["s"] == "live" and not st.has_object(entry["v"]):
+                data = records.get(entry["v"]) or fetch_object(fetcher, base, entry["v"], "record", RECORD_MAX)
+                if data is None:
+                    raise SyncError("a live record of our own checkpoint is not served")
+                st.put_object(entry["v"], "record", data)
+                for emb in decode(data).get("embeds") or []:
+                    bid = emb.get("id") if isinstance(emb, dict) else None
+                    if isinstance(bid, bytes) and not st.has_object(bid):
+                        blob = fetch_object(fetcher, base, bid, "blob", 64 * 1024 * 1024)
+                        if blob is not None:
+                            st.put_object(bid, "blob", blob)
+        st.set_anchor(self.iid, cp, cpd, complete=True)
+        st.refold(self.iid, eids)
+        # the trees are the checkpoint's (verified below); app maps whose local
+        # rules differ from the builder's are rebuilt by the next build
+        for m in sorted(st.rules):
+            want = cp["roots"].get(m)
+            rows = st.q("SELECT key, value FROM emissions WHERE map=? AND own=1 ORDER BY key", m)
+            mem = tree.MemoryNodes()
+            if want is not None and tree.build([(k, decode(v)) for k, v in rows], mem.put) == want:
+                for scope in ("own", "all"):
+                    st.set_meta(f"root:{scope}:{m}", want)
+                    st.pin_node(want)
+                    st.db.execute("DELETE FROM tree_dirty WHERE scope=? AND map=?", (scope, m))
+            elif m in CORE_RULE_NAMES:
+                raise SyncError(f"checkpoint root of {m} does not match its archive")
+        for e in catalog:
+            meta = {k: v for k, v in e.items() if k != "d"}
+            st.db.execute("INSERT OR REPLACE INTO packs VALUES(?,?,?,?,?,?)",
+                          (e["d"], encode(meta), encode([]), meta.get("kind"), meta.get("first"), meta.get("last")))
+            if "writer" in meta:
+                k = "commitpack:" + meta["writer"].hex()
+                st.set_meta(k, max(st.get_meta(k, 1), meta["to"] + 1))
+        if catalog:
+            st.write_file(CATALOG, make_catalog(catalog))
+        for t in ("new_nodes", "records_dirty", "erase_queue"):
+            st.db.execute(f"DELETE FROM {t}")
+        st.set_meta("unbuilt", [])
+        return {"entities": len(eids), "packs": packs}
+
+    def resolve(self, eids, fetcher: Fetcher | None = None) -> int:
+        """Shallow device: fetch (verified) the anchor checkpoint's entries of
+        entities we haven't seen, and their current records. Returns how many
+        were resolved; without a fetcher they stay provisional."""
+        st = self.store
+        missing = st.unresolved(self.iid, eids)
+        fetcher = fetcher or self.fetcher
+        if not missing or fetcher is None:
+            return 0
+        cp = st.checkpoint_by_digest(st.get_meta("anchor_cp:" + self.iid.hex()))
+        base = st.get_meta("own_base") or self.authority.locations[0]
+        nf = NodeFetcher(st, base, fetcher, self.iid)
+        with st.tx():
+            for e in missing:
+                raw = tree.get(cp["roots"]["archive"], entity_key(e), nf)
+                entry = None if raw is tree.MISSING else parse_entry(e, raw)[0]
+                st.set_base(e, entry)
+                self._fetch_value(entry, base, fetcher)
+            st.refold(self.iid, missing, self._scopes())
+        return len(missing)
+
+    def _fetch_value(self, entry, base, fetcher):
+        st = self.store
+        if entry is not None and entry["s"] == "live" and not st.has_object(entry["v"]):
+            data = fetch_object(fetcher, base, entry["v"], "record", RECORD_MAX)
+            if data is not None:
+                st.put_object(entry["v"], "record", data)
+
+    def sync_self(self, selections: list[Selection], fetcher: Fetcher | None = None) -> set:
+        """Shallow device: hold the entities in `selections` (ranges of our own
+        signed indexes at the anchor), read exactly like a followed source's
+        (a diff since the last read). Returns the entities that changed."""
+        st = self.store
+        fetcher = fetcher or self.fetcher
+        cp = st.checkpoint_by_digest(st.get_meta("anchor_cp:" + self.iid.hex()))
+        if cp is None or fetcher is None:
+            raise RepoError("sync_self needs an anchored device and a fetcher")
+        base = st.get_meta("own_base") or self.authority.locations[0]
+        old = st.get_meta("self_sel")
+        sels = [s.to_cbor() for s in selections]
+        nf = NodeFetcher(st, base, fetcher, self.iid)
+        with st.tx():
+            if old != sels:
+                _forget_selection_state(st, self.iid)
+                st.set_meta("self_sel", sels)
+            affected = set()
+            for i, sel in enumerate(selections):
+                affected |= _sync_selection(st, self.iid, i, sel, cp["roots"][sel.map], nf)
+            for e in sorted(affected):
+                entry = _carried(st, self.iid, e, selections)
+                if entry is None:
+                    raw = tree.get(cp["roots"]["archive"], entity_key(e), nf)
+                    entry = None if raw is tree.MISSING else parse_entry(e, raw)[0]
+                st.set_base(e, entry)
+                self._fetch_value(entry, base, fetcher)
+            changed = st.refold(self.iid, affected, self._scopes())
+        self._save_anchor_info(selections)
+        return changed
+
+    def refresh(self, fetcher: Fetcher | None = None) -> dict:
+        """Shallow device: move the anchor to the latest signed checkpoint
+        (updating held base entries from the archive diff: O(changes)), pull
+        new commits and re-read our selections."""
+        st = self.store
+        fetcher = fetcher or self.fetcher
+        self.fetcher = fetcher
+        auth, base = self._fetch_own(fetcher)
+        cp, cpd = fetch_checkpoint(st, auth, base, fetcher)
+        old_cpd = st.get_meta("anchor_cp:" + self.iid.hex())
+        out = {"checkpoint": cp["seq"], "moved": old_cpd != cpd}
+        if old_cpd != cpd:
+            old = st.checkpoint_by_digest(old_cpd)
+            nf = NodeFetcher(st, base, fetcher, self.iid)
+            held = {e for (e,) in st.q("SELECT entity FROM base WHERE owner=?", self.iid)}
+            try:
+                diff = tree.diff(old["roots"]["archive"], cp["roots"]["archive"], nf)
+                changes = {entity_of_key(k): new for k, (_o, new) in diff.items()}
+            except tree.MissingNode:  # old nodes gone at the host: point lookups for what we hold
+                changes = {e: tree.get(cp["roots"]["archive"], entity_key(e), nf) for e in held}
+            old_anchor = st.anchor(self.iid)
+            between = set()
+            for w, s, _d in cp["frontier"]:
+                between |= {e for (e,) in st.q("SELECT DISTINCT entity FROM ops WHERE owner=? AND writer=? AND seq>? "
+                                               "AND seq<=?", self.iid, w, old_anchor.get(w, 0), s)}
+            with st.tx():
+                st.save_checkpoint(cp, cpd)
+                for r in cp["roots"].values():
+                    st.pin_node(r)
+                for r in old["roots"].values():
+                    st.unpin_node(r)
+                for e, v in changes.items():
+                    if e in held:
+                        st.set_base(e, None if v is tree.MISSING else parse_entry(e, v)[0])
+                # ops now under the anchor are inside the new base entries
+                for e in between - held:
+                    st.db.execute("DELETE FROM base WHERE entity=?", (e,))
+                st.set_anchor(self.iid, cp, cpd, complete=False)
+            self.resolve(between - held)
+            st.refold(self.iid, (set(changes) & held) | between, self._scopes())
+            sels = st.get_meta("self_sel")
+            if sels:
+                self.sync_self([Selection.from_cbor(x) for x in sels], fetcher)
+            # only now: until the new trees were read, nodes they share with the
+            # old ones had no other reference
+            st.collect_nodes()
+        out["pull"] = self.pull(fetcher)
+        return out
+
+    # --- writers and their builder ---------------------------------------------------------
+
+    def notify_writer(self, endpoints: list[str]) -> int:
+        """Tell the builder(s) this device's writer has new commits (a writer
+        hint): they pull just this writer instead of polling every one."""
+        wid = self.keys.get("wid")
+        g = self.authority.writers.get(wid) or {}
+        h = make_hint(self.iid, "mine", self.store.head_seq(self.iid, wid), g.get("inbox") or self.authority.locations,
+                      writer=wid)
+        return sum(send_hint(e, h) for e in endpoints)
+
+    def handle_hint(self, hint: dict, fetcher: Fetcher):
+        """A writer hint for our own identity pulls only that writer (if it is
+        ahead of what we hold); other hints go to `hints.handle_hint`."""
+        if hint["id"] != self.iid or "writer" not in hint:
+            return handle_hint(self.store, hint, fetcher)
+        w = hint["writer"]
+        if w not in self.authority.writers or self.store.head_seq(self.iid, w) >= hint["seq"]:
+            return None
+        return self.pull(fetcher, writers=[w])[w]
+
+    def trim_inbox(self, target: Target, fetcher: Fetcher) -> int:
+        """Delete this writer's commits and objects from its inbox once the
+        identity's signed checkpoint covers them (the builder has republished
+        them to the location -- or erased them). Never earlier: until covered,
+        the inbox is the only copy the builder can read. Keeps the head file.
+        Returns how many files were deleted; O(newly covered)."""
+        auth, base = self._fetch_own(fetcher)
+        cp, _ = fetch_checkpoint(self.store, auth, base, fetcher)
+        wid = self.keys.get("wid")
+        cov = frontier_of(cp).get(wid, (0, None))[0]
+        key = "inbox_trim:" + target.name
+        start = self.store.get_meta(key, 0)
+        n = 0
+        for seq in range(start + 1, cov + 1):
+            paths = [layout.commit(wid, seq)]
+            for (v,) in self.store.q("SELECT v FROM ops WHERE owner=? AND writer=? AND seq=? AND v IS NOT NULL",
+                                     self.iid, wid, seq):
+                paths.append(layout.obj(v))
+                rec = self.store.record(v)
+                for emb in (rec or {}).get("embeds") or []:
+                    if isinstance(emb, dict) and isinstance(emb.get("id"), bytes):
+                        paths.append(layout.obj(emb["id"]))
+            for p in paths:
+                target.delete(p)
+                n += 1
+        if cov > start:
+            self.store.set_meta(key, cov)
+        return n
 
     # --- index recovery ---------------------------------------------------------------------
 
@@ -359,24 +819,47 @@ class Repo:
         self.store, self._auth = st, None
         for path in list(cache.list("memo/")):
             cache.delete(path)
+        info = decode(cache.get("anchor.cbor") or encode({}))
+        shallow = info.get("complete") is False
         with st.tx():
             auth = verify_identity(files.get(layout.IDENTITY), self.iid)
             st.save_identity(auth)
+            self._rebuild_checkpoints(auth)
+            cp, cpd = st.latest_checkpoint(self.iid, "mine")
+            if cp is not None and shallow:
+                # a shallow device: anchored on the checkpoint it holds; base
+                # entries are whatever archive nodes it fetched
+                st.set_anchor(self.iid, cp, cpd, complete=False)
+                for m in ("links", "time", "archive"):  # core values carry the entry; the archive's wins
+                    if m in cp["roots"]:
+                        for k, v in tree.walk_held(cp["roots"][m], st.fetch_node):
+                            eid = entity_of_key(k)
+                            try:
+                                st.set_base(eid, parse_entry(eid, v)[0])
+                            except EntryError:
+                                continue
             for wid in auth.writers:
-                seq = 1
+                seq = st.chain_base(self.iid, wid) + 1
                 while (data := files.get(layout.commit(wid, seq))) is not None:
                     c, d = check_commit(data, auth)
                     if st.insert_commit(c, d) != "new":
                         break
                     seq += 1
-            self._rebuild_checkpoints(auth)
-            cps = [st.latest_checkpoint(self.iid, v)[0] for v in ("mine", "full")]
-            signed = {}
-            for cp in filter(None, cps):
-                for w, sq, _d in cp["frontier"]:
-                    signed[w] = max(signed.get(w, 0), sq)
-            for v, w, sq in st.q("SELECT v, writer, MAX(seq) FROM ops WHERE owner=? AND v IS NOT NULL GROUP BY v",
-                                 self.iid):
+            if cp is not None and not shallow:
+                # anchored on our own latest checkpoint: its archive (local
+                # nodes) is the state it covers; only later ops are refolded
+                for k, v in tree.walk(cp["roots"]["archive"], st.fetch_node):
+                    eid = entity_of_key(k)
+                    st.set_base(eid, parse_entry(eid, v)[0])
+                st.set_anchor(self.iid, cp, cpd, complete=True)
+            signed = {w: s for w, s in st.anchor(self.iid).items()}
+            values = {v: (w, sq) for v, w, sq in st.q(
+                "SELECT v, writer, MAX(seq) FROM ops WHERE owner=? AND v IS NOT NULL GROUP BY v", self.iid)}
+            for (b,) in st.q("SELECT entry FROM base WHERE owner=? AND entry IS NOT NULL", self.iid):
+                e = decode(b)
+                if e["s"] == "live":
+                    values.setdefault(e["v"], (None, 0))
+            for v, (w, sq) in values.items():
                 data = files.get(layout.obj(v))
                 if data is not None:
                     st.put_object(v, "record", data)
@@ -385,9 +868,17 @@ class Repo:
                             blob = files.get(layout.obj(emb["id"]))
                             if blob is not None:
                                 st.put_object(emb["id"], "blob", blob)
-                elif sq <= signed.get(w, 0):
+                elif w is not None and sq <= signed.get(w, 0):
                     # we signed coverage of it, so it was held and since erased
                     st.db.execute("INSERT OR IGNORE INTO objects VALUES(?,?,0)", (v, "record"))
+            wid = self.keys.get("wid")
+            for (v,) in st.q("SELECT v FROM ops WHERE owner=? AND writer=? AND v IS NOT NULL", self.iid, wid):
+                st.db.execute("INSERT OR IGNORE INTO authored VALUES(?)", (layout.obj(v),))
+                for emb in (st.record(v) or {}).get("embeds") or []:
+                    if isinstance(emb, dict) and isinstance(emb.get("id"), bytes):
+                        st.db.execute("INSERT OR IGNORE INTO authored VALUES(?)", (layout.obj(emb["id"]),))
+            if cp is not None:
+                st.refold(self.iid, [e for (e,) in st.q("SELECT entity FROM base WHERE owner=?", self.iid)])
         self.fold()
         reachable = self._recount_nodes()
         keep = {layout.node(d) for d in reachable}
@@ -419,11 +910,13 @@ class Repo:
     def _rebuild_checkpoints(self, auth):
         st = self.store
         for view in ("mine", "full"):
-            seq, prev = 1, None
-            while (data := st.files.get(layout.view_checkpoint(view, seq))) is not None:
-                cp, d = verify_checkpoint(data, auth, view, prev)
+            prefix = layout.view_checkpoint(view, 0)[: -len("0.cbor")]
+            seqs = sorted(int(p[len(prefix):-len(".cbor")]) for p in st.files.list(prefix))
+            prev = None
+            for seq in seqs:  # a shallow device holds only the ones it anchored on
+                cp, d = verify_checkpoint(st.files.get(layout.view_checkpoint(view, seq)), auth, view, prev)
                 st.save_checkpoint(cp, d)
-                prev, seq = (cp["seq"], d), seq + 1
+                prev = (cp["seq"], d)
 
     def _recount_nodes(self) -> set[bytes]:
         """Re-insert own nodes reachable from retained checkpoint roots, children
@@ -567,10 +1060,11 @@ class Repo:
                 start = st.get_meta("commitpack:" + w.hex(), 1)
                 while start + COMMIT_BLOCK - 1 <= head:
                     items = [("commit", st.commit_body(self.iid, w, s)) for s in range(start, start + COMMIT_BLOCK)]
-                    self._add_pack(items, {"writer": w, "from": start, "to": start + COMMIT_BLOCK - 1}, [])
+                    if all(b is not None for _, b in items):  # an anchored builder lacks commits below its anchor
+                        self._add_pack(items, {"writer": w, "from": start, "to": start + COMMIT_BLOCK - 1}, [])
+                        changed = True
                     start += COMMIT_BLOCK
                     st.set_meta("commitpack:" + w.hex(), start)
-                    changed = True
             cp, _ = st.latest_checkpoint(self.iid, "mine")
             if cp is not None:
                 changed |= self._update_record_packs(cp["seq"])
@@ -649,6 +1143,8 @@ class Repo:
         state (deleted or superseded), draining `erase_queue`. Values of ops not
         yet covered are kept until coverage reaches them."""
         st = self.store
+        if st.anchor(self.iid) and not st.anchor_complete(self.iid):
+            return []  # a shallow device can't know every reference: erasure is the builder's
         covered = st.covered(self.iid)
         erased = []
         with st.tx():
@@ -682,13 +1178,20 @@ class Repo:
             return True  # rendered site files written on this device
         if path == layout.IDENTITY:
             return bool(self.keys.get("controller"))
+        publisher = bool(self.keys.get("publisher"))
         if path.startswith(layout.ROOT + "w/"):
+            wid = self.keys.get("wid")
+            own = wid is not None and path.startswith(layout.writer_head(wid)[: -len(layout.MUTABLE_SUFFIX)])
             if path.endswith(layout.MUTABLE_SUFFIX):
-                wid = self.keys.get("wid")
-                return wid is not None and path == layout.writer_head(wid)
-            return True
+                return own
+            return own or publisher  # the builder republishes inbox writers' commits
         if path.startswith(layout.ROOT + "o/"):
-            return True
+            # a writer uploads what its own ops introduced (to its inbox or the
+            # location); only the builder republishes others' -- a writer
+            # re-uploading a fetched copy could resurrect an erased payload
+            return publisher or self.store.q1("SELECT 1 FROM authored WHERE path=?", path) is not None
+        if path.startswith(layout.ROOT + "retired/"):
+            return True  # content-addressed, referenced by the signed authority
         if path.startswith(layout.ROOT + "src/") and self.keys.get("publisher"):
             # evidence for sources we follow (a lookup's leftovers are not served)
             return path.split("/", 3)[2] in {b32(s) for s in subscriptions(self.store)} or \

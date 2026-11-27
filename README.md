@@ -33,7 +33,7 @@ uv venv && uv pip install -e '.[dev]'
 | `sync`, `transport`, `layout` | history catch-up, selective proof-carrying sync, verified `lookup`, `audit_source`; static layout; fetchers; dir / git / S3 targets |
 | `pack`, `hints` | commit/node/record packs + catalog for few-request transfers; unsigned push hints |
 | `derive`, `pages` | incremental view engine: push-marked deps, early cutoff, partitioned output manifests, rule revisions; boundary-key pagination |
-| `repo`, `cli` | owner-side workflow: post/edit/delete (applied locally at once), build+sign, publish, follow/sync |
+| `repo`, `cli` | owner-side workflow: post/edit/delete (applied locally at once), build+sign, publish, follow/sync; shallow devices (`bootstrap` from a checkpoint, `refresh`), writer inboxes/hints/recovery/retirement |
 
 ## Building an app on it
 
@@ -105,6 +105,11 @@ coulomb -C alice build && coulomb -C alice publish ./public
 coulomb -C alice follow c1i… https://bob.example/      # replies-to-me (or --all)
 coulomb -C alice sync && coulomb -C alice ls
 coulomb -C laptop join c1i… https://alice.example/     # second device → writer-grant → refresh
+coulomb -C phone join c1i… https://alice.example/ --inbox https://phone-inbox.example/
+coulomb -C alice writer-grant <request> --types 'coulomb.microblog.*'   # scoped writer
+coulomb -C phone bootstrap --recent-days 7             # shallow: start from the checkpoint, no history
+coulomb -C ci bootstrap --full                         # a builder without history
+coulomb -C phone recover-writer                        # after losing local state (never forks)
 coulomb -C alice publish ./pages --git --push          # or: publish --s3 https://endpoint/bucket
 coulomb -C alice lookup c1o… https://bob.example/      # five-way verified lookup
 coulomb -C alice audit c1i… https://bob.example/       # replay history, check signed roots
@@ -124,6 +129,9 @@ Milestones M0–M5 of the design are implemented and tested (`tests/test_m*.py`)
 `python -m bench.m5` reproduces the M5 measurements; `python -m bench.scaling`
 shows that per-post cost stays flat as an account grows. A device directory is
 `files/` (the content, laid out like a published location), `cache/`, and
-`index.sqlite`, which `Repo.rebuild_index()` can recreate from the files. Appendix C of the design
-doc has implementation notes, measured results, and the wire-format changes
-the measurements suggest for a v2.
+`index.sqlite`, which `Repo.rebuild_index()` can recreate from the files.
+Rule @3 makes a checkpoint's archive entry a sufficient statistic of the ops it covers, so
+writers and builders can start from a signed checkpoint instead of history (`python -m bench.shallow`:
+a new phone needs ~28 requests to start writing, whether the account has 500 posts or 2000).
+Appendix C of the design doc has implementation notes and measured results; C.S covers
+shallow and decentralized writers.

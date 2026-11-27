@@ -8,8 +8,12 @@ from .identity import VerifiedAuthority
 from .tree import SCHEMA
 
 CHECKPOINT_MAX = 256 * 1024
-RULE_MINE = "coulomb.mine@2"  # @2: compact archive entries, entry-carrying core indexes
-RULE_FULL = "coulomb.full@2"
+# @2: compact archive entries, entry-carrying core indexes.
+# @3: precedence (at, op_id); live value = max over creates and edits; orphan
+#     edits are never covered -- the archive is a sufficient statistic, so
+#     devices can fold on top of a checkpoint (see fold.py).
+RULE_MINE = "coulomb.mine@3"
+RULE_FULL = "coulomb.full@3"
 SUPPORTED_RULES = {RULE_MINE, RULE_FULL}
 
 

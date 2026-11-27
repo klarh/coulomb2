@@ -76,6 +76,9 @@ CREATE TABLE IF NOT EXISTS journal(seq INTEGER PRIMARY KEY AUTOINCREMENT, path T
 CREATE TABLE IF NOT EXISTS targets(name TEXT PRIMARY KEY, cursor INT);
 CREATE TABLE IF NOT EXISTS erase_queue(oid BLOB PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS records_dirty(v BLOB PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS base(entity BLOB PRIMARY KEY, owner BLOB, entry BLOB);
+CREATE TABLE IF NOT EXISTS scoped(op BLOB PRIMARY KEY, ok INT);
+CREATE TABLE IF NOT EXISTS authored(path TEXT PRIMARY KEY);
 """
 
 
@@ -98,6 +101,8 @@ class Store:
         if owner is not None and self.get_meta("owner") is None:
             self.set_meta("owner", owner)
         self.owner: bytes | None = self.get_meta("owner")
+        self._anchors: dict[bytes, dict] = {}
+        self._rejects = self.q1("SELECT 1 FROM scoped WHERE ok=0 LIMIT 1") is not None
         self.rules: dict[str, IndexRule] = {r.name: r for r in CORE_RULES}
         for r in rules:
             self.add_rule(r)
@@ -167,11 +172,18 @@ class Store:
             return True
         return False
 
-    def delete_file(self, path: str) -> bool:
-        if self.files.delete(path):
+    def delete_file(self, path: str, remote: bool = False) -> bool:
+        """Delete a file (journaled, so publishing deletes it from hosts too).
+        remote=True journals the deletion even if we never held a copy (e.g.
+        a pack a previous builder made)."""
+        if self.files.delete(path) or remote:
             self.db.execute("INSERT INTO journal(path) VALUES(?)", (path,))
             return True
         return False
+
+    def drop_file(self, path: str):
+        """Forget a local copy only (not journaled: hosts keep theirs)."""
+        self.files.delete(path)
 
     def journal_since(self, cursor: int) -> tuple[list[str], int]:
         """Distinct paths changed after `cursor`, and the new cursor."""
@@ -360,20 +372,103 @@ class Store:
                 )
         return "new"
 
+    # --- anchors: folding on top of a signed checkpoint --------------------------
+    #
+    # A device may start from a verified `mine` checkpoint instead of history
+    # (rule @3 makes archive entries a sufficient statistic of the ops they
+    # cover, see fold.py). The anchor is that checkpoint's frontier; `base`
+    # holds verified entries at the anchor (NULL entry = verified absent).
+    # Ops at or below the anchor are never folded again. A *complete* anchor
+    # (cold builder, anchored index rebuild) holds the whole archive, so a
+    # missing base row means absent; an incomplete one (shallow writer)
+    # resolves base entries on demand.
+
+    def anchor(self, owner) -> dict[bytes, int]:
+        a = self._anchors.get(owner)
+        if a is None:
+            a = {w: s for w, s in self.get_meta("anchor:" + owner.hex(), [])}
+            self._anchors[owner] = a
+        return a
+
+    def anchor_complete(self, owner) -> bool:
+        return bool(self.get_meta("anchor_complete:" + owner.hex(), True))
+
+    def set_anchor(self, owner: bytes, cp: dict, digest: bytes, complete: bool):
+        """Anchor `owner`'s fold at checkpoint `cp` (already verified). The
+        frontier commits become chain bases (rows without bodies) so later
+        commits link to them, and coverage starts there."""
+        with self.tx():
+            for w, s, d in cp["frontier"]:
+                if not s:
+                    continue
+                cur = self.commit_digest(owner, w, s)
+                if cur is None:
+                    self.db.execute("INSERT INTO commits VALUES(?,?,?,?)", (owner, w, s, d))
+                elif cur != d:
+                    raise ValueError("signed checkpoint names a commit that conflicts with ours")
+                cov = self.q1("SELECT seq FROM covered WHERE owner=? AND writer=?", owner, w)
+                if cov is None or cov[0] < s:
+                    self.db.execute("INSERT OR REPLACE INTO covered VALUES(?,?,?)", (owner, w, s))
+            self.set_meta("anchor:" + owner.hex(), [[w, s] for w, s, _ in cp["frontier"]])
+            self.set_meta("anchor_cp:" + owner.hex(), digest)
+            self.set_meta("anchor_complete:" + owner.hex(), complete)
+        self._anchors.pop(owner, None)
+
+    def chain_base(self, owner, writer) -> int:
+        return self.anchor(owner).get(writer, 0)
+
+    def set_base(self, eid: bytes, entry: dict | None):
+        self.db.execute("INSERT OR REPLACE INTO base VALUES(?,?,?)",
+                        (eid, owner_of(eid), None if entry is None else encode(entry)))
+
+    def base(self, eid: bytes) -> tuple[bool, dict | None]:
+        """(known, entry) of an entity at the anchor."""
+        owner = owner_of(eid)
+        if not self.anchor(owner):
+            return True, None
+        r = self.q1("SELECT entry FROM base WHERE entity=?", eid)
+        if r is None:
+            return self.anchor_complete(owner), None
+        return True, (decode(r[0]) if r[0] is not None else None)
+
+    def unresolved(self, owner: bytes, eids) -> list[bytes]:
+        """Entities whose base entry an incomplete anchor doesn't know yet."""
+        if not self.anchor(owner) or self.anchor_complete(owner):
+            return []
+        return [e for e in eids if self.q1("SELECT 1 FROM base WHERE entity=?", e) is None]
+
+    def pending_entities(self, owner: bytes, limits: dict[bytes, int]) -> set[bytes]:
+        """Entities with ops above current coverage (what the next advance folds)."""
+        out = set()
+        for w, s in limits.items():
+            c = self.q1("SELECT seq FROM covered WHERE owner=? AND writer=?", owner, w)
+            out |= {e for (e,) in self.q("SELECT DISTINCT entity FROM ops WHERE owner=? AND writer=? AND seq>? "
+                                         "AND seq<=?", owner, w, c[0] if c else 0, s)}
+        return out
+
     # --- fold with coverage ------------------------------------------------------
 
     def covered(self, owner) -> dict[bytes, int]:
         return {w: s for w, s in self.q("SELECT writer, seq FROM covered WHERE owner=?", owner)}
 
-    def advance(self, owner: bytes, limits: dict[bytes, int]) -> set[bytes]:
+    def advance(self, owner: bytes, limits: dict[bytes, int], scopes: dict | None = None) -> set[bytes]:
         """Move the covered frontier for `owner` toward `limits` (per-writer
-        accepted seq), refolding affected entities. A writer's coverage is capped
-        below any op whose resulting current value is not available locally (a
-        builder must not claim coverage it can't index). Returns changed entity ids."""
+        accepted seq), refolding affected entities. Returns changed entity ids.
+
+        A writer's coverage is capped below any op the builder can't account
+        for, so a checkpoint never claims coverage it doesn't have and its
+        archive stays a sufficient statistic (Appendix A.10, fold.py):
+          * the op whose value would become current but isn't held;
+          * an edit whose entity has no covered create (an orphan) -- it is
+            covered once the create is;
+          * a scoped writer's op whose value (and so its type) isn't held."""
         old = self.covered(owner)
+        anchor = self.anchor(owner)
         target = dict(limits)
         for w in old:
             target.setdefault(w, 0)
+        for w, s in anchor.items():
+            target[w] = max(target.get(w, 0), s)
         while True:
             affected = set()
             for w in set(old) | set(target):
@@ -383,17 +478,16 @@ class Store:
                         "SELECT DISTINCT entity FROM ops WHERE owner=? AND writer=? AND seq>? AND seq<=?", owner, w, a, b
                     ):
                         affected.add(e)
-            states, capped = {}, False
-            for e in affected:
-                entry, win = self._fold_entity(owner, e, target)
-                if entry and entry["s"] == "live" and not self.has_object(entry["v"]):
-                    w, s = win
-                    target[w] = min(target[w], s - 1)
-                    capped = True
+            states, cap = {}, None
+            for e in sorted(affected):
+                entry, cap = self._fold_entity(owner, e, target, scopes)
+                if cap is not None:
                     break
                 states[e] = entry
-            if not capped:
+            if cap is None:
                 break
+            w, s = cap
+            target[w] = max(min(target[w], s), anchor.get(w, 0))
         changed = set()
         with self.tx():
             for w, s in target.items():
@@ -407,19 +501,65 @@ class Store:
                     changed.add(e)
         return changed
 
-    def _fold_entity(self, owner, e, limits):
+    def refold(self, owner: bytes, eids, scopes: dict | None = None) -> set[bytes]:
+        """Refold entities at current coverage (e.g. after their base entry was
+        resolved or the anchor moved). Returns changed entity ids."""
+        cov, changed = self.covered(owner), set()
+        with self.tx():
+            for e in eids:
+                entry, _cap = self._fold_entity(owner, e, cov, scopes)
+                if self.set_entity(e, entry, None):
+                    changed.add(e)
+        return changed
+
+    def _fold_entity(self, owner, e, limits, scopes=None):
+        """(entry, cap): cap = (writer, seq) to lower coverage to, or None."""
+        anchor = self.anchor(owner)
+        known, base = self.base(e)
         ops = []
         for oid, w, seq, body in self.q("SELECT op_id, writer, seq, body FROM ops WHERE entity=? AND owner=?", e, owner):
-            if seq <= limits.get(w, 0):
-                ops.append((AcceptedOp(decode(body), w, oid), seq))
-        entry = fold([o for o, _ in ops])
-        win = None
-        if entry is not None:
+            if seq <= anchor.get(w, 0) or seq > limits.get(w, 0):
+                continue
+            op = decode(body)
+            scope = (scopes or {}).get(w)
+            if scope is not None:
+                ok = self._scope_ok(oid, op, scope)
+                if ok is None:
+                    return None, (w, seq - 1)
+                if not ok:
+                    continue
+            elif self._rejects and self.q1("SELECT 1 FROM scoped WHERE op=? AND ok=0", oid):
+                continue  # decided while the writer was scoped (e.g. it has since been retired)
+            ops.append((AcceptedOp(op, w, oid), seq))
+        entry = fold([o for o, _ in ops], base)
+        if entry is None:
+            orphans = sorted((seq, w) for o, seq in ops if o.op["op"] == "edit")
+            if orphans and known:
+                seq, w = orphans[0]
+                return None, (w, seq - 1)
+        elif entry["s"] == "live" and not self.has_object(entry["v"]):
             for o, seq in ops:
                 if o.op_id == entry["op"]:
-                    win = (o.writer, seq)
-                    break
-        return entry, win
+                    return entry, (o.writer, seq - 1)
+        return entry, None
+
+    def _scope_ok(self, oid: bytes, op: dict, scope: dict) -> bool | None:
+        """Is a scoped writer's op within its grant? None = can't tell yet (the
+        value isn't held). Decided once, when first folded, and remembered."""
+        if op["op"] == "delete":
+            return bool(scope.get("delete"))
+        r = self.q1("SELECT ok FROM scoped WHERE op=?", oid)
+        if r is not None:
+            return bool(r[0])
+        if not self.has_object(op["v"]):
+            return None
+        rec = self.record(op["v"])
+        t = rec.get("type") if isinstance(rec, dict) else None
+        ok = isinstance(t, str) and any(t == p or (p.endswith("*") and t.startswith(p[:-1]))
+                                        for p in scope.get("types", []))
+        self.db.execute("INSERT OR REPLACE INTO scoped VALUES(?,?)", (oid, int(ok)))
+        self._rejects = self._rejects or not ok
+        return ok
 
     # --- entities and index emissions -------------------------------------------
 
@@ -656,7 +796,7 @@ class Store:
         from .pack import pack_path
 
         self.db.execute("DELETE FROM packs WHERE digest=?", (digest,))
-        self.delete_file(pack_path(digest))
+        self.delete_file(pack_path(digest), remote=True)
 
     def packs(self, kinds: Iterable[str] | None = None) -> list[tuple[bytes, dict]]:
         """(digest, meta) of held packs, optionally of some kinds (meta["size"] is the byte size)."""

@@ -65,12 +65,35 @@ def make_controller_cert(iid, gen, key, at, recovery_signers):
     return {**body, "sigs": sigs}
 
 
-def make_writer_grant(key, label, at, end=None):
-    return {"key": key, "label": label, "at": at, "end": end}
+def make_writer_grant(key, label, at, end=None, inbox=None, scope=None):
+    """inbox: locations this writer uploads its commits/objects to (builders
+    pull from there; default: the identity's locations). scope: restricts
+    which records the writer may introduce: {"types": [type or "prefix*"],
+    "delete": bool}; ops outside it have no effect (Store.advance)."""
+    g = {"key": key, "label": label, "at": at, "end": end}
+    if inbox:
+        g["inbox"] = list(inbox)
+    if scope is not None:
+        g["scope"] = {"types": sorted(scope.get("types", [])), "delete": bool(scope.get("delete", False))}
+    return g
 
 
-def make_authority(iid, gen, rev, locations, writers, publishers, prev, at, controller: SigningKey):
-    """writers: {writer_id: grant}; publishers: {pubkey: [views]}."""
+def make_retired(iid: bytes, prev: bytes | None, writers: dict) -> tuple[bytes, dict]:
+    """A link in the chain of retired writers: writers whose every accepted
+    commit is covered by a signed checkpoint, dropped from the authority so it
+    (and every checkpoint frontier) stays proportional to *active* writers.
+    Kept for auditors replaying history. Returns (digest, body)."""
+    body = {"t": "coulomb.retired", "id": iid, "prev": prev, "writers": [[w, writers[w]] for w in sorted(writers)]}
+    return retired_digest(body), body
+
+
+def retired_digest(body: dict) -> bytes:
+    return tagged_hash("retired", encode(body))
+
+
+def make_authority(iid, gen, rev, locations, writers, publishers, prev, at, controller: SigningKey, retired=None):
+    """writers: {writer_id: grant}; publishers: {pubkey: [views]};
+    retired: digest of the latest retired-writers link, if any."""
     body = {
         "t": "coulomb.authority",
         "id": iid,
@@ -82,6 +105,8 @@ def make_authority(iid, gen, rev, locations, writers, publishers, prev, at, cont
         "prev": prev,
         "at": at,
     }
+    if retired is not None:
+        body["retired"] = retired
     return controller.sign_struct("authority", body)
 
 
@@ -103,6 +128,7 @@ class VerifiedAuthority:
     publishers: dict  # pubkey -> set(views)
     controller: bytes
     envelope: dict = field(repr=False)
+    retired: bytes | None = None
 
     def publisher_may_sign(self, key: bytes, view: str) -> bool:
         views = self.publishers.get(key)
@@ -182,6 +208,16 @@ def verify_identity(env, expected_id: bytes, last_seen=None) -> VerifiedAuthorit
             end is None or end == "none" or (isinstance(end, list) and len(end) == 2 and end[0] >= 1),
             "bad writer end",
         )
+        _require(set(grant) <= {"key", "label", "at", "end", "inbox", "scope"}, "unknown writer grant field")
+        if "inbox" in grant:
+            _require(isinstance(grant["inbox"], list) and grant["inbox"], "bad writer inbox")
+            for u in grant["inbox"]:
+                _check_location(u)
+        if "scope" in grant:
+            sc = grant["scope"]
+            _require(isinstance(sc, dict) and set(sc) == {"types", "delete"} and isinstance(sc["delete"], bool)
+                     and isinstance(sc["types"], list) and all(isinstance(t, str) for t in sc["types"]),
+                     "bad writer scope")
         writers[wid] = grant
     publishers = {}
     for key, scope in auth["publishers"]:
@@ -189,6 +225,8 @@ def verify_identity(env, expected_id: bytes, last_seen=None) -> VerifiedAuthorit
         publishers[key] = set(scope["views"])
     for u in auth["locations"]:
         _check_location(u)
+    retired = auth.get("retired")
+    _require(retired is None or (isinstance(retired, bytes) and len(retired) >= 32), "bad retired digest")
 
     digest = struct_digest("authority", auth)
 
@@ -210,4 +248,5 @@ def verify_identity(env, expected_id: bytes, last_seen=None) -> VerifiedAuthorit
         publishers=publishers,
         controller=controller,
         envelope=env,
+        retired=retired,
     )

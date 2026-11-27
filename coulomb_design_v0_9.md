@@ -1,6 +1,6 @@
 # Coulomb: Authenticated Synchronization and Incremental Derivation
 **Implementation-oriented working design · v0.9 · November 2026**
-**Status:** v0.8 architecture plus a concrete *v1-prototype* specification, implemented through M5 (see Appendix C): wire formats, schemas, authenticated map, derivation engine, layout, and a Python implementation plan. Wire-format changes require a version bump. The current format is v2: hashing and signing domains are unchanged (`coulomb/v1`), and the checkpoint rules are `coulomb.mine@2` / `coulomb.full@2`, which use compact archive entries and core indexes that carry each entity's entry (§5, §II.9; vectors in `tests/vectors/v2.json`).
+**Status:** v0.8 architecture plus a concrete *v1-prototype* specification, implemented through M5 (see Appendix C): wire formats, schemas, authenticated map, derivation engine, layout, and a Python implementation plan. Wire-format changes require a version bump. The current format is v3: hashing and signing domains are unchanged (`coulomb/v1`, plus `retired`). The checkpoint rules are `coulomb.mine@3` / `coulomb.full@3`: compact archive entries and core indexes that carry each entity's entry (§5, §II.9). Since @3, fold precedence is `(at, op_id)`, so an entry folds with later ops on its own (§4, C.S). Writer grants gain an optional `inbox` and `scope`, and the authority gains `retired` (§II.5). Vectors are in `tests/vectors/v3.json`.
 **Replaces:** v0.8 (kept alongside for reference). Changes from v0.8 are listed in Appendix A.
 
 Part I restates the architecture (normative intent). Part II is the concrete v1 prototype spec (normative bytes). Part III is the implementation plan. Where Part II makes a concrete choice, it wins over looser wording in Part I.
@@ -122,9 +122,10 @@ Identical record bytes from the same owner are the same entity. A second `create
 **Current-state fold** for one entity (pure, order-independent):
 - The entity exists iff some accepted `create` names it (duplicates: minimum precedence is the creation).
 - If any accepted `delete` for it exists → **deleted** (terminal; nothing resurrects; reposting makes a new ID). The reported `delete` is the minimum by precedence.
-- Otherwise **live**, with value = the value of the max-precedence op among `{create} ∪ edits`.
-- `precedence = (at, writer_id, op_id)` — a display convention, *not* causal order or authorization. Applications needing stronger ordering override it.
-- An `edit`/`delete` whose entity's `create` is unseen is retained but has no effect (except `delete`, which yields a tombstone entry so the deletion is never "forgotten").
+- Otherwise **live**, with value = the value of the max-precedence op among all creates and edits (creates of one entity share its value), and `created_at` = the minimum create `at`.
+- `precedence = (at, op_id)` — a display convention, *not* causal order or authorization. Applications needing stronger ordering override it. (Rule @3; @2 also compared the writer id, which archive entries don't carry.)
+- An `edit`/`delete` whose entity's `create` is unseen is retained but has no effect (except `delete`, which yields a tombstone entry so the deletion is never "forgotten"). A builder never *covers* such an edit (the writer's coverage stays below it until the create is covered).
+- Consequence: an archive entry is a **sufficient statistic** of the ops it covers. `fold(all ops) = fold(ops above a checkpoint frontier, base = that checkpoint's entry)`, so a device can start from a signed checkpoint instead of history (C.S).
 - Ops may only target entities and values owned by the committing identity.
 
 A stolen writer signing two different commits at the same `seq` is **fork/equivocation**: retain both as evidence, stop accepting the writer past the fork point, and wait for the controller to set a terminal commit or retire it. Acceptance uses writer ancestry and authority, never claimed timestamps.
@@ -371,12 +372,20 @@ AuthorityState = {
     "publishers": [[PublicKey, {"views": [text, ...]}], ...],  # sorted by key; "*" = all views
     "prev": Digest | None,                   # previous authority digest (audit aid only)
     "at": int,
+    ? "retired": Digest,                     # latest RetiredWriters link (absent = none)
     "sig": Signature,                        # controller of "gen", domain "authority"
 }
 
 WriterGrant = {
     "key": PublicKey, "label": text, "at": int,
     "end": None | [seq, Digest] | "none",    # None = active; [seq,digest] = terminal; "none" = reject all
+    ? "inbox": [text_url, ...],              # where this writer uploads (default: the locations)
+    ? "scope": {"types": [text, ...], "delete": bool},   # what its ops may introduce (C.S)
+}
+
+RetiredWriters = {                           # coulomb/retired/<d>.cbor, d = tagged_hash("retired", cbor)
+    "t": "coulomb.retired", "id": IdentityId, "prev": Digest | None,
+    "writers": [[WriterId, WriterGrant], ...],   # revoked writers whose terminal a checkpoint covered
 }
 
 IdentityEnvelope = {"genesis": IdentityGenesis, "cert": ControllerCert | None, "auth": AuthorityState}
@@ -507,7 +516,7 @@ target = ObjectId (bytes, 66) | IdentityId (bytes, 33) | URL (text)
 | `about` | URL | discussion/bookmark/annotation of a URL (normalize: lowercase scheme+host, drop fragment) |
 | `tag` | text | hashtag (lowercased; target is text) |
 
-**Core indexes** (rule `coulomb.mine@2` always emits these; apps may add more):
+**Core indexes** (rule `coulomb.mine@3` always emits these; apps may add more):
 
 | Map | Key | Value | Emitted for |
 |---|---|---|---|
@@ -548,7 +557,7 @@ Checkpoint = {
     "view": "mine",
     "seq": int,                          # strictly increasing per (id, view)
     "prev": Digest | None,               # previous checkpoint of this view
-    "rule": "coulomb.mine@2",
+    "rule": "coulomb.mine@3",
     "schema": "coulomb.tree@1",
     "auth": [gen, rev, Digest],          # authority state the signer was validated against
     "frontier": [[WriterId, seq, Digest], ...],     # sorted; seq 0 / digest None = covered nothing yet
@@ -577,6 +586,7 @@ Paths are relative to each location base URL (which ends in `/`). `<d>` = b32 of
 | `coulomb/o/<sh>/<d>` | record/blob bytes (owner = this identity) | content-immutable, **removable** · short max-age |
 | `coulomb/p/<d>.cbor` | pack | immutable |
 | `coulomb/p/catalog.cbor` | pack catalog (derived, unsigned hint) | mutable |
+| `coulomb/retired/<d>.cbor` | RetiredWriters link (named by the authority) | immutable |
 | `coulomb/src/<b32 IdentityId>/…` | imported evidence: envelope snapshot, checkpoints, nodes, objects (same sub-layout) | as above |
 | anything else | derived HTML/feeds/assets | per app |
 
@@ -678,7 +688,7 @@ coulomb/
   checkpoint.py   checkpoint body/sign/verify
   store.py        SQLite schema + content store, atomic commits
   derive.py       engine: index rules, view rules, deps, early cutoff, manifests
-  index.py        coulomb.mine@2 core rules: archive, time, links; wire entries
+  index.py        coulomb.mine@3 core rules: archive, time, links; wire entries
   sync.py         Fetcher, sync_source, history catch-up
   publish.py      layout, directory/git targets, staged ordering, erasure
   pack.py         packs and catalogs
@@ -894,7 +904,46 @@ The test compares entities, emissions, roots and node refcounts before and after
 
 What is still O(N/64) per change: the pack catalog (one file listing every pack) and, on boundary posts only, the site's list of feed pages. Both are small and could be partitioned the same way.
 
-**Shallow clients.** A reader (web, mobile) needs only the heads and the paths it reads: selective sync, `lookup` and the diff fetch nodes on demand into `coulomb/src/<id>/`, and nothing requires history. A *writer* still needs, per entity it edits, the ops in its own index, because fold precedence `(at, writer, op_id)` names the writer, and archive entries don't carry it. So a writer can't fold an edit from the published entry alone, and an edit can arrive before its create. Shallow writers therefore need either a v3 entry that carries the winning op's precedence, or a fetch of the entity's ops (found via the commit index) before editing. This is deferred to the next protocol revision.
+**Shallow clients.** A reader (web, mobile) needs only the heads and the paths it reads: selective sync, `lookup` and the diff fetch nodes on demand into `coulomb/src/<id>/`, and nothing requires history. Writers no longer do either (rule @3, next section).
+
+## C.S — Shallow and decentralized writers (rule @3)
+
+**Folding on a checkpoint.** With precedence `(at, op_id)` and orphan edits never covered (§4), a checkpoint's archive entry is all a device needs about the ops below its frontier. The store keeps an *anchor* per owner (the frontier of a verified `mine` checkpoint) and `base` entries at that anchor (`NULL` = verified absent). `Store.advance` folds only ops above the anchor onto the base, and the frontier commits become chain bases (rows without bodies), so the next commit links to them. A *complete* anchor holds the whole archive. An *incomplete* one (a shallow writer) resolves base entries on demand with verified point lookups. A property test checks `fold(all) == fold(above, fold(below))` over random op sets.
+
+**Coverage caps** (a checkpoint never claims what it can't account for): the winning value isn't held; an orphan edit (covered once its create is); a scoped writer's op whose value isn't held.
+
+**Starting a device** — `Repo.bootstrap(fetcher, full=False, selections=(), targets=())`:
+- *shallow*: anchor on the latest checkpoint and read `selections` of our own indexes exactly like a followed source's (diff on later reads). Editing an entity it hasn't seen costs one point lookup. Fresh creates (random nonce) need no lookup.
+- *full*: a builder without history (e.g. CI with no cached index). It loads the current state from node and record packs, so erasure (which needs every reference) and every index are exact. It verifies each core root against the checkpoint and adopts the catalog, so its first build neither re-packs nor (with `targets`) re-publishes what the location already has. Cost: O(state), never O(history). A cached `index.sqlite` makes later runs O(change).
+- either way, it then pulls every writer's commits above the frontier.
+- `refresh()` moves a shallow anchor forward. Held base entries are updated from the archive diff (point lookups if the host already collected the old nodes), and the selections are re-read by diff.
+- `rebuild_index()` is anchored too: on the latest own checkpoint (full devices: no history refold), or on the held partial clone (shallow devices, offline). Base entries come from held archive nodes and from carried `time`/`links` entries.
+
+**Never forking yourself.** Before signing seq N, the device writes N to `writer.cbor` next to its key (fsync, then rename): a write-ahead record outside the index. If local state is behind it, `_commit` refuses (`WriterStateError`), and `recover_writer(fetcher)` adopts the published chain. The keys file remembers the locations, since the envelope may be gone too. A signed commit that is published nowhere can't be safely re-signed, so recovery fails and the writer must be replaced. `pull()` includes our own writer: a published chain that's ahead is adopted, and a conflicting one is an error.
+
+**Inboxes.** A grant may name an `inbox`: locations where that writer uploads its commits, head and objects (e.g. a bucket prefix or repository only that device can write). It then needs no credentials for the identity's location. Builders pull each writer from its inbox, then the location (`writer_bases`), and republish what they pulled. `publishable` lets a non-publisher upload only its own writer paths and the objects its own ops introduced (`authored`). A fetched copy is never re-uploaded, since that could resurrect an erased payload. `trim_inbox(target)` deletes covered commits and objects from the inbox, never earlier, because until a signed checkpoint covers them the inbox is the builder's only copy. Erased payloads therefore leave the inbox too. The head file stays.
+
+**Writer hints.** `{…, "writer": W, "seq": N}`: `Repo.handle_hint` pulls only writer W, and only if it is ahead. `notify_writer(endpoints)` sends one. Builders stop polling one head per writer.
+
+**Retirement.** `retire_writers()` (controller) moves revoked writers whose terminal commit the latest checkpoint covers into a content-addressed `RetiredWriters` chain named by the authority. The authority, frontiers, `_limits` and `pull` then scale with *active* writers. Retired writers keep their final coverage. Auditors (`audit_source`) load the chain to replay their history.
+
+**Clock skew.** `edit()` defaults `at` to `max(now, current m + 1)` (a hybrid logical clock), so an edit from a device whose clock runs behind still wins.
+
+**Scoped writers.** `grant_writer(request, scope={"types": […], "delete": bool})`: a scoped writer's create/edit takes effect only if its value's `type` matches (exact or `prefix*`), and its deletes only if `delete`. Ops outside the scope are covered but have no effect, and their payloads are erased like any unreferenced value. Each decision is made once, while the value is held, and remembered (`scoped`). After that the archive carries the outcome, so erasure never changes it. Deletes are all-or-nothing per grant: deciding by the deleted entity's type would need its original record, which an edit erases.
+
+`python -m bench.shallow` measures requests / KB fetched before a new device can write (N posts, built and packed):
+
+| N | replay history | shallow (+20 newest) | then edit the oldest post | full (builder) |
+|---|---|---|---|---|
+| 500 | 563 / 233 | 29 / 15 | 3 / 6 | 19 / 231 |
+| 2000 | 2051 / 935 | 28 / 30 | 4 / 16 | 53 / 926 |
+
+**Not covered here:**
+- **One designated publisher per view** (Appendix B). Writers are decentralized, but checkpoints come from one builder at a time, and nothing appears on the site until it runs.
+- **Offline shallow edits are provisional.** Edits made offline to entities never seen are folded as "absent" until a fetcher resolves them; the builder's result is authoritative either way.
+- **A shallow rebuild forgets verified absences.** It re-resolves them on the next online fold.
+- **A cold `full` bootstrap starts without sources.** It must re-sync followed sources (O(selected source state)), and it doesn't collect retained nodes of checkpoints older than the one it started from (bounded: `NODE_RETAIN` checkpoints' worth).
+- **Duplicate creates now count for the value.** A later duplicate create of the same bytes now wins over earlier edits. The reference client always adds a random nonce, so identical bytes are only re-sent deliberately (e.g. idempotent likes, whose value never changes).
 
 ---
 

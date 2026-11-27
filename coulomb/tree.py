@@ -315,6 +315,24 @@ def get(root: bytes, key: bytes, fetch: Fetch, visited: set | None = None):
     return MISSING
 
 
+def walk_held(root: bytes, fetch: Fetch) -> list:
+    """Entries under `root` in the nodes we hold (a partial clone): subtrees
+    whose nodes are missing are skipped. Every entry returned is authentic
+    (content-addressed path from the root), but the result is not complete."""
+    out: list = []
+    stack = [root]
+    while stack:
+        try:
+            node = load(fetch, stack.pop())
+        except MissingNode:
+            continue
+        if node["l"] == 0:
+            out.extend((k, v) for k, v in node["e"])
+        else:
+            stack.extend(e[1] for e in node["e"])
+    return sorted(out)
+
+
 def count(root: bytes, fetch: Fetch) -> int:
     node = load(fetch, root)
     return len(node["e"]) if node["l"] == 0 else sum(e[2] for e in node["e"])

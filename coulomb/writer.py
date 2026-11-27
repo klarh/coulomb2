@@ -109,13 +109,15 @@ def check_commit(commit, auth: VerifiedAuthority) -> tuple[dict, bytes]:
     return commit, commit_digest(commit)
 
 
-def accepted_limit(grant: dict, chain: dict[int, bytes], fork_seq: int | None) -> int:
+def accepted_limit(grant: dict, chain: dict[int, bytes], fork_seq: int | None, base: int = 0) -> int:
     """Highest seq accepted for a writer.
 
-    chain: seq -> digest of the contiguous, prev-linked commits we hold (1..n).
+    chain: seq -> digest of the contiguous, prev-linked commits we hold (base..n).
     fork_seq: lowest seq at which conflicting signed commits were seen, if any.
+    base: seq covered by the checkpoint the device is anchored on (its commits
+    below are not held, and were accepted by that checkpoint's builder).
     """
-    n = 0
+    n = base
     while n + 1 in chain:
         n += 1
     if fork_seq is not None:

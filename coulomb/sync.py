@@ -11,17 +11,18 @@ Two paths:
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from dataclasses import replace as dc_replace
 
 from . import layout, tree
 from .checkpoint import verify_checkpoint
 from .codec import decode, encode
-from .identity import VerifiedAuthority, verify_identity
+from .identity import VerifiedAuthority, retired_digest, verify_identity
+from .ids import entity_key, entity_of_key, object_id, prefix_range, split_oid
 from .index import EntryError, parse_entry
 from .pack import CATALOG, open_pack, pack_path, read_catalog, view_chain
-from .ids import entity_key, entity_of_key, object_id, prefix_range, split_oid
 from .store import Store
 from .transport import Fetcher, FetchError
-from .writer import check_commit
+from .writer import check_commit, commit_digest
 
 RECORD_MAX = 256 * 1024
 
@@ -128,23 +129,55 @@ def fetch_pack(fetcher: Fetcher, base: str, entry: dict) -> list[tuple[str, byte
 # --- history catch-up ----------------------------------------------------------------
 
 
-def pull_writer(store: Store, auth: VerifiedAuthority, wid: bytes, base: str, fetcher: Fetcher,
+def get_any(fetcher: Fetcher, bases: list[str], path: str, mutable: bool = False) -> bytes | None:
+    """First copy of `path` served by any of `bases` (content is verified by the caller)."""
+    for b in bases:
+        try:
+            data = fetcher.get(b + path, mutable=mutable)
+        except FetchError:
+            continue
+        if data is not None:
+            return data
+    return None
+
+
+def writer_bases(auth: VerifiedAuthority, wid: bytes, base: str) -> list[str]:
+    """Where a writer's files are: its inbox (if its grant names one), then
+    the identity location the builder republishes them to."""
+    g = auth.writers.get(wid) or {}
+    return list(dict.fromkeys([*g.get("inbox", []), base]))
+
+
+def pull_writer(store: Store, auth: VerifiedAuthority, wid: bytes, base: str | list[str], fetcher: Fetcher,
                 fetch_values=True, catalog: list[dict] | None = None) -> dict:
-    """Fetch new commits of one writer (and the records they introduce), using
-    commit-range packs from `catalog` where they cover the missing range."""
+    """Fetch new commits of one writer (and the records they introduce) from
+    `base` (a location, or a list: the writer's inbox first), using
+    commit-range packs from `catalog` where they cover the missing range.
+    Starts above what we hold -- for an anchored device, above its checkpoint."""
+    bases = [base] if isinstance(base, str) else list(base)
     report = {"new": 0, "fork": 0, "missing_values": 0, "packs": 0}
-    head = fetcher.get(base + layout.writer_head(wid), mutable=True)
+    head = None
+    for b in bases:  # the newest valid head among the bases
+        data = get_any(fetcher, [b], layout.writer_head(wid), mutable=True)
+        if data is None:
+            continue
+        try:
+            h, _ = check_commit(data, auth)
+        except ValueError:
+            continue
+        if h["w"] != wid:
+            raise SyncError("writer head belongs to another writer")
+        if head is None or h["seq"] > head["seq"]:
+            head = h
     if head is None:
         return report
-    head, _ = check_commit(head, auth)
-    if head["w"] != wid:
-        raise SyncError("writer head belongs to another writer")
+    report["head"] = head["seq"]
     blocks = sorted((e for e in catalog or [] if e.get("writer") == wid), key=lambda e: e["from"])
     for e in blocks:
         nxt = store.head_seq(auth.id, wid) + 1
         if not e["from"] <= nxt <= e["to"] or nxt > head["seq"]:
             continue
-        items = fetch_pack(fetcher, base, e)
+        items = fetch_pack(fetcher, bases[-1], e)
         if items is None:
             break
         try:
@@ -164,7 +197,7 @@ def pull_writer(store: Store, auth: VerifiedAuthority, wid: bytes, base: str, fe
         if stop:
             break
     for seq in range(store.head_seq(auth.id, wid) + 1, head["seq"] + 1):
-        data = fetcher.get(base + layout.commit(wid, seq))
+        data = get_any(fetcher, bases, layout.commit(wid, seq))
         if data is None:
             break
         c, d = check_commit(data, auth)
@@ -174,6 +207,10 @@ def pull_writer(store: Store, auth: VerifiedAuthority, wid: bytes, base: str, fe
         report[status] = report.get(status, 0) + 1
         if status in ("fork", "gap"):
             break
+    if head["seq"] <= store.head_seq(auth.id, wid) and store.commit_digest(auth.id, wid, head["seq"]) not in (
+            None, commit_digest(head)):
+        store.insert_commit(head, commit_digest(head))  # records the fork evidence
+        report["fork"] = report.get("fork", 0) + 1
     if fetch_values:
         # values of not-yet-covered ops that we still lack (including ones that
         # were missing on an earlier pull, e.g. a partially uploaded commit)
@@ -182,7 +219,7 @@ def pull_writer(store: Store, auth: VerifiedAuthority, wid: bytes, base: str, fe
             v = decode(body).get("v")
             if v is None or store.has_object(v):
                 continue
-            data = fetch_object(fetcher, base, v, "record", RECORD_MAX)
+            data = fetch_object_any(fetcher, bases, v, "record", RECORD_MAX)
             if data is None:
                 report["missing_values"] += 1
                 continue
@@ -190,10 +227,43 @@ def pull_writer(store: Store, auth: VerifiedAuthority, wid: bytes, base: str, fe
             for emb in decode(data).get("embeds") or []:
                 bid = emb.get("id") if isinstance(emb, dict) else None
                 if isinstance(bid, bytes) and not store.has_object(bid):
-                    blob = fetch_object(fetcher, base, bid, "blob", 64 * 1024 * 1024)
+                    blob = fetch_object_any(fetcher, bases, bid, "blob", 64 * 1024 * 1024)
                     if blob is not None:
                         store.put_object(bid, "blob", blob)
     return report
+
+
+def fetch_object_any(fetcher: Fetcher, bases: list[str], oid: bytes, kind: str, max_size: int) -> bytes | None:
+    for b in bases:
+        try:
+            data = fetch_object(fetcher, b, oid, kind, max_size)
+        except (SyncError, FetchError):
+            continue
+        if data is not None:
+            return data
+    return None
+
+
+def load_retired(get, digest: bytes | None, iid: bytes) -> dict:
+    """Writers of a retired-writers chain ({wid: grant}); `get(path)` reads a
+    file (local or remote). Each link is checked against its digest."""
+    out: dict = {}
+    while digest is not None:
+        data = get(layout.retired(digest))
+        if data is None:
+            raise SyncError("retired-writers link not found")
+        body = decode(data)
+        if retired_digest(body) != digest or body.get("id") != iid:
+            raise SyncError("retired-writers link does not match its digest")
+        for w, g in body["writers"]:
+            out.setdefault(w, g)
+        digest = body["prev"]
+    return out
+
+
+def with_retired(auth: VerifiedAuthority, retired: dict) -> VerifiedAuthority:
+    """The authority plus retired writers, for checking historical commits."""
+    return dc_replace(auth, writers={**retired, **auth.writers})
 
 
 # --- selective current-state sync -------------------------------------------------------
@@ -553,17 +623,27 @@ def audit_source(iid: bytes, locations: list[str], fetcher: Fetcher, rules=()) -
     rep = AuditReport(True, cp["seq"])
     catalog = fetch_catalog(fetcher, base)
     limits = {}
+    retired = load_retired(lambda p: fetcher.get(base + p), auth.retired, iid)
+    hist = with_retired(auth, retired)
+    for wid, g in retired.items():  # every accepted commit of a retired writer is covered
+        end = g.get("end")
+        if isinstance(end, list):
+            limits[wid] = end[0]
+            pull_writer(st, hist, wid, base, fetcher, catalog=catalog)
+            if st.commit_digest(iid, wid, end[0]) != end[1]:
+                rep.problems.append(f"retired writer {wid.hex()}: terminal commit not found")
     for wid, seq, digest in cp["frontier"]:
         limits[wid] = seq
         if seq == 0:
             continue
-        pull_writer(st, auth, wid, base, fetcher, catalog=catalog)
-        if st.chain(iid, wid).get(seq) != digest:
+        pull_writer(st, hist, wid, writer_bases(auth, wid, base), fetcher, catalog=catalog)
+        if st.commit_digest(iid, wid, seq) != digest:
             rep.problems.append(f"writer {wid.hex()}: frontier commit {seq} not found or different")
     missing = set(auth.writers) - set(limits)
     if missing:
         rep.problems.append(f"{len(missing)} authorized writer(s) absent from the frontier")
-    st.advance(iid, limits)
+    scopes = {w: g["scope"] for w, g in hist.writers.items() if "scope" in g}
+    st.advance(iid, limits, scopes)
     if st.covered(iid) != {w: s for w, s in limits.items()}:
         rep.problems.append("could not reach the stated frontier (missing commits or payloads)")
     for m, root in cp["roots"].items():

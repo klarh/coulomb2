@@ -30,6 +30,11 @@ def _sharded(kind: str, digest: bytes) -> str:
     return f"{ROOT}{kind}/{t[2:4]}/{t}"  # t[0:2] is the alg byte prefix; shard on hash bits
 
 
+def retired(digest: bytes) -> str:
+    """A link of the retired-writers chain (immutable, content-addressed)."""
+    return f"{ROOT}retired/{b32(digest)}.cbor"
+
+
 def node(digest: bytes) -> str:
     return _sharded("n", digest)
 
