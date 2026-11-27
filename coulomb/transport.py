@@ -28,6 +28,27 @@ class PushRejected(IOError):
     push that isn't a fast-forward): another device won a race (C.D)."""
 
 
+def http_request(method: str, url: str, headers: dict | None = None, body: bytes | None = None,
+                 timeout: float = 30) -> tuple[int, bytes]:
+    """The one place the core speaks HTTP: (status, body bytes); raises
+    FetchError only when no response arrived. urllib natively; synchronous
+    XMLHttpRequest under Pyodide (a browser has no sockets), see `webio`."""
+    import sys
+
+    if sys.platform == "emscripten":
+        from .webio import xhr_request
+
+        return xhr_request(method, url, headers or {}, body, timeout)
+    req = urllib.request.Request(url, data=body, method=method, headers=headers or {})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.status, r.read()
+    except urllib.error.HTTPError as e:
+        return e.code, e.read()
+    except (urllib.error.URLError, TimeoutError, OSError) as e:
+        raise FetchError(f"{method} {url}: {e}") from e
+
+
 class Fetcher(Protocol):
     def get(self, url: str, mutable: bool = False) -> bytes | None:
         """Bytes at url, None for not-found; raise FetchError otherwise."""
@@ -73,16 +94,12 @@ class HttpFetcher:
                 return None
         if mutable:  # defeat caches that ignore Cache-Control on mutable heads
             url += ("&" if "?" in url else "?") + f"_={int(time.time() * 1000)}"
-        req = urllib.request.Request(url, headers={"User-Agent": self.user_agent})
-        try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as r:
-                return r.read()
-        except urllib.error.HTTPError as e:
-            if e.code in (404, 410):
-                return None
-            raise FetchError(f"{url}: HTTP {e.code}") from e
-        except (urllib.error.URLError, TimeoutError) as e:
-            raise FetchError(f"{url}: {e}") from e
+        status, data = http_request("GET", url, {"User-Agent": self.user_agent}, timeout=self.timeout)
+        if status in (404, 410):
+            return None
+        if status != 200:
+            raise FetchError(f"{url}: HTTP {status}")
+        return data
 
 
 class Target(Protocol):
@@ -97,28 +114,30 @@ class Target(Protocol):
 
 
 class MirrorFetcher:
-    """Reads URLs under one of `locations` from a local directory instead
-    (the target a device publishes to): a publish round confirms against what
-    it just wrote, with no CDN cache in between. Other URLs go to `inner`."""
+    """Reads URLs under one of `locations` from the target a device publishes
+    to (`read(path)`), so a publish round confirms against what it just wrote,
+    with no CDN cache in between. Other URLs go to `inner`."""
 
-    def __init__(self, inner, locations: list[str], root: str | Path):
-        self.inner, self.root = inner, Path(root).resolve()
+    def __init__(self, inner, locations: list[str], read):
+        self.inner, self.read = inner, read
         self.locations = [u if u.endswith("/") else u + "/" for u in locations]
         self.log = getattr(inner, "log", [])
 
     def get(self, url: str, mutable: bool = False) -> bytes | None:
         for base in self.locations:
             if url.startswith(base):
-                return self.inner.get(f"file://{self.root / url[len(base):]}", mutable)
+                self.log.append(url)
+                return self.read(url[len(base):])
         return self.inner.get(url, mutable)
 
 
 def round_fetcher(target, locations: list[str], inner=None):
-    """The fetcher for `Repo.sync_publish` to `target`: a directory (or git
-    working tree) target is read directly; others through `inner` over HTTP."""
+    """The fetcher for `Repo.sync_publish` to `target`: a target that can
+    read back what it holds (`read(path)`: a directory, git tree, GitHub
+    repository) is read directly; others through `inner` over HTTP."""
     inner = inner or HttpFetcher()
-    root = getattr(target, "root", None)
-    return MirrorFetcher(inner, locations, root) if root is not None else inner
+    read = getattr(target, "read", None)
+    return MirrorFetcher(inner, locations, read) if read is not None else inner
 
 
 class DirTarget:
@@ -144,6 +163,12 @@ class DirTarget:
             self.deletes.append(path)
         except FileNotFoundError:
             pass
+
+    def read(self, path: str) -> bytes | None:
+        try:
+            return (self.root / path).read_bytes()
+        except (FileNotFoundError, IsADirectoryError):
+            return None
 
     def put_if(self, path: str, data: bytes, expect: bytes | None) -> bool:
         """Compare-and-swap under an exclusive lock file next to the target
@@ -251,16 +276,12 @@ class S3Target:
         if method == "PUT":
             headers["cache-control"] = layout.cache_control(path)  # unsigned: proxies may rewrite
         headers.update(conditional or {})
-        req = urllib.request.Request(url, data=data if method == "PUT" else None, method=method, headers=headers)
-        try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as r:
-                r.read()
-        except urllib.error.HTTPError as e:
-            if conditional and e.code in (409, 412):
-                return False  # precondition failed: someone else wrote first
-            if not (method == "DELETE" and e.code == 404):
-                raise FetchError(f"{method} {url}: HTTP {e.code} {e.read()[:200]!r}") from e
-        return True
+        status, out = http_request(method, url, headers, data if method == "PUT" else None, self.timeout)
+        if status < 300 or (method == "DELETE" and status == 404):
+            return True
+        if conditional and status in (409, 412):
+            return False  # precondition failed: someone else wrote first
+        raise FetchError(f"{method} {url}: HTTP {status} {out[:200]!r}")
 
     def put(self, path: str, data: bytes) -> None:
         from . import layout
@@ -285,16 +306,172 @@ class S3Target:
         return ok
 
 
+class GitHubTarget:
+    """A branch of a GitHub repository (e.g. the GitHub Pages branch), written
+    through the REST API -- no `git` binary, so it works on phones and in a
+    browser (the API sends CORS headers).
+
+    Puts and deletes are staged; one commit carries them (blobs, a tree on the
+    previous tree, a commit, a fast-forward ref update). `put_if` makes the
+    view head a true compare-and-swap: it reads the path at the branch tip
+    and commits only if it still holds `expect`; if the tip moved for another
+    reason (another device's content), the commit is rebased onto it and
+    retried. `read` reads at the exact tip commit, never through the CDN.
+
+    `request(method, api_path, json_body) -> (status, parsed json | bytes)`
+    is injectable (tests use an in-memory fake)."""
+
+    API = "https://api.github.com"
+
+    def __init__(self, repo: str, branch: str = "gh-pages", token: str | None = None, prefix: str = "",
+                 name: str | None = None, message: str = "coulomb publish", request=None, timeout: float = 60,
+                 api: str | None = None):
+        self.repo, self.branch, self.token = repo, branch, token
+        self.api = (api or self.API).rstrip("/")  # GitHub Enterprise, or a local stand-in
+        self.prefix = prefix.strip("/") + "/" if prefix.strip("/") else ""
+        self.name = name or f"github:{repo}@{branch}/{self.prefix}"
+        self.message, self.timeout = message, timeout
+        self._request = request or self._http
+        self.pending: dict[str, bytes | None] = {}
+        self.writes: list[str] = []
+        self.deletes: list[str] = []
+        self.commits = 0
+
+    # --- HTTP ---------------------------------------------------------------------------
+
+    def _http(self, method: str, path: str, body=None):
+        import json
+
+        raw = path.startswith("raw:")
+        url = self.api + (path[4:] if raw else path)
+        headers = {"Accept": "application/vnd.github.raw+json" if raw else "application/vnd.github+json",
+                   "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "coulomb"}
+        if self.token:
+            headers["Authorization"] = f"Bearer {self.token}"
+        data = None
+        if body is not None:
+            data = json.dumps(body).encode()
+            headers["Content-Type"] = "application/json"
+        status, out = http_request(method, url, headers, data, self.timeout)
+        if raw and status == 200:
+            return status, out
+        try:
+            return status, json.loads(out or b"null")
+        except ValueError:
+            return status, out
+
+    def _call(self, method: str, path: str, body=None, ok=(200, 201)):
+        status, out = self._request(method, path, body)
+        if status not in ok:
+            raise FetchError(f"GitHub {method} {path}: HTTP {status} {str(out)[:200]}")
+        return status, out
+
+    # --- git objects ------------------------------------------------------------------------
+
+    def _tip(self) -> str | None:
+        """The branch's commit sha (None: the branch doesn't exist yet)."""
+        status, out = self._call("GET", f"/repos/{self.repo}/git/ref/heads/{self.branch}", ok=(200, 404))
+        return out["object"]["sha"] if status == 200 else None
+
+    def _read_at(self, sha: str | None, path: str) -> bytes | None:
+        if sha is None:
+            return None
+        q = urllib.parse.quote(self.prefix + path, safe="/")
+        status, out = self._call("GET", f"raw:/repos/{self.repo}/contents/{q}?ref={sha}", ok=(200, 404))
+        return out if status == 200 and isinstance(out, bytes) else None
+
+    def _commit(self, changes: dict[str, bytes | None], parent: str | None) -> bool:
+        """Commit `changes` on `parent`; False if the branch moved (not a fast-forward)."""
+        import base64
+
+        entries = []
+        for path, data in sorted(changes.items()):
+            full = self.prefix + path
+            if data is None:
+                if parent is not None:
+                    entries.append({"path": full, "mode": "100644", "type": "blob", "sha": None})
+                continue
+            try:
+                entries.append({"path": full, "mode": "100644", "type": "blob", "content": data.decode("utf-8")})
+            except UnicodeDecodeError:
+                _, b = self._call("POST", f"/repos/{self.repo}/git/blobs",
+                                  {"content": base64.b64encode(data).decode(), "encoding": "base64"})
+                entries.append({"path": full, "mode": "100644", "type": "blob", "sha": b["sha"]})
+        tree: dict = {"tree": entries}
+        if parent is not None:
+            _, c = self._call("GET", f"/repos/{self.repo}/git/commits/{parent}")
+            tree["base_tree"] = c["tree"]["sha"]
+        _, t = self._call("POST", f"/repos/{self.repo}/git/trees", tree)
+        _, c = self._call("POST", f"/repos/{self.repo}/git/commits",
+                          {"message": self.message, "tree": t["sha"], "parents": [parent] if parent else []})
+        if parent is None:
+            status, _ = self._call("POST", f"/repos/{self.repo}/git/refs",
+                                   {"ref": f"refs/heads/{self.branch}", "sha": c["sha"]}, ok=(201, 422))
+        else:
+            status, _ = self._call("PATCH", f"/repos/{self.repo}/git/refs/heads/{self.branch}",
+                                   {"sha": c["sha"], "force": False}, ok=(200, 409, 422))
+        if status in (200, 201):
+            self.commits += 1
+            return True
+        return False
+
+    # --- Target -------------------------------------------------------------------------------
+
+    def put(self, path: str, data: bytes) -> None:
+        self.pending[path] = data
+        self.writes.append(path)
+
+    def delete(self, path: str) -> None:
+        self.pending[path] = None
+        self.deletes.append(path)
+
+    def read(self, path: str) -> bytes | None:
+        return self._read_at(self._tip(), path)
+
+    def finish(self, attempts: int = 8) -> bool:
+        """Commit what's staged. Staged files are content-addressed or
+        last-writer-wins pages, so a moved branch is simply rebased onto."""
+        if not self.pending:
+            return False
+        for _ in range(attempts):
+            if self._commit(self.pending, self._tip()):
+                self.pending = {}
+                return True
+        raise PushRejected("branch kept moving")
+
+    def put_if(self, path: str, data: bytes, expect: bytes | None, attempts: int = 8) -> bool:
+        """Commit everything staged plus `path` iff `path` still holds `expect`."""
+        for _ in range(attempts):
+            tip = self._tip()
+            if self._read_at(tip, path) != expect:
+                self.finish()  # the round lost; what it staged is harmless (content-addressed, pages)
+                return False
+            if self._commit({**self.pending, path: data}, tip):
+                self.pending = {}
+                self.writes.append(path)
+                return True
+        raise PushRejected("branch kept moving")
+
+
 def file_digest(data: bytes) -> bytes:
     return hashlib.sha256(data).digest()
 
 
-def make_target(out: str | None, git: bool = False, push: bool = False, s3: str | None = None, prefix: str = ""):
+def make_target(out: str | None, git: bool = False, push: bool = False, s3: str | None = None, prefix: str = "",
+                github: str | None = None):
     """Publish target from CLI-style options: a directory, a git working tree
-    (commit, optionally push), or `s3="https://endpoint/bucket"` with
-    credentials in COULOMB_S3_ACCESS_KEY / COULOMB_S3_SECRET_KEY (/ _REGION)."""
+    (commit, optionally push), `s3="https://endpoint/bucket"` with
+    credentials in COULOMB_S3_ACCESS_KEY / COULOMB_S3_SECRET_KEY (/ _REGION),
+    or `github="owner/repo[@branch]"` with a token in COULOMB_GITHUB_TOKEN
+    (contents: read and write)."""
     import os
 
+    if github:
+        repo, _, branch = github.partition("@")
+        token = os.environ.get("COULOMB_GITHUB_TOKEN")
+        if repo.count("/") != 1 or not token:
+            raise ValueError("github target: OWNER/REPO[@BRANCH] with COULOMB_GITHUB_TOKEN set")
+        return GitHubTarget(repo, branch or "gh-pages", token, prefix=prefix)
     if s3:
         endpoint, _, bucket = s3.rstrip("/").rpartition("/")
         ak, sk = os.environ.get("COULOMB_S3_ACCESS_KEY"), os.environ.get("COULOMB_S3_SECRET_KEY")

@@ -153,7 +153,7 @@ def cmd_build(args):
 def cmd_publish(args):
     app = _app(args)
     try:
-        target = make_target(args.out, git=args.git, push=args.push, s3=args.s3, prefix=args.prefix)
+        target = make_target(args.out, git=args.git, push=args.push, s3=args.s3, prefix=args.prefix, github=args.github)
     except ValueError as e:
         sys.exit(str(e))
     if args.simple:
@@ -228,6 +228,8 @@ def main(argv=None):
     s.add_argument("--git", action="store_true")
     s.add_argument("--push", action="store_true")
     s.add_argument("--s3", metavar="ENDPOINT/BUCKET")
+    s.add_argument("--github", metavar="OWNER/REPO[@BRANCH]",
+                   help="GitHub repository branch via the API (token in COULOMB_GITHUB_TOKEN; default branch gh-pages)")
     s.add_argument("--prefix", default="")
     s.add_argument("--simple", action="store_true", help="mirror only, no publish round (one publishing device)")
     s.set_defaults(fn=cmd_publish)

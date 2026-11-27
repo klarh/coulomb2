@@ -1,0 +1,86 @@
+"""HTTP inside a browser (Pyodide): synchronous XMLHttpRequest.
+
+The core is synchronous, and a browser has no sockets, so requests block on
+a sync XHR. Binary bodies come back intact through the x-user-defined
+charset trick (allowed on the main thread, where responseType can't be set
+for synchronous requests). Cross-origin reads need CORS: GitHub Pages and the
+GitHub API send it; S3 buckets must be configured to.
+"""
+
+from __future__ import annotations
+
+
+def xhr_request(method: str, url: str, headers: dict, body: bytes | None, timeout: float) -> tuple[int, bytes]:
+    from js import Uint8Array, XMLHttpRequest  # type: ignore[import-not-found]
+
+    from .transport import FetchError
+
+    req = XMLHttpRequest.new()
+    req.open(method, url, False)
+    req.overrideMimeType("text/plain; charset=x-user-defined")
+    for k, v in headers.items():
+        if k.lower() not in ("user-agent", "host", "content-length"):  # forbidden in browsers
+            req.setRequestHeader(k, v)
+    try:
+        req.send(Uint8Array.new(body) if body is not None else None)
+    except Exception as e:  # network error, CORS refusal
+        raise FetchError(f"{method} {url}: {e}") from e
+    if req.status == 0:
+        raise FetchError(f"{method} {url}: no response (network or CORS)")
+    text = req.responseText
+    return req.status, bytes(ord(c) & 0xFF for c in text)
+
+
+# --- persistence: the device directory on IndexedDB -----------------------------------------
+
+WEB_DIR = "/home/pyodide/coulomb"
+
+
+def _syncfs(populate: bool):
+    """FS.syncfs as an awaitable (IDBFS copies between memory and IndexedDB)."""
+    import asyncio
+
+    import pyodide_js  # type: ignore[import-not-found]
+    from pyodide.ffi import create_once_callable  # type: ignore[import-not-found]
+
+    fut = asyncio.get_event_loop().create_future()
+
+    def done(err=None):
+        if err:
+            fut.set_exception(OSError(str(err)))
+        else:
+            fut.set_result(None)
+
+    pyodide_js.FS.syncfs(populate, create_once_callable(done))
+    return fut
+
+
+async def ensure_stdlib():
+    """Some Pyodide builds ship sqlite3 as a separate package: load it
+    before anything imports the store."""
+    try:
+        import sqlite3  # noqa: F401
+    except ModuleNotFoundError:
+        import pyodide_js  # type: ignore[import-not-found]
+
+        await pyodide_js.loadPackage("sqlite3")
+
+
+async def load(path: str = WEB_DIR) -> str:
+    """Mount `path` on IndexedDB and load what an earlier visit saved."""
+    import os
+
+    import pyodide_js  # type: ignore[import-not-found]
+
+    await ensure_stdlib()
+
+    os.makedirs(path, exist_ok=True)
+    fs = pyodide_js.FS
+    fs.mount(fs.filesystems.IDBFS, {}, path)
+    await _syncfs(True)
+    return path
+
+
+async def persist():
+    """Save the in-memory device directory to IndexedDB (after each change)."""
+    await _syncfs(False)

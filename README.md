@@ -10,7 +10,7 @@ reference implementation; `tests/vectors/v4.json` pins the wire format for
 other-language implementations.
 
 ```
-uv venv && uv pip install -e '.[dev]'
+uv venv && uv pip install -e '.[dev]'     # '.[fast]' for PyNaCl outside development
 .venv/bin/python -m pytest
 ```
 
@@ -126,10 +126,36 @@ coulomb -C phone bootstrap --recent-days 7             # shallow: start from the
 coulomb -C ci bootstrap --full                         # a builder without history
 coulomb -C phone recover-writer                        # after losing local state (never forks)
 coulomb -C alice publish ./pages --git --push          # or: publish --s3 https://endpoint/bucket
+coulomb -C alice publish --github alice/alice.github.io@main   # GitHub API; token in COULOMB_GITHUB_TOKEN
 coulomb -C alice lookup c1o… https://bob.example/      # five-way verified lookup
 coulomb -C alice audit c1i… https://bob.example/       # replay history, check signed roots
 coulomb -C alice gc
 ```
+
+## Phones and the browser
+
+`coulomb_app/` is the microblog as an app for Android, iOS, desktop and the web,
+packaged with [Briefcase](https://briefcase.readthedocs.io/) (Toga UI; config in
+`pyproject.toml`). Each device is a writer and a publisher: hitting **Post**
+commits, renders the pages the post affects, and pushes them to GitHub Pages
+through the GitHub API (`GitHubTarget`; no `git` binary needed, and the API sends CORS
+headers). Nothing native is required: without PyNaCl, signing uses `cryptography` or
+pure Python. In a browser, HTTP goes through synchronous XHR (`coulomb/webio.py`) and the
+device directory is kept in IndexedDB.
+
+```
+briefcase dev                     # desktop, from the source tree
+briefcase run web                 # http://localhost:8080 (Pyodide via PyScript)
+briefcase run android             # emulator or device (downloads the Android SDK)
+briefcase run iOS                 # macOS only
+```
+
+The first device creates the identity: a name, the site address, the GitHub repository and branch,
+and a fine-grained token with *contents: read and write*. Another device chooses
+"Join", shows a request, and the first device grants it under "Add a device".
+The logic is in `coulomb_app/controller.py`, tested headless (`tests/test_app_controller.py`,
+and `tests/test_app_ui.py` on Toga's dummy backend). `scripts/web_e2e.py` drives the real
+web build in headless Chromium against a local GitHub stand-in.
 
 ## The microblog app
 

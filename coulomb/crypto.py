@@ -5,10 +5,10 @@ from __future__ import annotations
 import hashlib
 import os
 
-import nacl.exceptions
-import nacl.signing
-
+from . import ed25519
 from .codec import encode
+
+BACKEND, _Signer, _verify = ed25519.select()  # PyNaCl, cryptography, or pure Python
 
 HASH_SHA256 = 0x01
 SIG_ED25519 = 0x01
@@ -83,16 +83,16 @@ class SigningKey:
     """Ed25519 signing key. Stored as 32-byte seed."""
 
     def __init__(self, seed: bytes):
-        self._sk = nacl.signing.SigningKey(seed)
+        self._sk = _Signer(bytes(seed))
         self.seed = bytes(seed)
-        self.public = bytes([SIG_ED25519]) + bytes(self._sk.verify_key)
+        self.public = bytes([SIG_ED25519]) + self._sk.public
 
     @classmethod
     def generate(cls) -> SigningKey:
         return cls(os.urandom(32))
 
     def sign(self, domain: str, body: dict) -> bytes:
-        return bytes([SIG_ED25519]) + self._sk.sign(_sig_message(domain, body)).signature
+        return bytes([SIG_ED25519]) + self._sk.sign(_sig_message(domain, body))
 
     def sign_struct(self, domain: str, body: dict, field: str = "sig") -> dict:
         if field in body:
@@ -107,11 +107,7 @@ def verify(public: bytes, domain: str, body: dict, sig: bytes) -> bool:
         return False
     if not isinstance(sig, bytes) or len(sig) != 1 + SIG_LEN[SIG_ED25519] or sig[0] != SIG_ED25519:
         return False
-    try:
-        nacl.signing.VerifyKey(public[1:]).verify(_sig_message(domain, body), sig[1:])
-        return True
-    except nacl.exceptions.BadSignatureError:
-        return False
+    return _verify(public[1:], _sig_message(domain, body), sig[1:])
 
 
 def verify_struct(public: bytes, domain: str, struct: dict, field: str = "sig") -> bool:

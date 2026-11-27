@@ -321,6 +321,14 @@ def sign(sk, domain: str, body: dict) -> Signature:
     return bytes([0x01]) + ed25519_sign(sk, b"coulomb-sig/v1\x00" + domain.encode("ascii") + b"\x00" + cbor(body))
 ```
 
+**Ed25519 verification is strict, and the same everywhere** (libsodium's `crypto_sign_verify_detached`). Two implementations that disagreed on validity would disagree about what an identity signed. A signature (R, S) on message M by public key A is valid iff:
+- S < L (canonical scalar);
+- A and R are canonical encodings (y < p) of curve points;
+- neither A nor R has small order ([8]P ≠ identity);
+- encode([S]B − [k]A) = R, with k = SHA-512(R ‖ A ‖ M) mod L (cofactorless).
+
+The reference implementation checks this with PyNaCl, with `cryptography` plus the same prechecks in Python, or in pure Python (`coulomb/ed25519.py`, for phones and browsers). `tests/test_ed25519.py` holds all three to the same answers on adversarial inputs.
+
 Domains are ASCII without NUL. Registered domains:
 
 | Domain | Used for |

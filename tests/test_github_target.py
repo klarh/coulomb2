@@ -1,0 +1,114 @@
+"""GitHubTarget: publishing through the GitHub API (no git binary), one
+commit per round, and a true compare-and-swap on the view head."""
+
+import pytest
+
+from coulomb import layout
+from coulomb.codec import encode
+from coulomb.transport import GitHubTarget, make_target, round_fetcher
+from tests.fake_github import FakeGitHub
+from tests.test_multidevice import frontier, join, post, replayed_roots
+
+
+def gh_target(gh, **kw):
+    return GitHubTarget(gh.repo, "gh-pages", "t0ken", request=gh, **kw)
+
+
+def publish(repo, gh, world, target=None):
+    target = target or gh_target(gh)
+    return repo.sync_publish(round_fetcher(target, repo.authority.locations, world.fetcher), target, backoff=0)
+
+
+def test_publishes_one_commit_per_round_and_reads_fresh(world):
+    gh = FakeGitHub()
+    alice = world.identity("alice")
+    for i in range(5):
+        alice.create(post(f"p{i}"))
+    t = gh_target(gh)
+    rep = publish(alice, gh, world, t)
+    assert rep["rounds"] == 1 and t.commits == 1  # content + head in a single commit
+    files = gh.files()
+    assert layout.IDENTITY in files and layout.view_head("mine") in files
+    assert t.read(layout.view_head("mine")) == files[layout.view_head("mine")]
+    # the same files a directory publish produces
+    d = world.host("alice")
+    alice.publish(d)
+    on_disk = {str(p.relative_to(d.root)): p.read_bytes() for p in d.root.rglob("*") if p.is_file()}
+    assert files == {k: v for k, v in on_disk.items() if not k.startswith(".coulomb")}
+
+    alice.create(post("again"))
+    rep = publish(alice, gh, world, t)
+    # one commit for the round; deletions (collected nodes, erasures) follow the
+    # confirmation in a second one, never deferred to a later post
+    assert t.commits == 2 + bool(rep["last"]["deleted"]) and t.read(layout.view_head("mine")) == gh.files()[layout.view_head("mine")]
+
+
+def test_prefix_and_make_target(monkeypatch):
+    gh = FakeGitHub()
+    t = gh_target(gh, prefix="/docs/")
+    t.put("a.txt", b"hi")
+    t.put("b.bin", b"\xff\x00")
+    t.finish()
+    assert gh.files() == {"docs/a.txt": b"hi", "docs/b.bin": b"\xff\x00"}
+    assert t.read("b.bin") == b"\xff\x00" and t.read("missing") is None
+    t.delete("a.txt")
+    t.finish()
+    assert set(gh.files()) == {"docs/b.bin"}
+    with pytest.raises(ValueError):
+        make_target(None, github="alice/site")  # no token
+    monkeypatch.setenv("COULOMB_GITHUB_TOKEN", "x")
+    mt = make_target(None, github="alice/site@main", prefix="docs")
+    assert (mt.repo, mt.branch, mt.prefix) == ("alice/site", "main", "docs/")
+
+
+def test_head_cas_rebases_over_unrelated_pushes_and_loses_to_head_changes(world):
+    gh = FakeGitHub()
+    t = gh_target(gh)
+    t.put("x", b"1")
+    t.finish()
+    head = layout.view_head("mine")
+    # unrelated push between our tip read and the ref update: rebased, still succeeds
+    gh.before_ref_update = lambda b: gh.push_file(b, "other.html", b"someone else")
+    t.put("page.html", b"mine")
+    assert t.put_if(head, b"H1", None)
+    assert gh.files()[head] == b"H1" and gh.files()["other.html"] == b"someone else"
+    assert gh.files()["page.html"] == b"mine"
+    # the head itself changed: the swap fails (our staged content still lands)
+    gh.before_ref_update = lambda b: gh.push_file(b, head, b"H2")
+    t.put("late.html", b"late")
+    assert not t.put_if(head, b"H3", b"H1")
+    assert gh.files()[head] == b"H2" and gh.files()["late.html"] == b"late"
+
+
+def test_two_devices_race_on_github(world):
+    gh = FakeGitHub()
+    alice = world.identity("alice")
+    world.host("alice")
+    for i in range(5):
+        alice.create(post(f"old {i}"))
+    publish(alice, gh, world)
+    desk = join(world, alice, "desk")  # granted via the directory host; then everything goes to GitHub
+    publish(alice, gh, world)
+    desk.refresh_identity(round_fetcher(gh_target(gh), alice.authority.locations, world.fetcher))
+    alice.create(post("laptop"))
+    desk.create(post("desk"))
+    ta, td = gh_target(gh), gh_target(gh)
+    fa = round_fetcher(ta, alice.authority.locations, world.fetcher)
+    fd = round_fetcher(td, alice.authority.locations, world.fetcher)
+    pa, pd = alice.prepare_round(fa), desk.prepare_round(fd)
+    assert alice.push_round(ta, pa)["head_written"]
+    lost = desk.push_round(td, pd)
+    assert not lost["head_written"] and lost["reason"] == "head changed"
+    desk.sync_publish(fd, td, backoff=0)
+    alice.sync_publish(fa, ta, backoff=0)
+    from coulomb.codec import decode
+
+    live = decode(gh.files()[layout.view_head("mine")])
+    for dev in (alice, desk):
+        assert frontier(live)[dev.keys["wid"]] == dev.store.head_seq(alice.iid, dev.keys["wid"])
+    # mirror GitHub into the directory host so a fresh replay sees what GitHub serves
+    host = world.host("alice")
+    for p, data in gh.files().items():
+        host.put(p, data)
+    assert live["roots"] == replayed_roots(world, alice, "replay")
+    assert encode(live) == gh.files()[layout.view_head("mine")]

@@ -1122,14 +1122,16 @@ class Repo:
         head_path = layout.view_head("mine")
         cp = prep["checkpoint"]
         new = encode(cp) if cp is not None else None
+        put_if = getattr(target, "put_if", None)
+        changed_head = not (new is None or new == prep["expect"])
         try:
+            # a target whose put_if commits staged files (GitHub) gets one commit per round
             written = publish_journal(self.store, target, self.publishable, deletes=False, advance=False,
-                                      skip=(head_path,))
+                                      skip=(head_path,), finish=not (changed_head and put_if is not None))
         except PushRejected:
             return {"head_written": False, "written": [], "reason": "push rejected"}
-        if new is None or new == prep["expect"]:
+        if not changed_head:
             return {"head_written": True, "written": written["written"]}
-        put_if = getattr(target, "put_if", None)
         if put_if is not None:
             if not put_if(head_path, new, prep["expect"]):
                 return {"head_written": False, "written": written["written"], "reason": "head changed"}
@@ -1735,7 +1737,7 @@ def publish_files(store: Store, target: Target, files: dict[str, bytes]) -> dict
 
 
 def publish_journal(store: Store, target: Target, publishable=lambda p: True, *, puts: bool = True,
-                    deletes: bool = True, advance: bool = True, skip=()) -> dict:
+                    deletes: bool = True, advance: bool = True, skip=(), finish: bool = True) -> dict:
     """Bring `target` up to date with the store's files: writes for paths that
     exist, deletes for paths that are gone. Order: immutable content first,
     then mutable heads (the `mine` head last), then deletions, so readers never
@@ -1764,9 +1766,9 @@ def publish_journal(store: Store, target: Target, publishable=lambda p: True, *,
     if deletes:
         for p in sorted(dels):
             target.delete(p)
-    finish = getattr(target, "finish", None)
-    if finish is not None:
-        finish()
+    done = getattr(target, "finish", None) if finish else None
+    if done is not None:
+        done()
     if advance:
         with store.tx():
             store.set_target_cursor(target.name, top)

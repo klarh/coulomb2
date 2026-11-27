@@ -80,7 +80,7 @@ def cmd_build(args):
 
 def _target(args):
     try:
-        return make_target(args.out, git=args.git, push=args.push, s3=args.s3, prefix=args.prefix)
+        return make_target(args.out, git=args.git, push=args.push, s3=args.s3, prefix=args.prefix, github=args.github)
     except ValueError as e:
         sys.exit(str(e))
 
@@ -293,6 +293,8 @@ def main(argv=None):
     s.add_argument("--git", action="store_true", help="out is in a git working tree: commit after publishing")
     s.add_argument("--push", action="store_true", help="with --git: also push")
     s.add_argument("--s3", metavar="ENDPOINT/BUCKET", help="S3-compatible target (credentials from env)")
+    s.add_argument("--github", metavar="OWNER/REPO[@BRANCH]",
+                   help="GitHub repository branch via the API (token in COULOMB_GITHUB_TOKEN; default branch gh-pages)")
     s.add_argument("--prefix", default="", help="key prefix within the bucket")
     s.add_argument("--notify", action="append", default=[], metavar="URL", help="send a push hint afterwards")
     s.add_argument("--simple", action="store_true",
