@@ -240,11 +240,9 @@ class App:
     def render(self) -> dict[str, bytes | None]:
         """Bring the rendered site in the device's files up to date; returns
         what changed. Only pages whose inputs changed are re-rendered."""
-        if self._routed():
-            changes = self._render_routed()
-        else:
-            changes = self.engine.sync_outputs("microblog.site@1")
-        self.repo.apply_outputs(changes)
+        routed = self._routed()
+        changes = self._render_routed() if routed else self.engine.sync_outputs("microblog.site@1")
+        self.repo.apply_outputs(changes, remote_deletes=routed)
         return changes
 
     def _routed(self) -> bool:

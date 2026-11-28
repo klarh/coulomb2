@@ -204,8 +204,9 @@ class Materializer:
 
 
 class Repo:
-    def __init__(self, path: str | Path | None, store: Store, keys: dict, clock=now_ms):
+    def __init__(self, path: str | Path | None, store: Store, keys: dict, clock=now_ms, vault=None):
         self.path = Path(path) if path else None
+        self.vault = vault  # coulomb.vault.Vault: keys are sealed at rest (keys.sealed)
         self.store = store
         self.keys = keys
         self.clock = clock
@@ -230,7 +231,7 @@ class Repo:
 
     @classmethod
     def new(cls, path, locations: list[str], *, recovery: int = 1, threshold: int = 1, label: str = "primary",
-               rules: Iterable[IndexRule] = (), clock=now_ms) -> tuple[Repo, list[SigningKey]]:
+               rules: Iterable[IndexRule] = (), clock=now_ms, vault=None) -> tuple[Repo, list[SigningKey]]:
         """New identity on this device. Returns (repo, recovery keys). The
         recovery keys are NOT stored in the repo: keep them offline."""
         rec = [SigningKey.generate() for _ in range(recovery)]
@@ -248,17 +249,49 @@ class Repo:
         keys = {"identity": iid, "controller": controller.seed, "writer": writer.seed, "wid": wid,
                 "publisher": publisher.seed, "locations": list(locations), "label": label,
                 "admin_cert": make_admin_cert(iid, 0, publisher.public, label, at, controller)}
-        repo = cls(path, store, keys, clock)
+        repo = cls(path, store, keys, clock, vault)
         repo._save_keys()
         return repo, rec
 
     @classmethod
-    def open(cls, path, rules: Iterable[IndexRule] = (), clock=now_ms) -> Repo:
-        keys = decode((Path(path) / "keys.cbor").read_bytes())
-        return cls(path, cls._open_store(path, rules, keys["identity"]), keys, clock)
+    def open(cls, path, rules: Iterable[IndexRule] = (), clock=now_ms, vault=None) -> Repo:
+        """Open a device directory. Keys sealed at rest (keys.sealed) need the
+        device's `vault`; given a vault, plaintext keys.cbor is sealed now."""
+        keys = cls.read_keys(path, vault)
+        repo = cls(path, cls._open_store(path, rules, keys["identity"]), keys, clock, vault)
+        if vault is not None and (Path(path) / "keys.cbor").exists():
+            repo._save_keys()  # migrate: seal, then drop the plaintext file
+        return repo
+
+    @staticmethod
+    def has_keys(path) -> bool:
+        return (Path(path) / "keys.sealed").exists() or (Path(path) / "keys.cbor").exists()
+
+    @staticmethod
+    def keys_sealed(path) -> bool:
+        return (Path(path) / "keys.sealed").exists()
+
+    @staticmethod
+    def seal_keys(path, vault):
+        """Seal a plaintext keys.cbor in place (no-op if already sealed)."""
+        from .vault import write_atomic
+
+        p = Path(path)
+        if (p / "keys.cbor").exists():
+            write_atomic(p / "keys.sealed", vault.seal((p / "keys.cbor").read_bytes(), b"coulomb/keys"))
+            (p / "keys.cbor").unlink()
+
+    @staticmethod
+    def read_keys(path, vault=None) -> dict:
+        p = Path(path)
+        if (p / "keys.sealed").exists():
+            if vault is None:
+                raise RepoError("this device's keys are sealed: a vault (master key) is needed")
+            return decode(vault.unseal((p / "keys.sealed").read_bytes(), b"coulomb/keys"))
+        return decode((p / "keys.cbor").read_bytes())
 
     @classmethod
-    def join(cls, path, iid: bytes, envelope, label: str = "device", rules=(), clock=now_ms) -> Repo:
+    def join(cls, path, iid: bytes, envelope, label: str = "device", rules=(), clock=now_ms, vault=None) -> Repo:
         """A new device for an existing identity. It holds only a fresh writer key
         until the controller grants it (see `writer_request` / `grant_writer`)."""
         store = cls._open_store(path, rules, iid)
@@ -267,16 +300,22 @@ class Repo:
         keys = {"identity": iid, "controller": None, "writer": SigningKey.generate().seed, "wid": None,
                 "publisher": SigningKey.generate().seed, "label": label, "locations": list(auth.locations),
                 "admin_cert": None}
-        repo = cls(path, store, keys, clock)
+        repo = cls(path, store, keys, clock, vault)
         repo._save_keys()
         return repo
 
     def _save_keys(self):
+        from .vault import write_atomic
+
         if self.path is None:
             return
-        p = self.path / "keys.cbor"
-        p.write_bytes(encode(self.keys))
-        os.chmod(p, 0o600)
+        if self.vault is None:
+            write_atomic(self.path / "keys.cbor", encode(self.keys))
+            return
+        write_atomic(self.path / "keys.sealed", self.vault.seal(encode(self.keys), b"coulomb/keys"))
+        plain = self.path / "keys.cbor"
+        if plain.exists():
+            plain.unlink()
 
     def _key(self, name) -> SigningKey:
         seed = self.keys.get(name)
@@ -1677,13 +1716,15 @@ class Repo:
         everything each time; incremental apps use `apply_outputs`."""
         write_site(self.store, files)
 
-    def apply_outputs(self, changes: dict[str, bytes | None]):
-        """Apply incremental site changes {path: bytes | None (delete)}."""
+    def apply_outputs(self, changes: dict[str, bytes | None], remote_deletes: bool = False):
+        """Apply incremental site changes {path: bytes | None (delete)}.
+        remote_deletes: journal deletions of files never held here (a shallow
+        device's routes decide for pages other devices rendered)."""
         st = self.store
         with st.tx():
             for p, data in changes.items():
                 if data is None:
-                    st.delete_file(p)
+                    st.delete_file(p, remote=remote_deletes)
                 else:
                     st.write_file(p, data)
 

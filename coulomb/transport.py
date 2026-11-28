@@ -388,7 +388,8 @@ class GitHubTarget:
         for path, data in sorted(changes.items()):
             full = self.prefix + path
             if data is None:
-                if parent is not None:
+                # deleting a path the tree doesn't have is refused by the API: check first
+                if parent is not None and self._read_at(parent, path) is not None:
                     entries.append({"path": full, "mode": "100644", "type": "blob", "sha": None})
                 continue
             try:

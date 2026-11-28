@@ -1,4 +1,9 @@
+import os
+
 import pytest
+
+# tests never touch the real OS keyring: the app's master key goes to a file
+os.environ["COULOMB_MASTER"] = "file"
 
 from coulomb.repo import Repo
 from coulomb.transport import DirFetcher, DirTarget

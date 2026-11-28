@@ -501,10 +501,21 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
             path = "index.html" if spec[0] == "feed" else f"tag/{tag_slug(spec[1])}.html"
             add_file(path, "microblog.list-head@1", spec)
 
+        def exists(spec, start) -> bool:
+            """Whether the page starting at `start` exists now; if not, its
+            file goes (the first page b"" exists only while items precede the
+            first boundary)."""
+            if eng.get("microblog.bounds@1", [spec, start]) is None:
+                dels.add(_list_path(spec, page_name(start)))
+                return False
+            return True
+
         def sub(spec, start):
             """The files listed with the page at `start`: a feed page's post
             pages (page-bounded). A tag page lists only itself; its sub-manifest
             (all of the tag's pages, an O(list) boundary scan here) isn't used."""
+            if not exists(spec, start):
+                return
             if spec[0] == "feed":
                 mans[("microblog.feed-files@1", encode(start))] = ("microblog.feed-files@1", start)
             else:
@@ -512,7 +523,8 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
 
         def page_file(spec, suffix):
             start = eng.get("microblog.page-of@1", [spec, suffix])
-            add_file(_list_path(spec, page_name(start)), "microblog.page@1", [spec, start])
+            if exists(spec, start):
+                add_file(_list_path(spec, page_name(start)), "microblog.page@1", [spec, start])
             head(spec)
 
         def list_change(spec, prefix, suffix):
@@ -526,10 +538,7 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
                 sub(spec, start)
                 page_file(spec, suffix)
             if mark_level(prefix + suffix) >= marks:  # a boundary: the page it starts appears or vanishes
-                if eng.get("microblog.bounds@1", [spec, suffix]) is None:
-                    dels.add(_list_path(spec, page_name(suffix)))
-                else:
-                    sub(spec, suffix)
+                sub(spec, suffix)
                 # the page before it gains or loses the posts after it
                 before = _prev_start(spec, suffix)
                 sub(spec, before)

@@ -1,21 +1,24 @@
 """What the app does, independent of any UI toolkit (tested headless).
 
 One device directory holds the Coulomb repo plus `app.json` (where this
-device publishes). Every device of an identity is a writer and a publisher:
+device publishes; no secrets). The signing keys (`device/keys.sealed`) and
+the publish token (`secrets.sealed`) are sealed under the device master key
+from the platform keystore (`secrets.platform_master`); in a browser the
+master key comes from a passphrase, so the device starts "locked" until
+`unlock()`. Every device of an identity is a writer and a publisher:
 `post()` commits, renders the pages the post affects, and pushes them in a
 publish round (design C.D). A device either creates the identity or joins
 it: joining prints a request that an admin device grants with `grant()`.
 
 Long operations (publish, sync, check_grant) do network I/O; the UI runs
-them off the main thread where it can (not in a browser).
+them off the main thread: a worker thread natively, a Web Worker in a
+browser (`webworker`), so calls and results are plain JSON-able values.
 """
 
 from __future__ import annotations
 
 import json
-import os
 import sys
-from dataclasses import dataclass
 from pathlib import Path
 
 from coulomb.codec import decode, encode
@@ -29,18 +32,13 @@ from coulomb.transport import (
     HttpFetcher,
     round_fetcher,
 )
+from coulomb.vault import Vault, VaultError, write_atomic
 from microblog.app import App
 
+from .models import Post
+from .secrets import PassphraseMaster, platform_master
+
 WEB = sys.platform == "emscripten"
-
-
-@dataclass
-class Post:
-    id: str
-    author: str
-    when: int
-    text: str
-    mine: bool
 
 
 def target_from(cfg: dict, request=None):
@@ -54,12 +52,18 @@ def target_from(cfg: dict, request=None):
     raise ValueError("no publish target configured")
 
 
+class Locked(RuntimeError):
+    """The master key isn't available yet (a browser: give the passphrase)."""
+
+
 class Controller:
-    def __init__(self, base: str | Path, fetcher: Fetcher | None = None, github_request=None):
+    def __init__(self, base: str | Path, fetcher: Fetcher | None = None, github_request=None, master="platform"):
         self.base = Path(base)
         self.dir = self.base / "device"
         self.fetcher = fetcher or HttpFetcher()
         self.github_request = github_request  # tests: an in-memory GitHub
+        self.master = platform_master(self.base) if master == "platform" else master
+        self._vault: Vault | None = None
         self._app: App | None = None
 
     # --- settings and state -------------------------------------------------------------
@@ -72,20 +76,97 @@ class Controller:
     def _save(self, **kw):
         self.base.mkdir(parents=True, exist_ok=True)
         s = {**self.settings, **kw}
-        p = self.base / "app.json"
-        p.write_text(json.dumps(s, indent=1))
-        os.chmod(p, 0o600)  # holds the publish token
+        write_atomic(self.base / "app.json", json.dumps(s, indent=1).encode())
+
+    # --- secrets --------------------------------------------------------------------------
+
+    def vault(self, create: bool = False) -> Vault:
+        """The device vault (master key from the platform store). Raises
+        Locked when there is no master key here yet (and create is False)."""
+        if self._vault is None:
+            if self.master is None:
+                raise Locked("locked: enter the passphrase")
+            key = self.master.load()
+            if key is None:
+                if not create:
+                    raise Locked("no master key on this device")
+                key = self.master.create()
+            self._vault = Vault(key)
+            self._migrate()
+        return self._vault
+
+    def _migrate(self):
+        """Seal what older versions kept in plaintext: the keys file and a
+        token in app.json."""
+        Repo.seal_keys(self.dir, self._vault)
+        legacy = (self.settings.get("target") or {}).get("token")
+        if legacy:
+            self._store_target(self.settings["target"])
+
+    def set_passphrase(self, passphrase: str):
+        """(Browser.) Protect a new device with a passphrase, before create/join."""
+        self.master, self._vault = PassphraseMaster(self.base, passphrase), None
+
+    def unlock(self, passphrase: str):
+        """(Browser.) Unlock with the passphrase; a wrong one raises ValueError."""
+        master = PassphraseMaster(self.base, passphrase)
+        if master.load() is None:  # a device from before passphrases: protect it now
+            master.create()
+        vault = Vault(master.load())
+        try:
+            if Repo.keys_sealed(self.dir):
+                Repo.read_keys(self.dir, vault)
+            elif (self.base / "secrets.sealed").exists():
+                vault.unseal((self.base / "secrets.sealed").read_bytes(), b"coulomb-app/secrets")
+        except VaultError:
+            raise ValueError("wrong passphrase") from None
+        self.master, self._vault = master, vault
+        self._migrate()
+
+    def secrets(self) -> dict:
+        p = self.base / "secrets.sealed"
+        if not p.exists():
+            return {}
+        return json.loads(self.vault().unseal(p.read_bytes(), b"coulomb-app/secrets"))
+
+    def _save_secrets(self, **kw):
+        s = {**self.secrets(), **kw}
+        write_atomic(self.base / "secrets.sealed", self.vault(create=True).seal(json.dumps(s).encode(),
+                                                                              b"coulomb-app/secrets"))
+
+    def _store_target(self, target: dict):
+        """Settings keep where to publish; the token goes into the vault."""
+        target = dict(target)
+        token = target.pop("token", None)
+        self._save(target=target)
+        if token:
+            self._save_secrets(token=token)
+
+    def security(self) -> dict:
+        m = self.master
+        return {"store": m.kind if m else "locked", "secure": bool(m and m.secure)}
+
+    # --- state ---------------------------------------------------------------------------
 
     def state(self) -> str:
-        """"new" (no identity), "waiting" (joined, not granted yet), "ready"."""
-        if not (self.dir / "keys.cbor").exists():
+        """"new" (no identity), "locked" (a browser: passphrase needed),
+        "waiting" (joined, not granted yet), "ready"."""
+        if not Repo.has_keys(self.dir):
             return "new"
+        if self._vault is None:
+            try:
+                self.vault(create=not Repo.keys_sealed(self.dir))  # plaintext keys from before: seal them
+            except Locked:
+                return "locked"
         return "ready" if self.settings.get("ready") else "waiting"
+
+    def _open(self) -> Repo:
+        return Repo.open(self.dir, vault=self.vault(create=not Repo.keys_sealed(self.dir)))
 
     @property
     def app(self) -> App:
         if self._app is None:
-            self._app = App(Repo.open(self.dir), self.fetcher)
+            self._app = App(self._open(), self.fetcher)
         return self._app
 
     @property
@@ -93,42 +174,60 @@ class Controller:
         return self.app.repo
 
     def target(self):
-        return target_from(self.settings.get("target") or {}, self.github_request)
+        self.vault(create=not Repo.keys_sealed(self.dir))  # (migrates a legacy token first)
+        cfg = dict(self.settings.get("target") or {})
+        if cfg.get("kind") == "github" and not cfg.get("token"):
+            cfg["token"] = self.secrets().get("token")
+        return target_from(cfg, self.github_request)
+
+    def set_token(self, token: str):
+        """Replace the publish token (e.g. after it expired or was rotated)."""
+        self._save_secrets(token=token.strip())
 
     def whoami(self) -> dict:
         r = self.repo
         return {"identity": identity_text(r.iid), "location": r.authority.locations[0],
-                "device": b32(r.device_key), "admin": r.is_admin, "publisher": r.is_publisher()}
+                "device": b32(r.device_key), "admin": r.is_admin, "publisher": r.is_publisher(),
+                **self.security()}
 
     # --- setting up -------------------------------------------------------------------------
 
-    def create(self, name: str, location: str, target: dict, bio: str | None = None) -> list[str]:
+    def create(self, name: str, location: str, target: dict, bio: str | None = None,
+               passphrase: str | None = None) -> list[str]:
         """A new identity on this device. Returns the recovery keys (hex):
-        the user must store them offline -- they are the last resort."""
+        the user must store them offline -- they are the last resort.
+        `passphrase`: required in a browser (protects the keys there)."""
+        if passphrase:
+            self.set_passphrase(passphrase)
         if not location.endswith("/"):
             location += "/"
-        repo, rec = Repo.new(self.dir, [location], label="first device")
+        repo, rec = Repo.new(self.dir, [location], label="first device", vault=self.vault(create=True))
         self._app = App(repo, self.fetcher)
         self._app.set_profile(name, bio)
-        self._save(target=target, ready=True)
+        self._store_target(target)
+        self._save(ready=True)
         return [k.seed.hex() for k in rec]
 
-    def join(self, identity: str, location: str, target: dict, label: str = "phone") -> str:
+    def join(self, identity: str, location: str, target: dict, label: str = "phone",
+             passphrase: str | None = None) -> str:
         """Join an existing identity; returns the request to hand to an admin device."""
+        if passphrase:
+            self.set_passphrase(passphrase)
         if not location.endswith("/"):
             location += "/"
         iid = parse_identity(identity.strip())
         data = self.fetcher.get(location + "coulomb/identity.cbor", mutable=True)
         if data is None:
             raise SyncError(f"no identity published at {location}")
-        repo = Repo.join(self.dir, iid, decode(data), label)
-        self._save(target=target, ready=False)
+        repo = Repo.join(self.dir, iid, decode(data), label, vault=self.vault(create=True))
+        self._store_target(target)
+        self._save(ready=False)
         return b32(encode(repo.device_request()))
 
     def check_grant(self) -> bool:
         """Joined devices: once granted (and published by the admin), start
         from the latest checkpoint. True when ready."""
-        repo = Repo.open(self.dir)
+        repo = self._open()
         f = round_fetcher(self.target(), repo.keys.get("locations") or [], self.fetcher)
         repo.refresh_identity(f)
         if not (repo.keys.get("wid") and repo.is_publisher()):
@@ -188,4 +287,4 @@ class Controller:
         return out
 
 
-__all__ = ["Controller", "Post", "RepoError", "SyncError", "target_from"]
+__all__ = ["Controller", "Locked", "Post", "RepoError", "SyncError", "target_from"]

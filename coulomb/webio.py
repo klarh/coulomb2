@@ -56,14 +56,22 @@ def _syncfs(populate: bool):
 
 
 async def ensure_stdlib():
-    """Some Pyodide builds ship sqlite3 as a separate package: load it
-    before anything imports the store."""
+    """Some Pyodide builds ship parts of the standard library as separate
+    packages (sqlite3; OpenSSL-backed hashlib with pbkdf2_hmac): load them
+    before anything imports the store or derives a key."""
+    import hashlib
+
+    import pyodide_js  # type: ignore[import-not-found]
+
     try:
         import sqlite3  # noqa: F401
     except ModuleNotFoundError:
-        import pyodide_js  # type: ignore[import-not-found]
-
         await pyodide_js.loadPackage("sqlite3")
+    if not hasattr(hashlib, "pbkdf2_hmac"):
+        await pyodide_js.loadPackage("hashlib")
+        import importlib
+
+        importlib.reload(hashlib)
 
 
 async def load(path: str = WEB_DIR) -> str:

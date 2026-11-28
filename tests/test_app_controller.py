@@ -50,8 +50,10 @@ def test_create_join_grant_post(tmp_path):
 
     # the laptop posts again: its round merges the phone's head first
     lap.post("laptop again")
-    home = gh.files()["index.html"].decode()
-    assert "laptop again" in home and "hello from the phone" in home
+    files = gh.files()
+    home = files["index.html"].decode()
+    feed = home + "".join(v.decode() for k, v in files.items() if k.startswith("page/"))  # boundaries are random
+    assert "laptop again" in home and "hello from the phone" in feed
     assert {p.text for p in lap.timeline()} >= {"laptop again", "hello from the phone #coulomb"}
     # both devices write; nobody is special
     assert phone.repo.is_admin and lap.repo.is_admin

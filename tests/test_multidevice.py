@@ -290,8 +290,10 @@ def test_shallow_phone_renders_exactly_the_full_site(world):
     mine = []
     for rnd in range(6):
         papp.sync()
+        ops = []
         for _ in range(3):
             op = rng.random()
+            ops.append(round(op, 2))
             if op < 0.45 or not mine:
                 mine.append(papp.post(f"phone {rnd} #t{rng.randrange(5)}"))
             elif op < 0.6:
@@ -307,4 +309,6 @@ def test_shallow_phone_renders_exactly_the_full_site(world):
         lap.repo.refresh(world.fetcher)
         lap.sync()
         lap.render()
-        assert site_on_host(world, "alice") == lap.site_files(), f"round {rnd}"
+        got, want = site_on_host(world, "alice"), lap.site_files()
+        bad = sorted(p for p in set(got) | set(want) if got.get(p) != want.get(p))
+        assert not bad, (f"round {rnd}", ops, [(p, p in got, p in want) for p in bad])

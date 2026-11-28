@@ -1,0 +1,251 @@
+"""Where a device's master key lives (it seals keys.sealed and secrets.sealed,
+see coulomb.vault). One provider per platform:
+
+  Android   a 32-byte master key wrapped (AES-GCM) by a non-exportable key in
+            the Android Keystore (hardware-backed where the device has it)
+  iOS       a Keychain item, this-device-only, readable after first unlock
+  desktop   the OS keyring (macOS Keychain, Windows Credential Locker, Secret
+            Service on Linux), via the `keyring` package
+  browser   derived from a passphrase (PBKDF2-SHA256) on every visit; nothing
+            usable is stored, so a copied browser profile reveals nothing
+  fallback  a 0600 file next to the data (secure=False: the UI says so)
+
+The Android and iOS providers use the bridges Briefcase apps ship with
+(Chaquopy's `java`, rubicon-objc); they are exercised only on devices.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import os
+import platform
+import sys
+from pathlib import Path
+
+MASTER_LEN = 32
+PBKDF2_ITERATIONS = 300_000
+
+
+class SecretsError(RuntimeError):
+    pass
+
+
+class FileMaster:
+    """Fallback: the master key in a 0600 file (no better store available)."""
+
+    kind, secure = "file", False
+
+    def __init__(self, base: str | Path):
+        self.path = Path(base) / "master.key"
+
+    def load(self) -> bytes | None:
+        return self.path.read_bytes() if self.path.exists() else None
+
+    def create(self) -> bytes:
+        from coulomb.vault import write_atomic
+
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        key = os.urandom(MASTER_LEN)
+        write_atomic(self.path, key)
+        return key
+
+
+class PassphraseMaster:
+    """Browser: the master key is PBKDF2(passphrase, salt). Only the salt is
+    stored; a wrong passphrase shows up as a VaultError when unsealing."""
+
+    kind, secure = "passphrase", True
+
+    def __init__(self, base: str | Path, passphrase: str):
+        if len(passphrase) < 8:
+            raise SecretsError("use a passphrase of at least 8 characters")
+        self.salt_path = Path(base) / "master.salt"
+        self.passphrase = passphrase
+
+    def _derive(self, salt: bytes) -> bytes:
+        return hashlib.pbkdf2_hmac("sha256", self.passphrase.encode(), salt, PBKDF2_ITERATIONS, MASTER_LEN)
+
+    def load(self) -> bytes | None:
+        return self._derive(self.salt_path.read_bytes()) if self.salt_path.exists() else None
+
+    def create(self) -> bytes:
+        self.salt_path.parent.mkdir(parents=True, exist_ok=True)
+        salt = os.urandom(16)
+        self.salt_path.write_bytes(salt)
+        return self._derive(salt)
+
+
+class KeyringMaster:
+    """Desktop: the master key in the OS keyring, one entry per device directory."""
+
+    kind, secure = "keyring", True
+    SERVICE = "org.coulomb.app"
+
+    def __init__(self, base: str | Path):
+        import keyring  # noqa: F401  (ImportError: not available)
+
+        self.account = "device-" + hashlib.sha256(str(Path(base).resolve()).encode()).hexdigest()[:16]
+
+    def load(self) -> bytes | None:
+        import keyring
+
+        v = keyring.get_password(self.SERVICE, self.account)
+        return bytes.fromhex(v) if v else None
+
+    def create(self) -> bytes:
+        import keyring
+
+        key = os.urandom(MASTER_LEN)
+        keyring.set_password(self.SERVICE, self.account, key.hex())
+        if self.load() != key:
+            raise SecretsError("the keyring did not keep the key")
+        return key
+
+    @staticmethod
+    def usable() -> bool:
+        try:
+            import keyring
+            from keyring.backends import fail
+        except ImportError:
+            return False
+        kr = keyring.get_keyring()
+        name = type(kr).__module__ + "." + type(kr).__name__
+        # refuse the null backend and the plaintext/obfuscated file backends
+        return not isinstance(kr, fail.Keyring) and "keyrings.alt" not in name
+
+
+class AndroidMaster:
+    """Android: master key wrapped by an AES key that never leaves the Keystore."""
+
+    kind, secure = "android-keystore", True
+    ALIAS = "coulomb-master"
+
+    def __init__(self, base: str | Path):
+        self.path = Path(base) / "master.wrapped"
+
+    def _key(self):
+        from java import jclass  # type: ignore[import-not-found]  # Chaquopy
+
+        ks = jclass("java.security.KeyStore").getInstance("AndroidKeyStore")
+        ks.load(None)
+        if not ks.containsAlias(self.ALIAS):
+            kp = jclass("android.security.keystore.KeyProperties")
+            builder = jclass("android.security.keystore.KeyGenParameterSpec$Builder")
+            spec = (builder(self.ALIAS, kp.PURPOSE_ENCRYPT | kp.PURPOSE_DECRYPT)
+                    .setBlockModes([kp.BLOCK_MODE_GCM])
+                    .setEncryptionPaddings([kp.ENCRYPTION_PADDING_NONE])
+                    .setKeySize(256).build())
+            gen = jclass("javax.crypto.KeyGenerator").getInstance(kp.KEY_ALGORITHM_AES, "AndroidKeyStore")
+            gen.init(spec)
+            gen.generateKey()
+        return ks.getKey(self.ALIAS, None)
+
+    def load(self) -> bytes | None:
+        if not self.path.exists():
+            return None
+        from java import jclass  # type: ignore[import-not-found]
+
+        blob = self.path.read_bytes()
+        iv, ct = blob[:12], blob[12:]
+        cipher = jclass("javax.crypto.Cipher").getInstance("AES/GCM/NoPadding")
+        cipher.init(jclass("javax.crypto.Cipher").DECRYPT_MODE, self._key(),
+                    jclass("javax.crypto.spec.GCMParameterSpec")(128, iv))
+        return bytes(b & 0xFF for b in cipher.doFinal(ct))
+
+    def create(self) -> bytes:
+        from java import jclass  # type: ignore[import-not-found]
+
+        from coulomb.vault import write_atomic
+
+        key = os.urandom(MASTER_LEN)
+        cipher = jclass("javax.crypto.Cipher").getInstance("AES/GCM/NoPadding")
+        cipher.init(jclass("javax.crypto.Cipher").ENCRYPT_MODE, self._key())
+        ct = bytes(b & 0xFF for b in cipher.doFinal(key))
+        iv = bytes(b & 0xFF for b in cipher.getIV())
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        write_atomic(self.path, iv + ct)
+        return key
+
+
+class IOSMaster:
+    """iOS: a generic-password Keychain item, kept on this device only."""
+
+    kind, secure = "ios-keychain", True
+    SERVICE, ACCOUNT = "org.coulomb.app", "master"
+
+    def _sec(self):
+        from ctypes import POINTER, c_int32, c_void_p
+
+        from rubicon.objc import ObjCClass  # type: ignore[import-not-found]
+        from rubicon.objc.runtime import load_library, objc_const  # type: ignore[import-not-found]
+
+        sec = load_library("Security")
+        sec.SecItemCopyMatching.restype = c_int32
+        sec.SecItemCopyMatching.argtypes = [c_void_p, POINTER(c_void_p)]
+        sec.SecItemAdd.restype = c_int32
+        sec.SecItemAdd.argtypes = [c_void_p, c_void_p]
+        c = {n: objc_const(sec, n) for n in (
+            "kSecClass", "kSecClassGenericPassword", "kSecAttrService", "kSecAttrAccount", "kSecValueData",
+            "kSecReturnData", "kSecMatchLimit", "kSecMatchLimitOne", "kSecAttrAccessible",
+            "kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly")}
+        return sec, c, ObjCClass("NSMutableDictionary"), ObjCClass("NSData"), ObjCClass("NSNumber")
+
+    def _query(self, c, dict_cls):
+        q = dict_cls.alloc().init()
+        q.setObject(c["kSecClassGenericPassword"], forKey=c["kSecClass"])
+        q.setObject(self.SERVICE, forKey=c["kSecAttrService"])
+        q.setObject(self.ACCOUNT, forKey=c["kSecAttrAccount"])
+        return q
+
+    def load(self) -> bytes | None:
+        from ctypes import byref, c_void_p, string_at
+
+        from rubicon.objc import ObjCInstance  # type: ignore[import-not-found]
+
+        sec, c, dict_cls, _data, number = self._sec()
+        q = self._query(c, dict_cls)
+        q.setObject(number.numberWithBool(True), forKey=c["kSecReturnData"])
+        q.setObject(c["kSecMatchLimitOne"], forKey=c["kSecMatchLimit"])
+        out = c_void_p()
+        status = sec.SecItemCopyMatching(q.ptr, byref(out))
+        if status == -25300:  # errSecItemNotFound
+            return None
+        if status != 0:
+            raise SecretsError(f"Keychain read failed ({status})")
+        d = ObjCInstance(out)
+        return string_at(d.bytes, d.length)
+
+    def create(self) -> bytes:
+        sec, c, dict_cls, data_cls, _number = self._sec()
+        key = os.urandom(MASTER_LEN)
+        q = self._query(c, dict_cls)
+        q.setObject(data_cls.dataWithBytes(key, length=len(key)), forKey=c["kSecValueData"])
+        q.setObject(c["kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly"], forKey=c["kSecAttrAccessible"])
+        status = sec.SecItemAdd(q.ptr, None)
+        if status != 0:
+            raise SecretsError(f"Keychain write failed ({status})")
+        return key
+
+
+def is_android() -> bool:
+    return hasattr(sys, "getandroidapilevel")
+
+
+def is_ios() -> bool:
+    return sys.platform == "ios" or platform.system() in ("iOS", "iPadOS")
+
+
+def platform_master(base: str | Path):
+    """The best provider here, or None in a browser (which needs a passphrase).
+    COULOMB_MASTER=file forces the file provider (tests, headless servers)."""
+    if os.environ.get("COULOMB_MASTER") == "file":
+        return FileMaster(base)
+    if sys.platform == "emscripten":
+        return None
+    if is_android():
+        return AndroidMaster(base)
+    if is_ios():
+        return IOSMaster()
+    if KeyringMaster.usable():
+        return KeyringMaster(base)
+    return FileMaster(base)

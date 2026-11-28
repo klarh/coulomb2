@@ -20,11 +20,12 @@ def test_create_and_post(tmp_path, monkeypatch):
 
     app = appmod.main()
     loop = app.loop
-    assert app.ctl.state() == "new"
+    loop.run_until_complete(app.show_current())  # startup schedules it; run it to completion here
+    assert hasattr(app, "name_in")  # the setup screen
     app.name_in.value = "Alice"
     app.loc_in.value = "https://alice.github.io/site/"
     app.repo_in.value = gh.repo
-    app.token_in.value = "t"
+    app.token_in.value = "t0ken"
     loop.run_until_complete(app.on_setup(None))
     assert app.status.text == "", app.status.text
     assert app.ctl.state() == "ready" and "index.html" in gh.files()
@@ -41,5 +42,9 @@ def test_create_and_post(tmp_path, monkeypatch):
     loop.run_until_complete(app.on_post(toga.Button("x")))  # ignored
 
     # errors go to the status line, not into the toolkit
-    loop.run_until_complete(app.run("Joining", app.ctl.join, "not an id", "https://x/", {}))
+    assert loop.run_until_complete(app.run("Joining", "join", "not an id", "https://x/", {})) is appmod.FAILED
     assert app.status.text.startswith("Joining failed")
+    # the device's secrets: no plaintext token on disk, and the UI knows the store isn't a keystore
+    disk = b"".join(p.read_bytes() for p in (tmp_path / "dev").rglob("*") if p.is_file())
+    assert b"t0ken" not in disk
+    assert loop.run_until_complete(app.call("security")) == {"store": "file", "secure": False}

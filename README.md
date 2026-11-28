@@ -140,8 +140,20 @@ packaged with [Briefcase](https://briefcase.readthedocs.io/) (Toga UI; config in
 commits, renders the pages the post affects, and pushes them to GitHub Pages
 through the GitHub API (`GitHubTarget`; no `git` binary needed, and the API sends CORS
 headers). Nothing native is required: without PyNaCl, signing uses `cryptography` or
-pure Python. In a browser, HTTP goes through synchronous XHR (`coulomb/webio.py`) and the
-device directory is kept in IndexedDB.
+pure Python.
+
+**Secrets at rest.** The device's signing keys (`keys.sealed`) and the publish token
+(`secrets.sealed`) are encrypted (`coulomb.vault`) under a device master key. That key lives in
+the Android Keystore, the iOS Keychain, or the desktop keyring (`coulomb_app/secrets.py`).
+In a browser it is derived from a passphrase asked on each visit, so only a salt is stored.
+Plaintext files from older versions are sealed the first time the app opens them. Where no
+keystore exists, the key falls back to a 0600 file and the app shows a warning.
+
+**Off the UI thread.** Controller calls never run on the UI thread. Natively they run on one
+worker thread. In a browser they run in a Web Worker that loads its own Pyodide (`webclient.py`
+and `webworker.py`; no cross-origin isolation needed, so it works on GitHub Pages). HTTP there
+is synchronous XHR (`coulomb/webio.py`), and the device directory is kept in IndexedDB. During
+a publish round the page's longest stall is about 20 ms.
 
 ```
 briefcase dev                     # desktop, from the source tree

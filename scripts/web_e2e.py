@@ -1,6 +1,8 @@
 """Drive the Briefcase web build in a real (headless) browser:
-create an identity, post, check the post landed on the (fake) GitHub, reload,
-and check the device state survived in IndexedDB.
+create an identity (passphrase-protected), post while measuring how long
+the page's main thread stalls (the controller runs in a Web Worker), check
+the post landed on the (fake) GitHub, reload, unlock, and check the device
+state survived in IndexedDB with no plaintext token in it.
 
     briefcase build web
     uv run --no-project --with playwright python scripts/web_e2e.py [CHROMIUM]
@@ -57,7 +59,8 @@ def main():
             page.goto("http://127.0.0.1:8790/")
             page.get_by_text("Welcome to Coulomb").wait_for(timeout=120_000)
             inputs = page.locator("wa-input")
-            for i, v in enumerate(["Alice", f"{FAKE}/site/", "alice/site", "gh-pages", "t0ken", f"{FAKE}/api"]):
+            for i, v in enumerate(["Alice", f"{FAKE}/site/", "alice/site", "gh-pages", "ghp_T0KEN",
+                                   f"{FAKE}/api", "correct horse"]):
                 inputs.nth(i).locator("input").fill(v)
             t0 = time.time()
             page.get_by_text("Continue").click()
@@ -71,6 +74,9 @@ def main():
                   len(json.load(urllib.request.urlopen(f"{FAKE}/files"))))
             page.get_by_text("I saved it").click()
             page.locator("wa-input input").first.fill("hello from the browser #wasm")
+            page.evaluate("""() => { window.__gap = 0; let last = performance.now();
+                window.__timer = setInterval(() => { const n = performance.now();
+                    window.__gap = Math.max(window.__gap, n - last); last = n; }, 10); }""")
             t0 = time.time()
             page.get_by_text("Post", exact=True).click()
             for _ in range(600):
@@ -81,11 +87,34 @@ def main():
                 print("PAGE:", page.locator("body").inner_text()[:600])
                 print("CONSOLE:", "\n".join(logs[-15:])[-3000:])
                 raise AssertionError("post never reached the site")
+            page.get_by_text("hello from the browser #wasm").wait_for(timeout=60_000)  # timeline refreshed
+            stall = page.evaluate("() => { clearInterval(window.__timer); return window.__gap; }")
             print(f"post published: {time.time() - t0:.1f}s; tag page:",
-                  "hello from the browser" in site("tag/wasm.html"))
+                  "hello from the browser" in site("tag/wasm.html"), f"; longest main-thread stall {stall:.0f} ms")
+            assert stall < 250, stall
+            secrets_on_disk = page.evaluate("""async () => {
+                const dbs = await indexedDB.databases(); let found = false, n = 0;
+                for (const {name} of dbs) {
+                  const db = await new Promise(r => { const q = indexedDB.open(name); q.onsuccess = () => r(q.result); });
+                  for (const store of db.objectStoreNames) {
+                    const all = await new Promise(r => { const q = db.transaction(store).objectStore(store).getAll();
+                                                         q.onsuccess = () => r(q.result); });
+                    for (const v of all) { n++; const c = v && v.contents;
+                      if (c && new TextDecoder("latin1").decode(c).includes("ghp_T0KEN")) found = true; }
+                  }
+                }
+                return [found, n]; }""")
+            print("IndexedDB entries:", secrets_on_disk[1], "; plaintext token found:", secrets_on_disk[0])
+            assert secrets_on_disk[1] > 0 and not secrets_on_disk[0]
             page.reload()
+            page.get_by_text("Unlock Coulomb").wait_for(timeout=120_000)
+            page.locator("wa-input input").first.fill("wrong horse")
+            page.get_by_text("Unlock", exact=True).click()
+            page.get_by_text("Unlocking failed: wrong passphrase").wait_for(timeout=60_000)
+            page.locator("wa-input input").first.fill("correct horse")
+            page.get_by_text("Unlock", exact=True).click()
             page.get_by_text("hello from the browser #wasm").wait_for(timeout=120_000)
-            print("after reload: timeline restored from IndexedDB")
+            print("after reload: locked, wrong passphrase refused, unlocked; timeline restored from IndexedDB")
             assert not [e for e in errors if "PythonError" in e], errors
             browser.close()
         print("OK")
