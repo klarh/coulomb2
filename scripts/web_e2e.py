@@ -1,8 +1,9 @@
 """Drive the Briefcase web build in a real (headless) browser:
 create an identity (passphrase-protected), post while measuring how long
-the page's main thread stalls (the controller runs in a Web Worker), check
-the post landed on the (fake) GitHub, reload, unlock, and check the device
-state survived in IndexedDB with no plaintext token in it.
+the page's main thread stalls (the client runs in a Web Worker), check the
+post landed on the (fake) GitHub; go offline, post (saved locally, shown
+as waiting), come back online and see it published; reload, unlock, and
+check the device state survived in IndexedDB with no plaintext token in it.
 
     briefcase build web
     uv run --no-project --with playwright python scripts/web_e2e.py [CHROMIUM]
@@ -33,6 +34,16 @@ def wait_http(url):
         except Exception:  # noqa: BLE001 -- polling until it answers
             time.sleep(0.05)
     raise RuntimeError(f"{url} didn't come up")
+
+
+def until(cond, what, info=lambda: "", timeout=60):
+    end = time.time() + timeout
+    while time.time() < end:
+        if cond():
+            return
+        time.sleep(0.1)
+    print("INFO:", info())
+    raise AssertionError(f"timed out: {what}")
 
 
 def site(path):
@@ -70,7 +81,8 @@ def main():
                 print("PAGE:", page.locator("body").inner_text()[-800:])
                 print("CONSOLE:", "\n".join(logs[-15:])[-3000:])
                 raise
-            print(f"created + first publish: {time.time() - t0:.1f}s; files on GitHub:",
+            until(lambda: "index.html" in json.load(urllib.request.urlopen(f"{FAKE}/files")), "first publish")
+            print(f"created + first publish (in the background): {time.time() - t0:.1f}s; files on GitHub:",
                   len(json.load(urllib.request.urlopen(f"{FAKE}/files"))))
             page.get_by_text("I saved it").click()
             page.locator("wa-input input").first.fill("hello from the browser #wasm")
@@ -79,19 +91,28 @@ def main():
                     window.__gap = Math.max(window.__gap, n - last); last = n; }, 10); }""")
             t0 = time.time()
             page.get_by_text("Post", exact=True).click()
-            for _ in range(600):
-                if "hello from the browser" in site("index.html"):
-                    break
-                time.sleep(0.1)
-            else:
-                print("PAGE:", page.locator("body").inner_text()[:600])
-                print("CONSOLE:", "\n".join(logs[-15:])[-3000:])
-                raise AssertionError("post never reached the site")
+            until(lambda: "hello from the browser" in site("index.html"), "post on the site",
+                  lambda: (page.locator("body").inner_text()[:600], "\n".join(logs[-15:])[-3000:]))
             page.get_by_text("hello from the browser #wasm").wait_for(timeout=60_000)  # timeline refreshed
             stall = page.evaluate("() => { clearInterval(window.__timer); return window.__gap; }")
             print(f"post published: {time.time() - t0:.1f}s; tag page:",
                   "hello from the browser" in site("tag/wasm.html"), f"; longest main-thread stall {stall:.0f} ms")
             assert stall < 250, stall
+            page.get_by_text("Published", exact=True).wait_for(timeout=30_000)
+
+            # offline: the post is saved and shown at once, and published when the network is back
+            page.context.set_offline(True)
+            page.locator("wa-input input").first.fill("written offline")
+            page.get_by_text("Post", exact=True).click()
+            page.get_by_text("written offline").wait_for(timeout=30_000)
+            page.get_by_text("(offline)", exact=False).wait_for(timeout=30_000)
+            assert "written offline" not in site("index.html")
+            print("offline:", page.get_by_text("(offline)", exact=False).inner_text())
+            t0 = time.time()
+            page.context.set_offline(False)  # fires "online": the flusher goes at once, not at its next retry
+            until(lambda: "written offline" in site("index.html"), "offline post published after reconnecting")
+            page.get_by_text("Published", exact=True).wait_for(timeout=30_000)
+            print(f"back online: published {time.time() - t0:.1f}s after reconnecting")
             secrets_on_disk = page.evaluate("""async () => {
                 const dbs = await indexedDB.databases(); let found = false, n = 0;
                 for (const {name} of dbs) {

@@ -110,6 +110,9 @@ class Store:
         for r in rules:
             self.add_rule(r)
 
+    def close(self):
+        self.db.close()
+
     # --- transactions / raw access -------------------------------------------
 
     @contextmanager
@@ -196,6 +199,18 @@ class Store:
         top = self.q1("SELECT MAX(seq) FROM journal")[0] or 0
         paths = [p for (p,) in self.q("SELECT DISTINCT path FROM journal WHERE seq>?", cursor)]
         return paths, top
+
+    def journal_paths(self, cursor: int | None) -> list[str]:
+        """Distinct paths changed after `cursor` (None: every journaled path)."""
+        return [p for (p,) in self.q("SELECT DISTINCT path FROM journal WHERE seq>?", cursor or 0)]
+
+    def drop_target(self, name: str):
+        """Forget a target (no longer published to): its cursor no longer
+        holds back journal trimming."""
+        self.db.execute("DELETE FROM targets WHERE name=?", (name,))
+        low = self.q1("SELECT MIN(cursor) FROM targets")[0]
+        if low is not None:
+            self.db.execute("DELETE FROM journal WHERE seq<=?", (low,))
 
     def target_cursor(self, name: str) -> int | None:
         r = self.q1("SELECT cursor FROM targets WHERE name=?", name)

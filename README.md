@@ -136,13 +136,41 @@ coulomb -C alice gc
 
 `coulomb_app/` is the microblog as an app for Android, iOS, desktop and the web,
 packaged with [Briefcase](https://briefcase.readthedocs.io/) (Toga UI; config in
-`pyproject.toml`). Each device is a writer and a publisher: hitting **Post**
-commits, renders the pages the post affects, and pushes them to GitHub Pages
-through the GitHub API (`GitHubTarget`; no `git` binary needed, and the API sends CORS
-headers). Nothing native is required: without PyNaCl, signing uses `cryptography` or
-pure Python.
+`pyproject.toml`). Each device is a writer and a publisher. Pushes to GitHub Pages go
+through the GitHub API (`GitHubTarget`), so no `git` binary is needed, and the API
+sends CORS headers. Nothing native is required: without PyNaCl, signing uses
+`cryptography` or pure Python.
 
-**Secrets at rest.** The device's signing keys (`keys.sealed`) and the publish token
+**Local first.** **Post** commits on the device and returns at once. In a browser
+that means IndexedDB, so the post is in the timeline even offline. A background
+flusher then publishes it: it renders the pages the post affects and pushes them.
+When a destination is unreachable it retries with backoff (5 s up to 5 min). In a
+browser it also retries the moment the page goes back online. What's still pending
+is each destination's journal backlog (one cursor per target in the store), so it
+survives restarts without a separate outbox.
+
+**Destinations.** An identity publishes to any number of destinations (GitHub, S3,
+or a folder natively; `coulomb_app/destinations.py`):
+- **The home** is the host that serves the site address. Publish rounds run against
+  it: pull the other devices, merge, build, swap the head (compare-and-swap), confirm.
+- **Mirrors** get a copy only after a home round is confirmed, so they never see an
+  unconfirmed head. A *required* mirror must be caught up before a change counts as
+  published. An *optional* one is best effort and retried quietly.
+
+The status line separates "offline" and "conflict" (retried) from "credentials
+refused" and "not found" (they wait until you fix the settings). One limit: a mirror
+gets what *this* device publishes, so for a multi-device identity, set the mirror up
+on every device that posts.
+
+**Several identities.** One installation holds any number of identities, each in
+`profiles/<id>/` with its own repo, destinations and sealed secrets. One device
+master key (one passphrase in a browser) unlocks them all. Each identity's secrets
+are bound to it, so they can't be swapped between identities. The UI has a switcher
+and "Add identity". Identity-scoped calls take the identity's id, so switching never
+races a publish in flight. A device from the single-identity layout is moved into
+`profiles/` on first start.
+
+**Secrets at rest.** Each identity's signing keys (`keys.sealed`) and destination secrets
 (`secrets.sealed`) are encrypted (`coulomb.vault`) under a device master key. That key lives in
 the Android Keystore, the iOS Keychain, or the desktop keyring (`coulomb_app/secrets.py`).
 In a browser it is derived from a passphrase asked on each visit, so only a salt is stored.

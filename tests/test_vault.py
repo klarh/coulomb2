@@ -10,7 +10,7 @@ from coulomb.repo import Repo, RepoError
 from coulomb.transport import DirFetcher
 from coulomb.vault import Vault, VaultError
 from coulomb_app import secrets
-from coulomb_app.controller import Controller, Locked
+from coulomb_app.controller import Client, Locked
 from tests.fake_github import FakeGitHub
 
 LOC = "https://alice.github.io/site/"
@@ -60,17 +60,19 @@ def files_text(base):
     return b"".join(p.read_bytes() for p in base.rglob("*") if p.is_file())
 
 
-def test_controller_keeps_no_plaintext_secrets(tmp_path):
+def test_client_keeps_no_plaintext_secrets(tmp_path):
     gh = FakeGitHub()
-    c = Controller(tmp_path / "lap", DirFetcher({}), gh, master=secrets.FileMaster(tmp_path / "lap"))
-    c.create("Alice", LOC, {"kind": "github", "repo": gh.repo, "token": "ghp_SECRET_TOKEN"})
-    c.post("hello")
-    assert "token" not in json.loads((tmp_path / "lap" / "app.json").read_text())["target"]
+    c = Client(tmp_path / "lap", DirFetcher({}), gh, master=secrets.FileMaster(tmp_path / "lap"))
+    a = c.create("Alice", LOC, [{"kind": "github", "repo": gh.repo, "token": "ghp_SECRET_TOKEN"}])["id"]
+    c.post(a, "hello")
+    c.flush()
+    assert "token" not in json.loads((c.profile(a).base / "profile.json").read_text())["destinations"][0]
     disk = files_text(tmp_path / "lap")
-    assert b"ghp_SECRET_TOKEN" not in disk and c.repo.keys["writer"] not in disk
+    assert b"ghp_SECRET_TOKEN" not in disk and c.profile(a).repo.keys["writer"] not in disk
     assert c.security() == {"store": "file", "secure": False}
-    c.set_token("ghp_NEW")
-    assert c.target().token == "ghp_NEW"
+    home = c.destinations(a)[0]
+    c.update_destination(a, home["id"], {"token": "ghp_NEW"})
+    assert c.profile(a).target(home).token == "ghp_NEW"
 
 
 def test_legacy_plaintext_token_and_keys_migrate(tmp_path):
@@ -79,31 +81,61 @@ def test_legacy_plaintext_token_and_keys_migrate(tmp_path):
     Repo.new(base / "device", [LOC])  # a device from before the vault
     (base / "app.json").write_text(json.dumps(
         {"target": {"kind": "github", "repo": gh.repo, "token": "ghp_OLD"}, "ready": True}))
-    c = Controller(base, DirFetcher({}), gh, master=secrets.FileMaster(base))
-    assert c.state() == "ready"
-    assert c.target().token == "ghp_OLD"  # opening migrated it
-    assert b"ghp_OLD" not in files_text(base) and Repo.keys_sealed(base / "device")
+    c = Client(base, DirFetcher({}), gh, master=secrets.FileMaster(base))
+    ov = c.overview()
+    assert ov["state"] == "ready"
+    p = c.profile(ov["active"])
+    assert p.target(p.destinations()[0]).token == "ghp_OLD"  # opening migrated it
+    assert b"ghp_OLD" not in files_text(base) and Repo.keys_sealed(p.dir)
+
+
+def test_sealed_single_identity_secrets_migrate_after_unlock(tmp_path):
+    """A browser device from the single-identity layout: keys and token
+    sealed under the passphrase; adopted while locked, re-keyed on unlock."""
+    from coulomb.vault import Vault
+
+    gh = FakeGitHub()
+    base = tmp_path / "web"
+    master = secrets.PassphraseMaster(base, "correct horse")
+    vault = Vault(master.create())
+    Repo.new(base / "device", [LOC], vault=vault)
+    (base / "secrets.sealed").write_bytes(vault.seal(json.dumps({"token": "ghp_V0"}).encode(),
+                                                     b"coulomb-app/secrets"))
+    (base / "app.json").write_text(json.dumps({"target": {"kind": "github", "repo": gh.repo}, "ready": True}))
+    c = Client(base, DirFetcher({}), gh, master=None)
+    assert c.overview()["state"] == "locked"
+    c.unlock("correct horse")
+    ov = c.overview()
+    p = c.profile(ov["active"])
+    assert p.target(p.destinations()[0]).token == "ghp_V0" and not (p.base / "secrets.v0").exists()
+    assert ov["identities"][0]["identity"].startswith("c1i")
 
 
 def test_browser_passphrase_lock(tmp_path):
     gh = FakeGitHub()
     base = tmp_path / "web"
-    c = Controller(base, DirFetcher({}), gh, master=None)  # what a browser gets
+    dest = [{"kind": "github", "repo": gh.repo, "token": "t"}]
+    c = Client(base, DirFetcher({}), gh, master=None)  # what a browser gets
+    assert c.overview()["needs_passphrase"]
     with pytest.raises(Locked):
-        c.create("Alice", LOC, {"kind": "github", "repo": gh.repo, "token": "t"})
+        c.create("Alice", LOC, dest)
     with pytest.raises(secrets.SecretsError):
         c.set_passphrase("short")
-    c.create("Alice", LOC, {"kind": "github", "repo": gh.repo, "token": "t"}, passphrase="correct horse")
-    c.post("hi")
+    a = c.create("Alice", LOC, dest, passphrase="correct horse")["id"]
+    b = c.create("Bob", "https://bob.example/", [], passphrase="ignored: already unlocked")["id"]
+    c.post(a, "hi")
     assert not any(p.name == "master.key" for p in base.rglob("*"))  # only a salt is stored
-    # a new visit: locked until the passphrase is given
-    c2 = Controller(base, DirFetcher({}), gh, master=None)
-    assert c2.state() == "locked"
+    # a new visit: locked until the passphrase is given; it unlocks every identity
+    c2 = Client(base, DirFetcher({}), gh, master=None)
+    assert c2.overview()["state"] == "locked" and c2.flush() == {}
+    with pytest.raises(Locked):
+        c2.create("Eve", LOC, [], passphrase="another passphrase")
     with pytest.raises(ValueError):
         c2.unlock("wrong horse")
-    assert c2.state() == "locked"
+    assert c2.overview()["state"] == "locked"
     c2.unlock("correct horse")
-    assert c2.state() == "ready" and [p.text for p in c2.timeline()] == ["hi"]
+    assert c2.overview()["state"] == "ready" and [p.text for p in c2.timeline(a)] == ["hi"]
+    assert c2.whoami(b)["name"] == "Bob"
 
 
 def test_keyring_master(tmp_path, monkeypatch):

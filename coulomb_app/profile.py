@@ -1,0 +1,450 @@
+"""One identity on this client (`Client` holds any number of them).
+
+    profiles/<pid>/
+      profile.json     where it publishes (destinations), whether it's ready
+      secrets.sealed   destination secrets, sealed under the client's vault
+      status.json      the last outcome per destination (rebuildable)
+      device/          the Coulomb repo: keys (sealed), store, files
+
+Local first: `post()` only commits on this device; the post is in the
+timeline and the device's store at once (in a browser: IndexedDB). What
+hasn't reached a destination yet is that destination's journal backlog
+(`coulomb.store` keeps one cursor per target), so "pending" survives
+restarts with no outbox of its own. `flush()` pushes it out: a publish round
+against the home, then the mirrors (see `destinations`).
+"""
+
+from __future__ import annotations
+
+import json
+import shutil
+import sys
+import time
+
+from coulomb.codec import decode, encode
+from coulomb.ids import b32, identity_text, object_text, parse_identity, unb32
+from coulomb.repo import PublishConflict, Repo
+from coulomb.sync import SyncError
+from coulomb.transport import FetchError, HttpError, round_fetcher
+from coulomb.vault import VaultError, write_atomic
+from microblog.app import App
+
+from . import destinations as dst
+from .models import Post
+
+WEB = sys.platform == "emscripten"
+
+
+def now_ms() -> int:
+    return int(time.time() * 1000)
+
+
+def classify(e: BaseException) -> str:
+    """offline (no response; retry when the network is back), auth
+    (credentials refused: retrying won't help until they change), missing
+    (the repository/bucket isn't there or isn't visible), conflict (other
+    devices kept winning the round; retry), error (anything else)."""
+    if isinstance(e, HttpError):
+        return {401: "auth", 403: "auth", 404: "missing"}.get(e.status, "error")
+    if isinstance(e, FetchError):
+        return "offline"
+    if isinstance(e, PublishConflict):
+        return "conflict"
+    return "error"
+
+
+RETRYABLE = {"offline", "conflict", "error", "waiting"}
+
+
+def browser_offline() -> bool:
+    if not WEB:
+        return False
+    try:
+        import js  # type: ignore[import-not-found]
+
+        return not js.navigator.onLine
+    except Exception:  # noqa: BLE001 -- no navigator: assume online and let requests tell
+        return False
+
+
+class Profile:
+    def __init__(self, client, pid: str):
+        self.client, self.pid = client, pid
+        self.base = client.base / "profiles" / pid
+        self.dir = self.base / "device"
+        self._app: App | None = None
+
+    # --- files -------------------------------------------------------------------------------
+
+    @property
+    def settings(self) -> dict:
+        p = self.base / "profile.json"
+        return json.loads(p.read_text()) if p.exists() else {}
+
+    def _save(self, **kw):
+        self.base.mkdir(parents=True, exist_ok=True)
+        write_atomic(self.base / "profile.json", json.dumps({**self.settings, **kw}, indent=1).encode())
+
+    @property
+    def _aad(self) -> bytes:
+        return b"coulomb-app/secrets/" + self.pid.encode()
+
+    def secrets(self) -> dict:
+        """{destination id: {field: secret}}."""
+        p = self.base / "secrets.sealed"
+        if not p.exists():
+            return {}
+        return json.loads(self.client.vault().unseal(p.read_bytes(), self._aad))
+
+    def _save_secrets(self, s: dict):
+        blob = self.client.vault(create=True).seal(json.dumps(s).encode(), self._aad)
+        write_atomic(self.base / "secrets.sealed", blob)
+
+    def check_vault(self, vault) -> bool:
+        """Whether `vault` opens this identity's sealed files (a passphrase check)."""
+        try:
+            if Repo.keys_sealed(self.dir):
+                Repo.read_keys(self.dir, vault)
+            elif (self.base / "secrets.sealed").exists():
+                vault.unseal((self.base / "secrets.sealed").read_bytes(), self._aad)
+            else:
+                return True
+        except VaultError:
+            return False
+        return True
+
+    def migrate(self, vault):
+        """Seal what older versions kept in the clear (keys; a token in the
+        settings) or under the single-identity format (secrets.v0)."""
+        if Repo.has_keys(self.dir):
+            Repo.seal_keys(self.dir, vault)
+        s = self.settings
+        sec = None
+        v0 = self.base / "secrets.v0"
+        if v0.exists():
+            old = json.loads(vault.unseal(v0.read_bytes(), b"coulomb-app/secrets"))
+            home = next((d for d in s.get("destinations", ()) if d.get("home")), None)
+            sec = self.secrets()
+            if home is not None and old.get("token"):
+                sec.setdefault(home["id"], {})["token"] = old["token"]
+        clean = []
+        for d in s.get("destinations", ()):
+            pub, secret = dst.split(d)
+            if secret:
+                sec = sec if sec is not None else self.secrets()
+                sec.setdefault(d["id"], {}).update(secret)
+            clean.append(pub)
+        if sec is not None:
+            self._save_secrets(sec)
+            self._save(destinations=clean)
+            v0.unlink(missing_ok=True)
+
+    def remove_files(self):
+        shutil.rmtree(self.base, ignore_errors=True)
+
+    # --- the repo ----------------------------------------------------------------------------
+
+    def state(self) -> str:
+        """"waiting" (joined, not granted yet) or "ready"."""
+        return "ready" if self.settings.get("ready") else "waiting"
+
+    def _open(self) -> Repo:
+        return Repo.open(self.dir, vault=self.client.vault())
+
+    @property
+    def app(self) -> App:
+        if self._app is None:
+            self._app = App(self._open(), self.client.fetcher)
+        return self._app
+
+    @property
+    def repo(self) -> Repo:
+        return self.app.repo
+
+    def close(self):
+        if self._app is not None:
+            self._app.repo.store.close()
+            self._app = None
+
+    def summary(self) -> dict:
+        s = self.settings
+        return {"id": self.pid, "name": s.get("name", ""), "identity": s.get("identity", ""),
+                "state": self.state()}
+
+    def whoami(self) -> dict:
+        r = self.repo
+        return {"id": self.pid, "name": self.settings.get("name", ""), "identity": identity_text(r.iid),
+                "location": r.authority.locations[0], "device": b32(r.device_key), "admin": r.is_admin,
+                "publisher": r.is_publisher()}
+
+    # --- setting up --------------------------------------------------------------------------
+
+    def create(self, name: str, location: str, destinations: list[dict], bio: str | None = None) -> list[str]:
+        repo, rec = Repo.new(self.dir, [location], label="first device", vault=self.client.vault(create=True))
+        self._app = App(repo, self.client.fetcher)
+        self._app.set_profile(name, bio)
+        self._save(name=name, identity=identity_text(repo.iid), ready=True, destinations=[])
+        for d in destinations:
+            self.add_destination(d)
+        return [k.seed.hex() for k in rec]
+
+    def join(self, iid: bytes, location: str, destinations: list[dict], label: str) -> str:
+        data = self.client.fetcher.get(location + "coulomb/identity.cbor", mutable=True)
+        if data is None:
+            raise SyncError(f"no identity published at {location}")
+        repo = Repo.join(self.dir, iid, decode(data), label, vault=self.client.vault(create=True))
+        self._save(identity=identity_text(iid), ready=False, destinations=[])
+        for d in destinations:
+            self.add_destination(d)
+        return b32(encode(repo.device_request()))
+
+    def _home_fetcher(self, repo: Repo):
+        home = self._home()
+        if home is None:
+            raise dst.DestinationError("no home destination: add the host your site is published from")
+        return round_fetcher(self.target(home), repo.keys.get("locations") or repo.authority.locations,
+                             self.client.fetcher)
+
+    def check_grant(self) -> bool:
+        """Joined devices: once granted (and published by the admin), start
+        from the latest checkpoint. True when ready."""
+        repo = self._open()
+        f = self._home_fetcher(repo)
+        repo.refresh_identity(f)
+        if not (repo.keys.get("wid") and repo.is_publisher()):
+            repo.store.close()
+            return False
+        repo.bootstrap(f)
+        self._app = App(repo, self.client.fetcher)
+        self._save(ready=True, name=self._app.name(repo.iid))
+        return True
+
+    def grant(self, request: str, admin: bool = False) -> str | None:
+        """(Admin device.) Grant a joining device; it is published with the
+        next flush. With admin=True also returns an admin cert for it."""
+        req = decode(unb32(request.strip()))
+        self.repo.grant_device(req)
+        return b32(encode(self.repo.issue_admin(req))) if admin else None
+
+    def install_admin(self, cert: str):
+        self.repo.install_admin(decode(unb32(cert.strip())))
+
+    # --- destinations ------------------------------------------------------------------------
+
+    def destinations(self) -> list[dict]:
+        return list(self.settings.get("destinations", ()))
+
+    def _home(self) -> dict | None:
+        return next((d for d in self.destinations() if d.get("home")), None)
+
+    def _find(self, dest_id: str) -> dict:
+        for d in self.destinations():
+            if d["id"] == dest_id:
+                return d
+        raise dst.DestinationError(f"no destination {dest_id}")
+
+    def target(self, d: dict):
+        return dst.build(d, self.secrets().get(d["id"]), self.client.github_request)
+
+    def add_destination(self, cfg: dict) -> str:
+        """Add a destination (secrets included; they are sealed). The first
+        one becomes the home; `home=True` moves the home to it."""
+        d = dst.normalize(cfg)
+        ds = self.destinations()
+        if not ds:
+            d["home"] = d["required"] = True
+        names = {dst.build(x).name for x in ds}
+        if dst.build(d).name in names:
+            raise dst.DestinationError(f"already publishing to {dst.describe(d)}")
+        pub, secret = dst.split(d)
+        if pub["home"]:
+            for x in ds:
+                x["home"] = False
+        if secret:
+            sec = self.secrets()
+            sec[d["id"]] = secret
+            self._save_secrets(sec)
+        self._save(destinations=[*ds, pub])
+        return d["id"]
+
+    def update_destination(self, dest_id: str, changes: dict) -> None:
+        """Change a destination's settings or secrets (e.g. a new token),
+        `required`, or make it the home (`home: True`)."""
+        ds = self.destinations()
+        old = self._find(dest_id)
+        merged = dst.normalize({**old, **self.secrets().get(dest_id, {}), **changes, "id": dest_id,
+                                "home": changes.get("home", old["home"])})
+        if old["home"] and not merged["home"]:
+            raise dst.DestinationError("make another destination the home instead")
+        pub, secret = dst.split(merged)
+        if dst.build(pub).name != dst.build(old).name and self.state() == "ready":
+            with self.repo.store.tx():  # a new place starts with a full listing
+                self.repo.store.drop_target(dst.build(old).name)
+        out = []
+        for x in ds:
+            if x["id"] == dest_id:
+                out.append(pub)
+            else:
+                out.append({**x, "home": x["home"] and not pub["home"]})
+        sec = self.secrets()
+        sec[dest_id] = secret
+        self._save_secrets(sec)
+        self._save(destinations=out)
+        self._set_status(dest_id, None)
+
+    def remove_destination(self, dest_id: str) -> None:
+        """Stop publishing there (nothing on the host is deleted)."""
+        d = self._find(dest_id)
+        rest = [x for x in self.destinations() if x["id"] != dest_id]
+        if d["home"] and rest:
+            raise dst.DestinationError("make another destination the home before removing this one")
+        if Repo.has_keys(self.dir) and self.state() == "ready":
+            with self.repo.store.tx():
+                self.repo.store.drop_target(dst.build(d).name)
+        sec = self.secrets()
+        if sec.pop(dest_id, None) is not None:
+            self._save_secrets(sec)
+        self._save(destinations=rest)
+        self._set_status(dest_id, None)
+
+    # --- local-first publishing --------------------------------------------------------------
+
+    def _status_file(self) -> dict:
+        p = self.base / "status.json"
+        return json.loads(p.read_text()) if p.exists() else {}
+
+    def _set_status(self, dest_id: str, outcome: dict | None):
+        st = self._status_file()
+        if outcome is None:
+            st.pop(dest_id, None)
+        else:
+            prev = st.get(dest_id, {})
+            if outcome.get("error"):
+                outcome = {**prev, **outcome, "failures": prev.get("failures", 0) + 1}
+            st[dest_id] = outcome
+        write_atomic(self.base / "status.json", json.dumps(st).encode(), mode=0o644)
+
+    def _pending(self, d: dict) -> int | None:
+        """How many publishable paths haven't reached destination `d` (None:
+        it has never been published to, so everything)."""
+        store, repo = self.repo.store, self.repo
+        cursor = store.target_cursor(dst.build(d).name)
+        if cursor is None:
+            return None
+        return sum(1 for p in store.journal_paths(cursor) if repo.publishable(p))
+
+    def status(self) -> dict:
+        """Where this identity's changes stand, without touching the network:
+        per destination its backlog and last outcome, plus a one-line
+        summary for the UI. `published`: every required destination is
+        caught up (optional mirrors don't count)."""
+        if self.state() != "ready":
+            return {"published": False, "pending": False, "retry": False, "destinations": [],
+                    "summary": "Waiting for a grant from another device"}
+        last = self._status_file()
+        rows = []
+        for d in self.destinations():
+            n = self._pending(d)
+            rows.append({"id": d["id"], "kind": d["kind"], "label": dst.describe(d), "home": d["home"],
+                         "required": d["required"], "pending": n is None or n > 0, "backlog": n,
+                         **{k: last.get(d["id"], {}).get(k) for k in ("last_ok", "error", "error_kind")}})
+        behind = [r for r in rows if r["required"] and r["pending"]]
+        published = bool(rows) and not behind
+        stuck = [r for r in behind if r["error_kind"]]
+        if not rows:
+            summary = "Saved on this device only (no destination yet)"
+        elif published:
+            optional = [r for r in rows if r["pending"] and r["error"]]
+            summary = "Published" + (f" ({optional[0]['label']}: {optional[0]['error']})" if optional else "")
+        elif stuck:
+            r = stuck[0]
+            why = {"offline": "offline", "auth": "credentials refused", "missing": "not found",
+                   "waiting": "waiting for the home"}.get(r["error_kind"], r["error"])
+            summary = f"Saved on this device; not yet on {r['label']} ({why})"
+        else:
+            summary = "Saved on this device; publishing…"
+        retry = bool(behind) and all((r["error_kind"] or "error") in RETRYABLE for r in behind)
+        return {"published": published, "pending": bool(behind), "retry": retry, "destinations": rows,
+                "summary": summary}
+
+    def flush(self) -> dict:
+        """Push what's pending: a publish round against the home (pull other
+        devices, merge, build, render the affected pages, compare-and-swap
+        the head, confirm), then each mirror that is behind. Failures are
+        recorded per destination, never raised; returns `status()`."""
+        if self.state() != "ready":
+            return self.status()
+        home = self._home()
+        if home is None:
+            return self.status()
+        offline = browser_offline()
+        home_ok = True
+        if self._pending(home) != 0:
+            home_ok = self._attempt(home, offline, lambda: self._round(home))
+        for d in self.destinations():
+            if d["home"] or self._pending(d) == 0:
+                continue
+            if not home_ok:  # mirrors only ever get confirmed state
+                self._set_status(d["id"], {"error": "waiting for the home", "error_kind": "waiting",
+                                           "at": now_ms()})
+                continue
+            self._attempt(d, offline, lambda d=d: self.repo.publish(self.target(d)))
+        return self.status()
+
+    def _attempt(self, d: dict, offline: bool, fn) -> bool:
+        if offline:
+            self._set_status(d["id"], {"error": "offline", "error_kind": "offline", "at": now_ms()})
+            return False
+        try:
+            fn()
+        except Exception as e:  # noqa: BLE001 -- recorded and shown; the change stays pending
+            self._set_status(d["id"], {"error": str(e)[:300], "error_kind": classify(e), "at": now_ms()})
+            return False
+        self._set_status(d["id"], {"last_ok": now_ms()})
+        return True
+
+    def _round(self, home: dict):
+        target = self.target(home)
+        app = self.app
+        f = round_fetcher(target, self.repo.authority.locations, self.client.fetcher)
+        self.repo.sync_publish(f, target, render=lambda _r: app.render(), backoff=0 if WEB else 0.05)
+
+    # --- everyday ----------------------------------------------------------------------------
+
+    def post(self, text: str) -> str:
+        """Commit a post on this device (instant, offline-safe); `flush`
+        publishes it."""
+        if not text.strip():
+            raise ValueError("empty post")
+        return object_text(self.app.post(text))
+
+    def follow(self, identity: str, location: str):
+        self.app.follow(parse_identity(identity.strip()), location.strip())
+
+    def sync(self) -> int:
+        """Fetch followed accounts; returns how many new entries arrived."""
+        reps = self.app.sync()
+        return sum(len(getattr(r, "added", ()) or ()) for r in reps.values())
+
+    def timeline(self, n: int = 50) -> list[Post]:
+        app = self.app
+        out = []
+        for e in app.timeline(n):
+            rec = e.record or {}
+            out.append(Post(object_text(e.id), app.name(e.owner), e.created or 0,
+                            str(rec.get("text", "↻ repost")), e.owner == app.me))
+        return out
+
+
+def normalize_location(location: str) -> str:
+    location = location.strip()
+    if not location:
+        raise ValueError("enter your site address")
+    return location if location.endswith("/") else location + "/"
+
+
+def parse_iid(identity: str) -> bytes:
+    return parse_identity(identity.strip())
+
+
+__all__ = ["Profile", "classify", "normalize_location", "parse_iid"]

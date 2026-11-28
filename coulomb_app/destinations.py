@@ -1,0 +1,110 @@
+"""Where an identity's site goes: the destination kinds the app knows, how
+their settings split into public fields and secrets, and how a destination
+becomes a `coulomb.transport` target.
+
+A destination is a dict kept in the identity's `profile.json`:
+
+    {"id": "d…", "kind": "github", "repo": "you/site", "branch": "gh-pages",
+     "home": true, "required": true}
+
+Its secret fields (a token, an S3 secret key) never go there; they are
+sealed in the identity's `secrets.sealed`, keyed by the destination id.
+
+Roles:
+  home      exactly one per identity (if it has any destination): the host
+            that serves the identity's site address. Publish rounds run
+            against it (pull other devices, merge, build, compare-and-swap
+            the head, confirm: design C.D). Always required.
+  mirror    every other destination: receives what this device published
+            once the home round is confirmed (never an unconfirmed head).
+            `required` mirrors must be caught up before a change counts as
+            published; optional ones are best effort, retried quietly.
+"""
+
+from __future__ import annotations
+
+import os
+import sys
+from dataclasses import dataclass
+
+from coulomb.ids import b32
+from coulomb.transport import DirTarget, GitHubTarget, S3Target
+
+
+@dataclass(frozen=True)
+class Kind:
+    title: str
+    fields: tuple[str, ...]  # public settings; the first ones listed are required
+    required: tuple[str, ...]
+    secrets: tuple[str, ...] = ()
+    web: bool = True  # usable from a browser
+
+    def describe(self, cfg: dict) -> str:
+        return self.title + " " + " ".join(str(cfg[f]) for f in self.required if cfg.get(f))
+
+
+KINDS = {
+    "github": Kind("GitHub", ("repo", "branch", "prefix", "api"), ("repo",), ("token",)),
+    "s3": Kind("S3", ("endpoint", "bucket", "region", "prefix", "access_key"), ("endpoint", "bucket", "access_key"),
+               ("secret_key",)),
+    "dir": Kind("Folder", ("path",), ("path",), web=False),
+}
+
+
+class DestinationError(ValueError):
+    pass
+
+
+def new_id() -> str:
+    return "d" + b32(os.urandom(5))
+
+
+def normalize(cfg: dict) -> dict:
+    """Validate a destination's settings (secrets included, if given) and
+    fill in defaults. Unknown fields are dropped."""
+    kind = KINDS.get(cfg.get("kind", ""))
+    if kind is None:
+        raise DestinationError(f"unknown destination kind {cfg.get('kind')!r}")
+    if not kind.web and sys.platform == "emscripten":
+        raise DestinationError(f"a {kind.title} destination can't be used from a browser")
+    out = {"id": cfg.get("id") or new_id(), "kind": cfg["kind"], "home": bool(cfg.get("home")),
+           "required": bool(cfg.get("required", True)) or bool(cfg.get("home"))}
+    for f in kind.fields + kind.secrets:
+        v = cfg.get(f)
+        if isinstance(v, str):
+            v = v.strip()
+        if v:
+            out[f] = v
+    missing = [f for f in kind.required if not out.get(f)]
+    if missing:
+        raise DestinationError(f"{kind.title}: missing {', '.join(missing)}")
+    if out["kind"] == "github":
+        out.setdefault("branch", "gh-pages")
+    return out
+
+
+def split(cfg: dict) -> tuple[dict, dict]:
+    """(public settings, secrets)."""
+    secret = KINDS[cfg["kind"]].secrets
+    return ({k: v for k, v in cfg.items() if k not in secret},
+            {k: v for k, v in cfg.items() if k in secret and v})
+
+
+def describe(cfg: dict) -> str:
+    return KINDS[cfg["kind"]].describe(cfg)
+
+
+def build(cfg: dict, secrets: dict | None = None, github_request=None):
+    """The transport target for a destination. Without secrets it still
+    names the target (its journal cursor), it just can't authenticate."""
+    s = secrets or {}
+    k = cfg["kind"]
+    if k == "github":
+        return GitHubTarget(cfg["repo"], cfg.get("branch") or "gh-pages", s.get("token"), prefix=cfg.get("prefix", ""),
+                            request=github_request, api=cfg.get("api"))
+    if k == "s3":
+        return S3Target(cfg["endpoint"], cfg["bucket"], cfg["access_key"], s.get("secret_key") or "",
+                        region=cfg.get("region") or "us-east-1", prefix=cfg.get("prefix", ""))
+    if k == "dir":
+        return DirTarget(cfg["path"])
+    raise DestinationError(f"unknown destination kind {k!r}")

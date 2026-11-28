@@ -20,7 +20,16 @@ from typing import Protocol
 
 
 class FetchError(IOError):
-    pass
+    """No usable response: the network is down, the host unreachable, or (an
+    HttpError) the host answered with an error status."""
+
+
+class HttpError(FetchError):
+    """The host answered, with an error status (401/403: credentials refused)."""
+
+    def __init__(self, message: str, status: int):
+        super().__init__(message)
+        self.status = status
 
 
 class PushRejected(IOError):
@@ -98,7 +107,7 @@ class HttpFetcher:
         if status in (404, 410):
             return None
         if status != 200:
-            raise FetchError(f"{url}: HTTP {status}")
+            raise HttpError(f"{url}: HTTP {status}", status)
         return data
 
 
@@ -281,7 +290,7 @@ class S3Target:
             return True
         if conditional and status in (409, 412):
             return False  # precondition failed: someone else wrote first
-        raise FetchError(f"{method} {url}: HTTP {status} {out[:200]!r}")
+        raise HttpError(f"{method} {url}: HTTP {status} {out[:200]!r}", status)
 
     def put(self, path: str, data: bytes) -> None:
         from . import layout
@@ -363,7 +372,7 @@ class GitHubTarget:
     def _call(self, method: str, path: str, body=None, ok=(200, 201)):
         status, out = self._request(method, path, body)
         if status not in ok:
-            raise FetchError(f"GitHub {method} {path}: HTTP {status} {str(out)[:200]}")
+            raise HttpError(f"GitHub {method} {path}: HTTP {status} {str(out)[:200]}", status)
         return status, out
 
     # --- git objects ------------------------------------------------------------------------

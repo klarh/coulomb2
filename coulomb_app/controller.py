@@ -1,88 +1,182 @@
 """What the app does, independent of any UI toolkit (tested headless).
 
-One device directory holds the Coulomb repo plus `app.json` (where this
-device publishes; no secrets). The signing keys (`device/keys.sealed`) and
-the publish token (`secrets.sealed`) are sealed under the device master key
-from the platform keystore (`secrets.platform_master`); in a browser the
-master key comes from a passphrase, so the device starts "locked" until
-`unlock()`. Every device of an identity is a writer and a publisher:
-`post()` commits, renders the pages the post affects, and pushes them in a
-publish round (design C.D). A device either creates the identity or joins
-it: joining prints a request that an admin device grants with `grant()`.
+A `Client` is one installation of the app (one browser profile, one phone
+app, one desktop data directory). It holds any number of identities, each a
+`profile.Profile` in its own directory with its own repo, destinations and
+secrets:
 
-Long operations (publish, sync, check_grant) do network I/O; the UI runs
-them off the main thread: a worker thread natively, a Web Worker in a
-browser (`webworker`), so calls and results are plain JSON-able values.
+    <base>/
+      client.json          which identity was used last (no secrets)
+      master.*             the master key's local part (see `secrets`)
+      profiles/<pid>/      one identity (see `profile`)
+
+One device master key (the platform keystore; in a browser, one passphrase)
+seals every identity's keys and secrets; each identity's secrets are bound
+to it (the sealing's associated data names it), so they can't be swapped.
+
+The UI calls the methods in `CLIENT_METHODS` and `PROFILE_METHODS` by name
+(off the UI thread: a worker thread natively, a Web Worker in a browser),
+with plain JSON-able arguments and results. Identity-scoped methods take the
+identity's id first: the UI says which identity it means, so switching
+identities never races a call in flight.
 """
 
 from __future__ import annotations
 
 import json
+import os
 import sys
 from pathlib import Path
 
-from coulomb.codec import decode, encode
-from coulomb.ids import b32, identity_text, object_text, parse_identity, unb32
+from coulomb.ids import b32
 from coulomb.repo import Repo, RepoError
 from coulomb.sync import SyncError
-from coulomb.transport import (
-    DirTarget,
-    Fetcher,
-    GitHubTarget,
-    HttpFetcher,
-    round_fetcher,
-)
-from coulomb.vault import Vault, VaultError, write_atomic
-from microblog.app import App
+from coulomb.transport import Fetcher, HttpFetcher
+from coulomb.vault import Vault, write_atomic
 
+from . import destinations as dst
 from .models import Post
+from .profile import Profile, normalize_location, now_ms, parse_iid
 from .secrets import PassphraseMaster, platform_master
 
 WEB = sys.platform == "emscripten"
 
-
-def target_from(cfg: dict, request=None):
-    """A publish target from settings: {"kind": "github", "repo", "branch",
-    "prefix", "token"} or {"kind": "dir", "path"}."""
-    if cfg.get("kind") == "github":
-        return GitHubTarget(cfg["repo"], cfg.get("branch") or "gh-pages", cfg.get("token"),
-                            prefix=cfg.get("prefix", ""), request=request, api=cfg.get("api"))
-    if cfg.get("kind") == "dir":
-        return DirTarget(cfg["path"])
-    raise ValueError("no publish target configured")
+CLIENT_METHODS = {"overview", "security", "unlock", "create", "join", "remove_identity", "use", "flush"}
+PROFILE_METHODS = {"whoami", "check_grant", "grant", "install_admin", "post", "follow", "sync", "timeline",
+                   "status", "destinations", "add_destination", "update_destination", "remove_destination"}
+READ_ONLY = {"overview", "security", "whoami", "timeline", "status", "destinations"}
 
 
 class Locked(RuntimeError):
     """The master key isn't available yet (a browser: give the passphrase)."""
 
 
-class Controller:
+def new_pid() -> str:
+    return "p" + b32(os.urandom(5))
+
+
+class Client:
     def __init__(self, base: str | Path, fetcher: Fetcher | None = None, github_request=None, master="platform"):
         self.base = Path(base)
-        self.dir = self.base / "device"
         self.fetcher = fetcher or HttpFetcher()
         self.github_request = github_request  # tests: an in-memory GitHub
         self.master = platform_master(self.base) if master == "platform" else master
         self._vault: Vault | None = None
-        self._app: App | None = None
+        self._profiles: dict[str, Profile] = {}
+        self._adopt_single_identity_layout()
 
-    # --- settings and state -------------------------------------------------------------
+    # --- identities --------------------------------------------------------------------------
+
+    def ids(self) -> list[str]:
+        root = self.base / "profiles"
+        if not root.is_dir():
+            return []
+        found = [p.name for p in root.iterdir() if (p / "profile.json").exists()]
+        return sorted(found, key=lambda pid: (self.profile(pid).settings.get("created", 0), pid))
+
+    def profile(self, pid: str) -> Profile:
+        if pid not in self._profiles:
+            p = Profile(self, pid)
+            if not (p.base / "profile.json").exists():
+                raise ValueError(f"no identity {pid} on this device")
+            self._profiles[pid] = p
+        return self._profiles[pid]
 
     @property
-    def settings(self) -> dict:
-        p = self.base / "app.json"
+    def _client_settings(self) -> dict:
+        p = self.base / "client.json"
         return json.loads(p.read_text()) if p.exists() else {}
 
-    def _save(self, **kw):
+    def use(self, pid: str):
+        """Remember `pid` as the identity shown first next time."""
+        self.profile(pid)
         self.base.mkdir(parents=True, exist_ok=True)
-        s = {**self.settings, **kw}
-        write_atomic(self.base / "app.json", json.dumps(s, indent=1).encode())
+        write_atomic(self.base / "client.json", json.dumps({**self._client_settings, "active": pid}).encode(),
+                     mode=0o644)
 
-    # --- secrets --------------------------------------------------------------------------
+    def overview(self) -> dict:
+        """Everything the UI needs to start: "new" (no identity yet),
+        "locked" (a browser: passphrase needed) or "ready"; whether creating
+        an identity needs a passphrase; the identities and the last used."""
+        ids = self.ids()
+        state = "new" if not ids else ("ready" if self._try_vault() else "locked")
+        active = self._client_settings.get("active")
+        return {"state": state, "needs_passphrase": self.master is None and self._vault is None,
+                "security": self.security(),
+                "identities": [self.profile(p).summary() for p in ids] if state == "ready" else [],
+                "active": active if active in ids else (ids[0] if ids else None)}
+
+    def _new_profile(self, run, destinations: list[dict], passphrase: str | None):
+        """Make a profile directory and run `run(profile)` in it; on failure
+        nothing is left behind."""
+        if passphrase and self._vault is None:
+            if self.ids():
+                raise Locked("unlock first: this device already has identities")
+            self.set_passphrase(passphrase)
+        self.vault(create=True)
+        for d in destinations:
+            dst.normalize(d)  # check every destination before creating anything
+        p = Profile(self, new_pid())
+        try:
+            out = run(p)
+        except BaseException:
+            p.close()
+            p.remove_files()
+            raise
+        p._save(created=now_ms())
+        self.use(p.pid)
+        return p.pid, out
+
+    def create(self, name: str, location: str, destinations: list[dict] = (), bio: str | None = None,
+               passphrase: str | None = None) -> dict:
+        """A new identity. Returns {"id", "recovery"}: the recovery keys (hex)
+        must be stored offline by the user -- they are the last resort.
+        `passphrase`: the first identity in a browser (it protects them all).
+        Nothing is published yet: `flush` does that."""
+        location = normalize_location(location)
+        name = name.strip() or "anonymous"
+        pid, rec = self._new_profile(lambda p: p.create(name, location, list(destinations), bio),
+                                     list(destinations), passphrase)
+        return {"id": pid, "recovery": rec}
+
+    def join(self, identity: str, location: str, destinations: list[dict] = (), label: str = "phone",
+             passphrase: str | None = None) -> dict:
+        """Join an identity from another device. Returns {"id", "request"}:
+        the request to paste into an admin device."""
+        location = normalize_location(location)
+        iid = parse_iid(identity)
+        text = identity.strip()
+        if any(self.profile(p).settings.get("identity") == text for p in self.ids()):
+            raise ValueError("this identity is already on this device")
+        pid, req = self._new_profile(lambda p: p.join(iid, location, list(destinations), label),
+                                     list(destinations), passphrase)
+        return {"id": pid, "request": req}
+
+    def remove_identity(self, pid: str):
+        """Forget an identity on this device: its keys, store and secrets
+        here are deleted (its site and other devices are untouched)."""
+        p = self.profile(pid)
+        p.close()
+        p.remove_files()
+        del self._profiles[pid]
+        if self._client_settings.get("active") == pid:
+            rest = self.ids()
+            write_atomic(self.base / "client.json",
+                         json.dumps({**self._client_settings, "active": rest[0] if rest else None}).encode(),
+                         mode=0o644)
+
+    def flush(self, pid: str | None = None) -> dict:
+        """Publish what's pending, for one identity or all of them; returns
+        {pid: status}. Never raises for network trouble (it's in the status)."""
+        if not self._try_vault():
+            return {}
+        return {p: self.profile(p).flush() for p in ([pid] if pid else self.ids())}
+
+    # --- secrets -----------------------------------------------------------------------------
 
     def vault(self, create: bool = False) -> Vault:
-        """The device vault (master key from the platform store). Raises
-        Locked when there is no master key here yet (and create is False)."""
+        """The device vault. Raises Locked when there is no master key here
+        yet (and create is False)."""
         if self._vault is None:
             if self.master is None:
                 raise Locked("locked: enter the passphrase")
@@ -95,196 +189,74 @@ class Controller:
             self._migrate()
         return self._vault
 
+    def _try_vault(self) -> bool:
+        try:
+            # plaintext keys from before the vault (and nothing sealed yet): seal them now
+            self.vault(create=not any(Repo.keys_sealed(self.profile(p).dir) for p in self.ids()))
+        except Locked:
+            return False
+        return True
+
     def _migrate(self):
-        """Seal what older versions kept in plaintext: the keys file and a
-        token in app.json."""
-        Repo.seal_keys(self.dir, self._vault)
-        legacy = (self.settings.get("target") or {}).get("token")
-        if legacy:
-            self._store_target(self.settings["target"])
+        for pid in self.ids():
+            p = self.profile(pid)
+            p.migrate(self._vault)
+            s = p.settings
+            if not s.get("identity") and s.get("ready") and Repo.has_keys(p.dir):  # adopted: fill in
+                who = p.whoami()
+                p._save(identity=who["identity"], name=p.app.name(p.repo.iid))
 
     def set_passphrase(self, passphrase: str):
-        """(Browser.) Protect a new device with a passphrase, before create/join."""
+        """(Browser.) Protect this client with a passphrase (before its first identity)."""
         self.master, self._vault = PassphraseMaster(self.base, passphrase), None
 
     def unlock(self, passphrase: str):
         """(Browser.) Unlock with the passphrase; a wrong one raises ValueError."""
         master = PassphraseMaster(self.base, passphrase)
-        if master.load() is None:  # a device from before passphrases: protect it now
+        if master.load() is None:  # identities from before passphrases: protect them now
             master.create()
         vault = Vault(master.load())
-        try:
-            if Repo.keys_sealed(self.dir):
-                Repo.read_keys(self.dir, vault)
-            elif (self.base / "secrets.sealed").exists():
-                vault.unseal((self.base / "secrets.sealed").read_bytes(), b"coulomb-app/secrets")
-        except VaultError:
-            raise ValueError("wrong passphrase") from None
+        if not all(self.profile(p).check_vault(vault) for p in self.ids()):
+            raise ValueError("wrong passphrase")
         self.master, self._vault = master, vault
         self._migrate()
-
-    def secrets(self) -> dict:
-        p = self.base / "secrets.sealed"
-        if not p.exists():
-            return {}
-        return json.loads(self.vault().unseal(p.read_bytes(), b"coulomb-app/secrets"))
-
-    def _save_secrets(self, **kw):
-        s = {**self.secrets(), **kw}
-        write_atomic(self.base / "secrets.sealed", self.vault(create=True).seal(json.dumps(s).encode(),
-                                                                              b"coulomb-app/secrets"))
-
-    def _store_target(self, target: dict):
-        """Settings keep where to publish; the token goes into the vault."""
-        target = dict(target)
-        token = target.pop("token", None)
-        self._save(target=target)
-        if token:
-            self._save_secrets(token=token)
 
     def security(self) -> dict:
         m = self.master
         return {"store": m.kind if m else "locked", "secure": bool(m and m.secure)}
 
-    # --- state ---------------------------------------------------------------------------
+    # --- the layout before identities were scoped -------------------------------------------
 
-    def state(self) -> str:
-        """"new" (no identity), "locked" (a browser: passphrase needed),
-        "waiting" (joined, not granted yet), "ready"."""
-        if not Repo.has_keys(self.dir):
-            return "new"
-        if self._vault is None:
-            try:
-                self.vault(create=not Repo.keys_sealed(self.dir))  # plaintext keys from before: seal them
-            except Locked:
-                return "locked"
-        return "ready" if self.settings.get("ready") else "waiting"
-
-    def _open(self) -> Repo:
-        return Repo.open(self.dir, vault=self.vault(create=not Repo.keys_sealed(self.dir)))
-
-    @property
-    def app(self) -> App:
-        if self._app is None:
-            self._app = App(self._open(), self.fetcher)
-        return self._app
-
-    @property
-    def repo(self) -> Repo:
-        return self.app.repo
-
-    def target(self):
-        self.vault(create=not Repo.keys_sealed(self.dir))  # (migrates a legacy token first)
-        cfg = dict(self.settings.get("target") or {})
-        if cfg.get("kind") == "github" and not cfg.get("token"):
-            cfg["token"] = self.secrets().get("token")
-        return target_from(cfg, self.github_request)
-
-    def set_token(self, token: str):
-        """Replace the publish token (e.g. after it expired or was rotated)."""
-        self._save_secrets(token=token.strip())
-
-    def whoami(self) -> dict:
-        r = self.repo
-        return {"identity": identity_text(r.iid), "location": r.authority.locations[0],
-                "device": b32(r.device_key), "admin": r.is_admin, "publisher": r.is_publisher(),
-                **self.security()}
-
-    # --- setting up -------------------------------------------------------------------------
-
-    def create(self, name: str, location: str, target: dict, bio: str | None = None,
-               passphrase: str | None = None) -> list[str]:
-        """A new identity on this device. Returns the recovery keys (hex):
-        the user must store them offline -- they are the last resort.
-        `passphrase`: required in a browser (protects the keys there)."""
-        if passphrase:
-            self.set_passphrase(passphrase)
-        if not location.endswith("/"):
-            location += "/"
-        repo, rec = Repo.new(self.dir, [location], label="first device", vault=self.vault(create=True))
-        self._app = App(repo, self.fetcher)
-        self._app.set_profile(name, bio)
-        self._store_target(target)
-        self._save(ready=True)
-        return [k.seed.hex() for k in rec]
-
-    def join(self, identity: str, location: str, target: dict, label: str = "phone",
-             passphrase: str | None = None) -> str:
-        """Join an existing identity; returns the request to hand to an admin device."""
-        if passphrase:
-            self.set_passphrase(passphrase)
-        if not location.endswith("/"):
-            location += "/"
-        iid = parse_identity(identity.strip())
-        data = self.fetcher.get(location + "coulomb/identity.cbor", mutable=True)
-        if data is None:
-            raise SyncError(f"no identity published at {location}")
-        repo = Repo.join(self.dir, iid, decode(data), label, vault=self.vault(create=True))
-        self._store_target(target)
-        self._save(ready=False)
-        return b32(encode(repo.device_request()))
-
-    def check_grant(self) -> bool:
-        """Joined devices: once granted (and published by the admin), start
-        from the latest checkpoint. True when ready."""
-        repo = self._open()
-        f = round_fetcher(self.target(), repo.keys.get("locations") or [], self.fetcher)
-        repo.refresh_identity(f)
-        if not (repo.keys.get("wid") and repo.is_publisher()):
-            return False
-        repo.bootstrap(f)
-        self._app = App(repo, self.fetcher)
-        self._save(ready=True)
-        return True
-
-    def grant(self, request: str, admin: bool = False) -> str | None:
-        """(Admin device.) Grant a joining device and publish the grant.
-        With admin=True (the first device only) also returns an admin cert
-        for it to install, so it can grant devices itself."""
-        req = decode(unb32(request.strip()))
-        self.repo.grant_device(req)
-        cert = b32(encode(self.repo.issue_admin(req))) if admin else None
-        self.publish()
-        return cert
-
-    def install_admin(self, cert: str):
-        self.repo.install_admin(decode(unb32(cert.strip())))
-
-    # --- everyday --------------------------------------------------------------------------
-
-    def post(self, text: str, publish: bool = True) -> str:
-        if not text.strip():
-            raise ValueError("empty post")
-        eid = self.app.post(text)
-        if publish:
-            self.publish()
-        return object_text(eid)
-
-    def publish(self) -> dict:
-        """One publish round: pull other devices, merge, build, render only
-        the affected pages, push, confirm (retrying if another device raced)."""
-        target = self.target()
-        app = self.app
-        f = round_fetcher(target, self.repo.authority.locations, self.fetcher)
-        rep = self.repo.sync_publish(f, target, render=lambda _r: app.render(), backoff=0 if WEB else 0.05)
-        return {"rounds": rep["rounds"], "written": len(rep["last"].get("written", []))}
-
-    def follow(self, identity: str, location: str):
-        self.app.follow(parse_identity(identity.strip()), location.strip())
-
-    def sync(self) -> int:
-        """Fetch followed accounts; returns how many new entries arrived."""
-        reps = self.app.sync()
-        return sum(len(getattr(r, "added", ()) or ()) for r in reps.values())
-
-    def timeline(self, n: int = 50) -> list[Post]:
-        app = self.app
-        out = []
-        for e in app.timeline(n):
-            rec = e.record or {}
-            out.append(Post(object_text(e.id), app.name(e.owner), e.created or 0,
-                            str(rec.get("text", "↻ repost")), e.owner == app.me))
-        return out
+    def _adopt_single_identity_layout(self):
+        """<base>/device + app.json (+ secrets.sealed) was one identity: move
+        it to profiles/<pid>/. Files only (no key needed); sealing what was
+        plaintext and re-keying its secrets happen once the vault opens."""
+        old = self.base / "device"
+        if not old.is_dir():
+            return
+        settings = json.loads((self.base / "app.json").read_text()) if (self.base / "app.json").exists() else {}
+        p = Profile(self, new_pid())
+        p.base.mkdir(parents=True)
+        os.replace(old, p.dir)
+        if (self.base / "secrets.sealed").exists():
+            os.replace(self.base / "secrets.sealed", p.base / "secrets.v0")
+        target = settings.get("target") or {}
+        dests = [{**target, "id": dst.new_id(), "home": True, "required": True}] if target.get("kind") else []
+        p._save(ready=bool(settings.get("ready")), destinations=dests, created=0)
+        (self.base / "app.json").unlink(missing_ok=True)
 
 
-__all__ = ["Controller", "Locked", "Post", "RepoError", "SyncError", "target_from"]
+def _delegate(name: str):
+    def method(self, pid: str, *args):
+        return getattr(self.profile(pid), name)(*args)
+
+    method.__name__ = name
+    method.__doc__ = getattr(Profile, name).__doc__
+    return method
+
+
+for _name in sorted(PROFILE_METHODS):
+    setattr(Client, _name, _delegate(_name))
+
+
+__all__ = ["CLIENT_METHODS", "PROFILE_METHODS", "READ_ONLY", "Client", "Locked", "Post", "RepoError", "SyncError"]

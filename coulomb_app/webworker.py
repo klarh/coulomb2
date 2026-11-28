@@ -1,4 +1,4 @@
-"""Runs inside a browser Web Worker (see webclient): owns the controller,
+"""Runs inside a browser Web Worker (see webclient): owns the client,
 the repo, SQLite and the IndexedDB-backed device directory, so publish
 rounds, syncs and renders never block the page. Calls arrive as
 (method, JSON args) and leave as JSON {"ok": result} or {"error", "kind"}."""
@@ -8,12 +8,9 @@ from __future__ import annotations
 import dataclasses
 import json
 
-# what the page may call; everything else is refused
-METHODS = {"state", "security", "set_passphrase", "unlock", "create", "join", "check_grant", "grant",
-           "install_admin", "post", "publish", "follow", "sync", "timeline", "whoami", "set_token"}
-READ_ONLY = {"state", "security", "timeline", "whoami"}
-
 _ctl = None
+METHODS: set[str] = set()  # what the page may call (the client's public surface); everything else is refused
+READ_ONLY: set[str] = set()
 
 
 async def start():
@@ -21,9 +18,11 @@ async def start():
     from coulomb.webio import load
 
     base = await load()  # IndexedDB mount (+ sqlite3 if shipped separately)
-    from .controller import Controller
+    from . import controller
 
-    _ctl = Controller(base)
+    METHODS.update(controller.CLIENT_METHODS | controller.PROFILE_METHODS)
+    READ_ONLY.update(controller.READ_ONLY)
+    _ctl = controller.Client(base)
 
 
 def _plain(v):
