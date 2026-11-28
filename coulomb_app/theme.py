@@ -1,0 +1,254 @@
+"""The app's look: small widget helpers that read well on every backend
+(layout, font sizes, a few accent colors via Pack), plus, in a browser, a
+stylesheet and component variants (WebAwesome) for cards, pills, wrapping
+text and dark mode.
+
+Text safety: toga-web's Label sets innerHTML, and post text, names and
+error messages come from other people's sites. `Text` escapes on the web,
+so nothing anyone publishes can run script in this page (which could drive
+the client: post as you, change where you publish). Use it for every label.
+"""
+
+from __future__ import annotations
+
+import html
+import sys
+
+import toga
+from toga.style import Pack
+
+WEB = sys.platform == "emscripten"
+M = 8  # base spacing
+MUTED = "#6b7280"  # readable on light and dark backgrounds
+ACCENTS = {"ok": "#15803d", "warn": "#b45309", "err": "#b91c1c", "info": MUTED, "": MUTED}
+
+CSS = """
+:root { --c-bg: #f4f5f7; --c-card: #ffffff; --c-border: #e3e5e8; --c-muted: #6b7280; --c-text: #111827; }
+html.wa-dark { --c-bg: #0f1115; --c-card: #181b21; --c-border: #2a2e36; --c-muted: #9aa1ad; --c-text: #e6e8eb; }
+body, #app-placeholder, main.toga.window, .toga.scrollcontainer { background: var(--c-bg) !important; color: var(--c-text); }
+.toga-scroll-content { display: flex !important; justify-content: center; width: 100% !important; }
+.c-root { width: 100%; max-width: 680px; min-width: 0; margin: 0 !important; padding: 14px 14px 40px !important;
+          flex: 0 1 680px !important; }
+.toga.container { min-width: 0; }
+.toga.label, .toga.text { white-space: pre-wrap !important; line-height: 1.45 !important; overflow-wrap: anywhere;
+                          min-width: 0; }
+.toga.textinput, .toga.passwordinput, .toga.selection, .toga.multilinetextinput {
+    width: 100% !important; align-self: stretch !important; }
+.toga.selection, .toga.multilinetextinput { display: block !important; }
+.c-card { background: var(--c-card); border: 1px solid var(--c-border); border-radius: 14px;
+          padding: 14px 16px !important; box-shadow: 0 1px 2px rgba(0,0,0,.04); }
+.c-title { font-size: 1.5rem !important; font-weight: 700 !important; letter-spacing: -0.01em; }
+.c-h2 { font-size: 1.05rem !important; font-weight: 650 !important; }
+.c-muted { color: var(--c-muted) !important; font-size: .92em; }
+.c-mono { font-family: var(--wa-font-family-code, monospace) !important; font-size: .85em; word-break: break-all; }
+.c-pill { border-radius: 999px; padding: 3px 10px !important; font-size: .82em; font-weight: 600 !important;
+          white-space: nowrap !important; align-self: center; }
+.c-pill.ok { background: #dcfce7; color: #166534 !important; }
+.c-pill.warn { background: #fef3c7; color: #92400e !important; }
+.c-pill.err { background: #fee2e2; color: #991b1b !important; }
+html.wa-dark .c-pill.ok { background: #14532d; color: #bbf7d0 !important; }
+html.wa-dark .c-pill.warn { background: #78350f; color: #fde68a !important; }
+html.wa-dark .c-pill.err { background: #7f1d1d; color: #fecaca !important; }
+.c-avatar { width: 40px; height: 40px; border-radius: 50%; display: flex !important; align-items: center;
+            justify-content: center; background: var(--wa-color-brand-50, #0b6bcb); color: #fff !important;
+            font-weight: 700 !important; flex: 0 0 auto !important; }
+.c-avatar.big { width: 56px; height: 56px; font-size: 1.5rem; }
+.c-nav { gap: 4px; background: var(--c-card); border: 1px solid var(--c-border); border-radius: 12px; padding: 4px !important; }
+.c-nav wa-button { flex: 1 1 0 !important; margin: 0 !important; }
+.c-nav wa-button::part(base) { padding: 0 4px; }
+.c-status:empty { display: none; }
+.c-status { border-radius: 10px; padding: 8px 12px !important; }
+.c-status.err { background: #fee2e2; color: #991b1b !important; }
+.c-status.info { color: var(--c-muted) !important; }
+html.wa-dark .c-status.err { background: #7f1d1d; color: #fecaca !important; }
+.c-post-text { font-size: 1.02rem; }
+html.wa-dark header.toga, html.wa-dark header.toga a, html.wa-dark header.toga .menu { color: #fff !important; }
+.c-sep { border-top: 1px solid var(--c-border); }
+"""
+
+
+class Text(toga.Label):
+    """A label whose text is shown literally (escaped on the web)."""
+
+    def __init__(self, text="", *classes, style=None, **kw):
+        super().__init__("", style=style, **kw)
+        self.text = text
+        add_class(self, *classes)
+
+    @property
+    def text(self) -> str:
+        return getattr(self, "_raw", "")
+
+    @text.setter
+    def text(self, value):
+        self._raw = "" if value is None else str(value)
+        toga.Label.text.fset(self, html.escape(self._raw) if WEB else self._raw)
+
+
+def add_class(widget, *names):
+    """CSS classes (web only; elsewhere the Pack style carries the look)."""
+    if WEB and names:
+        widget._impl.native.classList.add(*names)
+
+
+def set_class(widget, name: str, choices=("ok", "warn", "err", "info")):
+    if WEB:
+        cl = widget._impl.native.classList
+        cl.remove(*choices)
+        if name:
+            cl.add(name)
+
+
+# --- building blocks ------------------------------------------------------------------------
+
+
+def col(*children, **style):
+    return toga.Box(children=[c for c in children if c is not None], style=Pack(direction="column", **style))
+
+
+def row(*children, **style):
+    return toga.Box(children=[c for c in children if c is not None], style=Pack(direction="row", **style))
+
+
+def card(*children, **style):
+    box = col(*children, **{"margin_bottom": 12, **style})
+    add_class(box, "c-card")
+    return box
+
+
+def title(text):
+    return Text(text, "c-title", style=Pack(font_size=20, font_weight="bold", margin_bottom=4))
+
+
+def h2(text):
+    return Text(text, "c-h2", style=Pack(font_size=14, font_weight="bold", margin_bottom=6))
+
+
+def muted(text, **style):
+    return Text(text, "c-muted", style=Pack(color=MUTED, **style))
+
+
+def mono(text, **style):
+    return Text(text, "c-mono", style=Pack(font_family="monospace", **style))
+
+
+def hint(text):
+    return muted(text, margin_top=3)
+
+
+def field(label, widget, help_text: str | None = None):
+    return col(Text(label, style=Pack(margin_bottom=3, font_weight="bold")), widget,
+               hint(help_text) if help_text else None, margin_bottom=10)
+
+
+def spacer():
+    return toga.Box(style=Pack(flex=1))
+
+
+def button(label, on_press, kind: str = "default", **style):
+    """kind: primary (the screen's main action), danger, quiet, default."""
+    b = toga.Button(label, on_press=on_press, style=Pack(**style))
+    if WEB:
+        n = b._impl.native
+        if kind == "primary":
+            n.setAttribute("variant", "brand")
+            n.setAttribute("appearance", "accent")
+        elif kind == "danger":
+            n.setAttribute("variant", "danger")
+            n.setAttribute("appearance", "outlined")
+        elif kind == "quiet":
+            n.setAttribute("appearance", "plain")
+            n.setAttribute("size", "small")
+    return b
+
+
+def avatar(name: str, big: bool = False):
+    letter = (name.strip()[:1] or "?").upper()
+    a = Text(letter, "c-avatar", *(["big"] if big else []),
+             style=Pack(font_weight="bold", font_size=20 if big else 15, width=56 if big else 40,
+                        text_align="center", margin_right=10))
+    return a
+
+
+def pill(text="", kind=""):
+    p = Text(text, "c-pill", style=Pack(font_weight="bold", color=ACCENTS.get(kind, MUTED)))
+    set_class(p, kind)
+    return p
+
+
+def set_pill(p, text, kind):
+    p.text = text
+    p.style.color = ACCENTS.get(kind, MUTED)
+    set_class(p, kind)
+
+
+def selection(items: list[str], on_change=None):
+    """A Selection showing its first item (a new wa-select shows nothing
+    until it's given a value)."""
+    s = toga.Selection(items=items)
+    s.value = items[0]
+    if WEB:  # read when the element connects (a value set before that can be dropped)
+        s._impl.native.setAttribute("value", "0")
+    s.on_change = on_change
+    return s
+
+
+def text_area(rows: int = 3, **kw):
+    """Multi-line input (a wa-textarea on the web, see `install`)."""
+    return toga.MultilineTextInput(style=Pack(height=24 * rows + 16), **kw)
+
+
+# --- the web backend ------------------------------------------------------------------------
+
+
+def install():
+    """Browser only: add the stylesheet, follow the system's dark mode, and
+    give toga-web the multi-line input it lacks."""
+    if not WEB:
+        return
+    import js  # type: ignore[import-not-found]
+
+    style = js.document.createElement("style")
+    style.textContent = CSS
+    js.document.head.appendChild(style)
+    if js.window.matchMedia("(prefers-color-scheme: dark)").matches:
+        js.document.documentElement.classList.add("wa-dark")
+    _install_textarea()
+
+
+def _install_textarea():
+    from toga.platform import get_factory
+    from toga_web.widgets.textinput import TextInput  # type: ignore[import-not-found]
+
+    class MultilineTextInput(TextInput):
+        def create(self):
+            self.native = self._create_native_widget("wa-textarea")
+            self.native.setAttribute("resize", "auto")
+            self.native.setAttribute("rows", "3")
+
+        def get_placeholder(self):
+            return self.native.placeholder or ""
+
+        def set_readonly(self, value):
+            if value:
+                self.native.setAttribute("readonly", "")
+            else:
+                self.native.removeAttribute("readonly")
+
+        def get_readonly(self):
+            return self.native.hasAttribute("readonly")
+
+        def set_value(self, value):
+            self.native.value = value
+
+        def scroll_to_bottom(self):
+            pass
+
+        def scroll_to_top(self):
+            pass
+
+    factory = get_factory()
+    try:
+        factory.MultilineTextInput  # noqa: B018 -- a newer toga-web may have its own
+    except (NotImplementedError, AttributeError):
+        factory.MultilineTextInput = MultilineTextInput

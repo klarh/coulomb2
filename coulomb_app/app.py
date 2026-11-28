@@ -4,6 +4,13 @@ lays out screens and calls the client by method name, never on the UI
 thread: natively on one worker thread (SQLite connections belong to the
 thread that opened them), in a browser in a Web Worker (`webclient`).
 
+Screens: setup (create or join an identity), unlock (a browser), the
+recovery key, waiting for a grant, and the app itself: a header (who you
+are, whether your posts are published) over five views -- Home (write,
+timeline), People (follow, share yourself), Devices (grant, admin cert),
+Publish (destinations) and You (identities on this device). The look is in
+`theme`.
+
 Local first: posting only commits on this device. A background flusher
 publishes to the identity's destinations, retrying with backoff while
 they're unreachable, and at once when the browser says it's back online."""
@@ -19,42 +26,42 @@ from concurrent.futures import ThreadPoolExecutor
 import toga
 from toga.style import Pack
 
+from . import theme
+from .theme import (
+    M,
+    Text,
+    avatar,
+    button,
+    card,
+    col,
+    field,
+    h2,
+    hint,
+    mono,
+    muted,
+    pill,
+    row,
+    spacer,
+    title,
+)
+
 WEB = sys.platform == "emscripten"
-M = 8  # margin
 FAILED = object()  # run()'s result when the call raised (the message is in the status line)
 BACKOFF = (5, 300)  # seconds: first retry, longest wait
 
+VIEWS = (("home", "Home"), ("people", "People"), ("devices", "Devices"), ("publish", "Publish"), ("you", "You"))
 
-def col(*children, **style):
-    return toga.Box(children=list(children), style=Pack(direction="column", **style))
-
-
-def row(*children, **style):
-    return toga.Box(children=list(children), style=Pack(direction="row", **style))
-
-
-def field(label, widget):
-    return col(toga.Label(label, style=Pack(margin_bottom=2)), widget, margin_bottom=M)
-
-
-def gap(**style):
-    return Pack(margin_top=M, margin_bottom=M, **style)
-
-
-def heading(text):
-    return toga.Label(text, style=Pack(font_size=18, margin_bottom=M))
-
-
-def bold(text):
-    return toga.Label(text, style=Pack(font_weight="bold"))
-
-
-def text_area(height: int = 80, **kw):
-    """Multi-line text; toga-web has no MultilineTextInput yet, so a
-    single-line input there (pasted requests and certs are one line anyway)."""
-    if WEB:
-        return toga.TextInput(**kw)
-    return toga.MultilineTextInput(style=Pack(height=height), **kw)
+# destination forms: (field, label, secret?, hint) per kind, in the order shown
+FORMS = {
+    "GitHub": ("github", [("repo", "Repository", False, "owner/name, e.g. you/site"),
+                          ("branch", "Branch", False, "the branch GitHub Pages serves, e.g. gh-pages"),
+                          ("token", "Token", True, "fine-grained, this repository only, contents: read and write"),
+                          ("api", "API URL", False, "GitHub Enterprise only")]),
+    "S3": ("s3", [("endpoint", "Endpoint URL", False, None), ("bucket", "Bucket", False, None),
+                  ("region", "Region", False, "e.g. us-east-1 (R2: auto)"), ("prefix", "Prefix", False, "optional"),
+                  ("access_key", "Access key", False, None), ("secret_key", "Secret key", True, None)]),
+    "Folder": ("dir", [("path", "Folder", False, "a directory this device can write")]),
+}
 
 
 def ago(ms: int) -> str:
@@ -62,34 +69,55 @@ def ago(ms: int) -> str:
     for unit, n in (("d", 86400), ("h", 3600), ("m", 60)):
         if s >= n:
             return f"{s // n}{unit}"
-    return f"{s}s"
+    return "now" if s < 10 else f"{s}s"
 
 
-# destination forms: (field, label, secret?) per kind, in the order shown
-FORMS = {
-    "GitHub": ("github", [("repo", "Repository (owner/name)", False), ("branch", "Branch", False),
-                          ("token", "Token (contents: read and write)", True),
-                          ("api", "API URL (Enterprise; optional)", False)]),
-    "S3": ("s3", [("endpoint", "Endpoint URL", False), ("bucket", "Bucket", False), ("region", "Region", False),
-                  ("prefix", "Prefix (optional)", False), ("access_key", "Access key", False),
-                  ("secret_key", "Secret key", True)]),
-    "Folder": ("dir", [("path", "Folder", False)]),
-}
+def pill_for(st: dict) -> tuple[str, str]:
+    """(short text, kind) for the header's publish pill."""
+    rows = st.get("destinations") or []
+    if st.get("summary", "").startswith("Waiting for a grant"):
+        return "Waiting", "warn"
+    if not rows:
+        return "Only on this device", "warn"
+    if st["published"]:
+        return "Published", "ok"
+    stuck = [r for r in rows if r["required"] and r["pending"] and r["error_kind"]]
+    if stuck:
+        k = stuck[0]["error_kind"]
+        return {"offline": ("Offline · will retry", "warn"), "conflict": ("Retrying", "warn"),
+                "waiting": ("Waiting for home", "warn"), "auth": ("Token refused", "err"),
+                "missing": ("Not found", "err")}.get(k, ("Publish failed", "err"))
+    return "Publishing…", "warn"
+
+
+def short_id(identity: str) -> str:
+    return identity[:14] + "…" if len(identity) > 16 else identity
+
+
+def readonly(value: str, multiline: bool = False):
+    w = theme.text_area(3, value=value, readonly=True) if multiline else toga.TextInput(value=value, readonly=True)
+    if WEB and not multiline:
+        w._impl.native.setAttribute("readonly", "")
+    return w
 
 
 class CoulombApp(toga.App):
     def startup(self):
-        self.status = toga.Label("", style=Pack(margin=M))
+        theme.install()
+        self.status = Text("", "c-status", style=Pack(margin_top=M))
         self.main_window = toga.MainWindow(title=self.formal_name)
         # one root box whose children are swapped per screen (toga-web appends
         # rather than replaces when window content is reassigned)
-        self.root = col(margin=M)
+        self.root = col(margin=0 if WEB else 12)  # the web gutter is in the stylesheet
+        theme.add_class(self.root, "c-root")
         self.main_window.content = toga.ScrollContainer(content=self.root, horizontal=False)
-        self.root.add(toga.Label("Loading…"))
+        self.root.add(muted("Loading…"))
         self.pid: str | None = None
-        self.screen = ""
         self.ov: dict = {}
-        self.sync_label = toga.Label("")
+        self.screen = ""
+        self.last_status: dict | None = None
+        self.sync_pill = pill()
+        self.sync_detail = muted("")
         self.kick = asyncio.Event()  # wakes the flusher
         self.backoff = BACKOFF[0]
         self._flusher_task = None
@@ -123,16 +151,21 @@ class CoulombApp(toga.App):
             return result
         return await asyncio.get_running_loop().run_in_executor(self.thread, getattr(self.ctl, method), *args)
 
+    def set_status(self, text: str, kind: str = "info"):
+        self.status.text = text
+        theme.set_class(self.status, kind if text else "")
+        self.status.style.color = theme.ACCENTS.get(kind, theme.MUTED)
+
     async def run(self, label: str, method: str, *args):
         """call(), with progress and errors in the status line. Returns the
         result, or FAILED."""
-        self.status.text = label + "…"
+        self.set_status(label + "…")
         try:
             result = await self.call(method, *args)
         except Exception as e:  # noqa: BLE001 -- shown to the user, not raised into the toolkit
-            self.status.text = f"{label} failed: {e}"
+            self.set_status(f"{label} failed: {e}", "err")
             return FAILED
-        self.status.text = ""
+        self.set_status("")
         return result
 
     def show(self, content, screen: str = ""):
@@ -150,16 +183,20 @@ class CoulombApp(toga.App):
         if ov["state"] == "new":
             return self.show_setup()
         self.pid = self.pid if any(i["id"] == self.pid for i in ov["identities"]) else ov["active"]
-        if self._flusher_task is None:
-            self._flusher_task = asyncio.ensure_future(self._flusher())
-        self.kick.set()  # anything left from last time goes out now
-        if self.identity()["state"] == "waiting":
-            self.show_waiting(None)
-        else:
-            self.show_main()
+        await self._ensure_flusher()
+        self.go_identity()
 
     def identity(self) -> dict:
         return next(i for i in self.ov["identities"] if i["id"] == self.pid)
+
+    def go_identity(self):
+        if self.identity()["state"] == "waiting":
+            self.show_waiting(None)
+        else:
+            self.go("home")
+
+    async def reload_overview(self):
+        self.ov = await self.call("overview")
 
     # --- background publishing ----------------------------------------------------------
 
@@ -178,6 +215,11 @@ class CoulombApp(toga.App):
             self.backoff = BACKOFF[0]
         self.kick.set()
 
+    async def _ensure_flusher(self):
+        if self._flusher_task is None:
+            self._flusher_task = asyncio.ensure_future(self._flusher())
+        self.publish_soon(reset=True)
+
     async def _flusher(self):
         delay = None
         while True:
@@ -186,8 +228,7 @@ class CoulombApp(toga.App):
             except TimeoutError:
                 pass
             self.kick.clear()
-            retry = await self.flush_now()
-            if retry:
+            if await self.flush_now():
                 delay, self.backoff = self.backoff, min(BACKOFF[1], self.backoff * 2)
             else:
                 delay, self.backoff = None, BACKOFF[0]
@@ -198,81 +239,112 @@ class CoulombApp(toga.App):
         try:
             out = await self.call("flush")
         except Exception as e:  # noqa: BLE001 -- the flusher must keep running
-            self.sync_label.text = f"Publishing failed: {e}"
+            theme.set_pill(self.sync_pill, "Publish failed", "err")
+            self.sync_detail.text = str(e)
             return True
         if self.pid in out:
             self.show_sync(out[self.pid])
-            if self.screen == "destinations":
+            if self.screen == "publish":
                 asyncio.ensure_future(self.refresh_destinations())
         return any(st["retry"] for st in out.values())
 
     def show_sync(self, st: dict):
-        self.sync_label.text = st["summary"]
+        self.last_status = st
+        theme.set_pill(self.sync_pill, *pill_for(st))
+        self.sync_detail.text = "" if st["published"] else st["summary"]
+
+    # --- the shell ----------------------------------------------------------------------
+
+    def header(self):
+        me = self.identity()
+        self.sync_pill = pill()
+        if self.last_status:
+            theme.set_pill(self.sync_pill, *pill_for(self.last_status))
+        who = col(Text(me["name"] or "Unnamed", style=Pack(font_weight="bold", font_size=15)),
+                  muted(short_id(me["identity"])), flex=1)
+        return row(avatar(me["name"]), who, self.sync_pill, margin_bottom=12, align_items="center")
+
+    def nav(self, current: str):
+        bar = row(*[button(label, lambda w, v=v: self.go(v), "primary" if v == current else "quiet",
+                           flex=1, margin_right=2) for v, label in VIEWS], margin_bottom=12)
+        theme.add_class(bar, "c-nav")
+        return bar
+
+    def go(self, view: str):
+        content = getattr(self, f"view_{view}")()
+        self.show(col(self.header(), self.nav(view), content), view)
 
     # --- unlocking and setup ------------------------------------------------------------
 
     def show_locked(self):
-        self.unlock_in = toga.PasswordInput()
+        self.unlock_in = toga.PasswordInput(on_confirm=self.on_unlock)
         self.show(col(
-            heading("Unlock Coulomb"),
-            field("Passphrase", self.unlock_in),
-            toga.Button("Unlock", on_press=self.on_unlock),
-        ))
+            title("Welcome back"),
+            muted("Your identities on this browser are locked.", margin_bottom=14),
+            card(field("Passphrase", self.unlock_in, "The one you chose when you set up this browser."),
+                 button("Unlock", self.on_unlock, "primary")),
+        ), "locked")
 
     async def on_unlock(self, widget):
         if await self.run("Unlocking", "unlock", self.unlock_in.value) is not FAILED:
             await self.show_current()
 
     def show_setup(self):
-        self.mode = toga.Selection(items=["Create a new identity", "Join my identity from another device"],
-                                   on_change=self._mode_changed)
+        first = not self.ov.get("identities")
+        self.mode = theme.selection(["Create a new identity", "Join my identity from another device"],
+                                    self._mode_changed)
         self.name_in = toga.TextInput(placeholder="Alice")
         self.ident_in = toga.TextInput(placeholder="c1i…")
         self.loc_in = toga.TextInput(placeholder="https://you.github.io/site/")
-        self.dest_mode = toga.Selection(items=["GitHub", "Later (posts stay on this device until then)"],
-                                        on_change=self._dest_mode_changed)
+        self.dest_mode = theme.selection(["GitHub Pages", "Later (posts stay on this device until then)"],
+                                         self._dest_mode_changed)
         self.repo_in = toga.TextInput(placeholder="you/site")
         self.branch_in = toga.TextInput(value="gh-pages")
-        self.token_in = toga.PasswordInput(placeholder="fine-grained token: contents read/write")
+        self.token_in = toga.PasswordInput(placeholder="github_pat_…")
         self.api_in = toga.TextInput(placeholder="empty for github.com")
         self.pass_in = toga.PasswordInput(placeholder="at least 8 characters")
-        self.name_box = field("Your name", self.name_in)
-        self.ident_box = field("Identity (shown by your other device)", self.ident_in)
+        self.name_box = field("Your name", self.name_in, "Shown on your site and to people who follow you.")
+        self.ident_box = field("Your identity", self.ident_in,
+                               "On a device that already posts: You → copy the identity (c1i…).")
         self.who_box = col(self.name_box)
         self.github_box = col(
-            field("GitHub repository it is published from", self.repo_in),
-            field("Branch", self.branch_in),
-            field("GitHub token (kept encrypted on this device)", self.token_in),
-            field("GitHub API URL (Enterprise; optional)", self.api_in),
+            field("Repository", self.repo_in, "owner/name of the repository your site is published from"),
+            field("Branch", self.branch_in, "the branch GitHub Pages serves"),
+            field("Token", self.token_in, "A fine-grained token for this repository only, with "
+                                          "contents: read and write. Kept encrypted on this device."),
+            field("API URL", self.api_in, "GitHub Enterprise only"),
         )
         self.dest_box = col(self.github_box)
         parts = [
-            heading("Welcome to Coulomb" if self.ov.get("state") == "new" else "Add an identity"),
-            field("I want to", self.mode),
-            self.who_box,
-            field("Your site address", self.loc_in),
-            field("Publish to", self.dest_mode),
-            self.dest_box,
+            title("Welcome to Coulomb" if first else "Add an identity"),
+            muted("Your posts live on your own website. This app writes them, renders the pages "
+                  "and publishes them, from any of your devices.", margin_bottom=14),
+            card(h2("You"), field("I want to", self.mode), self.who_box),
+            card(h2("Your site"), field("Site address", self.loc_in,
+                                        "Where people read your posts, e.g. https://you.github.io/site/")),
+            card(h2("Publishing"), field("Publish to", self.dest_mode), self.dest_box),
         ]
         if self.ov.get("needs_passphrase") and WEB:  # a browser has no keystore: one passphrase seals them all
-            parts.append(field("Passphrase (asked on every visit; protects your keys in this browser)",
-                               self.pass_in))
-        parts.append(toga.Button("Continue", on_press=self.on_setup))
-        if self.ov.get("identities"):
-            parts.append(toga.Button("Cancel", on_press=lambda w: self.show_main(), style=gap()))
-        self.show(col(*parts))
+            parts.append(card(h2("This browser"), field(
+                "Passphrase", self.pass_in, "Asked on every visit. It encrypts your keys and tokens in this "
+                                            "browser; it can't be recovered, but your recovery key can.")))
+        parts.append(row(button("Continue", self.on_setup, "primary", flex=1),
+                         None if first else button("Cancel", lambda w: self.go_identity(), margin_left=M)))
+        self.show(col(*parts), "setup")
 
     def _mode_changed(self, widget):
         self.who_box.clear()
-        self.who_box.add(self.name_box if widget.value.startswith("Create") else self.ident_box)
+        self.who_box.add(self.name_box if (widget.value or "Create").startswith("Create") else self.ident_box)
 
     def _dest_mode_changed(self, widget):
         self.dest_box.clear()
-        if widget.value == "GitHub":
+        if (widget.value or "GitHub").startswith("GitHub"):
             self.dest_box.add(self.github_box)
+        else:
+            self.dest_box.add(hint("You can add GitHub, S3 or a folder later under Publish."))
 
     def _destinations(self) -> list[dict]:
-        if self.dest_mode.value != "GitHub":
+        if not (self.dest_mode.value or "GitHub").startswith("GitHub"):
             return []
         d = {"kind": "github", "repo": self.repo_in.value, "branch": self.branch_in.value,
              "token": self.token_in.value, "api": self.api_in.value}
@@ -281,118 +353,75 @@ class CoulombApp(toga.App):
     async def on_setup(self, widget):
         loc = self.loc_in.value.strip()
         passphrase = self.pass_in.value if self.ov.get("needs_passphrase") and WEB else None
-        if self.mode.value.startswith("Create"):
+        if (self.mode.value or "Create").startswith("Create"):
             made = await self.run("Creating", "create", self.name_in.value, loc, self._destinations(), None,
                                   passphrase)
             if made is not FAILED:
-                self.pid = made["id"]
-                self.ov = await self.call("overview")
+                self.pid, self.last_status = made["id"], None
+                await self.reload_overview()
                 self.show_recovery(made["recovery"])
                 await self._ensure_flusher()
         else:
             joined = await self.run("Joining", "join", self.ident_in.value, loc, self._destinations(), "phone",
                                     passphrase)
             if joined is not FAILED:
-                self.pid = joined["id"]
-                self.ov = await self.call("overview")
+                self.pid, self.last_status = joined["id"], None
+                await self.reload_overview()
                 self.show_waiting(joined["request"])
-
-    async def _ensure_flusher(self):
-        if self._flusher_task is None:
-            self._flusher_task = asyncio.ensure_future(self._flusher())
-        self.publish_soon(reset=True)
 
     def show_recovery(self, keys: list[str]):
         self.show(col(
-            heading("Your recovery key"),
-            toga.Label("If every device is lost, this key recovers your identity.\n"
-                       "Write it down and keep it offline. It is not stored on this device."),
-            text_area(80, value=" ".join(keys), readonly=True),
-            toga.Button("I saved it", on_press=lambda w: self.show_main()),
-        ))
+            title("Your recovery key"),
+            card(
+                Text("If every device is lost, this key recovers your identity. Write it down and keep it "
+                     "offline. It is not stored on this device and can't be shown again.",
+                     style=Pack(margin_bottom=10)),
+                readonly(" ".join(keys), multiline=True),
+                button("I've written it down", lambda w: self.go("home"), "primary", margin_top=12),
+            ),
+        ), "recovery")
 
     def show_waiting(self, request: str | None):
-        parts = [heading("Waiting for a grant")]
+        parts = [title("Almost there"),
+                 muted("This device has joined your identity and is waiting for one of your other devices "
+                       "to grant it.", margin_bottom=14)]
         if request:
-            parts += [toga.Label("On a device that already posts, choose “Add a device” and paste:"),
-                      text_area(120, value=request, readonly=True)]
-        parts.append(toga.Button("Check again", on_press=self.on_check))
+            parts.append(card(
+                h2("1. Copy this request"), readonly(request, multiline=True),
+                h2("2. On a device that already posts"),
+                muted("Open Devices → Add a device, paste the request and choose Grant."),
+            ))
+        parts.append(button("Check again", self.on_check, "primary"))
         if len(self.ov.get("identities", ())) > 1:
-            parts.append(self.switcher())
-        self.show(col(*parts))
+            parts.append(col(self.identities_card(), margin_top=16))
+        self.show(col(*parts), "waiting")
 
     async def on_check(self, widget):
         ok = await self.run("Checking", "check_grant", self.pid)
         if ok is True:
-            self.ov = await self.call("overview")
+            await self.reload_overview()
             await self._ensure_flusher()
-            self.show_main()
+            self.go("home")
         elif ok is False:
-            self.status.text = "Not granted yet."
+            self.set_status("Not granted yet. Grant it on your other device, then check again.")
 
-    # --- identities ---------------------------------------------------------------------
+    # --- Home ---------------------------------------------------------------------------
 
-    def switcher(self):
-        ids = self.ov.get("identities", [])
-        labels = [f"{i['name'] or 'unnamed'} · {i['identity'][:12]}…" for i in ids]
-        self._switch_ids = dict(zip(labels, (i["id"] for i in ids)))
-        sel = toga.Selection(items=labels, style=Pack(flex=1))
-        current = next((lbl for lbl, pid in self._switch_ids.items() if pid == self.pid), None)
-        if current:
-            sel.value = current
-        sel.on_change = self.on_switch
-        return row(sel, toga.Button("Add identity", on_press=lambda w: self.show_setup(),
-                                    style=Pack(margin_left=M)), margin_bottom=M)
-
-    async def on_switch(self, widget):
-        pid = self._switch_ids.get(widget.value)
-        if pid and pid != self.pid:
-            self.pid = pid
-            await self.call("use", pid)
-            if self.identity()["state"] == "waiting":
-                self.show_waiting(None)
-            else:
-                self.show_main()
-
-    # --- main ---------------------------------------------------------------------------
-
-    def show_main(self):
-        self.compose = text_area(90, placeholder="What's happening?")
+    def view_home(self):
+        self.compose = theme.text_area(3, placeholder="What's happening?")
+        self.post_btn = button("Post", self.on_post, "primary")
+        self.sync_detail = muted("" if not self.last_status or self.last_status["published"]
+                                 else self.last_status["summary"], flex=1, margin_right=M)
         self.timeline_box = col()
-        self.warning = toga.Label("")
-        self.sync_label = toga.Label("", style=Pack(margin_bottom=M))
-        self.follow_id = toga.TextInput(placeholder="c1i…")
-        self.follow_url = toga.TextInput(placeholder="https://them.example/")
-        self.grant_in = text_area(60, placeholder="request from the new device")
-        self.grant_admin = toga.Switch("Let it add devices too (admin)")
-        self.grant_out = text_area(60, readonly=True)
-        self.cert_in = toga.TextInput(placeholder="admin cert from the first device")
-        self.show(col(
-            self.switcher(),
-            self.warning,
-            row(self.sync_label, toga.Button("Publishing…", on_press=lambda w: self.show_destinations(),
-                                             style=Pack(margin_left=M))),
-            self.compose,
-            row(toga.Button("Post", on_press=self.on_post, style=Pack(flex=1)),
-                toga.Button("Refresh", on_press=self.on_sync, style=Pack(flex=1, margin_left=M)),
-                margin_top=M, margin_bottom=M),
+        asyncio.ensure_future(self._home_loaded())
+        return col(
+            card(self.compose, row(self.sync_detail, self.post_btn, margin_top=M, align_items="center")),
+            row(h2("Timeline"), spacer(), button("Refresh", self.on_sync, "quiet"), align_items="center",
+                margin_top=4, margin_bottom=4),
             self.timeline_box,
-            toga.Divider(style=gap()),
-            bold("Follow"),
-            self.follow_id, self.follow_url,
-            toga.Button("Follow", on_press=self.on_follow, style=gap()),
-            bold("Add a device"),
-            self.grant_in, self.grant_admin,
-            toga.Button("Grant", on_press=self.on_grant, style=gap()), self.grant_out,
-            bold("Admin cert for this device"),
-            self.cert_in, toga.Button("Install", on_press=self.on_install, style=gap()),
-        ), "main")
-        asyncio.ensure_future(self._main_loaded())
+        )
 
-    async def _main_loaded(self):
-        sec = self.ov.get("security") or {}
-        if sec and not sec.get("secure"):
-            self.warning.text = "No keystore on this device: keys and tokens are kept in a file here."
+    async def _home_loaded(self):
         st = await self.run("Loading", "status", self.pid)
         if st is not FAILED:
             self.show_sync(st)
@@ -401,12 +430,17 @@ class CoulombApp(toga.App):
     async def refresh_timeline(self):
         posts = await self.run("Loading", "timeline", self.pid, 50)
         self.timeline_box.clear()
-        for p in () if posts is FAILED else posts:
-            self.timeline_box.add(col(
-                bold(f"{p.author} · {ago(p.when)}"),
-                toga.Label(p.text),
-                margin_bottom=M,
+        posts = [] if posts is FAILED else posts
+        for p in posts:
+            self.timeline_box.add(card(
+                row(Text(p.author, style=Pack(font_weight="bold")), muted(f"· {ago(p.when)}", margin_left=5),
+                    margin_bottom=4),
+                Text(p.text, "c-post-text"),
+                margin_bottom=8,
             ))
+        if not posts:
+            self.timeline_box.add(muted("No posts yet. Write your first one above, or follow someone "
+                                        "under People.", margin_top=M))
 
     async def on_post(self, widget):
         text = self.compose.value
@@ -415,7 +449,7 @@ class CoulombApp(toga.App):
         widget.enabled = False
         if await self.run("Posting", "post", self.pid, text) is not FAILED:
             self.compose.value = ""
-            self.sync_label.text = "Saved on this device; publishing…"
+            theme.set_pill(self.sync_pill, "Publishing…", "warn")
             self.publish_soon(reset=True)
             await self.refresh_timeline()
         widget.enabled = True
@@ -424,77 +458,168 @@ class CoulombApp(toga.App):
         if await self.run("Refreshing", "sync", self.pid) is not FAILED:
             await self.refresh_timeline()
 
+    # --- People -------------------------------------------------------------------------
+
+    def view_people(self):
+        self.follow_id = toga.TextInput(placeholder="c1i…")
+        self.follow_url = toga.TextInput(placeholder="https://them.example/")
+        self.following_box = col()
+        self.share_box = col()
+        asyncio.ensure_future(self._people_loaded())
+        return col(
+            card(h2("Follow someone"),
+                 muted("Ask them for their identity and site address (they're under You in their app).",
+                       margin_bottom=10),
+                 field("Identity", self.follow_id), field("Site address", self.follow_url),
+                 button("Follow", self.on_follow, "primary")),
+            card(h2("Following"), self.following_box),
+            card(h2("Share yourself"), self.share_box),
+        )
+
+    async def _people_loaded(self):
+        fs = await self.run("Loading", "following", self.pid)
+        self.following_box.clear()
+        for f in [] if fs is FAILED else fs:
+            self.following_box.add(row(avatar(f["name"] or "?"), col(
+                Text(f["name"] or "Unknown", style=Pack(font_weight="bold")),
+                muted(f"{short_id(f['identity'])} · {f['location']}"), flex=1), margin_bottom=M,
+                align_items="center"))
+        if fs is FAILED or not fs:
+            self.following_box.add(muted("Nobody yet."))
+        await self._share_card(self.share_box)
+
+    async def _share_card(self, box):
+        who = await self.run("Loading", "whoami", self.pid)
+        if who is FAILED:
+            return
+        box.clear()
+        box.add(muted("Give people these two to follow you.", margin_bottom=8),
+                field("Identity", readonly(who["identity"])), field("Site address", readonly(who["location"])))
+
     async def on_follow(self, widget):
         if await self.run("Following", "follow", self.pid, self.follow_id.value, self.follow_url.value) is not FAILED:
-            await self.on_sync(widget)
+            self.follow_id.value = self.follow_url.value = ""
+            await self.run("Fetching their posts", "sync", self.pid)
+            await self._people_loaded()
+
+    # --- Devices ------------------------------------------------------------------------
+
+    def view_devices(self):
+        self.grant_in = theme.text_area(3, placeholder="request from the new device")
+        self.grant_admin = toga.Switch("Let it add devices too (admin)")
+        self.grant_out = col()
+        self.cert_in = toga.TextInput(placeholder="admin certificate")
+        self.device_box = col()
+        asyncio.ensure_future(self._devices_loaded())
+        return col(
+            card(h2("Add a device"),
+                 muted("1. On the new device, choose “Join my identity from another device”.\n"
+                       "2. Paste the request it shows here and choose Grant.\n"
+                       "3. Back on the new device, choose Check again.", margin_bottom=10),
+                 self.grant_in, row(self.grant_admin, margin_top=M, margin_bottom=M),
+                 button("Grant", self.on_grant, "primary"), self.grant_out),
+            card(h2("Admin certificate"),
+                 muted("If another device granted this one as an admin, paste the certificate it showed.",
+                       margin_bottom=10),
+                 self.cert_in, button("Install", self.on_install, margin_top=M)),
+            card(h2("This device"), self.device_box),
+        )
+
+    async def _devices_loaded(self):
+        who = await self.run("Loading", "whoami", self.pid)
+        if who is FAILED:
+            return
+        self.device_box.clear()
+        roles = ["writer"] + (["publisher"] if who["publisher"] else []) + (["admin"] if who["admin"] else [])
+        self.device_box.add(muted("Can: " + ", ".join(roles), margin_bottom=4), mono(who["device"]))
 
     async def on_grant(self, widget):
         cert = await self.run("Granting", "grant", self.pid, self.grant_in.value, self.grant_admin.value)
         if cert is not FAILED:
-            self.grant_out.value = ("Granted. Admin cert for the new device:\n" + cert) if cert else "Granted."
+            self.grant_in.value = ""
+            self.grant_out.clear()
+            self.grant_out.add(Text("Granted. It's published with your next sync; then choose Check again on "
+                                    "the new device.", style=Pack(margin_top=10)))
+            if cert:
+                self.grant_out.add(muted("Admin certificate for the new device (Devices → Admin certificate):",
+                                         margin_top=8), readonly(cert, multiline=True))
             self.publish_soon(reset=True)
 
     async def on_install(self, widget):
         if await self.run("Installing", "install_admin", self.pid, self.cert_in.value) is not FAILED:
-            self.status.text = "This device can now add devices."
+            self.cert_in.value = ""
+            self.set_status("This device can now add devices.", "ok")
+            await self._devices_loaded()
 
-    # --- destinations -------------------------------------------------------------------
+    # --- Publish ------------------------------------------------------------------------
 
-    def show_destinations(self):
+    def view_publish(self):
         self.dest_list = col()
+        self.dest_summary = muted("")
         kinds = [k for k in FORMS if not (WEB and FORMS[k][0] == "dir")]
-        self.add_kind = toga.Selection(items=kinds, on_change=self._kind_changed)
+        self.add_kind = theme.selection(kinds, self._kind_changed)
         self.add_fields = col()
-        self.add_required = toga.Switch("Required (a change counts as published only once it's here)", value=True)
-        self.show(col(
-            heading("Publishing"),
-            toga.Label("Posts are saved on this device first, then published to every destination.\n"
-                       "The home serves your site address; mirrors get a copy once the home has it."),
-            self.dest_list,
-            toga.Button("Publish now", on_press=lambda w: self.publish_soon(reset=True), style=gap()),
-            toga.Divider(style=gap()),
-            bold("Add a destination"),
-            field("Kind", self.add_kind),
-            self.add_fields,
-            self.add_required,
-            toga.Button("Add", on_press=self.on_add_destination, style=gap()),
-            toga.Button("Back", on_press=lambda w: self.show_main()),
-        ), "destinations")
+        self.add_required = toga.Switch("Required", value=True)
         self._kind_changed(self.add_kind)
         asyncio.ensure_future(self.refresh_destinations())
+        return col(
+            card(h2("Where your posts go"),
+                 muted("Posts are saved on this device first, then published. The home serves your site "
+                       "address; mirrors get a copy once the home has it.", margin_bottom=10),
+                 self.dest_list, self.dest_summary,
+                 button("Publish now", lambda w: self.publish_soon(reset=True), margin_top=M)),
+            card(h2("Add a destination"), field("Kind", self.add_kind), self.add_fields,
+                 self.add_required,
+                 hint("Required: a post counts as published only once it's here too. Optional mirrors are "
+                      "best effort."),
+                 button("Add", self.on_add_destination, "primary", margin_top=10)),
+        )
+
+    def _kind(self) -> str:
+        # a new wa-select has no value until the component upgrades: the first item is shown
+        return self.add_kind.value or next(iter(FORMS))
 
     def _kind_changed(self, widget):
         self.add_fields.clear()
         self.add_inputs = {}
-        for name, label, secret in FORMS[widget.value][1]:
-            w = toga.PasswordInput() if secret else toga.TextInput()
+        for name, label, secret, help_text in FORMS[self._kind()][1]:
+            w = toga.PasswordInput() if secret else toga.TextInput(value="gh-pages" if name == "branch" else "")
             self.add_inputs[name] = w
-            self.add_fields.add(field(label, w))
+            self.add_fields.add(field(label, w, help_text))
 
     async def refresh_destinations(self):
         st = await self.run("Loading", "status", self.pid)
-        if st is FAILED:
+        if st is FAILED or self.screen != "publish":
             return
         self.dest_list.clear()
         for d in st["destinations"]:
-            role = "home" if d["home"] else ("required mirror" if d["required"] else "optional mirror")
+            role = "Home" if d["home"] else ("Required mirror" if d["required"] else "Optional mirror")
             if not d["pending"]:
-                state = "up to date"
+                state, kind = "Up to date", "ok"
             elif d["error"]:
-                state = f"not yet: {d['error']}"
+                state = "Offline" if d["error_kind"] == "offline" else "Failed"
+                kind = "warn" if d["error_kind"] in ("offline", "waiting", "conflict") else "err"
             else:
-                state = "pending" if d["backlog"] is None else f"{d['backlog']} changes pending"
+                state, kind = "Pending", "warn"
             buttons = []
             if not d["home"]:
-                buttons += [toga.Button("Make home", on_press=self._dest_action(d["id"], {"home": True})),
-                            toga.Button("Make optional" if d["required"] else "Make required",
-                                        on_press=self._dest_action(d["id"], {"required": not d["required"]}),
-                                        style=Pack(margin_left=M))]
-            buttons.append(toga.Button("Remove", on_press=self._dest_remove(d["id"]), style=Pack(margin_left=M)))
-            self.dest_list.add(col(bold(f"{d['label']} ({role})"), toga.Label(state), row(*buttons),
-                                   margin_bottom=M))
+                buttons += [button("Make home", self._dest_action(d["id"], {"home": True}), "quiet"),
+                            button("Make optional" if d["required"] else "Make required",
+                                   self._dest_action(d["id"], {"required": not d["required"]}), "quiet")]
+            buttons.append(button("Remove", self._dest_remove(d["id"]), "quiet"))
+            since = ago(d["last_ok"]) if d.get("last_ok") else None
+            when = "" if since is None else ("published just now" if since == "now" else f"published {since} ago")
+            detail = d["error"] if d["pending"] and d["error"] else when
+            self.dest_list.add(col(
+                row(col(Text(d["label"], style=Pack(font_weight="bold")), muted(role), flex=1),
+                    pill(state, kind), align_items="center"),
+                muted(detail) if detail else None,
+                row(*buttons, margin_top=4),
+                margin_bottom=12,
+            ))
         if not st["destinations"]:
-            self.dest_list.add(toga.Label("No destination yet: posts stay on this device."))
+            self.dest_list.add(muted("No destination yet: posts stay on this device.", margin_bottom=M))
+        self.dest_summary.text = "" if st["published"] else st["summary"]
         self.show_sync(st)
 
     def _dest_action(self, dest_id, changes):
@@ -511,12 +636,75 @@ class CoulombApp(toga.App):
         return act
 
     async def on_add_destination(self, widget):
-        cfg = {"kind": FORMS[self.add_kind.value][0], "required": self.add_required.value,
+        cfg = {"kind": FORMS[self._kind()][0], "required": self.add_required.value,
                **{k: w.value.strip() for k, w in self.add_inputs.items()}}
         if await self.run("Adding", "add_destination", self.pid, cfg) is not FAILED:
             self._kind_changed(self.add_kind)
             self.publish_soon(reset=True)
             await self.refresh_destinations()
+
+    # --- You ----------------------------------------------------------------------------
+
+    def view_you(self):
+        me = self.identity()
+        self.share_you = col()
+        self.remove_box = col()
+        self._remove_prompt()
+        sec = self.ov.get("security") or {}
+        store = {"android-keystore": "the Android Keystore", "ios-keychain": "the iOS Keychain",
+                 "keyring": "the system keyring", "passphrase": "your passphrase",
+                 "file": "a file on this device (no keystore found)"}.get(sec.get("store"), sec.get("store", ""))
+        asyncio.ensure_future(self._share_card(self.share_you))
+        return col(
+            card(row(avatar(me["name"], big=True),
+                     col(Text(me["name"] or "Unnamed", "c-h2", style=Pack(font_weight="bold", font_size=16)),
+                         muted(f"Keys and tokens protected by {store}."), flex=1),
+                     align_items="center", margin_bottom=10),
+                 self.share_you),
+            self.identities_card(),
+            card(h2("Remove from this device"), self.remove_box),
+        )
+
+    def identities_card(self):
+        others = [i for i in self.ov.get("identities", []) if i["id"] != self.pid]
+        rows = [row(avatar(i["name"]),
+                    col(Text(i["name"] or "Unnamed", style=Pack(font_weight="bold")),
+                        muted(short_id(i["identity"]) + (" · waiting for a grant" if i["state"] == "waiting"
+                                                         else "")), flex=1),
+                    button("Switch", self._switch(i["id"])), align_items="center", margin_bottom=M)
+                for i in others]
+        return card(h2("Identities on this device"),
+                    *(rows or [muted("Just this one. You can keep several, e.g. a personal and a work "
+                                     "identity, each with its own site.", margin_bottom=M)]),
+                    button("Add an identity", lambda w: self.show_setup(), margin_top=4))
+
+    def _switch(self, pid):
+        async def act(widget):
+            self.pid, self.last_status = pid, None
+            await self.call("use", pid)
+            self.go_identity()
+            self.publish_soon()
+        return act
+
+    def _remove_prompt(self):
+        self.remove_box.clear()
+        self.remove_box.add(
+            muted("Deletes this identity's keys and posts from this device only. Your site and your other "
+                  "devices keep everything.", margin_bottom=10),
+            button("Remove…", lambda w: self._remove_confirm(), "danger"))
+
+    def _remove_confirm(self):
+        self.remove_box.clear()
+        self.remove_box.add(
+            Text("Really remove it? To get it back here you'll need another device or your recovery key. "
+                 "Changes not yet published are lost.", style=Pack(margin_bottom=10)),
+            row(button("Remove from this device", self.on_remove, "danger"),
+                button("Cancel", lambda w: self._remove_prompt(), margin_left=M)))
+
+    async def on_remove(self, widget):
+        if await self.run("Removing", "remove_identity", self.pid) is not FAILED:
+            self.pid, self.last_status = None, None
+            await self.show_current()
 
 
 def main():

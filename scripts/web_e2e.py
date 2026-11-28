@@ -84,8 +84,13 @@ def main():
             until(lambda: "index.html" in json.load(urllib.request.urlopen(f"{FAKE}/files")), "first publish")
             print(f"created + first publish (in the background): {time.time() - t0:.1f}s; files on GitHub:",
                   len(json.load(urllib.request.urlopen(f"{FAKE}/files"))))
-            page.get_by_text("I saved it").click()
-            page.locator("wa-input input").first.fill("hello from the browser #wasm")
+            page.get_by_text("I've written it down").click()
+            # text is shown literally: nothing a post (yours or anyone's) contains runs in this page
+            page.locator("wa-textarea textarea").first.fill('<img src=x onerror="window.__pwned=1"> not <b>bold</b>')
+            page.get_by_text("Post", exact=True).click()
+            page.get_by_text('<img src=x onerror="window.__pwned=1"> not <b>bold</b>').wait_for(timeout=30_000)
+            assert page.evaluate("() => window.__pwned") is None
+            page.locator("wa-textarea textarea").first.fill("hello from the browser #wasm")
             page.evaluate("""() => { window.__gap = 0; let last = performance.now();
                 window.__timer = setInterval(() => { const n = performance.now();
                     window.__gap = Math.max(window.__gap, n - last); last = n; }, 10); }""")
@@ -102,7 +107,7 @@ def main():
 
             # offline: the post is saved and shown at once, and published when the network is back
             page.context.set_offline(True)
-            page.locator("wa-input input").first.fill("written offline")
+            page.locator("wa-textarea textarea").first.fill("written offline")
             page.get_by_text("Post", exact=True).click()
             page.get_by_text("written offline").wait_for(timeout=30_000)
             page.get_by_text("(offline)", exact=False).wait_for(timeout=30_000)
@@ -128,7 +133,7 @@ def main():
             print("IndexedDB entries:", secrets_on_disk[1], "; plaintext token found:", secrets_on_disk[0])
             assert secrets_on_disk[1] > 0 and not secrets_on_disk[0]
             page.reload()
-            page.get_by_text("Unlock Coulomb").wait_for(timeout=120_000)
+            page.get_by_text("Welcome back").wait_for(timeout=120_000)
             page.locator("wa-input input").first.fill("wrong horse")
             page.get_by_text("Unlock", exact=True).click()
             page.get_by_text("Unlocking failed: wrong passphrase").wait_for(timeout=60_000)

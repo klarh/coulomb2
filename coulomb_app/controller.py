@@ -42,9 +42,9 @@ from .secrets import PassphraseMaster, platform_master
 WEB = sys.platform == "emscripten"
 
 CLIENT_METHODS = {"overview", "security", "unlock", "create", "join", "remove_identity", "use", "flush"}
-PROFILE_METHODS = {"whoami", "check_grant", "grant", "install_admin", "post", "follow", "sync", "timeline",
+PROFILE_METHODS = {"whoami", "check_grant", "grant", "install_admin", "post", "follow", "following", "sync", "timeline",
                    "status", "destinations", "add_destination", "update_destination", "remove_destination"}
-READ_ONLY = {"overview", "security", "whoami", "timeline", "status", "destinations"}
+READ_ONLY = {"overview", "security", "whoami", "timeline", "status", "destinations", "following"}
 
 
 class Locked(RuntimeError):

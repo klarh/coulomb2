@@ -421,6 +421,13 @@ class Profile:
     def follow(self, identity: str, location: str):
         self.app.follow(parse_identity(identity.strip()), location.strip())
 
+    def following(self) -> list[dict]:
+        """Accounts this identity follows: [{"identity", "name", "location"}]."""
+        app = self.app
+        out = [{"identity": identity_text(iid), "name": app.name(iid) or "", "location": (locs or [""])[0]}
+               for iid, locs in app.following().items()]
+        return sorted(out, key=lambda f: (f["name"].lower(), f["identity"]))
+
     def sync(self) -> int:
         """Fetch followed accounts; returns how many new entries arrived."""
         reps = self.app.sync()

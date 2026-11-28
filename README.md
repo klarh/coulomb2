@@ -141,6 +141,16 @@ through the GitHub API (`GitHubTarget`), so no `git` binary is needed, and the A
 sends CORS headers. Nothing native is required: without PyNaCl, signing uses
 `cryptography` or pure Python.
 
+**The UI.** A header shows who you are and whether your posts are published. Below it
+are five views: Home (write, timeline), People (follow, share yourself), Devices (grant,
+admin cert), Publish (destinations) and You (identities on this device). The look lives
+in `coulomb_app/theme.py`. Layout and accents come from Pack styles, which every backend
+honors. In a browser, an injected stylesheet adds cards, status pills, wrapping text and
+dark mode, and WebAwesome button variants are used. toga-web lacks a multi-line input,
+so `theme.py` supplies a `wa-textarea` backend. Every label goes through `theme.Text`,
+which escapes HTML. toga-web's `Label` sets `innerHTML`, so without the escaping, a post
+from someone you follow could run script in the page.
+
 **Local first.** **Post** commits on the device and returns at once. In a browser
 that means IndexedDB, so the post is in the timeline even offline. A background
 flusher then publishes it: it renders the pages the post affects and pushes them.

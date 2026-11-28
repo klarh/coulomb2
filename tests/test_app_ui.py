@@ -1,6 +1,7 @@
 """Smoke test of the Toga UI on Toga's dummy backend: set up an identity,
-post (saved locally, then published by the flusher), manage destinations,
-add a second identity and switch (the client is tested separately)."""
+post (saved locally, then published by the flusher), visit every view,
+manage destinations, add a second identity, switch, and remove one (the
+client is tested separately)."""
 
 import pytest
 
@@ -8,7 +9,17 @@ toga = pytest.importorskip("toga")
 pytest.importorskip("toga_dummy")
 
 
-def test_create_post_destinations_identities(tmp_path, monkeypatch):
+def texts(widget):
+    """Every label's text under a widget."""
+    out = []
+    for c in getattr(widget, "children", ()):
+        if isinstance(c, toga.Label):
+            out.append(c.text)
+        out += texts(c)
+    return out
+
+
+def test_app_flow(tmp_path, monkeypatch):
     from coulomb_app import app as appmod
     from coulomb_app.controller import Client
     from tests.fake_github import FakeGitHub
@@ -23,32 +34,42 @@ def test_create_post_destinations_identities(tmp_path, monkeypatch):
     loop = app.loop
     run = loop.run_until_complete
     run(app.show_current())  # startup schedules it; run it to completion here
-    assert hasattr(app, "name_in")  # the setup screen
+    assert app.screen == "setup"
     app.name_in.value = "Alice"
     app.loc_in.value = "https://alice.github.io/site/"
     app.repo_in.value = gh.repo
     app.token_in.value = "t0ken"
     run(app.on_setup(None))
     assert app.status.text == "", app.status.text
+    assert app.screen == "recovery"
     run(app.flush_now())
     assert "index.html" in gh.files()
 
-    app.show_main()
-    run(app._main_loaded())
-    assert app.sync_label.text == "Published"
-    app.compose.value = "hello from the app"
+    app.go("home")
+    run(app._home_loaded())
+    assert app.sync_pill.text == "Published"
+    assert "No posts yet" in " ".join(texts(app.timeline_box))
+    app.compose.value = "hello from the app <b>not bold</b>"
     run(app.on_post(toga.Button("x")))
     assert app.status.text == "" and app.compose.value == ""
-    labels = [w.text for box in app.timeline_box.children for w in box.children]
-    assert "hello from the app" in labels  # in the timeline before it's published
+    assert app.sync_pill.text == "Publishing…"
+    assert "hello from the app <b>not bold</b>" in texts(app.timeline_box)  # before it's published
     run(app.flush_now())
-    assert "hello from the app" in gh.files()["index.html"].decode() and app.sync_label.text == "Published"
+    assert "hello from the app" in gh.files()["index.html"].decode() and app.sync_pill.text == "Published"
 
     app.compose.value = "   "
     run(app.on_post(toga.Button("x")))  # ignored
 
+    # every view renders
+    for view in ("people", "devices", "publish", "you"):
+        app.go(view)
+        assert app.screen == view
+    app.go("people")
+    run(app._people_loaded())
+    assert "Nobody yet." in texts(app.following_box)
+
     # destinations: add a folder mirror; it's published to on the next flush
-    app.show_destinations()
+    app.go("publish")
     app.add_kind.value = "Folder"
     app._kind_changed(app.add_kind)
     app.add_inputs["path"].value = str(tmp_path / "mirror")
@@ -57,10 +78,10 @@ def test_create_post_destinations_identities(tmp_path, monkeypatch):
     run(app.flush_now())
     assert "hello from the app" in (tmp_path / "mirror" / "index.html").read_text()
     run(app.refresh_destinations())
-    states = [w.text for box in app.dest_list.children for w in box.children if isinstance(w, toga.Label)]
-    assert states.count("up to date") == 2
+    assert texts(app.dest_list).count("Up to date") == 2
 
-    # a second identity with no destination yet; switch between them
+    # a second identity with no destination yet
+    app.go("you")
     app.show_setup()
     app.name_in.value = "Bob"
     app.loc_in.value = "https://bob.example/"
@@ -68,16 +89,25 @@ def test_create_post_destinations_identities(tmp_path, monkeypatch):
     run(app.on_setup(None))
     bob = app.pid
     assert app.status.text == "" and len(app.ov["identities"]) == 2
-    app.show_main()
-    run(app._main_loaded())
-    assert app.sync_label.text.startswith("Saved on this device only")
-    sw = app._switch_ids
-    alice = next(pid for pid in sw.values() if pid != bob)
-    app.pid = alice
-    app.show_main()
+    app.go("home")
+    run(app._home_loaded())
+    assert app.sync_pill.text == "Only on this device"
+
+    # switch back to Alice from You
+    app.go("you")
+    alice = next(i["id"] for i in app.ov["identities"] if i["id"] != bob)
+    run(app._switch(alice)(None))
+    assert app.pid == alice and app.screen == "home"
     run(app.refresh_timeline())
-    labels = [w.text for box in app.timeline_box.children for w in box.children]
-    assert "hello from the app" in labels
+    assert "hello from the app <b>not bold</b>" in texts(app.timeline_box)
+
+    # remove Bob: a second step confirms
+    run(app._switch(bob)(None))
+    app.go("you")
+    app._remove_confirm()
+    assert any("Really remove" in t for t in texts(app.remove_box))
+    run(app.on_remove(None))
+    assert [i["id"] for i in app.ov["identities"]] == [alice] and app.pid == alice
 
     # errors go to the status line, not into the toolkit
     assert run(app.run("Joining", "join", "not an id", "https://x/", [])) is appmod.FAILED
