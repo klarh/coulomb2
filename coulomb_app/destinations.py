@@ -5,15 +5,20 @@ becomes a `coulomb.transport` target.
 A destination is a dict kept in the identity's `profile.json`:
 
     {"id": "d…", "kind": "github", "repo": "you/site", "branch": "gh-pages",
-     "home": true, "required": true}
+     "location": "https://you.github.io/site/", "home": true, "required": true}
 
 Its secret fields (a token, an S3 secret key) never go there; they are
 sealed in the identity's `secrets.sealed`, keyed by the destination id.
 
+`location` is the site address this destination serves (optional): one of
+the identity's canonical locations, an address being retired (it keeps
+getting updates, so old links still find the identity and learn its new
+addresses), or none (a plain copy, e.g. a backup).
+
 Roles:
-  home      exactly one per identity (if it has any destination): the host
-            that serves the identity's site address. Publish rounds run
-            against it (pull other devices, merge, build, compare-and-swap
+  home      exactly one per identity (if it has any destination): a host
+            that serves one of the identity's site addresses (the canonical
+            locations). Publish rounds run against it (pull other devices, merge, build, compare-and-swap
             the head, confirm: design C.D). Always required.
   mirror    every other destination: receives what this device published
             once the home round is confirmed (never an unconfirmed head).
@@ -27,6 +32,7 @@ import os
 import sys
 from dataclasses import dataclass
 
+from coulomb.identity import valid_location
 from coulomb.ids import b32
 from coulomb.transport import DirTarget, GitHubTarget, S3Target
 
@@ -75,6 +81,12 @@ def normalize(cfg: dict) -> dict:
             v = v.strip()
         if v:
             out[f] = v
+    loc = (cfg.get("location") or "").strip()
+    if loc:
+        loc = loc if loc.endswith("/") else loc + "/"
+        if not valid_location(loc):
+            raise DestinationError(f"{loc} isn't a usable site address (https://…/)")
+        out["location"] = loc
     missing = [f for f in kind.required if not out.get(f)]
     if missing:
         raise DestinationError(f"{kind.title}: missing {', '.join(missing)}")

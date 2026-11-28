@@ -73,12 +73,20 @@ def test_app_flow(tmp_path, monkeypatch):
     app.add_kind.value = "Folder"
     app._kind_changed(app.add_kind)
     app.add_inputs["path"].value = str(tmp_path / "mirror")
+    app.add_serves.value = "https://alice.example/"  # it serves a second site address
     run(app.on_add_destination(None))
     assert app.status.text == "", app.status.text
     run(app.flush_now())
     assert "hello from the app" in (tmp_path / "mirror" / "index.html").read_text()
     run(app.refresh_destinations())
     assert texts(app.dest_list).count("Up to date") == 2
+    assert {"https://alice.github.io/site/", "https://alice.example/"} <= set(texts(app.loc_list))
+    run(app._loc_action("set_primary_location", "https://alice.example/")(None))
+    assert app.status.text == "", app.status.text
+    assert texts(app.loc_list)[0] == "https://alice.example/"
+    app.go("people")
+    run(app._people_loaded())
+    assert "Site addresses (any of them works)" in texts(app.share_box)
 
     # a second identity with no destination yet
     app.go("you")

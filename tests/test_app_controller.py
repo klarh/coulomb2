@@ -257,3 +257,97 @@ def _github_reader(gh):
             return None
 
     return F()
+
+
+def test_site_addresses_evolve(tmp_path):
+    """Alice starts on GitHub Pages, adds her own domain, makes it primary
+    and the home, retires the old address, then stops updating it. A
+    follower from before the move, and a newcomer who only has the old link,
+    both keep finding her."""
+    gh, _net, lap = setup(tmp_path)
+    new = "https://alice.example/"
+    mirror = tmp_path / "alice.example"
+
+    class Web:  # what readers see: the Pages site and the new domain
+        def __init__(self):
+            self.log = []
+
+        def get(self, url, mutable=False):
+            if url.startswith(LOC):
+                return gh.files().get(url[len(LOC):])
+            if url.startswith(new):
+                p = mirror / url[len(new):]
+                return p.read_bytes() if p.is_file() else None
+            return None
+
+    a = lap.create("Alice", LOC, [github(gh)])["id"]
+    lap.post(a, "from the old address")
+    lap.flush()
+    assert [x["url"] for x in lap.locations(a)] == [LOC]
+    assert lap.locations(a)[0]["destinations"][0]["home"]
+
+    bob = Client(tmp_path / "bob", Web(), Net(FakeGitHub(repo="bob/site")))
+    b = bob.create("Bob", "https://bob.example/", [])["id"]
+    bob.follow(b, lap.whoami(a)["identity"], LOC)
+    bob.sync(b)
+    assert "from the old address" in {x.text for x in bob.timeline(b)}
+
+    # 1. her own domain: a destination serving it, listed as a site address
+    m = lap.add_destination(a, {"kind": "dir", "path": str(mirror), "location": new, "list": True})
+    assert [x["url"] for x in lap.locations(a)] == [LOC, new]
+    assert lap.flush(a)[a]["published"]
+    assert (mirror / "coulomb/identity.cbor").exists() and "from the old address" in (mirror / "index.html").read_text()
+    with pytest.raises(DestinationError):  # the home must serve a listed address
+        lap.add_destination(a, {"kind": "dir", "path": str(tmp_path / "x"), "location": "https://x.example/",
+                                "home": True})
+
+    # 2. the new domain becomes primary and the home; the old address is retired
+    lap.set_primary_location(a, new)
+    with pytest.raises(DestinationError):  # still the home's address
+        lap.remove_location(a, LOC)
+    lap.update_destination(a, m, {"home": True})
+    lap.remove_location(a, LOC)
+    with pytest.raises(ValueError):
+        lap.remove_location(a, new)  # never none
+    locs = lap.locations(a)
+    assert [(x["url"], x["canonical"]) for x in locs] == [(new, True), (LOC, False)]
+    assert lap.whoami(a)["locations"] == [new]
+    lap.post(a, "from the new domain")
+    assert lap.flush(a)[a]["published"]
+    assert "from the new domain" in gh.files()["index.html"].decode()  # retired, still updated
+
+    # 3. stop updating the old address: it goes stale
+    old = next(d["id"] for d in lap.destinations(a) if not d["home"])
+    lap.remove_destination(a, old)
+    lap.post(a, "only on the new domain")
+    assert lap.flush(a)[a]["published"]
+    assert "only on the new domain" not in gh.files()["index.html"].decode()
+    assert "only on the new domain" in (mirror / "index.html").read_text()
+
+    # the follower from before the move: they learned the new address
+    bob.sync(b)
+    assert {"from the new domain", "only on the new domain"} <= {x.text for x in bob.timeline(b)}
+
+    # a newcomer with only the old link: the stale copy points to the new address
+    carol = Client(tmp_path / "carol", Web(), Net(FakeGitHub(repo="carol/site")))
+    c = carol.create("Carol", "https://carol.example/", [])["id"]
+    carol.follow(c, lap.whoami(a)["identity"], LOC)
+    carol.sync(c)
+    assert "only on the new domain" in {x.text for x in carol.timeline(c)}
+
+
+def test_only_admins_change_addresses(tmp_path):
+    gh, net, lap = setup(tmp_path)
+    a = lap.create("Alice", LOC, [github(gh)])["id"]
+    lap.flush()
+    phone = Client(tmp_path / "phone", _github_reader(gh), net)
+    joined = phone.join(lap.whoami(a)["identity"], LOC, [github(gh)])
+    p = joined["id"]
+    lap.grant(a, joined["request"])
+    lap.flush()
+    assert phone.check_grant(p)
+    assert phone.locations(p)[0]["destinations"][0]["home"]  # its home serves the address it joined with
+    with pytest.raises(PermissionError):
+        phone.add_location(p, "https://alice.example/")
+    with pytest.raises(DestinationError):  # a shallow device can't fill a new destination
+        phone.add_destination(p, {"kind": "dir", "path": str(tmp_path / "m")})

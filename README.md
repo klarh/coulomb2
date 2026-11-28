@@ -167,6 +167,22 @@ or a folder natively; `coulomb_app/destinations.py`):
   unconfirmed head. A *required* mirror must be caught up before a change counts as
   published. An *optional* one is best effort and retried quietly.
 
+**Site addresses.** An identity can have several site addresses (its canonical
+locations), and they can change over time. Each destination may name the address it
+serves. Under Publish an admin device can list an address, make one primary (shown
+first, preferred by readers, used for absolute links), or retire one. Moving to your
+own domain:
+1. Add a destination that serves the new address, and list it.
+2. Make the new address primary, then make its destination the home.
+3. Retire the old address. Its destination keeps getting updates, so old links still
+   find you and learn the new address.
+4. Remove the old destination once readers have caught up.
+
+Readers prefer the addresses in the newest identity they've verified, skip one that
+lags, and follow a move found at a retired address. A device that joined from a
+checkpoint holds only part of the site, so it can't fill a new destination; add new
+destinations on a device that holds everything.
+
 The status line separates "offline" and "conflict" (retried) from "credentials
 refused" and "not found" (they wait until you fix the settings). One limit: a mirror
 gets what *this* device publishes, so for a multi-device identity, set the mirror up

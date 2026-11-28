@@ -37,13 +37,16 @@ class SyncError(Exception):
 def fetch_identity(store: Store, iid: bytes, locations, fetcher: Fetcher,
                    keep_file: bool = True) -> tuple[VerifiedAuthority, str]:
     """Try locations in order; the first one serving an envelope that verifies
-    against `iid` (and isn't a rollback) wins. Saves it; returns (auth, base)."""
+    against `iid` (and isn't a rollback) wins. Saves it; returns (auth, base).
+    The canonical locations of the newest authority we hold come first, the
+    given ones (hints, e.g. from when we followed) after: an identity's
+    locations evolve, and an old address may serve a stale copy or nothing."""
     errors = []
     known = []
     env = store.envelope(iid)
     if env:
         known = env["auth"]["locations"]
-    for base in dict.fromkeys([*locations, *known]):
+    for base in dict.fromkeys([*known, *locations]):
         try:
             data = fetcher.get(base + layout.IDENTITY, mutable=True)
             if data is None:
@@ -56,6 +59,34 @@ def fetch_identity(store: Store, iid: bytes, locations, fetcher: Fetcher,
         store.save_identity(auth, keep_file=keep_file)
         return auth, base
     raise SyncError("no location served a valid identity: " + "; ".join(errors))
+
+
+def fetch_checkpoint_any(store: Store, auth: VerifiedAuthority, bases: list[str], fetcher: Fetcher, view="mine"):
+    """The first of `bases` (an identity's canonical locations, preferred
+    first) serving a checkpoint that verifies and isn't older than the one we
+    hold. A location that lags (a mirror catching up) or serves nothing is
+    skipped. Returns (cp, digest, base); raises SiblingCheckpoint when the
+    best on offer is a sibling of ours (nothing newer); when every location
+    fails, a verification failure (e.g. a replayed old head) is re-raised as
+    is, anything else as SyncError."""
+    errors, sibling, bad = [], None, None
+    for base in dict.fromkeys(bases):
+        try:
+            cp, d = fetch_checkpoint(store, auth, base, fetcher, view)
+        except SiblingCheckpoint as e:
+            sibling = sibling or e
+            continue
+        except (SyncError, FetchError, ValueError) as e:
+            if isinstance(e, ValueError) and bad is None:
+                bad = e
+            errors.append(f"{base}: {e}")
+            continue
+        return cp, d, base
+    if sibling is not None:
+        raise sibling
+    if bad is not None:
+        raise bad
+    raise SyncError("no location served a usable checkpoint: " + "; ".join(errors))
 
 
 def fetch_checkpoint(store: Store, auth: VerifiedAuthority, base: str, fetcher: Fetcher, view="mine"):
@@ -375,8 +406,15 @@ def sync_source(store: Store, iid: bytes, fetcher: Fetcher, fetch_embeds: bool =
         raise SyncError("not subscribed")
     report = SyncReport(iid)
     auth, base = fetch_identity(store, iid, sub["locations"], fetcher)
+    if auth.locations and base not in auth.locations:
+        # found at an address the identity no longer lists (it moved): its current
+        # locations may hold a newer authority, which newer checkpoints rely on
+        try:
+            auth, base = fetch_identity(store, iid, auth.locations, fetcher)
+        except SyncError:
+            pass
     try:
-        cp, cpd = fetch_checkpoint(store, auth, base, fetcher)
+        cp, cpd, base = fetch_checkpoint_any(store, auth, [*auth.locations, base, *sub["locations"]], fetcher)
     except SiblingCheckpoint:  # a parallel push by another of their devices: not newer (C.D)
         report.unchanged = True
         return report

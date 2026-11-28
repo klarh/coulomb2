@@ -321,7 +321,8 @@ class CoulombApp(toga.App):
                   "and publishes them, from any of your devices.", margin_bottom=14),
             card(h2("You"), field("I want to", self.mode), self.who_box),
             card(h2("Your site"), field("Site address", self.loc_in,
-                                        "Where people read your posts, e.g. https://you.github.io/site/")),
+                                        "Where people read your posts, e.g. https://you.github.io/site/. "
+                                        "You can add more, or move, later under Publish.")),
             card(h2("Publishing"), field("Publish to", self.dest_mode), self.dest_box),
         ]
         if self.ov.get("needs_passphrase") and WEB:  # a browser has no keystore: one passphrase seals them all
@@ -493,8 +494,11 @@ class CoulombApp(toga.App):
         if who is FAILED:
             return
         box.clear()
-        box.add(muted("Give people these two to follow you.", margin_bottom=8),
-                field("Identity", readonly(who["identity"])), field("Site address", readonly(who["location"])))
+        locs = who["locations"]
+        box.add(muted("Give people your identity and a site address to follow you.", margin_bottom=8),
+                field("Identity", readonly(who["identity"])),
+                field("Site address" if len(locs) == 1 else "Site addresses (any of them works)",
+                      col(*[readonly(u) for u in locs])))
 
     async def on_follow(self, widget):
         if await self.run("Following", "follow", self.pid, self.follow_id.value, self.follow_url.value) is not FAILED:
@@ -554,21 +558,38 @@ class CoulombApp(toga.App):
     # --- Publish ------------------------------------------------------------------------
 
     def view_publish(self):
+        self.loc_list = col()
+        self.new_loc = toga.TextInput(placeholder="https://you.example/")
         self.dest_list = col()
         self.dest_summary = muted("")
         kinds = [k for k in FORMS if not (WEB and FORMS[k][0] == "dir")]
         self.add_kind = theme.selection(kinds, self._kind_changed)
         self.add_fields = col()
         self.add_required = toga.Switch("Required", value=True)
+        self.add_serves = toga.TextInput(placeholder="https://you.example/ (optional)")
+        self.add_list = toga.Switch("List it as one of your site addresses", value=True,
+                                    style=Pack(margin_top=2, margin_bottom=10))
         self._kind_changed(self.add_kind)
         asyncio.ensure_future(self.refresh_destinations())
         return col(
+            card(h2("Site addresses"),
+                 muted("Where people can read you. Every address serves the same signed site; readers try "
+                       "the primary first. Moving? Add the new address, make it primary, then retire the old "
+                       "one: it keeps getting updates, so old links still find you, until you remove its "
+                       "destination.", margin_bottom=10),
+                 self.loc_list,
+                 field("Add an address served elsewhere", self.new_loc,
+                       "For an address this device doesn't publish to (another device or service does). "
+                       "To publish to it from here, add a destination below."),
+                 button("Add address", self.on_add_location)),
             card(h2("Where your posts go"),
                  muted("Posts are saved on this device first, then published. The home serves your site "
                        "address; mirrors get a copy once the home has it.", margin_bottom=10),
                  self.dest_list, self.dest_summary,
                  button("Publish now", lambda w: self.publish_soon(reset=True), margin_top=M)),
             card(h2("Add a destination"), field("Kind", self.add_kind), self.add_fields,
+                 field("Site address it serves", self.add_serves, "Leave empty for a plain copy (a backup)."),
+                 self.add_list,
                  self.add_required,
                  hint("Required: a post counts as published only once it's here too. Optional mirrors are "
                       "best effort."),
@@ -589,8 +610,11 @@ class CoulombApp(toga.App):
 
     async def refresh_destinations(self):
         st = await self.run("Loading", "status", self.pid)
-        if st is FAILED or self.screen != "publish":
+        locs = await self.run("Loading", "locations", self.pid)
+        who = await self.run("Loading", "whoami", self.pid)
+        if FAILED in (st, locs, who) or self.screen != "publish":
             return
+        self.show_locations(locs, who["admin"])
         self.dest_list.clear()
         for d in st["destinations"]:
             role = "Home" if d["home"] else ("Required mirror" if d["required"] else "Optional mirror")
@@ -609,6 +633,8 @@ class CoulombApp(toga.App):
             buttons.append(button("Remove", self._dest_remove(d["id"]), "quiet"))
             since = ago(d["last_ok"]) if d.get("last_ok") else None
             when = "" if since is None else ("published just now" if since == "now" else f"published {since} ago")
+            serves = next((x["url"] for x in locs if any(y["id"] == d["id"] for y in x["destinations"])), None)
+            role += f" · serves {serves}" if serves else " · a copy"
             detail = d["error"] if d["pending"] and d["error"] else when
             self.dest_list.add(col(
                 row(col(Text(d["label"], style=Pack(font_weight="bold")), muted(role), flex=1),
@@ -621,6 +647,43 @@ class CoulombApp(toga.App):
             self.dest_list.add(muted("No destination yet: posts stay on this device.", margin_bottom=M))
         self.dest_summary.text = "" if st["published"] else st["summary"]
         self.show_sync(st)
+
+    def show_locations(self, locs: list[dict], admin: bool):
+        self.loc_list.clear()
+        for x in locs:
+            if x["primary"]:
+                role = ""  # the pill says it
+            elif x["canonical"]:
+                role = "Also serves your site"
+            else:
+                role = "Retired: still updated, so old links find you"
+            by = ("served by " + ", ".join(d["label"] for d in x["destinations"]) if x["destinations"]
+                  else "not published from this device")
+            buttons = []
+            if admin and x["canonical"] and not x["primary"]:
+                buttons.append(button("Make primary", self._loc_action("set_primary_location", x["url"]), "quiet"))
+            if admin and x["canonical"] and len([y for y in locs if y["canonical"]]) > 1:
+                buttons.append(button("Retire", self._loc_action("remove_location", x["url"]), "quiet"))
+            self.loc_list.add(col(
+                row(col(Text(x["url"], style=Pack(font_weight="bold")), muted(f"{role} · {by}" if role else by), flex=1),
+                    pill("Primary", "ok") if x["primary"] else None, align_items="center"),
+                row(*buttons, margin_top=4) if buttons else None,
+                margin_bottom=12))
+        if not admin:
+            self.loc_list.add(hint("Only an admin device can change your site addresses."))
+
+    def _loc_action(self, method, url):
+        async def act(widget):
+            if await self.run("Saving", method, self.pid, url) is not FAILED:
+                self.publish_soon(reset=True)
+                await self.refresh_destinations()
+        return act
+
+    async def on_add_location(self, widget):
+        if await self.run("Adding", "add_location", self.pid, self.new_loc.value.strip()) is not FAILED:
+            self.new_loc.value = ""
+            self.publish_soon(reset=True)
+            await self.refresh_destinations()
 
     def _dest_action(self, dest_id, changes):
         async def act(widget):
@@ -636,10 +699,13 @@ class CoulombApp(toga.App):
         return act
 
     async def on_add_destination(self, widget):
+        serves = self.add_serves.value.strip()
         cfg = {"kind": FORMS[self._kind()][0], "required": self.add_required.value,
+               "location": serves, "list": bool(serves) and self.add_list.value,
                **{k: w.value.strip() for k, w in self.add_inputs.items()}}
         if await self.run("Adding", "add_destination", self.pid, cfg) is not FAILED:
             self._kind_changed(self.add_kind)
+            self.add_serves.value = ""
             self.publish_soon(reset=True)
             await self.refresh_destinations()
 

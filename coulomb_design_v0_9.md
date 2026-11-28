@@ -671,9 +671,11 @@ class Fetcher(Protocol):
     def get(self, url: str) -> bytes | NotFound | Error     # implementations: HTTP, directory, in-memory (tests)
 
 sync_source(sub, store) -> SyncReport:
-    env  = fetch_first_ok(loc + "coulomb/identity.cbor" for loc in sub.locations ∪ known_locations)
+    env  = fetch_first_ok(loc + "coulomb/identity.cbor" for loc in known_locations ++ sub.locations)
     auth = verify_identity(env, sub.id, store.last_seen(sub.id))
-    cp   = verify_checkpoint(fetch(loc + "coulomb/views/mine/head.cbor"), auth, store.last_cp(sub.id))
+    if loc not in auth.locations: auth = refetch from auth.locations   # the identity moved (see below)
+    cp   = first checkpoint that verifies and isn't older than store.last_cp(sub.id),
+           trying auth.locations ++ [loc] ++ sub.locations
     if cp.digest == store.last_cp_digest: return Unchanged
     for sel in sub.selections:                          # e.g. ("links", prefix ckey("reply", me))
         changes = diff_range(store.old_root(sel.map), cp.roots[sel.map], sel.range)  # fetch only new nodes
@@ -682,6 +684,8 @@ sync_source(sub, store) -> SyncReport:
     payloads = fetch + check digest for live entries (and embeds per policy)
     store.commit_atomically(env, cp, proof_nodes, entries, payloads)   # then derive
 ```
+
+**Evolving locations.** An identity has any number of canonical locations, in order of preference, and any admin device can change them with a new authority revision. Readers try the locations of the newest authority they've verified before their own hints (e.g. the address they followed). A location that lags (a mirror catching up) or serves no checkpoint is skipped in favor of the next one. To move, the owner adds the new address, makes it primary, then retires the old one while still publishing there. The old copy then carries an authority that lists only the new addresses. A reader who arrives through the old link verifies that authority, sees it was found at an address no longer listed, and re-fetches the identity from the listed ones. Once readers have seen the move, the old address can go stale or disappear.
 
 `selections` forms in v1: `{"map": "links", "prefix": ckey(...)}`, `{"map": "time", "prefix": ...}`, `"all"` (whole archive). History-mode subscriptions additionally fetch commits/packs per writer.
 

@@ -43,8 +43,9 @@ WEB = sys.platform == "emscripten"
 
 CLIENT_METHODS = {"overview", "security", "unlock", "create", "join", "remove_identity", "use", "flush"}
 PROFILE_METHODS = {"whoami", "check_grant", "grant", "install_admin", "post", "follow", "following", "sync", "timeline",
-                   "status", "destinations", "add_destination", "update_destination", "remove_destination"}
-READ_ONLY = {"overview", "security", "whoami", "timeline", "status", "destinations", "following"}
+                   "status", "destinations", "add_destination", "update_destination", "remove_destination",
+                   "locations", "add_location", "remove_location", "set_primary_location"}
+READ_ONLY = {"overview", "security", "whoami", "timeline", "status", "destinations", "following", "locations"}
 
 
 class Locked(RuntimeError):

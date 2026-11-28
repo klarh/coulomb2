@@ -22,6 +22,7 @@ import sys
 import time
 
 from coulomb.codec import decode, encode
+from coulomb.identity import valid_location
 from coulomb.ids import b32, identity_text, object_text, parse_identity, unb32
 from coulomb.repo import PublishConflict, Repo
 from coulomb.sync import SyncError
@@ -174,7 +175,8 @@ class Profile:
     def whoami(self) -> dict:
         r = self.repo
         return {"id": self.pid, "name": self.settings.get("name", ""), "identity": identity_text(r.iid),
-                "location": r.authority.locations[0], "device": b32(r.device_key), "admin": r.is_admin,
+                "location": r.authority.locations[0], "locations": list(r.authority.locations),
+                "device": b32(r.device_key), "admin": r.is_admin,
                 "publisher": r.is_publisher()}
 
     # --- setting up --------------------------------------------------------------------------
@@ -184,7 +186,7 @@ class Profile:
         self._app = App(repo, self.client.fetcher)
         self._app.set_profile(name, bio)
         self._save(name=name, identity=identity_text(repo.iid), ready=True, destinations=[])
-        for d in destinations:
+        for d in serving(destinations, location):
             self.add_destination(d)
         return [k.seed.hex() for k in rec]
 
@@ -194,7 +196,7 @@ class Profile:
             raise SyncError(f"no identity published at {location}")
         repo = Repo.join(self.dir, iid, decode(data), label, vault=self.client.vault(create=True))
         self._save(identity=identity_text(iid), ready=False, destinations=[])
-        for d in destinations:
+        for d in serving(destinations, location):
             self.add_destination(d)
         return b32(encode(repo.device_request()))
 
@@ -248,7 +250,10 @@ class Profile:
 
     def add_destination(self, cfg: dict) -> str:
         """Add a destination (secrets included; they are sealed). The first
-        one becomes the home; `home=True` moves the home to it."""
+        one becomes the home; `home=True` moves the home to it. With
+        `list: True`, the address it serves (`location`) also becomes one of
+        the identity's site addresses (an admin device only)."""
+        listing = bool(cfg.get("list"))
         d = dst.normalize(cfg)
         ds = self.destinations()
         if not ds:
@@ -256,6 +261,17 @@ class Profile:
         names = {dst.build(x).name for x in ds}
         if dst.build(d).name in names:
             raise dst.DestinationError(f"already publishing to {dst.describe(d)}")
+        canon = self._canonical()
+        if listing:
+            if not d.get("location"):
+                raise dst.DestinationError("give the site address it serves")
+            self._require_admin()
+        if d["home"] and canon is not None and d.get("location") and d["location"] not in canon and not listing:
+            raise dst.DestinationError("the home must serve one of your site addresses")
+        if ds and canon is not None and not self.repo.store.anchor_complete(self.repo.iid):
+            raise dst.DestinationError(
+                "this device holds only part of your site (it joined from a checkpoint), so it can't fill a "
+                "new destination: add it on a device that holds everything, e.g. the one that created it")
         pub, secret = dst.split(d)
         if pub["home"]:
             for x in ds:
@@ -265,6 +281,8 @@ class Profile:
             sec[d["id"]] = secret
             self._save_secrets(sec)
         self._save(destinations=[*ds, pub])
+        if listing and d["location"] not in canon:
+            self.add_location(d["location"])
         return d["id"]
 
     def update_destination(self, dest_id: str, changes: dict) -> None:
@@ -276,6 +294,9 @@ class Profile:
                                 "home": changes.get("home", old["home"])})
         if old["home"] and not merged["home"]:
             raise dst.DestinationError("make another destination the home instead")
+        canon = self._canonical()
+        if merged["home"] and canon is not None and self._serves(merged, canon) not in canon:
+            raise dst.DestinationError("the home must serve one of your site addresses")
         pub, secret = dst.split(merged)
         if dst.build(pub).name != dst.build(old).name and self.state() == "ready":
             with self.repo.store.tx():  # a new place starts with a full listing
@@ -306,6 +327,81 @@ class Profile:
             self._save_secrets(sec)
         self._save(destinations=rest)
         self._set_status(dest_id, None)
+
+    # --- site addresses (the identity's canonical locations) ---------------------------------
+
+    def _canonical(self) -> list[str] | None:
+        """The identity's canonical locations, primary first (None before
+        this device is granted: it doesn't hold a usable authority yet)."""
+        if self.state() != "ready":
+            return None
+        return list(self.repo.authority.locations)
+
+    @staticmethod
+    def _serves(d: dict, canon: list[str]) -> str | None:
+        """The address a destination serves (a home from before addresses
+        were tracked serves the primary)."""
+        return d.get("location") or (canon[0] if d.get("home") and canon else None)
+
+    def _require_admin(self):
+        if not self.repo.is_admin:
+            raise PermissionError("only an admin device can change your site addresses")
+
+    def locations(self) -> list[dict]:
+        """The identity's site addresses (primary first), each with the
+        destinations on this device that serve it, then retired addresses
+        some destination still serves: [{"url", "primary", "canonical",
+        "destinations": [{"id", "label", "home"}]}]."""
+        canon = self._canonical() or []
+        served: dict[str, list[dict]] = {}
+        for d in self.destinations():
+            u = self._serves(d, canon)
+            if u:
+                served.setdefault(u, []).append({"id": d["id"], "label": dst.describe(d), "home": d["home"]})
+        out = [{"url": u, "primary": i == 0, "canonical": True, "destinations": served.pop(u, [])}
+               for i, u in enumerate(canon)]
+        out += [{"url": u, "primary": False, "canonical": False, "destinations": ds} for u, ds in served.items()]
+        return out
+
+    def _set_locations(self, locs: list[str]):
+        self._require_admin()
+        self.repo.set_locations(locs)  # a new authority revision: published with the next flush
+        self.app.store.set_config("microblog.base_url", locs[0])  # absolute links use the primary
+
+    def add_location(self, url: str, primary: bool = False):
+        """Add a site address (an admin device). It should be served by one
+        of your destinations (here or on another device) before readers are
+        sent there; the new list is published with the next flush."""
+        url = normalize_location(url)
+        if not valid_location(url):
+            raise ValueError(f"{url} isn't a usable site address (https://…/)")
+        canon = self._canonical() or []
+        if url in canon:
+            raise ValueError("already one of your site addresses")
+        self._set_locations([url, *canon] if primary else [*canon, url])
+
+    def remove_location(self, url: str):
+        """Retire a site address. Destinations serving it keep getting
+        updates (so old links still find you and learn the new addresses)
+        until you remove them."""
+        canon = self._canonical() or []
+        if url not in canon:
+            raise ValueError("not one of your site addresses")
+        if len(canon) == 1:
+            raise ValueError("an identity needs at least one site address")
+        home = self._home()
+        if home is not None and self._serves(home, canon) == url:
+            raise dst.DestinationError("your home serves this address: make another destination the home first")
+        self._set_locations([u for u in canon if u != url])
+
+    def set_primary_location(self, url: str):
+        """Make `url` the primary address: shown first, preferred by readers,
+        used for absolute links on your site."""
+        canon = self._canonical() or []
+        if url not in canon:
+            raise ValueError("not one of your site addresses")
+        if canon[0] != url:
+            self._set_locations([url, *[u for u in canon if u != url]])
 
     # --- local-first publishing --------------------------------------------------------------
 
@@ -441,6 +537,11 @@ class Profile:
             out.append(Post(object_text(e.id), app.name(e.owner), e.created or 0,
                             str(rec.get("text", "↻ repost")), e.owner == app.me))
         return out
+
+
+def serving(destinations: list[dict], location: str) -> list[dict]:
+    """The first destination (the home) serves the site address given at setup."""
+    return [{**d, "location": d.get("location") or location} if i == 0 else d for i, d in enumerate(destinations)]
 
 
 def normalize_location(location: str) -> str:

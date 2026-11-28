@@ -162,12 +162,16 @@ class VerifiedAuthority:
         return (self.gen, self.rev, self.digest, sorted(self.revoked))
 
 
+def valid_location(u) -> bool:
+    """A canonical location: a base URL ending in "/", https (or a local
+    address / file: for development)."""
+    return isinstance(u, str) and u.endswith("/") and u.startswith(
+        ("https://", "http://localhost", "http://127.0.0.1", "file:"))
+
+
 def _check_location(u):
     _require(isinstance(u, str), "location must be text")
-    _require(
-        u.endswith("/") and (u.startswith(("https://", "http://localhost", "http://127.0.0.1", "file:"))),
-        f"bad location {u!r}",
-    )
+    _require(valid_location(u), f"bad location {u!r}")
 
 
 def _sorted_unique(pairs, what):
