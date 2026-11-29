@@ -51,17 +51,21 @@ BACKOFF = (5, 300)  # seconds: first retry, longest wait
 
 VIEWS = (("home", "Home"), ("people", "People"), ("devices", "Devices"), ("publish", "Publish"), ("you", "You"))
 
-# destination forms: (field, label, secret?, hint) per kind, in the order shown
+# destination forms: (field, label, input: text | secret | switch | folder, hint) per kind, in the order shown
 FORMS = {
-    "GitHub": ("github", [("repo", "Repository", False, "owner/name, e.g. you/site"),
-                          ("branch", "Branch", False, "the branch GitHub Pages serves, e.g. gh-pages"),
-                          ("token", "Token", True, "fine-grained, this repository only, contents: read and write"),
-                          ("api", "API URL", False, "GitHub Enterprise only")]),
-    "S3": ("s3", [("endpoint", "Endpoint URL", False, None), ("bucket", "Bucket", False, None),
-                  ("region", "Region", False, "e.g. us-east-1 (R2: auto)"), ("prefix", "Prefix", False, "optional"),
-                  ("access_key", "Access key", False, None), ("secret_key", "Secret key", True, None)]),
-    "Folder": ("dir", [("path", "Folder", False, "a directory this device can write")]),
+    "GitHub": ("github", [("repo", "Repository", "text", "owner/name, e.g. you/site"),
+                          ("branch", "Branch", "text", "the branch GitHub Pages serves, e.g. gh-pages"),
+                          ("token", "Token", "secret", "fine-grained, this repository only, contents: read and write"),
+                          ("api", "API URL", "text", "GitHub Enterprise only")]),
+    "S3": ("s3", [("endpoint", "Endpoint URL", "text", None), ("bucket", "Bucket", "text", None),
+                  ("region", "Region", "text", "e.g. us-east-1 (R2: auto)"), ("prefix", "Prefix", "text", "optional"),
+                  ("access_key", "Access key", "text", None), ("secret_key", "Secret key", "secret", None)]),
+    "Folder on this device": ("folder", []),  # see folder_field: a path natively, a picker in a browser
 }
+
+
+FOLDER = "Folder on this device"
+LATER = "Later (posts stay on this device until then)"
 
 
 def ago(ms: int) -> str:
@@ -86,6 +90,7 @@ def pill_for(st: dict) -> tuple[str, str]:
         k = stuck[0]["error_kind"]
         return {"offline": ("Offline · will retry", "warn"), "conflict": ("Retrying", "warn"),
                 "waiting": ("Waiting for home", "warn"), "auth": ("Token refused", "err"),
+                "occupied": ("Folder in use", "err"), "permission": ("Allow folder access", "warn"),
                 "missing": ("Not found", "err")}.get(k, ("Publish failed", "err"))
     return "Publishing…", "warn"
 
@@ -296,8 +301,7 @@ class CoulombApp(toga.App):
         self.name_in = toga.TextInput(placeholder="Alice")
         self.ident_in = toga.TextInput(placeholder="c1i…")
         self.loc_in = toga.TextInput(placeholder="https://you.github.io/site/")
-        self.dest_mode = theme.selection(["GitHub Pages", "Later (posts stay on this device until then)"],
-                                         self._dest_mode_changed)
+        self.dest_mode = theme.selection(["GitHub Pages", FOLDER, LATER], self._dest_mode_changed)
         self.repo_in = toga.TextInput(placeholder="you/site")
         self.branch_in = toga.TextInput(value="gh-pages")
         self.token_in = toga.PasswordInput(placeholder="github_pat_…")
@@ -339,13 +343,19 @@ class CoulombApp(toga.App):
 
     def _dest_mode_changed(self, widget):
         self.dest_box.clear()
-        if (widget.value or "GitHub").startswith("GitHub"):
+        mode = widget.value or "GitHub"
+        if mode.startswith("GitHub"):
             self.dest_box.add(self.github_box)
+        elif mode == FOLDER:
+            self.dest_box.add(self.folder_field())
         else:
             self.dest_box.add(hint("You can add GitHub, S3 or a folder later under Publish."))
 
     def _destinations(self) -> list[dict]:
-        if not (self.dest_mode.value or "GitHub").startswith("GitHub"):
+        mode = self.dest_mode.value or "GitHub"
+        if mode == FOLDER:
+            return [self.folder_cfg()]
+        if not mode.startswith("GitHub"):
             return []
         d = {"kind": "github", "repo": self.repo_in.value, "branch": self.branch_in.value,
              "token": self.token_in.value, "api": self.api_in.value}
@@ -353,18 +363,24 @@ class CoulombApp(toga.App):
 
     async def on_setup(self, widget):
         loc = self.loc_in.value.strip()
+        try:
+            dests = self._destinations()
+        except ValueError as e:
+            return self.set_status(str(e), "err")
+        if not loc and dests and dests[0]["kind"] == "dir" and dests[0]["path"]:
+            from pathlib import Path
+
+            loc = Path(dests[0]["path"]).expanduser().absolute().as_uri() + "/"  # a local-only site
         passphrase = self.pass_in.value if self.ov.get("needs_passphrase") and WEB else None
         if (self.mode.value or "Create").startswith("Create"):
-            made = await self.run("Creating", "create", self.name_in.value, loc, self._destinations(), None,
-                                  passphrase)
+            made = await self.run("Creating", "create", self.name_in.value, loc, dests, None, passphrase)
             if made is not FAILED:
                 self.pid, self.last_status = made["id"], None
                 await self.reload_overview()
                 self.show_recovery(made["recovery"])
                 await self._ensure_flusher()
         else:
-            joined = await self.run("Joining", "join", self.ident_in.value, loc, self._destinations(), "phone",
-                                    passphrase)
+            joined = await self.run("Joining", "join", self.ident_in.value, loc, dests, "phone", passphrase)
             if joined is not FAILED:
                 self.pid, self.last_status = joined["id"], None
                 await self.reload_overview()
@@ -562,7 +578,7 @@ class CoulombApp(toga.App):
         self.new_loc = toga.TextInput(placeholder="https://you.example/")
         self.dest_list = col()
         self.dest_summary = muted("")
-        kinds = [k for k in FORMS if not (WEB and FORMS[k][0] == "dir")]
+        kinds = list(FORMS)
         self.add_kind = theme.selection(kinds, self._kind_changed)
         self.add_fields = col()
         self.add_required = toga.Switch("Required", value=True)
@@ -603,10 +619,88 @@ class CoulombApp(toga.App):
     def _kind_changed(self, widget):
         self.add_fields.clear()
         self.add_inputs = {}
-        for name, label, secret, help_text in FORMS[self._kind()][1]:
-            w = toga.PasswordInput() if secret else toga.TextInput(value="gh-pages" if name == "branch" else "")
+        if FORMS[self._kind()][0] == "folder":
+            self.add_fields.add(self.folder_field())
+            return
+        for name, label, kind, help_text in FORMS[self._kind()][1]:
+            if kind == "switch":
+                w = toga.Switch(label, value=False)
+                self.add_inputs[name] = w
+                self.add_fields.add(col(w, hint(help_text) if help_text else None, margin_bottom=10))
+                continue
+            w = toga.PasswordInput() if kind == "secret" else toga.TextInput(
+                value="gh-pages" if name == "branch" else "")
             self.add_inputs[name] = w
             self.add_fields.add(field(label, w, help_text))
+
+    # --- a folder on this device (setup and Publish) ------------------------------------
+
+    def folder_field(self):
+        """Choose a folder: a path (with a picker) natively; in a browser the
+        folder picker (File System Access API: Chrome, Edge)."""
+        self.picked = None
+        self.folder_path = toga.TextInput(placeholder="/home/you/site", style=Pack(flex=1))
+        self.folder_label = muted("No folder chosen yet.", margin_top=4)
+        self.folder_adopt = toga.Switch("Use it even if it already has files", value=False)
+        if WEB:
+            chooser = col(row(button("Choose folder…", self.on_choose_folder)), self.folder_label)
+        else:
+            chooser = row(self.folder_path, button("Choose…", self.on_choose_folder, margin_left=M),
+                          align_items="center")
+        return col(
+            field("Folder", chooser, "An empty folder (or a new one) is claimed for this identity's site. A "
+                                     "folder holding another identity's site is refused."),
+            col(self.folder_adopt, hint("Files already there are kept; each is copied to .coulomb-backup "
+                                        "before the site first replaces it."), margin_bottom=10),
+        )
+
+    def folder_cfg(self) -> dict:
+        if WEB:
+            if not self.picked:
+                raise ValueError("choose a folder first")
+            return {"kind": "webdir", "id": self.picked["id"], "folder_name": self.picked["name"],
+                    "adopt": self.folder_adopt.value}
+        return {"kind": "dir", "path": self.folder_path.value.strip(), "adopt": self.folder_adopt.value}
+
+    async def on_choose_folder(self, widget):
+        if WEB:
+            return await self._pick_web_folder()
+        try:
+            path = await self.main_window.dialog(toga.SelectFolderDialog("Folder for your site"))
+        except Exception as e:  # noqa: BLE001 -- a backend without folder dialogs: type the path instead
+            self.set_status(f"No folder picker here ({e}); type the path.", "err")
+            return
+        if path:
+            self.folder_path.value = str(path)
+
+    async def _pick_web_folder(self):
+        from .webfolder import browser_fs, inspect
+
+        fs = browser_fs()
+        if not fs.supported():
+            self.set_status("This browser can't write to folders on your computer (Chrome and Edge can). "
+                            "Your posts are still kept in this browser.", "err")
+            return
+        dest_id = "d" + os.urandom(5).hex()
+        try:
+            name = await fs.pick(dest_id)
+        except Exception:  # noqa: BLE001 -- the user closed the picker
+            return
+        info = await inspect(fs, dest_id)
+        mine = self.identity()["identity"] if self.pid and self.ov.get("identities") else None
+        if info["state"] == "claimed" and info["owner"] != mine:
+            await fs.forget(dest_id)
+            self.folder_label.text = f"“{name}” holds the site of another identity: choose another folder."
+            self.picked = None
+            return
+        self.picked = {"id": dest_id, "name": str(name)}
+        if info["state"] == "occupied":
+            more = ", …" if info["more"] else ""
+            self.folder_label.text = (f"“{name}” already has files ({', '.join(info['sample'])}{more}). Turn on "
+                                      "“Use it even if it already has files” to use it anyway.")
+        else:
+            self.folder_label.text = f"“{name}”" + (" (your site is already here)" if info["state"] == "claimed"
+                                                    else " (empty)")
 
     async def refresh_destinations(self):
         st = await self.run("Loading", "status", self.pid)
@@ -630,6 +724,8 @@ class CoulombApp(toga.App):
                 buttons += [button("Make home", self._dest_action(d["id"], {"home": True}), "quiet"),
                             button("Make optional" if d["required"] else "Make required",
                                    self._dest_action(d["id"], {"required": not d["required"]}), "quiet")]
+            if d["error_kind"] == "permission":
+                buttons.insert(0, button("Allow access", self._allow_folder(d["id"]), "primary"))
             buttons.append(button("Remove", self._dest_remove(d["id"]), "quiet"))
             since = ago(d["last_ok"]) if d.get("last_ok") else None
             when = "" if since is None else ("published just now" if since == "now" else f"published {since} ago")
@@ -692,6 +788,18 @@ class CoulombApp(toga.App):
                 await self.refresh_destinations()
         return act
 
+    def _allow_folder(self, dest_id):
+        async def act(widget):  # a click: the browser may ask the user to allow access again
+            from .webfolder import browser_fs
+
+            state = str(await browser_fs().permission(dest_id, True))
+            if state == "granted":
+                self.publish_soon(reset=True)
+            else:
+                self.set_status("The browser didn't allow access to the folder." if state != "missing" else
+                                "This browser no longer has the folder: remove it and choose it again.", "err")
+        return act
+
     def _dest_remove(self, dest_id):
         async def act(widget):
             if await self.run("Removing", "remove_destination", self.pid, dest_id) is not FAILED:
@@ -700,9 +808,15 @@ class CoulombApp(toga.App):
 
     async def on_add_destination(self, widget):
         serves = self.add_serves.value.strip()
-        cfg = {"kind": FORMS[self._kind()][0], "required": self.add_required.value,
-               "location": serves, "list": bool(serves) and self.add_list.value,
-               **{k: w.value.strip() for k, w in self.add_inputs.items()}}
+        kind = FORMS[self._kind()][0]
+        try:
+            fields = self.folder_cfg() if kind == "folder" else {
+                "kind": kind, **{k: w.value if isinstance(w, toga.Switch) else w.value.strip()
+                                 for k, w in self.add_inputs.items()}}
+        except ValueError as e:
+            return self.set_status(str(e), "err")
+        cfg = {"required": self.add_required.value, "location": serves, "list": bool(serves) and self.add_list.value,
+               **fields}
         if await self.run("Adding", "add_destination", self.pid, cfg) is not FAILED:
             self._kind_changed(self.add_kind)
             self.add_serves.value = ""

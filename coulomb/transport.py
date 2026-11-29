@@ -9,7 +9,9 @@ from __future__ import annotations
 import datetime
 import hashlib
 import hmac
+import json
 import os
+import shutil
 import subprocess
 import time
 import urllib.parse
@@ -197,6 +199,148 @@ class DirTarget:
                 return True
             finally:
                 fcntl.flock(f, fcntl.LOCK_UN)
+
+
+class TargetConflict(IOError):
+    """The target holds content that isn't ours to overwrite."""
+
+
+class FolderTarget(DirTarget):
+    """A local folder that holds one identity's site, with safeguards for a
+    folder people also use for other things:
+
+      * The folder is claimed with a marker file (`.coulomb-site.json`)
+        naming the identity. A folder claimed by another identity is refused.
+      * An unclaimed folder must be empty (hidden entries such as `.git` don't
+        count), unless `adopt=True`. Adopting records the files that were
+        already there. Before such a file is first replaced or deleted, it
+        is copied to `.coulomb-backup/<time>/<path>`, so nothing that
+        existed before is lost.
+      * Paths are checked to stay inside the folder and away from the marker
+        and backups.
+
+    `inspect(path)` reports what a folder holds before it's used."""
+
+    MARK = ".coulomb-site.json"
+    BACKUP = ".coulomb-backup"
+    ADOPT_LIMIT = 20_000  # files: more than that isn't a site folder
+
+    def __init__(self, path: str | Path, owner: str, adopt: bool = False, name: str | None = None):
+        super().__init__(Path(path).expanduser(), name)
+        self.owner, self.adopt = owner, adopt
+        self._mark: dict | None = None
+        self._dirty = False
+        self._stamp: str | None = None
+
+    @classmethod
+    def inspect(cls, path: str | Path, limit: int = 5) -> dict:
+        """{"state": "missing" | "empty" | "claimed" | "occupied", "owner",
+        "sample": a few existing paths, "more": bool}."""
+        root = Path(path).expanduser()
+        if not root.exists():
+            return {"state": "missing", "owner": None, "sample": [], "more": False}
+        if not root.is_dir():
+            raise TargetConflict(f"{root} is a file, not a folder")
+        mark = root / cls.MARK
+        if mark.is_file():
+            try:
+                owner = json.loads(mark.read_text()).get("identity")
+            except ValueError:
+                owner = None
+            return {"state": "claimed", "owner": owner, "sample": [], "more": False}
+        sample = []
+        for p in cls._files(root):
+            sample.append(p)
+            if len(sample) > limit:
+                return {"state": "occupied", "owner": None, "sample": sample[:limit], "more": True}
+        return {"state": "occupied" if sample else "empty", "owner": None, "sample": sample, "more": False}
+
+    @staticmethod
+    def _files(root: Path):
+        """Relative paths of the folder's visible files (hidden entries skipped)."""
+        for dirpath, dirnames, filenames in os.walk(root):
+            dirnames[:] = sorted(d for d in dirnames if not d.startswith("."))
+            for f in sorted(filenames):
+                if not f.startswith("."):
+                    yield str((Path(dirpath) / f).relative_to(root).as_posix())
+
+    def _claim(self) -> dict:
+        if self._mark is not None:
+            return self._mark
+        info = self.inspect(self.root)
+        if info["state"] == "claimed":
+            if info["owner"] != self.owner:
+                raise TargetConflict(f"{self.root} holds the site of another identity ({info['owner']})")
+            self._mark = json.loads((self.root / self.MARK).read_text())
+            return self._mark
+        mark = {"identity": self.owner, "created": int(time.time() * 1000)}
+        if info["state"] == "occupied":
+            if not self.adopt:
+                more = ", …" if info["more"] else ""
+                raise TargetConflict(f"{self.root} already has files ({', '.join(info['sample'])}{more}): choose "
+                                     "an empty folder, or allow using it (existing files are backed up first)")
+            pre = []
+            for p in self._files(self.root):
+                pre.append(p)
+                if len(pre) > self.ADOPT_LIMIT:
+                    raise TargetConflict(f"{self.root} has more than {self.ADOPT_LIMIT} files: choose a site folder")
+            mark["adopted"] = mark["created"]
+            mark["preexisting"] = pre
+        self.root.mkdir(parents=True, exist_ok=True)
+        self._mark = mark
+        self._write_mark()
+        return mark
+
+    def _write_mark(self):
+        p = self.root / self.MARK
+        tmp = p.with_name(p.name + ".tmp")
+        tmp.write_text(json.dumps(self._mark))
+        os.replace(tmp, p)
+        self._dirty = False
+
+    def _check(self, path: str):
+        parts = Path(path).parts
+        if (not path or Path(path).is_absolute() or ".." in parts or "\\" in path
+                or parts[0] in (self.MARK, self.BACKUP, ".coulomb-lock")):
+            raise TargetConflict(f"refusing to write {path!r} outside the site")
+
+    def _protect(self, path: str, data: bytes | None):
+        """Back up a file that was there before we adopted the folder, the
+        first time we'd replace (with different bytes) or delete it."""
+        mark = self._claim()
+        pre = mark.get("preexisting")
+        if not pre or path not in pre:
+            return
+        p = self.root / path
+        if p.is_file() and (data is None or p.read_bytes() != data):
+            if self._stamp is None:
+                self._stamp = time.strftime("%Y%m%d-%H%M%S")
+            dest = self.root / self.BACKUP / self._stamp / path
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(p, dest)
+        pre.remove(path)
+        self._dirty = True
+
+    def put(self, path: str, data: bytes) -> None:
+        self._check(path)
+        self._protect(path, data)
+        super().put(path, data)
+
+    def delete(self, path: str) -> None:
+        self._check(path)
+        self._protect(path, None)
+        super().delete(path)
+
+    def put_if(self, path: str, data: bytes, expect: bytes | None) -> bool:
+        self._check(path)
+        self._protect(path, data)
+        ok = super().put_if(path, data, expect)
+        self.finish()
+        return ok
+
+    def finish(self):
+        if self._dirty:
+            self._write_mark()
 
 
 class GitTarget(DirTarget):

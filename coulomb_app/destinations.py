@@ -31,10 +31,11 @@ from __future__ import annotations
 import os
 import sys
 from dataclasses import dataclass
+from pathlib import Path
 
 from coulomb.identity import valid_location
 from coulomb.ids import b32
-from coulomb.transport import DirTarget, GitHubTarget, S3Target
+from coulomb.transport import FolderTarget, GitHubTarget, S3Target
 
 
 @dataclass(frozen=True)
@@ -46,14 +47,20 @@ class Kind:
     web: bool = True  # usable from a browser
 
     def describe(self, cfg: dict) -> str:
-        return self.title + " " + " ".join(str(cfg[f]) for f in self.required if cfg.get(f))
+        shown = self.required or self.fields[:1]
+        return self.title + " " + " ".join(str(cfg[f]) for f in shown if cfg.get(f))
 
 
 KINDS = {
     "github": Kind("GitHub", ("repo", "branch", "prefix", "api"), ("repo",), ("token",)),
     "s3": Kind("S3", ("endpoint", "bucket", "region", "prefix", "access_key"), ("endpoint", "bucket", "access_key"),
                ("secret_key",)),
-    "dir": Kind("Folder", ("path",), ("path",), web=False),
+    # a folder on this device (FolderTarget: claimed for the identity; an occupied
+    # folder only with adopt=True, its existing files backed up before replaced)
+    "dir": Kind("Folder", ("path", "adopt"), ("path",), web=False),
+    # the same from a browser (webfolder: a shadow copy here, copied to the
+    # folder the user picked; `folder_name` is only for display)
+    "webdir": Kind("Folder", ("folder_name", "adopt"), ()),
 }
 
 
@@ -106,9 +113,11 @@ def describe(cfg: dict) -> str:
     return KINDS[cfg["kind"]].describe(cfg)
 
 
-def build(cfg: dict, secrets: dict | None = None, github_request=None):
+def build(cfg: dict, secrets: dict | None = None, github_request=None, owner: str = "",
+          folders: Path | None = None):
     """The transport target for a destination. Without secrets it still
-    names the target (its journal cursor), it just can't authenticate."""
+    names the target (its journal cursor), it just can't authenticate.
+    `owner`: the identity (text) a folder is claimed for."""
     s = secrets or {}
     k = cfg["kind"]
     if k == "github":
@@ -118,5 +127,9 @@ def build(cfg: dict, secrets: dict | None = None, github_request=None):
         return S3Target(cfg["endpoint"], cfg["bucket"], cfg["access_key"], s.get("secret_key") or "",
                         region=cfg.get("region") or "us-east-1", prefix=cfg.get("prefix", ""))
     if k == "dir":
-        return DirTarget(cfg["path"])
+        return FolderTarget(cfg["path"], owner, adopt=bool(cfg.get("adopt")))
+    if k == "webdir":
+        from .webfolder import ShadowFolderTarget
+
+        return ShadowFolderTarget(folders or Path("folders"), cfg["id"])
     raise DestinationError(f"unknown destination kind {k!r}")

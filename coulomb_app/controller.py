@@ -64,6 +64,7 @@ class Client:
         self.master = platform_master(self.base) if master == "platform" else master
         self._vault: Vault | None = None
         self._profiles: dict[str, Profile] = {}
+        self.folders = self.base / "folders"  # shadow copies of browser folders (webfolder)
         self._adopt_single_identity_layout()
 
     # --- identities --------------------------------------------------------------------------

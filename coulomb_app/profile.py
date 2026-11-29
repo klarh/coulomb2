@@ -20,13 +20,20 @@ import json
 import shutil
 import sys
 import time
+from pathlib import Path
 
 from coulomb.codec import decode, encode
 from coulomb.identity import valid_location
 from coulomb.ids import b32, identity_text, object_text, parse_identity, unb32
 from coulomb.repo import PublishConflict, Repo
 from coulomb.sync import SyncError
-from coulomb.transport import FetchError, HttpError, round_fetcher
+from coulomb.transport import (
+    FetchError,
+    FolderTarget,
+    HttpError,
+    TargetConflict,
+    round_fetcher,
+)
 from coulomb.vault import VaultError, write_atomic
 from microblog.app import App
 
@@ -44,9 +51,12 @@ def classify(e: BaseException) -> str:
     """offline (no response; retry when the network is back), auth
     (credentials refused: retrying won't help until they change), missing
     (the repository/bucket isn't there or isn't visible), conflict (other
-    devices kept winning the round; retry), error (anything else)."""
+    devices kept winning the round; retry), occupied (a folder holds files
+    that aren't ours: waits for the user), error (anything else)."""
     if isinstance(e, HttpError):
         return {401: "auth", 403: "auth", 404: "missing"}.get(e.status, "error")
+    if isinstance(e, TargetConflict):
+        return "occupied"  # files that aren't ours: waits for the user, never retried
     if isinstance(e, FetchError):
         return "offline"
     if isinstance(e, PublishConflict):
@@ -246,7 +256,35 @@ class Profile:
         raise dst.DestinationError(f"no destination {dest_id}")
 
     def target(self, d: dict):
-        return dst.build(d, self.secrets().get(d["id"]), self.client.github_request)
+        return dst.build(d, self.secrets().get(d["id"]), self.client.github_request,
+                         owner=self.settings.get("identity") or identity_text(self.repo.iid),
+                         folders=self.client.folders)
+
+    def _check_folder(self, d: dict):
+        """Refuse folders that would put other things at risk: the whole
+        drive or home folder, the app's own data, another identity's site,
+        or (unless adopting) a folder that already has files."""
+        root = Path(d["path"]).expanduser()
+        if not root.is_absolute():
+            raise dst.DestinationError("give the folder's full path")
+        r, home, base = root.resolve(), Path.home().resolve(), self.client.base.resolve()
+        if r == Path(r.anchor) or r == home:
+            raise dst.DestinationError(f"{r} is too broad: give the site a folder of its own")
+        if r == base or base in r.parents or r in base.parents:
+            raise dst.DestinationError("choose a folder outside the app's own data")
+        d["path"] = str(root)
+        try:
+            info = FolderTarget.inspect(r)
+        except TargetConflict as e:
+            raise dst.DestinationError(str(e)) from None
+        mine = self.settings.get("identity")
+        if info["state"] == "claimed" and info["owner"] != mine:
+            raise dst.DestinationError(f"{r} holds the site of another identity ({info['owner']})")
+        if info["state"] == "occupied" and not d.get("adopt"):
+            more = ", …" if info["more"] else ""
+            raise dst.DestinationError(
+                f"{r} already has files ({', '.join(info['sample'])}{more}). Choose an empty folder, or allow "
+                "using it: files already there are backed up to .coulomb-backup before they're replaced.")
 
     def add_destination(self, cfg: dict) -> str:
         """Add a destination (secrets included; they are sealed). The first
@@ -261,6 +299,8 @@ class Profile:
         names = {dst.build(x).name for x in ds}
         if dst.build(d).name in names:
             raise dst.DestinationError(f"already publishing to {dst.describe(d)}")
+        if d["kind"] == "dir":
+            self._check_folder(d)
         canon = self._canonical()
         if listing:
             if not d.get("location"):
@@ -294,6 +334,8 @@ class Profile:
                                 "home": changes.get("home", old["home"])})
         if old["home"] and not merged["home"]:
             raise dst.DestinationError("make another destination the home instead")
+        if merged["kind"] == "dir" and (merged["path"] != old.get("path") or merged.get("adopt") != old.get("adopt")):
+            self._check_folder(merged)
         canon = self._canonical()
         if merged["home"] and canon is not None and self._serves(merged, canon) not in canon:
             raise dst.DestinationError("the home must serve one of your site addresses")
@@ -325,6 +367,9 @@ class Profile:
         sec = self.secrets()
         if sec.pop(dest_id, None) is not None:
             self._save_secrets(sec)
+        if d["kind"] == "webdir":  # the shadow copy goes; the folder itself is untouched
+            shutil.rmtree(self.client.folders / dest_id, ignore_errors=True)
+            (self.client.folders / f"{dest_id}.outbox").unlink(missing_ok=True)
         self._save(destinations=rest)
         self._set_status(dest_id, None)
 
@@ -427,7 +472,12 @@ class Profile:
         cursor = store.target_cursor(dst.build(d).name)
         if cursor is None:
             return None
-        return sum(1 for p in store.journal_paths(cursor) if repo.publishable(p))
+        n = sum(1 for p in store.journal_paths(cursor) if repo.publishable(p))
+        if d["kind"] == "webdir":  # in the shadow copy, not yet in the folder itself
+            from .webfolder import queued
+
+            n += len(queued(self.client.folders, d["id"]))
+        return n
 
     def status(self) -> dict:
         """Where this identity's changes stand, without touching the network:
@@ -455,6 +505,8 @@ class Profile:
         elif stuck:
             r = stuck[0]
             why = {"offline": "offline", "auth": "credentials refused", "missing": "not found",
+                   "permission": "allow access to the folder",
+                   "occupied": "the folder holds other files",
                    "waiting": "waiting for the home"}.get(r["error_kind"], r["error"])
             summary = f"Saved on this device; not yet on {r['label']} ({why})"
         else:

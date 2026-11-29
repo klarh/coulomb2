@@ -167,6 +167,34 @@ or a folder natively; `coulomb_app/destinations.py`):
   unconfirmed head. A *required* mirror must be caught up before a change counts as
   published. An *optional* one is best effort and retried quietly.
 
+**Local folders.** A destination can be a folder on the device (`FolderTarget`).
+That can be a local-only identity whose home is a folder with a
+`file://` address, or a mirror into a folder another tool serves or syncs. The
+safeguards:
+- **Claiming:** the folder is claimed with `.coulomb-site.json`, naming the identity.
+  A folder claimed by another identity is refused.
+- **Existing files:** a folder that already has files (hidden entries like `.git`
+  don't count) is refused unless you choose "Use it even if it already has files".
+  Then every file that was there is copied to `.coulomb-backup/<time>/` before the
+  site first replaces or deletes it. Files the site never touches stay as they are.
+- **Paths:** they can't escape the folder or touch the marker and backups.
+- **Dangerous folders:** your whole drive, your home folder itself, and folders
+  holding the app's own data are refused.
+- **Later conflicts:** if the folder is taken over after you add it, the status says
+  so and it isn't retried until you act.
+
+In a browser (Chrome and Edge, through the File System Access API) you pick the folder,
+and the browser remembers it. Publish rounds can't wait on the browser's asynchronous
+file API, so the worker publishes into a copy kept in IndexedDB and records each changed
+file in an outbox (`coulomb_app/webfolder.py`). After every flush it copies the outbox
+into the real folder, under the same safeguards. When the browser wants permission again
+on a later visit, the destination shows "Allow folder access" and keeps the changes
+pending until you click Allow. Firefox and Safari can't write to folders, and the app
+says so when you try.
+
+Setup offers "Folder on this device" too. Natively, leaving the site address empty makes
+a local-only identity whose address is the folder's `file://` URL.
+
 **Site addresses.** An identity can have several site addresses (its canonical
 locations), and they can change over time. Each destination may name the address it
 serves. Under Publish an admin device can list an address, make one primary (shown

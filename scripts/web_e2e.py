@@ -69,6 +69,7 @@ def main():
             page.on("console", lambda m: (logs.append(m.text), errors.append(m.text) if "Error" in m.text else None))
             page.goto("http://127.0.0.1:8790/")
             page.get_by_text("Welcome to Coulomb").wait_for(timeout=120_000)
+            assert page.locator("wa-option", has_text="Folder on this device").count() == 1  # offered at setup
             inputs = page.locator("wa-input")
             for i, v in enumerate(["Alice", f"{FAKE}/site/", "alice/site", "gh-pages", "ghp_T0KEN",
                                    f"{FAKE}/api", "correct horse"]):
@@ -141,6 +142,42 @@ def main():
             page.get_by_text("Unlock", exact=True).click()
             page.get_by_text("hello from the browser #wasm").wait_for(timeout=120_000)
             print("after reload: locked, wrong passphrase refused, unlocked; timeline restored from IndexedDB")
+
+            # a folder on this computer: the picker is stubbed with a folder in the origin-private file
+            # system (a real directory handle: stored in IndexedDB, written from the worker)
+            page.evaluate("""async () => {
+                const root = await navigator.storage.getDirectory();
+                const d = await root.getDirectoryHandle("mysite", {create: true});
+                const w = await (await d.getFileHandle("index.html", {create: true})).createWritable();
+                await w.write("hand-made"); await w.close();
+                window.showDirectoryPicker = async () => d; }""")
+            page.get_by_text("Publish", exact=True).first.click()
+            page.get_by_text("Add a destination", exact=True).wait_for(timeout=30_000)
+            page.evaluate("""() => { const s = [...document.querySelectorAll("wa-select")].pop();
+                s.value = "2"; s.dispatchEvent(new Event("change")); }""")
+            page.get_by_text("Choose folder…").click()
+            page.get_by_text("already has files (index.html)", exact=False).wait_for(timeout=30_000)
+            sw = page.locator("wa-switch", has_text="Use it even if it already has files")
+            sw.locator("[part~=control]").click()
+            page.get_by_text("Add", exact=True).click()
+
+            def opfs(path):
+                return page.evaluate("""async (path) => { let d = await (await navigator.storage.getDirectory())
+                    .getDirectoryHandle("mysite"); const parts = path.split("/"); const name = parts.pop();
+                    try { for (const p of parts) d = await d.getDirectoryHandle(p);
+                          return await (await (await d.getFileHandle(name)).getFile()).text(); }
+                    catch (e) { return null; } }""", path)
+
+            until(lambda: "hello from the browser" in (opfs("index.html") or ""), "site copied into the folder",
+                  lambda: (page.locator("body").inner_text()[-600:], "\n".join(logs[-10:])[-2000:]))
+            mark = json.loads(opfs(".coulomb-site.json"))
+            backed_up = page.evaluate("""async () => { const d = await (await (await navigator.storage
+                .getDirectory()).getDirectoryHandle("mysite")).getDirectoryHandle(".coulomb-backup");
+                for await (const [stamp, s] of d.entries()) return await (await (await s.getFileHandle("index.html"))
+                    .getFile()).text(); }""")
+            print("folder:", "claimed by", mark["identity"][:16] + "…", "; hand-made index.html backed up:",
+                  backed_up == "hand-made")
+            assert backed_up == "hand-made"
             assert not [e for e in errors if "PythonError" in e], errors
             browser.close()
         print("OK")

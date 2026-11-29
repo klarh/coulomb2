@@ -40,6 +40,15 @@ async def handle(method: str, args: str) -> str:
         return json.dumps({"error": f"unknown method {method}", "kind": "ValueError"})
     try:
         result = getattr(_ctl, method)(*json.loads(args))
+        if method == "flush":  # browser folders: copy what the flush put in their shadow copies
+            from .webfolder import browser_fs, drain_client
+
+            await drain_client(_ctl, browser_fs())
+            result = {pid: _ctl.profile(pid).status() for pid in result}
+        elif method == "remove_destination":
+            from .webfolder import browser_fs
+
+            await browser_fs().forget(json.loads(args)[1])
     except Exception as e:  # noqa: BLE001 -- returned to the page, shown to the user
         return json.dumps({"error": str(e), "kind": type(e).__name__})
     finally:

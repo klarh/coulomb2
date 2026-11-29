@@ -70,9 +70,9 @@ def test_app_flow(tmp_path, monkeypatch):
 
     # destinations: add a folder mirror; it's published to on the next flush
     app.go("publish")
-    app.add_kind.value = "Folder"
+    app.add_kind.value = "Folder on this device"
     app._kind_changed(app.add_kind)
-    app.add_inputs["path"].value = str(tmp_path / "mirror")
+    app.folder_path.value = str(tmp_path / "mirror")
     app.add_serves.value = "https://alice.example/"  # it serves a second site address
     run(app.on_add_destination(None))
     assert app.status.text == "", app.status.text
@@ -93,7 +93,7 @@ def test_app_flow(tmp_path, monkeypatch):
     app.show_setup()
     app.name_in.value = "Bob"
     app.loc_in.value = "https://bob.example/"
-    app.dest_mode.value = app.dest_mode.items[1].value
+    app.dest_mode.value = appmod.LATER
     run(app.on_setup(None))
     bob = app.pid
     assert app.status.text == "" and len(app.ov["identities"]) == 2
@@ -116,6 +116,26 @@ def test_app_flow(tmp_path, monkeypatch):
     assert any("Really remove" in t for t in texts(app.remove_box))
     run(app.on_remove(None))
     assert [i["id"] for i in app.ov["identities"]] == [alice] and app.pid == alice
+
+    # a local-only identity set up with a folder (its address: the folder's file: URL)
+    app.show_setup()
+    app.name_in.value = "Carol"
+    app.dest_mode.value = appmod.FOLDER
+    app._dest_mode_changed(app.dest_mode)
+    app.folder_path.value = str(tmp_path / "carol")
+    run(app.on_setup(None))
+    assert app.status.text == "", app.status.text
+    run(app.flush_now())
+    assert (tmp_path / "carol" / "index.html").exists()
+    assert run(app.call("whoami", app.pid))["locations"][0] == (tmp_path / "carol").as_uri() + "/"
+    (tmp_path / "busy").mkdir()
+    (tmp_path / "busy" / "mine.txt").write_text("x")
+    app.go("publish")
+    app.add_kind.value = appmod.FOLDER
+    app._kind_changed(app.add_kind)
+    app.folder_path.value = str(tmp_path / "busy")
+    run(app.on_add_destination(None))
+    assert "already has files (mine.txt)" in app.status.text
 
     # errors go to the status line, not into the toolkit
     assert run(app.run("Joining", "join", "not an id", "https://x/", [])) is appmod.FAILED
