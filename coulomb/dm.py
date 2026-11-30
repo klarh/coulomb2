@@ -51,6 +51,18 @@ class DMError(ValueError):
     pass
 
 
+class _Item:
+    """An inbox item's record, shaped like a stored entity for `_process`."""
+
+    def __init__(self, id_: bytes, owner: bytes, created: int, record: dict):
+        self.id, self.owner, self.created, self.record = id_, owner, created, record
+
+
+def message_id(sender: bytes, nonce: bytes) -> bytes:
+    """The id of a message delivered by an inbox (it has no entity id)."""
+    return hpke.hkdf(sender + nonce, b"coulomb-message-id/v1", 32)
+
+
 def epoch(at_ms: int) -> int:
     return at_ms // WEEK_MS
 
@@ -62,10 +74,12 @@ def _key(iid: bytes, wid: bytes) -> str:
 class Messenger:
     """A repo's messaging: `send`, `receive`, `conversation`."""
 
-    def __init__(self, repo):
+    def __init__(self, repo, net=None):
         self.repo = repo
+        self.net = net  # posts to live services (coulomb.services.HttpNet by default)
         self._st: dict | None = None
         self._auths: dict[bytes, tuple] = {}
+        self._extra: dict[bytes, tuple] = {}  # strangers: (authority, {wid: devkeys}) carried in inbox items
 
     # --- device-local state -----------------------------------------------------------
 
@@ -143,7 +157,7 @@ class Messenger:
             return self.repo.authority
         seen = self.repo.store.last_seen(iid)
         if seen is None:
-            return None
+            return self._extra[iid][0] if iid in self._extra else None
         cached = self._auths.get(iid)
         if cached is None or cached[0] != seen:
             env = self.repo.store.envelope(iid)
@@ -158,6 +172,8 @@ class Messenger:
         if auth is None:
             return {}
         out = {}
+        if self.repo.store.last_seen(iid) is None and iid in self._extra:
+            return dict(self._extra[iid][1])
         for k, _ in self.repo.store.range("time", *prefix_range(time_prefix(DEVKEYS)), owner=iid):
             e = self.repo.store.entity(entity_of_key(k))
             if not (e and e.live and e.type == DEVKEYS):
@@ -205,12 +221,46 @@ class Messenger:
 
     # --- sending ----------------------------------------------------------------------
 
+    def _signer(self) -> tuple:
+        return SigningKey(self.repo.keys["publisher"]), self.repo.iid, self.repo.keys["wid"], self.repo.clock()
+
+    def _net(self):
+        if self.net is None:
+            from .services import HttpNet
+
+            self.net = HttpNet()
+        return self.net
+
+    def _claim(self, iid: bytes, wid: bytes) -> list | None:
+        """A one-time prekey pair for that device from its identity's prekey
+        service, checked against its device key; None if there's no service,
+        it's out, or unreachable (then the signed prekeys do: C.B.9)."""
+        from .services import ServiceError, call
+        from .transport import FetchError
+
+        auth = self.authority(iid)
+        svc = auth.service("prekeys") if auth else None
+        if svc is None:
+            return None
+        try:
+            k = call(self._net(), svc, "claim", {"wid": wid})
+        except (ServiceError, FetchError, OSError, ValueError):
+            return None
+        dev = (auth.writers.get(wid) or {}).get("device")
+        if not (isinstance(k, dict) and k.get("wid") == wid and dev and verify_struct(dev, "onetime-prekey", k)):
+            return None
+        return [k["id"], k["opk"], k["pqopk"]]
+
     def _session_for(self, iid: bytes, wid: bytes, dk: dict) -> dict:
         lst = self.st["sessions"].setdefault(_key(iid, wid), [])
         for s in lst:
             if ratchet.can_send(s):
                 return s
-        s = ratchet.initiate(self.st["ik"], self.repo.keys["wid"], wid, dk)
+        bundle = dict(dk)
+        otk = self._claim(iid, wid)
+        if otk:
+            bundle["otk"] = otk
+        s = ratchet.initiate(self.st["ik"], self.repo.keys["wid"], wid, bundle)
         lst.insert(0, s)
         del lst[SESSIONS_PER_DEVICE:]
         return s
@@ -265,19 +315,160 @@ class Messenger:
         common, theirs, ours = self._build(members, tag, secret, inner)
         return self.repo.create(self._record(common, theirs + ours))
 
+    def _envelope(self, to: bytes, about: bytes, rec: dict, at: int) -> bytes:
+        """An inbox item: who it's from and the record, sealed to `to`'s box
+        key (the inbox sees neither). It carries our identity and device
+        keys, so someone who doesn't follow us can still open it."""
+        auth = self.authority(to)
+        me = self.repo.iid
+        env = {"from": me, "wid": self.repo.keys["wid"], "to": about, "at": at, "record": rec,
+               "devkeys": self.devkeys(me).get(self.repo.keys["wid"])}
+        ident = self.repo.store.envelope(me)
+        if len(encode(ident)) < 64 * 1024:
+            env["identity"] = ident
+        enc, ct = hpke.seal(auth.box["pub"], encode(env), info=b"coulomb-inbox/v1" + to)
+        return encode({"n": auth.box["n"], "enc": enc, "ct": ct})
+
+    def delivery(self, peer: bytes) -> str:
+        """Per conversation (C.B.9): "live" (an inbox when they have one, else
+        published; the default), "required" (their inbox or nothing), "static"."""
+        return self.st.setdefault("delivery", {}).get(peer.hex(), "live")
+
+    def set_delivery(self, peer: bytes, mode: str):
+        if mode not in ("live", "required", "static"):
+            raise DMError("delivery is live, required or static")
+        self.st.setdefault("delivery", {})[peer.hex()] = mode
+        self.save()
+
+    def _with_token(self, peer: bytes, inner: dict) -> dict:
+        """The first message to a contact carries a token for our inbox, so
+        theirs isn't treated as a stranger's (C.B.9)."""
+        from .services import ServiceError, call
+        from .transport import FetchError
+
+        svc = self.repo.authority.service("inbox")
+        out = self.st.setdefault("tokens_out", {})
+        if svc is None or peer.hex() in out:
+            return inner
+        tok = os.urandom(16)
+        try:
+            call(self._net(), svc, "add_token", {"token": tok}, self._signer())
+        except (ServiceError, FetchError, OSError):
+            return inner
+        out[peer.hex()] = tok
+        return {**inner, "_inbox_token": tok}
+
     def send(self, peer: bytes, inner: dict) -> bytes:
         """Send `inner` (a record: a map with a text "type") to `peer`; returns
-        the message's entity id. The other devices of ours get it too."""
+        the message id. The other devices of ours get it too. Delivered by
+        their inbox if they list one (see `delivery`), else published."""
         if not isinstance(inner, dict) or not isinstance(inner.get("type"), str):
             raise DMError("a message is a record (a map with a 'type')")
         if peer == self.repo.iid:
             raise DMError("that's you")
+        from .services import ServiceError
+        from .transport import FetchError
+
         now = self.repo.clock()
         secret, _ = self._pair(peer)
-        eid = self._seal([peer], self.tag(peer, epoch(now)), secret, inner)
-        self._remember(eid, peer, self.repo.iid, self.repo.keys["wid"], now, inner)
+        tag = self.tag(peer, epoch(now))
+        mode, auth = self.delivery(peer), self.authority(peer)
+        inbox = auth.service("inbox") if auth and mode != "static" else None
+        sent = self._with_token(peer, inner)
+        via = "published"
+        if inbox is None and mode == "required":
+            raise DMError("they have no inbox, and this conversation requires one")
+        if inbox is not None:
+            try:
+                mid, extra = self._send_live(peer, inbox, tag, secret, sent, now)
+                self._remember(mid, peer, self.repo.iid, self.repo.keys["wid"], now, inner, via="inbox", **extra)
+                self.save()
+                return mid
+            except (ServiceError, FetchError, OSError) as e:
+                if mode == "required":
+                    self.save()
+                    raise DMError(f"their inbox didn't take it: {e}") from None
+                via = "published (their inbox was unreachable)"
+        eid = self._seal([peer], tag, secret, sent)
+        self._remember(eid, peer, self.repo.iid, self.repo.keys["wid"], now, inner, via=via)
         self.save()
         return eid
+
+    def _send_live(self, peer, inbox, tag, secret, inner, now) -> tuple[bytes, dict]:
+        from .services import call
+
+        me = self.repo.iid
+        common, theirs, ours = self._build([peer], tag, secret, inner)
+        mid = message_id(me, common["nonce"])
+        tok = self.st.setdefault("tokens_in", {}).get(peer.hex())
+        args = {"item": self._envelope(peer, peer, self._record(common, theirs), now)}
+        if tok:
+            args["token"] = tok
+        got = call(self._net(), inbox, "submit", args)
+        extra = {"unsend": {"url": inbox["url"], "key": inbox["key"], "id": got["id"], "secret": got["unsend"]}}
+        if ours:  # our own copy: our inbox if we have one, else published under the pair's tag
+            mine = self.repo.authority.service("inbox")
+            own = self._record(common, ours)
+            if mine is None or not self._submit_own(mine, peer, own, now):
+                self.repo.create(own)
+        return mid, extra
+
+    def _submit_own(self, inbox: dict, peer: bytes, own: dict, now: int) -> bool:
+        from .services import ServiceError, call
+        from .transport import FetchError
+
+        try:
+            call(self._net(), inbox, "submit", {"item": self._envelope(self.repo.iid, peer, own, now)},
+                 self._signer())
+        except (ServiceError, FetchError, OSError):
+            return False  # then it's published, under the pair's tag
+        return True
+
+    def unsend(self, mid: bytes) -> bool:
+        """Ask their inbox to delete a message no device of theirs fetched yet.
+        (A published message can only be deleted: copies may exist.)"""
+        from .services import ServiceError, call
+        from .transport import FetchError
+
+        x = next((x for x in self.st["history"] if x["id"] == mid), None)
+        u = x and x.get("unsend")
+        if not u:
+            return False
+        try:
+            ok = call(self._net(), {"url": u["url"], "key": u["key"]}, "unsend",
+                      {"id": u["id"], "secret": u["secret"]})["deleted"]
+        except (ServiceError, FetchError, OSError):
+            return False
+        if ok:
+            self.st["history"].remove(x)
+            self.save()
+        return ok
+
+    def replenish_prekeys(self, low: int = 10, batch: int = 20) -> int:
+        """Keep our prekey service stocked with one-time prekey pairs (each
+        signed by this device's key); returns how many it holds."""
+        from .services import ServiceError, call
+        from .transport import FetchError
+
+        svc = self.repo.authority.service("prekeys")
+        if svc is None or self.ensure_devkeys() is None:
+            return 0
+        dev = SigningKey(self.repo.keys["publisher"])
+        try:
+            have = call(self._net(), svc, "count", {}, self._signer())
+            if have >= low:
+                return have
+            keys, otk = [], self.st.setdefault("otk", {})
+            for _ in range(batch):
+                kid, sk, seed = os.urandom(8), x25519.generate(), mlkem.generate()
+                otk[kid.hex()] = [sk, seed]
+                keys.append(dev.sign_struct("onetime-prekey", {"wid": self.repo.keys["wid"], "id": kid,
+                                                               "opk": x25519.public(sk),
+                                                               "pqopk": mlkem.public(seed)}))
+            self.save()
+            return call(self._net(), svc, "upload", {"keys": keys}, self._signer())
+        except (ServiceError, FetchError, OSError):
+            return 0
 
     # --- receiving --------------------------------------------------------------------
 
@@ -318,8 +509,15 @@ class Messenger:
                     pq = next((x for x in st["pq"] if x[0] == init.get("pqspk")), None)
                     if dk is None or dk["ik"] != init.get("ik") or spk is None or pq is None:
                         continue
+                    otk = None
+                    if "otk" in init and isinstance(init["otk"], bytes):
+                        otk = st.setdefault("otk", {}).pop(init["otk"].hex(), None)  # used once, then gone
+                        if otk is None:
+                            st.setdefault("flags", []).append(
+                                {"at": now, "what": "a one-time prekey was used twice: the prekey service "
+                                                    "may have handed it out again"})
                     try:
-                        cands = [ratchet.respond(st["ik"], spk[1], pq[1], init, me_wid)]
+                        cands = [ratchet.respond(st["ik"], spk[1], pq[1], init, me_wid, otk)]
                     except ratchet.RatchetError:
                         continue
             for s in cands:
@@ -351,6 +549,10 @@ class Messenger:
         if not (isinstance(inner, dict) and isinstance(inner.get("type"), str)):
             self.st["seen"][e.id.hex()] = 1
             return None
+        if "_inbox_token" in inner:  # their inbox's token for us
+            tok = inner.pop("_inbox_token")
+            if isinstance(tok, bytes) and owner != self.repo.iid:
+                self.st.setdefault("tokens_in", {})[owner.hex()] = tok
         if inner["type"] == GROUP and isinstance(conv, bytes):
             self._absorb_group(inner, owner)
         if self._remember(e.id, conv, owner, rec["from"], e.created, inner, **extra):
@@ -403,8 +605,81 @@ class Messenger:
                         if item:
                             new.append(item)
         new += self._receive_groups()
+        new += self.fetch_inbox(peers)
         self.save()
         return new
+
+    def _open_envelope(self, data: bytes) -> dict | None:
+        try:
+            item = decode(data)
+            key = self.repo.box_keyring().get(item["n"])
+            if key is None:
+                return None
+            env = decode(hpke.open(key[0], item["enc"], item["ct"], info=b"coulomb-inbox/v1" + self.repo.iid))
+        except (CryptoError, ValueError, KeyError, TypeError):
+            return None
+        ok = (isinstance(env, dict) and isinstance(env.get("from"), bytes) and isinstance(env.get("to"), bytes)
+              and isinstance(env.get("record"), dict) and isinstance(env.get("at"), int))
+        return env if ok else None
+
+    def fetch_inbox(self, contacts=()) -> list[dict]:
+        """Read our inbox (C.B.9): open each item, process its record like a
+        published one, then acknowledge it (the inbox deletes it once every
+        device of ours has). From someone outside `contacts`, it's a message
+        request: their identity and device keys come in the item."""
+        from .services import ServiceError, call
+        from .transport import FetchError
+
+        svc = self.repo.authority.service("inbox")
+        if svc is None or self.ensure_devkeys() is None:
+            return []
+        try:
+            items = call(self._net(), svc, "fetch", {}, self._signer())
+        except (ServiceError, FetchError, OSError):
+            return []
+        me, contacts, new, done = self.repo.iid, set(contacts), [], []
+        for it in items:
+            done.append(it["id"])
+            env = self._open_envelope(it["data"])
+            if env is None:
+                continue
+            sender, rec = env["from"], env["record"]
+            conv = env["to"] if sender == me else sender
+            stranger = sender != me and sender not in contacts and self.repo.store.last_seen(sender) is None
+            if stranger and not self._learn_stranger(sender, env):
+                continue
+            mid = message_id(sender, rec.get("nonce") or b"")
+            if mid.hex() in self.st["seen"]:
+                continue
+            try:
+                secret, _ = self._pair(conv)
+            except DMError:
+                continue
+            ikey = self._init_key(secret, rec.get("tag") or b"")
+            pseudo = _Item(mid, sender, env["at"], rec)
+            item = self._process(pseudo, conv, ikey, via="inbox",
+                                 **({"request": True} if sender != me and sender not in contacts else {}))
+            if item:
+                new.append(item)
+        if done:
+            try:
+                call(self._net(), svc, "ack", {"ids": done}, self._signer())
+            except (ServiceError, FetchError, OSError):
+                pass  # fetched again next time; the history dedupes
+        return new
+
+    def _learn_stranger(self, iid: bytes, env: dict) -> bool:
+        """Verify the identity and device keys a stranger's item carries."""
+        try:
+            auth = verify_identity(env.get("identity"), iid, served=EVERY_LOCATION)
+        except (ValueError, TypeError):
+            return False
+        dk = env.get("devkeys")
+        g = auth.writers.get(dk.get("wid")) if isinstance(dk, dict) else None
+        if not (g and g.get("end") is None and g.get("device") and verify_struct(g["device"], "devkeys", dk)):
+            return False
+        self._extra[iid] = (auth, {dk["wid"]: dk})
+        return True
 
     def conversation(self, conv) -> list[dict]:
         """History of one conversation (a peer's identity, or a group id),

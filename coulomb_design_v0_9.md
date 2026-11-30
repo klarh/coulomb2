@@ -774,10 +774,10 @@ Start with the smallest verifiable `mine` checkpoint, the three core maps, one f
 | Page chunking parameter | target 20, max 3×target, min-size merging opt-in (M5 measurement) | app UX feedback |
 | Secret key storage | **decided:** sealed (`coulomb.vault`) under a keystore- or passphrase-derived master key, in the app and the CLI (II.14) | — |
 | Recovery-key rotation | not supported (new identity); recovery itself works (`take_over`, C.R) | specified: pre-rotated user-defined recovery policies and resets (C.P) |
-| Private data (follows, mutes, drafts) and direct messages | follows are public records; no private data or messages | specified (C.B): sealed records with post-quantum HPKE; a personal box; messages on PQXDH and the Double Ratchet (static tier) with optional live services (inbox, prekeys, sequencer, witness) |
+| Private data (follows, mutes, drafts) and direct messages | **implemented (C.B):** private follows by default, mutes, bookmarks and drafts in the personal box; messages on PQXDH and the Double Ratchet (static tier); inbox, prekey and witness services | the sequencer with MLS groups (C.B.9); external review (C.B.10 step 7) before messages are offered to anyone |
 | Multiple competing publishers per view | **decided (v4, C.D):** every device publishes `mine` by pull-bump-push; siblings are tolerated; confirmation guarantees convergence. `full` stays with the publishers its scope names | — |
-| Notification/inbox for unknown repliers | out of scope (follow-based only) | Stage 1 design |
-| Encrypted/private messages | out of scope | separate design |
+| Notification/inbox for unknown repliers | messages: an identity's inbox takes message requests from strangers (C.B.9); public replies stay follow-based | Stage 1 design |
+| Encrypted/private messages | **implemented (C.B.7, C.B.9)** | external review |
 | Profile as singleton | latest `coulomb.profile@1` by `time` | if apps need other singletons |
 | URL normalization for `about` | minimal (scheme/host case, drop fragment) | URL-discussion app work |
 | Authority revocation of *publishers* invalidating old checkpoints | current authority must still grant signer | if archival verification is needed |
@@ -1683,6 +1683,20 @@ state, starts a new session to the sender device and sends a control message
 
 ### C.B.9 Live services
 
+**Status: inbox, prekeys and witness implemented** (`coulomb/services.py`; tests in
+`tests/test_services.py`); the **sequencer and MLS groups are not** (groups use pairwise slots,
+C.B.7). Each service runs as `python -m coulomb.services inbox|prekeys|witness`, a small HTTP
+server that keeps its state in one file and prints its key. The authority lists `services`
+(≤ 8; kinds inbox, prekeys, sequencer). Differences from the plan below:
+- **Fallback is immediate:** an unreachable inbox falls back to publishing at once (marked on the
+  message), not after 10 minutes of retries. "Live required" fails instead.
+- **The inbox item** carries the sender's identity envelope and device keys, so a stranger's
+  message request opens without following them.
+- **The sender's own copy** goes to its own inbox as a device-signed submission (not counted
+  as a stranger's).
+- **Not yet:** push, witnesses standing in for a lapsed recovery location (C.P.3), and asking
+  witnesses on first contact anywhere but the app's follow (it checks when witnesses are set).
+
 An identity lists its services in the authority. Admins edit the list like locations, and
 each service signs its responses with its own key:
 
@@ -1797,6 +1811,10 @@ each service signs its responses with its own key:
 6. **Live services:** the inbox first (the biggest gain: no archive, strangers, deniability),
    then prekeys, then witnesses, then the sequencer with MLS.
 7. **External review** of steps 2, 3 and 5 before messages are offered to anyone.
+
+**Progress:** steps 1–5 are done. Step 6 has the inbox, prekeys and witnesses; the sequencer
+with MLS is open. The box backup key (C.B.2) is open too. Step 7 is for people outside this
+project.
 
 ---
 

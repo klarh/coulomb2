@@ -905,7 +905,8 @@ class CoulombApp(toga.App):
         for c in [] if convs is FAILED else convs:
             have.add(c["identity"])
             self.conv_box.add(row(avatar(c["name"] or "?"), col(
-                Text(c["name"] or short_id(c["identity"]), style=Pack(font_weight="bold")),
+                Text((c["name"] or short_id(c["identity"])) + (" · message request" if c["request"] else ""),
+                     style=Pack(font_weight="bold")),
                 muted(f"{c['last'][:80]} · {when(c['at'])}"), flex=1),
                 button("Open", lambda w, i=c["identity"], n=c["name"]: self.open_conversation(i, n), "quiet"),
                 margin_bottom=M, align_items="center"))
@@ -924,9 +925,10 @@ class CoulombApp(toga.App):
         self.msg_peer, self.msg_name = identity, name
         self.msg_list = col()
         self.msg_in = theme.text_area(2, placeholder="Message")
+        self.msg_delivery = col()
         back = row(button("← Messages", lambda w: self.go("messages"), "quiet"), margin_bottom=6)
         self.show(col(self.header(), self.nav("messages"), back,
-                      card(h2(name or short_id(identity)), self.msg_list,
+                      card(h2(name or short_id(identity)), self.msg_delivery, self.msg_list,
                            self.msg_in, row(spacer(), button("Refresh", self.on_message_refresh, "quiet"),
                                             button("Send", self.on_send_message, "primary"), margin_top=M))),
                   "messages")
@@ -934,12 +936,23 @@ class CoulombApp(toga.App):
 
     async def _conversation_loaded(self):
         ms = await self.run("Loading", "conversation", self.pid, self.msg_peer)
+        dv = await self.run("Loading", "delivery", self.pid, self.msg_peer)
+        self.msg_delivery.clear()
+        if dv is not FAILED and dv["inbox"]:
+            sw = theme.switch("Only by their inbox (never published)", value=dv["mode"] == "required")
+            sw.on_change = self.on_delivery
+            self.msg_delivery.add(sw, muted("They have an inbox: messages go there and aren't published. "
+                                            "If it's unreachable, they're published instead unless this is on.",
+                                            margin_bottom=8))
         self.msg_list.clear()
         for m in [] if ms is FAILED else ms:
             if "notice" in m:
                 self.msg_list.add(muted(f"{m['notice']} · {when(m['at'])}", margin_bottom=6))
                 continue
-            line = col(Text(m["text"]), muted(("You · " if m["mine"] else "") + when(m["at"])), margin_bottom=8)
+            how = " · by inbox" if m.get("via") == "inbox" else (
+                " · published (their inbox was unreachable)" if "unreachable" in m.get("via", "") else "")
+            line = col(Text(m["text"]), muted(("You · " if m["mine"] else "") + when(m["at"]) + how),
+                       margin_bottom=8)
             theme.add_class(line, "c-msg-mine" if m["mine"] else "c-msg")
             self.msg_list.add(line)
         if ms is not FAILED and not ms:
@@ -950,6 +963,9 @@ class CoulombApp(toga.App):
             self.msg_in.value = ""
             self.publish_soon(reset=True)
             await self._conversation_loaded()
+
+    async def on_delivery(self, widget):
+        await self.run("Saving", "set_delivery", self.pid, self.msg_peer, "required" if widget.value else "live")
 
     async def on_message_refresh(self, widget):
         if await self.run("Fetching", "sync", self.pid) is not FAILED:
@@ -966,7 +982,9 @@ class CoulombApp(toga.App):
         self.cert_in = toga.TextInput(placeholder="admin certificate")
         self.recovery_in = toga.PasswordInput(placeholder="64 hexadecimal characters")
         self.device_box = col()
+        self.services_box = col()
         asyncio.ensure_future(self._devices_loaded())
+        asyncio.ensure_future(self._services_loaded())
         return col(
             card(h2("Add a device"),
                  muted("1. On the new device, choose “Join my identity from another device”.\n"
@@ -980,6 +998,7 @@ class CoulombApp(toga.App):
                        margin_bottom=10),
                  self.cert_in, button("Install", self.on_install, margin_top=M)),
             card(h2("Your devices"), self.device_box),
+            card(h2("Live services"), self.services_box),
             card(h2("Lost the device you started on?"),
                  muted("The device you created this identity on holds its controller key. If it's lost or "
                        "stolen, your recovery key makes this device the controller instead: every other "
@@ -988,6 +1007,51 @@ class CoulombApp(toga.App):
                  field("Recovery key", self.recovery_in),
                  button("Make this device the controller", self.on_replace_controller, "danger")),
         )
+
+    async def _services_loaded(self):
+        sv = await self.run("Loading", "services", self.pid)
+        box = self.services_box
+        box.clear()
+        if sv is FAILED:
+            return
+        box.add(muted("Optional servers that add what static hosting can't: an inbox delivers messages "
+                      "without publishing them (and lets people you don't follow write to you); a prekey "
+                      "service gives first messages full forward secrecy. Without them, messages are "
+                      "published, sealed.", margin_bottom=8))
+        for s in sv["services"]:
+            box.add(row(col(Text(s["kind"].title(), style=Pack(font_weight="bold")), muted(s["url"]), flex=1),
+                        button("Remove", lambda w, s=s: asyncio.ensure_future(self._set_services(
+                            [x for x in sv["services"] if x is not s])), "quiet") if sv["admin"] else None,
+                        align_items="center", margin_bottom=M))
+        if sv["admin"]:
+            self.svc_kind = theme.selection(["inbox", "prekeys"])
+            self.svc_url = toga.TextInput(placeholder="https://inbox.you.example/")
+            self.svc_key = toga.TextInput(placeholder="the key it printed when it started")
+            box.add(field("Kind", self.svc_kind), field("Address", self.svc_url), field("Service key", self.svc_key),
+                    button("Add service", lambda w: asyncio.ensure_future(self._set_services(
+                        [*sv["services"], {"kind": str(self.svc_kind.value), "url": self.svc_url.value,
+                                           "key": self.svc_key.value}])), margin_top=M))
+        w = sv["witnesses"]
+        box.add(h2("Witnesses"), muted("Yours, for following someone new: they check the identity you fetched "
+                                       "is the one everyone sees. " + (f"{len(w['list'])} set, {w['k']} must agree."
+                                                                      if w["list"] else "None set."),
+                                       margin_bottom=8))
+        self.wit_url = toga.TextInput(placeholder="https://witness.example/")
+        self.wit_key = toga.TextInput(placeholder="its key")
+        box.add(field("Address", self.wit_url), field("Key", self.wit_key),
+                row(button("Add witness", lambda w_: asyncio.ensure_future(self._set_witnesses(
+                    [*w["list"], {"url": self.wit_url.value, "key": self.wit_key.value}], w["k"])), "quiet"),
+                    button("Clear", lambda w_: asyncio.ensure_future(self._set_witnesses([], 1)), "quiet"),
+                    margin_top=M))
+
+    async def _set_services(self, services):
+        if await self.run("Saving", "set_services", self.pid, services) is not FAILED:
+            self.publish_soon(reset=True)
+            await self._services_loaded()
+
+    async def _set_witnesses(self, ws, k):
+        if await self.run("Saving", "set_witnesses", self.pid, ws, min(max(1, k), max(1, len(ws)))) is not FAILED:
+            await self._services_loaded()
 
     async def _devices_loaded(self):
         who = await self.run("Loading", "whoami", self.pid)

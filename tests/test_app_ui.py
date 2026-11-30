@@ -283,3 +283,5 @@ def test_social_views(tmp_path, monkeypatch):
     app.go("devices")
     run(app._devices_loaded())
     assert any("this device" in t for t in texts(app.device_box))
+    run(app._services_loaded())
+    assert "Witnesses" in texts(app.services_box)

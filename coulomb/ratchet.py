@@ -83,9 +83,10 @@ def _hdecrypt(hk: bytes | None, data: bytes) -> list | None:
 # --- PQXDH ------------------------------------------------------------------------------
 
 
-def _session_keys(dh1, dh2, dh3, ss, s_wid, r_wid) -> tuple[bytes, bytes, bytes]:
-    """SK -> (root key, Alice's header key HKA, Bob's next header key NHKB)."""
-    sk = hkdf(b"\xff" * 32 + dh1 + dh2 + dh3 + ss, PQXDH_INFO + s_wid + r_wid, 96)
+def _session_keys(dh1, dh2, dh3, ss, s_wid, r_wid, extra=b"") -> tuple[bytes, bytes, bytes]:
+    """SK -> (root key, Alice's header key HKA, Bob's next header key NHKB).
+    extra: DH4 || SS2 when a one-time prekey pair was used (C.B.9)."""
+    sk = hkdf(b"\xff" * 32 + dh1 + dh2 + dh3 + extra + ss, PQXDH_INFO + s_wid + r_wid, 96)
     return sk[:32], sk[32:64], sk[64:]
 
 
@@ -95,14 +96,20 @@ def _ad(s_ik: bytes, r_ik: bytes, s_wid: bytes, r_wid: bytes) -> bytes:
 
 def initiate(ik_sk: bytes, s_wid: bytes, r_wid: bytes, bundle: dict) -> dict:
     """(Sender device.) A new session to the device whose verified prekey
-    bundle is `bundle` ({"ik", "spk": [id, pub], "pqspk": [id, pub]}). The
-    state carries `init`, sent with every message until the first reply."""
+    bundle is `bundle` ({"ik", "spk": [id, pub], "pqspk": [id, pub]}, and
+    "otk": [id, x25519 pub, ML-KEM pub] when a prekey service handed out a
+    verified one-time pair). The state carries `init`, sent with every
+    message until the first reply."""
     ek = x25519.generate()
     spk_id, spk = bundle["spk"]
     pq_id, pqspk = bundle["pqspk"]
     ss, ct = mlkem.encaps(pqspk)
+    extra, otk = b"", bundle.get("otk")
+    if otk:
+        ss2, ct2 = mlkem.encaps(otk[2])
+        extra = x25519.shared(ek, otk[1]) + ss2
     rk, hka, nhkb = _session_keys(x25519.shared(ik_sk, spk), x25519.shared(ek, bundle["ik"]),
-                                  x25519.shared(ek, spk), ss, s_wid, r_wid)
+                                  x25519.shared(ek, spk), ss, s_wid, r_wid, extra)
     s_ik = x25519.public(ik_sk)
     dhs = x25519.generate()
     rk, cks, nhks = _kdf_rk(rk, x25519.shared(dhs, spk))
@@ -111,21 +118,28 @@ def initiate(ik_sk: bytes, s_wid: bytes, r_wid: bytes, bundle: dict) -> dict:
             "dhs": dhs, "dhr": spk, "rk": rk, "cks": cks, "ckr": None,
             "hks": hka, "hkr": None, "nhks": nhks, "nhkr": nhkb, "ns": 0, "nr": 0, "pn": 0, "skipped": [],
             "init": {"to": r_wid, "from": s_wid, "ik": s_ik, "ek": ek_pub, "spk": spk_id, "pqspk": pq_id,
-                     "ct": ct}}
+                     "ct": ct, **({"otk": otk[0], "ct2": ct2} if otk else {})}}
 
 
-def respond(ik_sk: bytes, spk_sk: bytes, pq_seed: bytes, init: dict, r_wid: bytes) -> dict:
+def respond(ik_sk: bytes, spk_sk: bytes, pq_seed: bytes, init: dict, r_wid: bytes,
+            otk: tuple[bytes, bytes] | None = None) -> dict:
     """(Recipient device.) The session an `init` starts, from our identity
-    key and the signed prekeys it names. The caller checks that init["ik"]
-    is the sender device's published identity key."""
+    key and the signed prekeys it names (and the one-time pair `otk` =
+    (x25519 key, ML-KEM seed) if it names one: the caller deletes it). The
+    caller checks that init["ik"] is the sender device's identity key."""
     try:
         dh1 = x25519.shared(spk_sk, init["ik"])
         dh2 = x25519.shared(ik_sk, init["ek"])
         dh3 = x25519.shared(spk_sk, init["ek"])
         ss = mlkem.decaps(pq_seed, init["ct"])
+        extra = b""
+        if "otk" in init:
+            if otk is None:
+                raise RatchetError("the one-time prekey it names is gone (used, or handed out twice)")
+            extra = x25519.shared(otk[0], init["ek"]) + mlkem.decaps(otk[1], init["ct2"])
     except (CryptoError, KeyError, TypeError) as e:
         raise RatchetError(f"bad session init: {e}") from None
-    rk, hka, nhkb = _session_keys(dh1, dh2, dh3, ss, init["from"], r_wid)
+    rk, hka, nhkb = _session_keys(dh1, dh2, dh3, ss, init["from"], r_wid, extra)
     return {"id": init["ek"], "ad": _ad(init["ik"], x25519.public(ik_sk), init["from"], r_wid),
             "dhs": spk_sk, "dhr": None, "rk": rk, "cks": None, "ckr": None,
             "hks": None, "hkr": None, "nhks": nhkb, "nhkr": hka, "ns": 0, "nr": 0, "pn": 0, "skipped": [],

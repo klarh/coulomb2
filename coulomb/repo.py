@@ -436,7 +436,8 @@ class Repo:
         return self._key("publisher"), cert
 
     def _publish_authority(self, *, writers=None, publishers=None, locations=None, gen=None, chain="keep",
-                           controller: SigningKey | None = None, retired="keep", revoked=None, box="keep"):
+                           controller: SigningKey | None = None, retired="keep", revoked=None, box="keep",
+                           services="keep"):
         """Sign and store the next authority state, as the controller or as an
         admin (the envelope then carries this device's admin cert)."""
         cur = self.authority
@@ -457,6 +458,7 @@ class Repo:
             cur.retired if retired == "keep" else retired,
             revoked,
             cur.box if box == "keep" else box,
+            cur.services if services == "keep" else services,
         )
         new_env = make_envelope(env["genesis"], env["chain"] if chain == "keep" else chain, auth, admin)
         # our own location factors are met by publishing this to them (readers check that)
@@ -753,6 +755,11 @@ class Repo:
         pubs = dict(self.authority.publishers)
         pubs[key] = set(views)
         self._publish_authority(publishers=pubs)
+
+    def set_services(self, services: list[dict]):
+        """(Admin.) The identity's live services (C.B.9): [{"kind": "inbox" |
+        "prekeys" | "sequencer", "url", "key": the service's public key}]."""
+        self._publish_authority(services=[{"kind": s["kind"], "url": s["url"], "key": s["key"]} for s in services])
 
     def set_locations(self, locations: list[str]):
         self._publish_authority(locations=locations)

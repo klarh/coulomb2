@@ -48,9 +48,10 @@ PROFILE_METHODS = {"whoami", "check_grant", "grant", "install_admin", "post", "f
                    "view", "blob", "like", "repost", "delete", "about", "set_profile", "devices", "revoke_device",
                    "replace_controller", "unfollow", "preferences", "set_public_follows", "mute", "bookmark",
                    "conversations", "conversation", "send_message", "set_message_backup",
-                   "save_draft", "drafts", "delete_draft"}
+                   "save_draft", "drafts", "delete_draft", "set_witnesses", "services", "set_services",
+                   "set_delivery", "delivery"}
 READ_ONLY = {"overview", "security", "whoami", "timeline", "status", "destinations", "following", "locations",
-             "view", "blob", "about", "devices", "preferences", "conversations", "conversation", "drafts"}
+             "view", "blob", "about", "devices", "preferences", "conversations", "conversation", "drafts", "services", "delivery"}
 
 
 class Locked(RuntimeError):
@@ -66,6 +67,7 @@ class Client:
         self.base = Path(base)
         self.fetcher = fetcher or HttpFetcher()
         self.github_request = github_request  # tests: an in-memory GitHub
+        self.service_net = None  # posts to live services (C.B.9); None: HTTP (tests: coulomb.services.LocalNet)
         self.master = platform_master(self.base) if master == "platform" else master
         self._vault: Vault | None = None
         self._profiles: dict[str, Profile] = {}

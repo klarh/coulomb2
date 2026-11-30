@@ -176,6 +176,8 @@ class Profile:
     def app(self) -> App:
         if self._app is None:
             self._app = App(self._open(), self.client.fetcher)
+            if self.client.service_net is not None:
+                self._app.repo.dm.net = self.client.service_net
         return self._app
 
     @property
@@ -669,7 +671,49 @@ class Profile:
         return {"recovery": [k.seed.hex() for k in new]}
 
     def follow(self, identity: str, location: str):
-        self.app.follow(parse_identity(identity.strip()), location.strip())
+        """Follow; with witnesses configured (`set_witnesses`), first check
+        that enough of them saw the same identity at that location (C.B.9)."""
+        iid, loc = parse_identity(identity.strip()), location.strip()
+        w = self.settings.get("witnesses") or {}
+        if w.get("list"):
+            from coulomb.services import witnessed
+            from coulomb.sync import fetch_identity
+
+            loc = loc if loc.endswith("/") else loc + "/"
+            auth, _ = fetch_identity(self.repo.store, iid, [loc], self.client.fetcher)
+            witnessed(self.repo.dm._net(), [{"url": x["url"], "key": unb32(x["key"])} for x in w["list"]],
+                      auth, loc, int(w.get("k") or 1))
+        self.app.follow(iid, loc)
+
+    def set_witnesses(self, witnesses: list[dict], k: int = 1) -> dict:
+        """Your own witnesses ([{"url", "key"}]), and how many must agree on
+        a new account before you follow it. [] turns the check off."""
+        clean = [{"url": x["url"].strip(), "key": x["key"].strip()} for x in witnesses]
+        for x in clean:
+            unb32(x["key"])
+        if clean and not 1 <= int(k) <= len(clean):
+            raise ValueError("k must be between 1 and the number of witnesses")
+        self._save(witnesses={"list": clean, "k": int(k)})
+        return self.settings["witnesses"]
+
+    def services(self) -> dict:
+        """The identity's live services (C.B.9) and this reader's witnesses."""
+        return {"services": [{"kind": s["kind"], "url": s["url"], "key": b32(s["key"])}
+                             for s in self.repo.authority.services],
+                "witnesses": self.settings.get("witnesses") or {"list": [], "k": 1},
+                "admin": self.repo.is_admin}
+
+    def set_services(self, services: list[dict]):
+        """(Admin.) Replace the identity's service list: [{"kind": "inbox" or
+        "prekeys", "url", "key" (the service's key, as it printed it)}]."""
+        self.repo.set_services([{"kind": s["kind"], "url": s["url"].strip(), "key": unb32(s["key"].strip())}
+                                for s in services])
+        return self.services()
+
+    def set_delivery(self, identity: str, mode: str):
+        """Per conversation: "live" (their inbox if they have one, else
+        published), "required" (their inbox or nothing), "static"."""
+        self.repo.dm.set_delivery(parse_identity(identity.strip()), mode)
 
     def following(self) -> list[dict]:
         """Accounts this identity follows: [{"identity", "name", "location",
@@ -718,13 +762,18 @@ class Profile:
 
     def conversations(self) -> list[dict]:
         """[{"identity", "name", "at", "last"}], newest first."""
-        return [{"identity": identity_text(c["peer"]), "name": c["name"], "at": c["at"], "last": c["last"]}
-                for c in self.app.conversations()]
+        return [{"identity": identity_text(c["peer"]), "name": c["name"], "at": c["at"], "last": c["last"],
+                 "request": c["request"]} for c in self.app.conversations()]
 
     def conversation(self, identity: str) -> list[dict]:
         """[{"id", "at", "mine", "text"} or {"id", "at", "notice"}], oldest first."""
         iid = parse_identity(identity.strip())
         return [{**m, "id": m["id"].hex()} for m in self.app.conversation(iid)]
+
+    def delivery(self, identity: str) -> dict:
+        iid = parse_identity(identity.strip())
+        auth = self.repo.dm.authority(iid)
+        return {"mode": self.repo.dm.delivery(iid), "inbox": bool(auth and auth.service("inbox"))}
 
     def send_message(self, identity: str, text: str):
         """End-to-end encrypted to every device of theirs and yours (C.B.7)."""

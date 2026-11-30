@@ -356,6 +356,7 @@ class App:
         try:
             dm.import_transfer()
             dm.restore()
+            dm.replenish_prekeys()
             new = dm.receive(list(self.following()))
             if self.settings()["message_backup"]:
                 dm.backup()
@@ -379,7 +380,8 @@ class App:
                 continue
             items = [x for x in self.repo.dm.conversation(conv) if x["inner"]["type"] == MESSAGE]
             out.append({"peer": conv, "name": self.name(conv) or "", "at": at,
-                        "last": items[-1]["inner"].get("text", "") if items else ""})
+                        "last": items[-1]["inner"].get("text", "") if items else "",
+                        "request": any(x.get("request") for x in items) and conv not in self.following()})
         return out
 
     def conversation(self, iid: bytes) -> list[dict]:
@@ -389,7 +391,8 @@ class App:
             t = x["inner"]["type"]
             if t == MESSAGE:
                 out.append({"id": x["id"], "mine": x["from"] == self.me, "at": x["at"],
-                            "text": str(x["inner"].get("text", ""))})
+                            "text": str(x["inner"].get("text", "")), "via": x.get("via", "published"),
+                            "request": bool(x.get("request"))})
             elif t == RESET:
                 who = "you" if x["from"] == self.me else (self.name(iid) or "they")
                 out.append({"id": x["id"], "at": x["at"], "notice": f"a device of {who} started a new session; "

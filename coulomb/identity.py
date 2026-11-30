@@ -30,6 +30,7 @@ from .crypto import (
 ENVELOPE_MAX = 256 * 1024
 WRITER_ID_LEN = 16
 POLICY_DEPTH, POLICY_LEAVES, POLICY_LOCATIONS = 4, 16, 8
+SERVICES_MAX, SERVICE_KINDS = 8, frozenset({"inbox", "prekeys", "sequencer"})  # C.B.9 (witnesses are the reader's)
 RECOVERY_MAX = 64  # recovery events per identity (each needs the owner's own factors)
 
 
@@ -305,7 +306,7 @@ def retired_digest(body: dict) -> bytes:
 
 
 def make_authority(iid, gen, rev, locations, writers, publishers, prev, at, controller: SigningKey, retired=None,
-                   revoked=(), box=None):
+                   revoked=(), box=None, services=None):
     """writers: {writer_id: grant}; publishers: {pubkey: [views]};
     retired: digest of the latest retired-writers link, if any; revoked: admin
     keys revoked in this generation; box: the identity's box key
@@ -328,6 +329,8 @@ def make_authority(iid, gen, rev, locations, writers, publishers, prev, at, cont
         body["revoked"] = sorted(set(revoked))
     if box is not None:
         body["box"] = box
+    if services:
+        body["services"] = [dict(s) for s in services]
     return controller.sign_struct("authority", body)
 
 
@@ -357,6 +360,10 @@ class VerifiedAuthority:
     signer: bytes | None = None  # key that signed the authority (controller or an admin)
     chain: bytes | None = None  # digest of the latest recovery event (None: never recovered)
     box: dict | None = None  # the identity's box key {"n", "suite", "pub", "tag"} (C.B.2)
+    services: list = field(default_factory=list)  # live services [{"kind", "url", "key"}] (C.B.9)
+
+    def service(self, kind: str) -> dict | None:
+        return next((s for s in self.services if s["kind"] == kind), None)
 
     def may_sign_authority(self, key: bytes, cert: dict | None) -> bool:
         """Can `key` sign the next authority state (with `cert` if an admin)?"""
@@ -515,6 +522,12 @@ def verify_identity(env, expected_id: bytes, last_seen=None, served=None) -> Ver
                              and isinstance(box["n"], int) and box["n"] >= 1 and box["suite"] == 1
                              and isinstance(box["pub"], bytes) and len(box["pub"]) == 1216
                              and isinstance(box["tag"], bytes) and len(box["tag"]) == 32), "bad box key")
+    services = auth.get("services") or []
+    _require(isinstance(services, list) and len(services) <= SERVICES_MAX, "bad services")
+    for s in services:
+        _require(isinstance(s, dict) and set(s) == {"kind", "url", "key"} and s["kind"] in SERVICE_KINDS
+                 and valid_location(s["url"]), "bad service")
+        check_pubkey(s["key"])
 
     digest = struct_digest("authority", auth)
 
@@ -544,4 +557,5 @@ def verify_identity(env, expected_id: bytes, last_seen=None, served=None) -> Ver
         signer=signer,
         chain=head,
         box=box,
+        services=list(services),
     )
