@@ -1575,8 +1575,12 @@ pair(A, B, nA, nB, epoch) = HKDF-SHA256(X25519(A.tag_priv_nA, B.tag_pub_nB),
     ordered by identity id). `time` indexes sealed records as `(type, tag, created, entity)`,
     so a reader selects one pair; the box now reads its own items by its self tag per box key.
     Readers look at the last 4 weeks and the next one.
-  - **Limit:** after either side rotates its box key, the pair's tags change; messages under the
-    old tag that a device hadn't read yet are missed.
+  - **Box key rotation** changes the pair's tags. Senders switch to the new tag; readers keep
+    looking under the old pairs' tags for the window, so unread messages aren't missed. The
+    authority's `box` lists the previous tag key (`"prev": [n, tag]`), and each device
+    remembers the other side's tag keys it has seen until a window after they were replaced
+    (for a side that rotated twice between syncs). Nothing is republished. A revoked device
+    can still spot messages under an old tag for the window, but can't open them.
 - **Groups** use pairwise slots (one per member device, ≤ 32) under a tag from the group secret;
   no sender keys yet. The group state (`coulomb.dm-group@1`: id, members, secret, version) goes to
   each member over the pairwise sessions. Any current member may change it (a stranger may

@@ -359,7 +359,7 @@ class VerifiedAuthority:
     revoked: frozenset = frozenset()  # admin keys revoked in this generation
     signer: bytes | None = None  # key that signed the authority (controller or an admin)
     chain: bytes | None = None  # digest of the latest recovery event (None: never recovered)
-    box: dict | None = None  # the identity's box key {"n", "suite", "pub", "tag"} (C.B.2)
+    box: dict | None = None  # the identity's box key {"n", "suite", "pub", "tag", "prev"?: [n, tag]} (C.B.2)
     services: list = field(default_factory=list)  # live services [{"kind", "url", "key"}] (C.B.9)
 
     def service(self, kind: str) -> dict | None:
@@ -518,10 +518,14 @@ def verify_identity(env, expected_id: bytes, last_seen=None, served=None) -> Ver
     retired = auth.get("retired")
     _require(retired is None or (isinstance(retired, bytes) and len(retired) >= 32), "bad retired digest")
     box = auth.get("box")
-    _require(box is None or (isinstance(box, dict) and set(box) == {"n", "suite", "pub", "tag"}
+    _require(box is None or (isinstance(box, dict) and set(box) - {"prev"} == {"n", "suite", "pub", "tag"}
                              and isinstance(box["n"], int) and box["n"] >= 1 and box["suite"] == 1
                              and isinstance(box["pub"], bytes) and len(box["pub"]) == 1216
                              and isinstance(box["tag"], bytes) and len(box["tag"]) == 32), "bad box key")
+    if box is not None and "prev" in box:  # the previous tag key: readers still look under the old pair tags
+        p = box["prev"]
+        _require(isinstance(p, list) and len(p) == 2 and isinstance(p[0], int) and 1 <= p[0] < box["n"]
+                 and isinstance(p[1], bytes) and len(p[1]) == 32, "bad previous box tag key")
     services = auth.get("services") or []
     _require(isinstance(services, list) and len(services) <= SERVICES_MAX, "bad services")
     for s in services:

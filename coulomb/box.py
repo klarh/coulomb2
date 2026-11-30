@@ -47,10 +47,15 @@ class BoxError(ValueError):
 # --- keys ------------------------------------------------------------------------------
 
 
-def new_box_key(n: int) -> tuple[dict, list]:
-    """(the authority's `box` entry, the keyring item [n, xwing seed, tag key])."""
+def new_box_key(n: int, prev: dict | None = None) -> tuple[dict, list]:
+    """(the authority's `box` entry, the keyring item [n, xwing seed, tag key]).
+    prev: the box entry it replaces; its tag key stays listed as "prev" so
+    readers keep finding messages under the old pair tags (C.B.7)."""
     xsk, tsk = hpke.xwing_generate(), x25519.generate()
-    return {"n": n, "suite": SUITE, "pub": hpke.xwing_public(xsk), "tag": x25519.public(tsk)}, [n, xsk, tsk]
+    box = {"n": n, "suite": SUITE, "pub": hpke.xwing_public(xsk), "tag": x25519.public(tsk)}
+    if prev is not None:
+        box["prev"] = [prev["n"], prev["tag"]]
+    return box, [n, xsk, tsk]
 
 
 def pair_tag(tag_sk: bytes, their_tag_pub: bytes, n_mine: int, n_theirs: int, epoch: int = 0) -> bytes:

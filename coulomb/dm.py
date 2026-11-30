@@ -208,13 +208,45 @@ class Messenger:
         shared, ns = self._pair(peer)
         return tag_from_shared(shared, ns, ep)
 
-    def tags(self, peer: bytes, now: int | None = None) -> list[bytes]:
-        """The pair's tags a reader looks at: the last few weeks and the next."""
-        ep = epoch(self.repo.clock() if now is None else now)
-        try:
-            return [self.tag(peer, e) for e in range(ep - WINDOW_WEEKS, ep + 2)]
-        except DMError:
+    def _tag_keys(self, iid: bytes, now: int) -> list[tuple[int, bytes]]:
+        """(n, tag pub) of `iid`'s box keys whose pair tags readers still look
+        under: the current one, the authority's "prev", and ones we saw
+        before that stopped being current less than the window ago."""
+        auth = self.authority(iid)
+        box = auth.box if auth else None
+        if box is None:
             return []
+        known = self.st.setdefault("boxes", {}).setdefault(iid.hex(), {})
+        for n, t in [[box["n"], box["tag"]], *([box["prev"]] if "prev" in box else [])]:
+            known.setdefault(str(n), [t, None])
+        for n, v in list(known.items()):
+            if int(n) != box["n"] and v[1] is None:
+                v[1] = now  # replaced: noticed now
+            if v[1] is not None and now - v[1] > (WINDOW_WEEKS + 1) * WEEK_MS and int(n) != box.get("prev", [0])[0]:
+                del known[n]
+        return sorted(((int(n), v[0]) for n, v in known.items()), reverse=True)
+
+    def _tag_secrets(self, peer: bytes, now: int | None = None) -> list[tuple[bytes, bytes]]:
+        """(tag, pair secret) for every tag a reader looks at: the last few
+        weeks and the next, for each pair of box keys (ours and theirs) still
+        in use, so a rotation on either side doesn't hide unread messages."""
+        now = self.repo.clock() if now is None else now
+        ep, ring, out = epoch(now), self.repo.box_keyring(), []
+        theirs = self._tag_keys(peer, now)
+        for mn, _ in self._tag_keys(self.repo.iid, now):
+            if mn not in ring:
+                continue
+            for tn, tpub in theirs:
+                shared = x25519.shared(ring[mn][1], tpub)
+                ns = (mn, tn) if self.repo.iid < peer else (tn, mn)
+                out += [(tag_from_shared(shared, ns, e), shared) for e in range(ep - WINDOW_WEEKS, ep + 2)]
+        return out
+
+    def tags(self, peer: bytes, now: int | None = None) -> list[bytes]:
+        """The pair's tags a reader looks at (see `_tag_secrets`)."""
+        if peer == self.repo.iid:
+            return []
+        return [t for t, _ in self._tag_secrets(peer, now)]
 
     def _init_key(self, secret: bytes, tag: bytes) -> bytes:
         return hpke.hkdf(secret, b"coulomb-init/v1" + tag, 32)
@@ -590,11 +622,7 @@ class Messenger:
         for peer in peers:
             if peer == me:
                 continue
-            try:
-                secret, _ = self._pair(peer)
-            except DMError:
-                continue
-            for tag in self.tags(peer):
+            for tag, secret in self._tag_secrets(peer):
                 ikey = self._init_key(secret, tag)
                 for owner in (peer, me):
                     for k, _ in store.range("time", *prefix_range(tag_prefix(tag)), owner=owner):
@@ -651,11 +679,10 @@ class Messenger:
             mid = message_id(sender, rec.get("nonce") or b"")
             if mid.hex() in self.st["seen"]:
                 continue
-            try:
-                secret, _ = self._pair(conv)
-            except DMError:
+            secret = dict(self._tag_secrets(conv)).get(rec.get("tag"))  # (either side may have rotated since)
+            if secret is None:
                 continue
-            ikey = self._init_key(secret, rec.get("tag") or b"")
+            ikey = self._init_key(secret, rec["tag"])
             pseudo = _Item(mid, sender, env["at"], rec)
             item = self._process(pseudo, conv, ikey, via="inbox",
                                  **({"request": True} if sender != me and sender not in contacts else {}))

@@ -716,7 +716,7 @@ class Repo:
         it had and gets nothing sealed from now on."""
         ring = self.box_keyring()
         cur = self.authority.box
-        box, item = new_box_key((cur["n"] if cur else 0) + 1)
+        box, item = new_box_key((cur["n"] if cur else 0) + 1, cur)
         publish(box)
         ring[item[0]] = (item[1], item[2])
         items = [[n, *k] for n, k in sorted(ring.items())]

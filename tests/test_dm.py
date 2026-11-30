@@ -284,6 +284,42 @@ def test_history_transfer_and_backup(world):
     assert Messenger(laptop2).restore() == 1
 
 
+def rotate_box(repo):
+    repo._rotate_box(lambda box: repo._publish_authority(box=box))
+
+
+def test_box_key_rotation_doesnt_hide_unread_messages(world):
+    r = friends(world, "alice", "bob")
+    a, b = r["alice"], r["bob"]
+    b.dm.receive([a.iid])  # bob has seen alice's first box key
+    # the reader rotates after the message was sent: found under the authority's "prev"
+    a.dm.send(b.iid, note("before bob's rotation"))
+    deliver(world, a, "alice", b)
+    old = b.dm.tag(a.iid, a.clock() // WEEK_MS)
+    rotate_box(b)
+    assert b.authority.box["prev"][0] == 1 and b.dm.tag(a.iid, a.clock() // WEEK_MS) != old
+    assert [x["inner"]["text"] for x in b.dm.receive([a.iid])] == ["before bob's rotation"]
+    # the sender rotates twice before the reader syncs: the reader remembers the key it saw
+    world.build_publish(b, "bob")
+    a.sync(world.fetcher)
+    a.dm.send(b.iid, note("before alice's rotations"))
+    rotate_box(a)
+    rotate_box(a)
+    assert a.authority.box["prev"][0] == 2
+    deliver(world, a, "alice", b)
+    assert [x["inner"]["text"] for x in b.dm.receive([a.iid])] == ["before alice's rotations"]
+    # and new messages use the new pair tag both ways
+    b.dm.send(a.iid, note("after"))
+    deliver(world, b, "bob", a)
+    assert [x["inner"]["text"] for x in a.dm.receive([b.iid])] == ["after"]
+    assert texts(a, b.iid) == texts(b, a.iid)
+    # remembered keys are dropped once the window has passed
+    world.clock.t += 6 * WEEK_MS
+    b.dm.tags(a.iid)
+    assert sorted(b.dm.st["boxes"][a.iid.hex()]) == ["2", "3"]
+
+
+
 def test_messaging_needs_device_keys(world):
     a = world.identity("alice")
     b = world.identity("bob")
