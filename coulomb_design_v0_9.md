@@ -1554,6 +1554,21 @@ pair(A, B, nA, nB, epoch) = HKDF-SHA256(X25519(A.tag_priv_nA, B.tag_pub_nB),
 
 ### C.B.7 Direct messages: the static tier
 
+**Status: not started.** The plan for the next session, each step landing with its tests:
+1. **`coulomb.devkeys@1`.** Each device publishes `ik`, `spk`, `pqspk` and `dbox`, signed by
+   its `device` key. This replaces the `dbox` carried in keyring records. Signed prekeys
+   rotate every 7 days, and the device keeps two old ones.
+2. **`coulomb/ratchet.py`.** PQXDH (using `x25519`, `mlkem` and `hpke.hkdf`) and the Double
+   Ratchet with header encryption, as pure functions over a state dict. The state is sealed
+   in the device vault. Test against Signal's published examples where they exist, and with
+   property tests: out-of-order delivery, skipped keys, and two-way healing.
+3. **Message records.** A `coulomb.sealed@1` with `{"ratchet": [slots]}`. Pair tags change
+   every 7 days. Sealed records are indexed by tag in `time`. Fan-out goes to every active
+   device of both identities.
+4. **Microblog and app:** a conversation view; receiving means subscribing to the pair tag on
+   people you allow to message you.
+
+
 This follows Signal's published designs: PQXDH to start a session, the Double Ratchet with
 header encryption, and Sesame for several devices. Each device pair adapts them to
 published records.
