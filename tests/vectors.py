@@ -1,6 +1,6 @@
 """Deterministic cross-implementation test vectors.
 
-    python -m tests.vectors > tests/vectors/v4.json   # regenerate (only on purpose!)
+    python -m tests.vectors > tests/vectors/v5.json   # regenerate (only on purpose!)
 
 v4 = hashing/signing domains coulomb/v1 (unchanged, plus `admin`) + checkpoint
 rules @3: compact archive entries and entry-carrying core indexes (@2), fold
@@ -8,6 +8,8 @@ precedence (at, op_id) so an archive entry folds with later ops on its own
 (`fold`), scoped/inbox writer grants, the retired-writers chain, and (v4)
 admin certificates: an envelope whose authority an admin signed, with a
 `revoked` set (`admin_envelope`), and content-addressed checkpoint paths.
+v5: genesis v2 commits to a recovery policy's hash (C.P); a recovery event
+(`recovery`) replaces the controller certificate; envelopes carry `chain`.
 
 Byte strings are hex. Other implementations should reproduce every value.
 """
@@ -23,8 +25,12 @@ from coulomb.identity import (
     make_authority,
     make_envelope,
     make_genesis,
+    make_recovery,
     make_retired,
     make_writer_grant,
+    recovery_digest,
+    share,
+    threshold,
 )
 from coulomb.ids import ckey, object_id, object_text, split_oid
 from coulomb.index import Entity, links_rule, time_rule, wire_entry
@@ -61,9 +67,13 @@ def generate() -> dict:
         "seed": SEEDS[0].hex(), "domain": "commit", "body_cbor": encode({"a": 1}).hex(),
         "sig": rec.sign("commit", {"a": 1}).hex(),
     }
-    g = make_genesis([rec.public], 1, ctl.public, ["https://alice.example/"], 1_700_000_000_000, nonce=bytes(16))
+    policy = threshold(1, [share(rec.public), {"location": "https://alice.example/"}])
+    g = make_genesis(policy, ctl.public, ["https://alice.example/"], 1_700_000_000_000, nonce=bytes(16))
     iid = identity_id(g)
-    out["genesis"] = {"cbor": encode(g).hex(), "identity_id": iid.hex()}
+    out["genesis"] = {"cbor": encode(g).hex(), "identity_id": iid.hex(), "policy_cbor": encode(policy).hex()}
+    nxt = threshold(1, [share(pub.public)])
+    ev = make_recovery(iid, 1, iid, policy, wk.public, nxt, [], 1_700_000_000_001, [rec])
+    out["recovery"] = {"cbor": encode(ev).hex(), "digest": recovery_digest(ev).hex()}
     wid = bytes(range(16))
     auth = make_authority(iid, 0, 0, g["locations"], {wid: make_writer_grant(wk.public, "phone", 1)},
                           {pub.public: ["*"]}, None, 1, ctl)

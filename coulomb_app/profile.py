@@ -34,7 +34,7 @@ from coulomb.ids import (
     unb32,
 )
 from coulomb.repo import DeviceRevoked, PublishConflict, Repo
-from coulomb.sync import SyncError
+from coulomb.sync import SyncError, served_by
 from coulomb.transport import (
     FetchError,
     FolderTarget,
@@ -217,22 +217,25 @@ class Profile:
         data = self.client.fetcher.get(location + "coulomb/identity.cbor", mutable=True)
         if data is None:
             raise SyncError(f"no identity published at {location}")
-        repo = Repo.join(self.dir, iid, decode(data), "recovered device", vault=self.client.vault(create=True))
+        repo = Repo.join(self.dir, iid, decode(data), "recovered device", vault=self.client.vault(create=True),
+                         served=served_by(data, location, None, self.client.fetcher))
         signer = repo.recovery_signer(seed)  # before any network work: a wrong key fails fast
         self._save(identity=identity_text(iid), ready=False, destinations=[])
         for d in serving(destinations, location):
             self.add_destination(d)
         app = App(repo, self.client.fetcher)
         repo.bootstrap(self._home_fetcher(repo), selections=app.own_selections())
-        repo.take_over([signer])
+        new = repo.take_over([signer])
         self._app = app
         self._save(ready=True, name=self._app.name(repo.iid))
+        return [k.seed.hex() for k in new]
 
     def join(self, iid: bytes, location: str, destinations: list[dict], label: str) -> str:
         data = self.client.fetcher.get(location + "coulomb/identity.cbor", mutable=True)
         if data is None:
             raise SyncError(f"no identity published at {location}")
-        repo = Repo.join(self.dir, iid, decode(data), label, vault=self.client.vault(create=True))
+        repo = Repo.join(self.dir, iid, decode(data), label, vault=self.client.vault(create=True),
+                         served=served_by(data, location, None, self.client.fetcher))
         self._save(identity=identity_text(iid), ready=False, destinations=[])
         for d in serving(destinations, location):
             self.add_destination(d)
@@ -658,7 +661,9 @@ class Profile:
         holding the controller key (the one the identity was created on) is
         lost or stolen."""
         repo = self.repo
-        repo.take_over([repo.recovery_signer(parse_recovery_key(recovery_key))], repo.keys.get("label") or "device")
+        new = repo.take_over([repo.recovery_signer(parse_recovery_key(recovery_key))],
+                             repo.keys.get("label") or "device")
+        return {"recovery": [k.seed.hex() for k in new]}
 
     def follow(self, identity: str, location: str):
         self.app.follow(parse_identity(identity.strip()), location.strip())

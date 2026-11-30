@@ -4,22 +4,35 @@ import os
 
 import pytest
 
+from coulomb import layout
 from coulomb.codec import encode
 from coulomb.crypto import SigningKey
 from coulomb.identity import (
     ConflictError,
     IdentityError,
     RollbackError,
+    describe_policy,
     identity_id,
     make_authority,
-    make_controller_cert,
     make_envelope,
     make_genesis,
+    make_recovery,
     make_writer_grant,
+    open_policy,
+    policy_digest,
+    policy_warnings,
+    share,
+    threshold,
     verify_identity,
 )
 from coulomb.repo import Repo, RepoError
-from coulomb.writer import CommitError, accepted_limit, check_commit, make_commit, op_create
+from coulomb.writer import (
+    CommitError,
+    accepted_limit,
+    check_commit,
+    make_commit,
+    op_create,
+)
 
 from .conftest import POST
 
@@ -29,8 +42,15 @@ LOC = ["https://x.example/"]
 def _identity(k=2, n=3):
     rec = [SigningKey.generate() for _ in range(n)]
     ctl = SigningKey.generate()
-    g = make_genesis([r.public for r in rec], k, ctl.public, LOC, 1)
+    g = make_genesis(threshold(k, [share(r.public) for r in rec]), ctl.public, LOC, 1, [r.seed for r in rec])
     return g, identity_id(g), rec, ctl
+
+
+def _event(g, iid, signers, new, nxt_keys=None, n=1, prev=None, policy=None):
+    rec_policy = policy or open_policy(g["sealed"], signers[0].seed)
+    nxt_keys = nxt_keys or [SigningKey.generate()]
+    nxt = threshold(1, [share(k.public) for k in nxt_keys])
+    return make_recovery(iid, n, prev or iid, rec_policy, new.public, nxt, [k.seed for k in nxt_keys], 5, signers)
 
 
 def test_envelope_verifies_in_fixed_depth():
@@ -53,22 +73,82 @@ def test_wrong_identity_and_bad_signatures():
 
 def test_recovery_threshold():
     g, iid, rec, ctl = _identity(k=2, n=3)
+    assert "next" in g and "recovery" not in g and rec[0].public not in encode(g)  # the policy stays private
     new = SigningKey.generate()
-    one = make_controller_cert(iid, 1, new.public, 5, [(0, rec[0])])
     auth = make_authority(iid, 1, 1, LOC, {}, {}, None, 5, new)
-    with pytest.raises(IdentityError, match="insufficient"):
-        verify_identity(make_envelope(g, one, auth), iid)
-    dup = make_controller_cert(iid, 1, new.public, 5, [(0, rec[0])])
-    dup["sigs"] = dup["sigs"] * 2
-    with pytest.raises(IdentityError, match="insufficient"):
-        verify_identity(make_envelope(g, dup, auth), iid)
-    two = make_controller_cert(iid, 1, new.public, 5, [(0, rec[0]), (2, rec[2])])
-    v = verify_identity(make_envelope(g, two, auth), iid)
-    assert v.gen == 1 and v.controller == new.public
+    one = _event(g, iid, [rec[0]], new)
+    with pytest.raises(IdentityError, match="satisfy"):
+        verify_identity(make_envelope(g, [one], auth), iid)
+    dup = {**one, "sigs": one["sigs"] * 2}
+    with pytest.raises(IdentityError, match="satisfy"):
+        verify_identity(make_envelope(g, [dup], auth), iid)
+    two = _event(g, iid, [rec[0], rec[2]], new)
+    v = verify_identity(make_envelope(g, [two], auth), iid)
+    assert v.gen == 1 and v.controller == new.public and v.chain
     # the old controller can no longer sign generation 1
     stale = make_authority(iid, 1, 2, LOC, {}, {}, None, 6, ctl)
     with pytest.raises(IdentityError):
-        verify_identity(make_envelope(g, two, stale), iid)
+        verify_identity(make_envelope(g, [two], stale), iid)
+    # a policy that wasn't committed to is refused
+    fake = threshold(1, [share(new.public)])
+    forged = make_recovery(iid, 1, iid, fake, new.public, fake, [], 5, [new])
+    with pytest.raises(IdentityError, match="commitment"):
+        verify_identity(make_envelope(g, [forged], auth), iid)
+
+
+def test_policies_are_single_use_and_conflicts_are_seen():
+    g, iid, rec, _ctl = _identity(k=1, n=2)
+    a, b = SigningKey.generate(), SigningKey.generate()
+    nxt = SigningKey.generate()
+    ev1 = _event(g, iid, [rec[0]], a, [nxt])
+    v1 = verify_identity(make_envelope(g, [ev1], make_authority(iid, 1, 0, LOC, {}, {}, None, 5, a)), iid)
+    # rec[1] belonged to the spent policy: it can't sign event 2 (that needs the NEXT policy's key)
+    with pytest.raises(IdentityError):
+        verify_identity(make_envelope(g, [ev1, _event(g, iid, [rec[1]], b, n=2, prev=v1.chain,
+                                                      policy=ev1["policy"])],
+                                      make_authority(iid, 2, 0, LOC, {}, {}, None, 6, b)), iid)
+    ev2 = make_recovery(iid, 2, v1.chain, open_policy(ev1["sealed"], nxt.seed), b.public,
+                        threshold(1, [share(SigningKey.generate().public)]), [], 6, [nxt])
+    v2 = verify_identity(make_envelope(g, [ev1, ev2], make_authority(iid, 2, 0, LOC, {}, {}, None, 6, b)), iid, v1.seen)
+    assert v2.gen == 2
+    # someone who found rec[1] later makes a sibling of event 1: readers who saw ours call it a conflict
+    from coulomb.identity import recovery_digest
+    evil, evil_next = SigningKey.generate(), SigningKey.generate()
+    sib = _event(g, iid, [rec[1]], evil, [evil_next])
+    sib2 = make_recovery(iid, 2, recovery_digest(sib), open_policy(sib["sealed"], evil_next.seed), evil.public,
+                         threshold(1, [share(evil.public)]), [], 7, [evil_next])
+    forked = make_envelope(g, [sib, sib2], make_authority(iid, 2, 9, LOC, {}, {}, None, 7, evil))
+    with pytest.raises(ConflictError):
+        verify_identity(forked, iid, v1.seen)
+    assert verify_identity(forked, iid).gen == 2  # first contact can't tell: that's what locations are for
+
+
+def test_location_factors():
+    keys = [SigningKey.generate() for _ in range(3)]
+    sites = ["https://mspells.example/", "https://klarh.example/"]
+    policy = threshold(2, [threshold(2, [share(k.public) for k in keys]),
+                           threshold(2, [{"location": u} for u in sites])])
+    sites_needed = " + publishing to mspells.example + publishing to klarh.example"
+    assert describe_policy(policy) == [f"recovery key {a} + recovery key {b}{sites_needed}"
+                                       for a, b in ((1, 2), (1, 3), (2, 3))]
+    assert policy_warnings(policy) == []
+    assert policy_warnings(threshold(1, [share(keys[0].public)]))  # one key alone
+    assert policy_warnings(threshold(1, [share(keys[0].public), {"location": sites[0]}]))  # hosting alone
+    ctl, new = SigningKey.generate(), SigningKey.generate()
+    g = make_genesis(policy, ctl.public, LOC, 1, [k.seed for k in keys])
+    iid = identity_id(g)
+    ev = make_recovery(iid, 1, iid, policy, new.public, policy, [k.seed for k in keys], 5, keys[:2])
+    env = make_envelope(g, [ev], make_authority(iid, 1, 0, LOC, {}, {}, None, 5, new))
+    from coulomb.identity import recovery_digest
+    d = recovery_digest(ev)
+    with pytest.raises(IdentityError, match="satisfy"):  # shares alone aren't enough
+        verify_identity(env, iid)
+    with pytest.raises(IdentityError, match="satisfy"):  # one of the two sites
+        verify_identity(env, iid, served={sites[0]: [d]})
+    with pytest.raises(IdentityError, match="satisfy"):  # a site serving something else doesn't count
+        verify_identity(env, iid, served={sites[0]: [d], sites[1]: [b"x" * 32]})
+    assert verify_identity(env, iid, served={sites[0]: [d], sites[1]: [d]}).gen == 1
+    assert policy_digest(policy) == g["next"]
 
 
 def test_rollback_and_conflict():
@@ -85,8 +165,13 @@ def test_rollback_and_conflict():
 def test_repo_recovery_flow(world):
     alice = world.identity("alice", recovery=3, threshold=2)
     alice.create({"type": POST, "text": "before"})
-    alice.recover([(0, alice.recovery[0]), (1, alice.recovery[1])])
-    assert alice.authority.gen == 1
+    with pytest.raises(Exception, match="satisfy"):
+        alice.recover([alice.recovery[0]])
+    new = alice.recover([alice.recovery[0], alice.recovery[1]])
+    assert alice.authority.gen == 1 and len(new) == 3
+    with pytest.raises(RepoError, match="already used"):  # the policy is spent
+        alice.recovery_signer(alice.recovery[2].seed)
+    assert alice.recovery_signer(new[2].seed)
     alice.grant_publisher(SigningKey.generate().public, ["mine"])  # new controller works
     assert alice.authority.rev == 2
 
@@ -180,3 +265,42 @@ def test_revocation_with_terminal_and_fork_detection(world):
     c1, d = check_commit(c1, alice.authority)
     assert st.insert_commit(c1, d) == "fork"
     assert st.fork_seq(alice.iid, lwid) == 1
+
+
+def test_recovery_must_appear_at_every_factor_location(world):
+    """C.P.3 end to end: a recovery counts only where the policy's locations
+    serve it; a location serving a different recovery is a dispute."""
+    from coulomb.repo import recovery_policy
+    from coulomb.sync import fetch_identity
+
+    second = world.url("alice-mirror")
+    alice = world.identity("alice", recovery=3, threshold=2, recovery_locations=[world.url("alice"), second])
+    world.host("alice-mirror")
+    world.publish(alice, "alice")
+    world.publish(alice, "alice-mirror")
+    bob = world.identity("bob")
+    first = fetch_identity(bob.store, alice.iid, [world.url("alice")], world.fetcher)[0]
+    assert first.gen == 0
+
+    alice.recover(alice.recovery[:2])
+    world.publish(alice, "alice")  # but not yet the mirror
+    with pytest.raises(Exception, match="satisfy"):
+        fetch_identity(bob.store, alice.iid, [world.url("alice")], world.fetcher)
+    world.publish(alice, "alice-mirror")
+    assert fetch_identity(bob.store, alice.iid, [world.url("alice")], world.fetcher)[0].gen == 1
+
+    # a first-contact reader, while the mirror serves a different recovery: disputed
+    carol = world.identity("carol")
+    env = alice.store.envelope(alice.iid)
+    policy = open_policy(env["genesis"]["sealed"], alice.recovery[1].seed)
+    evil = SigningKey.generate()
+    forged = make_recovery(alice.iid, 1, alice.iid, policy, evil.public, policy, [], 9, alice.recovery[1:])
+    world.hosts["alice-mirror"].put(layout.IDENTITY, encode(make_envelope(
+        env["genesis"], [forged], make_authority(alice.iid, 1, 0, env["auth"]["locations"], {}, {}, None, 9, evil))))
+    with pytest.raises(Exception, match="disputed"):
+        fetch_identity(carol.store, alice.iid, [world.url("alice")], world.fetcher)
+    world.hosts["alice-mirror"].put(layout.IDENTITY, b"\xa0")  # unreadable: just not counted
+    with pytest.raises(Exception, match="satisfy"):
+        fetch_identity(carol.store, alice.iid, [world.url("alice")], world.fetcher)
+    with pytest.raises(RepoError):
+        recovery_policy([b"\1" * 32], 2)

@@ -132,7 +132,10 @@ coulomb -C alice audit c1i… https://bob.example/       # replay history, check
 coulomb -C alice gc
 coulomb -C alice devices                               # this identity's devices (writer ids)
 coulomb -C alice revoke-device <wid>                   # a lost device: writer, publisher, admin key
-coulomb -C new take-over alice/recovery-0.key          # recovery: this device becomes the controller
+coulomb -C alice init --location https://a.example/ --recovery 3 --threshold 2 \
+    --recovery-location https://a.example/ --recovery-location https://alice.github.io/   # a recovery policy
+coulomb -C new take-over alice/recovery-0.key          # recovery: this device becomes the controller;
+                                                       # the keys used are spent, new ones are written
 coulomb -C old seal                                    # encrypt plaintext keys of an older device dir
 ```
 

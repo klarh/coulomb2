@@ -1,10 +1,20 @@
-"""Identity genesis, controller certificates, authority states, and constant-depth
-envelope verification (design §3, §II.5)."""
+"""Identity genesis, recovery policies and the recovery chain, authority
+states, and envelope verification (design §3, §II.5, Appendix C.P).
+
+Recovery (C.P): the genesis commits to the hash of a recovery *policy* (a
+small threshold tree of shares, locations and the controller), never the
+policy itself. A recovery event reveals the policy it uses, satisfies it,
+names the new controller, and commits to the next policy: each policy is
+used once. Copies of each policy are sealed to every share in it, so a share
+holder can recover with nothing but the share."""
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import os
 from dataclasses import dataclass, field
+from itertools import combinations
 
 from .codec import decode, encode
 from .crypto import (
@@ -19,6 +29,11 @@ from .crypto import (
 
 ENVELOPE_MAX = 256 * 1024
 WRITER_ID_LEN = 16
+POLICY_DEPTH, POLICY_LEAVES, POLICY_LOCATIONS = 4, 16, 8
+RECOVERY_MAX = 64  # recovery events per identity (each needs the owner's own factors)
+
+
+EVERY_LOCATION = object()  # `served`: every location factor counts as met (our own envelope, before publishing)
 
 
 class IdentityError(ValueError):
@@ -41,13 +56,169 @@ def _require(cond, msg):
 # --- construction -------------------------------------------------------------
 
 
-def make_genesis(recovery_keys, k, controller, locations, at, nonce=None, alg=HASH_SHA256):
+# --- recovery policies ----------------------------------------------------------
+
+
+def share(key: bytes) -> dict:
+    return {"share": key}
+
+
+def location(url: str) -> dict:
+    return {"location": url}
+
+
+CONTROLLER = {"controller": True}
+
+
+def threshold(k: int, of: list) -> dict:
+    return {"k": k, "of": list(of)}
+
+
+def policy_digest(policy: dict) -> bytes:
+    return tagged_hash("recovery-policy", encode(policy))
+
+
+def policy_leaves(policy: dict) -> list:
+    """The policy's factors in depth-first order (a signature names its
+    factor by this index). Raises IdentityError for a malformed policy."""
+    out: list = []
+
+    def walk(p, depth):
+        _require(isinstance(p, dict) and depth <= POLICY_DEPTH, "bad recovery policy")
+        if set(p) == {"k", "of"}:
+            _require(isinstance(p["of"], list) and p["of"] and isinstance(p["k"], int)
+                     and 1 <= p["k"] <= len(p["of"]), "bad recovery threshold")
+            for q in p["of"]:
+                walk(q, depth + 1)
+        elif set(p) == {"share"}:
+            check_pubkey(p["share"])
+            out.append(p)
+        elif set(p) == {"location"}:
+            _check_location(p["location"])
+            out.append(p)
+        elif p == CONTROLLER:
+            out.append(p)
+        else:
+            _require(False, "unknown recovery factor")
+
+    walk(policy, 0)
+    _require(len(out) <= POLICY_LEAVES, "too many recovery factors")
+    _require(sum("location" in f for f in out) <= POLICY_LOCATIONS, "too many recovery locations")
+    shares = [f["share"] for f in out if "share" in f]
+    _require(len(set(shares)) == len(shares), "a share appears twice")
+    return out
+
+
+def policy_satisfied(policy: dict, ok) -> bool:
+    """Is the policy met when factor i is met iff ok(i)?"""
+    counter = iter(range(POLICY_LEAVES + 1))
+
+    def ev(p):
+        if "of" in p:
+            return sum([ev(q) for q in p["of"]]) >= p["k"]  # a list: evaluate every branch (indices)
+        return bool(ok(next(counter)))
+
+    return ev(policy)
+
+
+def minimal_sets(policy: dict) -> list[frozenset]:
+    """The smallest sets of factors (leaf indices) that satisfy the policy:
+    what an attacker would need (the app explains these)."""
+    n = len(policy_leaves(policy))
+    found: list[frozenset] = []
+    for size in range(1, n + 1):
+        for combo in combinations(range(n), size):
+            c = frozenset(combo)
+            if not any(f <= c for f in found) and policy_satisfied(policy, c.__contains__):
+                found.append(c)
+    return found
+
+
+def describe_policy(policy: dict, names: dict | None = None) -> list[str]:
+    """Plain-language minimal sets, e.g. "share 1 + share 2 + klarh.github.io".
+    names: optional {leaf index: label}."""
+    leaves = policy_leaves(policy)
+    share_no = {i: n + 1 for n, i in enumerate(i for i, f in enumerate(leaves) if "share" in f)}
+
+    def label(i):
+        if names and i in names:
+            return names[i]
+        f = leaves[i]
+        if "share" in f:
+            return f"recovery key {share_no[i]}"
+        if "location" in f:
+            return "publishing to " + f["location"].split("://", 1)[-1].rstrip("/")
+        return "the controller device"
+
+    return [" + ".join(label(i) for i in sorted(s)) for s in minimal_sets(policy)]
+
+
+def policy_warnings(policy: dict) -> list[str]:
+    """What's weak about a policy (advice; the owner decides)."""
+    leaves = policy_leaves(policy)
+    out = []
+    for s in minimal_sets(policy):
+        kinds = [next(iter(leaves[i])) for i in s]
+        if kinds.count("share") == 1 and len(kinds) == 1:
+            out.append("one recovery key alone can take over this identity: keep it somewhere safe and offline")
+        if kinds and all(k == "location" for k in kinds):
+            out.append("control of your hosting alone can take over this identity (no recovery key needed)")
+        if kinds == ["controller"]:
+            out.append("the controller device alone can replace itself")
+    return list(dict.fromkeys(out))
+
+
+def _policy_key(seed: bytes) -> bytes:
+    return hmac.new(seed, b"coulomb-policy/v1", hashlib.sha256).digest()
+
+
+def seal_policy(policy: dict, share_seeds: list[bytes]) -> list[bytes]:
+    """One sealed copy of `policy` per share: a share holder recovers with
+    the share alone, and the policy (its keys, its locations) stays private
+    until it is used. Sorted, so the order says nothing."""
+    from .vault import Vault  # standard library only (C.B.1's suite replaces it)
+
+    data = encode(policy)
+    return sorted(Vault(_policy_key(s)).seal(data, b"coulomb-policy/v1") for s in share_seeds)
+
+
+def open_policy(sealed: list[bytes], seed: bytes) -> dict | None:
+    from .vault import Vault, VaultError
+
+    v = Vault(_policy_key(seed))
+    for blob in sealed:
+        try:
+            return decode(v.unseal(blob, b"coulomb-policy/v1"))
+        except (VaultError, ValueError):
+            continue
+    return None
+
+
+def fresh_shares(policy: dict) -> tuple[dict, list[SigningKey]]:
+    """The same policy with every share replaced by a new key (rotation)."""
+    keys: list[SigningKey] = []
+
+    def walk(p):
+        if "of" in p:
+            return {"k": p["k"], "of": [walk(q) for q in p["of"]]}
+        if "share" in p:
+            keys.append(SigningKey.generate())
+            return share(keys[-1].public)
+        return dict(p)
+
+    return walk(policy), keys
+
+
+def make_genesis(policy: dict, controller, locations, at, share_seeds=(), nonce=None, alg=HASH_SHA256):
+    """share_seeds: the policy's share keys (seeds), to seal it to each."""
+    policy_leaves(policy)
     return {
         "t": "coulomb.genesis",
-        "v": 1,
+        "v": 2,
         "h": alg,
         "nonce": nonce or os.urandom(16),
-        "recovery": {"keys": list(recovery_keys), "k": k},
+        "next": policy_digest(policy),
+        "sealed": seal_policy(policy, list(share_seeds)),
         "controller": controller,
         "locations": list(locations),
         "at": at,
@@ -58,11 +229,42 @@ def identity_id(genesis: dict) -> bytes:
     return tagged_hash("identity-genesis", encode(genesis), genesis["h"])
 
 
-def make_controller_cert(iid, gen, key, at, recovery_signers):
-    """recovery_signers: list of (index into genesis recovery keys, SigningKey)."""
-    body = {"t": "coulomb.controller", "id": iid, "gen": gen, "key": key, "at": at}
-    sigs = sorted([i, sk.sign("controller-cert", body)] for i, sk in recovery_signers)
-    return {**body, "sigs": sigs}
+def recovery_digest(event: dict) -> bytes:
+    return struct_digest("recovery", event)
+
+
+def make_recovery(iid: bytes, n: int, prev: bytes, policy: dict, controller: bytes, next_policy: dict,
+                  next_seeds: list[bytes], at: int, signers: list[SigningKey], old_controller: SigningKey | None = None):
+    """Recovery event n (the new controller generation n): reveals `policy`
+    (which must hash to the previous commitment), signed by the share keys
+    in `signers` (and the previous controller, if the policy names it);
+    commits to `next_policy`, sealed to its shares."""
+    leaves = policy_leaves(policy)
+    policy_leaves(next_policy)
+    body = {"t": "coulomb.recovery", "id": iid, "n": n, "prev": prev, "policy": policy, "controller": controller,
+            "next": policy_digest(next_policy), "sealed": seal_policy(next_policy, next_seeds), "at": at}
+    sigs = []
+    for sk in signers:
+        idx = next((i for i, f in enumerate(leaves) if f.get("share") == sk.public), None)
+        if idx is None:
+            raise IdentityError("that key isn't a share of this recovery policy")
+        sigs.append([idx, sk.sign("recovery", body)])
+    if old_controller is not None and CONTROLLER in leaves:
+        sigs.append([leaves.index(CONTROLLER), old_controller.sign("recovery", body)])
+    return {**body, "sigs": sorted(sigs)}
+
+
+def chain_locations(env: dict, after: int = 0) -> set[str]:
+    """Location factors of the recovery events after position `after`: a
+    reader must see each event served at these (C.P.3)."""
+    out = set()
+    for ev in (env.get("chain") or [])[after:]:
+        if isinstance(ev, dict) and isinstance(ev.get("policy"), dict):
+            try:
+                out |= {f["location"] for f in policy_leaves(ev["policy"]) if "location" in f}
+            except IdentityError:
+                pass
+    return out
 
 
 def make_admin_cert(iid, gen, key, label, at, controller: SigningKey):
@@ -126,8 +328,8 @@ def make_authority(iid, gen, rev, locations, writers, publishers, prev, at, cont
     return controller.sign_struct("authority", body)
 
 
-def make_envelope(genesis, cert, authority, admin=None):
-    env = {"genesis": genesis, "cert": cert, "auth": authority}
+def make_envelope(genesis, chain, authority, admin=None):
+    env = {"genesis": genesis, "chain": list(chain or []), "auth": authority}
     if admin is not None:
         env["admin"] = admin
     return env
@@ -150,6 +352,7 @@ class VerifiedAuthority:
     retired: bytes | None = None
     revoked: frozenset = frozenset()  # admin keys revoked in this generation
     signer: bytes | None = None  # key that signed the authority (controller or an admin)
+    chain: bytes | None = None  # digest of the latest recovery event (None: never recovered)
 
     def may_sign_authority(self, key: bytes, cert: dict | None) -> bool:
         """Can `key` sign the next authority state (with `cert` if an admin)?"""
@@ -163,7 +366,7 @@ class VerifiedAuthority:
 
     @property
     def seen(self) -> tuple:
-        return (self.gen, self.rev, self.digest, sorted(self.revoked))
+        return (self.gen, self.rev, self.digest, sorted(self.revoked), self.chain)
 
 
 def valid_location(u) -> bool:
@@ -183,45 +386,72 @@ def _sorted_unique(pairs, what):
     _require(keys == sorted(keys) and len(set(keys)) == len(keys), f"{what} not sorted/unique")
 
 
-def verify_identity(env, expected_id: bytes, last_seen=None) -> VerifiedAuthority:
+def verify_identity(env, expected_id: bytes, last_seen=None, served=None) -> VerifiedAuthority:
     """Verify an envelope (dict or bytes) against an expected IdentityId.
 
-    last_seen: optional (gen, rev, digest[, revoked admin keys]) previously
-    accepted for this identity. Raises IdentityError / RollbackError / ConflictError.
+    last_seen: optional (gen, rev, digest[, revoked admin keys[, chain]])
+    previously accepted for this identity.
+    served: {location: [recovery event digests it serves]}, for the
+    location factors of recovery events newer than last_seen (C.P.3): a
+    factor is met when that location serves the same event. The caller
+    fetches them (`sync.fetch_identity`); a device verifying what it is
+    about to publish passes `served=EVERY_LOCATION`.
+    Raises IdentityError / RollbackError / ConflictError.
     """
     if isinstance(env, (bytes, bytearray)):
         env = decode(env, ENVELOPE_MAX)
-    _require(isinstance(env, dict) and set(env) in ({"genesis", "cert", "auth"}, {"genesis", "cert", "auth", "admin"}),
+    _require(isinstance(env, dict) and set(env) in ({"genesis", "chain", "auth"}, {"genesis", "chain", "auth", "admin"}),
              "malformed envelope")
-    g, cert, auth = env["genesis"], env["cert"], env["auth"]
+    g, chain, auth = env["genesis"], env["chain"], env["auth"]
 
     # 1. genesis names the identity
-    _require(isinstance(g, dict) and g.get("t") == "coulomb.genesis" and g.get("v") == 1, "bad genesis")
+    _require(isinstance(g, dict) and g.get("t") == "coulomb.genesis" and g.get("v") == 2, "bad genesis")
     _require(g.get("h") == HASH_SHA256, "unsupported identity hash algorithm")
     _require(identity_id(g) == expected_id, "genesis does not match expected identity")
-    rec = g["recovery"]
-    _require(1 <= rec["k"] <= len(rec["keys"]), "bad recovery threshold")
-    for k in rec["keys"]:
-        check_pubkey(k)
+    _require(isinstance(g["next"], bytes) and len(g["next"]) >= 32, "bad recovery commitment")
+    _require(isinstance(g["sealed"], list) and len(g["sealed"]) <= POLICY_LEAVES, "bad sealed policy")
+    check_pubkey(g["controller"])
     for u in g["locations"]:
         _check_location(u)
 
-    # 2. current controller
+    # 2. the recovery chain: each event reveals the committed policy and meets it
     _require(isinstance(auth, dict) and auth.get("t") == "coulomb.authority", "bad authority")
     gen = auth["gen"]
-    if gen == 0:
-        _require(cert is None, "generation 0 must not carry a controller certificate")
-        controller = g["controller"]
-    else:
-        _require(isinstance(cert, dict) and cert.get("t") == "coulomb.controller", "missing controller cert")
-        _require(cert["id"] == expected_id and cert["gen"] == gen, "controller cert does not match")
-        body = {k: v for k, v in cert.items() if k != "sigs"}
-        good = set()
-        for idx, sig in cert["sigs"]:
-            if 0 <= idx < len(rec["keys"]) and verify(rec["keys"][idx], "controller-cert", body, sig):
-                good.add(idx)
-        _require(len(good) >= rec["k"], "insufficient recovery signatures")
-        controller = cert["key"]
+    _require(isinstance(chain, list) and len(chain) == gen and gen <= RECOVERY_MAX,
+             "recovery chain does not match the generation")
+    lgen = last_seen[0] if last_seen is not None else 0
+    lchain = last_seen[4] if last_seen is not None and len(last_seen) > 4 else None
+    controller, commitment, prev, head = g["controller"], g["next"], expected_id, None
+    for n, ev in enumerate(chain, 1):
+        _require(isinstance(ev, dict) and set(ev) == {"t", "id", "n", "prev", "policy", "controller", "next",
+                                                      "sealed", "at", "sigs"} and ev["t"] == "coulomb.recovery",
+                 "bad recovery event")
+        _require(ev["id"] == expected_id and ev["n"] == n and ev["prev"] == prev, "recovery event out of place")
+        _require(policy_digest(ev["policy"]) == commitment, "recovery policy doesn't match its commitment")
+        leaves = policy_leaves(ev["policy"])
+        check_pubkey(ev["controller"])
+        _require(isinstance(ev["next"], bytes) and len(ev["next"]) >= 32, "bad recovery commitment")
+        _require(isinstance(ev["sealed"], list) and len(ev["sealed"]) <= POLICY_LEAVES, "bad sealed policy")
+        head = recovery_digest(ev)
+        body = {k: v for k, v in ev.items() if k != "sigs"}
+        met = set()
+        for idx, sig in ev["sigs"]:
+            if not (isinstance(idx, int) and 0 <= idx < len(leaves)) or idx in met:
+                continue
+            f = leaves[idx]
+            key = f.get("share") or (controller if f == CONTROLLER else None)
+            if key is not None and verify(key, "recovery", body, sig):
+                met.add(idx)
+        if n > lgen:  # new to this reader: location factors are checked now (C.P.3)
+            for i, f in enumerate(leaves):
+                if "location" in f and (served is EVERY_LOCATION or head in (served or {}).get(f["location"], [])[n - 1:n]):
+                    met.add(i)
+        elif n == lgen and lchain is not None and head != lchain:
+            raise ConflictError("a different recovery at a position already seen")
+        if n > lgen or lchain is None:
+            _require(policy_satisfied(ev["policy"], met.__contains__),
+                     f"recovery {n} doesn't satisfy its policy")
+        controller, commitment, prev = ev["controller"], ev["next"], head
     check_pubkey(controller)
 
     # 3. authority signed by the controller, or by an admin it certified
@@ -303,4 +533,5 @@ def verify_identity(env, expected_id: bytes, last_seen=None) -> VerifiedAuthorit
         retired=retired,
         revoked=frozenset(revoked),
         signer=signer,
+        chain=head,
     )

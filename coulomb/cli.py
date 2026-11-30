@@ -9,10 +9,11 @@ import time
 from pathlib import Path
 
 from .codec import decode, encode
+from .identity import describe_policy, policy_warnings
 from .ids import b32, identity_text, object_text, parse_identity, parse_object, unb32
 from .index import links_prefix
 from .repo import Repo
-from .sync import ALL, Selection, audit_source, lookup
+from .sync import ALL, Selection, audit_source, lookup, served_by
 from .transport import HttpFetcher, make_target, round_fetcher
 from .vault import VaultError, cli_vault, write_atomic
 
@@ -33,11 +34,20 @@ def _repo(args) -> Repo:
 
 def cmd_init(args):
     repo, rec = Repo.new(args.dir, args.location, recovery=args.recovery, threshold=args.threshold, label=args.label,
-                         vault=_new_vault(args))
-    for i, k in enumerate(rec):
-        write_atomic(Path(args.dir) / f"recovery-{i}.key", k.seed)  # 0600 from the start
+                         recovery_locations=args.recovery_location or (), location_threshold=args.location_threshold,
+                         controller_factor=args.controller_recovers, vault=_new_vault(args))
     print(identity_text(repo.iid))
-    print(f"wrote {len(rec)} recovery key(s) to {args.dir}/recovery-*.key: move them OFFLINE", file=sys.stderr)
+    _write_recovery(args.dir, rec, repo.recovery_policy(rec[0].seed), "recovery")
+
+
+def _write_recovery(d, keys, policy, stem):
+    for i, k in enumerate(keys):
+        write_atomic(Path(d) / f"{stem}-{i}.key", k.seed)  # 0600 from the start
+    print(f"wrote {len(keys)} recovery key(s) to {d}/{stem}-*.key: move them OFFLINE, to different places",
+          file=sys.stderr)
+    print("recovery needs: " + " OR ".join(f"({s})" for s in describe_policy(policy)), file=sys.stderr)
+    for w in policy_warnings(policy):
+        print("warning: " + w, file=sys.stderr)
 
 
 def cmd_whoami(args):
@@ -191,10 +201,12 @@ def cmd_pull(args):
 
 def cmd_join(args):
     iid = parse_identity(args.identity)
-    data = HttpFetcher().get(args.url + "coulomb/identity.cbor", mutable=True)
+    fetcher = HttpFetcher()
+    data = fetcher.get(args.url + "coulomb/identity.cbor", mutable=True)
     if data is None:
         sys.exit("no identity at that location")
-    repo = Repo.join(args.dir, iid, decode(data), args.label, vault=_new_vault(args))
+    repo = Repo.join(args.dir, iid, decode(data), args.label, vault=_new_vault(args),
+                     served=served_by(data, args.url, None, fetcher))
     print("give this request to an admin device (coulomb device-grant):")
     print(b32(encode(repo.device_request(args.inbox or None))))
 
@@ -289,9 +301,11 @@ def cmd_take_over(args):
         raw = Path(f).read_bytes()
         return raw if len(raw) == 32 else bytes.fromhex(raw.decode().strip())  # a key file, or the app's hex
     signers = [repo.recovery_signer(seed(f)) for f in args.key_file]
-    repo.take_over(signers, repo.keys.get("label") or "device")
+    new = repo.take_over(signers, repo.keys.get("label") or "device")
     print("this device is now the controller; other devices are cut off after what they published. "
-          "Publish to make it stick.", file=sys.stderr)
+          "Publish to make it stick (to every recovery location too).", file=sys.stderr)
+    print("the recovery keys you used are spent; the new ones:", file=sys.stderr)
+    _write_recovery(args.dir, new, repo.recovery_policy(new[0].seed), f"recovery-g{repo.authority.gen}")
 
 
 def cmd_trim_inbox(args):
@@ -308,6 +322,11 @@ def main(argv=None):
     s.add_argument("--location", action="append", required=True, help="base URL ending in /")
     s.add_argument("--recovery", type=int, default=1)
     s.add_argument("--threshold", type=int, default=1)
+    s.add_argument("--recovery-location", action="append",
+                   help="a site you control that must also serve a recovery (repeatable)")
+    s.add_argument("--location-threshold", type=int, help="how many recovery locations (default: all)")
+    s.add_argument("--controller-recovers", action="store_true",
+                   help="the controller device may replace itself without the recovery keys")
     s.add_argument("--label", default="primary")
     s.add_argument("--plaintext", action="store_true", help="don't encrypt the keys (development only)")
     s.set_defaults(fn=cmd_init)

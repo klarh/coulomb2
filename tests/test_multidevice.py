@@ -102,7 +102,7 @@ def test_admin_devices_administer_and_revocation_sticks(world):
     assert verify_identity(encode(env), alice.iid).signer == phone.device_key  # first contact
 
     # a generation bump (recovery keys) voids every admin cert of the old generation
-    alice.recover([(0, alice.recovery[0])])
+    alice.recover([alice.recovery[0]])
     assert alice.is_admin and alice.keys["admin_cert"]["gen"] == alice.authority.gen
 
 

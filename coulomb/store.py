@@ -224,13 +224,20 @@ class Store:
     # --- identities -----------------------------------------------------------
 
     def last_seen(self, iid):
-        """(gen, rev, digest, revoked admin keys of that generation) or None."""
+        """(gen, rev, digest, revoked admin keys of that generation, digest of
+        the latest recovery event) or None."""
         r = self.q1("SELECT gen, rev, digest, revoked FROM identities WHERE id=?", iid)
-        return (r[0], r[1], r[2], decode(r[3]) if r[3] else []) if r else None
+        if not r:
+            return None
+        extra = decode(r[3]) if r[3] else []
+        if isinstance(extra, list):  # before recovery chains: just the revoked keys
+            extra = {"revoked": extra, "chain": None}
+        return (r[0], r[1], r[2], extra["revoked"], extra["chain"])
 
     def save_identity(self, auth, keep_file: bool = True):
         self.db.execute("INSERT OR REPLACE INTO identities VALUES(?,?,?,?,?)",
-                        (auth.id, auth.gen, auth.rev, auth.digest, encode(sorted(auth.revoked))))
+                        (auth.id, auth.gen, auth.rev, auth.digest,
+                         encode({"revoked": sorted(auth.revoked), "chain": auth.chain})))
         if keep_file:
             self.write_file(self.prefix(auth.id) + layout.IDENTITY, encode(auth.envelope))
 

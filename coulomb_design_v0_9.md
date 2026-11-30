@@ -1087,7 +1087,22 @@ contact is the usual limit (§3).
 the identity ID is the genesis's hash, so they can't be replaced in place. C.P proposes a
 replacement: pre-rotated, user-defined recovery policies.
 
-## C.P — Recovery policies (specified, not implemented)
+## C.P — Recovery policies (partly implemented)
+
+**Status.**
+- **Implemented:** C.P.1 policies (shares, locations, controller, thresholds; `Delayed` not
+  yet), C.P.2 pre-rotation, and C.P.3 per-event location checks.
+  - Code: `coulomb/identity.py` (policies, the chain, verification) and
+    `sync.served_by` (fetching factor locations, disputes).
+  - Each policy is sealed to its shares, so a share alone finds it. It is sealed with the
+    vault construction until C.B.1's suite lands.
+- **Not yet:**
+  - **First contact with a lapsed location:** a lapsed factor location still fails, which is
+    the safe direction.
+  - **Device warnings:** devices don't yet warn when a factor location stops serving the
+    chain.
+  - C.P.4 delays, C.P.5 resets, and the app's policy editor.
+
 
 **Premise.** Ownership of an identity ultimately rests on a canonical location its owner
 controls. For first contact, "who is alice.example" is answered by whoever controls

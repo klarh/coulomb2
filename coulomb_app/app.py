@@ -403,9 +403,7 @@ class CoulombApp(toga.App):
                 self.pid, self.last_status = rec["id"], None
                 await self.reload_overview()
                 await self._ensure_flusher()
-                self.go("home")
-                self.set_status("Recovered. This device is now the controller: grant your other devices again.",
-                                "ok")
+                self.show_recovery(rec["recovery"], replaced=True)
             return
         if mode == CREATE:
             made = await self.run("Creating", "create", self.name_in.value, loc, dests, None, passphrase)
@@ -421,13 +419,17 @@ class CoulombApp(toga.App):
                 await self.reload_overview()
                 self.show_waiting(joined["request"])
 
-    def show_recovery(self, keys: list[str]):
+    def show_recovery(self, keys: list[str], replaced: bool = False):
+        intro = ("If every device is lost, this key recovers your identity. Write it down and keep it "
+                 "offline. It is not stored on this device and can't be shown again.")
+        if replaced:
+            intro = ("This device is now the controller: grant your other devices again. The recovery key you "
+                     "used is spent and works no more. This is your new one: write it down, keep it offline "
+                     "and throw the old one away. It can't be shown again.")
         self.show(col(
-            title("Your recovery key"),
+            title("Your new recovery key" if replaced else "Your recovery key"),
             card(
-                Text("If every device is lost, this key recovers your identity. Write it down and keep it "
-                     "offline. It is not stored on this device and can't be shown again.",
-                     style=Pack(margin_bottom=10)),
+                Text(intro, style=Pack(margin_bottom=10)),
                 readonly(" ".join(keys), multiline=True),
                 button("I've written it down", lambda w: self.go("home"), "primary", margin_top=12),
             ),
@@ -880,11 +882,11 @@ class CoulombApp(toga.App):
         return ask
 
     async def on_replace_controller(self, widget):
-        if await self.run("Recovering", "replace_controller", self.pid, self.recovery_in.value) is not FAILED:
+        out = await self.run("Recovering", "replace_controller", self.pid, self.recovery_in.value)
+        if out is not FAILED:
             self.recovery_in.value = ""
-            self.set_status("This device is now the controller. Grant your other devices again.", "ok")
             self.publish_soon(reset=True)
-            await self._devices_loaded()
+            self.show_recovery(out["recovery"], replaced=True)
 
     async def on_grant(self, widget):
         cert = await self.run("Granting", "grant", self.pid, self.grant_in.value, self.grant_admin.value)

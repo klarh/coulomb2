@@ -30,16 +30,29 @@ from .crypto import SigningKey
 from .files import DirFiles
 from .hints import handle_hint, make_hint, send_hint
 from .identity import (
+    CONTROLLER,
+    EVERY_LOCATION,
     VerifiedAuthority,
+    fresh_shares,
     identity_id,
     make_admin_cert,
     make_authority,
-    make_controller_cert,
     make_envelope,
     make_genesis,
+    make_recovery,
     make_retired,
     make_writer_grant,
+    open_policy,
+    policy_leaves,
+    recovery_digest,
+    share,
     verify_identity,
+)
+from .identity import (
+    location as location_factor,
+)
+from .identity import (
+    threshold as threshold_policy,
 )
 from .ids import b32, entity_key, entity_of_key, object_id, owner_of
 from .index import CORE_RULES, EntryError, IndexRule, parse_entry
@@ -87,6 +100,24 @@ class RepoError(Exception):
 
 class PublishConflict(RepoError):
     """No confirmed round within the allowed attempts (sustained contention)."""
+
+
+def recovery_policy(keys: list[bytes], k: int, locations=(), location_k: int | None = None,
+                    controller_factor: bool = False) -> dict:
+    """k of the share `keys`, AND location_k (default all) of `locations`;
+    with controller_factor, the controller may stand in for the shares."""
+    if not 1 <= k <= len(keys):
+        raise RepoError("the threshold must be between 1 and the number of recovery keys")
+    shares = threshold_policy(k, [share(x) for x in keys])
+    if controller_factor:
+        shares = threshold_policy(1, [shares, CONTROLLER])
+    if not locations:
+        return shares
+    locs = list(dict.fromkeys(locations))
+    lk = len(locs) if location_k is None else location_k
+    if not 1 <= lk <= len(locs):
+        raise RepoError("the location threshold must be between 1 and the number of locations")
+    return threshold_policy(2, [shares, threshold_policy(lk, [location_factor(u) for u in locs])])
 
 
 class DeviceRevoked(RepoError):
@@ -237,13 +268,21 @@ class Repo:
 
     @classmethod
     def new(cls, path, locations: list[str], *, recovery: int = 1, threshold: int = 1, label: str = "primary",
-               rules: Iterable[IndexRule] = (), clock=now_ms, vault=None) -> tuple[Repo, list[SigningKey]]:
+            recovery_locations: list[str] = (), location_threshold: int | None = None, controller_factor=False,
+            rules: Iterable[IndexRule] = (), clock=now_ms, vault=None) -> tuple[Repo, list[SigningKey]]:
         """New identity on this device. Returns (repo, recovery keys). The
-        recovery keys are NOT stored in the repo: keep them offline."""
+        recovery keys are NOT stored in the repo: keep them offline.
+
+        The recovery policy (C.P): `threshold` of the `recovery` keys, AND
+        (if any) `location_threshold` (default: all) of `recovery_locations`
+        published to; `controller_factor`: the controller device may stand
+        in for the shares instead (it can replace itself)."""
         rec = [SigningKey.generate() for _ in range(recovery)]
+        policy = recovery_policy([k.public for k in rec], threshold, recovery_locations, location_threshold,
+                                 controller_factor)
         controller, writer, publisher = SigningKey.generate(), SigningKey.generate(), SigningKey.generate()
         at = clock()
-        g = make_genesis([k.public for k in rec], threshold, controller.public, locations, at)
+        g = make_genesis(policy, controller.public, locations, at, [k.seed for k in rec])
         iid = identity_id(g)
         wid = os.urandom(16)
         auth = make_authority(
@@ -297,11 +336,13 @@ class Repo:
         return decode((p / "keys.cbor").read_bytes())
 
     @classmethod
-    def join(cls, path, iid: bytes, envelope, label: str = "device", rules=(), clock=now_ms, vault=None) -> Repo:
+    def join(cls, path, iid: bytes, envelope, label: str = "device", rules=(), clock=now_ms, vault=None,
+             served=None) -> Repo:
         """A new device for an existing identity. It holds only a fresh writer key
-        until the controller grants it (see `writer_request` / `grant_writer`)."""
+        until the controller grants it (see `writer_request` / `grant_writer`).
+        served: see `verify_identity` (`sync.served_by` fetches it)."""
         store = cls._open_store(path, rules, iid)
-        auth = verify_identity(envelope, iid)
+        auth = verify_identity(envelope, iid, served=served)
         store.save_identity(auth)
         keys = {"identity": iid, "controller": None, "writer": SigningKey.generate().seed, "wid": None,
                 "publisher": SigningKey.generate().seed, "label": label, "locations": list(auth.locations),
@@ -381,7 +422,7 @@ class Repo:
             raise RepoError("this device's admin key has been revoked")
         return self._key("publisher"), cert
 
-    def _publish_authority(self, *, writers=None, publishers=None, locations=None, gen=None, cert="keep",
+    def _publish_authority(self, *, writers=None, publishers=None, locations=None, gen=None, chain="keep",
                            controller: SigningKey | None = None, retired="keep", revoked=None):
         """Sign and store the next authority state, as the controller or as an
         admin (the envelope then carries this device's admin cert)."""
@@ -403,8 +444,9 @@ class Repo:
             cur.retired if retired == "keep" else retired,
             revoked,
         )
-        new_env = make_envelope(env["genesis"], env["cert"] if cert == "keep" else cert, auth, admin)
-        verified = verify_identity(new_env, self.iid, cur.seen)
+        new_env = make_envelope(env["genesis"], env["chain"] if chain == "keep" else chain, auth, admin)
+        # our own location factors are met by publishing this to them (readers check that)
+        verified = verify_identity(new_env, self.iid, cur.seen, served=EVERY_LOCATION)
         self.store.save_identity(verified)
         return verified
 
@@ -556,35 +598,63 @@ class Repo:
         revoked = sorted(set(cur.revoked) | ({dev} if dev and dev != self.device_key else set()))
         self._publish_authority(writers=writers, publishers=pubs, revoked=revoked)
 
-    def take_over(self, recovery_signers: list[tuple[int, SigningKey]], label: str = "recovered device"):
+    def take_over(self, recovery_signers: list[SigningKey], label: str = "recovered device") -> list[SigningKey]:
         """Recovery with the recovery key(s), on a device that joined and
         bootstrapped (it holds every published commit): one new controller
         generation in which this device is the controller and the only
         publisher and admin; every other writer is ended at its latest
         published commit (what's published stays, nothing later is accepted),
         and every old controller key and admin cert is void. For a lost or
-        stolen device -- including the one holding the old controller key."""
+        stolen device -- including the one holding the old controller key.
+        Returns the NEW recovery keys: the policy used is spent (C.P.2)."""
         cur = self.authority
         controller = SigningKey.generate()
-        cert = make_controller_cert(self.iid, cur.gen + 1, controller.public, self.clock(), recovery_signers)
+        chain, new_keys = self._recovery_chain(recovery_signers, controller)
         writers = {w: ({**g, "end": self._end_auto(w)} if g.get("end") is None else g)
                    for w, g in cur.writers.items()}
         wid = os.urandom(16)
         writers[wid] = make_writer_grant(self.writer_key.public, label, self.clock(), device=self.device_key)
-        self._publish_authority(gen=cur.gen + 1, cert=cert, controller=controller, writers=writers,
+        self._publish_authority(gen=cur.gen + 1, chain=chain, controller=controller, writers=writers,
                                 publishers={self.device_key: {"*"}})
         self.keys.update(controller=controller.seed, wid=wid, label=label,
                          admin_cert=make_admin_cert(self.iid, cur.gen + 1, self.device_key, label, self.clock(),
                                                     controller))
         self._save_keys()
+        return new_keys
 
-    def recovery_signer(self, seed: bytes) -> tuple[int, SigningKey]:
-        """(index, key) for a recovery key of this identity."""
+    def recovery_policy(self, seed: bytes) -> dict | None:
+        """The identity's current (unused) recovery policy, opened with one of
+        its recovery keys; None if `seed` isn't one."""
+        env = self.store.envelope(self.iid)
+        sealed = env["chain"][-1]["sealed"] if env["chain"] else env["genesis"]["sealed"]
+        return open_policy(sealed, seed)
+
+    def recovery_signer(self, seed: bytes) -> SigningKey:
+        """The recovery key `seed`, checked against the current policy."""
         k = SigningKey(seed)
-        keys = self.store.envelope(self.iid)["genesis"]["recovery"]["keys"]
-        if k.public not in keys:
-            raise RepoError("that isn't a recovery key of this identity")
-        return keys.index(k.public), k
+        policy = self.recovery_policy(seed)
+        if policy is None or not any(f.get("share") == k.public for f in policy_leaves(policy)):
+            raise RepoError("that isn't a recovery key of this identity (or it was already used)")
+        return k
+
+    def _recovery_chain(self, signers: list[SigningKey], new_controller: SigningKey) -> tuple[list, list[SigningKey]]:
+        """The chain with one more recovery event: the current policy (opened
+        with any signer), the new controller, and a fresh next policy of the
+        same shape. Returns (chain, the next policy's share keys)."""
+        if not signers:
+            raise RepoError("recovery needs the recovery key(s)")
+        env = self.store.envelope(self.iid)
+        policy = self.recovery_policy(signers[0].seed)
+        if policy is None:
+            raise RepoError("that isn't a recovery key of this identity (or it was already used)")
+        nxt, keys = fresh_shares(policy)
+        chain = list(env["chain"])
+        old = self.keys.get("controller")
+        old_ctl = SigningKey(old) if old and CONTROLLER in policy_leaves(policy) else None
+        prev = recovery_digest(chain[-1]) if chain else self.iid
+        ev = make_recovery(self.iid, len(chain) + 1, prev, policy, new_controller.public, nxt,
+                           [k.seed for k in keys], self.clock(), signers, old_ctl)
+        return chain + [ev], keys
 
     def grant_publisher(self, key: bytes, views=("*",)):
         """(Admin.) A publisher grant for `key` over `views`."""
@@ -595,18 +665,20 @@ class Repo:
     def set_locations(self, locations: list[str]):
         self._publish_authority(locations=locations)
 
-    def recover(self, recovery_signers: list[tuple[int, SigningKey]], new_controller: SigningKey | None = None):
-        """Controller loss/compromise: recovery keys certify a new controller
-        generation directly (fixed verification depth)."""
+    def recover(self, recovery_signers: list[SigningKey], new_controller: SigningKey | None = None) -> list[SigningKey]:
+        """Controller loss/compromise: a recovery event (C.P) makes a new
+        controller generation; everything else stays. Returns the new
+        recovery keys (the policy used is spent)."""
         new_controller = new_controller or SigningKey.generate()
         cur = self.authority
-        cert = make_controller_cert(self.iid, cur.gen + 1, new_controller.public, self.clock(), recovery_signers)
-        self._publish_authority(gen=cur.gen + 1, cert=cert, controller=new_controller)
+        chain, new_keys = self._recovery_chain(recovery_signers, new_controller)
+        self._publish_authority(gen=cur.gen + 1, chain=chain, controller=new_controller)
         self.keys["controller"] = new_controller.seed
         if self.keys.get("publisher"):  # every admin cert of the old generation is void; re-certify ourselves
             self.keys["admin_cert"] = make_admin_cert(self.iid, cur.gen + 1, self._key("publisher").public,
                                                       self.keys.get("label", "device"), self.clock(), new_controller)
         self._save_keys()
+        return new_keys
 
     def refresh_identity(self, fetcher: Fetcher):
         return self._fetch_own(fetcher)[0]
@@ -1396,7 +1468,7 @@ class Repo:
         info = decode(cache.get("anchor.cbor") or encode({}))
         shallow = info.get("complete") is False
         with st.tx():
-            auth = verify_identity(files.get(layout.IDENTITY), self.iid)
+            auth = verify_identity(files.get(layout.IDENTITY), self.iid, served=EVERY_LOCATION)  # our own files
             st.save_identity(auth)
             self._rebuild_checkpoints(auth)
             cp, cpd = st.latest_checkpoint(self.iid, "mine")

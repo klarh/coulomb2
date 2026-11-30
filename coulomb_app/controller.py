@@ -163,16 +163,17 @@ class Client:
         identity with its recovery key. This device becomes the controller
         and the only admin and publisher; other devices' writers end at what
         they published. Nothing is published until `flush` (the home
-        destination's credentials must be given here). Returns {"id"}."""
+        destination's credentials must be given here). Returns {"id",
+        "recovery"}: the key used is spent; the new one replaces it."""
         location = normalize_location(location)
         iid = parse_iid(identity)
         if any(self.profile(p).settings.get("identity") == identity.strip() for p in self.ids()):
             raise ValueError("this identity is already on this device: replace the controller from Devices")
         if not destinations:
             raise ValueError("give the home destination: recovering publishes a new identity file there")
-        pid, _ = self._new_profile(lambda p: p.recover(iid, location, list(destinations), recovery_key),
-                                   list(destinations), passphrase)
-        return {"id": pid}
+        pid, rec = self._new_profile(lambda p: p.recover(iid, location, list(destinations), recovery_key),
+                                     list(destinations), passphrase)
+        return {"id": pid, "recovery": rec}
 
     def remove_identity(self, pid: str):
         """Forget an identity on this device: its keys, store and secrets

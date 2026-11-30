@@ -146,10 +146,10 @@ def test_entity_keys():
 
 
 def test_vectors_stable():
-    """Wire-format changes must be deliberate: regenerate tests/vectors/v4.json."""
+    """Wire-format changes must be deliberate: regenerate tests/vectors/v5.json."""
     import json
     from pathlib import Path
 
     from .vectors import generate
 
-    assert generate() == json.loads((Path(__file__).parent / "vectors" / "v4.json").read_text())
+    assert generate() == json.loads((Path(__file__).parent / "vectors" / "v5.json").read_text())

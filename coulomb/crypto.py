@@ -21,7 +21,8 @@ DOMAINS = frozenset(
     {
         "identity-genesis",
         "object",
-        "controller-cert",
+        "recovery-policy",
+        "recovery",
         "authority",
         "commit",
         "checkpoint",

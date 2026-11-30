@@ -136,7 +136,9 @@ def test_recover_when_every_device_is_lost(tmp_path):
     with pytest.raises(Exception, match="recovery key"):
         new.recover(ident, LOC, "00" * 32, [github(gh)])
     assert new.ids() == []  # nothing left behind
-    r = new.recover(ident, LOC, rec, [github(gh)])["id"]
+    out = new.recover(ident, LOC, rec, [github(gh)])
+    r, fresh = out["id"], out["recovery"][0]
+    assert len(fresh) == 64 and fresh != rec  # the key used is spent; this one replaces it
     who = new.whoami(r)
     assert who["admin"] and who["publisher"] and who["name"] == "Alice"
     assert any("written before the loss" in c.get("text", "") for c in new.view(r, ["feed"])["cards"])
@@ -166,8 +168,10 @@ def test_replace_controller_from_a_phone(tmp_path):
         phone.revoke_device(p, lap.devices(a)[0]["wid"])
     with pytest.raises(Exception, match="recovery key"):
         phone.replace_controller(p, "11" * 32)
-    phone.replace_controller(p, rec)
-    assert phone.whoami(p)["admin"]
+    fresh = phone.replace_controller(p, rec)["recovery"][0]
+    assert phone.whoami(p)["admin"] and fresh != rec
+    with pytest.raises(Exception, match="already used"):  # single use (C.P.2)
+        phone.replace_controller(p, rec)
     phone.post(p, "the phone is in charge")
     st = phone.flush()[p]
     assert st["published"], st

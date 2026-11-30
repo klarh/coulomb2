@@ -16,7 +16,15 @@ from dataclasses import replace as dc_replace
 from . import layout, tree
 from .checkpoint import SiblingCheckpoint, verify_checkpoint
 from .codec import decode, encode
-from .identity import VerifiedAuthority, retired_digest, verify_identity
+from .identity import (
+    ENVELOPE_MAX,
+    ConflictError,
+    VerifiedAuthority,
+    chain_locations,
+    recovery_digest,
+    retired_digest,
+    verify_identity,
+)
 from .ids import entity_key, entity_of_key, object_id, prefix_range, split_oid
 from .index import EntryError, parse_entry
 from .pack import CATALOG, open_pack, pack_path, read_catalog, view_chain
@@ -32,6 +40,31 @@ class SyncError(Exception):
 
 
 # --- identity / checkpoint ---------------------------------------------------------
+
+
+def served_by(data: bytes, base: str, seen, fetcher: Fetcher) -> dict:
+    """For recovery events we haven't seen: which recovery-factor locations
+    serve the same events (C.P.3). Each such location is fetched; one that
+    serves a different event at the same position is a contradiction (the
+    identity is disputed); one that is unreachable or lags just doesn't
+    count. Returns {location: [event digests]} for `verify_identity`."""
+    try:
+        env = decode(data, ENVELOPE_MAX)
+        chain = [recovery_digest(e) for e in env["chain"]]
+    except (ValueError, KeyError, TypeError):
+        return {}  # malformed: verify_identity says why
+    served = {base: chain}
+    for loc in chain_locations(env, seen[0] if seen else 0) - {base}:
+        try:
+            other = fetcher.get(loc + layout.IDENTITY, mutable=True)
+            theirs = [recovery_digest(e) for e in decode(other, ENVELOPE_MAX)["chain"]] if other else []
+        except (FetchError, ValueError, KeyError, TypeError):
+            continue  # unreachable or unreadable: the factor isn't met
+        common = min(len(theirs), len(chain))
+        if theirs[:common] != chain[:common]:
+            raise ConflictError(f"{loc} serves a different recovery of this identity: disputed")
+        served[loc] = theirs
+    return served
 
 
 def fetch_identity(store: Store, iid: bytes, locations, fetcher: Fetcher,
@@ -52,7 +85,8 @@ def fetch_identity(store: Store, iid: bytes, locations, fetcher: Fetcher,
             if data is None:
                 errors.append(f"{base}: not found")
                 continue
-            auth = verify_identity(data, iid, store.last_seen(iid))
+            seen = store.last_seen(iid)
+            auth = verify_identity(data, iid, seen, served=served_by(data, base, seen, fetcher))
         except (FetchError, ValueError) as e:
             errors.append(f"{base}: {e}")
             continue
