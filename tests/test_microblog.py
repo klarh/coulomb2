@@ -44,6 +44,11 @@ def test_post_reply_like_notifications_and_site(ab):
     alice.follow(bob.me, world.url("bob"))
     alice.sync()
     kinds = sorted(n.kind for n in alice.notifications())
+    assert kinds == ["like", "reply"]  # bob's follow is private (in his box): no notification
+    bob.set_public_follows(True)  # "publish who I follow"
+    publish(world, bob, "bob")
+    alice.sync()
+    kinds = sorted(n.kind for n in alice.notifications())
     assert kinds == ["follow", "like", "reply"]
     anc, post, replies = alice.thread(r)
     assert anc == [p] and [x.id for x in alice.thread(p)[2]] == [r]

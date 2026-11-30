@@ -1520,6 +1520,25 @@ pair(A, B, nA, nB, epoch) = HKDF-SHA256(X25519(A.tag_priv_nA, B.tag_pub_nB),
 
 ### C.B.6 The personal box in the microblog
 
+**Status: implemented.**
+- **What's in it:** private follows (the default), the "Publish who I follow" setting, mutes
+  and bookmarks, all in `microblog/app.py`. The app adds a switch under People, mute and
+  unfollow buttons, a Bookmark action on each card, and a Bookmarks view.
+- **Private subscriptions in the core:**
+  - `sync.follow(..., private=True)` marks a subscription private: its evidence
+    (`coulomb/src/<iid>/`) is never published.
+  - The `full` view, which mirrors every import and so would name private subscriptions, is
+    published only while every subscription is public. Building `full` from public sources
+    only is a later refinement.
+- **Links to followed sites** come from each account's own verified canonical location (app
+  config), not from the follow record, so a private follow keeps those links.
+- **Mutes** filter Home and notifications, which are private views and never published.
+- **Known limits:**
+  - Turning "Publish who I follow" off deletes the public records and moves them into the box,
+    but evidence already published under `src/` isn't removed.
+  - Public interactions (Bob's public reply to you, shown on your site) are visible as before.
+
+
 - **Follows are private by default.** A follow is a sealed `coulomb.follow@1` in the box. One
   record per follow keeps concurrent edits on two devices from conflicting. Devices
   subscribe to match the box's follows, as `App.sync` now does with public records.

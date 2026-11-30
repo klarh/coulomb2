@@ -669,11 +669,35 @@ class Profile:
         self.app.follow(parse_identity(identity.strip()), location.strip())
 
     def following(self) -> list[dict]:
-        """Accounts this identity follows: [{"identity", "name", "location"}]."""
+        """Accounts this identity follows: [{"identity", "name", "location",
+        "public" (a public follow record, not just the box), "muted"}]."""
         app = self.app
-        out = [{"identity": identity_text(iid), "name": app.name(iid) or "", "location": (locs or [""])[0]}
+        public, muted = app.following(public=True), app.muted()
+        out = [{"identity": identity_text(iid), "name": app.name(iid) or "", "location": (locs or [""])[0],
+                "public": iid in public, "muted": iid in muted}
                for iid, locs in app.following().items()]
         return sorted(out, key=lambda f: (f["name"].lower(), f["identity"]))
+
+    def unfollow(self, identity: str):
+        self.app.unfollow(parse_identity(identity.strip()))
+
+    def preferences(self) -> dict:
+        """Identity-wide settings (in the personal box): {"public_follows"}.
+        (Not `settings`: that's this device's profile.json.)"""
+        return self.app.settings()
+
+    def set_public_follows(self, on: bool):
+        """"Publish who I follow" (off: follows are sealed in the box)."""
+        self.app.set_public_follows(bool(on))
+        return self.app.settings()
+
+    def mute(self, identity: str, on: bool = True):
+        """Hide an account from Home and notifications (private, in the box)."""
+        self.app.mute(parse_identity(identity.strip()), bool(on))
+
+    def bookmark(self, eid: str, on: bool = True):
+        """Bookmark a post (private, in the box); route ["bookmarks"] lists them."""
+        self.app.bookmark(parse_object(eid), bool(on))
 
     def sync(self) -> int:
         """Fetch followed accounts; returns how many new entries arrived."""

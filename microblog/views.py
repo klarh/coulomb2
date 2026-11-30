@@ -175,10 +175,15 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
 
     @eng.rule("microblog.location@1")
     def location(ctx: Ctx, owner: bytes):
-        """Where `owner`'s site lives: our own base URL, or the location in our
-        latest live follow record for them (public, part of our repo)."""
+        """Where `owner`'s site lives: our own base URL; for others, their own
+        canonical location as we verified it when syncing them (public, and
+        independent of whether our follow is public: App sets this config), or
+        else the location in our latest public follow record for them."""
         if owner == me:
             return ctx.config("microblog.base_url")
+        known = ctx.config("microblog.location:" + owner.hex())
+        if isinstance(known, str) and known.startswith("https://"):
+            return known
         for k, _ in reversed(ctx.range("links", *prefix_range(links_prefix("follow", owner)), owner=me)):
             e = ctx.entity(entity_of_key(k))
             if e and e.live and e.record and e.record.get("type") == FOLLOW:

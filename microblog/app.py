@@ -7,8 +7,11 @@
     app.build()                # fold + sign checkpoints
     app.publish(DirTarget("public/"))   # protocol files + rendered site, only changes
 
-Following publishes a `coulomb.follow@1` record (so the follow graph is public
-and replicates to your other devices) and subscribes to that account. The
+Following records a `coulomb.follow@1` in the personal box (design C.B.6:
+sealed, so who you follow stays private, yet every device of yours knows) or,
+with `set_public_follows(True)`, as a public record (others see it; it's
+what makes "X followed you" possible), and subscribes to that account.
+Mutes and bookmarks live in the box too. The
 subscription is either the account's whole current state (`ALL`, transferred in
 a few packs) or, with `recent_days`, a sliding time window of their posts plus
 everything of theirs that targets you (replies, mentions, likes, ...).
@@ -39,6 +42,8 @@ from coulomb.transport import Fetcher, HttpFetcher
 
 from . import media, schema
 from .schema import FOLLOW, LIKE, POST, PROFILE, REPOST, first_oid, link_targets
+
+SETTINGS, MUTE, BOOKMARK = "microblog.settings@1", "microblog.mute@1", "microblog.bookmark@1"
 from .views import make_engine, post_path
 
 DAY_MS = 86_400_000
@@ -154,31 +159,116 @@ class App:
 
     # --- following ------------------------------------------------------------------------
 
-    def following(self) -> dict[bytes, list[str]]:
-        """Accounts I follow (from my public follow records) -> locations."""
-        out = {}
+    # --- the personal box: settings, follows, mutes, bookmarks -------------------------
+
+    def _box(self, type_: str) -> list[tuple[bytes, dict]]:
+        """Box items of a type ([] on a device that doesn't hold the box key yet)."""
+        if self.repo.authority.box is None:
+            return []
+        return self.repo.box.items(type_)
+
+    def settings(self) -> dict:
+        """Identity-wide settings, in the box (every device sees them)."""
+        items = self._box(SETTINGS)
+        return {"public_follows": False, **(items[-1][1] if items else {})}
+
+    def _set_setting(self, **kw):
+        items = self._box(SETTINGS)
+        new = {**self.settings(), **kw, "type": SETTINGS}
+        if items:
+            self.repo.box.edit(items[-1][0], new)
+        else:
+            self.repo.box.put(new)
+
+    def _private_follows(self) -> list[tuple[bytes, bytes, list[str]]]:
+        out = []
+        for eid, r in self._box(FOLLOW):
+            if isinstance(r.get("follow"), bytes):
+                out.append((eid, r["follow"], [u for u in r.get("locations") or [] if isinstance(u, str)]))
+        return out
+
+    def _public_follows(self) -> list[tuple[bytes, bytes, list[str]]]:
+        out = []
         for e in self._mine("links", links_prefix("follow"), FOLLOW):
             for t in link_targets(e.record, "follow"):
                 if isinstance(t, bytes) and t != self.me:
-                    out[t] = [u for u in e.record.get("locations") or [] if isinstance(u, str)]
+                    out.append((e.id, t, [u for u in e.record.get("locations") or [] if isinstance(u, str)]))
         return out
 
-    def follow(self, iid: bytes, location: str, recent_days: int | None = None):
+    def following(self, public: bool | None = None) -> dict[bytes, list[str]]:
+        """Accounts I follow -> locations (public=True/False: only those)."""
+        out = {}
+        if public is not False:
+            out.update({iid: locs for _, iid, locs in self._public_follows()})
+        if public is not True:
+            out.update({iid: locs for _, iid, locs in self._private_follows()})
+        out.pop(self.me, None)
+        return out
+
+    def follow(self, iid: bytes, location: str, recent_days: int | None = None, public: bool | None = None):
+        """Follow `iid` at `location`; public: defaults to the setting
+        "publish who I follow" (off: the follow is sealed in the box)."""
         if iid == self.me:
             raise ValueError("that's you")
         if not location.endswith("/"):
             location += "/"
+        public = self.settings()["public_follows"] if public is None else public
         if iid not in self.following():
-            self.repo.create(schema.follow(iid, [location]))
+            if public:
+                self.repo.create(schema.follow(iid, [location]))
+            else:
+                self.repo.box.put({"type": FOLLOW, "follow": iid, "locations": [location]})
         self.store.set_meta("microblog.window:" + iid.hex(), recent_days)
-        core_follow(self.store, iid, [location], self.selections(iid))
+        core_follow(self.store, iid, [location], self.selections(iid), private=iid not in self.following(public=True))
+        self._note_location(iid, location)
 
     def unfollow(self, iid: bytes):
         with self.repo.batch():
-            for e in self._mine("links", links_prefix("follow", iid), FOLLOW):
-                self.repo.delete(e.id)
+            for eid, who, _ in self._public_follows() + self._private_follows():
+                if who == iid:
+                    self.repo.delete(eid)
         if iid in subscriptions(self.store):
             core_unfollow(self.store, iid)
+
+    def set_public_follows(self, on: bool):
+        """"Publish who I follow": move every follow to public records (on) or
+        into the box (off), and make it the default for new follows. Turning
+        it off deletes the public records; copies others already fetched
+        can't be recalled."""
+        with self.repo.batch():
+            if on:
+                for eid, iid, locs in self._private_follows():
+                    self.repo.create(schema.follow(iid, locs))
+                    self.repo.delete(eid)
+            else:
+                for eid, iid, locs in self._public_follows():
+                    self.repo.box.put({"type": FOLLOW, "follow": iid, "locations": locs})
+                    self.repo.delete(eid)
+            self._set_setting(public_follows=bool(on))
+
+    def mute(self, iid: bytes, on: bool = True):
+        """Hide an account's posts from Home and its notifications (private)."""
+        cur = [eid for eid, r in self._box(MUTE) if r.get("who") == iid]
+        if on and not cur:
+            self.repo.box.put({"type": MUTE, "who": iid})
+        elif not on:
+            for eid in cur:
+                self.repo.box.delete(eid)
+
+    def muted(self) -> set[bytes]:
+        return {r["who"] for _, r in self._box(MUTE) if isinstance(r.get("who"), bytes)}
+
+    def bookmark(self, eid: bytes, on: bool = True):
+        cur = [b for b, r in self._box(BOOKMARK) if r.get("entity") == eid]
+        if on and not cur:
+            self.repo.box.put({"type": BOOKMARK, "entity": eid})
+        elif not on:
+            for b in cur:
+                self.repo.box.delete(b)
+
+    def bookmarks(self) -> list[bytes]:
+        """Bookmarked entities, newest bookmark first."""
+        return [r["entity"] for _, r in reversed(self._box(BOOKMARK)) if isinstance(r.get("entity"), bytes)]
 
     def selections(self, iid: bytes) -> list[Selection]:
         days = self.store.get_meta("microblog.window:" + iid.hex())
@@ -203,15 +293,30 @@ class App:
     def sync(self, fetcher: Fetcher | None = None) -> dict:
         """Bring subscriptions in line with my follow records (they may come from
         another of my devices), slide time windows, and sync every source."""
-        follows, subs = self.following(), subscriptions(self.store)
+        follows, subs, public = self.following(), subscriptions(self.store), self.following(public=True)
         for iid, locs in follows.items():
             sels = self.selections(iid)
             cur = subs.get(iid)
-            if locs and (cur is None or [s.to_cbor() for s in cur["selections"]] != [s.to_cbor() for s in sels]):
-                core_follow(self.store, iid, cur["locations"] if cur else locs, sels)
+            private = iid not in public
+            if locs and (cur is None or [s.to_cbor() for s in cur["selections"]] != [s.to_cbor() for s in sels]
+                         or cur["private"] != private):
+                core_follow(self.store, iid, cur["locations"] if cur else locs, sels, private=private)
         for iid in set(subs) - set(follows):
             core_unfollow(self.store, iid)
-        return self.repo.sync(fetcher or self.fetcher)
+        reps = self.repo.sync(fetcher or self.fetcher)
+        for iid, locs in follows.items():
+            self._note_location(iid, (locs or [None])[0])
+        return reps
+
+    def _note_location(self, iid: bytes, fallback: str | None):
+        """Where links to `iid`'s posts point: its own canonical location once
+        we've verified its identity, else where we followed it."""
+        env = self.store.envelope(iid)
+        locs = env["auth"]["locations"] if env else []
+        loc = next((u for u in locs if u.startswith("https://")), fallback)
+        key = "microblog.location:" + iid.hex()
+        if loc and self.store.config(key) != loc:
+            self.store.set_config(key, loc)
 
     # --- reading --------------------------------------------------------------------------
 
@@ -222,21 +327,21 @@ class App:
             rows += [(k[len(time_prefix(t)):], entity_of_key(k))
                      for k, _ in self.store.range("time", *prefix_range(time_prefix(t)), reverse=True, limit=n)]
         rows.sort(reverse=True)
-        out = []
+        out, muted = [], self.muted()
         for _, eid in rows[:n]:
             e = self.store.entity(eid)
-            if e and e.live:
+            if e and e.live and owner_of(eid) not in muted:
                 out.append(e)
         return out
 
     def notifications(self, n: int = 50) -> list[Notification]:
         """Others' replies, quotes, mentions, likes, reposts and follows that
         target me or my posts, newest first."""
-        out = []
+        out, muted = [], self.muted()
         for rel in NOTIFY_RELS:
             for k, _ in self.store.range("links", *prefix_range(links_prefix(rel, self.me))):
                 eid = entity_of_key(k)
-                if owner_of(eid) == self.me:
+                if owner_of(eid) == self.me or owner_of(eid) in muted:
                     continue
                 e = self.store.entity(eid)
                 if e and e.live:
@@ -280,8 +385,12 @@ class App:
         out = {"route": route, "title": prof["name"], "heading": None, "profile": self._profile_view(),
                "cards": [], "focus": None, "ancestors": [], "replies": [], "tags": [], "newer": None, "older": None}
         kind = route[0] if route else "home"
-        if kind == "home":
-            out.update(title="Home", cards=[self.card(e) for e in eng.get("microblog.home@1", n)])
+        if kind == "home":  # private: the box's mutes apply (never part of a published page)
+            muted = self.muted()
+            out.update(title="Home", cards=[self.card(e) for e in eng.get("microblog.home@1", n)
+                                            if owner_of(e) not in muted])
+        elif kind == "bookmarks":
+            out.update(title="Bookmarks", heading="Bookmarks", cards=[self.card(e) for e in self.bookmarks()[:n]])
         elif kind in ("feed", "tag"):
             spec = ["feed"] if kind == "feed" else ["tag", str(route[1])]
             at = 1 if kind == "feed" else 2
@@ -335,6 +444,7 @@ class App:
             out["counts"] = eng.get("microblog.counts@1", eid)
             out["liked"] = bool(self._mine("links", links_prefix("like", eid), LIKE))
             out["reposted"] = bool(self._mine("links", links_prefix("repost", eid), REPOST))
+            out["bookmarked"] = eid in self.bookmarks()
         return out
 
     def _avatar_id(self, owner: bytes) -> bytes | None:

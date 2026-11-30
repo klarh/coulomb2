@@ -1746,7 +1746,8 @@ class Repo:
                 st.prune_changes()
                 return res  # no full view or packs: they need the whole state
             subs = subscriptions(st)
-            if subs and self.is_publisher("full"):
+            # a full view mirrors every import, so it would name private subscriptions (C.B.6)
+            if subs and self.is_publisher("full") and not any(s["private"] for s in subs.values()):
                 sources = []
                 for sid in sorted(subs):
                     d = st.get_meta("sub_cp:" + sid.hex())
@@ -1966,8 +1967,8 @@ class Repo:
             return True  # content-addressed, referenced by the signed authority
         if path.startswith(layout.ROOT + "src/"):
             # evidence for sources we follow (a lookup's leftovers are not served)
-            return publisher and (path.split("/", 3)[2] in {b32(s) for s in subscriptions(self.store)}
-                                  or self.store.files.get(path) is None)
+            public = {b32(s) for s, sub in subscriptions(self.store).items() if not sub["private"]}
+            return publisher and (path.split("/", 3)[2] in public or self.store.files.get(path) is None)
         return publisher  # views, checkpoints, nodes, packs, catalog
 
     def write_site(self, files: dict[str, bytes]):

@@ -472,8 +472,8 @@ class CoulombApp(toga.App):
         self.route = ["home"]
         asyncio.ensure_future(self._home_loaded())
         return col(self.composer(), self.sync_detail,
-                   row(h2("Timeline"), spacer(), button("Refresh", self.on_sync, "quiet"), align_items="center",
-                       margin_top=4, margin_bottom=4),
+                   row(h2("Timeline"), spacer(), button("Bookmarks", lambda w: self.open_route(["bookmarks"]), "quiet"),
+                       button("Refresh", self.on_sync, "quiet"), align_items="center", margin_top=4, margin_bottom=4),
                    self.page_box)
 
     def view_site(self):
@@ -623,15 +623,17 @@ class CoulombApp(toga.App):
             button(("Liked " if c.get("liked") else "Like ") + str(n.get("like") or ""),
                    self._toggle("like", c["id"], not c.get("liked")), "quiet"),
             button("Quote", lambda w: self.quote_post(c), "quiet"),
+            button("Bookmarked" if c.get("bookmarked") else "Bookmark",
+                   self._toggle("bookmark", c["id"], not c.get("bookmarked"), publish=False), "quiet"),
         )
         if c["mine"]:
             acts.add(spacer(), button("Delete", lambda w: self._delete_confirm(acts, c), "quiet"))
         return acts
 
-    def _toggle(self, method, eid, on):
+    def _toggle(self, method, eid, on, publish=True):
         async def act(widget):
             if await self.run("Saving", method, self.pid, eid, on) is not FAILED:
-                self.publish_soon(reset=True)
+                self.publish_soon(reset=True)  # (a bookmark is sealed: it syncs to your devices, unreadable to others)
                 await self.refresh_page()
         return act
 
@@ -784,14 +786,40 @@ class CoulombApp(toga.App):
             card(h2("Share yourself"), self.share_box),
         )
 
+    def _follow_actions(self, f: dict):
+        async def mute(widget):
+            if await self.run("Saving", "mute", self.pid, f["identity"], not f["muted"]) is not FAILED:
+                self.publish_soon(reset=True)
+                await self._people_loaded()
+
+        async def unfollow(widget):
+            if await self.run("Saving", "unfollow", self.pid, f["identity"]) is not FAILED:
+                self.publish_soon(reset=True)
+                await self._people_loaded()
+
+        return row(button("Unmute" if f["muted"] else "Mute", mute, "quiet"), button("Unfollow", unfollow, "quiet"))
+
+    async def on_public_follows(self, widget):
+        if await self.run("Saving", "set_public_follows", self.pid, widget.value) is not FAILED:
+            self.publish_soon(reset=True)
+            await self._people_loaded()
+
     async def _people_loaded(self):
         fs = await self.run("Loading", "following", self.pid)
+        st = await self.run("Loading", "preferences", self.pid)
         self.following_box.clear()
+        if st is not FAILED:
+            sw = theme.switch("Publish who I follow", value=st["public_follows"])
+            sw.on_change = self.on_public_follows
+            self.following_box.add(sw, muted("Off: who you follow is sealed in your personal box. Your devices "
+                                             "know, nobody else does, and nobody gets a \u201cfollowed you\u201d "
+                                             "notice. Turning it off can't recall copies others already have.",
+                                             margin_bottom=M))
         for f in [] if fs is FAILED else fs:
             self.following_box.add(row(avatar(f["name"] or "?"), col(
                 Text(f["name"] or "Unknown", style=Pack(font_weight="bold")),
-                muted(f"{short_id(f['identity'])} · {f['location']}"), flex=1), margin_bottom=M,
-                align_items="center"))
+                muted(f"{short_id(f['identity'])} · {f['location']}" + (" · muted" if f["muted"] else "")), flex=1),
+                self._follow_actions(f), margin_bottom=M, align_items="center"))
         if fs is FAILED or not fs:
             self.following_box.add(muted("Nobody yet."))
         await self._share_card(self.share_box)

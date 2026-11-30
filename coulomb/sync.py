@@ -377,14 +377,16 @@ class SyncReport:
     packs: int = 0
 
 
-def follow(store: Store, iid: bytes, locations: list[str], selections: list[Selection]):
-    """Subscribe to a source. Selections are explicit and non-transitive."""
+def follow(store: Store, iid: bytes, locations: list[str], selections: list[Selection], private: bool = False):
+    """Subscribe to a source. Selections are explicit and non-transitive.
+    private: the subscription itself is a secret (design C.B.6): its
+    evidence is never published, and no `full` view (which would name it)."""
     with store.tx():
         old = store.q1("SELECT body FROM subs WHERE id=?", iid)
-        store.db.execute(
-            "INSERT OR REPLACE INTO subs VALUES(?,?)",
-            (iid, encode({"locations": list(locations), "selections": [s.to_cbor() for s in selections]})),
-        )
+        body = {"locations": list(locations), "selections": [s.to_cbor() for s in selections]}
+        if private:
+            body["private"] = True
+        store.db.execute("INSERT OR REPLACE INTO subs VALUES(?,?)", (iid, encode(body)))
         if old is not None and decode(old[0])["selections"] != [s.to_cbor() for s in selections]:
             # selection changed: forget per-selection state so the next sync
             # recomputes it, and re-evaluate everything held under the old one
@@ -422,7 +424,8 @@ def subscriptions(store: Store) -> dict[bytes, dict]:
     out = {}
     for iid, body in store.q("SELECT id, body FROM subs"):
         b = decode(body)
-        out[iid] = {"locations": b["locations"], "selections": [Selection.from_cbor(s) for s in b["selections"]]}
+        out[iid] = {"locations": b["locations"], "selections": [Selection.from_cbor(s) for s in b["selections"]],
+                    "private": bool(b.get("private"))}
     return out
 
 
