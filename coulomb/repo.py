@@ -14,7 +14,16 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Iterable
 
-from . import layout, tree
+from . import hpke, layout, tree
+from .box import (
+    KEYRING,
+    SEALED,
+    Box,
+    BoxError,
+    keyring_record,
+    new_box_key,
+    open_keyring,
+)
 from .checkpoint import (
     CHECKPOINT_MAX,
     RULE_FULL,
@@ -26,7 +35,7 @@ from .checkpoint import (
     verify_checkpoint,
 )
 from .codec import decode, encode
-from .crypto import SigningKey
+from .crypto import CryptoError, SigningKey
 from .files import DirFiles
 from .hints import handle_hint, make_hint, send_hint
 from .identity import (
@@ -54,8 +63,8 @@ from .identity import (
 from .identity import (
     threshold as threshold_policy,
 )
-from .ids import b32, entity_key, entity_of_key, object_id, owner_of
-from .index import CORE_RULES, EntryError, IndexRule, parse_entry
+from .ids import b32, entity_key, entity_of_key, object_id, owner_of, prefix_range
+from .index import CORE_RULES, EntryError, IndexRule, parse_entry, time_prefix
 from .pack import CATALOG, COMMIT_BLOCK, make_catalog, make_pack, pack_path
 from .pages import mark_level
 from .store import Store
@@ -244,6 +253,7 @@ class Repo:
     def __init__(self, path: str | Path | None, store: Store, keys: dict, clock=now_ms, vault=None):
         self.path = Path(path) if path else None
         self.vault = vault  # coulomb.vault.Vault: keys are sealed at rest (keys.sealed)
+        self._box = None
         self.store = store
         self.keys = keys
         self.clock = clock
@@ -285,15 +295,17 @@ class Repo:
         g = make_genesis(policy, controller.public, locations, at, [k.seed for k in rec])
         iid = identity_id(g)
         wid = os.urandom(16)
+        box, ring_item = new_box_key(1)
         auth = make_authority(
             iid, 0, 0, locations, {wid: make_writer_grant(writer.public, label, at, device=publisher.public)},
-            {publisher.public: ["*"]}, None, at, controller,
+            {publisher.public: ["*"]}, None, at, controller, box=box,
         )
         store = cls._open_store(path, rules, iid)
         store.save_identity(verify_identity(make_envelope(g, None, auth), iid))
         keys = {"identity": iid, "controller": controller.seed, "writer": writer.seed, "wid": wid,
                 "publisher": publisher.seed, "locations": list(locations), "label": label,
-                "admin_cert": make_admin_cert(iid, 0, publisher.public, label, at, controller)}
+                "admin_cert": make_admin_cert(iid, 0, publisher.public, label, at, controller),
+                "box": [ring_item], "dbox": hpke.xwing_generate()}
         repo = cls(path, store, keys, clock, vault)
         repo._save_keys()
         return repo, rec
@@ -346,7 +358,7 @@ class Repo:
         store.save_identity(auth)
         keys = {"identity": iid, "controller": None, "writer": SigningKey.generate().seed, "wid": None,
                 "publisher": SigningKey.generate().seed, "label": label, "locations": list(auth.locations),
-                "admin_cert": None}
+                "admin_cert": None, "box": [], "dbox": hpke.xwing_generate()}
         repo = cls(path, store, keys, clock, vault)
         repo._save_keys()
         return repo
@@ -381,7 +393,8 @@ class Repo:
         """Our verified authority (cached per stored envelope revision)."""
         seen = self.store.last_seen(self.iid)
         if self._auth is None or self._auth[0] != seen:
-            self._auth = (seen, verify_identity(self.store.envelope(self.iid), self.iid))
+            # what the store holds was verified (location factors included) before it was saved
+            self._auth = (seen, verify_identity(self.store.envelope(self.iid), self.iid, served=EVERY_LOCATION))
         return self._auth[1]
 
     @property
@@ -423,7 +436,7 @@ class Repo:
         return self._key("publisher"), cert
 
     def _publish_authority(self, *, writers=None, publishers=None, locations=None, gen=None, chain="keep",
-                           controller: SigningKey | None = None, retired="keep", revoked=None):
+                           controller: SigningKey | None = None, retired="keep", revoked=None, box="keep"):
         """Sign and store the next authority state, as the controller or as an
         admin (the envelope then carries this device's admin cert)."""
         cur = self.authority
@@ -443,6 +456,7 @@ class Repo:
             cur.digest, self.clock(), key,
             cur.retired if retired == "keep" else retired,
             revoked,
+            cur.box if box == "keep" else box,
         )
         new_env = make_envelope(env["genesis"], env["chain"] if chain == "keep" else chain, auth, admin)
         # our own location factors are met by publishing this to them (readers check that)
@@ -467,6 +481,8 @@ class Repo:
         req = {"key": self.writer_key.public, "label": self.keys.get("label", "device")}
         if self.keys.get("publisher"):
             req["device"] = self._key("publisher").public
+        if self.keys.get("dbox"):
+            req["dbox"] = hpke.xwing_public(self.keys["dbox"])
         if inbox:
             req["inbox"] = list(inbox)
         return req
@@ -488,6 +504,9 @@ class Repo:
         if request.get("device") and views and scope is None and not request.get("inbox"):
             pubs[request["device"]] = set(pubs.get(request["device"], set())) | set(views)
         self._publish_authority(writers=writers, publishers=pubs)
+        ring = self.box_keyring()
+        if request.get("dbox") and ring:  # the box keys, sealed to that device (C.B.2)
+            self.create(keyring_record(self.iid, wid, request["dbox"], [[n, *k] for n, k in ring.items()]))
         return wid
 
     grant_writer = grant_device
@@ -596,7 +615,8 @@ class Repo:
         dev = g.get("device")
         pubs = {k: v for k, v in cur.publishers.items() if k != dev}
         revoked = sorted(set(cur.revoked) | ({dev} if dev and dev != self.device_key else set()))
-        self._publish_authority(writers=writers, publishers=pubs, revoked=revoked)
+        self._rotate_box(lambda box: self._publish_authority(writers=writers, publishers=pubs, revoked=revoked,
+                                                             box=box))
 
     def take_over(self, recovery_signers: list[SigningKey], label: str = "recovered device") -> list[SigningKey]:
         """Recovery with the recovery key(s), on a device that joined and
@@ -614,8 +634,9 @@ class Repo:
                    for w, g in cur.writers.items()}
         wid = os.urandom(16)
         writers[wid] = make_writer_grant(self.writer_key.public, label, self.clock(), device=self.device_key)
-        self._publish_authority(gen=cur.gen + 1, chain=chain, controller=controller, writers=writers,
-                                publishers={self.device_key: {"*"}})
+        self._rotate_box(lambda box: self._publish_authority(gen=cur.gen + 1, chain=chain, controller=controller,
+                                                             writers=writers, publishers={self.device_key: {"*"}},
+                                                             box=box))
         self.keys.update(controller=controller.seed, wid=wid, label=label,
                          admin_cert=make_admin_cert(self.iid, cur.gen + 1, self.device_key, label, self.clock(),
                                                     controller))
@@ -636,6 +657,66 @@ class Repo:
         if policy is None or not any(f.get("share") == k.public for f in policy_leaves(policy)):
             raise RepoError("that isn't a recovery key of this identity (or it was already used)")
         return k
+
+    # --- the personal box (C.B) ------------------------------------------------------------
+
+    @property
+    def box(self):
+        """This identity's personal box (`coulomb.box.Box`)."""
+        if self._box is None:
+            self._box = Box(self)
+        return self._box
+
+    def box_keyring(self) -> dict:
+        """{n: (xwing seed, tag key)}: the box keys this device holds, after
+        absorbing any keyring an admin delivered to it."""
+        ring = {k[0]: (k[1], k[2]) for k in self.keys.get("box") or []}
+        wid, dbox = self.keys.get("wid"), self.keys.get("dbox")
+        if wid is None or dbox is None:
+            return ring
+        added = False
+        for rec in self._keyring_records():
+            if rec["wid"] != wid or rec["n"] in ring:
+                continue
+            try:
+                items = open_keyring(self.iid, rec, dbox)
+            except (BoxError, CryptoError, ValueError):
+                continue
+            for n, xsk, tsk in items:
+                if n not in ring:
+                    ring[n], added = (xsk, tsk), True
+        if added:
+            self.keys["box"] = [[n, *k] for n, k in sorted(ring.items())]
+            self._save_keys()
+        return ring
+
+    def _keyring_records(self) -> list[dict]:
+        out = []
+        for k, _ in self.store.range("time", *prefix_range(time_prefix(KEYRING)), owner=self.iid):
+            e = self.store.entity(entity_of_key(k))
+            if e and e.live and e.type == KEYRING:
+                out.append(e.record)
+        return out
+
+    def _rotate_box(self, publish):
+        """A new box key (n + 1) in the authority revision `publish(box)`
+        makes, then the keyring (every key we hold, plus the new one) sealed
+        to each device that remains active. A removed device keeps the keys
+        it had and gets nothing sealed from now on."""
+        ring = self.box_keyring()
+        cur = self.authority.box
+        box, item = new_box_key((cur["n"] if cur else 0) + 1)
+        publish(box)
+        ring[item[0]] = (item[1], item[2])
+        items = [[n, *k] for n, k in sorted(ring.items())]
+        self.keys["box"] = items
+        self._save_keys()
+        dboxes = {}
+        for rec in self._keyring_records():  # the latest delivery key of each device
+            dboxes[rec["wid"]] = rec["dbox"]
+        for wid, g in self.authority.writers.items():
+            if wid != self.keys.get("wid") and g.get("end") is None and wid in dboxes:
+                self.create(keyring_record(self.iid, wid, dboxes[wid], items))
 
     def _recovery_chain(self, signers: list[SigningKey], new_controller: SigningKey) -> tuple[list, list[SigningKey]]:
         """The chain with one more recovery event: the current policy (opened
@@ -672,7 +753,8 @@ class Repo:
         new_controller = new_controller or SigningKey.generate()
         cur = self.authority
         chain, new_keys = self._recovery_chain(recovery_signers, new_controller)
-        self._publish_authority(gen=cur.gen + 1, chain=chain, controller=new_controller)
+        self._rotate_box(lambda box: self._publish_authority(gen=cur.gen + 1, chain=chain, controller=new_controller,
+                                                             box=box))
         self.keys["controller"] = new_controller.seed
         if self.keys.get("publisher"):  # every admin cert of the old generation is void; re-certify ourselves
             self.keys["admin_cert"] = make_admin_cert(self.iid, cur.gen + 1, self._key("publisher").public,
@@ -710,6 +792,8 @@ class Repo:
     def _put_record(self, record: dict) -> bytes:
         if not isinstance(record, dict) or not isinstance(record.get("type"), str):
             raise RepoError("a record is a map with a text 'type'")
+        if record["type"] == SEALED and "links" in record:
+            raise RepoError("a sealed record carries no links (they would say who it's about)")
         record = {**record}
         record.setdefault("nonce", os.urandom(16))
         data = encode(record)

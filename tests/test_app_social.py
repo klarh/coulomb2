@@ -19,6 +19,12 @@ from tests.test_app_controller import LOC, Net, _github_reader, github
 from tests.test_media import jpeg, png
 
 
+def site_text(gh) -> str:
+    """Every published page: pages split at content-defined boundaries (random
+    record ids), so a few posts may span index.html and an older page."""
+    return "\n".join(v.decode() for k, v in gh.files().items() if k.endswith(".html") and not k.startswith("post/"))
+
+
 def b64(data):
     return base64.b64encode(data).decode()
 
@@ -102,6 +108,12 @@ def test_revoke_a_lost_phone(tmp_path):
     lap.grant(a, joined["request"], True)
     lap.flush()
     assert phone.check_grant(p)
+    # the phone started from the checkpoint (shallow) and still got its keyring: it reads the box
+    lap.profile(a).repo.box.put({"type": "note", "text": "for my devices"})
+    lap.flush()
+    pr = phone.profile(p)
+    pr.repo.refresh(pr._home_fetcher(pr.repo))
+    assert [i["text"] for _, i in phone.profile(p).repo.box.items()] == ["for my devices"]
     phone.post(p, "from the phone")
     phone.flush()
     devs = lap.devices(a)
@@ -122,7 +134,7 @@ def test_revoke_a_lost_phone(tmp_path):
     st = phone.flush()[p]
     assert not st["published"] and not st["retry"] and st["destinations"][0]["error_kind"] == "revoked"
     assert "this device was revoked" in st["summary"]
-    site = gh.files()["index.html"].decode()
+    site = site_text(gh)
     assert "from the phone" in site and "after revoking" not in site
 
 
@@ -144,7 +156,7 @@ def test_recover_when_every_device_is_lost(tmp_path):
     assert any("written before the loss" in c.get("text", "") for c in new.view(r, ["feed"])["cards"])
     new.post(r, "back again")
     assert new.flush()[r]["published"]
-    site = gh.files()["index.html"].decode()
+    site = site_text(gh)
     assert "back again" in site and "written before the loss" in site
     devs = new.devices(r)
     assert devs[0]["this"] and [d["active"] for d in devs[1:]] == [False]
@@ -153,7 +165,7 @@ def test_recover_when_every_device_is_lost(tmp_path):
     lap.post(a, "from the old laptop")
     st = lap.flush()[a]
     assert not st["published"] and st["destinations"][0]["error_kind"] == "revoked"
-    assert "from the old laptop" not in gh.files()["index.html"].decode()
+    assert "from the old laptop" not in site_text(gh)
 
 
 def test_replace_controller_from_a_phone(tmp_path):
@@ -175,6 +187,6 @@ def test_replace_controller_from_a_phone(tmp_path):
     phone.post(p, "the phone is in charge")
     st = phone.flush()[p]
     assert st["published"], st
-    assert "the phone is in charge" in gh.files()["index.html"].decode()
+    assert "the phone is in charge" in site_text(gh)
     lap.post(a, "laptop again")
     assert not lap.flush()[a]["published"]

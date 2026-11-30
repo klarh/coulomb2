@@ -19,6 +19,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
+from coulomb.box import KEYRING, SEALED
 from coulomb.ids import (
     ckey,
     entity_of_key,
@@ -193,10 +194,11 @@ class App:
     def own_selections(self, days: int = 90) -> list[Selection]:
         """What a device starting from a checkpoint (shallow) reads of its own
         identity, so its views of the site aren't empty: the last `days` of
-        posts and reposts, and the profile. Older pages show what it holds."""
+        posts and reposts, and the profile. Older pages show what it holds.
+        The personal box and the keyrings come whole (C.B.5: they're small)."""
         since = max(0, (self.repo.clock() - days * DAY_MS) // DAY_MS * DAY_MS)
         sels = [Selection("time", time_prefix(t), ckey(t, since)) for t in (POST, REPOST)]
-        return sels + [Selection("time", time_prefix(PROFILE))]
+        return sels + [Selection("time", time_prefix(t)) for t in (PROFILE, KEYRING, SEALED)]
 
     def sync(self, fetcher: Fetcher | None = None) -> dict:
         """Bring subscriptions in line with my follow records (they may come from

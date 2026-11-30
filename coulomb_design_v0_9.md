@@ -1372,6 +1372,27 @@ can be added without ambiguity.
 
 ### C.B.2 Keys
 
+**Status (C.B.2–C.B.5): the box is implemented in `coulomb/box.py`, with hooks in `Repo`.**
+- **Working:**
+  - box keys in the authority;
+  - a keyring per device, delivered on grant;
+  - rotation on `revoke_device`, `recover` and `take_over`;
+  - sealed records, `Repo.box` (`put`, `edit`, `items`, `delete`);
+  - shallow devices sync the box and keyrings whole.
+- **Differences from the text below, for now:**
+  - **Binding:** a sealed record binds the record's nonce (part of its entity id) instead of
+    the entity id itself. The id is the record's hash, so it can't be bound to itself.
+  - **Key number:** the HPKE part carries the key number `n`.
+  - **Delivery keys:** keyring records carry the target device's `dbox`, which stands in for
+    `coulomb.devkeys@1` until messages need it.
+  - **Indexing:** sealed records are indexed under their type only. Indexing by tag comes
+    with messages, when there is more than one tag.
+  - **The public/private boundary** holds by construction: decrypted records never enter the
+    store or any index. A test checks that a box write changes no page and that nothing
+    published contains the plaintext. Private engine rules come with private follows (step 4).
+- **Not yet:** the box backup key.
+
+
 **The identity box key** (one per identity, rotated). The authority gains:
 
 ```python

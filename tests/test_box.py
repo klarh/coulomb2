@@ -1,0 +1,94 @@
+"""The personal box (design C.B.2–C.B.5): sealed records only the identity's
+devices can open; keyrings delivered on grant and re-delivered when the box
+key rotates (revoking a device, recovery); nothing published changes but
+the sealed record itself."""
+
+import pytest
+
+from coulomb.box import SEALED, BoxError, open_record
+from coulomb.repo import Repo, RepoError
+from microblog.app import App
+
+from .test_multidevice import join
+
+
+def test_put_read_edit_delete(world):
+    alice = world.identity("alice")
+    eid = alice.box.put({"type": "coulomb.follow@1", "who": b"bob", "at": "https://bob.example/"})
+    assert alice.box.items() == [(eid, {"type": "coulomb.follow@1", "who": b"bob", "at": "https://bob.example/"})]
+    rec = alice.get(eid).record
+    assert rec["type"] == SEALED and b"bob.example" not in alice.store.get_object(alice.get(eid).entry["v"])
+    alice.box.edit(eid, {"type": "coulomb.follow@1", "who": b"bob", "at": "https://bob.example/new/"})
+    assert alice.box.items("coulomb.follow@1")[0][1]["at"] == "https://bob.example/new/"
+    alice.box.delete(eid)
+    assert alice.box.items() == []
+    # another identity's keys can't open it; a copy under another identity doesn't open either
+    bob = world.identity("bob")
+    with pytest.raises(BoxError):
+        open_record(alice.iid, rec, bob.box_keyring())
+    with pytest.raises(BoxError):
+        open_record(bob.iid, rec, alice.box_keyring())
+    with pytest.raises(RepoError, match="no links"):
+        alice.create({"type": SEALED, "links": []})
+
+
+def test_keyrings_follow_devices(world):
+    alice = world.identity("alice")
+    world.publish(alice, "alice")
+    first = alice.box.put({"type": "note", "text": "before the phone"})
+    phone = join(world, alice, "phone")
+    phone.pull(world.fetcher)
+    assert phone.box_keyring() == alice.box_keyring()  # delivered on grant, sealed to the phone's dbox
+    assert [i for _, i in phone.box.items()] == [{"type": "note", "text": "before the phone"}]
+
+    laptop = join(world, alice, "laptop")
+    laptop.pull(world.fetcher)
+    lwid = laptop.keys["wid"]
+    alice.pull(world.fetcher)
+    alice.revoke_device(phone.keys["wid"])  # the box key rotates: n = 2
+    assert alice.authority.box["n"] == 2
+    after = alice.box.put({"type": "note", "text": "after revoking"})
+    world.publish(alice, "alice")
+    laptop.refresh_identity(world.fetcher)
+    laptop.pull(world.fetcher)
+    assert sorted(laptop.box_keyring()) == [1, 2]  # the remaining device got the new key
+    assert {i["text"] for _, i in laptop.box.items()} == {"before the phone", "after revoking"}
+    assert lwid == laptop.keys["wid"]
+    # the revoked phone keeps what it could read, and nothing sealed since
+    phone.pull(world.fetcher)
+    assert sorted(phone.box_keyring()) == [1]
+    assert [i["text"] for e, i in phone.box.items()] == ["before the phone"]
+    assert first and after
+
+
+def test_recovery_rotates_and_a_new_device_starts_a_new_box(world):
+    alice = world.identity("alice")
+    world.publish(alice, "alice")
+    alice.box.put({"type": "note", "text": "old"})
+    world.build_publish(alice, "alice")
+    new = Repo.join(world.tmp / "devices" / "new", alice.iid, alice.envelope_bytes, "new", clock=world.clock)
+    new.bootstrap(world.fetcher, full=True)
+    new.take_over([alice.recovery[0]], "new")  # every device lost (and no box backup key)
+    assert new.authority.box["n"] == 2 and sorted(new.box_keyring()) == [2]
+    assert new.box.items() == []  # the old box can't be read: C.B.2's backup key is what would keep it
+    new.box.put({"type": "note", "text": "fresh"})
+    assert [i["text"] for _, i in new.box.items()] == ["fresh"]
+
+
+def test_sealing_changes_no_published_page(world):
+    """C.B.5: the boundary. A box write publishes the sealed record and the
+    protocol files that carry it, never a page of the site."""
+    alice = world.identity("alice")
+    app = App(alice, world.fetcher)
+    app.set_profile("Alice")
+    app.post("hello")
+    app.render()
+    world.build_publish(alice, "alice")
+    alice.box.put({"type": "coulomb.follow@1", "who": b"secret friend"})
+    assert app.render() == {}  # no page of the site changes
+    before = {p: p.read_bytes() for p in (world.tmp / "hosts" / "alice").rglob("*") if p.is_file()}
+    world.build_publish(alice, "alice")
+    after = {p: p.read_bytes() for p in (world.tmp / "hosts" / "alice").rglob("*") if p.is_file()}
+    changed = [str(p.relative_to(world.tmp / "hosts" / "alice")) for p in after if before.get(p) != after[p]]
+    assert changed and not [c for c in changed if c.endswith((".html", ".xml"))]
+    assert not any(b"secret friend" in d for d in after.values())

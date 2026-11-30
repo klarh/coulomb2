@@ -73,14 +73,15 @@ def test_orphan_edit_is_not_covered_until_its_create(world):
     rec = post("from the laptop", nonce=b"\x07" * 16)
     eid = laptop.create(rec)  # not uploaded yet
     assert eid == record_id(alice.iid, rec)
+    awid = alice.keys["wid"]
+    base = {w: s for w, s, _ in alice.build().checkpoint["frontier"]}[awid]  # (the grant's keyring record)
     alice.edit(eid, post("edited on alice's device"))  # alice's builder hasn't seen the create
     cp = alice.build().checkpoint
-    awid = alice.keys["wid"]
-    assert {w: s for w, s, _ in cp["frontier"]}[awid] == 0  # the edit is held back
+    assert {w: s for w, s, _ in cp["frontier"]}[awid] == base  # the edit is held back
     world.publish(laptop, "alice")
     alice.pull(world.fetcher)
     cp = alice.build().checkpoint
-    assert {w: s for w, s, _ in cp["frontier"]}[awid] == 1
+    assert {w: s for w, s, _ in cp["frontier"]}[awid] == base + 1
     assert alice.get(eid).record["text"] == "edited on alice's device"
 
 
@@ -92,6 +93,7 @@ def test_shallow_writer_bootstrap_edit_and_refresh(world):
     posts = [alice.create(post(f"p{i}")) for i in range(300)]
     world.build_publish(alice, "alice")
     phone = device(world, alice, "phone")
+    world.build_publish(alice, "alice")  # the grant delivered a keyring record: cover it
     recent = Selection("time", time_prefix(POST), start=ckey(POST, world.clock.t - 20))
     f = Counting(world.fetcher)
     phone.bootstrap(f, selections=[recent])
@@ -169,7 +171,7 @@ def test_writer_recovers_its_chain_instead_of_forking(world):
     world.publish(phone, "alice")
     alice.pull(world.fetcher)
     assert not alice.store.fork_seq(alice.iid, phone.keys["wid"])
-    assert len(alice.build().changed_entities) == 2
+    assert len([e for e in alice.build().changed_entities if alice.get(e).type == POST]) == 2
 
     # a signed commit that was never published: refuse rather than fork
     phone.create(post("three, never uploaded"))

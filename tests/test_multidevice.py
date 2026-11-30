@@ -179,7 +179,7 @@ def test_readers_tolerate_sibling_heads(world):
     alice.sync_publish(world.fetcher, host, backoff=0)
     bob.sync(world.fetcher)
     texts = {e.record["text"] for e in (bob.store.entity(x) for (x,) in bob.store.q(
-        "SELECT id FROM entities WHERE owner=?", alice.iid)) if e.live}
+        "SELECT id FROM entities WHERE owner=?", alice.iid)) if e.live and "text" in e.record}
     assert {"laptop", "desk"} <= texts
 
 
@@ -193,7 +193,9 @@ def test_shallow_phone_builds_and_publishes(world):
     alice.sync_publish(world.fetcher, host, backoff=0)
     phone = join(world, alice, "phone")
     phone.bootstrap(world.fetcher)
-    assert phone.store.q1("SELECT COUNT(*) FROM entities")[0] == 0  # holds nothing yet
+    held = [phone.store.entity(x) for (x,) in phone.store.q("SELECT id FROM entities")]
+    assert [e.type for e in held] == ["coulomb.keyring@1"]  # nothing yet but the box keys delivered to it
+    assert phone.box_keyring() == alice.box_keyring()
 
     new = phone.create(post("hello from the phone"))
     phone.edit(posts[3], post("post 3, edited on the phone"))
@@ -204,7 +206,7 @@ def test_shallow_phone_builds_and_publishes(world):
     assert frontier(head)[phone.keys["wid"]] == 3
     assert head["roots"] == replayed_roots(world, alice, "replay1")  # path-local tree updates are exact
     held = phone.store.q1("SELECT COUNT(*) FROM entities")[0]
-    assert held <= 4  # it touched three entities (plus nothing else)
+    assert held <= 5  # it touched three entities (plus its keyring)
     # the deleted post's payload left the host, but only after the confirmed round
     assert not (world.tmp / "hosts" / "alice" / layout.obj(posts[5])).exists()
 

@@ -305,10 +305,11 @@ def retired_digest(body: dict) -> bytes:
 
 
 def make_authority(iid, gen, rev, locations, writers, publishers, prev, at, controller: SigningKey, retired=None,
-                   revoked=()):
+                   revoked=(), box=None):
     """writers: {writer_id: grant}; publishers: {pubkey: [views]};
     retired: digest of the latest retired-writers link, if any; revoked: admin
-    keys revoked in this generation. `controller`: the signing key -- the
+    keys revoked in this generation; box: the identity's box key
+    {"n", "suite", "pub", "tag"} (C.B.2). `controller`: the signing key -- the
     controller, or an admin (then the envelope must carry its AdminCert)."""
     body = {
         "t": "coulomb.authority",
@@ -325,6 +326,8 @@ def make_authority(iid, gen, rev, locations, writers, publishers, prev, at, cont
         body["retired"] = retired
     if revoked:
         body["revoked"] = sorted(set(revoked))
+    if box is not None:
+        body["box"] = box
     return controller.sign_struct("authority", body)
 
 
@@ -353,6 +356,7 @@ class VerifiedAuthority:
     revoked: frozenset = frozenset()  # admin keys revoked in this generation
     signer: bytes | None = None  # key that signed the authority (controller or an admin)
     chain: bytes | None = None  # digest of the latest recovery event (None: never recovered)
+    box: dict | None = None  # the identity's box key {"n", "suite", "pub", "tag"} (C.B.2)
 
     def may_sign_authority(self, key: bytes, cert: dict | None) -> bool:
         """Can `key` sign the next authority state (with `cert` if an admin)?"""
@@ -506,6 +510,11 @@ def verify_identity(env, expected_id: bytes, last_seen=None, served=None) -> Ver
         _check_location(u)
     retired = auth.get("retired")
     _require(retired is None or (isinstance(retired, bytes) and len(retired) >= 32), "bad retired digest")
+    box = auth.get("box")
+    _require(box is None or (isinstance(box, dict) and set(box) == {"n", "suite", "pub", "tag"}
+                             and isinstance(box["n"], int) and box["n"] >= 1 and box["suite"] == 1
+                             and isinstance(box["pub"], bytes) and len(box["pub"]) == 1216
+                             and isinstance(box["tag"], bytes) and len(box["tag"]) == 32), "bad box key")
 
     digest = struct_digest("authority", auth)
 
@@ -534,4 +543,5 @@ def verify_identity(env, expected_id: bytes, last_seen=None, served=None) -> Ver
         revoked=frozenset(revoked),
         signer=signer,
         chain=head,
+        box=box,
     )
