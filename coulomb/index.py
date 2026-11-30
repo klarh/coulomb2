@@ -146,10 +146,20 @@ def archive_rule(e: Entity):
     yield entity_key(e.id), wire_entry(e.id, e.entry, e.src)
 
 
+SEALED_TYPE = "coulomb.sealed@1"  # (coulomb.box.SEALED)
+
+
 @index_rule("time")
 def time_rule(e: Entity):
+    """By type and creation time; sealed records by type, tag, time (design
+    C.B.4): a reader selects one pair's records by their tag, and a tag says
+    nothing to anyone outside the pair."""
     if e.live and e.record and isinstance(e.type, str):
-        yield ckey(e.type, e.created, *entity_elems(e)), entry_value(e)
+        tag = e.record.get("tag") if e.type == SEALED_TYPE else None
+        if isinstance(tag, bytes) and len(tag) == 16:
+            yield ckey(e.type, tag, e.created, *entity_elems(e)), entry_value(e)
+        else:
+            yield ckey(e.type, e.created, *entity_elems(e)), entry_value(e)
 
 
 @index_rule("links")
@@ -190,3 +200,8 @@ def links_prefix(rel: str, target=None) -> bytes:
 
 def time_prefix(type_: str) -> bytes:
     return ckey(type_)
+
+
+def tag_prefix(tag: bytes) -> bytes:
+    """Sealed records with one tag, oldest first."""
+    return ckey(SEALED_TYPE, tag)

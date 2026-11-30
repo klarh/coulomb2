@@ -31,6 +31,7 @@ DOMAINS = frozenset(
         "pack",
         "retired",
         "admin",
+        "devkeys",
     }
 )
 

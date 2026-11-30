@@ -61,13 +61,16 @@ def test_app_flow(tmp_path, monkeypatch):
     run(app.on_post(toga.Button("x")))  # ignored
 
     # every view renders
-    for view in ("site", "people", "devices", "publish", "you"):
+    for view in ("site", "people", "messages", "devices", "publish", "you"):
         app.go(view)
         assert app.screen == view
         settle(run)
     app.go("people")
     run(app._people_loaded())
     assert "Nobody yet." in texts(app.following_box)
+    app.go("messages")
+    run(app._messages_loaded())
+    assert "Follow someone first (under People)." in texts(app.conv_box)
 
     # drafts: sealed in the box, listed under the composer, posting one removes it
     app.go("home")

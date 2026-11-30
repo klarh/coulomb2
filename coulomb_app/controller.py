@@ -47,9 +47,10 @@ PROFILE_METHODS = {"whoami", "check_grant", "grant", "install_admin", "post", "f
                    "locations", "add_location", "remove_location", "set_primary_location",
                    "view", "blob", "like", "repost", "delete", "about", "set_profile", "devices", "revoke_device",
                    "replace_controller", "unfollow", "preferences", "set_public_follows", "mute", "bookmark",
+                   "conversations", "conversation", "send_message", "set_message_backup",
                    "save_draft", "drafts", "delete_draft"}
 READ_ONLY = {"overview", "security", "whoami", "timeline", "status", "destinations", "following", "locations",
-             "view", "blob", "about", "devices", "preferences", "drafts"}
+             "view", "blob", "about", "devices", "preferences", "conversations", "conversation", "drafts"}
 
 
 class Locked(RuntimeError):

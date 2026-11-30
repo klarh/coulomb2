@@ -263,11 +263,14 @@ class Profile:
         self._save(ready=True, name=self._app.name(repo.iid))
         return True
 
-    def grant(self, request: str, admin: bool = False) -> str | None:
+    def grant(self, request: str, admin: bool = False, history: bool = False) -> str | None:
         """(Admin device.) Grant a joining device; it is published with the
-        next flush. With admin=True also returns an admin cert for it."""
+        next flush. With admin=True also returns an admin cert for it.
+        history: seal this device's message history to it (C.B.7)."""
         req = decode(unb32(request.strip()))
-        self.repo.grant_device(req)
+        wid = self.repo.grant_device(req)
+        if history and req.get("dbox"):
+            self.repo.dm.transfer_history(wid, req["dbox"])
         return b32(encode(self.repo.issue_admin(req))) if admin else None
 
     def install_admin(self, cert: str):
@@ -706,6 +709,26 @@ class Profile:
 
     def delete_draft(self, draft: str):
         self.app.delete_draft(bytes.fromhex(draft))
+
+    def set_message_backup(self, on: bool):
+        """Keep message history in the personal box (readable by every device
+        of yours, at the cost of forward secrecy for that history)."""
+        self.app.set_message_backup(bool(on))
+        return self.app.settings()
+
+    def conversations(self) -> list[dict]:
+        """[{"identity", "name", "at", "last"}], newest first."""
+        return [{"identity": identity_text(c["peer"]), "name": c["name"], "at": c["at"], "last": c["last"]}
+                for c in self.app.conversations()]
+
+    def conversation(self, identity: str) -> list[dict]:
+        """[{"id", "at", "mine", "text"} or {"id", "at", "notice"}], oldest first."""
+        iid = parse_identity(identity.strip())
+        return [{**m, "id": m["id"].hex()} for m in self.app.conversation(iid)]
+
+    def send_message(self, identity: str, text: str):
+        """End-to-end encrypted to every device of theirs and yours (C.B.7)."""
+        self.app.send_message(parse_identity(identity.strip()), text)
 
     def mute(self, identity: str, on: bool = True):
         """Hide an account from Home and notifications (private, in the box)."""

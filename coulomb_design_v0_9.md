@@ -1556,19 +1556,44 @@ pair(A, B, nA, nB, epoch) = HKDF-SHA256(X25519(A.tag_priv_nA, B.tag_pub_nB),
 
 ### C.B.7 Direct messages: the static tier
 
-**Status: not started.** The plan for the next session, each step landing with its tests:
-1. **`coulomb.devkeys@1`.** Each device publishes `ik`, `spk`, `pqspk` and `dbox`, signed by
-   its `device` key. This replaces the `dbox` carried in keyring records. Signed prekeys
-   rotate every 7 days, and the device keeps two old ones.
-2. **`coulomb/ratchet.py`.** PQXDH (using `x25519`, `mlkem` and `hpke.hkdf`) and the Double
-   Ratchet with header encryption, as pure functions over a state dict. The state is sealed
-   in the device vault. Test against Signal's published examples where they exist, and with
-   property tests: out-of-order delivery, skipped keys, and two-way healing.
-3. **Message records.** A `coulomb.sealed@1` with `{"ratchet": [slots]}`. Pair tags change
-   every 7 days. Sealed records are indexed by tag in `time`. Fan-out goes to every active
-   device of both identities.
-4. **Microblog and app:** a conversation view; receiving means subscribing to the pair tag on
-   people you allow to message you.
+**Status: implemented** (`coulomb/ratchet.py`, `coulomb/dm.py`; tests in `tests/test_dm.py`).
+- **Device keys.** `coulomb.devkeys@1` per device (`ik`, `spk`, `pqspk`, `dbox`, `at`), signed by
+  its device key and checked against the grant that names it. Signed prekeys rotate every 7 days;
+  the device keeps the two before. Box key rotation now delivers keyrings to each device's
+  latest `dbox` from its device keys (the keyring records' copy is the fallback).
+- **The ratchet** is pure functions over a cbor-able state; a failed decrypt changes nothing.
+  KDF choices are listed in the module. The device's messaging state (identity and prekeys,
+  sessions, history) is device-local: `dm.sealed` under the device vault (`dm.cbor` without one),
+  never in the store.
+- **Message records.** `coulomb.sealed@1` with `"from": wid` and `"seal": {"ratchet": [slots]}`;
+  a slot is `{"h": encrypted header, "k": ratchet ciphertext of K, "i"?: init}`. Differences
+  from the plan above:
+  - **The init is encrypted** under a key from the pair's X25519 secret and the record's tag.
+    In clear, the prekey ids it names would point at the recipient device's published
+    `devkeys`, i.e. say who the message is for.
+  - **Tags** are the pair tag of the week (pair secret from both box tag keys, box key numbers
+    ordered by identity id). `time` indexes sealed records as `(type, tag, created, entity)`,
+    so a reader selects one pair; the box now reads its own items by its self tag per box key.
+    Readers look at the last 4 weeks and the next one.
+  - **Limit:** after either side rotates its box key, the pair's tags change; messages under the
+    old tag that a device hadn't read yet are missed.
+- **Groups** use pairwise slots (one per member device, ≤ 32) under a tag from the group secret;
+  no sender keys yet. The group state (`coulomb.dm-group@1`: id, members, secret, version) goes to
+  each member over the pairwise sessions. Any current member may change it (a stranger may
+  not); removing a member gives everyone else a new secret.
+- **Session reset:** a message under our pair's tag, newer than our device keys, with no slot
+  we can open starts a new session to that device with a `coulomb.dm-reset@1`, at most once a
+  day per device. The conversation shows it.
+- **History on new devices:** the transfer at grant time (`coulomb.dm-transfer@1`, sealed to the
+  new device's `dbox`; it deletes the record and rotates its `dbox`) and the box backup
+  (`coulomb.dm-history@1` items) are both implemented. "Bob added a device" notices come from
+  the authority's writer grants.
+- **Microblog and app:** a Messages tab and conversation view; you can message people you follow,
+  and the people who follow you can message you. Windowed follows subscribe to the pair's tags
+  and the device keys.
+- **Tests:** property tests (out of order, skipped keys across chains, healing, tampering,
+  foreign slots, the skip limit). Signal publishes no vectors for these KDF choices, and no
+  cross-check against a reference implementation was done: part of step 7.
 
 
 This follows Signal's published designs: PQXDH to start a session, the Double Ratchet with

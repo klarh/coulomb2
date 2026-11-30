@@ -118,6 +118,25 @@ def main():
             assert stall < 250, stall
             page.get_by_text("Published", exact=True).wait_for(timeout=30_000)
 
+            # messages: a sync publishes this device's message keys (X25519 and ML-KEM-768 keys made
+            # by the pure-Python code under Pyodide); the Messages tab renders
+            def devkeys_published():
+                for path in json.loads(urllib.request.urlopen(f"{FAKE}/files").read()):
+                    if not path.endswith(".html") and b"coulomb.devkeys@1" in urllib.request.urlopen(
+                            f"{FAKE}/site/{path}").read():
+                        return True
+                return False
+
+            t0 = time.time()
+            page.get_by_text("Refresh", exact=True).click()
+            until(devkeys_published, "message keys published after a sync",
+                  lambda: (page.locator("body").inner_text()[:600], "\n".join(logs[-15:])[-3000:]), timeout=180)
+            print(f"message keys published {time.time() - t0:.1f}s after Refresh")
+            page.get_by_text("Messages", exact=True).first.click()
+            page.get_by_text("Follow someone first (under People).").wait_for(timeout=30_000)
+            page.get_by_text("Home", exact=True).first.click()
+            page.locator("wa-textarea textarea").first.wait_for(timeout=30_000)
+
             # offline: the post is saved and shown at once, and published when the network is back
             page.context.set_offline(True)
             page.locator("wa-textarea textarea").first.fill("written offline")

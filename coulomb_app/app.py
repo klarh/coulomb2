@@ -48,8 +48,8 @@ WEB = sys.platform == "emscripten"
 FAILED = object()  # run()'s result when the call raised (the message is in the status line)
 BACKOFF = (5, 300)  # seconds: first retry, longest wait
 
-VIEWS = (("home", "Home"), ("site", "Site"), ("people", "People"), ("devices", "Devices"), ("publish", "Publish"),
-         ("you", "You"))
+VIEWS = (("home", "Home"), ("site", "Site"), ("people", "People"), ("messages", "Messages"), ("devices", "Devices"),
+         ("publish", "Publish"), ("you", "You"))
 
 # destination forms: (field, label, input: text | secret | switch | folder, hint) per kind, in the order shown
 FORMS = {
@@ -808,6 +808,7 @@ class CoulombApp(toga.App):
 
     async def on_sync(self, widget):
         if await self.run("Refreshing", "sync", self.pid) is not FAILED:
+            self.publish_soon()  # a sync may write (this device's message keys, a session reset)
             await self.refresh_page()
 
     # --- People -------------------------------------------------------------------------
@@ -881,13 +882,86 @@ class CoulombApp(toga.App):
         if await self.run("Following", "follow", self.pid, self.follow_id.value, self.follow_url.value) is not FAILED:
             self.follow_id.value = self.follow_url.value = ""
             await self.run("Fetching their posts", "sync", self.pid)
+            self.publish_soon()
             await self._people_loaded()
+
+    # --- Messages -----------------------------------------------------------------------
+
+    def view_messages(self):
+        self.conv_box = col()
+        asyncio.ensure_future(self._messages_loaded())
+        return col(
+            card(h2("Messages"),
+                 muted("End-to-end encrypted to every device of theirs and yours. You can message people you "
+                       "follow; they can message you if they follow you.", margin_bottom=10),
+                 self.conv_box),
+        )
+
+    async def _messages_loaded(self):
+        convs = await self.run("Loading", "conversations", self.pid)
+        fs = await self.run("Loading", "following", self.pid)
+        self.conv_box.clear()
+        have = set()
+        for c in [] if convs is FAILED else convs:
+            have.add(c["identity"])
+            self.conv_box.add(row(avatar(c["name"] or "?"), col(
+                Text(c["name"] or short_id(c["identity"]), style=Pack(font_weight="bold")),
+                muted(f"{c['last'][:80]} · {when(c['at'])}"), flex=1),
+                button("Open", lambda w, i=c["identity"], n=c["name"]: self.open_conversation(i, n), "quiet"),
+                margin_bottom=M, align_items="center"))
+        others = [f for f in ([] if fs is FAILED else fs) if f["identity"] not in have]
+        if others:
+            self.conv_box.add(h2("Start a conversation"))
+            for f in others:
+                self.conv_box.add(row(avatar(f["name"] or "?"), Text(f["name"] or short_id(f["identity"]), flex=1),
+                                      button("Message", lambda w, i=f["identity"], n=f["name"]:
+                                             self.open_conversation(i, n), "quiet"),
+                                      margin_bottom=M, align_items="center"))
+        elif not have:
+            self.conv_box.add(muted("Follow someone first (under People)."))
+
+    def open_conversation(self, identity: str, name: str):
+        self.msg_peer, self.msg_name = identity, name
+        self.msg_list = col()
+        self.msg_in = theme.text_area(2, placeholder="Message")
+        back = row(button("← Messages", lambda w: self.go("messages"), "quiet"), margin_bottom=6)
+        self.show(col(self.header(), self.nav("messages"), back,
+                      card(h2(name or short_id(identity)), self.msg_list,
+                           self.msg_in, row(spacer(), button("Refresh", self.on_message_refresh, "quiet"),
+                                            button("Send", self.on_send_message, "primary"), margin_top=M))),
+                  "messages")
+        asyncio.ensure_future(self._conversation_loaded())
+
+    async def _conversation_loaded(self):
+        ms = await self.run("Loading", "conversation", self.pid, self.msg_peer)
+        self.msg_list.clear()
+        for m in [] if ms is FAILED else ms:
+            if "notice" in m:
+                self.msg_list.add(muted(f"{m['notice']} · {when(m['at'])}", margin_bottom=6))
+                continue
+            line = col(Text(m["text"]), muted(("You · " if m["mine"] else "") + when(m["at"])), margin_bottom=8)
+            theme.add_class(line, "c-msg-mine" if m["mine"] else "c-msg")
+            self.msg_list.add(line)
+        if ms is not FAILED and not ms:
+            self.msg_list.add(muted("No messages yet.", margin_bottom=8))
+
+    async def on_send_message(self, widget):
+        if await self.run("Sending", "send_message", self.pid, self.msg_peer, self.msg_in.value) is not FAILED:
+            self.msg_in.value = ""
+            self.publish_soon(reset=True)
+            await self._conversation_loaded()
+
+    async def on_message_refresh(self, widget):
+        if await self.run("Fetching", "sync", self.pid) is not FAILED:
+            self.publish_soon()
+        await self._conversation_loaded()
 
     # --- Devices ------------------------------------------------------------------------
 
     def view_devices(self):
         self.grant_in = theme.text_area(3, placeholder="request from the new device")
         self.grant_admin = theme.switch("Let it add devices too (admin)")
+        self.grant_history = theme.switch("Give it this device's message history")
         self.grant_out = col()
         self.cert_in = toga.TextInput(placeholder="admin certificate")
         self.recovery_in = toga.PasswordInput(placeholder="64 hexadecimal characters")
@@ -898,7 +972,8 @@ class CoulombApp(toga.App):
                  muted("1. On the new device, choose “Join my identity from another device”.\n"
                        "2. Paste the request it shows here and choose Grant.\n"
                        "3. Back on the new device, choose Check again.", margin_bottom=10),
-                 self.grant_in, row(self.grant_admin, margin_top=M, margin_bottom=M),
+                 self.grant_in, row(self.grant_admin, margin_top=M),
+                 row(self.grant_history, margin_bottom=M),
                  button("Grant", self.on_grant, "primary"), self.grant_out),
             card(h2("Admin certificate"),
                  muted("If another device granted this one as an admin, paste the certificate it showed.",
@@ -959,7 +1034,8 @@ class CoulombApp(toga.App):
             self.show_recovery(out["recovery"], replaced=True)
 
     async def on_grant(self, widget):
-        cert = await self.run("Granting", "grant", self.pid, self.grant_in.value, self.grant_admin.value)
+        cert = await self.run("Granting", "grant", self.pid, self.grant_in.value, self.grant_admin.value,
+                              self.grant_history.value)
         if cert is not FAILED:
             self.grant_in.value = ""
             self.grant_out.clear()

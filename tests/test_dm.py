@@ -1,0 +1,330 @@
+"""Direct messages, the static tier (design C.B.7): the ratchet's properties;
+messages between identities with several devices each (Sesame fan-out);
+revocation; session reset; groups; history transfer and backup; nothing
+readable published."""
+
+import random
+
+import pytest
+
+from coulomb import hpke, mlkem, ratchet, x25519
+from coulomb.dm import DEVKEYS, RESET, WEEK_MS, DMError, Messenger
+from coulomb.sync import ALL
+
+from .test_multidevice import join
+
+# --- the ratchet ---------------------------------------------------------------------------
+
+
+def pair():
+    ik_a, ik_b, spk, pq = x25519.generate(), x25519.generate(), x25519.generate(), mlkem.generate()
+    bundle = {"ik": x25519.public(ik_b), "spk": [b"s", x25519.public(spk)], "pqspk": [b"p", mlkem.public(pq)]}
+    a = ratchet.initiate(ik_a, b"A" * 16, b"B" * 16, bundle)
+    b = ratchet.respond(ik_b, spk, pq, a["init"], b"B" * 16)
+    return a, b
+
+
+def send(s, pt, ad=b""):
+    s, h, c = ratchet.encrypt(s, pt, ad)
+    return s, (h, c)
+
+
+def test_ratchet_out_of_order_replies_and_healing():
+    a, b = pair()
+    msgs = []
+    for i in range(6):
+        a, m = send(a, b"m%d" % i)
+        msgs.append(m)
+    order = list(range(6))
+    random.Random(1).shuffle(order)
+    got = []
+    for i in order:
+        b, pt = ratchet.decrypt(b, *msgs[i])
+        got.append(pt)
+    assert sorted(got) == [b"m%d" % i for i in range(6)] and b["skipped"] == []
+    assert a["init"] is not None  # sent with every message until a reply
+    b, m = send(b, b"reply")
+    a, pt = ratchet.decrypt(a, *m)
+    assert pt == b"reply" and a["init"] is None
+    # each round trip is a DH ratchet step: new keys on both sides
+    keys = set()
+    for _ in range(3):
+        a, m = send(a, b"x")
+        b, _ = ratchet.decrypt(b, *m)
+        b, m = send(b, b"y")
+        a, _ = ratchet.decrypt(a, *m)
+        keys.add(a["rk"])
+    assert len(keys) == 3
+    # a message from a skipped earlier chain still opens after the ratchet moved on
+    a, late = send(a, b"late")
+    a, m = send(a, b"later")
+    b, _ = ratchet.decrypt(b, *m)
+    b, m = send(b, b"z")
+    a, _ = ratchet.decrypt(a, *m)
+    a, m = send(a, b"new chain")
+    b, _ = ratchet.decrypt(b, *m)
+    assert ratchet.decrypt(b, *late)[1] == b"late"
+
+
+def test_ratchet_rejects_and_ignores():
+    a, b = pair()
+    a, (h, c) = send(a, b"secret", b"ad")
+    with pytest.raises(ratchet.RatchetError):
+        ratchet.decrypt(b, h, c[:-1] + bytes([c[-1] ^ 1]), b"ad")
+    with pytest.raises(ratchet.RatchetError):
+        ratchet.decrypt(b, h, c, b"other ad")  # bound to the record it's in
+    other, _ = pair()
+    other, (h2, c2) = send(other, b"x")
+    assert ratchet.decrypt(b, h2, c2) is None  # another session's slot: not ours, state unchanged
+    for _ in range(ratchet.MAX_SKIP + 2):
+        a, m = send(a, b"spam")
+    with pytest.raises(ratchet.RatchetError, match="too many"):
+        ratchet.decrypt(b, *m)
+    b, pt = ratchet.decrypt(b, h, c, b"ad")  # the failures changed nothing
+    assert pt == b"secret"
+    with pytest.raises(ratchet.RatchetError):
+        ratchet.encrypt(ratchet.respond(*_bob_keys()), b"x")
+
+
+def _bob_keys():
+    ik_a, ik_b, spk, pq = x25519.generate(), x25519.generate(), x25519.generate(), mlkem.generate()
+    bundle = {"ik": x25519.public(ik_b), "spk": [b"s", x25519.public(spk)], "pqspk": [b"p", mlkem.public(pq)]}
+    init = ratchet.initiate(ik_a, b"A" * 16, b"B" * 16, bundle)["init"]
+    return ik_b, spk, pq, init, b"B" * 16
+
+
+# --- messages between identities ----------------------------------------------------------
+
+
+def friends(world, *names):
+    repos = {n: world.identity(n) for n in names}
+    for n, r in repos.items():
+        r.dm.ensure_devkeys()
+        world.build_publish(r, n)
+    for n, r in repos.items():
+        for m, o in repos.items():
+            if m != n:
+                r.follow(o.iid, [world.url(m)], [ALL], private=True)
+        r.sync(world.fetcher)
+    return repos
+
+
+def deliver(world, sender, name, *readers):
+    world.build_publish(sender, name)
+    for r in readers:
+        r.sync(world.fetcher)
+
+
+def texts(repo, conv):
+    return [x["inner"].get("text") for x in repo.dm.conversation(conv) if x["inner"]["type"] == "note"]
+
+
+def note(text):
+    return {"type": "note", "text": text}
+
+
+def published(world, name) -> bytes:
+    return b"".join(p.read_bytes() for p in (world.tmp / "hosts" / name).rglob("*") if p.is_file())
+
+
+def test_conversation_between_two_identities(world):
+    r = friends(world, "alice", "bob")
+    a, b = r["alice"], r["bob"]
+    eid = a.dm.send(b.iid, note("hi bob"))
+    rec = a.get(eid).record
+    assert len(rec["seal"]["ratchet"]) == 1 and "i" in rec["seal"]["ratchet"][0]
+    deliver(world, a, "alice", b)
+    assert [x["inner"]["text"] for x in b.dm.receive([a.iid])] == ["hi bob"]
+    assert b.dm.receive([a.iid]) == []  # read once
+    b.dm.send(a.iid, note("hi alice"))
+    deliver(world, b, "bob", a)
+    a.dm.receive([b.iid])
+    a.dm.send(b.iid, note("how are you?"))
+    deliver(world, a, "alice", b)
+    b.dm.receive([a.iid])
+    assert texts(a, b.iid) == texts(b, a.iid) == ["hi bob", "hi alice", "how are you?"]
+    # the init stops once the reply arrived; the tag is the pair's, nothing names bob or says a word
+    last = a.get(a.dm.st["history"][-1]["id"]).record
+    assert "i" not in last["seal"]["ratchet"][0]
+    assert last["tag"] == b.dm.tag(a.iid, a.clock() // WEEK_MS) and last["tag"] != a.box.self_tag()
+    blob = published(world, "alice")
+    assert b"how are you" not in blob and b.iid not in blob
+    # a third identity sees the records but can't tell whom they're for, or open them
+    with pytest.raises(DMError):
+        a.dm.send(a.iid, note("me"))
+
+
+def test_every_device_of_both_identities(world):
+    r = friends(world, "alice", "bob")
+    a, b = r["alice"], r["bob"]
+    phone = join(world, a, "phone")
+    phone.pull(world.fetcher)
+    phone.follow(b.iid, [world.url("bob")], [ALL])
+    phone.sync(world.fetcher)
+    phone.dm.ensure_devkeys()
+    world.build_publish(phone, "alice")
+    a.pull(world.fetcher)
+    world.build_publish(a, "alice")
+    b.sync(world.fetcher)
+    assert len(b.dm.devkeys(a.iid)) == 2
+
+    b.dm.send(a.iid, note("to both of alice's devices"))
+    deliver(world, b, "bob", a, phone)
+    assert [x["inner"]["text"] for x in a.dm.receive([b.iid])] == ["to both of alice's devices"]
+    assert [x["inner"]["text"] for x in phone.dm.receive([b.iid])] == ["to both of alice's devices"]
+    # what the laptop sends, the phone has too (a slot for each of our own other devices)
+    eid = a.dm.send(b.iid, note("from the laptop"))
+    assert len(a.get(eid).record["seal"]["ratchet"]) == 2
+    deliver(world, a, "alice", b)
+    phone.pull(world.fetcher)
+    phone.dm.receive([b.iid])
+    b.dm.receive([a.iid])
+    assert texts(phone, b.iid) == texts(b, a.iid) == texts(a, b.iid)
+
+    # revoking the phone: no slot for it from then on, from either side
+    a.revoke_device(phone.keys["wid"])
+    deliver(world, a, "alice", b)
+    assert len(b.dm.devkeys(a.iid)) == 1
+    eid = b.dm.send(a.iid, note("after the phone was lost"))
+    assert len(b.get(eid).record["seal"]["ratchet"]) == 1
+    deliver(world, b, "bob", a, phone)
+    assert [x["inner"]["text"] for x in a.dm.receive([b.iid])] == ["after the phone was lost"]
+    assert phone.dm.receive([b.iid]) == []
+
+
+def test_a_device_that_lost_its_sessions_resets(world):
+    r = friends(world, "alice", "bob")
+    a, b = r["alice"], r["bob"]
+    a.dm.send(b.iid, note("one"))
+    deliver(world, a, "alice", b)
+    b.dm.receive([a.iid])
+    b.dm.send(a.iid, note("two"))
+    deliver(world, b, "bob", a)
+    a.dm.receive([b.iid])
+
+    # bob's device loses its sessions (its prekeys and history survive in this test)
+    b.dm.st["sessions"] = {}
+    a.dm.send(b.iid, note("lost"))
+    deliver(world, a, "alice", b)
+    assert b.dm.receive([a.iid]) == []  # unreadable: bob starts a new session with a reset
+    assert [x["inner"]["type"] for x in b.dm.st["history"]][-1] == RESET
+    deliver(world, b, "bob", a)
+    got = a.dm.receive([b.iid])
+    assert [x["inner"]["type"] for x in got] == [RESET]
+    a.dm.send(b.iid, note("again"))  # on the new session
+    deliver(world, a, "alice", b)
+    assert [x["inner"]["text"] for x in b.dm.receive([a.iid])] == ["again"]
+
+
+def test_prekeys_rotate_weekly_and_old_ones_still_answer(world):
+    r = friends(world, "alice", "bob")
+    a, b = r["alice"], r["bob"]
+    first = b.dm.st["spk"][0][0]
+    world.clock.t += WEEK_MS + 1
+    b.dm.ensure_devkeys()
+    assert b.dm.st["spk"][0][0] != first and [x[0] for x in b.dm.st["spk"]][1] == first
+    assert len([e for e in [b.get(b.dm.st["devkeys"])] if e.record["type"] == DEVKEYS]) == 1
+    a.dm.send(b.iid, note("to the old prekey"))  # alice hasn't seen the rotation
+    deliver(world, a, "alice", b)
+    assert [x["inner"]["text"] for x in b.dm.receive([a.iid])] == ["to the old prekey"]
+
+
+def test_groups(world):
+    r = friends(world, "alice", "bob", "carol")
+    a, b, c = r["alice"], r["bob"], r["carol"]
+    gid = a.dm.create_group([b.iid, c.iid], "trip")
+    deliver(world, a, "alice", b, c)
+    b.dm.receive([a.iid, c.iid])
+    c.dm.receive([a.iid, b.iid])
+    assert gid in b.dm.st["groups"] and gid in c.dm.st["groups"]
+    a.dm.send_group(gid, note("hello group"))
+    deliver(world, a, "alice", b, c)
+    b.dm.receive([a.iid, c.iid])
+    c.dm.receive([a.iid, b.iid])
+    b.dm.send_group(gid, note("hi from bob"))
+    deliver(world, b, "bob", a, c)
+    a.dm.receive([b.iid, c.iid])
+    c.dm.receive([a.iid, b.iid])
+    assert texts(a, gid) == texts(b, gid) == texts(c, gid) == ["hello group", "hi from bob"]
+
+    a.dm.remove_member(gid, c.iid)
+    deliver(world, a, "alice", b, c)
+    b.dm.receive([a.iid, c.iid])
+    c.dm.receive([a.iid, b.iid])
+    assert c.iid not in b.dm.st["groups"][gid]["members"]
+    a.dm.send_group(gid, note("without carol"))
+    deliver(world, a, "alice", b, c)
+    b.dm.receive([a.iid, c.iid])
+    c.dm.receive([a.iid, b.iid])
+    assert texts(b, gid)[-1] == "without carol" and "without carol" not in texts(c, gid)
+
+
+def test_history_transfer_and_backup(world):
+    r = friends(world, "alice", "bob")
+    a, b = r["alice"], r["bob"]
+    b.dm.send(a.iid, note("before the phone"))
+    deliver(world, b, "bob", a)
+    a.dm.receive([b.iid])
+
+    # transfer at grant time: sealed to the new device's delivery key, read once
+    phone = join(world, a, "phone")
+    a.dm.transfer_history(phone.keys["wid"], phone.device_request()["dbox"])
+    world.build_publish(a, "alice")
+    phone.pull(world.fetcher)
+    old_dbox = phone.keys["dbox"]
+    assert phone.dm.import_transfer() == 1 and texts(phone, b.iid) == ["before the phone"]
+    assert phone.keys["dbox"] != old_dbox  # rotated: the transfer can't be opened again
+    assert phone.dm.devkeys(phone.iid)[phone.keys["wid"]]["dbox"] == hpke.xwing_public(phone.keys["dbox"])
+
+    # backup in the box: any device of ours reads it
+    a.dm.backup()
+    world.build_publish(a, "alice")
+    laptop2 = join(world, a, "laptop2")
+    laptop2.pull(world.fetcher)
+    assert Messenger(laptop2).restore() == 1
+
+
+def test_messaging_needs_device_keys(world):
+    a = world.identity("alice")
+    b = world.identity("bob")
+    world.build_publish(a, "alice")
+    world.build_publish(b, "bob")
+    a.follow(b.iid, [world.url("bob")], [ALL])
+    a.sync(world.fetcher)
+    with pytest.raises(DMError, match="device keys"):
+        a.dm.send(b.iid, note("x"))
+
+
+# --- the microblog app --------------------------------------------------------------------
+
+
+def test_microblog_messages_over_windowed_follows(world):
+    from microblog.app import App
+
+    alice = App(world.identity("alice"), world.fetcher)
+    bob = App(world.identity("bob"), world.fetcher)
+    for app, name in ((alice, "alice"), (bob, "bob")):
+        app.set_profile(name.title())
+        app.repo.dm.ensure_devkeys()
+        world.build_publish(app.repo, name)
+    alice.follow(bob.me, world.url("bob"), recent_days=7)  # selective: only the tags of our pair
+    bob.follow(alice.me, world.url("alice"), recent_days=7)
+    alice.sync()
+    bob.sync()
+    with pytest.raises(ValueError, match="empty"):
+        alice.send_message(bob.me, "  ")
+    alice.send_message(bob.me, "hello, privately")
+    world.build_publish(alice.repo, "alice")
+    bob.sync()
+    assert [m["text"] for m in bob.conversation(alice.me)] == ["hello, privately"]
+    assert bob.conversations()[0]["name"] == "Alice" and bob.conversations()[0]["last"] == "hello, privately"
+    bob.send_message(alice.me, "got it")
+    world.build_publish(bob.repo, "bob")
+    alice.sync()
+    conv = alice.conversation(bob.me)
+    assert [(m["mine"], m["text"]) for m in conv] == [(True, "hello, privately"), (False, "got it")]
+    # a reader without the pair's keys (carol follows alice) holds nothing she can place or open
+    carol = App(world.identity("carol"), world.fetcher)
+    carol.follow(alice.me, world.url("alice"))
+    carol.sync()
+    assert carol.conversations() == []

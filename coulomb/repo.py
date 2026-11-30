@@ -661,6 +661,15 @@ class Repo:
     # --- the personal box (C.B) ------------------------------------------------------------
 
     @property
+    def dm(self):
+        """This device's direct messages (`coulomb.dm.Messenger`, C.B.7)."""
+        if getattr(self, "_dm", None) is None:
+            from .dm import Messenger
+
+            self._dm = Messenger(self)
+        return self._dm
+
+    @property
     def box(self):
         """This identity's personal box (`coulomb.box.Box`)."""
         if self._box is None:
@@ -714,6 +723,8 @@ class Repo:
         dboxes = {}
         for rec in self._keyring_records():  # the latest delivery key of each device
             dboxes[rec["wid"]] = rec["dbox"]
+        for wid, rec in self.dm.devkeys(self.iid).items():  # newer: from its signed device keys
+            dboxes[wid] = rec["dbox"]
         for wid, g in self.authority.writers.items():
             if wid != self.keys.get("wid") and g.get("end") is None and wid in dboxes:
                 self.create(keyring_record(self.iid, wid, dboxes[wid], items))
@@ -1708,8 +1719,8 @@ class Repo:
 
     # --- sources -------------------------------------------------------------------------------
 
-    def follow(self, iid: bytes, locations: list[str], selections: list[Selection]):
-        follow(self.store, iid, locations, selections)
+    def follow(self, iid: bytes, locations: list[str], selections: list[Selection], private: bool = False):
+        follow(self.store, iid, locations, selections, private=private)
 
     def sync(self, fetcher: Fetcher) -> dict:
         return {iid: sync_source(self.store, iid, fetcher) for iid in subscriptions(self.store)}

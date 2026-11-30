@@ -23,6 +23,7 @@ import re
 from dataclasses import dataclass
 
 from coulomb.box import KEYRING, SEALED
+from coulomb.dm import DEVKEYS, GROUP, RESET, TRANSFER, DMError
 from coulomb.ids import (
     ckey,
     entity_of_key,
@@ -33,7 +34,7 @@ from coulomb.ids import (
     parse_object,
     prefix_range,
 )
-from coulomb.index import Entity, links_prefix, time_prefix
+from coulomb.index import Entity, links_prefix, tag_prefix, time_prefix
 from coulomb.repo import Repo
 from coulomb.sync import ALL, Selection, subscriptions
 from coulomb.sync import follow as core_follow
@@ -45,6 +46,7 @@ from .schema import FOLLOW, LIKE, POST, PROFILE, REPOST, first_oid, link_targets
 
 SETTINGS, MUTE, BOOKMARK = "microblog.settings@1", "microblog.mute@1", "microblog.bookmark@1"
 DRAFT = "microblog.draft@1"  # {"text", "reply_to"?, "quote"?} in the box
+MESSAGE = "microblog.message@1"  # a direct message's inner record: {"text"}
 from .views import make_engine, post_path
 
 DAY_MS = 86_400_000
@@ -171,7 +173,15 @@ class App:
     def settings(self) -> dict:
         """Identity-wide settings, in the box (every device sees them)."""
         items = self._box(SETTINGS)
-        return {"public_follows": False, **(items[-1][1] if items else {})}
+        return {"public_follows": False, "message_backup": False, **(items[-1][1] if items else {})}
+
+    def set_message_backup(self, on: bool):
+        """Keep message history in the box too (C.B.7): every device of yours
+        can read it, including ones added later, at the cost of forward
+        secrecy for that history."""
+        self._set_setting(message_backup=bool(on))
+        if on:
+            self.repo.dm.backup()
 
     def _set_setting(self, **kw):
         items = self._box(SETTINGS)
@@ -302,6 +312,9 @@ class App:
         sels = [Selection("time", time_prefix(t), ckey(t, since)) for t in (POST, REPOST)]
         sels.append(Selection("time", time_prefix(PROFILE)))
         sels += [Selection("links", links_prefix(rel, self.me)) for rel in NOTIFY_RELS]
+        sels.append(Selection("time", time_prefix(DEVKEYS)))  # (messages: their devices' keys)
+        tags = self.repo.dm.tags(iid) + self.repo.dm.group_selections().get(iid, [])
+        sels += [Selection("time", tag_prefix(t)) for t in sorted(set(tags))]
         return sels
 
     def own_selections(self, days: int = 90) -> list[Selection]:
@@ -311,7 +324,7 @@ class App:
         The personal box and the keyrings come whole (C.B.5: they're small)."""
         since = max(0, (self.repo.clock() - days * DAY_MS) // DAY_MS * DAY_MS)
         sels = [Selection("time", time_prefix(t), ckey(t, since)) for t in (POST, REPOST)]
-        return sels + [Selection("time", time_prefix(t)) for t in (PROFILE, KEYRING, SEALED)]
+        return sels + [Selection("time", time_prefix(t)) for t in (PROFILE, KEYRING, SEALED, DEVKEYS, TRANSFER)]
 
     def sync(self, fetcher: Fetcher | None = None) -> dict:
         """Bring subscriptions in line with my follow records (they may come from
@@ -329,7 +342,64 @@ class App:
         reps = self.repo.sync(fetcher or self.fetcher)
         for iid, locs in follows.items():
             self._note_location(iid, (locs or [None])[0])
+        self.receive_messages()
         return reps
+
+    # --- direct messages (C.B.7) ------------------------------------------------------------
+
+    def receive_messages(self) -> list[dict]:
+        """Read new messages from the people I follow (who may message me),
+        and my other devices' messages to them."""
+        dm = self.repo.dm
+        if self.repo.keys.get("wid") is None or self.repo.authority.box is None or self.repo.revoked:
+            return []
+        try:
+            dm.import_transfer()
+            dm.restore()
+            new = dm.receive(list(self.following()))
+            if self.settings()["message_backup"]:
+                dm.backup()
+        except DMError:
+            return []
+        return new
+
+    def send_message(self, iid: bytes, text: str) -> bytes:
+        text = text.strip()
+        if not text:
+            raise ValueError("empty message")
+        if iid not in self.following():
+            raise ValueError("follow them first: that's how messages from them reach you")
+        return self.repo.dm.send(iid, {"type": MESSAGE, "text": text[:4000]})
+
+    def conversations(self) -> list[dict]:
+        """[{"peer", "name", "at", "last"}], newest first (1:1 conversations)."""
+        out = []
+        for conv, at in self.repo.dm.conversations():
+            if not isinstance(conv, bytes):
+                continue
+            items = [x for x in self.repo.dm.conversation(conv) if x["inner"]["type"] == MESSAGE]
+            out.append({"peer": conv, "name": self.name(conv) or "", "at": at,
+                        "last": items[-1]["inner"].get("text", "") if items else ""})
+        return out
+
+    def conversation(self, iid: bytes) -> list[dict]:
+        """[{"id", "mine", "at", "text"} or {"notice"}], oldest first."""
+        out = []
+        for x in self.repo.dm.conversation(iid):
+            t = x["inner"]["type"]
+            if t == MESSAGE:
+                out.append({"id": x["id"], "mine": x["from"] == self.me, "at": x["at"],
+                            "text": str(x["inner"].get("text", ""))})
+            elif t == RESET:
+                who = "you" if x["from"] == self.me else (self.name(iid) or "they")
+                out.append({"id": x["id"], "at": x["at"], "notice": f"a device of {who} started a new session; "
+                            "messages sent just before may not have reached it"})
+            elif t == "coulomb.dm-device@1":
+                out.append({"id": x["id"], "at": x["at"],
+                            "notice": f"{self.name(iid) or 'they'} added a device ({x['inner'].get('label', '')})"})
+            elif t == GROUP:
+                continue
+        return out
 
     def _note_location(self, iid: bytes, fallback: str | None):
         """Where links to `iid`'s posts point: its own canonical location once

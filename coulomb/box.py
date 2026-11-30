@@ -32,7 +32,7 @@ from . import chacha, hpke, x25519
 from .codec import decode, encode
 from .crypto import CryptoError
 from .ids import entity_of_key, prefix_range
-from .index import time_prefix
+from .index import tag_prefix
 
 SEALED = "coulomb.sealed@1"
 KEYRING = "coulomb.keyring@1"
@@ -55,8 +55,13 @@ def new_box_key(n: int) -> tuple[dict, list]:
 
 def pair_tag(tag_sk: bytes, their_tag_pub: bytes, n_mine: int, n_theirs: int, epoch: int = 0) -> bytes:
     """C.B.4: computable by exactly the two parties (for the box: ourselves)."""
-    info = b"coulomb-tag/v1" + struct.pack(">III", n_mine, n_theirs, epoch)
-    return hpke.hkdf(x25519.shared(tag_sk, their_tag_pub), info, 16)
+    return tag_from_shared(x25519.shared(tag_sk, their_tag_pub), (n_mine, n_theirs), epoch)
+
+
+def tag_from_shared(shared: bytes, ns: tuple[int, int], epoch: int) -> bytes:
+    """A pair tag from the pair's X25519 secret and box key numbers (for two
+    identities, ordered by identity id so both compute the same tag)."""
+    return hpke.hkdf(shared, b"coulomb-tag/v1" + struct.pack(">III", ns[0], ns[1], epoch), 16)
 
 
 def keyring_record(iid: bytes, wid: bytes, dbox: bytes, keyring: list) -> dict:
@@ -167,21 +172,27 @@ class Box:
         self.repo.delete(eid)
 
     def items(self, type_: str | None = None) -> list[tuple[bytes, dict]]:
-        """Live box records we can open, oldest first (by creation time)."""
-        repo, ring, out = self.repo, None, []
-        for k, _ in repo.store.range("time", *prefix_range(time_prefix(SEALED)), owner=repo.iid):
-            e = repo.store.entity(entity_of_key(k))
-            if not (e and e.live and e.type == SEALED):
-                continue
-            oid = e.entry["v"]
-            inner = self._cache.get(oid)
-            if inner is None:
-                ring = ring if ring is not None else self.keyring
-                try:
-                    inner = open_record(repo.iid, e.record, ring)
-                except BoxError:
-                    continue  # someone else's (a message), or a key this device lacks
-                self._cache[oid] = inner
-            if type_ is None or inner.get("type") == type_:
-                out.append((e.id, inner))
-        return out
+        """Live box records we can open, oldest first (by creation time):
+        those under the self tag of each box key we hold."""
+        repo, out = self.repo, []
+        ring = self.keyring
+        box = repo.authority.box
+        if box is None:
+            return []
+        for n, (_xsk, tsk) in ring.items():
+            tag = pair_tag(tsk, x25519.public(tsk), n, n)
+            for k, _ in repo.store.range("time", *prefix_range(tag_prefix(tag)), owner=repo.iid):
+                e = repo.store.entity(entity_of_key(k))
+                if not (e and e.live and e.type == SEALED):
+                    continue
+                oid = e.entry["v"]
+                inner = self._cache.get(oid)
+                if inner is None:
+                    try:
+                        inner = open_record(repo.iid, e.record, ring)
+                    except BoxError:
+                        continue  # altered, or a key this device lacks
+                    self._cache[oid] = inner
+                if type_ is None or inner.get("type") == type_:
+                    out.append((e.created, e.id, inner))
+        return [(eid, inner) for _, eid, inner in sorted(out, key=lambda x: (x[0], x[1]))]
