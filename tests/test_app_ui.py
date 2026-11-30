@@ -69,6 +69,17 @@ def test_app_flow(tmp_path, monkeypatch):
     run(app._people_loaded())
     assert "Nobody yet." in texts(app.following_box)
 
+    # drafts: sealed in the box, listed under the composer, posting one removes it
+    app.go("home")
+    settle(run)
+    app.compose.value = "a draft for later"
+    run(app.on_save_draft(None))
+    assert app.status.text.startswith("Draft saved"), app.status.text
+    assert "a draft for later" in texts(app.drafts_box)
+    run(app.on_post(toga.Button("x")))
+    run(app._drafts_loaded())
+    assert texts(app.drafts_box) == []
+
     # destinations: add a folder mirror; it's published to on the next flush
     app.go("publish")
     app.add_kind.value = "Folder on this device"
@@ -78,7 +89,8 @@ def test_app_flow(tmp_path, monkeypatch):
     run(app.on_add_destination(None))
     assert app.status.text == "", app.status.text
     run(app.flush_now())
-    assert "hello from the app" in (tmp_path / "mirror" / "index.html").read_text()
+    mirror = tmp_path / "mirror"  # (page boundaries are content-defined: a post may be on an older page)
+    assert "hello from the app" in "".join(p.read_text() for p in [mirror / "index.html", *mirror.glob("page/*.html")])
     run(app.refresh_destinations())
     assert texts(app.dest_list).count("Up to date") == 2
     assert {"https://alice.github.io/site/", "https://alice.example/"} <= set(texts(app.loc_list))

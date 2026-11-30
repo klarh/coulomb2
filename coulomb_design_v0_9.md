@@ -1533,6 +1533,8 @@ pair(A, B, nA, nB, epoch) = HKDF-SHA256(X25519(A.tag_priv_nA, B.tag_pub_nB),
 - **Links to followed sites** come from each account's own verified canonical location (app
   config), not from the follow record, so a private follow keeps those links.
 - **Mutes** filter Home and notifications, which are private views and never published.
+- **Drafts** (`microblog.draft@1`: text, and the post it replies to or quotes) are box items: the
+  composer's "Save draft", listed under it on Home; posting one deletes it. Images aren't kept.
 - **Known limits:**
   - Turning "Publish who I follow" off deletes the public records and moves them into the box,
     but evidence already published under `src/` isn't removed.

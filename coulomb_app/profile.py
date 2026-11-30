@@ -691,6 +691,22 @@ class Profile:
         self.app.set_public_follows(bool(on))
         return self.app.settings()
 
+    def save_draft(self, text: str, reply_to: str | None = None, quote: str | None = None,
+                   draft: str | None = None) -> str:
+        """Keep an unpublished post in the personal box (all your devices)."""
+        d = self.app.save_draft(text, parse_object(reply_to) if reply_to else None,
+                                parse_object(quote) if quote else None, bytes.fromhex(draft) if draft else None)
+        return d.hex()
+
+    def drafts(self) -> list[dict]:
+        return [{"id": d.hex(), "text": r.get("text", ""),
+                 "reply_to": object_text(r["reply_to"]) if isinstance(r.get("reply_to"), bytes) else None,
+                 "quote": object_text(r["quote"]) if isinstance(r.get("quote"), bytes) else None}
+                for d, r in self.app.drafts()]
+
+    def delete_draft(self, draft: str):
+        self.app.delete_draft(bytes.fromhex(draft))
+
     def mute(self, identity: str, on: bool = True):
         """Hide an account from Home and notifications (private, in the box)."""
         self.app.mute(parse_identity(identity.strip()), bool(on))

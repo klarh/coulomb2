@@ -71,3 +71,16 @@ def test_mutes_and_bookmarks_are_private(world):
     assert bp not in published(world, "alice") and b"noisy" not in published(world, "alice")
     alice.bookmark(bp, False)
     assert alice.bookmarks() == []
+
+
+def test_drafts_live_in_the_box(world):
+    alice = App(world.identity("alice"), world.fetcher)
+    alice.set_profile("Alice")
+    p = alice.post("published")
+    d = alice.save_draft("half a thought", reply_to=p)
+    alice.save_draft("a whole thought", reply_to=p, draft=d)
+    assert [(r["text"], r["reply_to"]) for _, r in alice.drafts()] == [("a whole thought", p)]
+    world.build_publish(alice.repo, "alice")
+    assert b"thought" not in published(world, "alice")
+    alice.delete_draft(d)
+    assert alice.drafts() == []

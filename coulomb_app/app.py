@@ -470,8 +470,10 @@ class CoulombApp(toga.App):
         self.sync_detail = muted("" if not self.last_status or self.last_status["published"]
                                  else self.last_status["summary"], margin_bottom=4)
         self.route = ["home"]
+        self.drafts_box = col()
         asyncio.ensure_future(self._home_loaded())
-        return col(self.composer(), self.sync_detail,
+        asyncio.ensure_future(self._drafts_loaded())
+        return col(self.composer(), self.drafts_box, self.sync_detail,
                    row(h2("Timeline"), spacer(), button("Bookmarks", lambda w: self.open_route(["bookmarks"]), "quiet"),
                        button("Refresh", self.on_sync, "quiet"), align_items="center", margin_top=4, margin_bottom=4),
                    self.page_box)
@@ -684,9 +686,45 @@ class CoulombApp(toga.App):
             quote_box = col(row(muted("Quoting"), spacer(), button("Remove", self._unquote, "quiet"),
                                 align_items="center"), q)
             self.quote_box = quote_box
+        ctx["draft"] = None
         return card(self.compose, quote_box, self.attach_box,
-                    row(button("Add images", self.on_add_images, "quiet"), spacer(), self.post_btn,
+                    row(button("Add images", self.on_add_images, "quiet"), spacer(),
+                        button("Save draft", self.on_save_draft, "quiet"), self.post_btn,
                         margin_top=M, align_items="center"))
+
+    async def on_save_draft(self, widget):
+        ctx = self.compose_ctx
+        if not self.compose.value.strip():
+            return
+        d = await self.run("Saving", "save_draft", self.pid, self.compose.value,
+                           ctx["reply_to"]["id"] if ctx["reply_to"] else None,
+                           ctx["quote"]["id"] if ctx["quote"] else None, ctx.get("draft"))
+        if d is not FAILED:
+            ctx["draft"] = d
+            self.publish_soon(reset=True)
+            self.set_status("Draft saved (sealed: only your devices can read it).", "ok")
+            await self._drafts_loaded()
+
+    async def _drafts_loaded(self):
+        box = getattr(self, "drafts_box", None)
+        if box is None:
+            return
+        ds = await self.run("Loading", "drafts", self.pid)
+        box.clear()
+        for d in [] if ds is FAILED else ds:
+            box.add(row(Text(d["text"][:80].replace("\n", " "), flex=1),
+                        button("Edit", lambda w, d=d: self._edit_draft(d), "quiet"),
+                        button("Delete", lambda w, d=d: asyncio.ensure_future(self._delete_draft(d)), "quiet"),
+                        align_items="center", margin_bottom=4))
+
+    def _edit_draft(self, d: dict):
+        self.compose.value = d["text"]
+        self.compose_ctx["draft"] = d["id"]
+
+    async def _delete_draft(self, d: dict):
+        if await self.run("Deleting", "delete_draft", self.pid, d["id"]) is not FAILED:
+            self.publish_soon(reset=True)
+            await self._drafts_loaded()
 
     def _unquote(self, widget):
         self.pending_quote = self.compose_ctx["quote"] = None
@@ -753,6 +791,10 @@ class CoulombApp(toga.App):
         quote = ctx["quote"]["id"] if ctx["quote"] else None
         widget.enabled = False
         if await self.run("Posting", "post", self.pid, text, reply, quote, images) is not FAILED:
+            if ctx.get("draft"):
+                await self.run("Saving", "delete_draft", self.pid, ctx["draft"])
+                ctx["draft"] = None
+                await self._drafts_loaded()
             self.compose.value = ""
             ctx["images"].clear()
             self.attach_box.clear()

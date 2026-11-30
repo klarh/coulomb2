@@ -44,6 +44,7 @@ from . import media, schema
 from .schema import FOLLOW, LIKE, POST, PROFILE, REPOST, first_oid, link_targets
 
 SETTINGS, MUTE, BOOKMARK = "microblog.settings@1", "microblog.mute@1", "microblog.bookmark@1"
+DRAFT = "microblog.draft@1"  # {"text", "reply_to"?, "quote"?} in the box
 from .views import make_engine, post_path
 
 DAY_MS = 86_400_000
@@ -265,6 +266,28 @@ class App:
         elif not on:
             for b in cur:
                 self.repo.box.delete(b)
+
+    def save_draft(self, text: str, reply_to: bytes | None = None, quote: bytes | None = None,
+                   draft: bytes | None = None) -> bytes:
+        """Save (or update `draft`) an unpublished post in the box: every
+        device of mine sees it, nobody else does. Images aren't kept."""
+        rec = {"type": DRAFT, "text": text[:10000]}
+        if reply_to is not None:
+            rec["reply_to"] = reply_to
+        if quote is not None:
+            rec["quote"] = quote
+        if draft is not None:
+            self.repo.box.edit(draft, rec)
+            return draft
+        return self.repo.box.put(rec)
+
+    def drafts(self) -> list[tuple[bytes, dict]]:
+        """[(draft id, {"text", "reply_to"?, "quote"?})], newest first."""
+        return list(reversed(self._box(DRAFT)))
+
+    def delete_draft(self, draft: bytes):
+        if any(d == draft for d, _ in self._box(DRAFT)):
+            self.repo.box.delete(draft)
 
     def bookmarks(self) -> list[bytes]:
         """Bookmarked entities, newest bookmark first."""
