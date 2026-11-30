@@ -1335,6 +1335,17 @@ first version:
 
 ### C.B.1 Primitives
 
+**Status: implemented.**
+- **Modules:** `coulomb/x25519.py`, `chacha.py`, `mlkem.py`, and `hpke.py` (HKDF, X-Wing,
+  HPKE base mode).
+- **Tests:** `tests/test_primitives.py` checks the RFC 7748, RFC 8439 and RFC 5869 vectors.
+  Pure-Python ML-KEM-768 agrees with `cryptography`'s in every direction, including implicit
+  rejection. HPKE with X-Wing interoperates both ways with `cryptography`'s native
+  "MLKEM768-X25519" HPKE, which pins the combiner and the key schedule.
+- **Still to do before the external review:** check against the X-Wing draft's own test
+  vectors, which also cover seed expansion, and run the pure-Python paths under Pyodide.
+
+
 One suite is defined, `suite = 1`. Every sealed object names its suite, so a later suite
 can be added without ambiguity.
 
