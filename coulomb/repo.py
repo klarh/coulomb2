@@ -16,8 +16,10 @@ from typing import Iterable
 
 from . import layout, tree
 from .checkpoint import (
+    CHECKPOINT_MAX,
     RULE_FULL,
     RULE_MINE,
+    CheckpointError,
     checkpoint_digest,
     frontier_of,
     make_checkpoint,
@@ -85,6 +87,10 @@ class RepoError(Exception):
 
 class PublishConflict(RepoError):
     """No confirmed round within the allowed attempts (sustained contention)."""
+
+
+class DeviceRevoked(RepoError):
+    """This device's writer was revoked (or ended by a recovery)."""
 
 
 class WriterStateError(RepoError):
@@ -241,7 +247,7 @@ class Repo:
         iid = identity_id(g)
         wid = os.urandom(16)
         auth = make_authority(
-            iid, 0, 0, locations, {wid: make_writer_grant(writer.public, label, at)},
+            iid, 0, 0, locations, {wid: make_writer_grant(writer.public, label, at, device=publisher.public)},
             {publisher.public: ["*"]}, None, at, controller,
         )
         store = cls._open_store(path, rules, iid)
@@ -402,6 +408,15 @@ class Repo:
         self.store.save_identity(verified)
         return verified
 
+    @property
+    def revoked(self) -> bool:
+        """Has the authority ended this device's writer (revoke_device, take_over)?"""
+        wid = self.keys.get("wid")
+        if wid is None:
+            return False
+        g = self.authority.writers.get(wid)
+        return g is None or g.get("end") is not None
+
     def device_request(self, inbox: list[str] | None = None) -> dict:
         """What a new device hands to an admin device: its writer key and its
         device key (publisher, and admin once certified). `inbox`: where this
@@ -426,7 +441,7 @@ class Repo:
         wid = os.urandom(16)
         writers = dict(self.authority.writers)
         writers[wid] = make_writer_grant(request["key"], request["label"], self.clock(),
-                                         inbox=request.get("inbox"), scope=scope)
+                                         inbox=request.get("inbox"), scope=scope, device=request.get("device"))
         pubs = dict(self.authority.publishers)
         if request.get("device") and views and scope is None and not request.get("inbox"):
             pubs[request["device"]] = set(pubs.get(request["device"], set())) | set(views)
@@ -499,10 +514,77 @@ class Repo:
         end="auto": its latest commit we hold; "none": reject all of its commits."""
         writers = dict(self.authority.writers)
         if end == "auto":
-            seq = self.store.head_seq(self.iid, wid)
-            end = [seq, self.store.commit_digest(self.iid, wid, seq)] if seq else "none"
+            end = self._end_auto(wid)
         writers[wid] = {**writers[wid], "end": end}
         self._publish_authority(writers=writers)
+
+    def _end_auto(self, wid: bytes):
+        """A terminal for revoking `wid`: its latest commit we hold, else "none"."""
+        seq = self.store.head_seq(self.iid, wid)
+        return [seq, self.store.commit_digest(self.iid, wid, seq)] if seq else "none"
+
+    def devices(self) -> list[dict]:
+        """The identity's devices, from the authority: [{"wid", "label", "at",
+        "active", "device" (key or None), "publisher", "admin" (the key may
+        sign authority: not revoked; a cert is needed too), "this"}]."""
+        auth = self.authority
+        out = []
+        for wid, g in auth.writers.items():
+            dev = g.get("device")
+            out.append({"wid": wid, "label": g.get("label", ""), "at": g.get("at", 0), "active": g.get("end") is None,
+                        "device": dev, "publisher": dev in auth.publishers if dev else False,
+                        "revoked": dev in auth.revoked if dev else False,
+                        "this": wid == self.keys.get("wid"), "scoped": "scope" in g})
+        return sorted(out, key=lambda d: (not d["this"], -d["at"]))
+
+    def revoke_device(self, wid: bytes):
+        """(Admin.) Revoke a device in one authority revision: its writer
+        (accepting its commits up to the latest we hold), its publisher grant,
+        and its device key as an admin for this generation. A device that
+        holds the controller key can't be revoked this way: see `take_over`."""
+        if wid == self.keys.get("wid"):
+            raise RepoError("this is this device: revoke it from another one")
+        cur = self.authority
+        g = cur.writers.get(wid)
+        if g is None:
+            raise RepoError("no such device")
+        writers = dict(cur.writers)
+        if g.get("end") is None:
+            writers[wid] = {**g, "end": self._end_auto(wid)}
+        dev = g.get("device")
+        pubs = {k: v for k, v in cur.publishers.items() if k != dev}
+        revoked = sorted(set(cur.revoked) | ({dev} if dev and dev != self.device_key else set()))
+        self._publish_authority(writers=writers, publishers=pubs, revoked=revoked)
+
+    def take_over(self, recovery_signers: list[tuple[int, SigningKey]], label: str = "recovered device"):
+        """Recovery with the recovery key(s), on a device that joined and
+        bootstrapped (it holds every published commit): one new controller
+        generation in which this device is the controller and the only
+        publisher and admin; every other writer is ended at its latest
+        published commit (what's published stays, nothing later is accepted),
+        and every old controller key and admin cert is void. For a lost or
+        stolen device -- including the one holding the old controller key."""
+        cur = self.authority
+        controller = SigningKey.generate()
+        cert = make_controller_cert(self.iid, cur.gen + 1, controller.public, self.clock(), recovery_signers)
+        writers = {w: ({**g, "end": self._end_auto(w)} if g.get("end") is None else g)
+                   for w, g in cur.writers.items()}
+        wid = os.urandom(16)
+        writers[wid] = make_writer_grant(self.writer_key.public, label, self.clock(), device=self.device_key)
+        self._publish_authority(gen=cur.gen + 1, cert=cert, controller=controller, writers=writers,
+                                publishers={self.device_key: {"*"}})
+        self.keys.update(controller=controller.seed, wid=wid, label=label,
+                         admin_cert=make_admin_cert(self.iid, cur.gen + 1, self.device_key, label, self.clock(),
+                                                    controller))
+        self._save_keys()
+
+    def recovery_signer(self, seed: bytes) -> tuple[int, SigningKey]:
+        """(index, key) for a recovery key of this identity."""
+        k = SigningKey(seed)
+        keys = self.store.envelope(self.iid)["genesis"]["recovery"]["keys"]
+        if k.public not in keys:
+            raise RepoError("that isn't a recovery key of this identity")
+        return keys.index(k.public), k
 
     def grant_publisher(self, key: bytes, views=("*",)):
         """(Admin.) A publisher grant for `key` over `views`."""
@@ -955,7 +1037,7 @@ class Repo:
         _auth, base = self._fetch_own(fetcher)
         out = {"pull": self.pull(fetcher)}
         head = self._live_head(base, fetcher)
-        if head is None:
+        if head is None or head[0] is None:  # none, or one a revoked device signed: nothing to merge
             out["checkpoint"], out["moved"] = None, False
             return out
         cp, d, _raw = head
@@ -981,8 +1063,28 @@ class Repo:
         raw = fetcher.get(base + layout.view_head("mine"), mutable=True)
         if raw is None:
             return None
-        cp, d = verify_checkpoint(raw, self.authority, "mine")
+        try:
+            cp, d = verify_checkpoint(raw, self.authority, "mine")
+        except CheckpointError:
+            if self._superseded(raw):
+                # signed by a device revoked since: overwritten, never merged (every
+                # commit of its we accept was pulled, up to its writer's end)
+                return None, None, raw
+            raise
         return cp, d, raw
+
+    def _superseded(self, raw: bytes) -> bool:
+        """Is `raw` a head signed by a device key the authority revoked (its
+        key revoked, or its writer ended: `revoke_device`, `take_over`)?"""
+        try:
+            signer = decode(raw, CHECKPOINT_MAX).get("signer")
+        except Exception:  # noqa: BLE001 -- not a checkpoint at all
+            return False
+        auth = self.authority
+        if not isinstance(signer, bytes) or auth.publisher_may_sign(signer, "mine"):
+            return False
+        return signer in auth.revoked or any(g.get("device") == signer and g.get("end") is not None
+                                             for g in auth.writers.values())
 
     def _switch_roots(self, cp):
         """Make `cp`'s trees our cached roots (incomplete anchors build on the
@@ -1123,6 +1225,8 @@ class Repo:
         """One round (steps of §10). Split for tests: `prepare_round` then
         `push_round` then `confirm_round`."""
         prep = self.prepare_round(fetcher, render)
+        if self.revoked:
+            raise DeviceRevoked("this device was revoked: it can't publish for this identity any more")
         if not push:
             return prep
         pushed = self.push_round(target, prep)
@@ -1146,7 +1250,7 @@ class Repo:
         else:
             self.pull(fetcher)
             head = self._live_head(base, fetcher)
-        if head is not None and head[1] != st.latest_checkpoint(self.iid, "mine")[1]:
+        if head is not None and head[0] is not None and head[1] != st.latest_checkpoint(self.iid, "mine")[1]:
             self._merge_head(head[0], head[1], base, fetcher)
         res = self.build()
         if render is not None:

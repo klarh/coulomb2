@@ -73,3 +73,53 @@ def write_atomic(path, data: bytes, mode: int = 0o600):
     tmp.write_bytes(data)
     os.chmod(tmp, mode)
     os.replace(tmp, p)
+
+
+# --- the command line's vault: device keys sealed under a passphrase ------------------------
+
+KDF_ITERATIONS = 300_000
+KDF_FILE = "keys.kdf"  # {"kdf": "pbkdf2-sha256", "salt": hex, "iterations": n}: no secret
+
+
+def passphrase_vault(path, passphrase: str, create: bool = False) -> Vault:
+    """A vault from PBKDF2(passphrase) for the device directory `path`; the
+    salt and work factor are kept in `keys.kdf` (created if `create`)."""
+    import json
+    from pathlib import Path
+
+    if len(passphrase) < 8:
+        raise VaultError("use a passphrase of at least 8 characters")
+    f = Path(path) / KDF_FILE
+    if f.exists():
+        p = json.loads(f.read_text())
+    elif create:
+        Path(path).mkdir(parents=True, exist_ok=True)
+        p = {"kdf": "pbkdf2-sha256", "salt": os.urandom(16).hex(), "iterations": KDF_ITERATIONS}
+        write_atomic(f, json.dumps(p).encode(), 0o644)
+    else:
+        raise VaultError(f"no {KDF_FILE} in {path}")
+    if p.get("kdf") != "pbkdf2-sha256":
+        raise VaultError(f"unknown key derivation {p.get('kdf')!r}")
+    return Vault(hashlib.pbkdf2_hmac("sha256", passphrase.encode(), bytes.fromhex(p["salt"]),
+                                     int(p["iterations"]), 32))
+
+
+def cli_vault(path, create: bool = False, confirm: bool = False) -> Vault | None:
+    """The vault for a device directory used from the command line: the
+    passphrase from COULOMB_PASSPHRASE, or asked on the terminal. None for a
+    directory whose keys are plaintext (made with --plaintext, or before
+    sealing: `coulomb seal`)."""
+    import getpass
+    import sys
+    from pathlib import Path
+
+    if not create and not (Path(path) / KDF_FILE).exists():
+        return None
+    pw = os.environ.get("COULOMB_PASSPHRASE")
+    if pw is None:
+        if not sys.stdin.isatty():
+            raise VaultError("this device's keys are sealed: set COULOMB_PASSPHRASE or run in a terminal")
+        pw = getpass.getpass("Passphrase for this device's keys: ")
+        if confirm and getpass.getpass("Again: ") != pw:
+            raise VaultError("the passphrases differ")
+    return passphrase_vault(path, pw, create)

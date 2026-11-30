@@ -37,7 +37,6 @@ from .theme import (
     field,
     h2,
     hint,
-    mono,
     muted,
     pill,
     row,
@@ -49,7 +48,8 @@ WEB = sys.platform == "emscripten"
 FAILED = object()  # run()'s result when the call raised (the message is in the status line)
 BACKOFF = (5, 300)  # seconds: first retry, longest wait
 
-VIEWS = (("home", "Home"), ("people", "People"), ("devices", "Devices"), ("publish", "Publish"), ("you", "You"))
+VIEWS = (("home", "Home"), ("site", "Site"), ("people", "People"), ("devices", "Devices"), ("publish", "Publish"),
+         ("you", "You"))
 
 # destination forms: (field, label, input: text | secret | switch | folder, hint) per kind, in the order shown
 FORMS = {
@@ -64,6 +64,8 @@ FORMS = {
 }
 
 
+CREATE, JOIN, RECOVER = ("Create a new identity", "Join my identity from another device",
+                         "Recover with my recovery key")
 FOLDER = "Folder on this device"
 LATER = "Later (posts stay on this device until then)"
 
@@ -74,6 +76,11 @@ def ago(ms: int) -> str:
         if s >= n:
             return f"{s // n}{unit}"
     return "now" if s < 10 else f"{s}s"
+
+
+def when(ms: int) -> str:
+    a = ago(ms)
+    return "just now" if a == "now" else a + " ago"
 
 
 def pill_for(st: dict) -> tuple[str, str]:
@@ -91,6 +98,7 @@ def pill_for(st: dict) -> tuple[str, str]:
         return {"offline": ("Offline · will retry", "warn"), "conflict": ("Retrying", "warn"),
                 "waiting": ("Waiting for home", "warn"), "auth": ("Token refused", "err"),
                 "occupied": ("Folder in use", "err"), "permission": ("Allow folder access", "warn"),
+                "revoked": ("Device revoked", "err"),
                 "missing": ("Not found", "err")}.get(k, ("Publish failed", "err"))
     return "Publishing…", "warn"
 
@@ -123,6 +131,11 @@ class CoulombApp(toga.App):
         self.last_status: dict | None = None
         self.sync_pill = pill()
         self.sync_detail = muted("")
+        self.route: list = ["home"]  # the site view shown (see App.view)
+        self.history: list = []  # routes to go back to
+        self.blobs: dict[str, bytes] = {}  # images already fetched from the client
+        self.pending_quote: dict | None = None
+        self.compose_ctx: dict = {"reply_to": None, "quote": None, "images": []}
         self.kick = asyncio.Event()  # wakes the flusher
         self.backoff = BACKOFF[0]
         self._flusher_task = None
@@ -146,14 +159,7 @@ class CoulombApp(toga.App):
                 from .webclient import WorkerClient
 
                 self.client = await WorkerClient.start()
-            result = await self.client.call(method, *args)
-            if method == "timeline":
-                from .models import (
-                    Post,  # not .controller: that imports the repo (sqlite3)
-                )
-
-                result = [Post(**p) for p in result]
-            return result
+            return await self.client.call(method, *args)
         return await asyncio.get_running_loop().run_in_executor(self.thread, getattr(self.ctl, method), *args)
 
     def set_status(self, text: str, kind: str = "info"):
@@ -163,14 +169,18 @@ class CoulombApp(toga.App):
 
     async def run(self, label: str, method: str, *args):
         """call(), with progress and errors in the status line. Returns the
-        result, or FAILED."""
-        self.set_status(label + "…")
+        result, or FAILED. Background loads ("Loading") show only errors, so
+        they never hide a message the user should read."""
+        quiet = label == "Loading"
+        if not quiet:
+            self.set_status(label + "…")
         try:
             result = await self.call(method, *args)
         except Exception as e:  # noqa: BLE001 -- shown to the user, not raised into the toolkit
             self.set_status(f"{label} failed: {e}", "err")
             return FAILED
-        self.set_status("")
+        if not quiet:
+            self.set_status("")
         return result
 
     def show(self, content, screen: str = ""):
@@ -276,6 +286,9 @@ class CoulombApp(toga.App):
         return bar
 
     def go(self, view: str):
+        self.set_status("")
+        if view in ("home", "site"):
+            self.history = []
         content = getattr(self, f"view_{view}")()
         self.show(col(self.header(), self.nav(view), content), view)
 
@@ -296,8 +309,7 @@ class CoulombApp(toga.App):
 
     def show_setup(self):
         first = not self.ov.get("identities")
-        self.mode = theme.selection(["Create a new identity", "Join my identity from another device"],
-                                    self._mode_changed)
+        self.mode = theme.selection([CREATE, JOIN, RECOVER], self._mode_changed)
         self.name_in = toga.TextInput(placeholder="Alice")
         self.ident_in = toga.TextInput(placeholder="c1i…")
         self.loc_in = toga.TextInput(placeholder="https://you.github.io/site/")
@@ -310,6 +322,13 @@ class CoulombApp(toga.App):
         self.name_box = field("Your name", self.name_in, "Shown on your site and to people who follow you.")
         self.ident_box = field("Your identity", self.ident_in,
                                "On a device that already posts: You → copy the identity (c1i…).")
+        self.rec_in = toga.PasswordInput(placeholder="64 hexadecimal characters")
+        self.recover_box = col(
+            field("Your identity", self.ident_in, "It's on your site: the coulomb-identity in any page's source, "
+                                                  "or ask someone who follows you."),
+            field("Recovery key", self.rec_in, "The key you wrote down when you created the identity. This "
+                                               "device becomes the controller; your old devices are cut off "
+                                               "after what they published."))
         self.who_box = col(self.name_box)
         self.github_box = col(
             field("Repository", self.repo_in, "owner/name of the repository your site is published from"),
@@ -339,7 +358,8 @@ class CoulombApp(toga.App):
 
     def _mode_changed(self, widget):
         self.who_box.clear()
-        self.who_box.add(self.name_box if (widget.value or "Create").startswith("Create") else self.ident_box)
+        mode = widget.value or CREATE
+        self.who_box.add({CREATE: self.name_box, JOIN: self.ident_box, RECOVER: self.recover_box}[mode])
 
     def _dest_mode_changed(self, widget):
         self.dest_box.clear()
@@ -372,7 +392,22 @@ class CoulombApp(toga.App):
 
             loc = Path(dests[0]["path"]).expanduser().absolute().as_uri() + "/"  # a local-only site
         passphrase = self.pass_in.value if self.ov.get("needs_passphrase") and WEB else None
-        if (self.mode.value or "Create").startswith("Create"):
+        mode = self.mode.value or CREATE
+        if mode == RECOVER:
+            if not dests:
+                return self.set_status("Recovering needs your home destination (where your site is published).",
+                                       "err")
+            rec = await self.run("Recovering", "recover", self.ident_in.value, loc, self.rec_in.value, dests,
+                                 passphrase)
+            if rec is not FAILED:
+                self.pid, self.last_status = rec["id"], None
+                await self.reload_overview()
+                await self._ensure_flusher()
+                self.go("home")
+                self.set_status("Recovered. This device is now the controller: grant your other devices again.",
+                                "ok")
+            return
+        if mode == CREATE:
             made = await self.run("Creating", "create", self.name_in.value, loc, dests, None, passphrase)
             if made is not FAILED:
                 self.pid, self.last_status = made["id"], None
@@ -422,58 +457,312 @@ class CoulombApp(toga.App):
         elif ok is False:
             self.set_status("Not granted yet. Grant it on your other device, then check again.")
 
-    # --- Home ---------------------------------------------------------------------------
+    # --- the site's views: Home, your site, a post, tags --------------------------------
+    #
+    # The same views the static site is rendered from (`App.view`): your site
+    # is index.html and its pages, a post is post/<id>.html with its thread,
+    # tags are tags.html and tag/<t>.html; Home is the private timeline.
 
     def view_home(self):
-        self.compose = theme.text_area(3, placeholder="What's happening?")
-        self.post_btn = button("Post", self.on_post, "primary")
+        self.page_box = col()
         self.sync_detail = muted("" if not self.last_status or self.last_status["published"]
-                                 else self.last_status["summary"], flex=1, margin_right=M)
-        self.timeline_box = col()
+                                 else self.last_status["summary"], margin_bottom=4)
+        self.route = ["home"]
         asyncio.ensure_future(self._home_loaded())
-        return col(
-            card(self.compose, row(self.sync_detail, self.post_btn, margin_top=M, align_items="center")),
-            row(h2("Timeline"), spacer(), button("Refresh", self.on_sync, "quiet"), align_items="center",
-                margin_top=4, margin_bottom=4),
-            self.timeline_box,
-        )
+        return col(self.composer(), self.sync_detail,
+                   row(h2("Timeline"), spacer(), button("Refresh", self.on_sync, "quiet"), align_items="center",
+                       margin_top=4, margin_bottom=4),
+                   self.page_box)
+
+    def view_site(self):
+        self.page_box = col()
+        self.route = ["feed"]
+        asyncio.ensure_future(self.refresh_page())
+        return self.page_box
+
+    def open_route(self, route: list, push: bool = True):
+        """A page of the site (a post, tags, a tag, an older feed page)."""
+        if push:
+            self.history.append(self.route)
+        self.route = list(route)
+        self.page_box = col()
+        tab = "home" if route[0] == "post" and self.history and self.history[-1][0] == "home" else "site"
+        back = row(button("← Back", lambda w: self.go_back(), "quiet"), margin_bottom=6)
+        self.show(col(self.header(), self.nav(tab), back, self.page_box), "page")
+        asyncio.ensure_future(self.refresh_page())
+
+    def go_back(self):
+        prev = self.history.pop() if self.history else ["home"]
+        if prev == ["home"]:
+            self.go("home")
+        elif prev == ["feed"]:
+            self.go("site")
+        else:
+            self.open_route(prev, push=False)
 
     async def _home_loaded(self):
         st = await self.run("Loading", "status", self.pid)
         if st is not FAILED:
             self.show_sync(st)
-        await self.refresh_timeline()
+        await self.refresh_page()
 
-    async def refresh_timeline(self):
-        posts = await self.run("Loading", "timeline", self.pid, 50)
-        self.timeline_box.clear()
-        posts = [] if posts is FAILED else posts
-        for p in posts:
-            self.timeline_box.add(card(
-                row(Text(p.author, style=Pack(font_weight="bold")), muted(f"· {ago(p.when)}", margin_left=5),
-                    margin_bottom=4),
-                Text(p.text, "c-post-text"),
-                margin_bottom=8,
-            ))
-        if not posts:
-            self.timeline_box.add(muted("No posts yet. Write your first one above, or follow someone "
-                                        "under People.", margin_top=M))
+    async def refresh_timeline(self):  # (older name)
+        await self.refresh_page()
+
+    async def refresh_page(self):
+        route = self.route
+        v = await self.run("Loading", "view", self.pid, route)
+        if v is FAILED or route is not self.route:
+            return
+        self.page = v
+        box = self.page_box
+        box.clear()
+        kind = route[0]
+        if kind == "feed":
+            box.add(self.site_header(v["profile"]))
+        if v["heading"]:
+            box.add(title(v["heading"]))
+        if kind == "post":
+            for c in v["ancestors"]:
+                box.add(self.card_widget(c))
+            box.add(self.card_widget(v["focus"], focus=True))
+            if v["focus"].get("state") == "ok":
+                box.add(self.composer(reply_to=v["focus"]))
+            if v["replies"]:
+                box.add(h2(f"Replies ({len(v['replies'])})"))
+            for c in v["replies"]:
+                box.add(self.card_widget(c))
+        elif kind == "tags":
+            for t, n in v["tags"]:
+                box.add(row(button(f"#{t}", lambda w, t=t: self.open_route(["tag", t]), "quiet"),
+                            muted(f"{n} post{'' if n == 1 else 's'}"), align_items="center"))
+            if not v["tags"]:
+                box.add(muted("No tags yet: write #something in a post."))
+        else:
+            for c in v["cards"]:
+                box.add(self.card_widget(c))
+            if not v["cards"]:
+                box.add(muted("No posts yet. Write your first one above, or follow someone under People."
+                              if kind == "home" else "No posts yet.", margin_top=M))
+        if v["newer"] or v["older"]:
+            box.add(row(button("← Newer", lambda w: self.open_route(v["newer"]), "quiet") if v["newer"] else None,
+                        spacer(),
+                        button("Older →", lambda w: self.open_route(v["older"]), "quiet") if v["older"] else None,
+                        margin_top=M))
+
+    def site_header(self, prof: dict):
+        pic = col()
+        if prof["avatar"]:
+            asyncio.ensure_future(self.load_picture(pic, prof["avatar"], "", avatar_size=56))
+        else:
+            pic.add(avatar(prof["name"], big=True))
+        who = col(Text(prof["name"], "c-h2", style=Pack(font_weight="bold", font_size=16)),
+                  muted(prof["bio"]) if prof["bio"] else None, flex=1)
+        return card(row(pic, who, align_items="center"),
+                    row(button("Tags", lambda w: self.open_route(["tags"]), "quiet"),
+                        button("Edit profile", lambda w: self.go("you"), "quiet"), margin_top=6),
+                    hint("This is your site as people see it: the same pages, rendered and published by this "
+                         "app."))
+
+    # --- a post card ----------------------------------------------------------------------
+
+    def card_widget(self, c: dict, nested: bool = False, focus: bool = False):
+        if c.get("state") != "ok":
+            what = "deleted" if c.get("state") == "deleted" else "not available here"
+            return card(Text(f"Post {what}", "c-gone"), margin_bottom=8)
+        if c["kind"] == "repost":
+            inner = self.card_widget(c["target"], nested) if c.get("target") else None
+            return col(Text(f"↻ {c['name']} reposted", "c-repost-note", style=Pack(color=theme.MUTED,
+                                                                                   margin_bottom=2)), inner)
+        pic = col()
+        if c.get("avatar"):
+            asyncio.ensure_future(self.load_picture(pic, c["avatar"], "", avatar_size=40))
+        else:
+            pic.add(avatar(c["name"]))
+        meta = row(Text(c["name"], style=Pack(font_weight="bold")),
+                   muted(f"· {ago(c['created'])}" + (" · edited" if c.get("edited") else ""), margin_left=5),
+                   margin_bottom=2)
+        body = col(meta, flex=1)
+        if c.get("reply_to"):
+            body.add(row(muted("replying to"), button(c.get("reply_name") or "a post",
+                                                      lambda w: self.open_route(["post", c["reply_to"]]), "quiet"),
+                         align_items="center"))
+        if c.get("text"):
+            body.add(Text(c["text"], "c-post-text", style=Pack(font_size=15 if focus else 14)))
+        for e in c.get("embeds") or []:
+            holder = col()
+            body.add(holder)
+            if e["held"]:
+                asyncio.ensure_future(self.load_picture(holder, e["id"], e["alt"]))
+            else:
+                holder.add(muted("[image not on this device]"))
+            if e["alt"]:
+                body.add(muted(e["alt"]))
+        if c.get("quote") and not nested:
+            q = self.card_widget(c["quote"], nested=True)
+            theme.add_class(q, "c-quote")
+            body.add(q)
+        if c["mine"] and c.get("tags"):
+            body.add(row(*[button(f"#{t}", lambda w, t=t: self.open_route(["tag", t]), "quiet")
+                           for t in c["tags"]]))
+        if not nested:
+            body.add(self.card_actions(c))
+        box = row(pic, body)
+        return box if nested else card(box, margin_bottom=8)
+
+    def card_actions(self, c: dict):
+        n = c.get("counts") or {}
+        acts = row(margin_top=4)
+        theme.add_class(acts, "c-actions")
+        acts.add(
+            button(f"Reply {n.get('reply') or ''}".strip(), lambda w: self.open_route(["post", c["id"]]), "quiet"),
+            button(("Reposted " if c.get("reposted") else "Repost ") + str(n.get("repost") or ""),
+                   self._toggle("repost", c["id"], not c.get("reposted")), "quiet"),
+            button(("Liked " if c.get("liked") else "Like ") + str(n.get("like") or ""),
+                   self._toggle("like", c["id"], not c.get("liked")), "quiet"),
+            button("Quote", lambda w: self.quote_post(c), "quiet"),
+        )
+        if c["mine"]:
+            acts.add(spacer(), button("Delete", lambda w: self._delete_confirm(acts, c), "quiet"))
+        return acts
+
+    def _toggle(self, method, eid, on):
+        async def act(widget):
+            if await self.run("Saving", method, self.pid, eid, on) is not FAILED:
+                self.publish_soon(reset=True)
+                await self.refresh_page()
+        return act
+
+    def _delete_confirm(self, acts, c):
+        acts.clear()
+
+        async def really(widget):
+            if await self.run("Deleting", "delete", self.pid, c["id"]) is not FAILED:
+                self.publish_soon(reset=True)
+                if self.route[0] == "post" and self.route[1] == c["id"]:
+                    return self.go_back()
+                await self.refresh_page()
+
+        acts.add(Text("Delete this post everywhere it's published?", style=Pack(margin_right=M)),
+                 button("Delete", really, "danger"),
+                 button("Cancel", lambda w: (acts.clear(), [acts.add(x) for x in self.card_actions(c).children]),
+                        "quiet"))
+
+    async def load_picture(self, holder, oid: str, alt: str, avatar_size: int | None = None):
+        data = self.blobs.get(oid)
+        if data is None:
+            try:
+                b64 = await self.call("blob", self.pid, oid)
+            except Exception:  # noqa: BLE001 -- an image that can't be read just isn't shown
+                b64 = None
+            if b64 is None:
+                return
+            import base64
+
+            data = self.blobs[oid] = base64.b64decode(b64)
+        w = theme.picture(data, alt, avatar_size=avatar_size)
+        if w is not None:
+            holder.add(w)
+
+    # --- writing ----------------------------------------------------------------------------
+
+    def composer(self, reply_to: dict | None = None):
+        """Write a post (or a reply to `reply_to`), with images and a quote."""
+        ctx = {"reply_to": reply_to, "quote": self.pending_quote if reply_to is None else None, "images": []}
+        self.compose_ctx = ctx
+        self.compose = theme.text_area(3, placeholder="Write a reply" if reply_to else "What's happening?")
+        self.attach_box = col()
+        self.post_btn = button("Reply" if reply_to else "Post", self.on_post, "primary")
+        quote_box = None
+        if ctx["quote"]:
+            q = self.card_widget(ctx["quote"], nested=True)
+            theme.add_class(q, "c-quote")
+            quote_box = col(row(muted("Quoting"), spacer(), button("Remove", self._unquote, "quiet"),
+                                align_items="center"), q)
+            self.quote_box = quote_box
+        return card(self.compose, quote_box, self.attach_box,
+                    row(button("Add images", self.on_add_images, "quiet"), spacer(), self.post_btn,
+                        margin_top=M, align_items="center"))
+
+    def _unquote(self, widget):
+        self.pending_quote = self.compose_ctx["quote"] = None
+        self.quote_box.clear()
+
+    def quote_post(self, c: dict):
+        self.pending_quote = c
+        self.go("home")
+
+    def on_add_images(self, widget):  # not async: a browser's file input needs the click's gesture
+        if WEB:
+            theme.pick_images(self._add_images)
+        else:
+            asyncio.ensure_future(self._pick_native_images())
+
+    async def _pick_native_images(self):
+        try:
+            paths = await self.main_window.dialog(toga.OpenFileDialog(
+                "Add images", file_types=["png", "jpg", "jpeg", "gif", "webp"], multiple_select=True))
+        except Exception as e:  # noqa: BLE001 -- a backend without file dialogs
+            return self.set_status(f"Can't choose files here ({e}).", "err")
+        files = []
+        for p in paths or []:
+            from pathlib import Path
+
+            files.append((Path(p).name, Path(p).read_bytes()))
+        self._add_images(files)
+
+    def _add_images(self, files):
+        from microblog.media import IMAGE_MAX, IMAGES_PER_POST, sniff
+
+        imgs = self.compose_ctx["images"]
+        for name, data in files:
+            if len(imgs) >= IMAGES_PER_POST:
+                self.set_status(f"At most {IMAGES_PER_POST} images per post.", "err")
+                break
+            if sniff(data) is None or len(data) > IMAGE_MAX:
+                self.set_status(f"{name}: only PNG, JPEG, GIF and WebP images up to "
+                                f"{IMAGE_MAX // (1024 * 1024)} MB.", "err")
+                continue
+            imgs.append({"name": name, "data": data, "alt": toga.TextInput(placeholder="Describe it (alt text)")})
+        self._show_attachments()
+
+    def _show_attachments(self):
+        self.attach_box.clear()
+        for img in self.compose_ctx["images"]:
+            def remove(w, img=img):
+                self.compose_ctx["images"].remove(img)
+                self._show_attachments()
+            pic = theme.picture(img["data"], "", max_width=160)
+            self.attach_box.add(col(pic, row(img["alt"], button("Remove", remove, "quiet", margin_left=M),
+                                             align_items="center", margin_top=4), margin_top=M))
 
     async def on_post(self, widget):
+        import base64
+
+        ctx = self.compose_ctx
         text = self.compose.value
-        if not text.strip():
+        if not text.strip() and not ctx["images"] and not ctx["quote"]:
             return
+        images = [{"data": base64.b64encode(i["data"]).decode(), "alt": i["alt"].value.strip()}
+                  for i in ctx["images"]]
+        reply = ctx["reply_to"]["id"] if ctx["reply_to"] else None
+        quote = ctx["quote"]["id"] if ctx["quote"] else None
         widget.enabled = False
-        if await self.run("Posting", "post", self.pid, text) is not FAILED:
+        if await self.run("Posting", "post", self.pid, text, reply, quote, images) is not FAILED:
             self.compose.value = ""
+            ctx["images"].clear()
+            self.attach_box.clear()
+            if quote:
+                self.pending_quote = None
+                self.quote_box.clear()
             theme.set_pill(self.sync_pill, "Publishing…", "warn")
             self.publish_soon(reset=True)
-            await self.refresh_timeline()
+            await self.refresh_page()
         widget.enabled = True
 
     async def on_sync(self, widget):
         if await self.run("Refreshing", "sync", self.pid) is not FAILED:
-            await self.refresh_timeline()
+            await self.refresh_page()
 
     # --- People -------------------------------------------------------------------------
 
@@ -526,9 +815,10 @@ class CoulombApp(toga.App):
 
     def view_devices(self):
         self.grant_in = theme.text_area(3, placeholder="request from the new device")
-        self.grant_admin = toga.Switch("Let it add devices too (admin)")
+        self.grant_admin = theme.switch("Let it add devices too (admin)")
         self.grant_out = col()
         self.cert_in = toga.TextInput(placeholder="admin certificate")
+        self.recovery_in = toga.PasswordInput(placeholder="64 hexadecimal characters")
         self.device_box = col()
         asyncio.ensure_future(self._devices_loaded())
         return col(
@@ -542,16 +832,59 @@ class CoulombApp(toga.App):
                  muted("If another device granted this one as an admin, paste the certificate it showed.",
                        margin_bottom=10),
                  self.cert_in, button("Install", self.on_install, margin_top=M)),
-            card(h2("This device"), self.device_box),
+            card(h2("Your devices"), self.device_box),
+            card(h2("Lost the device you started on?"),
+                 muted("The device you created this identity on holds its controller key. If it's lost or "
+                       "stolen, your recovery key makes this device the controller instead: every other "
+                       "device is cut off after what it already published (grant your other devices again "
+                       "afterwards).", margin_bottom=10),
+                 field("Recovery key", self.recovery_in),
+                 button("Make this device the controller", self.on_replace_controller, "danger")),
         )
 
     async def _devices_loaded(self):
         who = await self.run("Loading", "whoami", self.pid)
-        if who is FAILED:
+        devs = await self.run("Loading", "devices", self.pid)
+        if FAILED in (who, devs):
             return
         self.device_box.clear()
-        roles = ["writer"] + (["publisher"] if who["publisher"] else []) + (["admin"] if who["admin"] else [])
-        self.device_box.add(muted("Can: " + ", ".join(roles), margin_bottom=4), mono(who["device"]))
+        for d in devs:
+            if d["this"]:
+                roles = ["writes"] + (["publishes"] if who["publisher"] else []) + (["admin"] if who["admin"] else [])
+                state = "this device · " + ", ".join(roles)
+            elif not d["active"]:
+                state = "revoked"
+            else:
+                state = "publishes" if d["publisher"] else "writes"
+            line = row(col(Text(d["label"] or "device", style=Pack(font_weight="bold")),
+                           muted(f"added {when(d['at'])} · {state}" if d["at"] else state), flex=1),
+                       align_items="center", margin_bottom=M)
+            if who["admin"] and d["active"] and not d["this"]:
+                line.add(button("Revoke…", self._revoke_prompt(line, d), "quiet"))
+            self.device_box.add(line)
+        if not who["admin"]:
+            self.device_box.add(hint("Only an admin device can revoke devices."))
+
+    def _revoke_prompt(self, line, d):
+        def ask(widget):
+            async def really(w):
+                if await self.run("Revoking", "revoke_device", self.pid, d["wid"]) is not FAILED:
+                    self.set_status(f"Revoked “{d['label']}”. It's published with your next sync.", "ok")
+                    self.publish_soon(reset=True)
+                    await self._devices_loaded()
+            line.remove(widget)
+            line.add(button("Revoke it", really, "danger"),
+                     button("Cancel", lambda w: asyncio.ensure_future(self._devices_loaded()), "quiet"))
+            self.set_status(f"Revoking “{d['label']}” stops it from posting or publishing; what it already "
+                            "published stays.")
+        return ask
+
+    async def on_replace_controller(self, widget):
+        if await self.run("Recovering", "replace_controller", self.pid, self.recovery_in.value) is not FAILED:
+            self.recovery_in.value = ""
+            self.set_status("This device is now the controller. Grant your other devices again.", "ok")
+            self.publish_soon(reset=True)
+            await self._devices_loaded()
 
     async def on_grant(self, widget):
         cert = await self.run("Granting", "grant", self.pid, self.grant_in.value, self.grant_admin.value)
@@ -581,9 +914,9 @@ class CoulombApp(toga.App):
         kinds = list(FORMS)
         self.add_kind = theme.selection(kinds, self._kind_changed)
         self.add_fields = col()
-        self.add_required = toga.Switch("Required", value=True)
+        self.add_required = theme.switch("Required", value=True)
         self.add_serves = toga.TextInput(placeholder="https://you.example/ (optional)")
-        self.add_list = toga.Switch("List it as one of your site addresses", value=True,
+        self.add_list = theme.switch("List it as one of your site addresses", value=True,
                                     style=Pack(margin_top=2, margin_bottom=10))
         self._kind_changed(self.add_kind)
         asyncio.ensure_future(self.refresh_destinations())
@@ -624,7 +957,7 @@ class CoulombApp(toga.App):
             return
         for name, label, kind, help_text in FORMS[self._kind()][1]:
             if kind == "switch":
-                w = toga.Switch(label, value=False)
+                w = theme.switch(label, value=False)
                 self.add_inputs[name] = w
                 self.add_fields.add(col(w, hint(help_text) if help_text else None, margin_bottom=10))
                 continue
@@ -641,7 +974,7 @@ class CoulombApp(toga.App):
         self.picked = None
         self.folder_path = toga.TextInput(placeholder="/home/you/site", style=Pack(flex=1))
         self.folder_label = muted("No folder chosen yet.", margin_top=4)
-        self.folder_adopt = toga.Switch("Use it even if it already has files", value=False)
+        self.folder_adopt = theme.switch("Use it even if it already has files", value=False)
         if WEB:
             chooser = col(row(button("Choose folder…", self.on_choose_folder)), self.folder_label)
         else:
@@ -835,7 +1168,21 @@ class CoulombApp(toga.App):
                  "keyring": "the system keyring", "passphrase": "your passphrase",
                  "file": "a file on this device (no keystore found)"}.get(sec.get("store"), sec.get("store", ""))
         asyncio.ensure_future(self._share_card(self.share_you))
-        return col(
+        self.prof_name = toga.TextInput(value=me["name"])
+        self.prof_bio = theme.text_area(2, placeholder="A line about you")
+        self.prof_pic = col()
+        self.new_avatar: bytes | None = None
+        self.drop_avatar = False
+        asyncio.ensure_future(self._profile_loaded())
+        profile = card(h2("Profile"),
+                       row(self.prof_pic, col(button("Choose picture", self.on_pick_avatar, "quiet"),
+                                              button("Remove picture", self.on_drop_avatar, "quiet")),
+                           align_items="center", margin_bottom=M),
+                       field("Name", self.prof_name), field("Bio", self.prof_bio),
+                       button("Save profile", self.on_save_profile, "primary"),
+                       hint("Shown on every page of your site. Pictures are stripped of location and camera "
+                            "details before they're saved."))
+        return col(profile,
             card(row(avatar(me["name"], big=True),
                      col(Text(me["name"] or "Unnamed", "c-h2", style=Pack(font_weight="bold", font_size=16)),
                          muted(f"Keys and tokens protected by {store}."), flex=1),
@@ -844,6 +1191,60 @@ class CoulombApp(toga.App):
             self.identities_card(),
             card(h2("Remove from this device"), self.remove_box),
         )
+
+    async def _profile_loaded(self):
+        prof = await self.run("Loading", "about", self.pid)
+        if prof is FAILED:
+            return
+        self.prof_bio.value = prof["bio"]
+        self._show_avatar(prof["avatar"])
+
+    def _show_avatar(self, oid):
+        self.prof_pic.clear()
+        if self.new_avatar is not None:
+            pic = theme.picture(self.new_avatar, "", avatar_size=56)
+            self.prof_pic.add(pic or avatar(self.prof_name.value, big=True))
+        elif oid and not self.drop_avatar:
+            asyncio.ensure_future(self.load_picture(self.prof_pic, oid, "", avatar_size=56))
+        else:
+            self.prof_pic.add(avatar(self.prof_name.value, big=True))
+
+    def on_pick_avatar(self, widget):  # not async: a browser's file input needs the click's gesture
+        def picked(files):
+            if files:
+                self.new_avatar, self.drop_avatar = files[0][1], False
+                self._show_avatar(None)
+        if WEB:
+            theme.pick_images(picked)
+        else:
+            async def native():
+                try:
+                    p = await self.main_window.dialog(toga.OpenFileDialog(
+                        "Profile picture", file_types=["png", "jpg", "jpeg", "gif", "webp"]))
+                except Exception as e:  # noqa: BLE001
+                    return self.set_status(f"Can't choose files here ({e}).", "err")
+                if p:
+                    from pathlib import Path
+
+                    picked([(Path(p).name, Path(p).read_bytes())])
+            asyncio.ensure_future(native())
+
+    def on_drop_avatar(self, widget):
+        self.new_avatar, self.drop_avatar = None, True
+        self._show_avatar(None)
+
+    async def on_save_profile(self, widget):
+        import base64
+
+        av = base64.b64encode(self.new_avatar).decode() if self.new_avatar is not None else None
+        prof = await self.run("Saving", "set_profile", self.pid, self.prof_name.value, self.prof_bio.value, av,
+                              self.drop_avatar)
+        if prof is not FAILED:
+            self.new_avatar, self.drop_avatar = None, False
+            await self.reload_overview()
+            self.publish_soon(reset=True)
+            self.go("you")
+            self.set_status("Saved. Your site updates with the next sync.", "ok")
 
     def identities_card(self):
         others = [i for i in self.ov.get("identities", []) if i["id"] != self.pid]

@@ -14,20 +14,28 @@ from .index import links_prefix
 from .repo import Repo
 from .sync import ALL, Selection, audit_source, lookup
 from .transport import HttpFetcher, make_target, round_fetcher
+from .vault import VaultError, cli_vault, write_atomic
 
 POST = "coulomb.microblog.post@1"
 
 
+def _new_vault(args):
+    """Seal a new device's keys under a passphrase, unless --plaintext."""
+    if args.plaintext:
+        print("warning: this device's keys are stored unencrypted (--plaintext)", file=sys.stderr)
+        return None
+    return cli_vault(args.dir, create=True, confirm=True)
+
+
 def _repo(args) -> Repo:
-    return Repo.open(args.dir)
+    return Repo.open(args.dir, vault=cli_vault(args.dir))
 
 
 def cmd_init(args):
-    repo, rec = Repo.new(args.dir, args.location, recovery=args.recovery, threshold=args.threshold, label=args.label)
+    repo, rec = Repo.new(args.dir, args.location, recovery=args.recovery, threshold=args.threshold, label=args.label,
+                         vault=_new_vault(args))
     for i, k in enumerate(rec):
-        p = Path(args.dir) / f"recovery-{i}.key"
-        p.write_bytes(k.seed)
-        os.chmod(p, 0o600)
+        write_atomic(Path(args.dir) / f"recovery-{i}.key", k.seed)  # 0600 from the start
     print(identity_text(repo.iid))
     print(f"wrote {len(rec)} recovery key(s) to {args.dir}/recovery-*.key: move them OFFLINE", file=sys.stderr)
 
@@ -186,7 +194,7 @@ def cmd_join(args):
     data = HttpFetcher().get(args.url + "coulomb/identity.cbor", mutable=True)
     if data is None:
         sys.exit("no identity at that location")
-    repo = Repo.join(args.dir, iid, decode(data), args.label)
+    repo = Repo.join(args.dir, iid, decode(data), args.label, vault=_new_vault(args))
     print("give this request to an admin device (coulomb device-grant):")
     print(b32(encode(repo.device_request(args.inbox or None))))
 
@@ -251,6 +259,41 @@ def cmd_retire(args):
         print(f"retired writer {b32(w)}")
 
 
+def cmd_seal(args):
+    """Seal a device's plaintext keys under a passphrase."""
+    if cli_vault(args.dir) is not None:
+        print("this device's keys are already sealed")
+        return
+    Repo.open(args.dir, vault=cli_vault(args.dir, create=True, confirm=True))  # seals on open
+    print("sealed: keys.sealed (the passphrase is asked for, or read from COULOMB_PASSPHRASE)")
+
+
+def cmd_devices(args):
+    for d in _repo(args).devices():
+        state = "this device" if d["this"] else ("revoked" if not d["active"] else
+                                                  "publisher" if d["publisher"] else "writer")
+        print(f"{b32(d['wid'])}  {d['label']}  ({state})")
+
+
+def cmd_revoke_device(args):
+    repo = _repo(args)
+    repo.pull(HttpFetcher())  # first what it published: its writer ends after that
+    repo.revoke_device(unb32(args.wid))
+    print("revoked; publish to make it stick", file=sys.stderr)
+
+
+def cmd_take_over(args):
+    """Recovery: a new controller generation with this device as controller."""
+    repo = _repo(args)
+    def seed(f):
+        raw = Path(f).read_bytes()
+        return raw if len(raw) == 32 else bytes.fromhex(raw.decode().strip())  # a key file, or the app's hex
+    signers = [repo.recovery_signer(seed(f)) for f in args.key_file]
+    repo.take_over(signers, repo.keys.get("label") or "device")
+    print("this device is now the controller; other devices are cut off after what they published. "
+          "Publish to make it stick.", file=sys.stderr)
+
+
 def cmd_trim_inbox(args):
     repo = _repo(args)
     print(f"deleted {repo.trim_inbox(make_target(args.out, s3=args.s3), HttpFetcher())} covered files from the inbox")
@@ -266,6 +309,7 @@ def main(argv=None):
     s.add_argument("--recovery", type=int, default=1)
     s.add_argument("--threshold", type=int, default=1)
     s.add_argument("--label", default="primary")
+    s.add_argument("--plaintext", action="store_true", help="don't encrypt the keys (development only)")
     s.set_defaults(fn=cmd_init)
 
     sub.add_parser("whoami").set_defaults(fn=cmd_whoami)
@@ -333,6 +377,7 @@ def main(argv=None):
     s.add_argument("url")
     s.add_argument("--label", default="device")
     s.add_argument("--inbox", action="append", help="URL this device uploads to (instead of the location)")
+    s.add_argument("--plaintext", action="store_true", help="don't encrypt the keys (development only)")
     s.set_defaults(fn=cmd_join)
 
     for name in ("device-grant", "writer-grant"):
@@ -374,8 +419,21 @@ def main(argv=None):
     s.add_argument("--s3")
     s.set_defaults(fn=cmd_trim_inbox)
 
+    s = sub.add_parser("seal", help="encrypt this device's keys under a passphrase")
+    s.set_defaults(fn=cmd_seal)
+    sub.add_parser("devices", help="this identity's devices").set_defaults(fn=cmd_devices)
+    s = sub.add_parser("revoke-device", help="(admin) revoke a lost device: its writer, publisher and admin keys")
+    s.add_argument("wid", help="the device's writer id (see `devices`)")
+    s.set_defaults(fn=cmd_revoke_device)
+    s = sub.add_parser("take-over", help="(recovery) make this device the controller with the recovery key(s)")
+    s.add_argument("key_file", nargs="+", help="recovery-*.key files (as many as the threshold)")
+    s.set_defaults(fn=cmd_take_over)
+
     args = p.parse_args(argv)
-    args.fn(args)
+    try:
+        args.fn(args)
+    except VaultError as e:
+        sys.exit(f"error: {e}")
 
 
 if __name__ == "__main__":

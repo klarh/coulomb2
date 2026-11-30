@@ -19,15 +19,26 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
-from coulomb.ids import ckey, entity_of_key, owner_of, parse_identity, prefix_range
+from coulomb.ids import (
+    ckey,
+    entity_of_key,
+    identity_text,
+    object_text,
+    owner_of,
+    parse_identity,
+    parse_object,
+    prefix_range,
+)
 from coulomb.index import Entity, links_prefix, time_prefix
 from coulomb.repo import Repo
-from coulomb.sync import ALL, Selection, follow as core_follow, subscriptions, unfollow as core_unfollow
+from coulomb.sync import ALL, Selection, subscriptions
+from coulomb.sync import follow as core_follow
+from coulomb.sync import unfollow as core_unfollow
 from coulomb.transport import Fetcher, HttpFetcher
 
-from . import schema
+from . import media, schema
 from .schema import FOLLOW, LIKE, POST, PROFILE, REPOST, first_oid, link_targets
-from .views import make_engine
+from .views import make_engine, post_path
 
 DAY_MS = 86_400_000
 NOTIFY_RELS = ("reply", "quote", "mention", "like", "repost", "follow")
@@ -66,12 +77,19 @@ class App:
         return mine[-1] if mine else None
 
     def set_profile(self, name: str | None = None, bio: str | None = None, avatar: bytes | None = None,
-                    avatar_mime: str = "image/png") -> bytes:
+                    avatar_mime: str | None = None, remove_avatar: bool = False) -> bytes:
         """Create or edit (in place: one stable profile entity) the profile.
-        Fields left as None keep their current values."""
+        Fields left as None keep their current values. The avatar is checked
+        and stripped of metadata like any upload (`media`); its type comes
+        from its bytes (`avatar_mime` is ignored)."""
         cur = self.profile_entity()
         old = cur.record if cur else {}
-        av = self.repo.put_blob(avatar) if avatar is not None else old.get("avatar")
+        if name is not None and not name.strip():
+            raise ValueError("a name can't be empty")
+        if avatar is not None:
+            av = self.repo.put_blob(media.clean(avatar)[0])
+        else:
+            av = None if remove_avatar else old.get("avatar")
         rec = schema.profile(name if name is not None else old.get("name", "anonymous"),
                              bio if bio is not None else old.get("bio"), av)
         if cur is None:
@@ -81,9 +99,17 @@ class App:
 
     def post(self, text: str, reply_to: bytes | None = None, quote: bytes | None = None,
              images: list[tuple[bytes, str, str]] = ()) -> bytes:
-        """Create a post. images: [(bytes, mime, alt)]. Replies inherit the
-        parent's thread root when we hold the parent; @c1i… mentions become
-        `mention` links."""
+        """Create a post. images: [(bytes, mime, alt)]: each is checked and
+        stripped of metadata (`media.clean`; the type comes from the bytes,
+        the given mime is ignored) and stored as a blob of this identity, so
+        it's published with everything else. Replies inherit the parent's
+        thread root when we hold the parent; @c1i… mentions become `mention`
+        links."""
+        if len(images) > media.IMAGES_PER_POST:
+            raise media.MediaError(f"at most {media.IMAGES_PER_POST} images per post")
+        cleaned = [(*media.clean(data), media.check_alt(alt)) for data, _mime, alt in images]
+        if not text.strip() and not cleaned and quote is None:
+            raise ValueError("empty post")
         root = None
         if reply_to is not None:
             parent = self.store.entity(reply_to)
@@ -94,7 +120,7 @@ class App:
                 mentions.append(parse_identity(m))
             except ValueError:
                 pass
-        embeds = [{"id": self.repo.put_blob(data), "mime": mime, "alt": alt} for data, mime, alt in images]
+        embeds = [{"id": self.repo.put_blob(data), "mime": mime, "alt": alt} for data, mime, alt in cleaned]
         return self.repo.create(schema.post(text, reply_to, root, quote, mentions, embeds))
 
     def _toggle(self, rel: str, type_: str, target: bytes, on: bool) -> bytes | None:
@@ -164,6 +190,14 @@ class App:
         sels += [Selection("links", links_prefix(rel, self.me)) for rel in NOTIFY_RELS]
         return sels
 
+    def own_selections(self, days: int = 90) -> list[Selection]:
+        """What a device starting from a checkpoint (shallow) reads of its own
+        identity, so its views of the site aren't empty: the last `days` of
+        posts and reposts, and the profile. Older pages show what it holds."""
+        since = max(0, (self.repo.clock() - days * DAY_MS) // DAY_MS * DAY_MS)
+        sels = [Selection("time", time_prefix(t), ckey(t, since)) for t in (POST, REPOST)]
+        return sels + [Selection("time", time_prefix(PROFILE))]
+
     def sync(self, fetcher: Fetcher | None = None) -> dict:
         """Bring subscriptions in line with my follow records (they may come from
         another of my devices), slide time windows, and sync every source."""
@@ -224,6 +258,101 @@ class App:
                    for k, _ in self.store.range("links", *prefix_range(links_prefix("reply", eid)))]
         replies = sorted((r for r in replies if r is not None and r.live), key=lambda r: (r.created, r.id))
         return list(reversed(chain)), e, replies
+
+    # --- the site's views, as data (for an app) -----------------------------------------
+    #
+    # The same derived rules the static pages are rendered from (card-data,
+    # counts, list, thread, home, tags), resolved into plain data: text ids,
+    # nested cards inline, and what only the reader knows (whether they liked
+    # or reposted a post). Routes are JSON lists:
+    #   ["home"]                       home timeline (private, never published)
+    #   ["feed"], ["feed", start]      index.html, page/<name>.html
+    #   ["post", id]                   post/<id>.html
+    #   ["tags"], ["tag", t(, start)]  tags.html, tag/<slug>(/<name>).html
+    # (start: a page start as hex, from a view's "newer"/"older")
+
+    def view(self, route: list, n: int = 50) -> dict:
+        eng = self.engine
+        eng.refresh()
+        prof = eng.get("microblog.profile@1", self.me)
+        out = {"route": route, "title": prof["name"], "heading": None, "profile": self._profile_view(),
+               "cards": [], "focus": None, "ancestors": [], "replies": [], "tags": [], "newer": None, "older": None}
+        kind = route[0] if route else "home"
+        if kind == "home":
+            out.update(title="Home", cards=[self.card(e) for e in eng.get("microblog.home@1", n)])
+        elif kind in ("feed", "tag"):
+            spec = ["feed"] if kind == "feed" else ["tag", str(route[1])]
+            at = 1 if kind == "feed" else 2
+            start = bytes.fromhex(route[at]) if len(route) > at else eng.get("microblog.list-start@1", spec)
+            page = eng.get("microblog.list@1", [spec, start]) if start is not None else None
+            if kind == "tag":
+                out.update(title=f"#{spec[1]}", heading=f"#{spec[1]}")
+            if page is not None:
+                base = [kind] if kind == "feed" else ["tag", spec[1]]
+                out.update(cards=[self.card(e) for e in page["items"]],
+                           newer=base + [page["newer"].hex()] if page["newer"] is not None else None,
+                           older=base + [page["older"].hex()] if page["older"] is not None else None)
+        elif kind == "post":
+            eid = parse_object(route[1])
+            t = eng.get("microblog.thread@1", eid)
+            out.update(title="Post", focus=self.card(eid), ancestors=[self.card(e) for e in t["ancestors"]],
+                       replies=[self.card(e) for e in t["replies"]])
+        elif kind == "tags":
+            out.update(title="Tags", heading="Tags", tags=[[t, c] for t, c in eng.get("microblog.tags@1").items()])
+        else:
+            raise ValueError(f"unknown view {kind!r}")
+        return out
+
+    def _profile_view(self) -> dict:
+        self.engine.refresh()
+        p = self.engine.get("microblog.profile@1", self.me)
+        e = self.profile_entity()
+        av = e.record.get("avatar") if e and e.record else None
+        return {"name": p["name"], "bio": p["bio"] or "", "identity": identity_text(self.me),
+                "avatar": object_text(av) if isinstance(av, bytes) else None}
+
+    def card(self, eid: bytes, nested: bool = False) -> dict:
+        """One card's data for an app (see `view`)."""
+        eng = self.engine
+        d = eng.get("microblog.card-data@1", eid)
+        out = {"id": object_text(eid), "owner": identity_text(d["owner"]), "state": d["state"],
+               "mine": d["owner"] == self.me, "url": self._url(eid)}
+        if d["state"] != "ok":
+            return out
+        out.update(kind=d["kind"], name=d["name"], created=d["created"] or 0,
+                   avatar=object_text(self._avatar_id(d["owner"])) if self._avatar_id(d["owner"]) else None)
+        if d["kind"] == "repost":
+            out["target"] = self.card(d["target"], nested) if d["target"] else None
+            return out
+        out.update(edited=d["edited"], text=d["text"], tags=d["tags"], reply_name=d["reply_name"],
+                   reply_to=object_text(d["reply_to"]) if d["reply_to"] else None,
+                   embeds=[{"id": object_text(m["id"]), "alt": m["alt"], "mime": m["mime"],
+                            "held": self.store.get_object(m["id"]) is not None} for m in d["embeds"]],
+                   quote=self.card(d["quote"], True) if d["quote"] and not nested else None)
+        if not nested:
+            out["counts"] = eng.get("microblog.counts@1", eid)
+            out["liked"] = bool(self._mine("links", links_prefix("like", eid), LIKE))
+            out["reposted"] = bool(self._mine("links", links_prefix("repost", eid), REPOST))
+        return out
+
+    def _avatar_id(self, owner: bytes) -> bytes | None:
+        """An avatar blob we hold (ours, or a followed account's, synced)."""
+        rows = self.store.range("time", *prefix_range(time_prefix(PROFILE)), owner=owner)
+        for k, _ in reversed(rows):
+            e = self.store.entity(entity_of_key(k))
+            if e and e.live and e.record:
+                av = e.record.get("avatar")
+                return av if isinstance(av, bytes) and self.store.get_object(av) is not None else None
+        return None
+
+    def _url(self, eid: bytes) -> str | None:
+        """The post's public address (at its owner's site)."""
+        base = self.engine.get("microblog.location@1", owner_of(eid))
+        return base + post_path(eid) if base else None
+
+    def blob(self, oid: bytes) -> bytes | None:
+        """An image we hold (ours, or one synced from a followed account)."""
+        return self.store.get_object(oid)
 
     def name(self, owner: bytes) -> str:
         return self.engine.get("microblog.profile@1", owner)["name"]

@@ -13,6 +13,7 @@ on :8791 (API at /api, the published branch at /site/).
 """
 
 import json
+import re
 import subprocess
 import sys
 import time
@@ -51,6 +52,17 @@ def site(path):
         return urllib.request.urlopen(f"{FAKE}/site/{path}").read().decode()
     except Exception:  # noqa: BLE001 -- missing page
         return ""
+
+
+def tiny_png():
+    import struct
+    import zlib
+
+    def chunk(kind, data):
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", 8, 8, 8, 2, 0, 0, 0))
+            + chunk(b"tEXt", b"Location\0my house") + chunk(b"IDAT", zlib.compress(b"\x00" + b"\xff\x00\x00" * 8) * 1)
+            + chunk(b"IEND", b""))
 
 
 def main():
@@ -143,6 +155,47 @@ def main():
             page.get_by_text("hello from the browser #wasm").wait_for(timeout=120_000)
             print("after reload: locked, wrong passphrase refused, unlocked; timeline restored from IndexedDB")
 
+            # a name that's markup is shown literally everywhere, buttons included ("replying to <name>")
+            evil = '<img src=x onerror="window.__pwned=2">'
+            page.get_by_text("You", exact=True).first.click()
+            page.get_by_text("Save profile").wait_for(timeout=30_000)
+            page.locator("wa-input input").first.fill(evil)
+            page.get_by_text("Save profile").click()
+            page.get_by_text("Saved. Your site updates", exact=False).wait_for(timeout=30_000)
+            page.get_by_text("Home", exact=True).first.click()
+            page.get_by_text("Timeline").wait_for(timeout=30_000)
+
+            # a post with an image: picked in the browser, stripped, stored as our own blob, published
+            with page.expect_file_chooser() as fc:
+                page.get_by_text("Add images", exact=True).click()
+            fc.value.set_files(files=[{"name": "dot.png", "mimeType": "image/png", "buffer": tiny_png()}])
+            page.locator(".c-pic img").first.wait_for(timeout=30_000)  # the preview
+            page.locator("wa-input input").last.fill("a red dot")  # the image's alt text
+            page.locator("wa-textarea textarea").first.fill("with a picture")
+            page.get_by_text("Post", exact=True).click()
+            page.locator('img[alt="a red dot"]').first.wait_for(timeout=30_000)
+            until(lambda: "with a picture" in site("index.html"), "image post published")
+            post_page = next(p for p in json.load(urllib.request.urlopen(f"{FAKE}/files"))
+                             if p.startswith("post/") and "with a picture" in site(p))
+            blob = re.search(r'src="\.\./(coulomb/o/[^"]+)"', site(post_page)).group(1)
+            raw = urllib.request.urlopen(f"{FAKE}/site/{blob}").read()
+            assert raw.startswith(b"\x89PNG") and b"my house" not in raw
+            print("image post: shown in the app, published as", blob[:20] + "…", "without its text chunk")
+
+            # like, then reply on the post's page (the app's view of post/<id>.html)
+            page.locator("wa-button", has_text="Like").first.click()
+            page.locator("wa-button", has_text="Liked 1").first.wait_for(timeout=30_000)
+            page.locator("wa-button", has_text="Reply").first.click()
+            page.get_by_text("← Back").wait_for(timeout=30_000)
+            page.locator("wa-textarea textarea").first.fill("replying in the browser")
+            page.locator('wa-button[variant="brand"]', has_text="Reply").click()  # the reply box's button
+            page.get_by_text("Replies (1)").wait_for(timeout=30_000)
+            until(lambda: "replying in the browser" in site(post_page), "reply on the post's page")
+            page.locator("wa-button", has_text=evil).first.wait_for(timeout=30_000)  # "replying to <name>"
+            assert page.evaluate("() => window.__pwned") is None
+            print("liked, and replied on the post's page; published; a markup name stays text")
+            page.get_by_text("← Back").click()
+
             # a folder on this computer: the picker is stubbed with a folder in the origin-private file
             # system (a real directory handle: stored in IndexedDB, written from the worker)
             page.evaluate("""async () => {
@@ -168,7 +221,7 @@ def main():
                           return await (await (await d.getFileHandle(name)).getFile()).text(); }
                     catch (e) { return null; } }""", path)
 
-            until(lambda: "hello from the browser" in (opfs("index.html") or ""), "site copied into the folder",
+            until(lambda: "replying in the browser" in (opfs("index.html") or ""), "site copied into the folder",
                   lambda: (page.locator("body").inner_text()[-600:], "\n".join(logs[-10:])[-2000:]))
             mark = json.loads(opfs(".coulomb-site.json"))
             backed_up = page.evaluate("""async () => { const d = await (await (await navigator.storage

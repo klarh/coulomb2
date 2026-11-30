@@ -72,12 +72,16 @@ def make_admin_cert(iid, gen, key, label, at, controller: SigningKey):
     return controller.sign_struct("admin", body)
 
 
-def make_writer_grant(key, label, at, end=None, inbox=None, scope=None):
+def make_writer_grant(key, label, at, end=None, inbox=None, scope=None, device=None):
     """inbox: locations this writer uploads its commits/objects to (builders
     pull from there; default: the identity's locations). scope: restricts
     which records the writer may introduce: {"types": [type or "prefix*"],
-    "delete": bool}; ops outside it have no effect (Store.advance)."""
+    "delete": bool}; ops outside it have no effect (Store.advance).
+    device: the same device's publisher/admin key, so revoking the device
+    revokes all of its keys at once."""
     g = {"key": key, "label": label, "at": at, "end": end}
+    if device is not None:
+        g["device"] = device
     if inbox:
         g["inbox"] = list(inbox)
     if scope is not None:
@@ -250,7 +254,10 @@ def verify_identity(env, expected_id: bytes, last_seen=None) -> VerifiedAuthorit
             end is None or end == "none" or (isinstance(end, list) and len(end) == 2 and end[0] >= 1),
             "bad writer end",
         )
-        _require(set(grant) <= {"key", "label", "at", "end", "inbox", "scope"}, "unknown writer grant field")
+        _require(set(grant) <= {"key", "label", "at", "end", "inbox", "scope", "device"},
+                 "unknown writer grant field")
+        if "device" in grant:
+            check_pubkey(grant["device"])
         if "inbox" in grant:
             _require(isinstance(grant["inbox"], list) and grant["inbox"], "bad writer inbox")
             for u in grant["inbox"]:

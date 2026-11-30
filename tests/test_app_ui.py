@@ -48,12 +48,12 @@ def test_app_flow(tmp_path, monkeypatch):
     app.go("home")
     run(app._home_loaded())
     assert app.sync_pill.text == "Published"
-    assert "No posts yet" in " ".join(texts(app.timeline_box))
+    assert "No posts yet" in " ".join(texts(app.page_box))
     app.compose.value = "hello from the app <b>not bold</b>"
     run(app.on_post(toga.Button("x")))
     assert app.status.text == "" and app.compose.value == ""
     assert app.sync_pill.text == "Publishing…"
-    assert "hello from the app <b>not bold</b>" in texts(app.timeline_box)  # before it's published
+    assert "hello from the app <b>not bold</b>" in texts(app.page_box)  # before it's published
     run(app.flush_now())
     assert "hello from the app" in gh.files()["index.html"].decode() and app.sync_pill.text == "Published"
 
@@ -61,9 +61,10 @@ def test_app_flow(tmp_path, monkeypatch):
     run(app.on_post(toga.Button("x")))  # ignored
 
     # every view renders
-    for view in ("people", "devices", "publish", "you"):
+    for view in ("site", "people", "devices", "publish", "you"):
         app.go(view)
         assert app.screen == view
+        settle(run)
     app.go("people")
     run(app._people_loaded())
     assert "Nobody yet." in texts(app.following_box)
@@ -107,7 +108,7 @@ def test_app_flow(tmp_path, monkeypatch):
     run(app._switch(alice)(None))
     assert app.pid == alice and app.screen == "home"
     run(app.refresh_timeline())
-    assert "hello from the app <b>not bold</b>" in texts(app.timeline_box)
+    assert "hello from the app <b>not bold</b>" in texts(app.page_box)
 
     # remove Bob: a second step confirms
     run(app._switch(bob)(None))
@@ -144,3 +145,126 @@ def test_app_flow(tmp_path, monkeypatch):
     disk = b"".join(p.read_bytes() for p in (tmp_path / "dev").rglob("*") if p.is_file())
     assert b"t0ken" not in disk
     assert run(app.call("security")) == {"store": "file", "secure": False}
+
+
+def make_app(tmp_path, monkeypatch):
+    from coulomb_app import app as appmod
+    from coulomb_app.controller import Client
+    from tests.fake_github import FakeGitHub
+
+    monkeypatch.setenv("TOGA_BACKEND", "toga_dummy")
+    monkeypatch.setenv("COULOMB_APP_DIR", str(tmp_path / "dev"))
+    gh = FakeGitHub()
+    real = Client.__init__
+    monkeypatch.setattr(Client, "__init__", lambda self, base: real(self, base, None, gh))
+    app = appmod.main()
+    run = app.loop.run_until_complete
+    run(app.show_current())
+    app.name_in.value = "Alice"
+    app.loc_in.value = "https://alice.github.io/site/"
+    app.repo_in.value = gh.repo
+    app.token_in.value = "t0ken"
+    run(app.on_setup(None))
+    run(app.flush_now())
+    return app, run, gh
+
+
+def settle(run):
+    """Let the UI's background tasks (loads, pictures) finish; the flusher runs forever."""
+    import asyncio
+
+    loop = run.__self__
+    for _ in range(100):
+        pending = [t for t in asyncio.all_tasks(loop) if not t.done() and "_flusher" not in repr(t.get_coro())]
+        if not pending:
+            return
+        run(asyncio.wait(pending, timeout=2))
+
+
+def press(run, widget, label):
+    """Press the first button under `widget` whose text starts with `label`."""
+    def find(w):
+        if isinstance(w, toga.Button) and w.text.startswith(label):
+            return w
+        for c in getattr(w, "children", ()):
+            if (b := find(c)) is not None:
+                return b
+        return None
+    b = find(widget)
+    assert b is not None, (label, texts(widget))
+    b.on_press()  # the wrapped handler passes the widget itself
+    settle(run)
+
+
+def test_social_views(tmp_path, monkeypatch):
+    """The app's views are the site's: post with an image, like, reply on
+    the post's page, quote, tags, your site, delete, profile, devices."""
+    from tests.test_media import png
+
+    app, run, gh = make_app(tmp_path, monkeypatch)
+    app.go("home")
+    run(app._home_loaded())
+    app._add_images([("p.png", png([(b"tEXt", b"where\0home")])), ("x.svg", b"<svg/>")])
+    assert "x.svg: only PNG" in app.status.text and len(app.compose_ctx["images"]) == 1
+    app.compose_ctx["images"][0]["alt"].value = "a red dot"
+    app.compose.value = "first #hello"
+    run(app.on_post(toga.Button("x")))
+    settle(run)
+    assert "first #hello" in texts(app.page_box) and "a red dot" in texts(app.page_box)
+    first = app.page["cards"][0]
+    assert first["embeds"][0]["held"] and first["embeds"][0]["id"] in app.blobs  # fetched and shown
+
+    press(run, app.page_box, "Like")
+    assert app.page["cards"][0]["liked"] and app.page["cards"][0]["counts"]["like"] == 1
+    press(run, app.page_box, "Reply")  # the post's page, with a reply box
+    assert app.route == ["post", first["id"]]
+    app.compose.value = "a reply"
+    run(app.on_post(toga.Button("x")))
+    assert [r["text"] for r in app.page["replies"]] == ["a reply"] and "Replies (1)" in texts(app.page_box)
+    app.go_back()
+    settle(run)
+    assert app.route == ["home"]
+
+    app.quote_post(next(c for c in app.page["cards"] if c["id"] == first["id"]))
+    assert "Quoting" in texts(app.root)
+    app.compose.value = "look at this"
+    run(app.on_post(toga.Button("x")))
+    q = app.page["cards"][0]
+    assert q["text"] == "look at this" and q["quote"]["id"] == first["id"] and app.pending_quote is None
+
+    # your site: index.html's data, its tags, a tag page
+    app.go("site")
+    settle(run)
+    assert app.route == ["feed"] and "Alice" in texts(app.page_box)
+    press(run, app.page_box, "Tags")
+    assert app.route == ["tags"]
+    press(run, app.page_box, "#hello")
+    assert app.route == ["tag", "hello"] and [c["id"] for c in app.page["cards"]] == [first["id"]]
+    run(app.flush_now())
+    site = gh.files()
+    assert "a reply" in site[f"post/{first['id']}.html"].decode() and "tag/hello.html" in site
+
+    # delete (a second step confirms)
+    app.go("home")
+    settle(run)
+    reply_card = next(c for c in app.page["cards"] if c.get("text") == "a reply")
+    acts = app.card_actions(reply_card)
+    app._delete_confirm(acts, reply_card)
+    press(run, acts, "Delete")
+    assert all(c.get("text") != "a reply" for c in app.page["cards"])
+
+    # profile
+    app.go("you")
+    settle(run)
+    app.prof_name.value = "Alice B."
+    app.prof_bio.value = "sailing"
+    app.new_avatar = png()
+    run(app.on_save_profile(None))
+    assert app.status.text.startswith("Saved") and app.identity()["name"] == "Alice B."
+    run(app.flush_now())
+    assert "Alice B." in gh.files()["index.html"].decode()
+
+    # devices: this one, an admin, nothing to revoke
+    app.go("devices")
+    run(app._devices_loaded())
+    assert any("this device" in t for t in texts(app.device_box))

@@ -48,7 +48,7 @@ from coulomb.index import links_prefix, time_prefix
 from coulomb.pages import mark_level, page_name
 from coulomb.store import Store
 
-from .schema import FOLLOW, POST, PROFILE, REPOST, first_oid
+from .schema import FOLLOW, POST, PROFILE, REPOST, first_oid, link_targets
 from .text import esc, identicon, render_text
 
 PAGE_TARGET = 16  # power of two: pages are runs between keys with mark_level >= log2(target)
@@ -202,50 +202,73 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
 
     # --- cards --------------------------------------------------------------------------
 
+    @eng.rule("microblog.card-data@1")
+    def card_data(ctx: Ctx, eid: bytes):
+        """What a post (or repost) card shows, independent of where it's shown:
+        the static pages render it as HTML (`card@1`), the app natively.
+        {"state": "ok" | "deleted" | "missing", "id", "owner", "kind": "post" |
+        "repost", "name", "avatar", "created", "edited", "text", "tags",
+        "embeds", "reply_to", "reply_name", "quote", "target" (a repost's post)}."""
+        e = ctx.entity(eid)
+        base = {"id": eid, "owner": owner_of(eid)}
+        if e is None or not e.live or e.record is None:
+            return {**base, "state": "deleted" if e is not None and not e.live else "missing"}
+        prof = ctx.get("microblog.profile@1", e.owner)
+        out = {**base, "state": "ok", "name": prof["name"], "avatar": prof["avatar"], "created": e.created}
+        if e.record.get("type") == REPOST:
+            return {**out, "kind": "repost", "target": first_oid(e.record, "repost")}
+        parent = first_oid(e.record, "reply")
+        text = e.record.get("text", "")
+        embeds = [{"id": emb["id"], "alt": str(emb.get("alt") or ""), "mime": str(emb.get("mime") or "")}
+                  for emb in e.record.get("embeds") or [] if isinstance(emb, dict) and isinstance(emb.get("id"), bytes)]
+        return {**out, "kind": "post", "edited": e.entry.get("m") != e.entry.get("c"),
+                "text": text if isinstance(text, str) else "",
+                "tags": [t for t in link_targets(e.record, "tag") if isinstance(t, str)],
+                "embeds": embeds, "reply_to": parent,
+                "reply_name": ctx.get("microblog.profile@1", owner_of(parent))["name"] if parent else None,
+                "quote": first_oid(e.record, "quote")}
+
+    @eng.rule("microblog.counts@1")
+    def counts(ctx: Ctx, eid: bytes):
+        """{"reply", "repost", "like"}: replies count entities; reposts and
+        likes count distinct accounts."""
+        return {r: len({entity_of_key(k) if r == "reply" else owner_of(entity_of_key(k))
+                        for k, _ in ctx.range("links", *prefix_range(links_prefix(r, eid)))})
+                for r in ("reply", "repost", "like")}
+
     @eng.rule("microblog.card@1")
     def card(ctx: Ctx, key):
         """One post (or repost) as HTML. key = [entity, depth, nested]."""
         eid, depth, nested = key
-        e = ctx.entity(eid)
-        if e is None or not e.live or e.record is None:
-            what = "deleted" if e is not None and not e.live else "not available here"
+        d = ctx.get("microblog.card-data@1", eid)
+        if d["state"] != "ok":
+            what = "deleted" if d["state"] == "deleted" else "not available here"
             href = post_href(ctx, eid, depth)
-            link = f' · <a href="{esc(href)}">view at source</a>' if href and e is None else ""
+            link = f' · <a href="{esc(href)}">view at source</a>' if href and d["state"] == "missing" else ""
             return f'<article class="card gone">Post {what}{link}</article>'
-        if e.record.get("type") == REPOST:
-            target = first_oid(e.record, "repost")
-            who = esc(ctx.get("microblog.profile@1", e.owner)["name"])
-            inner = ctx.get("microblog.card@1", [target, depth, nested]) if target else ""
-            return f'<div class=repost><div class=repost-note>↻ {who} reposted</div>{inner}</div>'
+        if d["kind"] == "repost":
+            inner = ctx.get("microblog.card@1", [d["target"], depth, nested]) if d["target"] else ""
+            return f'<div class=repost><div class=repost-note>↻ {esc(d["name"])} reposted</div>{inner}</div>'
         rel = _rel(depth)
-        prof = ctx.get("microblog.profile@1", e.owner)
-        href = post_href(ctx, eid, depth)
-        stamp = _a(href, when(e.created))
-        edited = " · edited" if e.entry.get("m") != e.entry.get("c") else ""
-        parts = [f'<div class=meta><b>{esc(prof["name"])}</b> · {stamp}{edited}</div>']
-        parent = first_oid(e.record, "reply")
-        if parent is not None:
-            pname = esc(ctx.get("microblog.profile@1", owner_of(parent))["name"])
-            phref = post_href(ctx, parent, depth)
-            parts.append(f"<div class=meta>replying to {_a(phref, pname)}</div>")
-        tag_href = (lambda t: f"{rel}tag/{tag_slug(t)}.html") if e.owner == me else None
-        parts.append(f'<div class=text>{render_text(e.record.get("text", ""), tag_href)}</div>')
-        for emb in e.record.get("embeds") or []:
-            if isinstance(emb, dict) and isinstance(emb.get("id"), bytes) and e.owner == me:
-                alt = esc(emb.get("alt") or "")
-                parts.append(f'<img class=embed src="{rel}{esc(layout.obj(emb["id"]))}" alt="{alt}">')
-        quoted = first_oid(e.record, "quote")
-        if quoted is not None and not nested:
-            parts.append(f'<div class=quote>{ctx.get("microblog.card@1", [quoted, depth, True])}</div>')
+        mine = d["owner"] == me
+        stamp = _a(post_href(ctx, eid, depth), when(d["created"]))
+        parts = [f'<div class=meta><b>{esc(d["name"])}</b> · {stamp}{" · edited" if d["edited"] else ""}</div>']
+        if d["reply_to"] is not None:
+            phref = post_href(ctx, d["reply_to"], depth)
+            parts.append(f'<div class=meta>replying to {_a(phref, esc(d["reply_name"]))}</div>')
+        tag_href = (lambda t: f"{rel}tag/{tag_slug(t)}.html") if mine else None
+        parts.append(f'<div class=text>{render_text(d["text"], tag_href)}</div>')
+        if mine:  # only the owner's blobs are published with this site
+            for emb in d["embeds"]:
+                parts.append(f'<img class=embed src="{rel}{esc(layout.obj(emb["id"]))}" alt="{esc(emb["alt"])}">')
+        if d["quote"] is not None and not nested:
+            parts.append(f'<div class=quote>{ctx.get("microblog.card@1", [d["quote"], depth, True])}</div>')
         if not nested:
-            # replies count entities; reposts and likes count distinct accounts
-            n = {r: len({entity_of_key(k) if r == "reply" else owner_of(entity_of_key(k))
-                         for k, _ in ctx.range("links", *prefix_range(links_prefix(r, eid)))})
-                 for r in ("reply", "repost", "like")}
+            n = ctx.get("microblog.counts@1", eid)
             spans = "".join(f"<span>{_count(n[r], word)}</span>"
                             for r, word in (("reply", "repl"), ("repost", "repost"), ("like", "like")))
             parts.append(f"<div class=counts>{spans}</div>")
-        return f'<article class=card>{avatar_html(ctx, e.owner, depth)}<div class=body>{"".join(parts)}</div></article>'
+        return f'<article class=card>{avatar_html(ctx, d["owner"], depth)}<div class=body>{"".join(parts)}</div></article>'
 
     # --- page chrome --------------------------------------------------------------------
 
@@ -323,13 +346,33 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
         older = prev if prev is not None else (b"" if _nonempty(ctx, spec, b"", lo) else None)
         return [lo, hi, older, hi]
 
-    def list_body(ctx: Ctx, spec, start: bytes, depth: int) -> str:
+    @eng.rule("microblog.list@1")
+    def list_data(ctx: Ctx, key):
+        """One page of a list: {"items": entity ids, newest first, "newer",
+        "older": neighbouring page starts or None}; None if no such page."""
+        spec, start = key
         b = ctx.get("microblog.bounds@1", [spec, start])
         if b is None:
-            return "<p class=gone>Nothing here yet.</p>"
+            return None
         lo, hi, older, newer = b
-        rows = reversed(_list_range(ctx, spec, me, lo, hi))
-        items = [ctx.get("microblog.card@1", [eid, depth, False]) for _, eid in rows]
+        return {"items": [eid for _, eid in reversed(_list_range(ctx, spec, me, lo, hi))],
+                "newer": newer, "older": older}
+
+    @eng.rule("microblog.list-start@1")
+    def list_start(ctx: Ctx, spec):
+        """Start of the newest page of a list (what index.html and
+        tag/<slug>.html show), or None if the list is empty."""
+        newest = _seek(ctx, spec, b"", None, True)  # the last boundary, if any
+        if newest is None and not _nonempty(ctx, spec, b"", None):
+            return None
+        return newest or b""
+
+    def list_body(ctx: Ctx, spec, start: bytes, depth: int) -> str:
+        d = ctx.get("microblog.list@1", [spec, start])
+        if d is None:
+            return "<p class=gone>Nothing here yet.</p>"
+        newer, older = d["newer"], d["older"]
+        items = [ctx.get("microblog.card@1", [eid, depth, False]) for eid in d["items"]]
         rel = _rel(depth)
         newer_a = _a(rel + _list_path(spec, page_name(newer)), "← newer") if newer is not None else ""
         older_a = _a(rel + _list_path(spec, page_name(older)), "older →") if older is not None else ""
@@ -354,15 +397,17 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
     def list_head(ctx: Ctx, spec):
         """Newest page of a list at a fixed path (index.html, tag/<slug>.html)."""
         depth = 1 if spec[0] == "tag" else 0
-        newest = _seek(ctx, spec, b"", None, True)  # the last boundary, if any
-        if newest is None and not _nonempty(ctx, spec, b"", None):
+        start = ctx.get("microblog.list-start@1", spec)
+        if start is None:
             return list_chrome(ctx, spec, "<p class=gone>No posts yet.</p>", depth)
-        return list_chrome(ctx, spec, list_body(ctx, spec, newest or b"", depth), depth)
+        return list_chrome(ctx, spec, list_body(ctx, spec, start, depth), depth)
 
     # --- post pages ---------------------------------------------------------------------
 
-    @eng.rule("microblog.post@1")
-    def post_page(ctx: Ctx, eid: bytes):
+    @eng.rule("microblog.thread@1")
+    def thread(ctx: Ctx, eid: bytes):
+        """{"ancestors": ids oldest first (up to THREAD_DEPTH), "replies":
+        direct replies oldest first} around a post."""
         e = ctx.entity(eid)
         chain, cur = [], e
         while cur is not None and cur.record and len(chain) < THREAD_DEPTH:
@@ -371,12 +416,18 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
                 break
             chain.append(parent)
             cur = ctx.entity(parent)
-        anc = "".join(ctx.get("microblog.card@1", [p, 1, False]) for p in reversed(chain))
         replies = sorted(
             (ctx.entity(entity_of_key(k)) for k, _ in ctx.range("links", *prefix_range(links_prefix("reply", eid)))),
             key=lambda r: (r.created or 0, r.id) if r else (0, b""),
         )
-        rs = "".join(ctx.get("microblog.card@1", [r.id, 1, False]) for r in replies if r is not None)
+        return {"ancestors": list(reversed(chain)), "replies": [r.id for r in replies if r is not None]}
+
+    @eng.rule("microblog.post@1")
+    def post_page(ctx: Ctx, eid: bytes):
+        e = ctx.entity(eid)
+        t = ctx.get("microblog.thread@1", eid)
+        anc = "".join(ctx.get("microblog.card@1", [p, 1, False]) for p in t["ancestors"])
+        rs = "".join(ctx.get("microblog.card@1", [r, 1, False]) for r in t["replies"])
         title = ctx.get("microblog.profile@1", me)["name"]
         if e is not None and e.live and e.record:
             title += ": " + str(e.record.get("text", ""))[:60]
@@ -642,15 +693,20 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
 
     # --- private, local-only views (never published) ------------------------------------
 
-    @eng.rule("microblog.timeline@1")
-    def timeline(ctx: Ctx, n: int):
-        """Home timeline: newest posts and reposts from me and everyone synced."""
+    @eng.rule("microblog.home@1")
+    def home(ctx: Ctx, n: int):
+        """Home timeline: the newest n posts and reposts from me and everyone
+        synced (entity ids, newest first)."""
         items = []
         for t in (POST, REPOST):
             items += [(k[len(time_prefix(t)):], entity_of_key(k))  # (created, owner, digest)
                       for k, _ in ctx.range("time", *prefix_range(time_prefix(t)), reverse=True, limit=n)]
         items.sort(reverse=True)
-        cards = "".join(ctx.get("microblog.card@1", [eid, 0, False]) for _, eid in items[:n])
+        return [eid for _, eid in items[:n]]
+
+    @eng.rule("microblog.timeline@1")
+    def timeline(ctx: Ctx, n: int):
+        cards = "".join(ctx.get("microblog.card@1", [eid, 0, False]) for eid in ctx.get("microblog.home@1", n))
         return page(ctx, "Home", f"<div class=page><h2>Home</h2>{cards}</div>", 0)
 
     return eng

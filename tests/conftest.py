@@ -4,6 +4,11 @@ import pytest
 
 # tests never touch the real OS keyring: the app's master key goes to a file
 os.environ["COULOMB_MASTER"] = "file"
+# the command line seals device keys under a passphrase (cheap key derivation in tests)
+os.environ["COULOMB_PASSPHRASE"] = "test passphrase"
+import coulomb.vault
+
+coulomb.vault.KDF_ITERATIONS = 1000
 
 from coulomb.repo import Repo
 from coulomb.transport import DirFetcher, DirTarget

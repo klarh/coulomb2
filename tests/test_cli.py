@@ -41,3 +41,33 @@ def test_two_devices_publish_with_the_cli(tmp_path, capsys):
     site_text = home + "".join(p.read_text() for p in (site / "page").glob("*.html"))
     assert "laptop again" in home, home
     assert "from the phone" in site_text and "first" in site_text
+
+
+def test_cli_keys_are_sealed(tmp_path, capsys, monkeypatch):
+    """`init` seals the device's keys under a passphrase (COULOMB_PASSPHRASE
+    here); a wrong one is refused; `--plaintext` then `seal`; `devices`;
+    `take-over` with the recovery key file."""
+    import pytest
+
+    loc = f"file://{tmp_path / 'site'}/"
+    a = str(tmp_path / "a")
+    run(mcli.main, capsys, "-C", a, "init", "--name", "Alice", "--location", loc)
+    assert (tmp_path / "a" / "keys.sealed").exists() and not (tmp_path / "a" / "keys.cbor").exists()
+    assert (tmp_path / "a" / "recovery-0.key").stat().st_mode & 0o077 == 0
+    monkeypatch.setenv("COULOMB_PASSPHRASE", "not the passphrase")
+    with pytest.raises(SystemExit, match="wrong key"):
+        run(mcli.main, capsys, "-C", a, "post", "hello")
+    monkeypatch.setenv("COULOMB_PASSPHRASE", "test passphrase")
+    run(mcli.main, capsys, "-C", a, "post", "hello")
+    out = run(ccli.main, capsys, "-C", a, "devices").out
+    assert "(this device)" in out
+    run(ccli.main, capsys, "-C", a, "take-over", str(tmp_path / "a" / "recovery-0.key"))
+    out = run(ccli.main, capsys, "-C", a, "devices").out
+    assert out.count("(this device)") == 1 and "(revoked)" in out  # the old writer ended; a new one here
+
+    b = str(tmp_path / "b")
+    err = run(ccli.main, capsys, "-C", b, "init", "--location", loc, "--plaintext").err
+    assert "unencrypted" in err and (tmp_path / "b" / "keys.cbor").exists()
+    run(ccli.main, capsys, "-C", b, "seal")
+    assert (tmp_path / "b" / "keys.sealed").exists() and not (tmp_path / "b" / "keys.cbor").exists()
+    run(ccli.main, capsys, "-C", b, "whoami")

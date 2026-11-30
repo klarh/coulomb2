@@ -41,11 +41,14 @@ from .secrets import PassphraseMaster, platform_master
 
 WEB = sys.platform == "emscripten"
 
-CLIENT_METHODS = {"overview", "security", "unlock", "create", "join", "remove_identity", "use", "flush"}
+CLIENT_METHODS = {"overview", "security", "unlock", "create", "join", "recover", "remove_identity", "use", "flush"}
 PROFILE_METHODS = {"whoami", "check_grant", "grant", "install_admin", "post", "follow", "following", "sync", "timeline",
                    "status", "destinations", "add_destination", "update_destination", "remove_destination",
-                   "locations", "add_location", "remove_location", "set_primary_location"}
-READ_ONLY = {"overview", "security", "whoami", "timeline", "status", "destinations", "following", "locations"}
+                   "locations", "add_location", "remove_location", "set_primary_location",
+                   "view", "blob", "like", "repost", "delete", "about", "set_profile", "devices", "revoke_device",
+                   "replace_controller"}
+READ_ONLY = {"overview", "security", "whoami", "timeline", "status", "destinations", "following", "locations",
+             "view", "blob", "about", "devices"}
 
 
 class Locked(RuntimeError):
@@ -154,6 +157,23 @@ class Client:
                                      list(destinations), passphrase)
         return {"id": pid, "request": req}
 
+    def recover(self, identity: str, location: str, recovery_key: str, destinations: list[dict] = (),
+                passphrase: str | None = None) -> dict:
+        """Every device lost (or one stolen): set up this device for the
+        identity with its recovery key. This device becomes the controller
+        and the only admin and publisher; other devices' writers end at what
+        they published. Nothing is published until `flush` (the home
+        destination's credentials must be given here). Returns {"id"}."""
+        location = normalize_location(location)
+        iid = parse_iid(identity)
+        if any(self.profile(p).settings.get("identity") == identity.strip() for p in self.ids()):
+            raise ValueError("this identity is already on this device: replace the controller from Devices")
+        if not destinations:
+            raise ValueError("give the home destination: recovering publishes a new identity file there")
+        pid, _ = self._new_profile(lambda p: p.recover(iid, location, list(destinations), recovery_key),
+                                   list(destinations), passphrase)
+        return {"id": pid}
+
     def remove_identity(self, pid: str):
         """Forget an identity on this device: its keys, store and secrets
         here are deleted (its site and other devices are untouched)."""
@@ -249,8 +269,8 @@ class Client:
 
 
 def _delegate(name: str):
-    def method(self, pid: str, *args):
-        return getattr(self.profile(pid), name)(*args)
+    def method(self, pid: str, *args, **kw):
+        return getattr(self.profile(pid), name)(*args, **kw)
 
     method.__name__ = name
     method.__doc__ = getattr(Profile, name).__doc__

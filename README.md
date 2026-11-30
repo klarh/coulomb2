@@ -130,7 +130,17 @@ coulomb -C alice publish --github alice/alice.github.io@main   # GitHub API; tok
 coulomb -C alice lookup c1o… https://bob.example/      # five-way verified lookup
 coulomb -C alice audit c1i… https://bob.example/       # replay history, check signed roots
 coulomb -C alice gc
+coulomb -C alice devices                               # this identity's devices (writer ids)
+coulomb -C alice revoke-device <wid>                   # a lost device: writer, publisher, admin key
+coulomb -C new take-over alice/recovery-0.key          # recovery: this device becomes the controller
+coulomb -C old seal                                    # encrypt plaintext keys of an older device dir
 ```
+
+Device keys are sealed under a passphrase: `init` and `join` ask for one on the terminal
+(or read `COULOMB_PASSPHRASE`), and every later command asks for it again. The salt and work
+factor are kept in `keys.kdf` (PBKDF2-SHA256), never the passphrase. `--plaintext` skips the
+sealing, for development only. Recovery key files are written with mode 0600; move them
+offline.
 
 ## Phones and the browser
 
@@ -142,14 +152,56 @@ sends CORS headers. Nothing native is required: without PyNaCl, signing uses
 `cryptography` or pure Python.
 
 **The UI.** A header shows who you are and whether your posts are published. Below it
-are five views: Home (write, timeline), People (follow, share yourself), Devices (grant,
-admin cert), Publish (destinations) and You (identities on this device). The look lives
+are six views: Home (write, timeline), Site, People (follow, share yourself), Devices
+(grant, revoke, recover), Publish (destinations) and You (profile, identities on this
+device). The look lives
 in `coulomb_app/theme.py`. Layout and accents come from Pack styles, which every backend
 honors. In a browser, an injected stylesheet adds cards, status pills, wrapping text and
 dark mode, and WebAwesome button variants are used. toga-web lacks a multi-line input,
 so `theme.py` supplies a `wa-textarea` backend. Every label goes through `theme.Text`,
-which escapes HTML. toga-web's `Label` sets `innerHTML`, so without the escaping, a post
-from someone you follow could run script in the page.
+which escapes HTML, and every button and switch through `theme.button` and `theme.switch`.
+toga-web's `Label`, `Button` and `Switch` set `innerHTML`. Without the escaping, a post
+or a profile name from someone you follow could run script in the page, and that script
+could drive the client: post as you, or change where you publish. A reply's "replying to
+<name>" button is one such place.
+
+**The site's views, in the app.** Your site (index.html and its older pages), a post
+with its thread (post/<id>.html), tags.html and tag/<t>.html are the same views in the app.
+Each is a derived data rule (`card-data`, `counts`, `list`, `thread`, `home`, `tags` in
+`microblog/views.py`). The static pages render that data as HTML, and the app shows the same
+data as native widgets (`App.view(route)`), with what only you know added: whether you
+liked or reposted a post. Every card can be replied to (on the post's page), reposted,
+liked and quoted, and deleted if it's yours. Home is the private timeline (yours and
+everyone you follow, never published). A device that started from a checkpoint (shallow)
+reads its own last 90 days when it starts, so its views aren't empty; older pages show what
+it holds.
+
+**Images.** Posts take up to four images, and the profile takes a picture. They're stored as
+the identity's own blobs: content-addressed files in its repository, published to its own
+destinations with everything else. No separate media host is involved. Before an image is stored,
+`microblog/media.py` recognises it by its bytes (PNG, JPEG, GIF or WebP, up to 8 MB; never
+SVG, which can carry script) and strips metadata. Phone photos carry EXIF with the GPS
+position and the camera's serial number. JPEGs keep only the orientation, PNGs lose text and
+time chunks, and WebP and GIF lose EXIF, XMP and comments. Pixels are never re-encoded, so
+it runs everywhere, Pyodide included. The app shows images from bytes whose type it checks
+(`theme.picture`): an `<img>` from a data URL in a browser, `ImageView` natively.
+
+**Devices and recovery.** Devices lists the identity's devices from its authority. Each
+writer grant now records its device key (`device`), so **Revoke** ends a lost device's
+writer, drops its publisher grant and revokes its key as an admin, in one authority
+revision. Revoking first pulls what that device published, so its writer ends after its
+last published post: nothing it published is lost, and nothing later is accepted. A
+publish round overwrites a live head that a revoked device signed instead of merging it.
+The revoked device reports "Device revoked" and stops retrying.
+
+The device an identity was created on holds its controller key, which can sign anything
+about the identity. If it's lost or stolen, the recovery key (shown once at creation)
+makes another device the controller (`Repo.take_over`). This is one new controller
+generation in which that device is the only admin and publisher. Every other writer ends at
+what it published, and old admin certs are void. It can happen on a device that already
+has the identity (Devices → "Lost the device you started on?") or on a new device when every
+device is lost (setup → "Recover with my recovery key"). The new device then starts from the
+published checkpoint.
 
 **Local first.** **Post** commits on the device and returns at once. In a browser
 that means IndexedDB, so the post is in the timeline even offline. A background
@@ -229,7 +281,8 @@ races a publish in flight. A device from the single-identity layout is moved int
 the Android Keystore, the iOS Keychain, or the desktop keyring (`coulomb_app/secrets.py`).
 In a browser it is derived from a passphrase asked on each visit, so only a salt is stored.
 Plaintext files from older versions are sealed the first time the app opens them. Where no
-keystore exists, the key falls back to a 0600 file and the app shows a warning.
+keystore exists, the key falls back to a 0600 file and the app shows a warning. The command
+line seals keys too, under a passphrase (see CLI).
 
 **Off the UI thread.** Controller calls never run on the UI thread. Natively they run on one
 worker thread. In a browser they run in a Web Worker that loads its own Pyodide (`webclient.py`

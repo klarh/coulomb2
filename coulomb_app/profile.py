@@ -16,6 +16,7 @@ against the home, then the mirrors (see `destinations`).
 
 from __future__ import annotations
 
+import base64
 import json
 import shutil
 import sys
@@ -24,8 +25,15 @@ from pathlib import Path
 
 from coulomb.codec import decode, encode
 from coulomb.identity import valid_location
-from coulomb.ids import b32, identity_text, object_text, parse_identity, unb32
-from coulomb.repo import PublishConflict, Repo
+from coulomb.ids import (
+    b32,
+    identity_text,
+    object_text,
+    parse_identity,
+    parse_object,
+    unb32,
+)
+from coulomb.repo import DeviceRevoked, PublishConflict, Repo
 from coulomb.sync import SyncError
 from coulomb.transport import (
     FetchError,
@@ -55,6 +63,8 @@ def classify(e: BaseException) -> str:
     that aren't ours: waits for the user), error (anything else)."""
     if isinstance(e, HttpError):
         return {401: "auth", 403: "auth", 404: "missing"}.get(e.status, "error")
+    if isinstance(e, DeviceRevoked):
+        return "revoked"  # final: this device can't publish for the identity any more
     if isinstance(e, TargetConflict):
         return "occupied"  # files that aren't ours: waits for the user, never retried
     if isinstance(e, FetchError):
@@ -200,6 +210,24 @@ class Profile:
             self.add_destination(d)
         return [k.seed.hex() for k in rec]
 
+    def recover(self, iid: bytes, location: str, destinations: list[dict], recovery_key: str):
+        """See Client.recover: join, start from the published checkpoint (and
+        every published commit), then take over with the recovery key."""
+        seed = parse_recovery_key(recovery_key)
+        data = self.client.fetcher.get(location + "coulomb/identity.cbor", mutable=True)
+        if data is None:
+            raise SyncError(f"no identity published at {location}")
+        repo = Repo.join(self.dir, iid, decode(data), "recovered device", vault=self.client.vault(create=True))
+        signer = repo.recovery_signer(seed)  # before any network work: a wrong key fails fast
+        self._save(identity=identity_text(iid), ready=False, destinations=[])
+        for d in serving(destinations, location):
+            self.add_destination(d)
+        app = App(repo, self.client.fetcher)
+        repo.bootstrap(self._home_fetcher(repo), selections=app.own_selections())
+        repo.take_over([signer])
+        self._app = app
+        self._save(ready=True, name=self._app.name(repo.iid))
+
     def join(self, iid: bytes, location: str, destinations: list[dict], label: str) -> str:
         data = self.client.fetcher.get(location + "coulomb/identity.cbor", mutable=True)
         if data is None:
@@ -226,8 +254,9 @@ class Profile:
         if not (repo.keys.get("wid") and repo.is_publisher()):
             repo.store.close()
             return False
-        repo.bootstrap(f)
-        self._app = App(repo, self.client.fetcher)
+        app = App(repo, self.client.fetcher)
+        repo.bootstrap(f, selections=app.own_selections())
+        self._app = app
         self._save(ready=True, name=self._app.name(repo.iid))
         return True
 
@@ -388,9 +417,9 @@ class Profile:
         were tracked serves the primary)."""
         return d.get("location") or (canon[0] if d.get("home") and canon else None)
 
-    def _require_admin(self):
+    def _require_admin(self, what: str = "change your site addresses"):
         if not self.repo.is_admin:
-            raise PermissionError("only an admin device can change your site addresses")
+            raise PermissionError(f"only an admin device can {what}")
 
     def locations(self) -> list[dict]:
         """The identity's site addresses (primary first), each with the
@@ -505,7 +534,7 @@ class Profile:
         elif stuck:
             r = stuck[0]
             why = {"offline": "offline", "auth": "credentials refused", "missing": "not found",
-                   "permission": "allow access to the folder",
+                   "permission": "allow access to the folder", "revoked": "this device was revoked",
                    "occupied": "the folder holds other files",
                    "waiting": "waiting for the home"}.get(r["error_kind"], r["error"])
             summary = f"Saved on this device; not yet on {r['label']} ({why})"
@@ -559,12 +588,77 @@ class Profile:
 
     # --- everyday ----------------------------------------------------------------------------
 
-    def post(self, text: str) -> str:
+    def post(self, text: str, reply_to: str | None = None, quote: str | None = None,
+             images: list[dict] = ()) -> str:
         """Commit a post on this device (instant, offline-safe); `flush`
-        publishes it."""
-        if not text.strip():
-            raise ValueError("empty post")
-        return object_text(self.app.post(text))
+        publishes it. images: [{"data": base64, "alt"}] -- checked and
+        stripped of metadata, stored in this identity's repo (published to
+        its own destinations like everything else)."""
+        imgs = [(_unb64(i.get("data")), "", i.get("alt") or "") for i in images]
+        return object_text(self.app.post(text, parse_object(reply_to) if reply_to else None,
+                                         parse_object(quote) if quote else None, imgs))
+
+    # --- the site's views (the same data the static pages are rendered from) --------------
+
+    def view(self, route: list) -> dict:
+        return self.app.view(list(route))
+
+    def blob(self, oid: str) -> str | None:
+        """An image this device holds, base64 (ours, or a followed account's)."""
+        from microblog.media import IMAGE_MAX
+
+        data = self.app.blob(parse_object(oid))
+        if data is None or len(data) > IMAGE_MAX:  # someone else's oversized blob isn't shown
+            return None
+        return base64.b64encode(data).decode()
+
+    def like(self, eid: str, on: bool = True):
+        (self.app.like if on else self.app.unlike)(parse_object(eid))
+
+    def repost(self, eid: str, on: bool = True):
+        (self.app.repost if on else self.app.unrepost)(parse_object(eid))
+
+    def delete(self, eid: str):
+        self.app.delete(parse_object(eid))
+
+    def about(self) -> dict:
+        """This identity's profile (name, bio, avatar)."""
+        return self.app._profile_view()
+
+    def set_profile(self, name: str | None = None, bio: str | None = None, avatar: str | None = None,
+                    remove_avatar: bool = False) -> dict:
+        """avatar: base64 image data (checked and stripped like any upload)."""
+        self.app.set_profile(name.strip() if name is not None else None, bio,
+                             _unb64(avatar) if avatar else None, remove_avatar=remove_avatar)
+        if name is not None:
+            self._save(name=name.strip())
+        return self.about()
+
+    # --- devices ---------------------------------------------------------------------------
+
+    def devices(self) -> list[dict]:
+        """This identity's devices (from its authority)."""
+        return [{**d, "wid": b32(d["wid"]), "device": b32(d["device"]) if d["device"] else None}
+                for d in self.repo.devices()]
+
+    def revoke_device(self, wid: str):
+        """(Admin.) Revoke a lost or retired device: its writer (after what it
+        published: needs the network), publisher and admin keys, in one
+        authority revision published with the next flush."""
+        self._require_admin("revoke devices")
+        repo = self.repo
+        # first everything it published, so its writer ends after that (not at what we held)
+        repo.pull(self._home_fetcher(repo))
+        repo.revoke_device(unb32(wid))
+
+    def replace_controller(self, recovery_key: str):
+        """With the recovery key: a new controller generation in which this
+        device is the controller and the only admin and publisher, every
+        other device's writer ended at what it published. For when the device
+        holding the controller key (the one the identity was created on) is
+        lost or stolen."""
+        repo = self.repo
+        repo.take_over([repo.recovery_signer(parse_recovery_key(recovery_key))], repo.keys.get("label") or "device")
 
     def follow(self, identity: str, location: str):
         self.app.follow(parse_identity(identity.strip()), location.strip())
@@ -589,6 +683,26 @@ class Profile:
             out.append(Post(object_text(e.id), app.name(e.owner), e.created or 0,
                             str(rec.get("text", "↻ repost")), e.owner == app.me))
         return out
+
+
+def _unb64(data) -> bytes:
+    if not isinstance(data, str):
+        raise TypeError("image data must be base64 text")
+    try:
+        return base64.b64decode(data, validate=True)
+    except ValueError:
+        raise ValueError("image data isn't valid base64") from None
+
+
+def parse_recovery_key(text: str) -> bytes:
+    t = "".join(text.split()).lower()
+    try:
+        seed = bytes.fromhex(t)
+    except ValueError:
+        seed = b""
+    if len(seed) != 32:
+        raise ValueError("a recovery key is 64 hexadecimal characters")
+    return seed
 
 
 def serving(destinations: list[dict], location: str) -> list[dict]:

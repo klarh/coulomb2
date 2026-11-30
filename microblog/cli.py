@@ -22,16 +22,31 @@ import os
 import sys
 from pathlib import Path
 
-from coulomb.ids import identity_text, object_text, owner_of, parse_identity, parse_object
+from coulomb.ids import (
+    identity_text,
+    object_text,
+    owner_of,
+    parse_identity,
+    parse_object,
+)
 from coulomb.repo import Repo
 from coulomb.transport import DirTarget, make_target
+from coulomb.vault import VaultError, cli_vault, write_atomic
 
 from .app import App
 from .views import when
 
 
+def _new_vault(args):
+    """Seal a new device's keys under a passphrase, unless --plaintext."""
+    if args.plaintext:
+        print("warning: this device's keys are stored unencrypted (--plaintext)", file=sys.stderr)
+        return None
+    return cli_vault(args.dir, create=True, confirm=True)
+
+
 def _app(args) -> App:
-    return App(Repo.open(args.dir))
+    return App(Repo.open(args.dir, vault=cli_vault(args.dir)))
 
 
 def _plain_when(ms):
@@ -55,11 +70,10 @@ def _line(app: App, e, indent: str = "") -> str:
 
 
 def cmd_init(args):
-    repo, rec = Repo.new(args.dir, args.location, recovery=args.recovery, threshold=args.recovery)
+    repo, rec = Repo.new(args.dir, args.location, recovery=args.recovery, threshold=args.recovery,
+                         vault=_new_vault(args))
     for i, k in enumerate(rec):
-        p = Path(args.dir) / f"recovery-{i}.key"
-        p.write_bytes(k.seed)
-        os.chmod(p, 0o600)
+        write_atomic(Path(args.dir) / f"recovery-{i}.key", k.seed)  # 0600 from the start
     app = App(repo)
     app.set_profile(args.name, args.bio)
     print(identity_text(repo.iid))
@@ -182,6 +196,7 @@ def main(argv=None):
     s.add_argument("--bio")
     s.add_argument("--location", action="append", required=True, help="site base URL (ending in /)")
     s.add_argument("--recovery", type=int, default=1)
+    s.add_argument("--plaintext", action="store_true", help="don't encrypt the keys (development only)")
     s.set_defaults(fn=cmd_init)
 
     s = sub.add_parser("profile", help="update name / bio / avatar")
@@ -239,7 +254,10 @@ def main(argv=None):
     s.set_defaults(fn=cmd_view)
 
     args = p.parse_args(argv)
-    args.fn(args)
+    try:
+        args.fn(args)
+    except VaultError as e:
+        sys.exit(f"error: {e}")
 
 
 if __name__ == "__main__":

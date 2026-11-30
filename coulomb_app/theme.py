@@ -3,10 +3,12 @@
 stylesheet and component variants (WebAwesome) for cards, pills, wrapping
 text and dark mode.
 
-Text safety: toga-web's Label sets innerHTML, and post text, names and
-error messages come from other people's sites. `Text` escapes on the web,
-so nothing anyone publishes can run script in this page (which could drive
-the client: post as you, change where you publish). Use it for every label.
+Text safety: toga-web's Label, Button and Switch set innerHTML, and post
+text, names and error messages come from other people's sites. `Text`,
+`button` and `switch` escape on the web, so nothing anyone publishes can run
+script in this page (which could drive the client: post as you, change
+where you publish). Use them for every label; never toga.Label/Button/Switch
+directly. Images are shown from bytes whose type is checked (`picture`).
 """
 
 from __future__ import annotations
@@ -64,6 +66,14 @@ html.wa-dark .c-status.err { background: #7f1d1d; color: #fecaca !important; }
 .c-post-text { font-size: 1.02rem; }
 html.wa-dark header.toga, html.wa-dark header.toga a, html.wa-dark header.toga .menu { color: #fff !important; }
 .c-sep { border-top: 1px solid var(--c-border); }
+.c-pic img { max-width: 100%; max-height: 520px; border-radius: 10px; display: block; margin-top: 6px; }
+.c-pic.avatar img { width: 40px; height: 40px; border-radius: 50%; object-fit: cover; margin: 0; }
+.c-pic.avatar.big img { width: 56px; height: 56px; }
+.c-quote { border: 1px solid var(--c-border); border-radius: 10px; padding: 8px 10px !important; margin-top: 6px; }
+.c-actions wa-button::part(base) { padding: 0 6px; }
+.c-repost-note { color: var(--c-muted) !important; font-size: .88em; }
+.c-gone { color: var(--c-muted) !important; font-style: italic; }
+.c-grow { flex: 1 1 0 !important; min-width: 0 !important; }
 """
 
 
@@ -103,7 +113,10 @@ def set_class(widget, name: str, choices=("ok", "warn", "err", "info")):
 
 
 def col(*children, **style):
-    return toga.Box(children=[c for c in children if c is not None], style=Pack(direction="column", **style))
+    box = toga.Box(children=[c for c in children if c is not None], style=Pack(direction="column", **style))
+    if style.get("flex"):  # a column that takes the row's free space may also shrink: its text wraps
+        add_class(box, "c-grow")
+    return box
 
 
 def row(*children, **style):
@@ -146,8 +159,10 @@ def spacer():
 
 
 def button(label, on_press, kind: str = "default", **style):
-    """kind: primary (the screen's main action), danger, quiet, default."""
-    b = toga.Button(label, on_press=on_press, style=Pack(**style))
+    """kind: primary (the screen's main action), danger, quiet, default.
+    The label is shown literally: toga-web sets a button's text as HTML,
+    and labels can carry other people's names (“replying to <name>”)."""
+    b = toga.Button(html.escape(label) if WEB else label, on_press=on_press, style=Pack(**style))
     if WEB:
         n = b._impl.native
         if kind == "primary":
@@ -168,6 +183,67 @@ def avatar(name: str, big: bool = False):
              style=Pack(font_weight="bold", font_size=20 if big else 15, width=56 if big else 40,
                         text_align="center", margin_right=10))
     return a
+
+
+def picture(data: bytes, alt: str = "", avatar_size: int | None = None, max_width: int = 480):
+    """An image from bytes (a post's image or an avatar). Its type comes from
+    the bytes: anything that isn't PNG, JPEG, GIF or WebP isn't shown."""
+    from microblog.media import sniff
+
+    mime = sniff(data)
+    if mime is None:
+        return None
+    if WEB:
+        import base64
+
+        import js  # type: ignore[import-not-found]
+
+        box = toga.Box(style=Pack(margin_right=10 if avatar_size else 0))
+        add_class(box, "c-pic", *(["avatar"] if avatar_size else []), *(["big"] if (avatar_size or 0) > 40 else []))
+        img = js.document.createElement("img")
+        img.src = f"data:{mime};base64,{base64.b64encode(data).decode()}"
+        img.alt = alt  # a property: text, never markup
+        box._impl.native.appendChild(img)
+        return box
+    try:
+        image = toga.Image(src=data)
+    except Exception:  # noqa: BLE001 -- a backend that can't decode it: leave it out
+        return None
+    if avatar_size:
+        return toga.ImageView(image, style=Pack(width=avatar_size, height=avatar_size, margin_right=10))
+    w, h = image.size
+    scale = min(1.0, max_width / w) if w else 1.0
+    return toga.ImageView(image, style=Pack(width=int(w * scale), height=int(h * scale), margin_top=6))
+
+
+def pick_images(on_picked):
+    """Browser: ask for image files (from a click handler: a file input needs
+    the user's gesture). Calls on_picked([(name, bytes)])."""
+    import js  # type: ignore[import-not-found]
+    from pyodide.ffi import create_proxy  # type: ignore[import-not-found]
+
+    inp = js.document.createElement("input")
+    inp.type = "file"
+    inp.accept = "image/png,image/jpeg,image/gif,image/webp"
+    inp.multiple = True
+
+    async def changed(_e):
+        files = []
+        for i in range(inp.files.length):
+            f = inp.files.item(i)
+            buf = await f.arrayBuffer()
+            files.append((str(f.name), bytes(js.Uint8Array.new(buf).to_py())))
+        proxy.destroy()
+        on_picked(files)
+
+    proxy = create_proxy(changed)
+    inp.addEventListener("change", proxy)
+    inp.click()
+
+
+def switch(label: str, value: bool = False, **kw):
+    """A Switch whose label is shown literally (toga-web sets it as HTML)."""
+    return toga.Switch(html.escape(label) if WEB else label, value=value, **kw)
 
 
 def pill(text="", kind=""):

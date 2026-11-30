@@ -107,7 +107,7 @@ Freshness limits (unchanged from v0.8): an untrusted host can replay an old vali
 - An admin is revoked by listing its key in the authority's `revoked` set, which any authority signer may do.
 - Within a generation `revoked` only grows. A client rejects an authority signed by a key it has seen revoked, and one whose `revoked` set omits such a key. A revoked admin therefore can't un-revoke itself towards clients that saw the revocation; first contact is the usual limit (below).
 - A compromised admin can revoke the other admins: that is denial of service, not takeover. The fix is a generation bump with the recovery keys, which voids every admin cert of the old generation.
-- Recovery-key rotation is a later extension.
+- Recovery-key rotation is a later extension: Appendix C.P proposes user-defined, pre-rotated recovery policies.
 
 ## 4. Writers, commits and operations
 
@@ -400,6 +400,7 @@ WriterGrant = {
     "end": None | [seq, Digest] | "none",    # None = active; [seq,digest] = terminal; "none" = reject all
     ? "inbox": [text_url, ...],              # where this writer uploads (default: the locations)
     ? "scope": {"types": [text, ...], "delete": bool},   # what its ops may introduce (C.S)
+    ? "device": PublicKey,                   # the same device's publisher/admin key (C.R)
 }
 
 RetiredWriters = {                           # coulomb/retired/<d>.cbor, d = tagged_hash("retired", cbor)
@@ -693,7 +694,7 @@ sync_source(sub, store) -> SyncReport:
 
 - `coulomb init` generates genesis with `n` recovery keys and threshold `k` (default 1-of-1 for dev; recommend 2-of-3), a controller key, and a first writer + publisher grant on the same device. Recovery secrets are exported to files the user is told to move offline.
 - Adding a device: the new device generates a writer key and a device key, and prints a request (b32 CBOR). Any admin device runs `coulomb device-grant <request>`, which grants the writer plus a `mine` publisher for the device key and publishes a new authority revision. To make the new device an admin too, the controller signs an `AdminCert` for its device key (`coulomb admin-cert <request>`), and the device installs it (`coulomb admin-install`). `init` makes the first device an admin as well as the controller.
-- Secret keys are stored under `.coulomb/keys/` with 0600 permissions, **unencrypted in the prototype** (to be replaced by OS keystore / passphrase encryption).
+- Secret keys are sealed at rest (`coulomb.vault`: encrypt-then-MAC under a device master key). The app keeps the master key in the platform keystore (Android Keystore, iOS Keychain, desktop keyring), or derives it from a passphrase in a browser. The command line derives it from a passphrase (PBKDF2-SHA256; salt and work factor in `keys.kdf`). `--plaintext` keeps them unencrypted, for development only.
 
 ---
 
@@ -771,8 +772,9 @@ Start with the smallest verifiable `mine` checkpoint, the three core maps, one f
 |---|---|---|
 | Tree fanout `Q` / max node size | **32** / 1 MiB (kept after M5 measurement, Appendix C) | archive-entry slimming (C.M5) lands |
 | Page chunking parameter | target 20, max 3×target, min-size merging opt-in (M5 measurement) | app UX feedback |
-| Secret key storage | plaintext 0600 files | before any non-developer use |
-| Recovery-key rotation | not supported (new identity) | after M4 |
+| Secret key storage | **decided:** sealed (`coulomb.vault`) under a keystore- or passphrase-derived master key, in the app and the CLI (II.14) | — |
+| Recovery-key rotation | not supported (new identity); recovery itself works (`take_over`, C.R) | specified: pre-rotated user-defined recovery policies and resets (C.P) |
+| Private data (follows, mutes, drafts) and direct messages | follows are public records; no private data or messages | specified (C.B): sealed records with post-quantum HPKE; a personal box; messages on PQXDH and the Double Ratchet (static tier) with optional live services (inbox, prekeys, sequencer, witness) |
 | Multiple competing publishers per view | **decided (v4, C.D):** every device publishes `mine` by pull-bump-push; siblings are tolerated; confirmation guarantees convergence. `full` stays with the publishers its scope names | — |
 | Notification/inbox for unknown repliers | out of scope (follow-based only) | Stage 1 design |
 | Encrypted/private messages | out of scope | separate design |
@@ -1043,6 +1045,650 @@ What is still O(N/64) per change: the pack catalog (one file listing every pack)
 - First contact still can't detect a replayed old envelope (§3), and that now includes a revoked admin's.
 - Deletions wait for a confirmed round. A stale sibling can briefly reference a payload a confirmed round erased: readers see *Unavailable* until that sibling's own confirm fails and it re-merges.
 - `NODE_RETAIN` counts checkpoints, so a device building on a head more than `NODE_RETAIN` rounds old may reference nodes another device has collected. Its confirm then fails and it rebuilds on the live head.
+
+## C.R — Revoking devices, recovery, and the recovery key
+
+**Revoking a device.** `WriterGrant` gains an optional `device`: the same device's
+publisher/admin key, recorded when the device is granted. With it, `revoke_device(wid)`
+revokes a device completely in one authority revision:
+- its writer ends at an exact terminal commit;
+- its publisher grant goes;
+- its key joins `revoked`.
+
+The terminal must be the device's latest *published* commit. Ending it at what the revoking
+device happened to hold would silently drop posts it had published, so the app pulls first.
+
+A publish round then meets the revoked device's last head on the location. That head no
+longer verifies: its signer isn't a publisher any more. A round treats a head whose signer
+is a revoked key, or the `device` of an ended writer, as **superseded**:
+- it is the compare-and-swap expectation and is overwritten;
+- it is never merged. Everything of its we accept was already pulled, up to the writer's
+  terminal, so nothing is lost.
+
+Any other unverifiable head still fails the round. The revoked device's own rounds stop
+with `DeviceRevoked`, which is final, not retried.
+
+**Recovery (`take_over`).** The controller key lives on the device the identity was
+created on. If that device is lost, the recovery key(s) certify a new controller in
+generation `gen + 1`. The authority of that generation:
+- makes the recovering device the only publisher;
+- ends every other active writer at its latest published commit (the device bootstraps
+  and pulls first);
+- voids old admin certs and the old controller automatically: they belong to the old
+  generation.
+
+Verification stays constant-depth: genesis, then the controller cert, then the authority.
+A device that only has the identity ID, a location and the recovery key can do this from
+nothing (`Client.recover`): join, bootstrap, take over. The old controller can still sign
+generation-`gen` authorities. Clients that saw `gen + 1` reject them as a rollback; first
+contact is the usual limit (§3).
+
+**Why rotating the recovery key is still open.** The recovery keys are in the genesis, and
+the identity ID is the genesis's hash, so they can't be replaced in place. C.P proposes a
+replacement: pre-rotated, user-defined recovery policies.
+
+## C.P — Recovery policies (specified, not implemented)
+
+**Premise.** Ownership of an identity ultimately rests on a canonical location its owner
+controls. For first contact, "who is alice.example" is answered by whoever controls
+alice.example. No signature can replace that. Keys provide continuity:
+- readers who already follow keep following across host changes;
+- content verifies wherever it is mirrored;
+- a compromised host can withhold or replay, but not forge.
+
+Recovery restores that continuity when devices are lost. It is rare, and it needs
+information the owner brings in out of band. Everything below is either recovery done that
+way, or damage control when ownership of a location was lost (§C.P.5).
+
+The separate controller key stays (§3). Recovery certifies a new controller generation as
+now. Only what authorizes recovery changes: a fixed set of genesis keys becomes a
+**policy** that the owner chooses and can change.
+
+### C.P.1 Policies
+
+A policy is a small threshold tree. Each leaf is a factor:
+
+```python
+Policy = Share | Location | Controller | Threshold | Delayed
+Share      = {"share": PublicKey}           # proved by a signature over the event
+Location   = {"location": text_url}         # proved by the location serving the event (C.P.3)
+Controller = {"controller": True}           # proved by the current generation's controller signature
+Threshold  = {"k": int, "of": [Policy, ...]}          # 1 <= k <= len(of); "all" is k = len(of)
+Delayed    = {"after_days": int, "policy": Policy}    # effective only after a quiet period (C.P.4)
+```
+
+Limits: depth ≤ 4, at most 16 leaves, and at most 8 locations. Verification cost is
+therefore bounded, independent of history.
+
+Examples, all of them legitimate choices with different costs and trust:
+
+```text
+# personal domain and GitHub, both required, plus 2 of 3 shares
+all( all(location mspells.me, location klarh.github.io), 2-of(A, B, C) )
+
+# the same, but losing one domain doesn't make recovery impossible
+all( 1-of(location mspells.me, location klarh.github.io), 2-of(A, B, C) )
+
+# strict, with a slow fallback if a domain is gone
+1-of( all(location mspells.me, location klarh.github.io, 2-of(A, B, C)),
+      after 30 days: all(1-of(locations...), 2-of(A, B, C)) )
+
+# "I don't trust any host": shares only
+3-of(A, B, C, D, E)
+
+# "I'll forget my shares": the devices' controller can reset recovery, slowly
+1-of( 2-of(A, B, C), after 30 days: controller )
+```
+
+**The app explains a policy instead of enforcing taste.** It computes the policy's minimal
+satisfying sets and shows them in plain language, for example "Anyone who gets A and B
+*and* can publish to klarh.github.io can take over this identity". It warns about:
+- a set that needs only one share;
+- a set that contains only locations (a host takeover is then an identity takeover);
+- a set that sits on a single place, such as every share stored on one machine. The app
+  can't know where shares are stored, so this is phrased as advice when the shares are
+  shown.
+
+The app ships presets for the common cases. Where the user keeps their shares is up to
+them: the app warns, and nothing more.
+
+### C.P.2 Pre-rotation
+
+A policy is never published before it is used, only its hash:
+
+```text
+genesis:          next = H(cbor(P1))                # P1's keys and locations stay private
+recovery event n: { "id", "n", "policy": P_n,        # reveals P_n: must hash to the previous `next`
+                    "controller": PublicKey,         # the new controller generation
+                    "next": H(cbor(P_{n+1})),        # commits to the next policy
+                    "at": int,
+                    "sigs": [[leaf_index, Signature], ...] }   # domain "recovery", over the body
+```
+
+- **One use per policy.** Each policy authorizes exactly one event, and that event names
+  its successor. A share that has been used is dead. A copy of it found later can only
+  produce a *sibling* at a position already taken, which readers that saw the original
+  reject as a conflict.
+- **Rotation is recovery with nothing broken.** If one factor might be exposed, the owner
+  uses the policy once, at a calm moment, to move to a new one. Changing the policy itself
+  (dropping a lapsed domain, distrusting GitHub, adding shares) is the same event: it must
+  satisfy the old policy.
+- **Remaining risk:** an attacker who satisfies the *current, unused* policy wins the race.
+  Choosing a policy is choosing how hard that is.
+
+### C.P.3 Verifying location factors: per event, not just the head
+
+A location factor is proved by publication. The event must be served, byte-identical, at
+`<location>coulomb/recovery/<n>.cbor`. A host cannot hold a secret, so control of
+publishing is the factor. Share and controller factors are signatures and verify anywhere.
+
+**When locations are checked.** It is tempting to check locations only for the newest
+event, so that dropping a domain years later doesn't break old history. That is unsafe.
+Take an attacker with shares A and B but neither of your hosts:
+- They forge event n+1 from your policy, signed by A and B. Its location factors are unmet,
+  but under head-only checking nothing looks at them.
+- Event n+1 commits to *their* policy, which lists *their* host.
+- Event n+2 satisfies that policy at their host, so the head checks out.
+
+So every event's location factors are checked, against the policy that event reveals:
+
+- **Followers (incremental).** A reader that already holds events up to n fetches n+1 from
+  each factor location named in P_{n+1}, as it accepts the event, and evaluates the whole
+  policy. A location that serves a **different** event at position n+1 is a contradiction:
+  the identity is frozen and shown as disputed (C.P.5).
+- **First contact (the whole chain at once).** Shares are checked across every event. For
+  each event's location factors, every factor location is fetched:
+  - one serving the same event counts as satisfying;
+  - one serving a different event is a contradiction;
+  - one that is unreachable or serves nothing is **lapsed**. It neither satisfies nor
+    contradicts. For past events only, a lapsed location counts as satisfied: it was
+    checked by whoever followed at the time, and expired domains must not erase history.
+    A reader's witness (C.B.9) that signed an observation of the event at that location
+    makes this explicit instead of assumed.
+
+  The newest event's policy must be satisfied by locations that actually serve it.
+- **What this costs.** A lapsed factor location silently weakens the policy for first
+  contact. A 2-of-2 policy with one domain lapsed behaves like 1-of-2 against an attacker
+  who can also make a reader see their chain. The owner's devices check that every factor
+  location in the current policy still serves the chain on each publish round. When one
+  doesn't, they warn: "mspells.me no longer serves your identity: rotate your recovery
+  policy without it."
+
+Followers re-fetch per event only on a generation change, which is rare. First contact
+costs one fetch per factor location per recovery event, so a few requests over an
+identity's lifetime.
+
+### C.P.4 Delays
+
+A `Delayed` branch makes an event **pending** until `at + after_days`:
+- **Readers.** They keep the previous generation and show "recovery pending until <date>".
+- **Cancelling.** A pending event is cancelled if, before the deadline, a reader sees a
+  `cancel` naming its digest, published at any factor location of the current policy and
+  signed by the current controller or by a non-revoked admin of the current generation. A
+  pending event is also overridden by a competing event at the same position that
+  satisfies a branch without delay.
+- **Clock skew.** Readers use their own clock with a margin of one day.
+
+A delay protects users whose devices are still alive. They see the pending event on their
+next publish round and cancel it. It does nothing once every device is gone, which is the
+case where the owner wants the recovery to happen anyway.
+
+### C.P.5 Reset: re-trusting an identity at the same location
+
+Some owners will lose enough factors that their policy can never be satisfied again. Their
+honest move is a new identity at the same location. The protocol can't tell that apart from
+someone else taking over the location, so it doesn't try: the reader decides, with clear
+information.
+
+- **Publishing.** The new identity is published at the location as usual. It may also
+  publish `coulomb/reset.cbor`, signed by the *new* identity: `{"previous": c1i…old,
+  "at": …, "note": text}`. It's only a claim, since the old keys can't sign anything.
+- **Readers following the old identity** find that the location now serves a different
+  identity, or a reset statement. They never switch automatically: a host hijacker would
+  do exactly that. Instead:
+  - The old identity is shown as **disputed**. The profile gets warning styling: "This
+    address now presents a different identity. People do this after losing their keys,
+    and so do people who take over a site."
+  - **"Trust the new identity"** follows the new ID at the same location, marks the old
+    one superseded, and keeps its posts, labelled.
+  - **"Keep the old one"** keeps following the old identity at its remaining addresses,
+    if any.
+- **First-contact readers** see the new identity's profile with a notice for a period
+  ("this address changed identity on <date>"), driven by the reset statement.
+- **Recorded with the follow.** A reader that re-trusts records it with its follow
+  (`"replaces": c1i…old`). That record is as private as the reader's follows are. Only a
+  reader who publishes their follows also shows others who vouched for the switch.
+  Nothing in recovery or reset depends on follows being public.
+- **Disputes.** The same disputed state covers conflicts from C.P.3: two valid chains at
+  your factor locations. That is a manual decision, never an automatic one.
+
+### C.P.6 What changes
+
+- **Genesis:** `recovery: {keys, k}` becomes `next: H(policy)`.
+- **Recovery:** `ControllerCert` is replaced by a chain of recovery events. Verification
+  depth is constant in authority changes and linear in recovery events, which are rare.
+  This relaxes §0 deliberately.
+- **Readers:** they remember the recovery position they've seen, add the location fetches
+  of C.P.3, and gain the disputed and pending states.
+- **App:**
+  - policy presets and the minimal-set explanation;
+  - setup and rotation flows that print the new shares;
+  - a health check on factor locations;
+  - the disputed and reset UI.
+- **No migration.** No identity exists yet, so the genesis format just changes.
+- **Order of work:** C.P is step 1 of C.B.10, because it changes the genesis. The box backup
+  key (C.B.2) is offered in the same setup and rotation flows as the recovery shares.
+
+## C.B — Sealed records, the personal box, and direct messages (specified, not implemented)
+
+**Premise.** Some data must follow an identity across its devices without being public:
+- who it follows (public following becomes optional);
+- mutes and blocks;
+- bookmarks, read markers and drafts;
+- the reset decisions of C.P.5.
+
+Messages to other people need the same envelope, with stronger guarantees. Both are
+**sealed records**: one record format, one way of finding them, and one boundary keeping
+them out of anything published. The key that opens a record is delivered in one of two
+ways:
+
+| | Personal box | Direct messages |
+|---|---|---|
+| Addressed to | your own identity | other identities, and your own other devices |
+| Key delivery | HPKE to the identity's long-lived box key | ratcheted sessions between devices |
+| Goal | every device of yours, now and later, can read it | forward secrecy and healing after compromise |
+
+The box is meant to persist across devices, so forward secrecy is the wrong goal for it.
+Messages are the opposite.
+
+**Two tiers.** Everything works on static hosting alone: that is the **static tier**, and
+it is complete. An identity may also list **live services** (C.B.9) that add guarantees
+static files can't give.
+
+> **Invariant.** A live service is never trusted for confidentiality or authenticity. If a
+> service is absent, broken or malicious, the guarantees are those of the static tier, never
+> less. A service can only make things unavailable.
+
+This is the doc's rule for accelerators (§0: "push services, mirrors … are optional
+accelerators") applied to privacy.
+
+**Why the bar is high.** In the static tier every ciphertext is published and may be
+archived forever. Anyone can collect it all today, so two properties are required from the
+first version:
+- **Post-quantum key establishment**, against "harvest now, decrypt later".
+- **Forward secrecy for messages**: a key stolen later must not open old messages.
+
+### C.B.1 Primitives
+
+One suite is defined, `suite = 1`. Every sealed object names its suite, so a later suite
+can be added without ambiguity.
+
+| Role | Primitive | Reference and test vectors |
+|---|---|---|
+| KEM | X-Wing: X25519 + ML-KEM-768 hybrid | draft-connolly-cfrg-xwing-kem (version pinned in code), FIPS 203 |
+| Public-key encryption | HPKE base mode: KEM = X-Wing, KDF = HKDF-SHA256, AEAD = ChaCha20-Poly1305 | RFC 9180 |
+| AEAD | ChaCha20-Poly1305 | RFC 8439 |
+| Diffie–Hellman (ratchets, tags) | X25519 | RFC 7748 |
+| KDF | HKDF-SHA256 | RFC 5869 |
+| Signatures | Ed25519 (unchanged) | RFC 8032 |
+
+- **Where the code comes from.** Use a native implementation where one is present:
+  `cryptography`, and its Pyodide build, for X25519, ChaCha20-Poly1305 and, where
+  available, ML-KEM. Otherwise use pure Python (`coulomb/x25519.py`, `chacha.py`,
+  `mlkem.py`, `hpke.py`), each checked against the official vectors above.
+- **The pure-Python caveat.** It isn't constant-time. The app reports which
+  implementation is in use (like the "secure store" warning) and prefers native code
+  whenever it exists.
+- **Domain separation.** Every HKDF `info` and AEAD associated-data string starts with
+  `coulomb-<purpose>/v1`.
+- **The local vault is separate.** `coulomb.vault` (CV1) is used only for data at rest on a
+  device and never appears on the wire. It is not part of this suite.
+
+### C.B.2 Keys
+
+**The identity box key** (one per identity, rotated). The authority gains:
+
+```python
+"box": {"n": uint, "suite": 1,
+        "pub": bstr,          # X-Wing public key (1216 bytes)
+        "tag": X25519PublicKey}   # for pair tags only (C.B.4)
+```
+
+Its private parts are the 32-byte X-Wing seed and the X25519 tag key. They are held only by
+the identity's devices, in the **keyring**.
+
+**Device keys** (one set per device). None of these go in the authority, which stays small:
+- The **device request** gains `dbox`: an X-Wing public key used only to deliver the keyring.
+- After being granted, the device publishes one `coulomb.devkeys@1` record, editing it to
+  rotate:
+
+  ```python
+  {"type": "coulomb.devkeys@1", "wid": WriterId,
+   "dbox": bstr,                                       # X-Wing public key
+   "ik":  X25519PublicKey,                             # the device's session identity key
+   "spk": {"id": uint, "pub": X25519PublicKey, "at": uint},   # signed prekey
+   "pqspk": {"id": uint, "pub": bstr, "at": uint},          # ML-KEM-768 signed prekey
+   "sig": Signature}                                   # by the WriterGrant's `device` key, domain "devkeys"
+  ```
+
+- **Validity.** A reader accepts a devkeys record only if its `wid` is an active writer
+  whose grant names the signing `device` key. Revoking the device makes its record void.
+- **Prekey rotation.** Signed prekeys rotate every 7 days. A device keeps the two previous
+  private prekeys, so messages in flight still open, and deletes anything older.
+
+**Keyring.**
+- **What it holds:** a `coulomb.keyring@1` record carries every box private part the
+  identity has had (`n = 1…current`), sealed by HPKE (C.B.3) to one device's `dbox`.
+- **Who writes it:** the granting admin writes one for each new device.
+- **Rotation:** `revoke_device` and `take_over` create box key `n + 1` in the same authority
+  revision, and the rotating device writes a new keyring record for every remaining device.
+- **What a revoked device keeps:** the keys up to `n`. It can read what it could already
+  read, but nothing sealed later.
+- **Concurrent rotations** by two admins are an ordinary authority conflict (§3).
+
+**Box backup key** (optional, offered during setup and rotation). A separate X-Wing key
+printed alongside the C.P recovery shares. A keyring record is also sealed to it.
+- **Opt out:** losing every device then means losing the box. The identity, its public
+  content and its follows (once re-added) all survive.
+- **Kept apart from recovery:** a leaked backup key exposes box data, never control of the
+  identity, and the recovery shares decrypt nothing.
+
+### C.B.3 The sealed record
+
+```python
+SealedRecord = {
+    "type": "coulomb.sealed@1",
+    "suite": 1,
+    "tag": bstr .size 16,                  # who can find it (C.B.4); never an identity id
+    "seal": {"hpke": {"enc": bstr, "ct": bstr}}          # box and keyring: one recipient key
+          / {"ratchet": [Slot, ...]},                    # messages: 2, 4, 8, 16 or 32 slots
+    "body": bstr,                          # ChaCha20-Poly1305 under K
+}
+
+K    = 32 random bytes, fresh for every version of the record (so the nonce is all zeros)
+aad  = "coulomb-sealed/v1" || suite || owner_iid || entity_id || tag
+body = AEAD(K, nonce = 0^12, pad(cbor(inner)), aad)
+hpke: enc, ct = HPKE.SealBase(pkR, info = "coulomb-box/v1" || owner_iid || entity_id, aad = "", pt = K)
+```
+
+- **The inner record** is an ordinary record such as `{"type": "coulomb.follow@1", ...}`.
+- **Binding.** The associated data ties the record to its owner, entity and tag, so a record
+  copied into another repository, onto another entity, or under another tag fails to open.
+- **Who wrote it.** The author is the repository's owner, authenticated by the commit
+  signature (static tier) or by the session (C.B.9 inbox).
+- **Padding.** The body is padded to 256·2^j bytes. Ratchet slots are padded with random
+  dummies, which look the same as real slots.
+- **Limits.**
+  - Inner records are at most 256 KiB.
+  - A message reaches at most 16 devices per identity and 32 slots in total.
+  - Images are **sealed blobs**: the same AEAD under their own K, which is carried in the
+    inner record. Before sealing they pass through `media.clean`.
+- **Editing and deleting.** An edit seals a new version under a new K. A delete is an
+  ordinary tombstone that erases the ciphertext.
+
+### C.B.4 Finding sealed records: pair tags
+
+A reader fetches only the sealed records meant for it. Each record carries a **pair tag**
+that only the two parties can compute:
+
+```text
+pair(A, B, nA, nB, epoch) = HKDF-SHA256(X25519(A.tag_priv_nA, B.tag_pub_nB),
+                                        info = "coulomb-tag/v1" || nA || nB || epoch)[:16]
+```
+
+- **Indexing.** Sealed records are listed in the `time` index under
+  `ckey("coulomb.sealed@1", tag)`, so a selection on one tag fetches exactly those records,
+  with the usual proof of completeness. Tags never enter `links`, and the core refuses a
+  sealed record that has `links`.
+- **The personal box** uses `pair(A, A, n, n, epoch = 0)`. Box tags don't change over time:
+  box records are in your own repository anyway, so linking them to each other reveals
+  nothing new.
+- **Message tags change every 7 days.** `epoch = floor(created / 7 days)`. Readers select the
+  tags of recent epochs, and after a long absence one selection per missed epoch. A tag
+  links messages within one week only.
+- **Tags are classical.** They use X25519 alone, because they protect metadata, not
+  content. A future quantum attacker could link tags to identities, but couldn't read
+  anything. This is stated, not hidden.
+
+### C.B.5 Storage and the public/private boundary
+
+- **Ordinary entities.** Sealed records are entities like any other: in `archive` and in
+  `time` (outer type and tag only), synced and published normally.
+- **Decrypted data stays on the device.** Decrypted inner records go only into a
+  device-local private index. For the box it can be rebuilt from the files plus the keyring,
+  like `index.sqlite`. It is never written to `files/` or published.
+- **Public and private rules.**
+  - **Public rules** are everything a publish round writes: pages, Atom, checkpoints.
+  - **Private rules** are the views only you see: Home, notifications, settings, messages.
+  - Private inputs can be read only from private rules. Every read is recorded, so a public
+    rule that reads private input fails instead of leaking.
+  - A property test checks that changing only sealed data changes no published file except
+    the sealed record itself.
+- **Two kinds of device-local secret state** can't be rebuilt from published files, by
+  design:
+  - **ratchet session state:** deleting old keys is what forward secrecy means;
+  - **message history received through an inbox** (C.B.9).
+
+  Both are sealed in the device vault. Everywhere else, files remain the truth.
+
+### C.B.6 The personal box in the microblog
+
+- **Follows are private by default.** A follow is a sealed `coulomb.follow@1` in the box. One
+  record per follow keeps concurrent edits on two devices from conflicting. Devices
+  subscribe to match the box's follows, as `App.sync` now does with public records.
+- **Optional public follows.** "Publish who I follow" is a per-identity setting. It also
+  writes the public `coulomb.follow@1` records and enables "X followed you" notifications,
+  which exist only for people who publish their follows.
+- **Also in the box,** one record per item: mutes, blocks, bookmarks, read markers, drafts,
+  and C.P.5 re-trust decisions.
+- **Never in the box:** destination credentials stay in each device's vault, entered on each
+  device.
+- **Syncing.** Shallow devices sync the whole box: one selection on the self tag, with no
+  time window.
+
+### C.B.7 Direct messages: the static tier
+
+This follows Signal's published designs: PQXDH to start a session, the Double Ratchet with
+header encryption, and Sesame for several devices. Each device pair adapts them to
+published records.
+
+**Starting a session (PQXDH, prekeys from `devkeys`).**
+- **The exchange.** For a recipient device R, the sender device S verifies R's `devkeys`
+  against R's authority. It then computes
+
+  ```text
+  DH1 = X25519(S.ik, R.spk)   DH2 = X25519(EK, R.ik)   DH3 = X25519(EK, R.spk)
+  (ct, SS) = ML-KEM-768.Encaps(R.pqspk)
+  SK = HKDF(0xFF*32 || DH1 || DH2 || DH3 || SS, info = "coulomb-pqxdh/v1" || S.wid || R.wid)
+  ```
+
+  where EK is a fresh ephemeral X25519 key. The first slot to R carries `{"init": {"wid":
+  S.wid, "ek", "spk": id, "pqspk": id, "ct"}}`. Both devices then start the Double Ratchet
+  from SK.
+- **No one-time prekeys.** A static host can't hand a key out exactly once, so the static
+  tier has none (they come from a live service, C.B.9). The resulting gaps:
+  - **Forward secrecy for the first message** is limited to the signed prekey's lifetime
+    (7 days, plus the two kept for messages in flight).
+  - **Replaying the first message** is stopped by the binding of sealed records (owner +
+    entity id). A copied init opens nowhere else, and a repeated entity is the same message.
+
+**Ratcheting.** The Double Ratchet with header encryption, as in Signal's specification.
+- **Message keys.** A message key encrypts only K, which is 32 bytes. Each slot is
+  `{"h": encrypted header, "k": AEAD(mk, K)}`.
+- **Skipped messages.** At most 1000 skipped message keys per chain. Skipped keys are deleted
+  after 30 days.
+- **Finding its slot.** A recipient tries each slot with the header keys of its sessions
+  with the sender's devices. There are at most 32 slots, so this is cheap.
+
+**Several devices (Sesame).** A message has one slot for each active device of every
+recipient, and for each of the sender's own other devices. The device lists come from each
+identity's latest verified authority.
+- **Added devices** are shown in the conversation: "Bob added a device on <date>". The
+  authority is signed and published with its revision history, so device additions are
+  publicly auditable. That is close to key transparency, with no separate log.
+- **Revoked devices** get no slot as soon as the sender learns of the revocation.
+
+**Delivery.** A message is a sealed record in the *sender's* repository, published at the
+sender's location. Its tag is the A↔B pair tag of its week.
+- **Receiving.** A recipient subscribes to that tag on the sender's repository. The app does
+  this for everyone allowed to message you. By default that means people you follow; it is
+  a setting.
+- **A conversation** is both repositories' tag selections, merged by time.
+- **Groups.** A group record gets one slot per member device, and its tag comes from a group
+  secret.
+  - **Sender keys:** each member device has a symmetric sender chain for the group,
+    distributed over the pairwise sessions.
+  - **Removing a member:** everyone else starts new sender chains.
+  - **Size limit:** 32 members (the slot limit).
+
+**Repairing sessions.** A device that can't open a message, for example after losing its
+state, starts a new session to the sender device and sends a control message
+`{"type": "coulomb.dm-reset@1"}`. The sender then uses the new session and offers to resend.
+
+**History on new devices.** Off by default; two opt-in ways:
+- **Transfer at grant time.** The granting device seals its message history to the new
+  device's `dbox` in a sealed record. The new device deletes that record (a tombstone) once
+  it has read it, then rotates its `dbox`.
+- **Backup in the box.** Message batches are written as box records, sealed to the box key.
+  This is Matrix's key-backup trade-off: history on any device in exchange for forward
+  secrecy. The app says so when it's turned on.
+
+### C.B.8 What the static tier gives, and what it doesn't
+
+**Gives:**
+- content confidentiality, with post-quantum key establishment;
+- forward secrecy after the first exchange, and for first messages after 7–21 days;
+- healing after a compromise (the DH ratchet);
+- authenticity, from sessions and commit signatures;
+- recipients hidden behind pair tags;
+- a publicly auditable device list.
+
+**Doesn't give:**
+- **No deniability.** Records sit in signed commits. A recipient who reveals a message's K
+  proves who wrote it.
+- **Some metadata.** Observers see that sealed records exist, their size buckets, when they
+  were written, and how many slots they have. Tags link messages within a week.
+- **No messages from strangers.** Someone who doesn't subscribe to your tag never sees your
+  message.
+- **No post-quantum healing.** Healing after a compromise is classical. That doesn't affect
+  archived messages, because the root of every session chain includes the ML-KEM secret.
+
+### C.B.9 Live services
+
+An identity lists its services in the authority. Admins edit the list like locations, and
+each service signs its responses with its own key:
+
+```python
+"services": [{"kind": "prekeys" / "inbox" / "sequencer", "url": text, "key": PublicKey}, ...]   # ≤ 8
+```
+
+- **Your own services.** Your inbox and prekey dispenser are yours, like your location; a
+  group's sequencer is chosen by its creator. All are small and stateless or bounded, and
+  can run on a cheap server or a serverless function.
+- **Witnesses are the reader's.** They are configured by the reader, not by the identity
+  being checked, because an attacker would list their own.
+- **Signed requests.** Device requests to a service are signed by the device's key, with a
+  timestamp and a nonce.
+
+| Service | Adds | If it's absent, broken or lying |
+|---|---|---|
+| **Prekeys** | Hands each one-time prekey out once: full first-message forward secrecy, as in PQXDH with one-time keys | Senders use the signed prekeys (static tier). A key handed out twice fails to open the second time, since the recipient deleted it. The recipient resets that session and flags the service |
+| **Inbox** | Delivery without publishing: the ciphertext is deleted after every recipient device fetched it. No public archive, no public tags, and deniable messages (no commit signature). Messages from strangers, and push | Senders fall back to static delivery. The inbox sees arrival times, sizes and network addresses, never who sent a message |
+| **Sequencer** | One agreed order of group changes, which makes MLS (RFC 9420) groups possible: efficient, with forward secrecy and healing | Groups use sender keys (static tier). A sequencer that shows members different orders is detected, because MLS epoch authenticators diverge |
+| **Witness** | Signed, timestamped observations of an identity's authority and recovery events, for first contact (§3 replay gap, C.P) | First contact falls back to remembering the highest version seen |
+
+**Prekeys.**
+- **Upload:** a device uploads one-time X25519 and ML-KEM-768 prekeys in batches, each signed
+  by its device key.
+- **Claim:** `claim(wid)` returns one of each and deletes it, with rate limits. When the
+  service runs out it says so, and senders fall back to the signed prekeys.
+- **Use:** the PQXDH init names the one-time key ids, and SK adds `DH4 = X25519(EK, R.opk)`
+  and a second ML-KEM secret.
+
+**Inbox.**
+- **The envelope** is `HPKE(box_pub_B, cbor({"from": iid, "wid": wid, "record": SealedRecord}))`.
+  The outer layer hides the sender from the inbox ("sealed sender"). The record's ratchet
+  slots carry the forward secrecy. The outer layer uses the long-lived box key and protects
+  only the sender's identity, not the content.
+- **Delivery and deletion.** Every device of B fetches an item and acknowledges it. The inbox
+  deletes an item when all of B's active devices have acknowledged it, or after 30 days.
+- **Spam control.**
+  - **Contacts:** B gives each contact a random delivery token inside a message. Submissions
+    with a valid token are accepted, and B can revoke a token at the inbox.
+  - **Strangers:** without a token, submissions are rate-limited by the inbox and shown to B
+    as message requests.
+- **Authenticity** comes from the session: only the sender device can derive its keys. No
+  signature is involved, which is what makes these messages deniable.
+- **The sender's own copy** goes to the sender's own inbox if it has one; otherwise its slots
+  for its own devices are published statically under the A↔B tag. Received messages are
+  kept in the device's history (C.B.5).
+- **Unsending** asks the inbox to delete an item not yet fetched. After that it's a control
+  message that clients honour but can't be forced to.
+
+**Sequencer.**
+- **What it orders:** MLS handshake messages (proposals and commits). It assigns each a
+  sequence number and signs `(group, seq, hash chain)`.
+- **Application messages** go statically or by inbox. Their tag comes from the MLS exporter
+  secret of each epoch.
+- **Detecting a lying sequencer:** members include the epoch authenticator in their
+  messages, so divergent orders show up.
+
+**Witness.**
+- **What it does:** on request it fetches an identity's locations and signs
+  `{iid, gen, rev, authority digest, recovery position, at}`.
+- **First contact:** a client asks k of its own witnesses and requires them to agree with
+  what it fetched.
+- **Lapsed locations:** a witness's signed observation that a C.P recovery event was served
+  at a location at a given time can stand in for that location after it has lapsed
+  (C.P.3).
+
+**Negotiation and downgrades.**
+- **Per message:** a sender uses the best tier both sides support, and each message shows
+  whether it was published or delivered.
+- **When a listed service is unreachable:** the authority says the service exists, so a
+  sender knows it's missing. It retries for up to 10 minutes, then falls back to the static
+  tier and marks the message.
+- **Per-conversation delivery setting:** *live preferred* (the default), *live required*
+  (wait instead of falling back), or *static only*.
+- **Why downgrades are tolerable:** an attacker who blocks a service forces the static tier,
+  which is acceptable only because the static tier is sound on its own.
+
+### C.B.10 What changes, and the order of work
+
+**Changes:**
+- **Identity:** the authority gains `box` and `services`, and the device request gains
+  `dbox`. Revocation and recovery rotate the box key.
+- **Core:**
+  - primitives (C.B.1) with vectors;
+  - the record types `coulomb.sealed@1`, `coulomb.keyring@1` and `coulomb.devkeys@1`;
+  - sealed blobs;
+  - indexing by tag (`time` only, never `links`).
+- **Engine:** public and private rules; a device-local private index.
+- **Recovery:** the optional box backup key, set up with the C.P recovery policy.
+- **Microblog:** private follows (with "Publish who I follow"), mutes, bookmarks, drafts and
+  messages.
+
+**Order of work.** Each step lands with its tests.
+1. **C.P recovery policies.** They change the genesis, so they come first.
+2. **Primitives.** `x25519`, `chacha`, `mlkem`, `xwing` and `hpke`, with the RFC 7748,
+   RFC 8439, FIPS 203, X-Wing draft and RFC 9180 vectors, behind native implementations
+   where present.
+3. **The box.**
+   - `box` in the authority, keyrings on grant, revoke and take-over, the box backup key;
+   - sealed records and pair tags;
+   - private rules and the private index, with the "nothing published changes" property
+     test.
+4. **Private follows,** then mutes, bookmarks and drafts.
+5. **Messages, static tier.**
+   - `devkeys` and prekey rotation;
+   - PQXDH, the Double Ratchet with header encryption, and Sesame fan-out;
+   - session reset; history transfer and backup.
+
+   Tests: the Signal specifications' worked examples, and cross-checks against a reference
+   implementation used only in tests, never shipped.
+6. **Live services:** the inbox first (the biggest gain: no archive, strangers, deniability),
+   then prekeys, then witnesses, then the sequencer with MLS.
+7. **External review** of steps 2, 3 and 5 before messages are offered to anyone.
 
 ---
 

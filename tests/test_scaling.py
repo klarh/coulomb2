@@ -214,7 +214,7 @@ def test_microblog_new_post_work_is_bounded(world):
     html = [p for p in out["written"] if not p.startswith("coulomb/")]
     # the new post's page, the newest feed page (+ index), the tag pages, tags.html, the feed
     assert len(html) <= 10, html
-    assert len(eng.recomputed) <= 25, eng.recomputed
+    assert len(eng.recomputed) <= 32, eng.recomputed  # pages plus their data memos (card, list, counts)
     # boundary-only pagination: feed-page list wasn't recomputed by a non-boundary post
     pages = alice.engine.get("microblog.pages@1", ["feed"])
     assert 10 <= len(pages) <= 60
