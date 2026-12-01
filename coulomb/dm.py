@@ -895,17 +895,35 @@ class Messenger:
 
     # --- groups (pairwise slots; tags from the group secret) ---------------------------
 
+    # A static-tier group (no live service): its state (members, where they
+    # publish, a secret) goes to each member over the pairwise sessions, and
+    # messages go under the group's tag with one slot per member device. Any
+    # member may change it, as in Signal's first groups; a change made at the
+    # same time as another may be lost (the later one wins). A sequencer
+    # (MLS) removes that limit: `new_group` uses one when we list one.
+
+    def _where(self, iids) -> dict[str, list[str]]:
+        out = {}
+        for iid in iids:
+            auth = self.repo.authority if iid == self.repo.iid else self.authority(iid)
+            if auth is not None:
+                out[iid.hex()] = list(auth.locations)
+        return out
+
     def create_group(self, members: list[bytes], name: str = "") -> str:
-        """A group with `members` (identities, besides us). Its state goes to
-        each member over the pairwise sessions; messages then go under the
-        group's tag, one slot per member device."""
+        """A static-tier group with `members` (identities, besides us)."""
         members = sorted({m for m in members if m != self.repo.iid})
         if not members or len(members) > MAX_SLOTS:
             raise DMError("a group has 1 to 32 other members")
+        for m in members:
+            if not self.devkeys(m):
+                raise DMError("someone in it hasn't set up messaging yet (no device keys)")
         gid = os.urandom(16).hex()
-        g = {"id": gid, "name": name, "secret": os.urandom(32), "members": sorted([self.repo.iid, *members]),
+        everyone = sorted([self.repo.iid, *members])
+        g = {"id": gid, "name": name, "secret": os.urandom(32), "members": everyone, "where": self._where(everyone),
              "v": 1, "at": self.repo.clock()}
         self.st["groups"][gid] = g
+        self._notice(gid, set(), set(everyone), g["at"])
         self._announce(g, members)
         self.save()
         return gid
@@ -914,34 +932,108 @@ class Messenger:
         for m in to:
             self.send(m, {"type": GROUP, "group": g})
 
+    def _static(self, gid: str) -> dict:
+        g = self.st["groups"].get(gid)
+        if g is None or g.get("removed") or self.repo.iid not in g["members"]:
+            raise DMError("no such group (or you're no longer in it)")
+        return g
+
+    def _change(self, gid: str, members: list[bytes], rekey: bool, tell: list[bytes]) -> dict:
+        g = self._static(gid)
+        members = sorted(set(members))
+        if len(members) > MAX_SLOTS + 1:
+            raise DMError("a group has at most 33 members")
+        new = {**g, "members": members, "v": g["v"] + 1, "at": self.repo.clock(),
+               "where": {k: v for k, v in {**g.get("where", {}), **self._where(set(members) - set(g["members"]))}
+                         .items() if bytes.fromhex(k) in members}}
+        if rekey:
+            new["secret"] = os.urandom(32)
+        self._notice(gid, set(g["members"]), set(members) if self.repo.iid in members else set(g["members"]) - {
+            self.repo.iid}, new["at"])
+        self.st["groups"][gid] = new if self.repo.iid in members else {**new, "removed": True}
+        self._announce(new, [m for m in tell if m != self.repo.iid])
+        self.save()
+        return new
+
+    def add_member(self, gid: str, member: bytes):
+        """Add someone: they get the group's state (they read only messages
+        sent after this: the slots of earlier ones weren't sealed to them)."""
+        g = self._static(gid)
+        if member in g["members"]:
+            return
+        if not self.devkeys(member):
+            raise DMError("they haven't set up messaging yet (no device keys)")
+        self._change(gid, [*g["members"], member], False, [*g["members"], member])
+
     def remove_member(self, gid: str, member: bytes):
         """Everyone else gets a new group secret (so a new tag): the removed
-        member reads nothing sent from now on."""
-        g = self.st["groups"][gid]
-        g = {**g, "members": [m for m in g["members"] if m != member], "secret": os.urandom(32), "v": g["v"] + 1,
-             "at": self.repo.clock()}
-        self.st["groups"][gid] = g
-        self._announce(g, [m for m in g["members"] if m != self.repo.iid])
-        self.save()
+        member reads nothing sent from now on. They're told they were removed."""
+        g = self._static(gid)
+        if member == self.repo.iid:
+            return self.leave_static(gid)
+        self._change(gid, [m for m in g["members"] if m != member], True, g["members"])
+
+    def leave_static(self, gid: str):
+        """Leave: the others get the group without us, and a new secret."""
+        g = self._static(gid)
+        self._change(gid, [m for m in g["members"] if m != self.repo.iid], True, g["members"])
 
     def _absorb_group(self, inner: dict, sender: bytes):
         g = inner.get("group")
         if not (isinstance(g, dict) and isinstance(g.get("id"), str) and isinstance(g.get("secret"), bytes)
-                and isinstance(g.get("members"), list) and self.repo.iid in g["members"] and sender in g["members"]
-                and isinstance(g.get("v"), int) and isinstance(g.get("at"), int)):
+                and isinstance(g.get("members"), list) and all(isinstance(m, bytes) for m in g["members"])
+                and isinstance(g.get("v"), int) and isinstance(g.get("at"), int)
+                and isinstance(g.get("where", {}), dict)):
             return
-        cur = self.st["groups"].get(g["id"])
-        # any current member may change the group (as in Signal's first groups); a stranger may not
-        if cur is None or ((g["v"], g["at"]) > (cur["v"], cur["at"]) and sender in cur["members"]):
-            self.st["groups"][g["id"]] = g
+        me, cur = self.repo.iid, self.st["groups"].get(g["id"])
+        if cur is None:  # a group we're added to, by someone in it
+            if me in g["members"] and sender in g["members"]:
+                self.st["groups"][g["id"]] = g
+                self._notice(g["id"], set(), set(g["members"]), g["at"])
+            return
+        # any current member may change the group (or leave it); a stranger may not
+        if (g["v"], g["at"]) <= (cur["v"], cur["at"]) or sender not in cur["members"]:
+            return
+        if sender not in g["members"] and set(g["members"]) != set(cur["members"]) - {sender}:
+            return  # someone outside the new group may only have left it
+        after = set(g["members"]) if me in g["members"] else set(cur["members"]) - {me}
+        self._notice(g["id"], set(cur["members"]), after, g["at"])
+        self.st["groups"][g["id"]] = g if me in g["members"] else {**cur, "removed": True}
+
+    def static_groups(self) -> list[dict]:
+        """[{"id", "name", "members"}] of our static-tier groups."""
+        return [{"id": gid, "name": g["name"], "members": sorted(g["members"])}
+                for gid, g in self.st["groups"].items() if not g.get("removed") and self.repo.iid in g["members"]]
+
+    # --- groups of either kind -----------------------------------------------------------
+
+    def new_group(self, members: list[bytes], name: str = "") -> str:
+        """A group with `members`: ordered by our sequencer (MLS) if we list
+        one, else a static-tier group (C.B.7), which needs no live service."""
+        if self.repo.authority.service("sequencer") is not None:
+            return self.create_mls_group(members, name)
+        return self.create_group(members, name)
+
+    def all_groups(self) -> list[dict]:
+        """[{"id", "name", "members", "kind": "mls" | "static", "code"}]:
+        only MLS groups have a code (static ones have no agreed order)."""
+        return ([{**g, "kind": "mls"} for g in self.mls_groups()]
+                + [{**g, "kind": "static", "code": None} for g in self.static_groups()])
+
+    def group_add(self, gid: str, iid: bytes):
+        return self.mls_add(gid, iid) if gid in self._groups() else self.add_member(gid, iid)
+
+    def group_remove(self, gid: str, iid: bytes):
+        return self.mls_remove(gid, iid) if gid in self._groups() else self.remove_member(gid, iid)
+
+    def group_leave(self, gid: str):
+        return self.mls_leave(gid) if gid in self._groups() else self.leave_static(gid)
 
     def group_tag(self, g: dict, ep: int) -> bytes:
         return hpke.hkdf(g["secret"], b"coulomb-group-tag/v1" + ep.to_bytes(8, "big"), 16)
 
     def send_group(self, gid: str, inner: dict) -> bytes:
-        g = self.st["groups"].get(gid)
-        if g is None or self.repo.iid not in g["members"]:
-            raise DMError("no such group")
+        g = self._static(gid)
         now = self.repo.clock()
         inner = {**inner, "group": gid}
         eid, ref = self._seal([m for m in g["members"] if m != self.repo.iid], self.group_tag(g, epoch(now)),
@@ -955,7 +1047,7 @@ class Messenger:
         out: dict[bytes, list[bytes]] = {}
         ep = epoch(self.repo.clock())
         for g in self.st["groups"].values():
-            if self.repo.iid not in g["members"]:
+            if self.repo.iid not in g["members"] or g.get("removed"):
                 continue
             tags = [self.group_tag(g, e) for e in range(ep - WINDOW_WEEKS, ep + 2)]
             for m in g["members"]:
@@ -972,7 +1064,7 @@ class Messenger:
         st, store, new = self.st, self.repo.store, []
         ep = epoch(self.repo.clock())
         for gid, g in list(st["groups"].items()):
-            if self.repo.iid not in g["members"]:
+            if self.repo.iid not in g["members"] or g.get("removed"):
                 continue
             for e_ in range(ep - WINDOW_WEEKS, ep + 2):
                 tag = self.group_tag(g, e_)
@@ -1266,6 +1358,9 @@ class Messenger:
         after = set() if st.get("removed") else {x["iid"] for x in mls.members(st)}
         if st.get("removed") or (st["me"] in mls.leaving(st)):
             after = before - {self.repo.iid}
+        self._notice(gid, before, after, at)
+
+    def _notice(self, gid: str, before: set, after: set, at: int):
         added, removed = sorted(after - before), sorted(before - after)
         if not (added or removed):
             return
@@ -1281,6 +1376,12 @@ class Messenger:
                 for iid, where in mls.directory(g["state"]).items():
                     if iid != self.repo.iid and where:
                         out.setdefault(iid, where)
+        for g in self.st["groups"].values():
+            if not g.get("removed") and self.repo.iid in g["members"]:
+                for k, where in (g.get("where") or {}).items():
+                    iid = bytes.fromhex(k) if isinstance(k, str) else None
+                    if iid in g["members"] and iid != self.repo.iid and isinstance(where, list) and where:
+                        out.setdefault(iid, [u for u in where if isinstance(u, str)])
         return out
 
     def maintain_groups(self) -> int:

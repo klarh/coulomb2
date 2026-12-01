@@ -257,6 +257,34 @@ def test_groups(world):
     b.dm.receive([a.iid, c.iid])
     c.dm.receive([a.iid, b.iid])
     assert texts(b, gid)[-1] == "without carol" and "without carol" not in texts(c, gid)
+    assert c.dm.static_groups() == []  # carol was told she's out
+    assert [x["inner"]["removed"] for x in c.dm.conversation(gid) if x["inner"]["type"] == "coulomb.mls-members@1"
+            and x["inner"]["removed"]] == [[c.iid]]
+
+    # bob adds carol back; then leaves, telling the others
+    b.dm.add_member(gid, c.iid)
+    deliver(world, b, "bob", a, c)
+    a.dm.receive([b.iid, c.iid])
+    c.dm.receive([a.iid, b.iid])
+    assert [g["members"] for g in c.dm.static_groups()] == [sorted([a.iid, b.iid, c.iid])]
+    b.dm.leave_static(gid)
+    assert b.dm.static_groups() == []
+    deliver(world, b, "bob", a, c)
+    a.dm.receive([b.iid, c.iid])
+    c.dm.receive([a.iid, b.iid])
+    assert a.dm.static_groups()[0]["members"] == sorted([a.iid, c.iid]) == c.dm.static_groups()[0]["members"]
+    c.dm.send_group(gid, note("just us two"))
+    deliver(world, c, "carol", a, b)
+    a.dm.receive([b.iid, c.iid])
+    b.dm.receive([a.iid, c.iid])
+    assert texts(a, gid)[-1] == "just us two" and "just us two" not in texts(b, gid)
+    # a former member can't change the group any more
+    b.dm.st["groups"][gid] = {**b.dm.st["groups"][gid], "removed": False, "members": sorted([a.iid, b.iid, c.iid])}
+    b.dm.add_member(gid, b.iid)  # (no-op: already "in")
+    b.dm._announce({**b.dm.st["groups"][gid], "v": 99}, [a.iid])
+    deliver(world, b, "bob", a)
+    a.dm.receive([b.iid, c.iid])
+    assert a.dm.static_groups()[0]["members"] == sorted([a.iid, c.iid])
 
 
 def test_history_transfer_and_backup(world):

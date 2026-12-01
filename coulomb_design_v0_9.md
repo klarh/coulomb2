@@ -1747,9 +1747,10 @@ state in one file and prints its key. The authority lists `services`
   identity verifies itself when fetched. `Messenger.contacts()` lists the identities to read,
   and the microblog subscribes to those it doesn't follow privately, for their profile, device
   keys and our tags only. The history records who joined and left (`coulomb.mls-members@1`).
-- **In the app:** Messages has a Groups section. You can start a group with people you follow
-  (this needs a sequencer among your services; joining doesn't), add and remove people, leave,
-  and see the group code. Membership notices show in the conversation.
+- **In the app:** Messages has a Groups section. You can start a group with people you follow,
+  add and remove people, leave, and see the group code. Membership notices show in the
+  conversation. With a sequencer among your services, a new group is an MLS group; without
+  one, it's a static-tier group (C.L.0), so groups never need a live service.
 - **The sequencer** sees a group id, sizes and times, never members or content. Posts are
   signed with the group's posting key, derived from each epoch's exporter secret: a commit names
   the next epoch's key, so removed members can't post. Fetches may be signed with any key the
@@ -1900,6 +1901,34 @@ broken or malicious, things are only slower or unavailable, never less safe.
 - **Nobody tells the reader.** `hints.py` pushes to an HTTP server the reader runs, which a phone or
   browser can't. The app never syncs by itself.
 - **Fan-in.** A reader fetches each source, and each group member reads every other member.
+
+### C.L.0 Static hosting alone is a complete deployment
+
+**Requirement.** Nobody has to run or borrow any live service. Everything that static files
+*can* carry works with them alone, and a live piece only adds speed or a guarantee on top. This
+is what an identity with only a static host (and no services listed) has:
+
+| Feature | Static hosting alone | What a live piece adds |
+|---|---|---|
+| Posts, replies, reactions, edits, deletes, follows, profiles, the site | everything | a content host: seconds instead of a deploy's minute |
+| Private follows, mutes, bookmarks, drafts (the box) | everything | — |
+| One-to-one messages | everything (C.B.7), PQ forward secrecy after the first exchange | inbox: unpublished, deniable; prekeys: first-message forward secrecy |
+| Groups | static-tier groups (C.B.7): add, remove, leave, a directory of members' locations, membership notices, replies, reactions, edits | sequencer: MLS (one agreed order, so changes made at the same moment don't conflict; cheaper for larger groups) |
+| New devices, revocation, recovery | everything | witnesses: first-contact checks |
+| Learning that something is new | the app polls the sites it reads: every 20 s while a conversation is open, every 2 min otherwise, backing off to 10 min when they fail (`POLL` in the app) | push: a wake-up instead of polling |
+
+**What can't work on static files, by their nature:**
+- **Messages from strangers.** A reader only reads sources it subscribes to, so someone it
+  doesn't follow can't reach it. An inbox can.
+- **Hearing about replies from people you don't follow.** For the same reason, this needs a
+  query service.
+- **Instant delivery.** Polling is as fast as the polling interval and the host's publishing.
+
+**Static-tier groups** have one known limit: any member may change the group, and when two
+change it at the same moment, the later change wins. A group's state goes to each member over
+the pairwise sessions, and a member who is removed is told so. `Messenger.new_group` makes an MLS
+group when we list a sequencer, else a static-tier one; `all_groups`, `group_add`,
+`group_remove` and `group_leave` handle both kinds, so the app treats them alike.
 
 ### C.L.1 Layers
 

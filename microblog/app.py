@@ -491,20 +491,25 @@ class App:
     # --- groups (MLS, C.B.9) ----------------------------------------------------------------
 
     def can_create_groups(self) -> bool:
-        """Starting a group needs a sequencer among my services (joining doesn't)."""
-        return self.repo.authority.service("sequencer") is not None
+        """Groups always work. With a sequencer among my services, mine are
+        MLS groups; without one, static-tier groups (no live service)."""
+        return True
+
+    def group_kind(self) -> str:
+        """What a group I start now is: "mls" (I list a sequencer) or "static"."""
+        return "mls" if self.repo.authority.service("sequencer") is not None else "static"
 
     def groups(self) -> list[dict]:
         """[{"id", "name", "members": [iid], "at", "last", "unread", "code"}], newest first."""
         out = []
-        for g in self.repo.dm.mls_groups():
+        for g in self.repo.dm.all_groups():
             items = self.repo.dm.messages(g["id"])
             out.append({**g, "at": max((x["at"] for x in items), default=0), "last": self._last(items),
                         "unread": self.repo.dm.unread(g["id"])})
         return sorted(out, key=lambda g: -g["at"])
 
     def group(self, gid: str) -> dict:
-        g = next((x for x in self.repo.dm.mls_groups() if x["id"] == gid), None)
+        g = next((x for x in self.repo.dm.all_groups() if x["id"] == gid), None)
         if g is None:
             raise ValueError("no such group (or you're no longer in it)")
         return g
@@ -514,28 +519,29 @@ class App:
         iids = [i for i in dict.fromkeys(iids) if i != self.me]
         if not iids:
             raise ValueError("choose who's in the group")
-        if not self.can_create_groups():
-            raise ValueError("starting a group needs a sequencer: add one under Devices, Live services")
-        return self.repo.dm.create_mls_group(iids, name.strip()[:80])
+        try:
+            return self.repo.dm.new_group(iids, name.strip()[:80])
+        except DMError as e:
+            raise ValueError(str(e)) from None
 
     def send_group(self, gid: str, text: str, reply: bytes | None = None) -> bytes:
         msg = self._message(text, reply)
         self.group(gid)
         if reply:
             self.repo.dm._target(gid, reply)
-        return self.repo.dm.send_mls(gid, msg)
+        return self.repo.dm.send_to(gid, msg)
 
     def group_add(self, gid: str, iid: bytes):
         self.group(gid)
-        self.repo.dm.mls_add(gid, iid)
+        self.repo.dm.group_add(gid, iid)
 
     def group_remove(self, gid: str, iid: bytes):
         self.group(gid)
-        self.repo.dm.mls_remove(gid, iid)
+        self.repo.dm.group_remove(gid, iid)
 
     def leave_group(self, gid: str):
         self.group(gid)
-        self.repo.dm.mls_leave(gid)
+        self.repo.dm.group_leave(gid)
 
     def group_messages(self, gid: str) -> list[dict]:
         """[{"id", "ref", "mine", "at", "text", "from", "edited", "deleted",

@@ -78,9 +78,10 @@ def test_app_flow(tmp_path, monkeypatch):
     run(app._messages_loaded())
     assert "Follow someone first (under People)." in texts(app.conv_box)
     run(app._groups_loaded())
-    assert any(t.startswith("To start a group, add a sequencer") for t in texts(app.groups_box))
+    assert "New group" in [getattr(w, "text", None) for w in widgets(app.groups_box)]  # no sequencer needed
     run(app.open_new_group())
     assert app.screen == "messages" and app.new_group_who == []
+    assert any(t.startswith("It works through your sites alone.") for t in texts(app.root))
     run(app.on_create_group(None))  # nobody chosen: an error on the status line, not a crash
     assert app.status.text.startswith("Creating the group failed"), app.status.text
     app.go("messages")
@@ -119,6 +120,14 @@ def test_app_flow(tmp_path, monkeypatch):
     edit_btn = next(w for w in widgets(app.grp_list) if getattr(w, "text", None) == "Edit")
     edit_btn.on_press()
     assert app.grp_in.value == "yes" and "Editing your message" in texts(app.msg_ctx["banner"])
+    # polling needs no live service: sooner while a conversation is open, slower after failures
+    from coulomb_app.app import POLL
+    assert app.poll_delay(0) == POLL[0] and app.poll_delay(1) == POLL[1] and app.poll_delay(9) == POLL[2]
+    canned["group"]["messages"].append({"id": "05", "ref": "dd" * 32, "at": 6, "mine": False, "text": "new one",
+                                        "from": "c1ibob", "name": "Bob", "edited": None, "deleted": False,
+                                        "reactions": {}, "reply": None})
+    assert run(app.background_sync()) and "new one" in texts(app.grp_list)
+    assert app.status.text == ""  # quietly
     assert "You joined, with Bob · " in "".join(texts(app.grp_list))
     assert "Bob" in texts(app.grp_members) and any(t.startswith("Group code: 0123456789") for t in
                                                    texts(app.grp_members))
@@ -238,12 +247,13 @@ def make_app(tmp_path, monkeypatch):
 
 
 def settle(run):
-    """Let the UI's background tasks (loads, pictures) finish; the flusher runs forever."""
+    """Let the UI's background tasks (loads, pictures) finish; the flusher and the syncer run forever."""
     import asyncio
 
     loop = run.__self__
     for _ in range(100):
-        pending = [t for t in asyncio.all_tasks(loop) if not t.done() and "_flusher" not in repr(t.get_coro())]
+        pending = [t for t in asyncio.all_tasks(loop) if not t.done()
+                   and not any(f in repr(t.get_coro()) for f in ("_flusher", "_syncer"))]
         if not pending:
             return
         run(asyncio.wait(pending, timeout=2))

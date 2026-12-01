@@ -825,11 +825,12 @@ class Profile:
         self.app.delete_message(self._conv(conv), bytes.fromhex(ref))
 
     def groups(self) -> dict:
-        """{"groups": [{"id", "name", "members", "at", "last"}], "can_create"}:
-        starting a group needs a sequencer among your services."""
-        return {"can_create": self.app.can_create_groups(),
+        """{"groups": [{"id", "name", "members", "at", "last", "unread", "kind"}],
+        "can_create", "kind"}: "kind" of a new group is "mls" with a sequencer
+        among your services, else "static" (no live service needed)."""
+        return {"can_create": self.app.can_create_groups(), "kind": self.app.group_kind(),
                 "groups": [{"id": g["id"], "name": g["name"], "members": len(g["members"]), "at": g["at"],
-                            "last": g["last"], "unread": g["unread"]} for g in self.app.groups()]}
+                            "last": g["last"], "unread": g["unread"], "kind": g["kind"]} for g in self.app.groups()]}
 
     def group(self, gid: str) -> dict:
         """{"id", "name", "code", "members": [{"identity", "name", "me"}],

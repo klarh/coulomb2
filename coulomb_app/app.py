@@ -48,6 +48,7 @@ WEB = sys.platform == "emscripten"
 FAILED = object()  # run()'s result when the call raised (the message is in the status line)
 REACTIONS = ("👍", "❤️", "😂", "😮", "😢", "🎉")
 BACKOFF = (5, 300)  # seconds: first retry, longest wait
+POLL = (20, 120, 600)  # seconds between background syncs: a conversation open, otherwise, longest after failures
 
 VIEWS = (("home", "Home"), ("site", "Site"), ("people", "People"), ("messages", "Messages"), ("devices", "Devices"),
          ("publish", "Publish"), ("you", "You"))
@@ -140,6 +141,8 @@ class CoulombApp(toga.App):
         self.kick = asyncio.Event()  # wakes the flusher
         self.backoff = BACKOFF[0]
         self._flusher_task = None
+        self._syncer_task = None
+        self.msg_view = None  # which messages screen is open: "list", "conversation", "group", "new"
         if WEB:
             self.client = None
             self._listen_online()
@@ -234,7 +237,50 @@ class CoulombApp(toga.App):
     async def _ensure_flusher(self):
         if self._flusher_task is None:
             self._flusher_task = asyncio.ensure_future(self._flusher())
+        if self._syncer_task is None:
+            self._syncer_task = asyncio.ensure_future(self._syncer())
         self.publish_soon(reset=True)
+
+    # Fetching what's new needs no live service: the app polls the sites it
+    # reads (static hosting alone, design C.L), more often while a
+    # conversation is open. A wake-up service, where one is set up, only
+    # makes this sooner.
+
+    def poll_delay(self, fails: int) -> int:
+        if fails:
+            return min(POLL[2], POLL[1] * 2 ** (fails - 1))
+        return POLL[0] if self.screen == "messages" and self.msg_view in ("conversation", "group") else POLL[1]
+
+    async def _syncer(self):
+        fails = 0
+        while True:
+            await asyncio.sleep(self.poll_delay(fails))
+            if self.pid is None:
+                continue
+            fails = 0 if await self.background_sync() else fails + 1
+
+    async def background_sync(self) -> bool:
+        """Fetch what's new (quietly: no status line), then refresh what's on
+        screen. Returns whether the sync worked."""
+        pid, screen = self.pid, self.screen
+        try:
+            n = await self.call("sync", pid)
+        except Exception:  # noqa: BLE001 -- offline, or a site out of reach: try again later
+            return False
+        self.publish_soon()  # (a sync may write: this device's message keys, group upkeep)
+        if pid != self.pid or screen != self.screen:
+            return True  # the user moved on meanwhile
+        if screen == "messages":
+            if self.msg_view == "conversation":
+                await self._conversation_loaded()
+            elif self.msg_view == "group":
+                await self._group_loaded()
+            elif self.msg_view == "list":
+                await self._messages_loaded()
+                await self._groups_loaded()
+        elif n and screen in ("home", "site") and not (getattr(self, "compose", None) and self.compose.value):
+            await self.refresh_page()
+        return True
 
     async def _flusher(self):
         delay = None
@@ -923,6 +969,7 @@ class CoulombApp(toga.App):
     # --- Messages -----------------------------------------------------------------------
 
     def view_messages(self):
+        self.msg_view = "list"
         self.conv_box = col()
         self.groups_box = col()
         asyncio.ensure_future(self._messages_loaded())
@@ -960,6 +1007,7 @@ class CoulombApp(toga.App):
             self.conv_box.add(muted("Follow someone first (under People)."))
 
     def open_conversation(self, identity: str, name: str):
+        self.msg_view = "conversation"
         self.msg_peer, self.msg_name = identity, name
         self.msg_list = col()
         self.msg_in = theme.text_area(2, placeholder="Message")
@@ -1102,12 +1150,11 @@ class CoulombApp(toga.App):
         if not gs["groups"]:
             box.add(muted("No groups yet. When someone adds you to one, it shows up here.", margin_bottom=8))
         if gs["can_create"]:
-            box.add(button("New group", lambda w: asyncio.ensure_future(self.open_new_group()), margin_top=M))
-        else:
-            box.add(hint("To start a group, add a sequencer under Devices → Live services. You can be added to "
-                         "other people's groups without one."))
+            box.add(button("New group", lambda w: asyncio.ensure_future(self.open_new_group(gs["kind"])),
+                           margin_top=M))
 
-    async def open_new_group(self):
+    async def open_new_group(self, kind: str = "static"):
+        self.msg_view = "new"
         fs = await self.run("Loading", "following", self.pid)
         if fs is FAILED:
             return
@@ -1118,7 +1165,10 @@ class CoulombApp(toga.App):
         self.show(col(self.header(), self.nav("messages"), back,
                       card(h2("New group"),
                            muted("End-to-end encrypted to every device of everyone in it. People's new devices "
-                                 "join by themselves.", margin_bottom=10),
+                                 "join by themselves.", margin_bottom=4),
+                           hint("It works through your sites alone. Changes made at the same moment by two people "
+                                "can conflict (the later one wins); a sequencer under Devices → Live services "
+                                "removes that, and makes larger groups cheaper.") if kind == "static" else None,
                            field("Name", self.new_group_name),
                            h2("Who's in it"), people,
                            button("Create group", self.on_create_group, "primary", margin_top=M))),
@@ -1132,6 +1182,7 @@ class CoulombApp(toga.App):
             self.open_group(out["id"])
 
     def open_group(self, gid: str):
+        self.msg_view = "group"
         self.grp_id = gid
         self.grp_title = col()
         self.grp_list = col()
@@ -1187,9 +1238,10 @@ class CoulombApp(toga.App):
             box.add(row(pick, button("Add", lambda w: asyncio.ensure_future(self._group_change(
                 "Adding", "group_add", others[names.index(str(pick.value))]["identity"])), margin_left=M),
                 margin_top=M, align_items="center"))
-        box.add(muted(f"Group code: {g['code']}. Everyone in the group sees the same code; if someone's "
-                      "differs, the group's sequencer may be showing you different versions of it.",
-                      margin_top=10, margin_bottom=M))
+        if g.get("code"):
+            box.add(muted(f"Group code: {g['code']}. Everyone in the group sees the same code; if someone's "
+                          "differs, the group's sequencer may be showing you different versions of it.",
+                          margin_top=10, margin_bottom=M))
         leave = row(button("Leave group…", lambda w: self._leave_prompt(leave), "danger"))
         box.add(leave)
 

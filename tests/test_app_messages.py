@@ -1,6 +1,8 @@
 """Messages in the app, headless: two identities on their own fake GitHub
 sites follow each other and talk; nothing readable is published."""
 
+import pytest
+
 from coulomb_app.controller import Client
 from tests.fake_github import FakeGitHub
 from tests.test_app_controller import Net, github
@@ -117,9 +119,12 @@ def test_inbox_service_and_witnesses_from_the_app(tmp_path):
     assert alice.conversation(a, bob_id)[0]["via"] == "inbox" and inbox.state["items"] == {}
 
 
-def test_groups_from_the_app(tmp_path):
+@pytest.mark.parametrize("kind", ["mls", "static"])
+def test_groups_from_the_app(tmp_path, kind):
     """Alice starts a group with Bob and Carol, who don't follow each other:
-    each still reads the other's messages (the group says where they are)."""
+    each still reads the other's messages (the group says where they are).
+    With a sequencer it's an MLS group; without, a static-tier group: the
+    same, with no live service at all."""
     from coulomb.crypto import SigningKey
     from coulomb.ids import b32
     from coulomb.services import LocalNet, Sequencer
@@ -147,15 +152,16 @@ def test_groups_from_the_app(tmp_path):
                       ("carol", "alice", A_LOC)):
         cl[a].follow(ids[a], me[b], loc)
     sync("alice", "bob", "carol")
-    assert not cl["bob"].groups(ids["bob"])["can_create"]  # no sequencer
     A, a = cl["alice"], ids["alice"]
-    assert not A.groups(a)["can_create"]
-    A.set_services(a, [{"kind": "sequencer", "url": "https://seq.example/", "key": b32(seq.key.public)}])
-    assert A.groups(a)["can_create"]
+    assert A.groups(a)["can_create"] and A.groups(a)["kind"] == "static"  # no sequencer: still groups
+    if kind == "mls":
+        A.set_services(a, [{"kind": "sequencer", "url": "https://seq.example/", "key": b32(seq.key.public)}])
+        assert A.groups(a)["kind"] == "mls"
     gid = A.create_group(a, "Trio", [me["bob"], me["carol"]])["id"]
     A.flush()
     sync("bob", "carol", "bob")
-    assert [g["name"] for g in cl["bob"].groups(ids["bob"])["groups"]] == ["Trio"]
+    assert [(g["name"], g["kind"]) for g in cl["bob"].groups(ids["bob"])["groups"]] == [("Trio", kind)]
+    assert (A.group(a, gid)["code"] is None) == (kind == "static")
 
     cl["carol"].send_group(ids["carol"], gid, "hi from carol")
     sync("carol", "bob")
@@ -171,8 +177,9 @@ def test_groups_from_the_app(tmp_path):
     for gh in ghs.values():
         assert b"hi from carol" not in b"".join(gh.files().values())
 
-    # carol leaves; alice (the group's first device) carries it out at her next sync
+    # carol leaves; alice (MLS: the group's first device) carries it out at her next sync
     cl["carol"].leave_group(ids["carol"], gid)
+    cl["carol"].flush()  # (static: the others learn it from her site; MLS: from the sequencer)
     assert cl["carol"].groups(ids["carol"])["groups"] == []
     sync("alice", "bob")
     g = A.group(a, gid)
