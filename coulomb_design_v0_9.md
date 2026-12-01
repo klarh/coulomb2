@@ -1004,6 +1004,34 @@ What is still O(N/64) per change: the pack catalog (one file listing every pack)
 - From then on the device signs authority updates itself, and the envelope carries its cert.
 - `revoke_admin(key)` adds the key to `revoked`.
 
+**Adding a device with one code** (`coulomb/pairing.py`, the app's Devices → Add a device; tests
+in `tests/test_add_device.py`).
+- **The code:** an admin device makes an add-device code holding the identity, the home
+  destination's site address, the home destination with what it needs to publish, and a fresh
+  32-byte pairing key. A content host needs no credentials; a GitHub token or S3 secret does
+  ride along. The code is shown once and works for an hour. The pairing key is kept sealed with
+  the destination secrets.
+- **Joining:** the new device pastes it (`Client.join_with_code`) and joins as before
+  (`Repo.join`). With no other input, it sends its device request back sealed under the pairing
+  key: an unsigned submission to the identity's own inbox, which only its devices read. Without
+  an inbox, or if the inbox is unreachable, the request is shown for pasting, as before.
+- **Approving:**
+  - The admin device picks pairing items out of its inbox; the message reader sets them aside
+    (`st["pair_inbox"]`) instead of treating them as messages.
+  - It shows the new device's label and three check words (a hash of the request); the new
+    device shows the same words.
+  - **Emoji instead of words, optionally:** a button on either screen swaps the words for seven
+    emoji from Matrix's 64-emoji verification table, each with its name. The emoji come from a
+    separate hash of the same request (42 bits; the words carry 60), and the choice holds for the
+    session.
+  - Granting takes one tap, with the admin and history choices made with the code.
+  - An admin certificate goes back sealed the same way; the new device installs it once it's
+    granted.
+- **Security:** the code grants nothing by itself. A request is granted only by a person on an
+  admin device who has compared the words. Someone holding a leaked code can only submit a
+  request, which the words expose, but does get any credentials it carries.
+- **The new device's waiting screen** checks every few seconds and moves on once granted.
+
 **A round** (`Repo.sync_publish(fetcher, target, render=None)`, the steps of §10):
 1. Push own commits/objects and the own writer head.
 2. Read the live `mine` head *H* and pull every writer above our coverage.

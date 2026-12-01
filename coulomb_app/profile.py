@@ -18,11 +18,13 @@ from __future__ import annotations
 
 import base64
 import json
+import os
 import shutil
 import sys
 import time
 from pathlib import Path
 
+from coulomb import pairing
 from coulomb.codec import decode, encode
 from coulomb.identity import valid_location
 from coulomb.ids import (
@@ -282,7 +284,13 @@ class Profile:
         app = App(repo, self.client.fetcher)
         repo.bootstrap(f, selections=app.own_selections())
         self._app = app
+        if self.client.service_net is not None:
+            repo.dm.net = self.client.service_net
         self._save(ready=True, name=self._app.name(repo.iid))
+        try:
+            self._finish_join()
+        except Exception:  # noqa: BLE001, S110 -- the certificate can come later (sync looks again)
+            pass
         return True
 
     def grant(self, request: str, admin: bool = False, history: bool = False) -> str | None:
@@ -295,6 +303,146 @@ class Profile:
 
     def install_admin(self, cert: str):
         self.repo.install_admin(decode(unb32(cert.strip())))
+
+    # --- adding a device with one code (coulomb.pairing, C.B.10) -----------------------------
+
+    def _pairings(self) -> dict:
+        """{pairing id: {"key", "admin", "history", "at"}} still open (kept sealed)."""
+        now = int(time.time() * 1000)
+        return {i: p for i, p in (self.secrets().get("_pairings") or {}).items()
+                if now - p["at"] < pairing.PAIRING_TTL_MS}
+
+    def _set_pairings(self, pend: dict):
+        s = self.secrets()
+        s["_pairings"] = pend
+        self._save_secrets(s)
+
+    def add_device_code(self, admin: bool = False, history: bool = False) -> dict:
+        """(Admin device.) A one-time code for a new device: it holds the
+        identity, the site address, the home destination with its
+        credentials, and a pairing key. Returns {"code", "id", "inbox"
+        (whether the new device's request comes back by itself)}."""
+        if not self.repo.is_admin:
+            raise ValueError("only an admin device can add devices")
+        home = self._home()
+        if home is None:
+            raise dst.DestinationError("publish your site somewhere first (Publish): a new device needs a home")
+        secret = {k: v for k, v in (self.secrets().get(home["id"]) or {}).items() if k != "invite"}
+        cfg = {k: v for k, v in home.items() if k != "id"}
+        key = os.urandom(32)
+        pid = b32(pairing.kid(key))
+        self._set_pairings({**self._pairings(), pid: {"key": b32(key), "admin": bool(admin),
+                                                      "history": bool(history), "at": int(time.time() * 1000)}})
+        inbox = self.repo.authority.service("inbox")
+        if inbox is not None:  # (enrolled now, if it wasn't: the new device's request goes there)
+            try:
+                self.repo.dm._own(inbox, "fetch")
+            except Exception:  # noqa: BLE001 -- unreachable or not published yet: pasting works anyway
+                inbox = None
+        return {"code": pairing.make_code(self.repo.iid, home.get("location") or self.repo.authority.locations[0],
+                                          [{**cfg, **secret}], key),
+                "id": pid, "inbox": inbox is not None}
+
+    def cancel_device_code(self, pair_id: str):
+        self._set_pairings({i: p for i, p in self._pairings().items() if i != pair_id})
+
+    def device_requests(self) -> list[dict]:
+        """(Admin device.) Requests that came back through the inbox for an
+        open code: [{"id", "label", "words", "request"}]. Granting is
+        `approve_device`, once you've checked the words match."""
+        pend = self._pairings()
+        if not pend:
+            return []
+        dm = self.repo.dm
+        dm.fetch_inbox(list(dm.contacts()))
+        dm.save()
+        keys = {pairing.kid(unb32(p["key"])): (i, unb32(p["key"])) for i, p in pend.items()}
+        out, seen = [], set()
+        for data in dm.st.get("pair_inbox", []):
+            got = pairing.open_item([k for _, k in keys.values()], data)
+            req = got and got[1].get("request")
+            if not isinstance(req, bytes) or req in seen:
+                continue
+            seen.add(req)
+            out.append({"id": keys[pairing.kid(got[0])][0], **self.inspect_request(b32(req)), "request": b32(req)})
+        return out
+
+    def inspect_request(self, request: str) -> dict:
+        """{"label", "words"} of a device request (pasted, or from the inbox)."""
+        raw = unb32(request.strip())
+        req = decode(raw)
+        if not (isinstance(req, dict) and isinstance(req.get("key"), bytes)):
+            raise ValueError("that isn't a device request")  # noqa: TRY004 -- a user's input
+        return {"label": str(req.get("label") or "device"), "words": pairing.check_words(raw),
+                "emoji": pairing.check_emoji(raw)}
+
+    def approve_device(self, pair_id: str, request: str) -> dict:
+        """(Admin device.) Grant the device whose request came back for code
+        `pair_id`, with what the code was made for (admin, history). An
+        admin certificate goes back through the inbox. Returns {"label",
+        "cert"}: the certificate only if it couldn't be sent (then paste it)."""
+        p = self._pairings().get(pair_id)
+        if p is None:
+            raise ValueError("that code expired or was cancelled: make a new one")
+        info = self.inspect_request(request)
+        cert = self.grant(request, p["admin"], p["history"])
+        key = unb32(p["key"])
+        sent = False
+        inbox = self.repo.authority.service("inbox")
+        if cert and inbox is not None:
+            try:
+                self.repo.dm._own(inbox, "submit", {"to": self.repo.iid,
+                                                    "item": pairing.seal(key, {"cert": unb32(cert)})})
+                sent = True
+            except Exception:  # noqa: BLE001 -- unreachable: shown for pasting instead
+                sent = False
+        self.cancel_device_code(pair_id)
+        dm = self.repo.dm
+        dm.st["pair_inbox"] = [d for d in dm.st.get("pair_inbox", []) if pairing.open_item([key], d) is None]
+        dm.save()
+        return {"label": info["label"], "cert": None if sent or not cert else cert}
+
+    def send_join_request(self, key: bytes, request: str) -> dict:
+        """(New device.) Send our device request back sealed with the code's
+        pairing key, through the identity's inbox. Returns {"sent", "words"}."""
+        from coulomb.services import HttpNet, call
+
+        raw = unb32(request)
+        self._save(joining={"key": b32(key), "at": int(time.time() * 1000)})
+        repo = self._open()
+        try:
+            inbox = repo.authority.service("inbox")
+            sent = False
+            if inbox is not None:
+                try:
+                    call(self.client.service_net or HttpNet(), inbox, "submit",
+                         {"to": repo.iid, "item": pairing.seal(key, {"request": raw})})
+                    sent = True
+                except Exception:  # noqa: BLE001 -- out of reach: the request is shown for pasting
+                    sent = False
+        finally:
+            repo.store.close()
+        return {"sent": sent, "words": pairing.check_words(raw), "emoji": pairing.check_emoji(raw)}
+
+    def _finish_join(self):
+        """(New device, once granted.) Pick up an admin certificate the
+        granting device sent back, if any; stop looking after a while."""
+        j = self.settings.get("joining")
+        if not j or not self.repo.keys.get("wid"):
+            return
+        key = unb32(j["key"])
+        dm = self.repo.dm
+        dm.fetch_inbox(list(dm.contacts()))
+        for data in list(dm.st.get("pair_inbox", [])):
+            got = pairing.open_item([key], data)
+            if got and isinstance(got[1].get("cert"), bytes):
+                self.repo.install_admin(decode(got[1]["cert"]))
+                j = None
+                break
+        dm.st["pair_inbox"] = [d for d in dm.st.get("pair_inbox", []) if pairing.open_item([key], d) is None]
+        dm.save()
+        if j is None or int(time.time() * 1000) - j["at"] > pairing.PAIRING_TTL_MS:
+            self._save(joining=None)
 
     # --- destinations ------------------------------------------------------------------------
 
@@ -931,6 +1079,11 @@ class Profile:
     def sync(self) -> int:
         """Fetch followed accounts; returns how many new entries arrived."""
         reps = self.app.sync()
+        if self.settings.get("joining"):
+            try:
+                self._finish_join()
+            except Exception:  # noqa: BLE001, S110 -- tried again at the next sync
+                pass
         return sum(len(getattr(r, "added", ()) or ()) for r in reps.values())
 
     def timeline(self, n: int = 50) -> list[Post]:

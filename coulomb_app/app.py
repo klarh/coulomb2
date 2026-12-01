@@ -110,6 +110,17 @@ def short_id(identity: str) -> str:
     return identity[:14] + "…" if len(identity) > 16 else identity
 
 
+def device_label() -> str:
+    """What a joining device calls itself on the granting device."""
+    if WEB:
+        return "browser"
+    if sys.platform in ("android", "ios") or getattr(toga.platform, "current_platform", "") in ("android", "iOS"):
+        return "phone"
+    import socket
+
+    return (socket.gethostname().split(".")[0] or "computer")[:40]
+
+
 def readonly(value: str, multiline: bool = False):
     w = theme.text_area(3, value=value, readonly=True) if multiline else toga.TextInput(value=value, readonly=True)
     if WEB and not multiline:
@@ -144,6 +155,7 @@ class CoulombApp(toga.App):
         self._flusher_task = None
         self._syncer_task = None
         self._waker_task = None
+        self.check_emoji = False  # device checks as emoji instead of words (this session)
         self.push_on = False  # a push service is waking this device (polling slows down)
         self.msg_view = None  # which messages screen is open: "list", "conversation", "group", "new"
         if WEB:
@@ -413,8 +425,14 @@ class CoulombApp(toga.App):
         self.api_in = toga.TextInput(placeholder="empty for github.com")
         self.pass_in = toga.PasswordInput(placeholder="at least 8 characters")
         self.name_box = field("Your name", self.name_in, "Shown on your site and to people who follow you.")
-        self.ident_box = field("Your identity", self.ident_in,
-                               "On a device that already posts: You → copy the identity (c1i…).")
+        self.code_in = theme.text_area(3, placeholder="coulomb-device:…")
+        self.ident_box = col(
+            field("Code from your other device", self.code_in,
+                  "On a device that already posts: Devices → Add a device → Make a code. With a code, "
+                  "you can skip everything below."),
+            field("Or, without a code: your identity", self.ident_in,
+                  "On a device that already posts: You → copy the identity (c1i…). Then fill in your site "
+                  "and where it's published."))
         self.rec_in = toga.PasswordInput(placeholder="64 hexadecimal characters")
         self.recover_box = col(
             field("Your identity", self.ident_in, "It's on your site: the coulomb-identity in any page's source, "
@@ -480,8 +498,8 @@ class CoulombApp(toga.App):
         loc = self.loc_in.value.strip()
         if (self.dest_mode.value or "") == INVITE:
             if (self.mode.value or CREATE) != CREATE:
-                return self.set_status("An invite sets up a new identity. To add this device to yours, choose "
-                                       "publishing later (or add the host under Publish).", "err")
+                return self.set_status("An invite sets up a new identity. To add this device to yours, paste "
+                                       "the code from your other device instead (Devices → Add a device).", "err")
             passphrase = self.pass_in.value if self.ov.get("needs_passphrase") and WEB else None
             made = await self.run("Creating", "create_from_invite", self.name_in.value, self.invite_in.value,
                                   self.site_in.value, None, passphrase)
@@ -521,11 +539,17 @@ class CoulombApp(toga.App):
                 self.show_recovery(made["recovery"])
                 await self._ensure_flusher()
         else:
-            joined = await self.run("Joining", "join", self.ident_in.value, loc, dests, "phone", passphrase)
+            code = self.code_in.value.strip()
+            if code:
+                joined = await self.run("Joining", "join_with_code", code, device_label(), passphrase)
+            else:
+                joined = await self.run("Joining", "join", self.ident_in.value, loc, dests, device_label(),
+                                        passphrase)
             if joined is not FAILED:
                 self.pid, self.last_status = joined["id"], None
                 await self.reload_overview()
-                self.show_waiting(joined["request"])
+                self.show_waiting(joined["request"], joined.get("words"), joined.get("sent", False),
+                                  joined.get("emoji"))
 
     def show_recovery(self, keys: list[str], replaced: bool = False):
         intro = ("If every device is lost, this key recovers your identity. Write it down and keep it "
@@ -543,20 +567,72 @@ class CoulombApp(toga.App):
             ),
         ), "recovery")
 
-    def show_waiting(self, request: str | None):
+    def check_display(self, words: str, emoji: list | None):
+        """A device request's check: the words, or the same check as emoji
+        (a button switches; the choice holds for both screens)."""
+        box = col(margin_top=6, margin_bottom=6)
+
+        def render():
+            box.clear()
+            if self.check_emoji and emoji:
+                for part in (emoji[:4], emoji[4:]):
+                    box.add(row(*[col(Text(e, style=Pack(font_size=28, text_align="center")),
+                                      muted(name, text_align="center"), align_items="center", width=72)
+                                  for e, name in part], margin_bottom=4))
+            else:
+                box.add(Text(words, style=Pack(font_weight="bold", font_size=18)))
+            if emoji:
+                box.add(button("Show words instead" if self.check_emoji else "Show emoji instead", toggle, "quiet"))
+
+        def toggle(widget):
+            self.check_emoji = not self.check_emoji
+            render()
+
+        render()
+        return box
+
+    def show_waiting(self, request: str | None, words: str | None = None, sent: bool = False,
+                     emoji: list | None = None):
         parts = [title("Almost there"),
                  muted("This device has joined your identity and is waiting for one of your other devices "
                        "to grant it.", margin_bottom=14)]
-        if request:
+        if words and sent:
+            parts.append(card(
+                h2("On your other device"),
+                muted("Devices → Add a device shows this device's request. Grant it if it shows this check:"),
+                self.check_display(words, emoji),
+                muted("This screen moves on by itself once it's granted."),
+            ))
+        elif request:
             parts.append(card(
                 h2("1. Copy this request"), readonly(request, multiline=True),
                 h2("2. On a device that already posts"),
-                muted("Open Devices → Add a device, paste the request and choose Grant."),
+                muted("Open Devices → Add a device, paste the request and choose Grant. It shows this check:"
+                      if words else "Open Devices → Add a device, paste the request and choose Grant."),
+                *([self.check_display(words, emoji)] if words else []),
             ))
         parts.append(button("Check again", self.on_check, "primary"))
         if len(self.ov.get("identities", ())) > 1:
             parts.append(col(self.identities_card(), margin_top=16))
         self.show(col(*parts), "waiting")
+        self._wait_task = asyncio.ensure_future(self._auto_check(self.pid))
+
+    async def _auto_check(self, pid):
+        """While the waiting screen shows, check every few seconds."""
+        while self.screen == "waiting" and self.pid == pid:
+            await asyncio.sleep(5)
+            if self.screen != "waiting" or self.pid != pid:
+                return
+            try:
+                ok = await self.call("check_grant", pid)
+            except Exception:  # noqa: BLE001, S112 -- offline: try again
+                continue
+            if ok is True and self.screen == "waiting":
+                await self.reload_overview()
+                await self._ensure_flusher()
+                self.set_status("This device was granted.", "ok")
+                self.go("home")
+                return
 
     async def on_check(self, widget):
         ok = await self.run("Checking", "check_grant", self.pid)
@@ -1354,14 +1430,17 @@ class CoulombApp(toga.App):
         asyncio.ensure_future(self._devices_loaded())
         asyncio.ensure_future(self._services_loaded())
         asyncio.ensure_future(self._backup_loaded())
+        self.pair_box = col()
         return col(
             card(h2("Add a device"),
-                 muted("1. On the new device, choose “Join my identity from another device”.\n"
-                       "2. Paste the request it shows here and choose Grant.\n"
-                       "3. Back on the new device, choose Check again.", margin_bottom=10),
-                 self.grant_in, row(self.grant_admin, margin_top=M),
-                 row(self.grant_history, margin_bottom=M),
-                 button("Grant", self.on_grant, "primary"), self.grant_out),
+                 muted("Make a code here and paste it into the new device's setup (“Join my identity from "
+                       "another device”). Its request comes back here to grant.", margin_bottom=10),
+                 row(self.grant_admin, margin_top=M), row(self.grant_history, margin_bottom=M),
+                 button("Make a code", self.on_make_code, "primary"), self.pair_box,
+                 h2("Or paste a request"),
+                 muted("From a new device set up without a code (or whose request couldn't come back by "
+                       "itself).", margin_bottom=8),
+                 self.grant_in, button("Grant", self.on_grant, margin_top=M), self.grant_out),
             card(h2("Admin certificate"),
                  muted("If another device granted this one as an admin, paste the certificate it showed.",
                        margin_bottom=10),
@@ -1523,7 +1602,67 @@ class CoulombApp(toga.App):
             self.publish_soon(reset=True)
             self.show_recovery(out["recovery"], replaced=True)
 
+    async def on_make_code(self, widget):
+        made = await self.run("Making a code", "add_device_code", self.pid, self.grant_admin.value,
+                              self.grant_history.value)
+        if made is FAILED:
+            return
+        self.pair_box.clear()
+        self.pair_requests = col()
+        self.pair_box.add(
+            muted("Paste this into the new device. It works once, for an hour. It holds what the device needs "
+                  "to publish your site (a token, if your site needs one): keep it to yourself.", margin_top=10),
+            readonly(made["code"], multiline=True),
+            muted("Waiting for the new device's request…" if made["inbox"] else
+                  "Your identity has no inbox, so the new device shows its request: paste it below.",
+                  margin_top=8),
+            self.pair_requests)
+        if made["inbox"]:
+            asyncio.ensure_future(self._watch_pairing(self.pid, made["id"]))
+
+    async def _watch_pairing(self, pid, pair_id):
+        """While Devices shows, look for the new device's request every few seconds."""
+        shown: set[str] = set()
+        while self.screen == "devices" and self.pid == pid:
+            try:
+                reqs = await self.call("device_requests", pid)
+            except Exception:  # noqa: BLE001 -- offline: try again
+                reqs = []
+            for r in reqs:
+                if r["id"] != pair_id or r["request"] in shown:
+                    continue
+                shown.add(r["request"])
+                self.pair_requests.add(card(
+                    Text(f"“{r['label']}” wants to join", style=Pack(font_weight="bold")),
+                    muted("Grant it only if the new device shows this check:"),
+                    self.check_display(r["words"], r.get("emoji")),
+                    button("Grant", lambda w, r=r: asyncio.ensure_future(self._approve(r)), "primary")))
+            await asyncio.sleep(4)
+
+    async def _approve(self, r):
+        out = await self.run("Granting", "approve_device", self.pid, r["id"], r["request"])
+        if out is FAILED:
+            return
+        self.pair_box.clear()
+        self.pair_box.add(Text(f"Granted “{out['label']}”. The new device continues by itself once this is "
+                               "published (in a moment).", style=Pack(margin_top=10)))
+        if out["cert"]:
+            self.pair_box.add(muted("Admin certificate for the new device (Devices → Admin certificate):",
+                                    margin_top=8), readonly(out["cert"], multiline=True))
+        self.publish_soon(reset=True)
+        await self._devices_loaded()
+
     async def on_grant(self, widget):
+        info = await self.run("Reading", "inspect_request", self.pid, self.grant_in.value)
+        if info is FAILED:
+            return
+        self.grant_out.clear()
+        self.grant_out.add(
+            Text(f"“{info['label']}”: grant it only if the new device shows this check:", style=Pack(margin_top=10)),
+            self.check_display(info["words"], info.get("emoji")),
+            button("Grant", self.on_grant_confirmed, "primary"))
+
+    async def on_grant_confirmed(self, widget):
         cert = await self.run("Granting", "grant", self.pid, self.grant_in.value, self.grant_admin.value,
                               self.grant_history.value)
         if cert is not FAILED:

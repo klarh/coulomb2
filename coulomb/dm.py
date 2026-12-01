@@ -26,7 +26,7 @@ import os
 import random
 from pathlib import Path
 
-from . import chacha, hpke, mlkem, mls, ratchet, x25519
+from . import chacha, hpke, mlkem, mls, pairing, ratchet, x25519
 from .box import SEALED, SUITE, BoxError, _aad, _pad, _unpad, tag_from_shared
 from .codec import decode, encode
 from .crypto import CryptoError, SigningKey, verify_struct
@@ -1020,6 +1020,11 @@ class Messenger:
         me, contacts, new, done = self.repo.iid, set(contacts), [], []
         for it in items:
             done.append(it["id"])
+            if pairing.is_item(it["data"]):  # adding a device (C.B.10): the profile opens these
+                box = self.st.setdefault("pair_inbox", [])
+                if it["data"] not in box:
+                    box[:] = [*box, it["data"]][-50:]
+                continue
             env = self._open_envelope(it["data"])
             if env is None:
                 continue

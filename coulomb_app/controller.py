@@ -41,9 +41,10 @@ from .secrets import PassphraseMaster, platform_master
 
 WEB = sys.platform == "emscripten"
 
-CLIENT_METHODS = {"overview", "security", "unlock", "create", "create_from_invite", "join", "recover", "remove_identity",
+CLIENT_METHODS = {"overview", "security", "unlock", "create", "create_from_invite", "join", "join_with_code", "recover", "remove_identity",
                   "use", "flush"}
-PROFILE_METHODS = {"whoami", "check_grant", "grant", "install_admin", "post", "follow", "following", "sync", "timeline",
+PROFILE_METHODS = {"whoami", "check_grant", "grant", "install_admin", "add_device_code", "cancel_device_code",
+                   "device_requests", "inspect_request", "approve_device", "post", "follow", "following", "sync", "timeline",
                    "status", "destinations", "add_destination", "update_destination", "remove_destination",
                    "locations", "add_location", "remove_location", "set_primary_location",
                    "view", "blob", "like", "repost", "delete", "about", "set_profile", "devices", "revoke_device",
@@ -168,6 +169,25 @@ class Client:
         name = name.strip() or "anonymous"
         pid, rec = self._new_profile(lambda p: p.create_hosted(name, inv, site, bio), [], passphrase)
         return {"id": pid, "recovery": rec, "location": self.profile(pid).repo.authority.locations[0]}
+
+    def join_with_code(self, code: str, label: str = "phone", passphrase: str | None = None) -> dict:
+        """Join an identity with the add-device code another device of yours
+        made (Devices → Add a device): everything comes from the code. The
+        request goes back by itself when the identity has an inbox; else
+        it's returned for pasting. Returns {"id", "request", "sent", "words"}:
+        the words show on both devices."""
+        from coulomb.ids import identity_text
+        from coulomb.pairing import parse_code
+
+        c = parse_code(code)
+        text = identity_text(c["iid"])
+        if any(self.profile(p).settings.get("identity") == text for p in self.ids()):
+            raise ValueError("this identity is already on this device")
+        location = normalize_location(c["location"])
+        dests = [dict(d) for d in c["destinations"]]
+        pid, req = self._new_profile(lambda p: p.join(c["iid"], location, dests, label), dests, passphrase)
+        out = self.profile(pid).send_join_request(c["key"], req)
+        return {"id": pid, "request": req, **out}
 
     def join(self, identity: str, location: str, destinations: list[dict] = (), label: str = "phone",
              passphrase: str | None = None) -> dict:

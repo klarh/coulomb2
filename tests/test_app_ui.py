@@ -3,6 +3,8 @@ post (saved locally, then published by the flusher), visit every view,
 manage destinations, add a second identity, switch, and remove one (the
 client is tested separately)."""
 
+import typing
+
 import pytest
 
 toga = pytest.importorskip("toga")
@@ -266,7 +268,8 @@ def settle(run):
     loop = run.__self__
     for _ in range(100):
         pending = [t for t in asyncio.all_tasks(loop) if not t.done()
-                   and not any(f in repr(t.get_coro()) for f in ("_flusher", "_syncer", "_waker"))]
+                   and not any(f in repr(t.get_coro()) for f in ("_flusher", "_syncer", "_waker", "_watch_pairing",
+                                                                   "_auto_check"))]
         if not pending:
             return
         run(asyncio.wait(pending, timeout=2))
@@ -371,3 +374,49 @@ def test_social_views(tmp_path, monkeypatch):
     run(app.on_restore_box(None))  # on a device that has the box already: nothing to add, and no error
     assert app.status.text.startswith("Box restored: 0 key(s)"), app.status.text
     assert "Witnesses" in texts(app.services_box)
+
+
+def test_add_a_device_with_a_code(tmp_path, monkeypatch):
+    """Devices → Add a device → Make a code; the new device (a client here)
+    joins with it; without an inbox its request is pasted back, the words
+    shown before granting; the new device's waiting screen shows them too."""
+    from coulomb_app.controller import Client
+    from tests.test_app_controller import Net
+
+    orig = Client.__init__
+    app, run, gh = make_app(tmp_path, monkeypatch)
+    app.go("devices")
+    settle(run)
+    press(run, app.root, "Make a code")
+    code = next(w.value for w in widgets(app.pair_box) if getattr(w, "value", "").startswith("coulomb-device:"))
+    assert any("no inbox" in t for t in texts(app.pair_box))
+    class Web:
+        log: typing.ClassVar[list] = []
+
+        def get(self, url, mutable=False):
+            base = "https://alice.github.io/site/"
+            return gh.files().get(url[len(base):]) if url.startswith(base) else None
+
+    phone = Client.__new__(Client)
+    orig(phone, tmp_path / "phone", Web(), Net(gh))
+    joined = phone.join_with_code(code, "phone")
+    assert not joined["sent"]
+    app.grant_in.value = joined["request"]
+    press(run, app.root, "Grant")
+    assert joined["words"] in texts(app.grant_out)  # shown before granting
+    press(run, app.grant_out, "Show emoji instead")  # the same check, as emoji
+    shown = texts(app.grant_out)
+    assert all(e in shown and name in shown for e, name in joined["emoji"]) and joined["words"] not in shown
+    press(run, app.grant_out, "Show words instead")
+    assert joined["words"] in texts(app.grant_out)
+    press(run, app.grant_out, "Grant")
+    assert any(t.startswith("Granted") for t in texts(app.grant_out))
+    run(app.flush_now())
+    assert phone.check_grant(joined["id"]) is True
+
+    app.check_emoji = True  # (the choice carries over to the other screen)
+    app.show_waiting(None, joined["words"], sent=True, emoji=joined["emoji"])  # (how the new device's screen looks)
+    assert joined["emoji"][0][1] in texts(app.root)
+    app.check_emoji = False
+    app.go("home")
+    settle(run)

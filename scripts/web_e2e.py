@@ -81,7 +81,9 @@ def main():
             page.on("console", lambda m: (logs.append(m.text), errors.append(m.text) if "Error" in m.text else None))
             page.goto("http://127.0.0.1:8790/")
             page.get_by_text("Welcome to Coulomb").wait_for(timeout=120_000)
-            assert page.locator("wa-option", has_text="Folder on this device").count() == 1  # offered at setup
+            folder = page.locator("wa-option", has_text="Folder on this device")
+            folder.first.wait_for(state="attached", timeout=10_000)  # (options render just after the heading)
+            assert folder.count() == 1  # offered at setup
             inputs = page.locator("wa-input")
             for i, v in enumerate(["Alice", f"{FAKE}/site/", "alice/site", "gh-pages", "ghp_T0KEN",
                                    f"{FAKE}/api", "correct horse"]):
