@@ -33,12 +33,12 @@ import hashlib
 import os
 import time
 from collections.abc import Callable
-from pathlib import Path
 from typing import ClassVar
 
 from .codec import decode, encode
 from .crypto import CryptoError, SigningKey, verify_struct
 from .identity import EVERY_LOCATION, VerifiedAuthority, verify_identity
+from .kv import KV, MemoryKV
 from .store import Store
 from .transport import FetchError, http_request
 
@@ -54,6 +54,7 @@ SEQ_GROUPS_MAX = 10_000
 SEQ_ENTRIES_MAX = 1000  # per group: older entries are dropped (a member that far behind rejoins)
 SEQ_ENTRY_MAX = 512 * 1024
 SEQ_FETCH_MAX = 100
+TENANTS_MAX = 10_000  # identities one inbox or prekey service takes by default
 
 
 class ServiceError(Exception):
@@ -138,26 +139,16 @@ def call(net, service: dict, op: str, args: dict | None = None, signer: tuple | 
 
 
 class Service:
-    """A service: `handle(request bytes) -> answer bytes`. State is a dict,
-    saved (cbor) to `state_path` after each change if given."""
+    """A service: `handle(request bytes) -> answer bytes`. Its state is in a
+    key-value store (`coulomb.kv`, C.L.2), in small keys, so several
+    processes can share one store; the default keeps it in memory."""
 
     kind = ""
     ops: ClassVar[dict[str, str]] = {}  # op -> method name
 
-    def __init__(self, key: SigningKey, clock: Callable[[], int] = now_ms, state_path: str | Path | None = None):
+    def __init__(self, key: SigningKey, kv: KV | None = None, clock: Callable[[], int] = now_ms):
         self.key, self.clock = key, clock
-        self.path = Path(state_path) if state_path else None
-        self.state = decode(self.path.read_bytes()) if self.path and self.path.exists() else self.initial()
-        self._nonces: dict[bytes, int] = {}
-
-    def initial(self) -> dict:
-        return {}
-
-    def save(self):
-        if self.path:
-            from .vault import write_atomic
-
-            write_atomic(self.path, encode(self.state))
+        self.kv = kv if kv is not None else MemoryKV(clock)
 
     @property
     def public(self) -> dict:
@@ -179,185 +170,244 @@ class Service:
                        "sig": self.key.sign("service-response", {"op": req["op"], "req": _h(body), "result": result})})
 
     def _fresh(self, req: dict):
-        """Replay protection for signed requests: a recent time, a new nonce."""
-        now = self.clock()
+        """Replay protection for signed requests: a recent time, a new nonce
+        (claimed in the store, so it holds across processes)."""
+        now, nonce = self.clock(), req.get("nonce")
         if not isinstance(req.get("at"), int) or abs(now - req["at"]) > CLOCK_SKEW_MS:
             raise ServiceError("request time is off (check the device clock)")
-        self._nonces = {n: t for n, t in self._nonces.items() if now - t <= 2 * CLOCK_SKEW_MS}
-        if req.get("nonce") in self._nonces:
+        if not isinstance(nonce, bytes) or not self.kv.add("nonces", nonce.hex(), b"", 2 * CLOCK_SKEW_MS):
             raise ServiceError("replayed request")
-        self._nonces[req["nonce"]] = now
 
 
 class IdentityService(Service):
-    """A service of one identity (its inbox, its prekeys): device-signed
-    requests are checked against that identity's authority, fetched from
-    its locations and kept monotonic (`authority`)."""
+    """An identity's own service (its inbox, its prekeys), for any number of
+    identities. Each is a tenant: configured by the operator (`tenants`), or,
+    when the service is `open`, enrolled by one of its devices (`enroll`)
+    once its authority lists this service. Device-signed requests are
+    checked against the tenant's authority, fetched from its locations and
+    kept monotonic (the highest version seen is stored)."""
 
-    def __init__(self, key: SigningKey, iid: bytes, locations: list[str], fetcher, **kw):
-        super().__init__(key, **kw)
-        self.iid, self.locations, self.fetcher = iid, list(locations), fetcher
-        self.store = Store(":memory:", owner=iid)
-        self._auth: VerifiedAuthority | None = None
+    def __init__(self, key: SigningKey, fetcher, kv: KV | None = None, clock: Callable[[], int] = now_ms,
+                 tenants=(), open: bool = False, max_tenants: int = TENANTS_MAX):
+        super().__init__(key, kv, clock)
+        self.fetcher, self.open, self.max_tenants = fetcher, open, max_tenants
+        self._auth: dict[bytes, tuple[VerifiedAuthority, Store]] = {}
+        for iid, locs in tenants:
+            cur = self.kv.getc("tenants", iid.hex()) or {}
+            self.kv.putc("tenants", iid.hex(), {**cur, "locations": list(locs)})
 
-    def authority(self, refresh: bool = False) -> VerifiedAuthority:
-        if self._auth is None or refresh:
-            from .sync import SyncError, fetch_identity
+    def ns(self, iid: bytes) -> str:
+        return f"{self.kind}/{iid.hex()}"
 
-            try:
-                self._auth, _ = fetch_identity(self.store, self.iid, self.locations, self.fetcher, keep_file=False)
-            except SyncError as e:
-                if self._auth is None:
-                    raise ServiceError(f"can't verify the identity: {e}") from None
-        return self._auth
+    def tenant(self, iid) -> dict:
+        t = self.kv.getc("tenants", iid.hex()) if isinstance(iid, bytes) else None
+        if t is None:
+            raise ServiceError("not enrolled here (enroll first)")
+        return t
 
-    def devices(self) -> dict[bytes, bytes]:
+    def _fetch(self, iid: bytes, locations, store: Store, seen) -> VerifiedAuthority:
+        from .sync import SyncError, fetch_identity
+
+        try:
+            auth, _ = fetch_identity(store, iid, locations, self.fetcher, keep_file=False)
+        except SyncError as e:
+            raise ServiceError(f"can't verify the identity: {e}") from None
+        if seen and [auth.gen, auth.rev] < list(seen):
+            raise ServiceError("the identity's locations serve an older version than seen before")
+        return auth
+
+    def authority(self, iid: bytes, refresh: bool = False) -> VerifiedAuthority:
+        cached = self._auth.get(iid)
+        if cached is not None and not refresh:
+            return cached[0]
+        t = self.tenant(iid)
+        store = cached[1] if cached else Store(":memory:", owner=iid)
+        try:
+            auth = self._fetch(iid, t["locations"], store, t.get("seen"))
+        except ServiceError:
+            if cached is None:
+                raise
+            auth = cached[0]
+        if [auth.gen, auth.rev] != t.get("seen"):
+            self.kv.putc("tenants", iid.hex(), {**t, "seen": [auth.gen, auth.rev]})
+        self._auth[iid] = (auth, store)
+        return auth
+
+    def devices(self, iid: bytes) -> dict[bytes, bytes]:
         """{wid: device key} of the identity's active devices."""
-        return {w: g["device"] for w, g in self.authority().writers.items() if g.get("end") is None and g.get("device")}
+        return {w: g["device"] for w, g in self.authority(iid).writers.items()
+                if g.get("end") is None and g.get("device")}
 
-    def device_of(self, req: dict) -> bytes:
-        """The wid of the identity's active device that signed `req`."""
-        if req.get("iid") != self.iid:
-            raise ServiceError("not this service's identity")
-        key = self.devices().get(req.get("wid"))
+    def device_of(self, req: dict) -> tuple[bytes, bytes]:
+        """(identity, wid) of the tenant's active device that signed `req`."""
+        iid = req.get("iid")
+        key = self.devices(iid).get(req.get("wid"))
         if key is None:  # a device granted since we last looked?
-            self.authority(refresh=True)
-            key = self.devices().get(req.get("wid"))
+            self.authority(iid, refresh=True)
+            key = self.devices(iid).get(req.get("wid"))
         if key is None:
             raise ServiceError("not an active device of this identity")
         if not verify_struct(key, "service-request", req):
             raise ServiceError("bad request signature")
         self._fresh(req)
-        return req["wid"]
+        return iid, req["wid"]
+
+    def enroll(self, req):
+        """A device enrolls its identity: the authority (fetched from the
+        given locations) must list this service, by kind and key."""
+        iid, locs = req.get("iid"), req["args"].get("locations")
+        if not (isinstance(iid, bytes) and isinstance(locs, list) and 0 < len(locs) <= 8
+                and all(isinstance(u, str) and len(u) < 400 for u in locs)):
+            raise ServiceError("bad enrollment")
+        known = self.kv.getc("tenants", iid.hex())
+        if known is None and not self.open:
+            raise ServiceError("this service doesn't take new identities")
+        if known is None and self.kv.count("tenants") >= self.max_tenants:
+            raise ServiceError("this service is full")
+        store = Store(":memory:", owner=iid)
+        auth = self._fetch(iid, locs, store, (known or {}).get("seen"))
+        if not any(s.get("kind") == self.kind and s.get("key") == self.key.public for s in auth.services):
+            raise ServiceError("the identity doesn't list this service")
+        dev = {w: g["device"] for w, g in auth.writers.items() if g.get("end") is None and g.get("device")}
+        key = dev.get(req.get("wid"))
+        if key is None or not verify_struct(key, "service-request", req):
+            raise ServiceError("not signed by an active device of this identity")
+        self._fresh(req)
+        self.kv.putc("tenants", iid.hex(), {"locations": locs, "seen": [auth.gen, auth.rev]})
+        self._auth[iid] = (auth, store)
+        return True
 
 
 class Inbox(IdentityService):
+    """Keys (per tenant): "i/<id>" an item (expires after INBOX_TTL_MS),
+    "t/<hash>" a delivery token, "strangers" recent unknown submissions."""
+
     kind = "inbox"
-    ops: ClassVar[dict[str, str]] = {"submit": "submit", "fetch": "fetch", "ack": "ack", "unsend": "unsend", "add_token": "add_token",
-           "revoke_token": "revoke_token"}
+    ops: ClassVar[dict[str, str]] = {"submit": "submit", "fetch": "fetch", "ack": "ack", "unsend": "unsend",
+                                     "add_token": "add_token", "revoke_token": "revoke_token", "enroll": "enroll"}
 
-    def initial(self):
-        return {"items": {}, "tokens": {}, "strangers": []}
-
-    def _expire(self):
-        now = self.clock()
-        items = self.state["items"]
-        for k in [k for k, it in items.items() if now - it["at"] > INBOX_TTL_MS]:
-            del items[k]
+    def items(self, iid: bytes) -> dict[str, dict]:
+        """{id hex: item} waiting for `iid`'s devices (for operators and tests)."""
+        return {k[2:]: v for k, v in self.kv.scanc(self.ns(iid), "i/")}
 
     def submit(self, req):
         a = req["args"]
-        data = a.get("item")
+        to, data = a.get("to"), a.get("item")
         if not isinstance(data, bytes) or len(data) > INBOX_ITEM_MAX:
             raise ServiceError("bad item")
-        self._expire()
-        now, st = self.clock(), self.state
-        trusted = False
+        self.tenant(to)
+        ns, now, trusted = self.ns(to), self.clock(), False
         if "sig" in req:  # one of the identity's own devices (its own copy)
-            self.device_of(req)
+            if self.device_of(req)[0] != to:
+                raise ServiceError("not a device of that identity")
             trusted = True
         tok = a.get("token")
-        if isinstance(tok, bytes) and _h(tok).hex() in st["tokens"]:
+        if isinstance(tok, bytes) and self.kv.get(ns, "t/" + _h(tok).hex()) is not None:
             trusted = True
         if not trusted:
-            st["strangers"] = [t for t in st["strangers"] if now - t < 3600 * 1000]
-            if len(st["strangers"]) >= STRANGERS_PER_HOUR:
+            recent = [t for t in self.kv.getc(ns, "strangers", []) if now - t < 3600 * 1000]
+            if len(recent) >= STRANGERS_PER_HOUR:
                 raise ServiceError("too many messages from unknown senders; try again later")
-            st["strangers"].append(now)
-        if len(st["items"]) >= INBOX_ITEMS_MAX:
+            self.kv.putc(ns, "strangers", [*recent, now])
+        if self.kv.count(ns, "i/") >= INBOX_ITEMS_MAX:
             raise ServiceError("inbox full")
-        iid_ = _h(data)
-        secret = os.urandom(16)
-        st["items"][iid_.hex()] = {"id": iid_, "data": data, "at": now, "request": not trusted, "acked": [],
-                                   "unsend": _h(secret)}
-        self.save()
-        return {"id": iid_, "unsend": secret}
+        item_id, secret = _h(data), os.urandom(16)
+        self.kv.putc(ns, "i/" + item_id.hex(), {"id": item_id, "data": data, "at": now, "request": not trusted,
+                                                "acked": [], "unsend": _h(secret)}, INBOX_TTL_MS)
+        return {"id": item_id, "unsend": secret}
 
     def fetch(self, req):
-        wid = self.device_of(req)
-        self._expire()
+        iid, wid = self.device_of(req)
         return [{"id": it["id"], "data": it["data"], "at": it["at"], "request": it["request"]}
-                for it in sorted(self.state["items"].values(), key=lambda x: x["at"]) if wid not in it["acked"]]
+                for it in sorted(self.items(iid).values(), key=lambda x: x["at"]) if wid not in it["acked"]]
 
     def ack(self, req):
-        wid = self.device_of(req)
-        active = set(self.devices())
-        gone = 0
+        iid, wid = self.device_of(req)
+        ns, active, now, gone = self.ns(iid), set(self.devices(iid)), self.clock(), 0
         for i in req["args"].get("ids") or []:
-            it = self.state["items"].get(i.hex()) if isinstance(i, bytes) else None
+            it = self.kv.getc(ns, "i/" + i.hex()) if isinstance(i, bytes) else None
             if it is None:
                 continue
             if wid not in it["acked"]:
                 it["acked"].append(wid)
             if active <= set(it["acked"]):
-                del self.state["items"][i.hex()]
-                gone += 1
-        self.save()
+                gone += self.kv.delete(ns, "i/" + i.hex())
+            else:
+                self.kv.putc(ns, "i/" + i.hex(), it, max(1, INBOX_TTL_MS - (now - it["at"])))
         return {"deleted": gone}
 
     def unsend(self, req):
         a = req["args"]
-        it = self.state["items"].get(a["id"].hex())
+        self.tenant(a.get("to"))
+        ns, key = self.ns(a["to"]), "i/" + a["id"].hex()
+        it = self.kv.getc(ns, key)
         if it is None or not isinstance(a.get("secret"), bytes) or _h(a["secret"]) != it["unsend"]:
             return {"deleted": False}  # (already fetched by every device, or never here)
         if it["acked"]:
             return {"deleted": False}  # a device already has it
-        del self.state["items"][a["id"].hex()]
-        self.save()
-        return {"deleted": True}
+        return {"deleted": self.kv.delete(ns, key)}
 
     def add_token(self, req):
-        self.device_of(req)
+        iid, _ = self.device_of(req)
         tok = req["args"]["token"]
         if not isinstance(tok, bytes) or len(tok) < 16:
             raise ServiceError("bad token")
-        self.state["tokens"][_h(tok).hex()] = self.clock()
-        self.save()
+        self.kv.putc(self.ns(iid), "t/" + _h(tok).hex(), self.clock())
         return True
 
     def revoke_token(self, req):
-        self.device_of(req)
-        self.state["tokens"].pop(_h(req["args"]["token"]).hex(), None)
-        self.save()
+        iid, _ = self.device_of(req)
+        self.kv.delete(self.ns(iid), "t/" + _h(req["args"]["token"]).hex())
         return True
 
 
 class Prekeys(IdentityService):
-    kind = "prekeys"
-    ops: ClassVar[dict[str, str]] = {"upload": "upload", "claim": "claim", "count": "count"}
+    """Keys (per tenant): "k/<wid>/<n>" one one-time prekey pair each (a claim
+    deletes it, and only the deleter gets it), "n/<wid>" the next n,
+    "claims" recent claim times."""
 
-    def initial(self):
-        return {"keys": {}, "claims": []}
+    kind = "prekeys"
+    ops: ClassVar[dict[str, str]] = {"upload": "upload", "claim": "claim", "count": "count", "enroll": "enroll"}
+
+    def keys(self, iid: bytes, wid: bytes) -> list[tuple[str, dict]]:
+        return self.kv.scanc(self.ns(iid), f"k/{wid.hex()}/")
 
     def upload(self, req):
-        wid = self.device_of(req)
-        dev = self.devices()[wid]
-        keys = self.state["keys"].setdefault(wid.hex(), [])
+        iid, wid = self.device_of(req)
+        dev, ns = self.devices(iid)[wid], self.ns(iid)
+        have = self.kv.count(ns, f"k/{wid.hex()}/")
+        n = self.kv.getc(ns, "n/" + wid.hex(), 0)
         for k in req["args"].get("keys") or []:
             if not (isinstance(k, dict) and k.get("wid") == wid and verify_struct(dev, "onetime-prekey", k)):
                 raise ServiceError("a prekey isn't signed by this device")
-            if len(keys) < PREKEYS_PER_DEVICE:
-                keys.append(k)
-        self.save()
-        return len(keys)
+            if have < PREKEYS_PER_DEVICE:
+                self.kv.putc(ns, f"k/{wid.hex()}/{n:012d}", k)
+                n, have = n + 1, have + 1
+        self.kv.putc(ns, "n/" + wid.hex(), n)
+        return have
 
     def count(self, req):
-        wid = self.device_of(req)
-        return len(self.state["keys"].get(wid.hex(), []))
+        iid, wid = self.device_of(req)
+        return self.kv.count(self.ns(iid), f"k/{wid.hex()}/")
 
     def claim(self, req):
-        wid = req["args"].get("wid")
-        now = self.clock()
-        self.state["claims"] = [t for t in self.state["claims"] if now - t < 60_000]
-        if len(self.state["claims"]) >= CLAIMS_PER_MINUTE:
+        a = req["args"]
+        iid, wid = a.get("iid"), a.get("wid")
+        self.tenant(iid)
+        if not isinstance(wid, bytes):
+            raise ServiceError("bad device id")
+        ns, now = self.ns(iid), self.clock()
+        recent = [t for t in self.kv.getc(ns, "claims", []) if now - t < 60_000]
+        if len(recent) >= CLAIMS_PER_MINUTE:
             raise ServiceError("too many claims; try again later")
-        self.state["claims"].append(now)
-        keys = self.state["keys"].get(wid.hex() if isinstance(wid, bytes) else "", [])
-        if not keys:
-            return None  # out: the sender uses the signed prekeys
-        k = keys.pop(0)
-        self.save()
-        return k
+        self.kv.putc(ns, "claims", [*recent, now])
+        for _ in range(8):
+            first = self.kv.scan(ns, f"k/{wid.hex()}/", limit=1)
+            if not first:
+                return None  # out: the sender uses the signed prekeys
+            if self.kv.delete(ns, first[0][0]):
+                return decode(first[0][1])
+        return None
 
 
 class Witness(Service):
@@ -368,8 +418,8 @@ class Witness(Service):
     kind = "witness"
     ops: ClassVar[dict[str, str]] = {"observe": "observe"}
 
-    def __init__(self, key: SigningKey, fetcher, **kw):
-        super().__init__(key, **kw)
+    def __init__(self, key: SigningKey, fetcher, kv: KV | None = None, clock: Callable[[], int] = now_ms):
+        super().__init__(key, kv, clock)
         self.fetcher = fetcher
         self.store = Store(":memory:")
 
@@ -392,20 +442,24 @@ class Witness(Service):
 class Sequencer(Service):
     """One agreed order of each group's handshake messages. `post` is a
     compare-and-swap on the group's head: a commit made from an older
-    state is refused, and its author fetches, applies and tries again."""
+    state is refused, and its author fetches, applies and tries again.
+    Keys: "g/<group>" the group (posting keys, head, chain), "e/<group>/<seq>"
+    its entries; the next entry is claimed with `add`, so racing posts
+    can't both win even across processes."""
 
     kind = "sequencer"
     ops: ClassVar[dict[str, str]] = {"create": "create", "post": "post", "fetch": "fetch"}
+    NS = "sequencer"
 
-    def initial(self):
-        return {"groups": {}}
+    def entries(self, gid: bytes) -> list[tuple[str, dict]]:
+        return self.kv.scanc(self.NS, f"e/{gid.hex()}/")
 
-    def _group(self, req: dict, key: bytes | None = None, any_key: bool = False) -> dict:
+    def _group(self, req: dict, key: bytes | None = None, any_key: bool = False) -> dict | None:
         a = req["args"]
         gid = a.get("group")
         if not (isinstance(gid, bytes) and len(gid) == 16):
             raise ServiceError("bad group id")
-        g = self.state["groups"].get(gid.hex())
+        g = self.kv.getc(self.NS, "g/" + gid.hex())
         if key is None and g is None:
             raise ServiceError("no such group")
         keys = [key] if key is not None else (g["keys"] if any_key else [g["key"]])
@@ -420,42 +474,42 @@ class Sequencer(Service):
             raise ServiceError("bad posting key")
         if self._group(req, key) is not None:
             raise ServiceError("that group exists")
-        if len(self.state["groups"]) >= SEQ_GROUPS_MAX:
+        if self.kv.count(self.NS, "g/") >= SEQ_GROUPS_MAX:
             raise ServiceError("this sequencer is full")
-        self.state["groups"][req["args"]["group"].hex()] = {"key": key, "keys": [key], "entries": [], "base": 0,
-                                                            "chain": bytes(32)}
-        self.save()
+        g = {"key": key, "keys": [key], "head": 0, "base": 0, "chain": bytes(32)}
+        if not self.kv.addc(self.NS, "g/" + req["args"]["group"].hex(), g):
+            raise ServiceError("that group exists")
         return {"seq": 0, "chain": bytes(32)}
 
     def post(self, req):
         g, a = self._group(req), req["args"]
-        head = g["base"] + len(g["entries"])
+        gx, head = a["group"].hex(), g["head"]
         if a.get("after") != head:
             raise ServiceError(f"conflict: the group is at {head}")
         data, nxt = a.get("data"), a.get("next")
         if not isinstance(data, bytes) or len(data) > SEQ_ENTRY_MAX or not (nxt is None or isinstance(nxt, bytes)):
             raise ServiceError("bad entry")
-        if nxt is not None:  # a commit: the new epoch's posting key
-            g["key"] = nxt
-            g["keys"] = [*g["keys"], nxt][-SEQ_ENTRIES_MAX:]
         h = hashlib.sha256(data).digest()
         chain = hashlib.sha256(g["chain"] + h).digest()
         entry = self.key.sign_struct("sequencer-entry", {"group": a["group"], "seq": head + 1, "h": h,
                                                          "chain": chain, "at": self.clock()})
-        g["entries"].append({**entry, "data": data})
-        g["chain"] = chain
-        drop = len(g["entries"]) - SEQ_ENTRIES_MAX
-        if drop > 0:
-            del g["entries"][:drop]
-            g["base"] += drop
-        self.save()
+        if not self.kv.addc(self.NS, f"e/{gx}/{head + 1:012d}", {**entry, "data": data}):
+            raise ServiceError(f"conflict: the group is past {head}")
+        if nxt is not None:  # a commit: the new epoch's posting key
+            g["key"], g["keys"] = nxt, [*g["keys"], nxt][-SEQ_ENTRIES_MAX:]
+        g["head"], g["chain"] = head + 1, chain
+        while g["head"] - g["base"] > SEQ_ENTRIES_MAX:
+            g["base"] += 1
+            self.kv.delete(self.NS, f"e/{gx}/{g['base']:012d}")
+        self.kv.putc(self.NS, "g/" + gx, g)
         return {"seq": head + 1}
 
     def fetch(self, req):
         g, after = self._group(req, any_key=True), req["args"].get("after")
         if not isinstance(after, int) or after < g["base"]:
             raise ServiceError(f"entries up to {g['base']} are gone")
-        return g["entries"][after - g["base"]:after - g["base"] + SEQ_FETCH_MAX]
+        gx = req["args"]["group"].hex()
+        return [e for _, e in self.kv.scanc(self.NS, f"e/{gx}/", after=f"e/{gx}/{after:012d}", limit=SEQ_FETCH_MAX)]
 
 
 def check_entry(service_key: bytes, group: bytes, prev_seq: int, prev_chain: bytes, entry: dict) -> bool:
@@ -502,70 +556,13 @@ def verify_identity_offline(env, iid: bytes) -> VerifiedAuthority:
     return verify_identity(env, iid, served=EVERY_LOCATION)
 
 
-# --- serving over HTTP ------------------------------------------------------------------
+# --- serving: see coulomb.serve (one program, chosen roles) --------------------------------
 
 
-def serve(service: Service, host: str = "127.0.0.1", port: int = 8080):  # pragma: no cover -- a real socket
-    """Run `service` over HTTP (POST any path). Put it behind TLS."""
-    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-    from threading import Lock
+def main(argv=None):  # pragma: no cover -- kept for `python -m coulomb.services`
+    from .serve import main as serve_main
 
-    lock = Lock()
-
-    class H(BaseHTTPRequestHandler):
-        def do_POST(self):
-            n = int(self.headers.get("Content-Length") or 0)
-            if n > MAX_REQUEST:
-                self.send_error(413)
-                return
-            body = self.rfile.read(n)
-            with lock:
-                out = service.handle(body)
-            self.send_response(200)
-            self.send_header("Content-Type", "application/cbor")
-            self.send_header("Content-Length", str(len(out)))
-            self.end_headers()
-            self.wfile.write(out)
-
-        def log_message(self, *a):
-            pass
-
-    ThreadingHTTPServer((host, port), H).serve_forever()
-
-
-def main(argv=None):  # pragma: no cover -- a server entry point
-    """python -m coulomb.services inbox|prekeys|witness|sequencer --key FILE --state FILE
-    [--identity ID --location URL ...] [--port N]"""
-    import argparse
-
-    from .ids import parse_identity
-    from .transport import HttpFetcher
-
-    p = argparse.ArgumentParser(prog="coulomb.services")
-    p.add_argument("kind", choices=["inbox", "prekeys", "witness", "sequencer"])
-    p.add_argument("--key", required=True, help="the service's signing key (created if missing)")
-    p.add_argument("--state", required=True)
-    p.add_argument("--identity")
-    p.add_argument("--location", action="append", default=[])
-    p.add_argument("--host", default="127.0.0.1")
-    p.add_argument("--port", type=int, default=8080)
-    a = p.parse_args(argv)
-    kp = Path(a.key)
-    if not kp.exists():
-        kp.write_bytes(os.urandom(32))
-        kp.chmod(0o600)
-    key = SigningKey(kp.read_bytes())
-    if a.kind == "witness":
-        svc = Witness(key, HttpFetcher(), state_path=a.state)
-    elif a.kind == "sequencer":
-        svc = Sequencer(key, state_path=a.state)
-    else:
-        cls = Inbox if a.kind == "inbox" else Prekeys
-        svc = cls(key, parse_identity(a.identity), a.location, HttpFetcher(), state_path=a.state)
-    from .ids import b32
-
-    print(f"{a.kind} service key: {b32(key.public)}")
-    serve(svc, a.host, a.port)
+    serve_main(argv)
 
 
 if __name__ == "__main__":  # pragma: no cover

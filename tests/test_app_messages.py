@@ -94,7 +94,7 @@ def test_inbox_service_and_witnesses_from_the_app(tmp_path):
     a = alice.create("Alice", A_LOC, [github(gha)])["id"]
     b = bob.create("Bob", B_LOC, [github(ghb)])["id"]
     bob_id = bob.whoami(b)["identity"]
-    inbox = Inbox(SigningKey.generate(), parse_identity(bob_id), [B_LOC], web)
+    inbox = Inbox(SigningKey.generate(), web, tenants=[(parse_identity(bob_id), [B_LOC])])
     net.services["https://inbox.bob.example/"] = inbox
     sv = bob.set_services(b, [{"kind": "inbox", "url": "https://inbox.bob.example/", "key": b32(inbox.key.public)}])
     assert [s["kind"] for s in sv["services"]] == ["inbox"] and sv["admin"]
@@ -113,10 +113,10 @@ def test_inbox_service_and_witnesses_from_the_app(tmp_path):
     assert alice.delivery(a, bob_id) == {"mode": "live", "inbox": True}
 
     alice.send_message(a, bob_id, "by inbox")
-    assert inbox.state["items"]
+    assert inbox.items(parse_identity(bob_id))
     bob.sync(b)
     assert [m["text"] for m in bob.conversation(b, alice.whoami(a)["identity"])] == ["by inbox"]
-    assert alice.conversation(a, bob_id)[0]["via"] == "inbox" and inbox.state["items"] == {}
+    assert alice.conversation(a, bob_id)[0]["via"] == "inbox" and inbox.items(parse_identity(bob_id)) == {}
 
 
 @pytest.mark.parametrize("kind", ["mls", "static"])

@@ -90,7 +90,7 @@ def test_mls_group_messages_and_removal(world):
     assert [x["inner"]["text"] for x in conv if x["inner"]["type"] == "note"] == ["hello, trio", "hi from bob"]
     assert conv[0]["inner"]["type"] == "coulomb.mls-members@1" and c.iid in conv[0]["inner"]["added"]
     assert b"hello, trio" not in published(world, "alice") and gid.encode() not in published(world, "alice")
-    raw = repr(seq.state).encode()
+    raw = repr(seq.kv.data).encode()
     assert b"trio" not in raw and a.iid not in raw  # the sequencer sees ciphertext and a group id
 
     # bob removes carol: from the next epoch on she reads nothing, and can't post to the sequencer either
@@ -129,8 +129,8 @@ def test_concurrent_commits_junk_and_a_broken_sequencer(world):
         b.dm._seq_call(g, "post", {"group": gid_b, "after": 0, "data": b"x"})
     # the sequencer can't rewrite history unnoticed
     a.dm.mls_update(gid)
-    e = seq.state["groups"][gid]["entries"][-1]
-    e["data"] = e["data"][:-1] + bytes([e["data"][-1] ^ 1])
+    k, e = seq.entries(bytes.fromhex(gid))[-1]
+    seq.kv.putc(seq.NS, k, {**e, "data": e["data"][:-1] + bytes([e["data"][-1] ^ 1])})
     with pytest.raises(DMError, match="isn't consistent"):
         b.dm.sync_mls(gid)
     assert any("hash chain" in f["what"] for f in b.dm.st["flags"])

@@ -293,6 +293,20 @@ class Messenger:
             self.net = HttpNet()
         return self.net
 
+    def _own(self, svc: dict, op: str, args: dict | None = None):
+        """A signed call to one of our own services (inbox, prekeys). A
+        service serving many identities may not know us yet: then we enroll
+        (it checks that our authority lists it) and try again."""
+        from .services import ServiceError, call
+
+        try:
+            return call(self._net(), svc, op, args or {}, self._signer())
+        except ServiceError as e:
+            if "not enrolled" not in str(e):
+                raise
+        call(self._net(), svc, "enroll", {"locations": list(self.repo.authority.locations)}, self._signer())
+        return call(self._net(), svc, op, args or {}, self._signer())
+
     def _claim(self, iid: bytes, wid: bytes) -> list | None:
         """A one-time prekey pair for that device from its identity's prekey
         service, checked against its device key; None if there's no service,
@@ -305,7 +319,7 @@ class Messenger:
         if svc is None:
             return None
         try:
-            k = call(self._net(), svc, "claim", {"wid": wid})
+            k = call(self._net(), svc, "claim", {"iid": iid, "wid": wid})
         except (ServiceError, FetchError, OSError, ValueError):
             return None
         dev = (auth.writers.get(wid) or {}).get("device")
@@ -406,7 +420,7 @@ class Messenger:
     def _with_token(self, peer: bytes, inner: dict) -> dict:
         """The first message to a contact carries a token for our inbox, so
         theirs isn't treated as a stranger's (C.B.9)."""
-        from .services import ServiceError, call
+        from .services import ServiceError
         from .transport import FetchError
 
         svc = self.repo.authority.service("inbox")
@@ -415,7 +429,7 @@ class Messenger:
             return inner
         tok = os.urandom(16)
         try:
-            call(self._net(), svc, "add_token", {"token": tok}, self._signer())
+            self._own(svc, "add_token", {"token": tok})
         except (ServiceError, FetchError, OSError):
             return inner
         out[peer.hex()] = tok
@@ -465,11 +479,12 @@ class Messenger:
         common, theirs, ours = self._build([peer], tag, secret, inner)
         mid = message_id(me, common["nonce"])
         tok = self.st.setdefault("tokens_in", {}).get(peer.hex())
-        args = {"item": self._envelope(peer, peer, self._record(common, theirs), now)}
+        args = {"to": peer, "item": self._envelope(peer, peer, self._record(common, theirs), now)}
         if tok:
             args["token"] = tok
         got = call(self._net(), inbox, "submit", args)
-        extra = {"unsend": {"url": inbox["url"], "key": inbox["key"], "id": got["id"], "secret": got["unsend"]}}
+        extra = {"unsend": {"url": inbox["url"], "key": inbox["key"], "to": peer, "id": got["id"],
+                            "secret": got["unsend"]}}
         if ours:  # our own copy: our inbox if we have one, else published under the pair's tag
             mine = self.repo.authority.service("inbox")
             own = self._record(common, ours)
@@ -478,12 +493,11 @@ class Messenger:
         return mid, extra
 
     def _submit_own(self, inbox: dict, peer: bytes, own: dict, now: int) -> bool:
-        from .services import ServiceError, call
+        from .services import ServiceError
         from .transport import FetchError
 
         try:
-            call(self._net(), inbox, "submit", {"item": self._envelope(self.repo.iid, peer, own, now)},
-                 self._signer())
+            self._own(inbox, "submit", {"to": self.repo.iid, "item": self._envelope(self.repo.iid, peer, own, now)})
         except (ServiceError, FetchError, OSError):
             return False  # then it's published, under the pair's tag
         return True
@@ -500,7 +514,7 @@ class Messenger:
             return False
         try:
             ok = call(self._net(), {"url": u["url"], "key": u["key"]}, "unsend",
-                      {"id": u["id"], "secret": u["secret"]})["deleted"]
+                      {"to": u.get("to"), "id": u["id"], "secret": u["secret"]})["deleted"]
         except (ServiceError, FetchError, OSError):
             return False
         if ok:
@@ -511,7 +525,7 @@ class Messenger:
     def replenish_prekeys(self, low: int = 10, batch: int = 20) -> int:
         """Keep our prekey service stocked with one-time prekey pairs (each
         signed by this device's key); returns how many it holds."""
-        from .services import ServiceError, call
+        from .services import ServiceError
         from .transport import FetchError
 
         svc = self.repo.authority.service("prekeys")
@@ -519,7 +533,7 @@ class Messenger:
             return 0
         dev = SigningKey(self.repo.keys["publisher"])
         try:
-            have = call(self._net(), svc, "count", {}, self._signer())
+            have = self._own(svc, "count")
             if have >= low:
                 return have
             keys, otk = [], self.st.setdefault("otk", {})
@@ -530,7 +544,7 @@ class Messenger:
                                                                "opk": x25519.public(sk),
                                                                "pqopk": mlkem.public(seed)}))
             self.save()
-            return call(self._net(), svc, "upload", {"keys": keys}, self._signer())
+            return self._own(svc, "upload", {"keys": keys})
         except (ServiceError, FetchError, OSError):
             return 0
 
@@ -816,14 +830,14 @@ class Messenger:
         published one, then acknowledge it (the inbox deletes it once every
         device of ours has). From someone outside `contacts`, it's a message
         request: their identity and device keys come in the item."""
-        from .services import ServiceError, call
+        from .services import ServiceError
         from .transport import FetchError
 
         svc = self.repo.authority.service("inbox")
         if svc is None or self.ensure_devkeys() is None:
             return []
         try:
-            items = call(self._net(), svc, "fetch", {}, self._signer())
+            items = self._own(svc, "fetch")
         except (ServiceError, FetchError, OSError):
             return []
         me, contacts, new, done = self.repo.iid, set(contacts), [], []
@@ -851,7 +865,7 @@ class Messenger:
                 new.append(item)
         if done:
             try:
-                call(self._net(), svc, "ack", {"ids": done}, self._signer())
+                self._own(svc, "ack", {"ids": done})
             except (ServiceError, FetchError, OSError):
                 pass  # fetched again next time; the history dedupes
         return new

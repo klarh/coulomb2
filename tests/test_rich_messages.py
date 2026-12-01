@@ -95,7 +95,7 @@ def test_references_match_across_delivery_paths(world):
     r, _net, inbox, _ = inbox_setup(world, "alice", "bob")
     a, b = r["alice"], r["bob"]
     mid = a.dm.send(b.iid, note("by inbox"))
-    assert inbox.state["items"]
+    assert inbox.items(b.iid)
     b.dm.receive([a.iid])
     assert notes(b, a.iid)[0]["ref"] == mid == notes(a, b.iid)[0]["ref"]
     b.dm.react(a.iid, mid, "❤️")  # alice has no inbox: published

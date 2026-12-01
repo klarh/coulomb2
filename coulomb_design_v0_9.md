@@ -1700,9 +1700,9 @@ state, starts a new session to the sender device and sends a control message
 ### C.B.9 Live services
 
 **Status: implemented** (`coulomb/services.py`, `coulomb/mls.py`; tests in
-`tests/test_services.py`, `tests/test_mls.py`, `tests/test_mls_groups.py`). Each service runs as
-`python -m coulomb.services inbox|prekeys|witness|sequencer`, a small HTTP server that keeps its
-state in one file and prints its key. The authority lists `services`
+`tests/test_services.py`, `tests/test_mls.py`, `tests/test_mls_groups.py`). The services run
+from `coulomb-serve` with chosen roles, on a key-value store, serving many identities (C.L.2).
+The authority lists `services`
 (≤ 8; kinds inbox, prekeys, sequencer). Differences from the plan below:
 - **Fallback is immediate:** an unreachable inbox falls back to publishing at once (marked on the
   message), not after 10 minutes of retries. "Live required" fails instead.
@@ -1886,10 +1886,11 @@ outside this project.
 
 ---
 
-## C.L — Live infrastructure: layers, roles and deployment (planned)
+## C.L — Live infrastructure: layers, roles and deployment (partly implemented)
 
-**Status:** proposed. Replaces §10's Stage 1 and Stage 2 note. The live services of C.B.9 are
-one layer of it.
+**Status:** C.L.0 and C.L.2 are implemented; the push service, the relay, the content host and
+the query layer are planned (C.L.3). Replaces §10's Stage 1 and Stage 2 note. The live services
+of C.B.9 are one layer of it.
 
 **The rule is C.B's, for every layer.** Static hosting alone is a complete deployment. Every
 layer is optional. A live piece can make things faster or add a guarantee, but if it's absent,
@@ -1978,24 +1979,43 @@ group when we list a sequencer, else a static-tier one; `all_groups`, `group_add
 
 ### C.L.2 Deploying a subset
 
-Every live piece already has the same shape: `handle(request bytes) -> answer bytes`, signed by
-the service's own key. Three changes make the pieces easy to deploy apart or together:
-- **State behind a small interface:** get, put, delete, scan by prefix, expiry. Backends: none,
-  memory, file, SQLite, Postgres; serverless key-value stores later. Today each service keeps one
-  CBOR file.
-- **Many tenants.** One operator can serve many identities: requests are routed by identity.
-  Today an inbox or prekey service is bound to one identity.
-- **One program, chosen roles.** It also runs as a WSGI/ASGI app and a container image:
+**Status: implemented** (`coulomb/kv.py`, `coulomb/serve.py`; tests in `tests/test_serve.py`).
+Every live piece has the same shape: `handle(request bytes) -> answer bytes`, signed by the
+service's own key. On top of that:
+- **State behind a small interface** (`coulomb.kv`):
+  - The operations are get, put, add (insert if absent), delete (says whether it removed
+    something), scan by prefix, and count, with expiry.
+  - The backends are memory, SQLite and Postgres. Postgres needs `psycopg`, and its SQL is the
+    subset both speak; it hasn't been run against a real server yet. Serverless key-value stores
+    come later.
+  - Services keep their state in small keys, so several processes can share one store. A race
+    is settled by `add` or `delete`:
+    - a sequencer claims its next entry with `add`, so two racing posts can't both win;
+    - a one-time prekey goes to whoever deletes it;
+    - a request nonce is claimed with `add`, so replay protection holds across processes.
+- **Many tenants.**
+  - One inbox or prekey service serves any number of identities. Unsigned requests name theirs
+    (`to` for an inbox submission, `iid` for a prekey claim).
+  - An identity is a tenant either because the operator listed it (`--tenant ID=URL`) or, on an
+    `--open` server, because one of its devices enrolled it. Enrollment checks that the
+    identity's authority lists the service, by kind and key.
+  - Devices enroll by themselves on first use (`Messenger._own`), with no operator step.
+  - The highest authority version seen is stored, so a rollback is refused across restarts.
+- **One program, chosen roles:** `coulomb-serve` (also `python -m coulomb.serve`). Each role
+  answers at its own path (`/inbox/`, `/prekeys/`, `/sequencer/`, `/witness/`), and all of them
+  sign with the server's one key. `wsgi_app(roles)` serves the same roles from any WSGI host.
 
   ```
-  coulomb-serve --roles push,witness                                    # stateless: a function
-  coulomb-serve --roles inbox,prekeys,sequencer --store sqlite:///s.db  # one small server
-  coulomb-serve --roles all --store postgres://… --host /srv/sites      # does it all
+  coulomb-serve --roles witness                                                # keeps nothing
+  coulomb-serve --roles inbox,prekeys,sequencer --store sqlite:///s.db --open  # one small server
+  coulomb-serve --roles all --store postgres://… --open                        # several processes
   ```
 
-| You want | You run | You use from someone else |
+  The planned roles (push, the relay, the content host) join the same program.
+
+| You want | You run | You may borrow (never required) |
 |---|---|---|
-| Just a site | a static host (GitHub Pages) | a push service; a group creator's sequencer |
+| Just a site | a static host (GitHub Pages) | nothing: messages, groups and polling work on it alone (C.L.0) |
 | Phone notifications, no storage | + a push service (serverless, stateless) | — |
 | Private, fast messaging | + inbox, prekeys, sequencer (one process with SQLite, or serverless with KV) | a witness or two |
 | Everything | content host, relay, every service, the query layer, on Postgres or the filesystem | — |
@@ -2009,7 +2029,8 @@ the service's own key. Three changes make the pieces easy to deploy apart or tog
 
 ### C.L.3 Order of work
 
-1. The state interface, many tenants, and `coulomb-serve` with roles.
+1. The state interface, many tenants, and `coulomb-serve` with roles. **Done** (C.L.2), with the
+   requirements of C.L.0: static-tier groups in the app and the app's polling loop.
 2. The push service, wake tokens, the app's sync loop, and wake calls from the inbox and the
    sequencer. Also the 10-minute retry of C.B.9.
 3. The sequencer relay.

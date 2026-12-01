@@ -30,11 +30,11 @@ INBOX, PREKEYS = "https://inbox.bob.example/", "https://prekeys.bob.example/"
 def with_services(world, repo, name, net, inbox=True, prekeys=False):
     svcs = []
     if inbox:
-        s = Inbox(SigningKey.generate(), repo.iid, [world.url(name)], world.fetcher, clock=world.clock)
+        s = Inbox(SigningKey.generate(), world.fetcher, clock=world.clock, tenants=[(repo.iid, [world.url(name)])])
         net.services[INBOX] = s
         svcs.append({"kind": "inbox", "url": INBOX, "key": s.key.public})
     if prekeys:
-        p = Prekeys(SigningKey.generate(), repo.iid, [world.url(name)], world.fetcher, clock=world.clock)
+        p = Prekeys(SigningKey.generate(), world.fetcher, clock=world.clock, tenants=[(repo.iid, [world.url(name)])])
         net.services[PREKEYS] = p
         svcs.append({"kind": "prekeys", "url": PREKEYS, "key": p.key.public})
     repo.set_services(svcs)
@@ -69,13 +69,13 @@ def test_inbox_delivery_without_publishing(world):
     mid = a.dm.send(b.iid, note("off the record"))
     assert sealed_count(a) == before  # nothing published: no archive, no public tag
     assert a.dm.st["history"][-1]["via"] == "inbox"
-    item = next(iter(inbox.state["items"].values()))
+    item = next(iter(inbox.items(b.iid).values()))
     assert a.iid not in item["data"] and b"off the record" not in item["data"]  # sealed sender
     assert item["request"]  # no token yet: alice is a stranger to bob's inbox
 
     got = b.dm.receive([a.iid])
     assert [x["inner"]["text"] for x in got] == ["off the record"] and got[0]["id"] == mid
-    assert inbox.state["items"] == {}  # every device of bob's fetched it: deleted
+    assert inbox.items(b.iid) == {}  # every device of bob's fetched it: deleted
 
     # bob replies (alice has no inbox: published); it carries a token for bob's inbox
     b.dm.send(a.iid, note("noted"))
@@ -84,7 +84,7 @@ def test_inbox_delivery_without_publishing(world):
     a.dm.receive([b.iid])
     assert b.iid.hex() in a.dm.st["tokens_in"]
     a.dm.send(b.iid, note("with a token"))
-    assert not next(iter(inbox.state["items"].values()))["request"]
+    assert not next(iter(inbox.items(b.iid).values()))["request"]
     b.dm.receive([a.iid])
     assert texts(b, a.iid) == texts(a, b.iid) == ["off the record", "noted", "with a token"]
 
@@ -108,9 +108,9 @@ def test_inbox_waits_for_every_device_then_deletes(world):
     assert len(a.dm.devkeys(b.iid)) == 2
     a.dm.send(b.iid, note("for both"))
     b.dm.receive([a.iid])
-    assert len(inbox.state["items"]) == 1  # the phone hasn't fetched it yet
+    assert len(inbox.items(b.iid)) == 1  # the phone hasn't fetched it yet
     assert [x["inner"]["text"] for x in phone.dm.receive([a.iid])] == ["for both"]
-    assert inbox.state["items"] == {}
+    assert inbox.items(b.iid) == {}
 
 
 def test_fallback_required_and_unsend(world):
@@ -127,7 +127,7 @@ def test_fallback_required_and_unsend(world):
     net.services[INBOX] = inbox
     assert [x["inner"]["text"] for x in b.dm.receive([a.iid])] == ["published instead"]
     mid = a.dm.send(b.iid, note("oops"))
-    assert a.dm.unsend(mid) and inbox.state["items"] == {}
+    assert a.dm.unsend(mid) and inbox.items(b.iid) == {}
     assert b.dm.receive([a.iid]) == []
     with pytest.raises(DMError, match="no inbox"):
         b.dm.set_delivery(a.iid, "required")
@@ -142,7 +142,7 @@ def test_message_requests_from_strangers(world):
     got = b.dm.receive([])
     assert [(x["inner"]["text"], x.get("request")) for x in got] == [("hello, we haven't met", True)]
     assert got[0]["conv"] == c.iid
-    raw = encode(inbox.state)
+    raw = repr(inbox.kv.data).encode()
     assert c.iid not in raw  # the inbox never learned who wrote
 
 
@@ -154,12 +154,12 @@ def test_one_time_prekeys(world):
     world.build_publish(a, "alice")
     b.sync(world.fetcher)
     assert [x["inner"]["text"] for x in b.dm.receive([a.iid])] == ["first message, full forward secrecy"]
-    assert len(b.dm.st["otk"]) == 19 and len(prekeys.state["keys"][b.keys["wid"].hex()]) == 19
+    assert len(b.dm.st["otk"]) == 19 and len(prekeys.keys(b.iid, b.keys["wid"])) == 19
     assert a.get(eid)
 
     # a lying service hands the same key out again: the second session can't start, and bob is told
-    wid = b.keys["wid"].hex()
-    prekeys.state["keys"][wid].insert(0, dict(prekeys.state["keys"][wid][0]))
+    k, v = prekeys.keys(b.iid, b.keys["wid"])[0]
+    prekeys.kv.putc(prekeys.ns(b.iid), k + "~", v)  # a copy, handed out right after the original
     c.dm.send(b.iid, note("one"))
     world.build_publish(c, "carol")
     b.sync(world.fetcher)
