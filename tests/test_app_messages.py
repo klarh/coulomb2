@@ -90,3 +90,68 @@ def test_inbox_service_and_witnesses_from_the_app(tmp_path):
     bob.sync(b)
     assert [m["text"] for m in bob.conversation(b, alice.whoami(a)["identity"])] == ["by inbox"]
     assert alice.conversation(a, bob_id)[0]["via"] == "inbox" and inbox.state["items"] == {}
+
+
+def test_groups_from_the_app(tmp_path):
+    """Alice starts a group with Bob and Carol, who don't follow each other:
+    each still reads the other's messages (the group says where they are)."""
+    from coulomb.crypto import SigningKey
+    from coulomb.ids import b32
+    from coulomb.services import LocalNet, Sequencer
+
+    C_LOC = "https://carol.github.io/site/"
+    ghs = {n: FakeGitHub(repo=f"{n}/site") for n in ("alice", "bob", "carol")}
+    web = Web({A_LOC: ghs["alice"], B_LOC: ghs["bob"], C_LOC: ghs["carol"]})
+    net = LocalNet()
+    seq = Sequencer(SigningKey.generate())
+    net.services["https://seq.example/"] = seq
+    cl, ids, me = {}, {}, {}
+    for n, loc in (("alice", A_LOC), ("bob", B_LOC), ("carol", C_LOC)):
+        cl[n] = Client(tmp_path / n, web, Net(ghs[n]))
+        cl[n].service_net = net
+        ids[n] = cl[n].create(n.title(), loc, [github(ghs[n])])["id"]
+        me[n] = cl[n].whoami(ids[n])["identity"]
+
+    def sync(*names):
+        for n in names:
+            cl[n].sync(ids[n])
+            cl[n].flush()
+
+    sync("alice", "bob", "carol")
+    for a, b, loc in (("alice", "bob", B_LOC), ("alice", "carol", C_LOC), ("bob", "alice", A_LOC),
+                      ("carol", "alice", A_LOC)):
+        cl[a].follow(ids[a], me[b], loc)
+    sync("alice", "bob", "carol")
+    assert not cl["bob"].groups(ids["bob"])["can_create"]  # no sequencer
+    A, a = cl["alice"], ids["alice"]
+    assert not A.groups(a)["can_create"]
+    A.set_services(a, [{"kind": "sequencer", "url": "https://seq.example/", "key": b32(seq.key.public)}])
+    assert A.groups(a)["can_create"]
+    gid = A.create_group(a, "Trio", [me["bob"], me["carol"]])["id"]
+    A.flush()
+    sync("bob", "carol", "bob")
+    assert [g["name"] for g in cl["bob"].groups(ids["bob"])["groups"]] == ["Trio"]
+
+    cl["carol"].send_group(ids["carol"], gid, "hi from carol")
+    sync("carol", "bob")
+    g = cl["bob"].group(ids["bob"], gid)
+    assert [(m.get("name"), m.get("text")) for m in g["messages"] if "text" in m] == [("Carol", "hi from carol")]
+    assert {m["name"] for m in g["members"]} == {"Alice", "Bob", "Carol"}
+    assert any("You joined" in m.get("notice", "") for m in g["messages"])
+    cl["bob"].send_group(ids["bob"], gid, "hi carol, from bob")
+    sync("bob", "carol", "alice")
+    texts = [m["text"] for m in A.group(a, gid)["messages"] if "text" in m]
+    assert texts == ["hi from carol", "hi carol, from bob"]
+    assert [m["text"] for m in cl["carol"].group(ids["carol"], gid)["messages"] if "text" in m] == texts
+    for gh in ghs.values():
+        assert b"hi from carol" not in b"".join(gh.files().values())
+
+    # carol leaves; alice (the group's first device) carries it out at her next sync
+    cl["carol"].leave_group(ids["carol"], gid)
+    assert cl["carol"].groups(ids["carol"])["groups"] == []
+    sync("alice", "bob")
+    g = A.group(a, gid)
+    assert [m["name"] for m in g["members"]] == ["Alice", "Bob"]
+    assert any(m.get("notice") == "Carol left" for m in g["messages"])
+    A.group_remove(a, gid, me["bob"])
+    assert A.group(a, gid)["members"] == [{"identity": me["alice"], "name": "Alice", "me": True}]

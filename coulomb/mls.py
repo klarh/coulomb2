@@ -167,9 +167,15 @@ def leaf_node(add: dict) -> dict:
     return {"pub": add["devkeys"]["kp"], "sig": add["device"], "iid": add["iid"], "wid": add["devkeys"]["wid"]}
 
 
+def _where(add: dict) -> list[str]:
+    w = add.get("where", [])
+    return [u for u in w if isinstance(u, str)][:8] if isinstance(w, list) else []
+
+
 def check_add(add: dict) -> bool:
     """An Add is a device's devkeys (with `kp`) signed by the device key it
-    names. Whether that device key belongs to `iid` is the caller's check
+    names, and optionally "where": the identity's locations (a hint, so
+    members can read it; the identity verifies itself when fetched). Whether that device key belongs to `iid` is the caller's check
     (its grant in iid's authority); it can't reject a commit for it, since
     members who don't know iid's authority would then disagree on the order."""
     dk = add.get("devkeys") if isinstance(add, dict) else None
@@ -225,13 +231,28 @@ def leaving(st: dict) -> list[int]:
 # --- creating, committing, joining --------------------------------------------------------
 
 
-def create(gid: bytes, leaf: dict, leaf_seed: bytes) -> dict:
+def create(gid: bytes, leaf: dict, leaf_seed: bytes, where: list[str] = ()) -> dict:
     """A group with one member: us, at leaf 0 ({"pub", "sig", "iid", "wid"};
-    `leaf_seed` is the private part of "pub")."""
+    `leaf_seed` is the private part of "pub"; `where`: our locations)."""
     st = {"gid": gid, "epoch": 0, "nodes": [dict(leaf)], "me": 0, "priv": {"0": leaf_seed},
-          "transcript": b"", "epochs": {}}
+          "transcript": b"", "epochs": {}, "dir": {leaf["iid"].hex(): list(where)}}
     _install(st, _secrets(os.urandom(32), _ctx(gid, 0, st["nodes"], b"")), 0)
     return st
+
+
+def directory(st: dict) -> dict[bytes, list[str]]:
+    """{iid: locations} of the members' identities, as the group was told."""
+    ids = {x["iid"] for x in members(st)}
+    return {bytes.fromhex(k): v for k, v in st.get("dir", {}).items() if bytes.fromhex(k) in ids}
+
+
+def _learn(st: dict, adds: list[dict]):
+    d = st.setdefault("dir", {})
+    for a in adds:
+        if _where(a):
+            d[a["iid"].hex()] = _where(a)
+    ids = {nd["iid"].hex() for nd in st["nodes"][::2] if nd is not None}
+    st["dir"] = {k: v for k, v in d.items() if k in ids}
 
 
 def members(st: dict) -> list[dict]:
@@ -289,11 +310,12 @@ def commit(st: dict, key: SigningKey, adds: list[dict] = (), removes: list[int] 
     msg = {"epoch": st["epoch"], "nonce": n12,
            "ct": chacha.seal(st["hs"], n12, encode({"framed": framed, "tag": tag}), gid + _u32(st["epoch"]))}
     new["priv"], new["transcript"] = priv, transcript
+    _learn(new, list(adds))
     _install(new, secrets, st["epoch"] + 1)
     welcome = None
     if added:
         gi = {"gid": gid, "epoch": st["epoch"] + 1, "nodes": nodes, "transcript": transcript, "tag": tag,
-              "signer": me}
+              "signer": me, "dir": new["dir"]}
         gi = key.sign_struct("mls-group-info", gi)
         n12 = os.urandom(12)
         sealed = []
@@ -408,6 +430,7 @@ def process(st: dict, msg: dict) -> dict:
     except (CryptoError, ValueError, KeyError, TypeError, IndexError, AttributeError, StopIteration) as e:
         raise MLSError(f"a bad commit: {e}") from None
     new["priv"], new["transcript"] = priv, transcript
+    _learn(new, content["adds"])
     _install(new, secrets, st["epoch"] + 1)
     return new
 
@@ -439,8 +462,9 @@ def join(welcome: dict, kps: dict[bytes, tuple[bytes, bytes]]) -> dict | None:
         raise
     except (CryptoError, ValueError, KeyError, TypeError, IndexError, StopIteration) as e:
         raise MLSError(f"a bad welcome: {e}") from None
+    d = gi.get("dir")
     st = {"gid": gid, "epoch": gi["epoch"], "nodes": nodes, "me": me, "priv": priv, "transcript": gi["transcript"],
-          "epochs": {}}
+          "epochs": {}, "dir": d if isinstance(d, dict) else {}}
     _install(st, secrets, gi["epoch"])
     return st
 

@@ -889,12 +889,15 @@ class CoulombApp(toga.App):
 
     def view_messages(self):
         self.conv_box = col()
+        self.groups_box = col()
         asyncio.ensure_future(self._messages_loaded())
+        asyncio.ensure_future(self._groups_loaded())
         return col(
             card(h2("Messages"),
                  muted("End-to-end encrypted to every device of theirs and yours. You can message people you "
                        "follow; they can message you if they follow you.", margin_bottom=10),
                  self.conv_box),
+            card(h2("Groups"), self.groups_box),
         )
 
     async def _messages_loaded(self):
@@ -966,6 +969,141 @@ class CoulombApp(toga.App):
 
     async def on_delivery(self, widget):
         await self.run("Saving", "set_delivery", self.pid, self.msg_peer, "required" if widget.value else "live")
+
+    # --- Groups ---
+
+    async def _groups_loaded(self):
+        gs = await self.run("Loading", "groups", self.pid)
+        box = self.groups_box
+        box.clear()
+        if gs is FAILED:
+            return
+        for g in gs["groups"]:
+            last = f"{g['last'][:80]} · " if g["last"] else ""
+            box.add(row(avatar(g["name"] or "#"), col(
+                Text(g["name"] or "Unnamed group", style=Pack(font_weight="bold")),
+                muted(f"{last}{g['members']} people · {when(g['at'])}"), flex=1),
+                button("Open", lambda w, i=g["id"]: self.open_group(i), "quiet"),
+                margin_bottom=M, align_items="center"))
+        if not gs["groups"]:
+            box.add(muted("No groups yet. When someone adds you to one, it shows up here.", margin_bottom=8))
+        if gs["can_create"]:
+            box.add(button("New group", lambda w: asyncio.ensure_future(self.open_new_group()), margin_top=M))
+        else:
+            box.add(hint("To start a group, add a sequencer under Devices → Live services. You can be added to "
+                         "other people's groups without one."))
+
+    async def open_new_group(self):
+        fs = await self.run("Loading", "following", self.pid)
+        if fs is FAILED:
+            return
+        self.new_group_name = toga.TextInput(placeholder="e.g. Book club")
+        self.new_group_who = [(f["identity"], theme.switch(f["name"] or short_id(f["identity"]))) for f in fs]
+        back = row(button("← Messages", lambda w: self.go("messages"), "quiet"), margin_bottom=6)
+        people = col(*(sw for _, sw in self.new_group_who)) if fs else muted("Follow someone first (under People).")
+        self.show(col(self.header(), self.nav("messages"), back,
+                      card(h2("New group"),
+                           muted("End-to-end encrypted to every device of everyone in it. People's new devices "
+                                 "join by themselves.", margin_bottom=10),
+                           field("Name", self.new_group_name),
+                           h2("Who's in it"), people,
+                           button("Create group", self.on_create_group, "primary", margin_top=M))),
+                  "messages")
+
+    async def on_create_group(self, widget):
+        who = [i for i, sw in self.new_group_who if sw.value]
+        out = await self.run("Creating the group", "create_group", self.pid, self.new_group_name.value, who)
+        if out is not FAILED:
+            self.publish_soon(reset=True)
+            self.open_group(out["id"])
+
+    def open_group(self, gid: str):
+        self.grp_id = gid
+        self.grp_title = col()
+        self.grp_list = col()
+        self.grp_in = theme.text_area(2, placeholder="Message the group")
+        self.grp_members = col()
+        back = row(button("← Messages", lambda w: self.go("messages"), "quiet"), margin_bottom=6)
+        self.show(col(self.header(), self.nav("messages"), back,
+                      card(self.grp_title, self.grp_list, self.grp_in,
+                           row(spacer(), button("Refresh", self.on_group_refresh, "quiet"),
+                               button("Send", self.on_send_group, "primary"), margin_top=M)),
+                      card(h2("Members"), self.grp_members)),
+                  "messages")
+        asyncio.ensure_future(self._group_loaded())
+
+    async def _group_loaded(self):
+        g = await self.run("Loading", "group", self.pid, self.grp_id)
+        if g is FAILED:
+            return self.go("messages")
+        self.grp_title.clear()
+        self.grp_title.add(h2(g["name"] or "Unnamed group"),
+                           muted(", ".join("You" if m["me"] else (m["name"] or short_id(m["identity"]))
+                                           for m in g["members"]), margin_bottom=8))
+        self.grp_list.clear()
+        for m in g["messages"]:
+            if "notice" in m:
+                self.grp_list.add(muted(f"{m['notice']} · {when(m['at'])}", margin_bottom=6))
+                continue
+            who = "You" if m["mine"] else (m["name"] or short_id(m["from"]))
+            line = col(Text(m["text"]), muted(f"{who} · {when(m['at'])}"), margin_bottom=8)
+            theme.add_class(line, "c-msg-mine" if m["mine"] else "c-msg")
+            self.grp_list.add(line)
+        if not any("notice" not in m for m in g["messages"]):
+            self.grp_list.add(muted("No messages yet.", margin_bottom=8))
+        await self._group_members(g)
+
+    async def _group_members(self, g: dict):
+        box = self.grp_members
+        box.clear()
+        for m in g["members"]:
+            line = row(avatar(m["name"] or "?"), Text("You" if m["me"] else (m["name"] or short_id(m["identity"])),
+                                                      flex=1), margin_bottom=M, align_items="center")
+            if not m["me"]:
+                line.add(button("Remove", lambda w, i=m["identity"]: asyncio.ensure_future(
+                    self._group_change("Removing", "group_remove", i)), "quiet"))
+            box.add(line)
+        fs = await self.run("Loading", "following", self.pid)
+        inside = {m["identity"] for m in g["members"]}
+        others = [f for f in ([] if fs is FAILED else fs) if f["identity"] not in inside]
+        if others:
+            names = [f["name"] or short_id(f["identity"]) for f in others]
+            pick = theme.selection(names)
+            box.add(row(pick, button("Add", lambda w: asyncio.ensure_future(self._group_change(
+                "Adding", "group_add", others[names.index(str(pick.value))]["identity"])), margin_left=M),
+                margin_top=M, align_items="center"))
+        box.add(muted(f"Group code: {g['code']}. Everyone in the group sees the same code; if someone's "
+                      "differs, the group's sequencer may be showing you different versions of it.",
+                      margin_top=10, margin_bottom=M))
+        leave = row(button("Leave group…", lambda w: self._leave_prompt(leave), "danger"))
+        box.add(leave)
+
+    def _leave_prompt(self, line):
+        async def really(w):
+            if await self.run("Leaving", "leave_group", self.pid, self.grp_id) is not FAILED:
+                self.set_status("You left the group. Your devices no longer read it.", "ok")
+                self.go("messages")
+        line.clear()
+        line.add(button("Leave it", really, "danger"),
+                 button("Cancel", lambda w: asyncio.ensure_future(self._group_loaded()), "quiet"))
+        self.set_status("Leaving takes all your devices out of the group; someone still in it has to add you "
+                        "to come back.")
+
+    async def _group_change(self, doing: str, op: str, identity: str):
+        if await self.run(doing, op, self.pid, self.grp_id, identity) is not FAILED:
+            self.publish_soon(reset=True)
+            await self._group_loaded()
+
+    async def on_send_group(self, widget):
+        if await self.run("Sending", "send_group", self.pid, self.grp_id, self.grp_in.value) is not FAILED:
+            self.grp_in.value = ""
+            self.publish_soon(reset=True)
+            await self._group_loaded()
+
+    async def on_group_refresh(self, widget):
+        if await self.run("Fetching", "sync", self.pid) is not FAILED:
+            self.publish_soon()
+        await self._group_loaded()
 
     async def on_message_refresh(self, widget):
         if await self.run("Fetching", "sync", self.pid) is not FAILED:

@@ -22,7 +22,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
-from coulomb.dm import GROUP, MLS_WELCOME, RESET
+from coulomb.dm import GROUP, MLS_MEMBERS, MLS_WELCOME, RESET
 from coulomb.ids import (
     ckey,
     entity_of_key,
@@ -322,23 +322,37 @@ class App:
         sels = [Selection("time", time_prefix(t), ckey(t, since)) for t in (POST, REPOST)]
         return sels + [Selection("time", time_prefix(PROFILE)), *self.repo.private_selections()]
 
-    def sync(self, fetcher: Fetcher | None = None) -> dict:
-        """Bring subscriptions in line with my follow records (they may come from
-        another of my devices), slide time windows, and sync every source."""
+    def _subscribe(self) -> set[bytes]:
+        """Subscriptions in line with my follow records (they may come from
+        another of my devices) and my groups: people in a group I don't
+        follow are read privately, for messaging only. Returns who's read
+        for groups only."""
         follows, subs, public = self.following(), subscriptions(self.store), self.following(public=True)
-        for iid, locs in follows.items():
-            sels = self.selections(iid)
+        contacts = {i: w for i, w in self.repo.dm.contacts().items() if i not in follows and i != self.me}
+        want = {iid: (locs, self.selections(iid), iid not in public) for iid, locs in follows.items()}
+        want.update({iid: (w, [Selection("time", time_prefix(PROFILE)), *self.repo.dm.selections(iid)], True)
+                     for iid, w in contacts.items()})  # (their name, their device keys, our tags)
+        for iid, (locs, sels, private) in want.items():
             cur = subs.get(iid)
-            private = iid not in public
             if locs and (cur is None or [s.to_cbor() for s in cur["selections"]] != [s.to_cbor() for s in sels]
                          or cur["private"] != private):
                 core_follow(self.store, iid, cur["locations"] if cur else locs, sels, private=private)
-        for iid in set(subs) - set(follows):
+        for iid in set(subs) - set(want):
             core_unfollow(self.store, iid)
+        return set(contacts)
+
+    def sync(self, fetcher: Fetcher | None = None) -> dict:
+        """Bring subscriptions in line with my follows and groups, slide time
+        windows, sync every source, and do messaging's upkeep. Joining a
+        group can bring people to read: they're read in the same call."""
+        contacts = self._subscribe()
         reps = self.repo.sync(fetcher or self.fetcher)
-        for iid, locs in follows.items():
+        for iid, locs in self.following().items():
             self._note_location(iid, (locs or [None])[0])
         self.receive_messages()
+        if self._subscribe() - contacts:
+            reps.update(self.repo.sync(fetcher or self.fetcher))
+            self.receive_messages()
         return reps
 
     # --- direct messages (C.B.7) ------------------------------------------------------------
@@ -388,6 +402,84 @@ class App:
             elif t in (GROUP, MLS_WELCOME):
                 continue
         return out
+
+    # --- groups (MLS, C.B.9) ----------------------------------------------------------------
+
+    def can_create_groups(self) -> bool:
+        """Starting a group needs a sequencer among my services (joining doesn't)."""
+        return self.repo.authority.service("sequencer") is not None
+
+    def groups(self) -> list[dict]:
+        """[{"id", "name", "members": [iid], "at", "last", "code"}], newest first."""
+        out = []
+        for g in self.repo.dm.mls_groups():
+            items = self.repo.dm.conversation(g["id"])
+            msgs = [x for x in items if x["inner"]["type"] == MESSAGE]
+            out.append({**g, "at": max((x["at"] for x in items), default=0),
+                        "last": msgs[-1]["inner"].get("text", "") if msgs else ""})
+        return sorted(out, key=lambda g: -g["at"])
+
+    def group(self, gid: str) -> dict:
+        g = next((x for x in self.repo.dm.mls_groups() if x["id"] == gid), None)
+        if g is None:
+            raise ValueError("no such group (or you're no longer in it)")
+        return g
+
+    def create_group(self, name: str, iids: list[bytes]) -> str:
+        """A group with me and `iids` (people I follow, so their devices are known)."""
+        iids = [i for i in dict.fromkeys(iids) if i != self.me]
+        if not iids:
+            raise ValueError("choose who's in the group")
+        if not self.can_create_groups():
+            raise ValueError("starting a group needs a sequencer: add one under Devices, Live services")
+        return self.repo.dm.create_mls_group(iids, name.strip()[:80])
+
+    def send_group(self, gid: str, text: str) -> bytes:
+        text = text.strip()
+        if not text:
+            raise ValueError("empty message")
+        self.group(gid)
+        return self.repo.dm.send_mls(gid, {"type": MESSAGE, "text": text[:4000]})
+
+    def group_add(self, gid: str, iid: bytes):
+        self.group(gid)
+        self.repo.dm.mls_add(gid, iid)
+
+    def group_remove(self, gid: str, iid: bytes):
+        self.group(gid)
+        self.repo.dm.mls_remove(gid, iid)
+
+    def leave_group(self, gid: str):
+        self.group(gid)
+        self.repo.dm.mls_leave(gid)
+
+    def group_messages(self, gid: str) -> list[dict]:
+        """[{"id", "mine", "at", "text", "from"} or {"id", "at", "notice"}], oldest first."""
+        out = []
+        for x in self.repo.dm.conversation(gid):
+            t = x["inner"]["type"]
+            if t == MESSAGE:
+                out.append({"id": x["id"], "mine": x["from"] == self.me, "at": x["at"], "from": x["from"],
+                            "text": str(x["inner"].get("text", ""))})
+            elif t == MLS_MEMBERS:
+                out.append({"id": x["id"], "at": x["at"], "notice": self._members_notice(x["inner"])})
+        return out
+
+    def _members_notice(self, inner: dict) -> str:
+        def names(ids):
+            return ", ".join(self.name(i) or "someone" for i in ids if i != self.me)
+
+        added, removed = inner.get("added", []), inner.get("removed", [])
+        parts = []
+        if self.me in added:
+            parts.append("you joined" + (f", with {names(added)}" if names(added) else ""))
+        elif added:
+            parts.append(f"{names(added)} joined")
+        if self.me in removed:
+            parts.append("you're no longer in the group")
+        elif removed:
+            parts.append(f"{names(removed)} left")
+        return "; ".join(parts).capitalize()
 
     def _note_location(self, iid: bytes, fallback: str | None):
         """Where links to `iid`'s posts point: its own canonical location once

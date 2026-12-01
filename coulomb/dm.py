@@ -40,6 +40,7 @@ TRANSFER = "coulomb.dm-transfer@1"
 HISTORY = "coulomb.dm-history@1"
 GROUP = "coulomb.dm-group@1"  # a group's state, sent to each member over the pairwise sessions
 MLS_WELCOME = "coulomb.mls-welcome@1"  # an MLS Welcome, sent over the pairwise sessions
+MLS_MEMBERS = "coulomb.mls-members@1"  # (history only) who joined or left a group: {"added", "removed"}
 WEEK_MS = 7 * 86400 * 1000
 PREKEY_MS = WEEK_MS
 KEEP_PREKEYS = 3  # the current signed prekey and the two before it
@@ -872,7 +873,7 @@ class Messenger:
             g = auth.writers.get(wid)
             if wid in have or wid == self.repo.keys.get("wid") or not (dk.get("kp") and g and g.get("device")):
                 continue
-            out.append({"iid": iid, "device": g["device"], "devkeys": dk})
+            out.append({"iid": iid, "device": g["device"], "devkeys": dk, "where": list(auth.locations)})
         return out
 
     def _missing(self, st: dict, iids) -> list[dict]:
@@ -942,7 +943,7 @@ class Messenger:
                 raise DMError("they haven't set up group messaging yet (no device keys)")
         gid, seed = os.urandom(16), hpke.xwing_generate()
         leaf = {"pub": hpke.xwing_public(seed), "sig": self._device().public, "iid": me, "wid": self.repo.keys["wid"]}
-        st = mls.create(gid, leaf, seed)
+        st = mls.create(gid, leaf, seed, self.repo.authority.locations)
         g = {"state": st, "name": name, "seq": {"url": svc["url"], "key": svc["key"]}, "head": 0,
              "chain": bytes(32), "at": self.repo.clock()}
         self._seq_call(g, "create", {"group": gid, "key": self._post_key(st).public})
@@ -999,6 +1000,8 @@ class Messenger:
                     continue
                 raise
             break
+        if not g["state"].get("removed"):
+            self._note_members(gid, {x["iid"] for x in mls.members(g["state"])}, {"removed": True}, self.repo.clock())
         self._drop(g)
         self.save()
 
@@ -1069,6 +1072,8 @@ class Messenger:
             "state": st, "name": str(inner.get("name", "")), "seq": inner["sequencer"], "head": inner["head"],
             "chain": inner["chain"], "at": self.repo.clock(),
             "fresh": True}  # our leaf key is our key package: the first upkeep replaces it
+        if not any(x["conv"] == gid for x in self.st["history"]):
+            self._note_members(gid, set(), st, self.repo.clock())
 
     def sync_mls(self, gid: str) -> int:
         """Apply the sequencer's new entries in order: each valid commit
@@ -1087,16 +1092,19 @@ class Messenger:
                     self.save()
                     raise DMError("the group's sequencer isn't consistent")
                 g["head"], g["chain"], got = e["seq"], e["chain"], got + 1
+                before = {x["iid"] for x in mls.members(g["state"])}
                 pend = g.get("pending")
                 if pend and pend["h"] == e["h"]:
                     g["state"], g["own"] = pend["state"], [e["seq"], e["chain"]]
                     del g["pending"]
+                    self._note_members(gid, before, g["state"], e["at"])
                     continue
                 try:
                     g["state"] = mls.process(g["state"], decode(e["data"]))
                 except (mls.MLSError, ValueError):
                     continue
                 st = g["state"]
+                self._note_members(gid, before, st, e["at"])
                 if st.get("removed") or st["me"] in mls.leaving(st):
                     self._drop(g)  # removed, or our identity is leaving
                     self.save()
@@ -1105,6 +1113,28 @@ class Messenger:
                 break
         self.save()
         return got
+
+    def _note_members(self, gid: str, before: set, st: dict, at: int):
+        """A history notice when identities joined or left (not for devices)."""
+        after = set() if st.get("removed") else {x["iid"] for x in mls.members(st)}
+        if st.get("removed") or (st["me"] in mls.leaving(st)):
+            after = before - {self.repo.iid}
+        added, removed = sorted(after - before), sorted(before - after)
+        if not (added or removed):
+            return
+        nid = hashlib.sha256(b"coulomb-mls-members" + gid.encode() + encode([at, added, removed])).digest()[:16]
+        self._remember(nid, gid, b"", b"", at, {"type": MLS_MEMBERS, "added": added, "removed": removed})
+
+    def contacts(self) -> dict[bytes, list[str]]:
+        """{identity: locations} of everyone in our groups besides us: whom a
+        device reads (privately, for messaging only) to get their messages."""
+        out: dict[bytes, list[str]] = {}
+        for g in self._groups().values():
+            if not g["state"].get("removed"):
+                for iid, where in mls.directory(g["state"]).items():
+                    if iid != self.repo.iid and where:
+                        out.setdefault(iid, where)
+        return out
 
     def maintain_groups(self) -> int:
         """Group upkeep (see above); returns how many commits it made."""

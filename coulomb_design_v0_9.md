@@ -774,7 +774,7 @@ Start with the smallest verifiable `mine` checkpoint, the three core maps, one f
 | Page chunking parameter | target 20, max 3×target, min-size merging opt-in (M5 measurement) | app UX feedback |
 | Secret key storage | **decided:** sealed (`coulomb.vault`) under a keystore- or passphrase-derived master key, in the app and the CLI (II.14) | — |
 | Recovery-key rotation | not supported (new identity); recovery itself works (`take_over`, C.R) | specified: pre-rotated user-defined recovery policies and resets (C.P) |
-| Private data (follows, mutes, drafts) and direct messages | **implemented (C.B):** private follows by default, mutes, bookmarks and drafts in the personal box; messages on PQXDH and the Double Ratchet (static tier); inbox, prekey, witness and sequencer services; MLS groups; the box backup key | groups in the app; external review (C.B.10 step 7) before messages are offered to anyone |
+| Private data (follows, mutes, drafts) and direct messages | **implemented (C.B):** private follows by default, mutes, bookmarks and drafts in the personal box; messages on PQXDH and the Double Ratchet (static tier); inbox, prekey, witness and sequencer services; MLS groups; the box backup key | external review (C.B.10 step 7) before messages are offered to anyone |
 | Multiple competing publishers per view | **decided (v4, C.D):** every device publishes `mine` by pull-bump-push; siblings are tolerated; confirmation guarantees convergence. `full` stays with the publishers its scope names | — |
 | Notification/inbox for unknown repliers | messages: an identity's inbox takes message requests from strangers (C.B.9); public replies stay follow-based | Stage 1 design |
 | Encrypted/private messages | **implemented (C.B.7, C.B.9)** | external review |
@@ -1739,6 +1739,15 @@ state in one file and prints its key. The authority lists `services`
   upkeep don't repeat it. Our identity's first device in the group acts at once for our own
   devices, and the group's first device for anything; everyone else waits a day first, in
   case those are offline.
+- **Reading members you don't follow.** On the static tier a message is in its sender's
+  repository, so every member must read every other. The group carries a directory of members'
+  locations: an Add names them, the Welcome copies the whole directory. It's a hint, since an
+  identity verifies itself when fetched. `Messenger.contacts()` lists the identities to read,
+  and the microblog subscribes to those it doesn't follow privately, for their profile, device
+  keys and our tags only. The history records who joined and left (`coulomb.mls-members@1`).
+- **In the app:** Messages has a Groups section. You can start a group with people you follow
+  (this needs a sequencer among your services; joining doesn't), add and remove people, leave,
+  and see the group code. Membership notices show in the conversation.
 - **The sequencer** sees a group id, sizes and times, never members or content. Posts are
   signed with the group's posting key, derived from each epoch's exporter secret: a commit names
   the next epoch's key, so removed members can't post. Fetches may be signed with any key the
@@ -1753,7 +1762,6 @@ state in one file and prints its key. The authority lists `services`
   done.
 - **Not yet:** push, witnesses standing in for a lapsed recovery location (C.P.3), and asking
   witnesses on first contact anywhere but the app's follow (it checks when witnesses are set).
-  MLS groups in the app.
 
 An identity lists its services in the authority. Admins edit the list like locations, and
 each service signs its responses with its own key:

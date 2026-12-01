@@ -784,6 +784,46 @@ class Profile:
         iid = parse_identity(identity.strip())
         return [{**m, "id": m["id"].hex()} for m in self.app.conversation(iid)]
 
+    def groups(self) -> dict:
+        """{"groups": [{"id", "name", "members", "at", "last"}], "can_create"}:
+        starting a group needs a sequencer among your services."""
+        return {"can_create": self.app.can_create_groups(),
+                "groups": [{"id": g["id"], "name": g["name"], "members": len(g["members"]), "at": g["at"],
+                            "last": g["last"]} for g in self.app.groups()]}
+
+    def group(self, gid: str) -> dict:
+        """{"id", "name", "code", "members": [{"identity", "name", "me"}],
+        "messages": [{"id", "at", "mine", "text", "from", "name"} or {"id", "at", "notice"}]}."""
+        g = self.app.group(gid)
+        me = self.repo.iid
+        members = [{"identity": identity_text(i), "name": self.app.name(i) or "", "me": i == me}
+                   for i in g["members"]]
+        msgs = []
+        for m in self.app.group_messages(gid):
+            m = {**m, "id": m["id"].hex()}
+            if "from" in m:
+                m["name"] = self.app.name(m["from"]) or ""
+                m["from"] = identity_text(m["from"])
+            msgs.append(m)
+        return {"id": g["id"], "name": g["name"], "code": g["code"], "members": sorted(
+            members, key=lambda x: (not x["me"], x["name"].lower() or x["identity"])), "messages": msgs}
+
+    def create_group(self, name: str, identities: list[str]) -> dict:
+        """An end-to-end encrypted group (MLS, C.B.9) with you and people you follow."""
+        return {"id": self.app.create_group(name, [parse_identity(i.strip()) for i in identities])}
+
+    def send_group(self, gid: str, text: str):
+        self.app.send_group(gid, text)
+
+    def group_add(self, gid: str, identity: str):
+        self.app.group_add(gid, parse_identity(identity.strip()))
+
+    def group_remove(self, gid: str, identity: str):
+        self.app.group_remove(gid, parse_identity(identity.strip()))
+
+    def leave_group(self, gid: str):
+        self.app.leave_group(gid)
+
     def delivery(self, identity: str) -> dict:
         iid = parse_identity(identity.strip())
         auth = self.repo.dm.authority(iid)

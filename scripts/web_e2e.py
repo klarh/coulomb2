@@ -119,7 +119,7 @@ def main():
             page.get_by_text("Published", exact=True).wait_for(timeout=30_000)
 
             # messages: a sync publishes this device's message keys (X25519 and ML-KEM-768 keys made
-            # by the pure-Python code under Pyodide); the Messages tab renders
+            # by the pure-Python code under Pyodide); the Messages tab renders, with its Groups section
             def devkeys_published():
                 for path in json.loads(urllib.request.urlopen(f"{FAKE}/files").read()):
                     if not path.endswith(".html") and b"coulomb.devkeys@1" in urllib.request.urlopen(
@@ -134,6 +134,7 @@ def main():
             print(f"message keys published {time.time() - t0:.1f}s after Refresh")
             page.get_by_text("Messages", exact=True).first.click()
             page.get_by_text("Follow someone first (under People).").wait_for(timeout=30_000)
+            page.get_by_text("No groups yet.", exact=False).wait_for(timeout=30_000)  # the Groups section
             page.get_by_text("Home", exact=True).first.click()
             page.locator("wa-textarea textarea").first.wait_for(timeout=30_000)
 

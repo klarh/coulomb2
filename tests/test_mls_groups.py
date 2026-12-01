@@ -86,7 +86,9 @@ def test_mls_group_messages_and_removal(world):
     b.dm.send_mls(gid, note("hi from bob"))
     deliver(world, b, "bob", a, c)
     assert got(a, b.iid) == ["hi from bob"] and got(c, b.iid) == ["hi from bob"]
-    assert [x["inner"]["text"] for x in c.dm.conversation(gid)] == ["hello, trio", "hi from bob"]
+    conv = c.dm.conversation(gid)
+    assert [x["inner"]["text"] for x in conv if x["inner"]["type"] == "note"] == ["hello, trio", "hi from bob"]
+    assert conv[0]["inner"]["type"] == "coulomb.mls-members@1" and c.iid in conv[0]["inner"]["added"]
     assert b"hello, trio" not in published(world, "alice") and gid.encode() not in published(world, "alice")
     raw = repr(seq.state).encode()
     assert b"trio" not in raw and a.iid not in raw  # the sequencer sees ciphertext and a group id

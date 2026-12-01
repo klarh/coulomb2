@@ -77,6 +77,35 @@ def test_app_flow(tmp_path, monkeypatch):
     app.go("messages")
     run(app._messages_loaded())
     assert "Follow someone first (under People)." in texts(app.conv_box)
+    run(app._groups_loaded())
+    assert any(t.startswith("To start a group, add a sequencer") for t in texts(app.groups_box))
+    run(app.open_new_group())
+    assert app.screen == "messages" and app.new_group_who == []
+    run(app.on_create_group(None))  # nobody chosen: an error on the status line, not a crash
+    assert app.status.text.startswith("Creating the group failed"), app.status.text
+    app.go("messages")
+    # the group screen, fed a canned group (its data path is tested in test_app_messages)
+    real_run = app.run
+    bob = {"identity": "c1ibob", "name": "Bob", "me": False}
+    canned = {"group": {"id": "ab" * 16, "name": "Book club", "code": "0123456789",
+                        "members": [{"identity": "c1ime", "name": "Me", "me": True}, bob],
+                        "messages": [{"id": "01", "at": 1, "notice": "You joined, with Bob"},
+                                     {"id": "02", "at": 2, "mine": False, "text": "page 40?", "from": "c1ibob",
+                                      "name": "Bob"}]},
+              "following": [bob, {"identity": "c1icarol", "name": "Carol"}]}
+
+    async def fake_run(label, method, *args):
+        return canned[method] if method in canned else await real_run(label, method, *args)
+
+    app.run = fake_run
+    app.open_group("ab" * 16)
+    run(app._group_loaded())
+    assert "Book club" in texts(app.grp_title) and "page 40?" in texts(app.grp_list)
+    assert "You joined, with Bob · " in "".join(texts(app.grp_list))
+    assert "Bob" in texts(app.grp_members) and any(t.startswith("Group code: 0123456789") for t in
+                                                   texts(app.grp_members))
+    app.run = real_run
+    app.go("messages")
 
     # drafts: sealed in the box, listed under the composer, posting one removes it
     app.go("home")
