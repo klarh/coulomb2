@@ -389,6 +389,8 @@ def test_add_a_device_with_a_code(tmp_path, monkeypatch):
     settle(run)
     press(run, app.root, "Make a code")
     code = next(w.value for w in widgets(app.pair_box) if getattr(w, "value", "").startswith("coulomb-device:"))
+    assert any(isinstance(w, toga.ImageView) for w in widgets(app.pair_box))  # the QR code
+    code = code.upper()  # (as a camera reads it from the QR code)
     assert any("no inbox" in t for t in texts(app.pair_box))
     class Web:
         log: typing.ClassVar[list] = []

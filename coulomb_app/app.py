@@ -1609,9 +1609,18 @@ class CoulombApp(toga.App):
             return
         self.pair_box.clear()
         self.pair_requests = col()
+        from . import qr
+
+        matrix = qr.encode(made["code"].upper())
+        side = (len(matrix) + 8) * 4  # (4 pixels a module, a 4-module quiet zone)
+        picture = toga.ImageView(toga.Image(src=qr.png(matrix, scale=4)),
+                                 style=Pack(width=side, height=side, margin_top=8))
         self.pair_box.add(
             muted("Paste this into the new device. It works once, for an hour. It holds what the device needs "
                   "to publish your site (a token, if your site needs one): keep it to yourself.", margin_top=10),
+            picture,
+            muted("On a phone: point its camera at the code, copy the text it finds, and paste it into the app's "
+                  "setup. Or copy the text:"),
             readonly(made["code"], multiline=True),
             muted("Waiting for the new device's request…" if made["inbox"] else
                   "Your identity has no inbox, so the new device shows its request: paste it below.",

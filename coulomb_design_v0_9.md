@@ -1031,6 +1031,10 @@ in `tests/test_add_device.py`).
   admin device who has compared the words. Someone holding a leaked code can only submit a
   request, which the words expose, but does get any credentials it carries.
 - **The new device's waiting screen** checks every few seconds and moves on once granted.
+- **A QR code** of the add-device code shows above its text (`coulomb_app/qr.py`, a pure-Python
+  encoder, level M; the code in capitals, so alphanumeric mode: a code with a GitHub token is
+  version 15). A phone's camera app reads it, and the text it finds is pasted into setup; codes
+  are accepted in either case. The app doesn't scan QR codes itself yet.
 
 **A round** (`Repo.sync_publish(fetcher, target, render=None)`, the steps of §10):
 1. Push own commits/objects and the own writer head.

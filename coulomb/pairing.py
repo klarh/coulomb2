@@ -37,7 +37,7 @@ def make_code(iid: bytes, location: str, destinations: list[dict], key: bytes) -
 
 def parse_code(text: str) -> dict:
     """{"iid", "location", "destinations", "key"}."""
-    t = "".join(text.split())
+    t = "".join(text.split()).lower()  # (a QR code carries it in capitals: a smaller code)
     if not t.startswith(PREFIX):
         raise ValueError("that isn't an add-device code (it starts with coulomb-device:)")
     try:
