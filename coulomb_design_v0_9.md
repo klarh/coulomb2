@@ -234,7 +234,7 @@ Confirmation makes parallel pushes converge (C.D): whoever wrote the head last c
 
 A builder may only claim coverage of a commit once every payload/blob that commit's ops reference is available to it (otherwise its indexes would be silently incomplete).
 
-Stage 1 notifications (SSE/WebSub/webhook) only *hint* at new heads. Stage 2 relays/mirrors accelerate transfer while preserving origin proofs. Neither is needed for correctness.
+Notifications only *hint* at new heads, and relays and mirrors speed up transfer while keeping origin proofs. Neither is needed for correctness. Appendix C.L arranges these, and the live services of C.B.9, into layers that can be deployed separately.
 
 ## 11. Worked examples
 
@@ -776,7 +776,9 @@ Start with the smallest verifiable `mine` checkpoint, the three core maps, one f
 | Recovery-key rotation | not supported (new identity); recovery itself works (`take_over`, C.R) | specified: pre-rotated user-defined recovery policies and resets (C.P) |
 | Private data (follows, mutes, drafts) and direct messages | **implemented (C.B):** private follows by default, mutes, bookmarks and drafts in the personal box; messages on PQXDH and the Double Ratchet (static tier); inbox, prekey, witness and sequencer services; MLS groups; the box backup key | external review (C.B.10 step 7) before messages are offered to anyone |
 | Multiple competing publishers per view | **decided (v4, C.D):** every device publishes `mine` by pull-bump-push; siblings are tolerated; confirmation guarantees convergence. `full` stays with the publishers its scope names | — |
-| Notification/inbox for unknown repliers | messages: an identity's inbox takes message requests from strangers (C.B.9); public replies stay follow-based | Stage 1 design |
+| Notification/inbox for unknown repliers | messages: an identity's inbox takes message requests from strangers (C.B.9); public replies stay follow-based | the query layer (C.L) |
+| Push and low latency | **planned (C.L):** layered live infrastructure (wake-ups, guarantees, fast transfer, query), each layer deployable alone | — |
+| Replies, reactions, edits in messages and posts | **implemented (C.V)** | read receipts with C.L |
 | Encrypted/private messages | **implemented (C.B.7, C.B.9)** | external review |
 | Profile as singleton | latest `coulomb.profile@1` by `time` | if apps need other singletons |
 | URL normalization for `about` | minimal (scheme/host case, drop fragment) | URL-discussion app work |
@@ -1294,7 +1296,7 @@ information.
 - **Order of work:** C.P is step 1 of C.B.10, because it changes the genesis. The box backup
   key (C.B.2) is offered in the same setup and rotation flows as the recovery shares.
 
-## C.B — Sealed records, the personal box, and direct messages (specified, not implemented)
+## C.B — Sealed records, the personal box, and direct messages (implemented; external review pending)
 
 **Premise.** Some data must follow an identity across its devices without being public:
 - who it follows (public following becomes optional);
@@ -1817,7 +1819,7 @@ each service signs its responses with its own key:
 - **What it orders:** MLS handshake messages (proposals and commits). It assigns each a
   sequence number and signs `(group, seq, hash chain)`.
 - **Application messages** go statically or by inbox. Their tag comes from the MLS exporter
-  secret of each epoch.
+  secret of each epoch. C.L plans a relay mode: the sequencer also carries them, for speed.
 - **Detecting a lying sequencer:** members include the epoch authenticator in their
   messages, so divergent orders show up.
 
@@ -1880,6 +1882,152 @@ each service signs its responses with its own key:
 
 **Progress:** steps 1–6 are done, the box backup key (C.B.2) included. Step 7 is for people
 outside this project.
+
+---
+
+## C.L — Live infrastructure: layers, roles and deployment (planned)
+
+**Status:** proposed. Replaces §10's Stage 1 and Stage 2 note. The live services of C.B.9 are
+one layer of it.
+
+**The rule is C.B's, for every layer.** Static hosting alone is a complete deployment. Every
+layer is optional. A live piece can make things faster or add a guarantee, but if it's absent,
+broken or malicious, things are only slower or unavailable, never less safe.
+
+**Why latency needs more than C.B.9.** It has three causes:
+- **Publishing is slow.** A git push or Pages deploy takes up to a minute. The inbox avoids it for
+  one-to-one messages; group messages and public posts still wait.
+- **Nobody tells the reader.** `hints.py` pushes to an HTTP server the reader runs, which a phone or
+  browser can't. The app never syncs by itself.
+- **Fan-in.** A reader fetches each source, and each group member reads every other member.
+
+### C.L.1 Layers
+
+| Layer | What it adds | Pieces | State it keeps |
+|---|---|---|---|
+| **0. Static** | everything, slowly | any static host (git, Pages, S3) | none of its own |
+| **1. Wake-ups** | "something is new: sync now", to phones and browsers | push service | **none** |
+| **2. Guarantees** (C.B.9) | first-message forward secrecy, unpublished and deniable delivery, MLS ordering, first-contact checks | prekeys, inbox, sequencer; witness | bounded and expiring; witness none |
+| **3. Fast transfer** | data before the static host has it | inbox (one-to-one, done); sequencer relay (groups); content host | bounded (relay); everything (host) |
+| **4. Query** | answers across identities | aggregators: replies from strangers, search, public rooms | everything it indexes (derived) |
+
+**Wake-ups (layer 1).**
+- **A wake-up carries no authority** (as hints today): it only decides *when* a device runs an
+  ordinary verified sync. A forged one costs a sync.
+- **Readers register; publishers don't push.** Follows are private (C.B.6), so a publisher can't
+  know whom to tell.
+- **The push service is stateless.**
+  - `register(channel)` returns a **wake token**: the device's channel (a Web Push subscription,
+    an APNs or FCM token, or a long-poll mailbox) sealed under the service's own key.
+  - `wake(token)` opens the token and forwards an empty notification.
+  - It needs no database, so it can be a serverless function. Long-poll mode holds open
+    connections in memory, but stores nothing.
+- **Who gets tokens.**
+  - A device gives its wake token to its own inbox and to the sequencers of its groups. They call
+    `wake` after a delivery or a post.
+  - Contacts get the token privately, inside a message (as inbox tokens are now).
+  - Public posts are found by polling, or through a hub from layer 4.
+- **Any push service works.** It's the reader's choice, like a witness. The service learns that a
+  device gets woken, and when; nothing else.
+- **The app** runs a sync loop: a wake-up triggers a sync; while the app is open it also polls
+  slowly. `hints.py` stays for builders and mirrors.
+
+**Fast transfer (layer 3).**
+- **The sequencer relay.**
+  - Group application messages are posted to the group's sequencer, with the same posting key
+    as commits. The sequencer keeps them for a while (days) and serves them with the handshakes.
+  - One fetch per group replaces one per member.
+  - Publishing them statically becomes optional, as an archive and as the fallback.
+- **The content host.**
+  - A publication target (`put`, `delete`, `get`) behind signed device requests. Writes land in a
+    store (filesystem, SQLite, Postgres, object storage) and are served at once at the identity's
+    location.
+  - Every file verifies itself, so the host is trusted for availability only.
+  - A git or Pages copy can stay on as a mirror.
+  - It needs no change to the authority: it's a location, plus a destination the devices are
+    configured with.
+
+### C.L.2 Deploying a subset
+
+Every live piece already has the same shape: `handle(request bytes) -> answer bytes`, signed by
+the service's own key. Three changes make the pieces easy to deploy apart or together:
+- **State behind a small interface:** get, put, delete, scan by prefix, expiry. Backends: none,
+  memory, file, SQLite, Postgres; serverless key-value stores later. Today each service keeps one
+  CBOR file.
+- **Many tenants.** One operator can serve many identities: requests are routed by identity.
+  Today an inbox or prekey service is bound to one identity.
+- **One program, chosen roles.** It also runs as a WSGI/ASGI app and a container image:
+
+  ```
+  coulomb-serve --roles push,witness                                    # stateless: a function
+  coulomb-serve --roles inbox,prekeys,sequencer --store sqlite:///s.db  # one small server
+  coulomb-serve --roles all --store postgres://… --host /srv/sites      # does it all
+  ```
+
+| You want | You run | You use from someone else |
+|---|---|---|
+| Just a site | a static host (GitHub Pages) | a push service; a group creator's sequencer |
+| Phone notifications, no storage | + a push service (serverless, stateless) | — |
+| Private, fast messaging | + inbox, prekeys, sequencer (one process with SQLite, or serverless with KV) | a witness or two |
+| Everything | content host, relay, every service, the query layer, on Postgres or the filesystem | — |
+
+**Whose is what.**
+- An identity's own: its inbox, prekeys and content host.
+- A group's: its sequencer, chosen by the group's creator.
+- A reader's: push services, witnesses and query services, configured on the device.
+- Only the first two are listed in the authority. The push service stays out of it: a public
+  list would tell everyone which service wakes you.
+
+### C.L.3 Order of work
+
+1. The state interface, many tenants, and `coulomb-serve` with roles.
+2. The push service, wake tokens, the app's sync loop, and wake calls from the inbox and the
+   sequencer. Also the 10-minute retry of C.B.9.
+3. The sequencer relay.
+4. The content host.
+5. The query layer, designed together with public rooms.
+
+---
+
+## C.V — Replies, reactions, edits and deletions
+
+**Status: implemented.** Public posts and messages use one vocabulary, carried in two ways.
+
+**Public posts** are records in the repository:
+- **Reply:** a post with `reply` and `root` links (unchanged).
+- **Reaction:** `coulomb.microblog.react@1 {"links": [["react", post]], "key": emoji}`.
+  - There is one per account, post and emoji; undo deletes it.
+  - Likes stay as they are; a like is the default reaction.
+  - `react` joins the relations a reader subscribes to about itself, so reactions notify.
+- **Edit:** the core `edit` op on the post. Links to the parent, root and quote are kept, as are
+  embeds; tags and mentions are recomputed. Readers see "edited", since the entry's modified
+  time differs from its created time.
+- **Delete:** the core `delete`, an authenticated tombstone.
+
+**Messages** (inner records, one-to-one and in groups):
+- **A message's reference** is `ref = message_id(sender identity, nonce)`.
+  - It's the same on every device, whichever way the message came: published, by inbox, or as
+    the sender's own copy.
+  - The nonce is bound into the record's AEAD, so nobody can attach a ref to another sender's
+    message.
+- **Reply:** the message carries `"reply": ref`.
+- **`coulomb.msg-react@1 {"to": ref, "key", "on"}`:** the latest one per identity, ref and key
+  counts, ordered by (time, id).
+- **`coulomb.msg-edit@1 {"to": ref, "set": {fields}}`:**
+  - It counts only from the target's sender identity (any of its devices).
+  - Later edits win field by field; `type` can't change.
+- **`coulomb.msg-delete@1 {"to": ref}`:**
+  - It counts only from the sender.
+  - Devices that receive it drop the stored content and its edits, and show "deleted", also
+    when the deletion arrives before the message.
+  - Clients honour it, but it can't be forced: a recipient may have kept a copy. Inbox unsend
+    (C.B.9) is the enforced form, before delivery.
+- **Read state** is a mark per conversation on the device, which gives unread counts.
+  - It isn't shared with others: on the static tier each read receipt would be a published
+    record. Receipts come with C.L's layers 1 and 3.
+  - It isn't shared across one's own devices yet either.
+- **Folding is in the core:** `Messenger.messages(conv)` applies the control records; the app
+  picks the fields it shows.
 
 ---
 
