@@ -1819,8 +1819,9 @@ each service signs its responses with its own key:
 **Sequencer.**
 - **What it orders:** MLS handshake messages (proposals and commits). It assigns each a
   sequence number and signs `(group, seq, hash chain)`.
-- **Application messages** go statically or by inbox. Their tag comes from the MLS exporter
-  secret of each epoch. C.L plans a relay mode: the sequencer also carries them, for speed.
+- **Application messages** go through the sequencer's relay when it has one (C.L.1, layer 3),
+  and are published too unless the device turned the archive off; without a relay, they're
+  published. Their tag comes from the MLS exporter secret of each epoch.
 - **Detecting a lying sequencer:** members include the epoch authenticator in their
   messages, so divergent orders show up.
 
@@ -1960,8 +1961,9 @@ group when we list a sequencer, else a static-tier one; `all_groups`, `group_add
 - **The app** long-polls on a thread of its own, syncs at each wake-up, and polls only every
   2 minutes while the push service answers. The browser build keeps polling: a blocking wait
   in its worker would hold up everything else.
-- **Gap:** a member of an MLS group who never sent a message hasn't given others its token, so
-  their messages wake it only through polling (commits do wake it). The relay (layer 3) closes this.
+- **Groups:** the sequencer wakes members at each relayed message too, so in an MLS group even a
+  member who never sent anything (and so never gave out its token) is woken. Without a relay,
+  such a member polls.
 
 The design, as planned:
 - **A wake-up carries no authority** (as hints today): it only decides *when* a device runs an
@@ -1985,11 +1987,29 @@ The design, as planned:
   slowly. `hints.py` stays for builders and mirrors.
 
 **Fast transfer (layer 3).**
-- **The sequencer relay.**
-  - Group application messages are posted to the group's sequencer, with the same posting key
-    as commits. The sequencer keeps them for a while (days) and serves them with the handshakes.
-  - One fetch per group replaces one per member.
-  - Publishing them statically becomes optional, as an archive and as the fallback.
+- **The sequencer relay.** **Implemented** (`Sequencer.relay`/`relayed`, `Messenger._relay`,
+  `_receive_relay`; tests in `tests/test_relay.py`).
+  - **Posting:** a group application message is posted to the group's sequencer, signed with the
+    current posting key, so only members of the current epoch can post.
+  - **Reading:** members read with any key the group had, from a cursor, right after the
+    handshakes; one fetch per group replaces one per member's site.
+  - **Retention and order:** the sequencer keeps each message for 7 days, in arrival order. No
+    agreed order is needed for them, since each sender's chain orders its own, so a post is never
+    refused for being behind.
+  - **Waking:** a relayed message wakes the members who registered (layer 1).
+  - **What the sequencer sees:** ciphertext, sizes and times; never members, senders or content.
+  - **The record's AEAD is bound to the group, not the sender.** That way the same record can be
+    relayed, where the sequencer mustn't learn who sent it, and published. The sender comes from
+    the MLS leaf, whose key signs the message. For a published copy, the leaf's identity must be
+    the identity that published it. Older records, bound to the sender, still open.
+  - **Publishing:** by default a relayed message is published too (`set_group_archive`). That
+    gives an archive past the 7 days and a copy for any member whose reading of the relay fails.
+    Readers skip the published copy of what the relay already brought, by its reference. With the
+    archive off, relayed messages are never published, like an inbox.
+  - **A message from an epoch the reader hasn't applied yet** (a commit posted after its last
+    read) stops the reading there; it resumes after the next read of the handshakes, so nothing
+    is skipped.
+  - **No relay** (an older sequencer, or one out of reach): the message is published, as before.
 - **The content host.**
   - A publication target (`put`, `delete`, `get`) behind signed device requests. Writes land in a
     store (filesystem, SQLite, Postgres, object storage) and are served at once at the identity's
@@ -2056,7 +2076,7 @@ service's own key. On top of that:
 2. The push service, wake tokens, the app's sync loop, and wake calls from the inbox and the
    sequencer. **Done**, except the 10-minute retry of C.B.9 (an unreachable inbox still falls back
    to publishing at once).
-3. The sequencer relay.
+3. The sequencer relay. **Done.**
 4. The content host.
 5. The query layer, designed together with public rooms.
 

@@ -57,6 +57,9 @@ SEQ_ENTRIES_MAX = 1000  # per group: older entries are dropped (a member that fa
 SEQ_ENTRY_MAX = 512 * 1024
 SEQ_FETCH_MAX = 100
 TENANTS_MAX = 10_000  # identities one inbox or prekey service takes by default
+RELAY_TTL_MS = 7 * 86400 * 1000  # a relayed group message is kept this long (C.L.1, layer 3)
+RELAY_ITEM_MAX = 256 * 1024
+RELAY_ITEMS_MAX = 10_000  # per group
 WATCH_TTL_MS = 30 * 86400 * 1000  # a registered wake token lasts this long unless renewed
 WATCHERS_MAX = 64  # wake tokens per inbox device or sequencer group
 WAKE_EVERY_MS = 2000  # wake-ups to one token closer together than this are merged
@@ -566,8 +569,40 @@ class Sequencer(Service):
     can't both win even across processes."""
 
     kind = "sequencer"
-    ops: ClassVar[dict[str, str]] = {"create": "create", "post": "post", "fetch": "fetch", "watch": "watch"}
+    ops: ClassVar[dict[str, str]] = {"create": "create", "post": "post", "fetch": "fetch", "watch": "watch",
+                                     "relay": "relay", "relayed": "relayed"}
     NS = "sequencer"
+
+    # The relay (C.L.1, layer 3): a group's application messages, kept for
+    # RELAY_TTL_MS, in arrival order. No agreed order is needed for them
+    # (each sender's chain orders its own), so a post is never refused for
+    # being behind. Posting needs the current posting key (only members of
+    # the current epoch); reading, any key the group had (like `fetch`).
+    # The sequencer sees ciphertext, sizes and times, never who sent what.
+
+    def relay(self, req):
+        self._group(req)
+        a = req["args"]
+        data, gx = a.get("data"), a["group"].hex()
+        if not isinstance(data, bytes) or len(data) > RELAY_ITEM_MAX:
+            raise ServiceError("bad message")
+        if self.kv.count(self.NS, f"r/{gx}/") >= RELAY_ITEMS_MAX:
+            raise ServiceError("this group's relay is full; try again later")
+        at = self.clock()
+        key = f"r/{gx}/{at:015d}-{_h(data)[:8].hex()}"
+        self.kv.putc(self.NS, key, {"at": at, "data": data}, RELAY_TTL_MS)
+        self._wake_all(self.NS, f"w/{gx}/")
+        return {"cursor": key}
+
+    def relayed(self, req):
+        """Messages after `after` (a cursor from an earlier answer, or "")."""
+        self._group(req, any_key=True)
+        a = req["args"]
+        gx, after = a["group"].hex(), a.get("after") or ""
+        if not isinstance(after, str) or (after and not after.startswith(f"r/{gx}/")):
+            raise ServiceError("bad cursor")
+        return [{"cursor": k, "at": v["at"], "data": v["data"]}
+                for k, v in self.kv.scanc(self.NS, f"r/{gx}/", after=after or None, limit=SEQ_FETCH_MAX)]
 
     def watch(self, req):
         """A member device registers its wake token (signed with any key the

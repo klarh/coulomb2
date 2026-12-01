@@ -1570,11 +1570,22 @@ class Messenger:
         inner = {**inner, "group": gid}
         st = g["state"]
         tag, nonce = mls.tag(st, st["epoch"], epoch(now)), os.urandom(16)
-        st, msg = mls.encrypt(st, self._device(), _pad(encode(self._with_wake(gid, inner))), _aad(me, nonce, tag))
-        eid = self.repo.create({"type": SEALED, "suite": SUITE, "tag": tag, "seal": {"mls": msg}, "nonce": nonce})
+        # bound to the group, not the sender: the same record is relayed (the
+        # sequencer mustn't learn who sent it) and published; who sent it comes
+        # from the MLS leaf, checked against the publishing identity on reading
+        st, msg = mls.encrypt(st, self._device(), _pad(encode(self._with_wake(gid, inner))),
+                              _aad(st["gid"], nonce, tag))
         g["state"] = st
-        self._remember(eid, gid, me, self.repo.keys["wid"], now, inner, ref=message_id(me, nonce))
-        self._to_wake({x["iid"] for x in mls.members(st)} - {me})
+        item = {"tag": tag, "seal": {"mls": msg}, "nonce": nonce}
+        relayed = self._relay(g, item)
+        ref = message_id(me, nonce)
+        eid = None
+        if not relayed or self.st.get("group_archive", True):
+            eid = self.repo.create({"type": SEALED, "suite": SUITE, **item})
+        self._remember(eid or ref, gid, me, self.repo.keys["wid"], now, inner, ref=ref,
+                       via="relay" if relayed else "published")
+        if not relayed:  # (the sequencer wakes members at a relayed message)
+            self._to_wake({x["iid"] for x in mls.members(st)} - {me})
         self.save()
         return eid
 
@@ -1597,6 +1608,7 @@ class Messenger:
             g = self._groups()[gid]
             if g["state"].get("removed"):
                 continue
+            new += self._receive_relay(gid, g)
             owners = sorted({x["iid"] for x in mls.members(g["state"])})
             for tag in self._mls_tags(g["state"]):
                 for owner in owners:
@@ -1604,23 +1616,87 @@ class Messenger:
                         e = store.entity(entity_of_key(k))
                         if not (e and e.live and e.type == SEALED) or e.id.hex() in self.st["seen"]:
                             continue
-                        item = self._open_mls(g, gid, e, owner, tag)
+                        item = self._open_mls(g, gid, e.record, e.created, owner, e.id)
                         if item:
                             new.append(item)
         self.save()
         return new
 
-    def _open_mls(self, g: dict, gid: str, e, owner: bytes, tag: bytes) -> dict | None:
-        rec = e.record
-        msg = (rec.get("seal") or {}).get("mls")
-        if not isinstance(msg, dict) or not isinstance(rec.get("nonce"), bytes):
-            return None
+    # --- the relay (C.L.1, layer 3): group messages through the sequencer ---------------
+
+    def set_group_archive(self, on: bool):
+        """Also publish group messages that went by relay (the default): an
+        archive past the relay's 7 days, and a copy for members who don't
+        read it. Off: relayed messages are never published (like an inbox)."""
+        self.st["group_archive"] = bool(on)
+        self.save()
+
+    def _relay(self, g: dict, item: dict) -> bool:
+        """Post a message to the group's sequencer; False if it has no relay or is out of reach."""
+        if g.get("relay") is False:
+            return False
         try:
-            r = mls.decrypt(g["state"], msg, _aad(owner, rec["nonce"], tag))
-        except mls.MLSError:
-            self.st["seen"][e.id.hex()] = 1
+            self._seq_call(g, "relay", {"group": g["state"]["gid"], "data": encode(item)})
+        except DMError as e:
+            if "unknown request" in str(e):
+                g["relay"] = False  # an older sequencer: publishing alone
+            return False
+        return True
+
+    def _receive_relay(self, gid: str, g: dict) -> list[dict]:
+        if g.get("relay") is False:
+            return []
+        new = []
+        for _ in range(100):
+            try:
+                items = self._seq_call(g, "relayed", {"group": g["state"]["gid"], "after": g.get("relay_after", "")})
+            except DMError as e:
+                if "unknown request" in str(e):
+                    g["relay"] = False
+                else:
+                    self.problems.append(f"group {g['name'] or gid[:8]}: {e}")
+                return new
+            for it in items:
+                try:
+                    rec = decode(it["data"])
+                    ep = rec["seal"]["mls"]["epoch"]
+                except (ValueError, KeyError, TypeError):
+                    g["relay_after"] = it["cursor"]
+                    continue
+                if isinstance(ep, int) and ep > g["state"]["epoch"]:
+                    return new  # a commit we haven't applied yet: read on from here next time
+                x = self._open_mls(g, gid, rec, it["at"])
+                g["relay_after"] = it["cursor"]
+                if x:
+                    new.append(x)
+            if len(items) < 100:
+                return new
+        return new
+
+    def _open_mls(self, g: dict, gid: str, rec: dict, at: int, owner: bytes | None = None,
+                  eid: bytes | None = None) -> dict | None:
+        """Open a group message: published by `owner` (as entity `eid`), or
+        relayed (then who sent it comes from the MLS leaf alone)."""
+        msg, nonce, tag = (rec.get("seal") or {}).get("mls"), rec.get("nonce"), rec.get("tag")
+        if not (isinstance(msg, dict) and isinstance(nonce, bytes) and isinstance(tag, bytes)):
             return None
-        if r is None:
+        seen = self.st["seen"]
+        if owner is not None and message_id(owner, nonce).hex() in self.st.get("refs", {}):
+            seen[eid.hex()] = 1  # the relay brought it already
+            return None
+        aads = [_aad(g["state"]["gid"], nonce, tag)] + ([_aad(owner, nonce, tag)] if owner else [])  # (older: by sender)
+        r, bad = None, False
+        for aad in aads:
+            try:
+                r = mls.decrypt(g["state"], msg, aad)
+            except mls.MLSError:
+                bad = True
+                continue
+            bad = False
+            break
+        if bad or r is None:
+            if bad and eid is not None:
+                seen[eid.hex()] = 1
             return None
         st, leaf, pt = r
         who = st["epochs"][str(msg["epoch"])]["who"][str(leaf)]
@@ -1629,12 +1705,15 @@ class Messenger:
         except ValueError:
             inner = None
         g["state"] = st
-        self.st["seen"][e.id.hex()] = 1
-        if isinstance(inner, dict) and who[0] == owner:
-            self._take_wake(inner, owner)
-        if who[0] != owner or not (isinstance(inner, dict) and isinstance(inner.get("type"), str)):
+        ref = message_id(who[0], nonce)
+        if eid is not None:
+            seen[eid.hex()] = 1
+        if (owner is not None and who[0] != owner) or not (isinstance(inner, dict)
+                                                           and isinstance(inner.get("type"), str)):
             return None  # republished by someone else, or not a record
-        if self._remember(e.id, gid, owner, who[1], e.created, inner, ref=message_id(owner, rec["nonce"])):
+        self._take_wake(inner, who[0])
+        if self._remember(eid or ref, gid, who[0], who[1], at, inner, ref=ref,
+                          via="published" if eid is not None else "relay"):
             return self.st["history"][-1]
         return None
 
