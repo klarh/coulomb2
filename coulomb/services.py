@@ -13,9 +13,11 @@ can't, each optional, each with the static tier as its fallback.
 
   * Sequencer (chosen by a group's creator): one agreed order of an MLS
     group's commits (`coulomb.mls`). It sees only ciphertext and a group
-    id. Requests are signed with the group's posting key, which members
-    get in the Welcome; each entry is signed with the sequencer's key over
-    (group, seq, hash chain), so a member can show what it was told.
+    id. Posts are signed with the group's posting key, which members derive
+    from the epoch (a commit names the next one, so removed members can't
+    post); fetches may use any key the group had. Each entry is signed with
+    the sequencer's key over (group, seq, hash chain), so a member can show
+    what it was told.
 
 Wire: an HTTP POST of cbor {"op", "args"} (plus "iid", "wid", "at",
 "nonce", "sig" when a device signs it: domain "service-request"); the
@@ -398,18 +400,17 @@ class Sequencer(Service):
     def initial(self):
         return {"groups": {}}
 
-    def _group(self, req: dict, key: bytes | None = None) -> dict:
+    def _group(self, req: dict, key: bytes | None = None, any_key: bool = False) -> dict:
         a = req["args"]
         gid = a.get("group")
         if not (isinstance(gid, bytes) and len(gid) == 16):
             raise ServiceError("bad group id")
         g = self.state["groups"].get(gid.hex())
-        if key is None:
-            if g is None:
-                raise ServiceError("no such group")
-            key = g["key"]
-        if not verify_struct(key, "service-request", req):
-            raise ServiceError("bad request signature")
+        if key is None and g is None:
+            raise ServiceError("no such group")
+        keys = [key] if key is not None else (g["keys"] if any_key else [g["key"]])
+        if not any(verify_struct(k, "service-request", req) for k in keys):
+            raise ServiceError("bad request signature (a commit since changed the posting key?)")
         self._fresh(req)
         return g
 
@@ -421,7 +422,7 @@ class Sequencer(Service):
             raise ServiceError("that group exists")
         if len(self.state["groups"]) >= SEQ_GROUPS_MAX:
             raise ServiceError("this sequencer is full")
-        self.state["groups"][req["args"]["group"].hex()] = {"key": key, "entries": [], "base": 0,
+        self.state["groups"][req["args"]["group"].hex()] = {"key": key, "keys": [key], "entries": [], "base": 0,
                                                             "chain": bytes(32)}
         self.save()
         return {"seq": 0, "chain": bytes(32)}
@@ -431,9 +432,12 @@ class Sequencer(Service):
         head = g["base"] + len(g["entries"])
         if a.get("after") != head:
             raise ServiceError(f"conflict: the group is at {head}")
-        data = a.get("data")
-        if not isinstance(data, bytes) or len(data) > SEQ_ENTRY_MAX:
+        data, nxt = a.get("data"), a.get("next")
+        if not isinstance(data, bytes) or len(data) > SEQ_ENTRY_MAX or not (nxt is None or isinstance(nxt, bytes)):
             raise ServiceError("bad entry")
+        if nxt is not None:  # a commit: the new epoch's posting key
+            g["key"] = nxt
+            g["keys"] = [*g["keys"], nxt][-SEQ_ENTRIES_MAX:]
         h = hashlib.sha256(data).digest()
         chain = hashlib.sha256(g["chain"] + h).digest()
         entry = self.key.sign_struct("sequencer-entry", {"group": a["group"], "seq": head + 1, "h": h,
@@ -448,7 +452,7 @@ class Sequencer(Service):
         return {"seq": head + 1}
 
     def fetch(self, req):
-        g, after = self._group(req), req["args"].get("after")
+        g, after = self._group(req, any_key=True), req["args"].get("after")
         if not isinstance(after, int) or after < g["base"]:
             raise ServiceError(f"entries up to {g['base']} are gone")
         return g["entries"][after - g["base"]:after - g["base"] + SEQ_FETCH_MAX]

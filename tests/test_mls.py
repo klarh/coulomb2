@@ -141,3 +141,32 @@ def test_tags_change_each_epoch():
     assert mls.tag(a.st, 1, 100) == mls.tag(b.st, 1, 100) != t0
     assert mls.tag(b.st, 0, 100) is None  # b never held epoch 0
     assert mls.tag(a.st, 1, 101) != mls.tag(a.st, 1, 100)
+
+
+def test_leaving_is_a_proposal_the_next_commit_carries_out():
+    from coulomb import chacha
+    from coulomb.codec import encode
+
+    a = founder()
+    b1, b2, c = Device(b"B" * 16), Device(b"B" * 16), Device(b"C" * 16)
+    a.st, _, w = mls.commit(a.st, a.key, adds=[b1.package(), b2.package(), c.package()])
+    for d in (b1, b2, c):
+        d.st = mls.join(w, d.kps())
+    devs = [a, b1, b2, c]
+    prop = mls.propose_leave(b1.st, b1.key)  # b leaves, with both its devices
+    for d in devs:
+        d.st = mls.process(d.st, prop)
+    assert mls.leaving(a.st) == sorted([b1.st["me"], b2.st["me"]]) and a.st["epoch"] == 1
+    c.st, msg, _ = mls.commit(c.st, c.key)  # any commit carries it out
+    apply(devs, c, msg)
+    assert b1.st["removed"] and b2.st["removed"] and mls.leaving(a.st) == []
+    agree(devs)
+    # a member may propose only its own identity's leaving
+    st = a.st
+    content = {"gid": st["gid"], "epoch": st["epoch"], "sender": st["me"], "propose": {"leave": [c.st["me"]]}}
+    framed = {"content": content, "sig": a.key.sign("mls-commit", content)}
+    n12 = bytes(12)
+    bad = {"epoch": st["epoch"], "nonce": n12,
+           "ct": chacha.seal(st["hs"], n12, encode({"framed": framed}), st["gid"] + st["epoch"].to_bytes(4, "big"))}
+    with pytest.raises(mls.MLSError, match="own identity"):
+        mls.process(c.st, bad)

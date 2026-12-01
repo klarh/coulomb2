@@ -1711,21 +1711,38 @@ state in one file and prints its key. The authority lists `services`
 - **MLS** (`coulomb/mls.py`) is TreeKEM and the key schedule following RFC 9420's structure, with
   this project's primitives (X-Wing HPKE, HKDF-SHA256, ChaCha20-Poly1305, Ed25519). It is not
   wire-compatible with MLS, and has had no review: part of step 7. Simplifications:
-  - commits carry their proposals (adds, removes) by value and always an UpdatePath; there are
-    no standalone proposals, external commits, PSKs or tree truncation;
+  - commits carry their adds and removes by value and always an UpdatePath. The one standalone
+    proposal is leaving: a member proposes removing its identity's own leaves, and the next
+    commit, by anyone, carries it out. There are no external commits, PSKs or tree truncation;
   - a device's key package is `kp` in its devkeys (an X-Wing key, rotated weekly like the
     signed prekeys). It serves for the Welcome and as the first leaf key, until the device's
-    first commit replaces it (`mls_update`);
+    first commit replaces it (done at its first upkeep);
   - each leaf's message chain is derived from the epoch's encryption secret by label, not
     through a secret tree. All chains are derived when the epoch starts, and the secret is
     deleted.
 - **Groups.** `Messenger.create_mls_group` adds every device of each member (and our other
-  devices); `mls_add`, `mls_remove`, `mls_update`; `send_mls` publishes under the epoch's
-  exporter tag (weekly, for the last three epochs); `receive` reads the sequencer, then the
-  tags. Welcomes go over the pairwise sessions (`coulomb.mls-welcome@1`; the history keeps it
-  without its secrets). Pairwise groups (C.B.7) stay for when there is no sequencer.
-- **The sequencer** sees a group id, sizes and times, never members or content. Requests are
-  signed with the group's posting key, which comes in the Welcome. `post` is a compare-and-swap
+  devices); `mls_add`, `mls_remove`, `mls_leave`, `mls_update`; `send_mls` publishes under the
+  epoch's exporter tag (weekly, for the last three epochs). Welcomes go over the pairwise
+  sessions (`coulomb.mls-welcome@1`; the history keeps it without its secrets), or through the
+  box when only our own devices were added. Pairwise groups (C.B.7) stay for when there is no
+  sequencer.
+- **Upkeep is automatic,** in `Messenger.sync`, the one call that does all of messaging's
+  routine work (device keys, history transfer and backup, prekeys, receiving, groups); a step
+  that fails is noted in `problems` and the rest still run. For each group, after reading the
+  sequencer:
+  - **new devices** of members (verified devkeys with a key package) are added;
+  - **revoked devices** (writer ended in their identity's authority) are removed;
+  - **leave proposals** are carried out;
+  - **a fresh member** replaces its key-package leaf key with one commit.
+
+  Each commit plans its changes after reading the sequencer, so members racing to do the same
+  upkeep don't repeat it. Our identity's first device in the group acts at once for our own
+  devices, and the group's first device for anything; everyone else waits a day first, in
+  case those are offline.
+- **The sequencer** sees a group id, sizes and times, never members or content. Posts are
+  signed with the group's posting key, derived from each epoch's exporter secret: a commit names
+  the next epoch's key, so removed members can't post. Fetches may be signed with any key the
+  group had (a removed member can still see that the group is active). `post` is a compare-and-swap
   on the head, so a commit made from a stale state is refused and its author applies the newer
   ones and tries again. Each entry is signed over `(group, seq, h, chain)`; members check the
   chain and flag a break. Members apply the first valid commit for their epoch and skip
@@ -1736,9 +1753,7 @@ state in one file and prints its key. The authority lists `services`
   done.
 - **Not yet:** push, witnesses standing in for a lapsed recovery location (C.P.3), and asking
   witnesses on first contact anywhere but the app's follow (it checks when witnesses are set).
-  MLS groups: adding a member's new device automatically, leaving a group, groups in the app,
-  and rotating the posting key on removal (a removed member can still post junk, which
-  everyone skips).
+  MLS groups in the app.
 
 An identity lists its services in the authority. Admins edit the list like locations, and
 each service signs its responses with its own key:

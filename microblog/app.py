@@ -22,8 +22,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
-from coulomb.box import KEYRING, SEALED
-from coulomb.dm import DEVKEYS, GROUP, MLS_WELCOME, RESET, TRANSFER, DMError
+from coulomb.dm import GROUP, MLS_WELCOME, RESET
 from coulomb.ids import (
     ckey,
     entity_of_key,
@@ -34,7 +33,7 @@ from coulomb.ids import (
     parse_object,
     prefix_range,
 )
-from coulomb.index import Entity, links_prefix, tag_prefix, time_prefix
+from coulomb.index import Entity, links_prefix, time_prefix
 from coulomb.repo import Repo
 from coulomb.sync import ALL, Selection, subscriptions
 from coulomb.sync import follow as core_follow
@@ -312,10 +311,7 @@ class App:
         sels = [Selection("time", time_prefix(t), ckey(t, since)) for t in (POST, REPOST)]
         sels.append(Selection("time", time_prefix(PROFILE)))
         sels += [Selection("links", links_prefix(rel, self.me)) for rel in NOTIFY_RELS]
-        sels.append(Selection("time", time_prefix(DEVKEYS)))  # (messages: their devices' keys)
-        tags = self.repo.dm.tags(iid) + self.repo.dm.group_selections().get(iid, [])
-        sels += [Selection("time", tag_prefix(t)) for t in sorted(set(tags))]
-        return sels
+        return sels + self.repo.dm.selections(iid)  # messages: their device keys, our pairs' and groups' tags
 
     def own_selections(self, days: int = 90) -> list[Selection]:
         """What a device starting from a checkpoint (shallow) reads of its own
@@ -324,7 +320,7 @@ class App:
         The personal box and the keyrings come whole (C.B.5: they're small)."""
         since = max(0, (self.repo.clock() - days * DAY_MS) // DAY_MS * DAY_MS)
         sels = [Selection("time", time_prefix(t), ckey(t, since)) for t in (POST, REPOST)]
-        return sels + [Selection("time", time_prefix(t)) for t in (PROFILE, KEYRING, SEALED, DEVKEYS, TRANSFER)]
+        return sels + [Selection("time", time_prefix(PROFILE)), *self.repo.private_selections()]
 
     def sync(self, fetcher: Fetcher | None = None) -> dict:
         """Bring subscriptions in line with my follow records (they may come from
@@ -348,21 +344,10 @@ class App:
     # --- direct messages (C.B.7) ------------------------------------------------------------
 
     def receive_messages(self) -> list[dict]:
-        """Read new messages from the people I follow (who may message me),
-        and my other devices' messages to them."""
-        dm = self.repo.dm
-        if self.repo.keys.get("wid") is None or self.repo.authority.box is None or self.repo.revoked:
-            return []
-        try:
-            dm.import_transfer()
-            dm.restore()
-            dm.replenish_prekeys()
-            new = dm.receive(list(self.following()))
-            if self.settings()["message_backup"]:
-                dm.backup()
-        except DMError:
-            return []
-        return new
+        """Messaging's upkeep (`Messenger.sync`): new messages from the people
+        I follow (who may message me), my other devices' messages to them,
+        and my groups. What it couldn't do is in `repo.dm.problems`."""
+        return self.repo.dm.sync(self.following(), backup=self.settings()["message_backup"])
 
     def send_message(self, iid: bytes, text: str) -> bytes:
         text = text.strip()

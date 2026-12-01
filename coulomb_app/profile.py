@@ -270,9 +270,7 @@ class Profile:
         next flush. With admin=True also returns an admin cert for it.
         history: seal this device's message history to it (C.B.7)."""
         req = decode(unb32(request.strip()))
-        wid = self.repo.grant_device(req)
-        if history and req.get("dbox"):
-            self.repo.dm.transfer_history(wid, req["dbox"])
+        self.repo.grant_device(req, history=history)
         return b32(encode(self.repo.issue_admin(req))) if admin else None
 
     def install_admin(self, cert: str):

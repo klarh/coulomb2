@@ -10,9 +10,10 @@ Choices:
     ChaCha20-Poly1305, Ed25519 (each leaf's device key)
   * the tree: array-based, left-balanced, always full (RFC 9420 App. C);
     leaf i is node 2i; parent nodes carry "unmerged" leaves
-  * commits always carry an UpdatePath, and carry their proposals by value
-    (adds and removes; no standalone proposals). The committer's direct
-    path isn't filtered.
+  * commits always carry an UpdatePath, and carry their adds and removes by
+    value. The one standalone proposal is leaving: a member proposes
+    removing its identity's own leaves, and the next commit (by anyone)
+    includes them. The committer's direct path isn't filtered.
   * DeriveSecret(s, label) = HKDF(s, "coulomb-mls/v1 " + label [+ context])
   * the key schedule: joiner = DeriveSecret(Extract(init, commit secret),
     "joiner", context); the epoch secret and from it "sender data",
@@ -202,7 +203,24 @@ def _install(st: dict, secrets: dict, epoch: int):
         "who": {str(i): [nodes[2 * i]["iid"], nodes[2 * i]["wid"]] for i in leaves}}
     for e in sorted(st["epochs"], key=int)[:-KEEP_EPOCHS]:
         del st["epochs"][e]
+    _prune(st)
 
+
+def _prune(st: dict):
+    """Drop leave proposals whose leaf is gone (removed, or reused)."""
+    nodes = st["nodes"]
+    st["proposals"] = [p for p in st.get("proposals", []) if p[0] < _leaves(nodes) and nodes[2 * p[0]] is not None
+                       and nodes[2 * p[0]]["wid"] == p[1]]
+
+
+def export(st: dict, label: bytes) -> bytes:
+    """A secret of the current epoch for `label` (from the exporter secret)."""
+    return _x(st["epochs"][str(st["epoch"])]["exporter"], b"export ", label)
+
+
+def leaving(st: dict) -> list[int]:
+    """Leaves proposed for removal (their identity is leaving)."""
+    return sorted(p[0] for p in st.get("proposals", []))
 
 # --- creating, committing, joining --------------------------------------------------------
 
@@ -230,6 +248,7 @@ def commit(st: dict, key: SigningKey, adds: list[dict] = (), removes: list[int] 
     until the caller adopts the new state (after the sequencer took it)."""
     new = copy.deepcopy(st)
     gid, me, nodes = new["gid"], new["me"], new["nodes"]
+    removes = sorted({*removes, *leaving(st)})  # leave proposals ride along
     for r in removes:
         if not (isinstance(r, int) and 0 <= r < _leaves(nodes) and nodes[2 * r] is not None and r != me):
             raise MLSError("can't remove that member")
@@ -300,17 +319,42 @@ def _derive_up(nodes: list, dp: list[int], start: int, ps: bytes, priv: dict) ->
     return ps
 
 
+def propose_leave(st: dict, key: SigningKey) -> dict:
+    """A proposal (posted to the sequencer) to remove every leaf of our
+    identity; the next commit includes it."""
+    gid, me, nodes = st["gid"], st["me"], st["nodes"]
+    mine = [i for i in range(_leaves(nodes)) if nodes[2 * i] is not None and nodes[2 * i]["iid"] == nodes[2 * me]["iid"]]
+    content = {"gid": gid, "epoch": st["epoch"], "sender": me, "propose": {"leave": mine}}
+    framed = {"content": content, "sig": key.sign("mls-commit", content)}
+    n12 = os.urandom(12)
+    return {"epoch": st["epoch"], "nonce": n12,
+            "ct": chacha.seal(st["hs"], n12, encode({"framed": framed}), gid + _u32(st["epoch"]))}
+
+
+def _absorb_proposal(st: dict, content: dict) -> dict:
+    new = copy.deepcopy(st)
+    nodes, sender = new["nodes"], content["sender"]
+    leave = content["propose"].get("leave")
+    if not (isinstance(leave, list) and leave and all(
+            isinstance(i, int) and 0 <= i < _leaves(nodes) and nodes[2 * i] is not None
+            and nodes[2 * i]["iid"] == nodes[2 * sender]["iid"] for i in leave)):
+        raise MLSError("a member may propose only its own identity's leaving")
+    have = {p[0] for p in new.get("proposals", [])}
+    new["proposals"] = sorted([*new.get("proposals", []), *([i, nodes[2 * i]["wid"]] for i in leave if i not in have)])
+    return new
+
+
 def process(st: dict, msg: dict) -> dict:
-    """The state after a commit message from the sequencer. Raises MLSError
-    if it isn't a valid commit for our epoch (members then skip it: the
-    check is the same for every member, so all skip the same entries).
+    """The state after a commit (or leave proposal) from the sequencer.
+    Raises MLSError if it isn't valid for our epoch (members then skip it:
+    the check is the same for every member, so all skip the same entries).
     A removed member gets {"removed": True}."""
     try:
         if msg.get("epoch") != st["epoch"]:
             raise MLSError("not for this epoch")
         gid = st["gid"]
         plain = decode(chacha.open(st["hs"], msg["nonce"], msg["ct"], gid + _u32(st["epoch"])))
-        framed, tag = plain["framed"], plain["tag"]
+        framed = plain["framed"]
         content = framed["content"]
         new = copy.deepcopy(st)
         nodes, me = new["nodes"], new["me"]
@@ -319,6 +363,9 @@ def process(st: dict, msg: dict) -> dict:
                 and 0 <= sender < _leaves(nodes) and nodes[2 * sender] is not None
                 and verify(nodes[2 * sender]["sig"], "mls-commit", content, framed["sig"])):
             raise MLSError("not signed by a member")
+        if "propose" in content:
+            return _absorb_proposal(st, content)
+        tag = plain["tag"]
         for r in content["removes"]:
             if not (isinstance(r, int) and 0 <= r < _leaves(nodes) and nodes[2 * r] is not None and r != sender):
                 raise MLSError("a bad remove")

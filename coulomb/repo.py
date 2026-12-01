@@ -493,13 +493,16 @@ class Repo:
 
     writer_request = device_request
 
-    def grant_device(self, request: dict, scope: dict | None = None, views=("mine",)) -> bytes:
+    def grant_device(self, request: dict, scope: dict | None = None, views=("mine",), history: bool = False) -> bytes:
         """(Admin.) Grant a device: its writer, plus a publisher grant for its
         device key over `views` (every device builds and publishes `mine`,
         C.D; views=() grants only the writer). `scope` ({"types": [...],
         "delete": bool}) limits what its ops may introduce (e.g. a
         posting-only web session). Scoped devices and devices with an inbox
-        (no credentials for the location) get no publisher grant."""
+        (no credentials for the location) get no publisher grant. With
+        `history`, this device's message history is sealed to it (C.B.7).
+        It joins our message groups by itself once it published its device
+        keys (`Messenger.sync`)."""
         wid = os.urandom(16)
         writers = dict(self.authority.writers)
         writers[wid] = make_writer_grant(request["key"], request["label"], self.clock(),
@@ -511,6 +514,8 @@ class Repo:
         ring = self.box_keyring()
         if request.get("dbox") and ring:  # the box keys, sealed to that device (C.B.2)
             self.create(keyring_record(self.iid, wid, request["dbox"], [[n, *k] for n, k in ring.items()]))
+        if history and request.get("dbox"):
+            self.dm.transfer_history(wid, request["dbox"])
         return wid
 
     grant_writer = grant_device
@@ -737,6 +742,13 @@ class Repo:
             self._seal_backup(backup)
 
     # --- the box backup key (C.B.2) ------------------------------------------------------
+
+    def private_selections(self) -> list[Selection]:
+        """What every device reads of its own identity besides its views: the
+        box, keyrings, device keys and history transfers (small, read whole)."""
+        from .dm import DEVKEYS, TRANSFER
+
+        return [Selection("time", time_prefix(t)) for t in (KEYRING, SEALED, DEVKEYS, TRANSFER)]
 
     def box_backup(self) -> bytes | None:
         """The box backup key's public part, if one is set up (a box item)."""
