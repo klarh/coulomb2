@@ -212,6 +212,26 @@ class Profile:
             self.add_destination(d)
         return [k.seed.hex() for k in rec]
 
+    def create_hosted(self, name: str, inv: dict, site: str, bio: str | None = None) -> list[str]:
+        """A new identity whose site is on a content host, from an invite
+        (`coulomb.host.parse_invite`): claim the site, and use the server's
+        other roles (inbox, prekeys, sequencer: listed in the identity; push:
+        this device's)."""
+        base = inv["url"].rsplit("host/", 1)[0]
+        rec = self.create(name, f"{base}s/{site}/", [
+            {"kind": "host", "url": inv["url"], "key": b32(inv["key"]), "name": site, "invite": b32(inv["code"]),
+             "home": True}], bio)
+        if self.client.service_net is not None:
+            self.repo.dm.net = self.client.service_net
+        self.target(self._home()).claim()  # now: a used invite or a taken name shows at once
+        roles = inv.get("roles") or {}
+        svcs = [{"kind": k, "url": roles[k], "key": inv["key"]} for k in ("inbox", "prekeys", "sequencer") if k in roles]
+        if svcs:
+            self.repo.set_services(svcs)
+        if "push" in roles:
+            self.repo.dm.set_push({"url": roles["push"], "key": inv["key"]})
+        return rec
+
     def recover(self, iid: bytes, location: str, destinations: list[dict], recovery_key: str):
         """See Client.recover: join, start from the published checkpoint (and
         every published commit), then take over with the recovery key."""
@@ -291,9 +311,11 @@ class Profile:
         raise dst.DestinationError(f"no destination {dest_id}")
 
     def target(self, d: dict):
+        dm = self.repo.dm if self._app is not None else None
         return dst.build(d, self.secrets().get(d["id"]), self.client.github_request,
                          owner=self.settings.get("identity") or identity_text(self.repo.iid),
-                         folders=self.client.folders)
+                         folders=self.client.folders, signer=dm and dm._signer,
+                         net=self.client.service_net or (dm and dm._net()))
 
     def _check_folder(self, d: dict):
         """Refuse folders that would put other things at risk: the whole
@@ -567,7 +589,7 @@ class Profile:
             if home_ok:  # what we wrote is out: wake the people it's for
                 try:
                     self.repo.dm.wake_pending()
-                except Exception:  # noqa: BLE001 -- a wake-up is only a hint; they'll poll
+                except Exception:  # noqa: BLE001, S110 -- a wake-up is only a hint; they'll poll
                     pass
         for d in self.destinations():
             if d["home"] or self._pending(d) == 0:

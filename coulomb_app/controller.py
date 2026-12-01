@@ -41,7 +41,8 @@ from .secrets import PassphraseMaster, platform_master
 
 WEB = sys.platform == "emscripten"
 
-CLIENT_METHODS = {"overview", "security", "unlock", "create", "join", "recover", "remove_identity", "use", "flush"}
+CLIENT_METHODS = {"overview", "security", "unlock", "create", "create_from_invite", "join", "recover", "remove_identity",
+                  "use", "flush"}
 PROFILE_METHODS = {"whoami", "check_grant", "grant", "install_admin", "post", "follow", "following", "sync", "timeline",
                    "status", "destinations", "add_destination", "update_destination", "remove_destination",
                    "locations", "add_location", "remove_location", "set_primary_location",
@@ -151,6 +152,22 @@ class Client:
         pid, rec = self._new_profile(lambda p: p.create(name, location, list(destinations), bio),
                                      list(destinations), passphrase)
         return {"id": pid, "recovery": rec}
+
+    def create_from_invite(self, name: str, invite: str, site: str = "", bio: str | None = None,
+                           passphrase: str | None = None) -> dict:
+        """A new identity on a content host (`coulomb-serve` printed the
+        invite): its site, and the server's inbox, prekeys, sequencer and push
+        service, set up in one go. `site`: the name, if the invite doesn't fix
+        one. Returns {"id", "recovery", "location"}."""
+        from coulomb.host import parse_invite
+
+        inv = parse_invite(invite)
+        site = (inv["name"] or site).strip().lower()
+        if not site:
+            raise ValueError("choose a name for your site (letters, digits and -)")
+        name = name.strip() or "anonymous"
+        pid, rec = self._new_profile(lambda p: p.create_hosted(name, inv, site, bio), [], passphrase)
+        return {"id": pid, "recovery": rec, "location": self.profile(pid).repo.authority.locations[0]}
 
     def join(self, identity: str, location: str, destinations: list[dict] = (), label: str = "phone",
              passphrase: str | None = None) -> dict:

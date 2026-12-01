@@ -154,6 +154,7 @@ class Service:
 
     kind = ""
     ops: ClassVar[dict[str, str]] = {}  # op -> method name
+    max_request = MAX_REQUEST
 
     def __init__(self, key: SigningKey, kv: KV | None = None, clock: Callable[[], int] = now_ms, net=None):
         self.key, self.clock = key, clock
@@ -188,7 +189,7 @@ class Service:
 
     def handle(self, body: bytes) -> bytes:
         try:
-            if len(body) > MAX_REQUEST:
+            if len(body) > self.max_request:
                 raise ServiceError("request too large")
             req = decode(body)
             if not (isinstance(req, dict) and req.get("op") in self.ops and isinstance(req.get("args"), dict)):

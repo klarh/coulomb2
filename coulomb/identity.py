@@ -381,10 +381,30 @@ class VerifiedAuthority:
 
 
 def valid_location(u) -> bool:
-    """A canonical location: a base URL ending in "/", https (or a local
-    address / file: for development)."""
-    return isinstance(u, str) and u.endswith("/") and u.startswith(
-        ("https://", "http://localhost", "http://127.0.0.1", "file:"))
+    """A canonical location: a base URL ending in "/", https; or, for
+    development and trying things out, file: or plain http to this machine
+    or a private network (a LAN, Tailscale): what's there verifies itself,
+    and such addresses aren't reachable from the internet anyway."""
+    if not (isinstance(u, str) and u.endswith("/")):
+        return False
+    if u.startswith(("https://", "file:")):
+        return True
+    return u.startswith("http://") and _private_host(u[7:].split("/", 1)[0])
+
+
+def _private_host(netloc: str) -> bool:
+    import ipaddress
+
+    host = netloc.rsplit("@", 1)[-1]
+    host = host[1:].split("]", 1)[0] if host.startswith("[") else host.rsplit(":", 1)[0] if host.count(":") == 1 \
+        else host
+    if host == "localhost" or host.endswith((".local", ".lan", ".internal", ".home.arpa", ".localhost")):
+        return True
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return ip.is_private or ip.is_loopback or ip in ipaddress.ip_network("100.64.0.0/10")  # (Tailscale)
 
 
 def _check_location(u):

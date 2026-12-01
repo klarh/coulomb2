@@ -13,7 +13,9 @@ processes share a store:
     next entry, a nonce, are claimed with it, so two racing writers can't
     both win;
   * `delete` says whether it removed something: a one-time prekey goes to
-    whoever deleted it.
+    whoever deleted it;
+  * `cas` writes only if the current value is the one expected (a site's
+    view head, on the content host).
 Expired keys read as absent and are purged lazily.
 """
 
@@ -29,7 +31,7 @@ class KV:
     def __init__(self, clock: Callable[[], int]):
         self.clock = clock
 
-    # (backends implement these six)
+    # (backends implement these seven)
     def get(self, ns: str, key: str) -> bytes | None: ...
     def put(self, ns: str, key: str, value: bytes, ttl_ms: int | None = None): ...
     def add(self, ns: str, key: str, value: bytes, ttl_ms: int | None = None) -> bool: ...
@@ -37,6 +39,7 @@ class KV:
     def scan(self, ns: str, prefix: str = "", after: str | None = None, limit: int | None = None
              ) -> list[tuple[str, bytes]]: ...
     def count(self, ns: str, prefix: str = "") -> int: ...
+    def cas(self, ns: str, key: str, value: bytes, expect: bytes | None) -> bool: ...
 
     def getc(self, ns: str, key: str, default=None):
         v = self.get(ns, key)
@@ -101,6 +104,14 @@ class MemoryKV(KV):
                     if limit is not None and len(out) >= limit:
                         break
             return out
+
+    def cas(self, ns, key, value, expect):
+        with self.lock:
+            row = self._live(ns, key)
+            if (None if row is None else row[0]) != expect:
+                return False
+            self.put(ns, key, value)
+            return True
 
     def count(self, ns, prefix=""):
         with self.lock:
@@ -178,6 +189,13 @@ class SqlKV(KV):
             sql += f" LIMIT {int(limit)}"
         rows, _ = self._x(sql, *args)
         return [(k, bytes(v)) for k, v in rows]
+
+    def cas(self, ns, key, value, expect):
+        if expect is None:
+            return self.add(ns, key, value)
+        _, n = self._x(f"UPDATE kv SET v=?, expires=NULL WHERE ns=? AND k=? AND v=? AND {self._live_cond()}",
+                       bytes(value), ns, key, bytes(expect), self.clock())
+        return n == 1
 
     def count(self, ns, prefix=""):
         rows, _ = self._x(f"SELECT COUNT(*) FROM kv WHERE ns=? AND k >= ? AND k < ? AND {self._live_cond()}",

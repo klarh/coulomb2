@@ -1,22 +1,34 @@
 """One program for the live services, with chosen roles (design C.L.2).
 
-    python -m coulomb.serve --roles push,witness                     # keeps nothing lasting
-    python -m coulomb.serve --roles inbox,prekeys,sequencer \\
-        --store sqlite:///srv/coulomb.db --open                       # one small server
-    python -m coulomb.serve --roles all --store postgres://… --open   # several processes, one database
+    coulomb-serve --dev ./scratch --invite alice --invite bob   # everything, in one folder
+    coulomb-serve invite carol --dev ./scratch                  # another friend, while it runs
+    coulomb-serve sites --dev ./scratch                         # who has a site
+    coulomb-serve --roles push,witness                          # keeps nothing lasting
+    coulomb-serve --roles inbox,prekeys,sequencer \\
+        --store sqlite:///srv/coulomb.db --open                  # one small server
+    coulomb-serve --roles all --store postgres://… --open        # several processes, one database
 
 Each role answers at its own path: POST /inbox, /prekeys, /sequencer,
-/witness, /push. An identity lists, e.g., {"kind": "inbox", "url":
+/witness, /push, /host; the content host also serves sites at GET
+/s/<name>/. An identity lists, e.g., {"kind": "inbox", "url":
 "https://svc.example/inbox/", "key": …}. All roles sign with the server's one
 key. Inbox and prekeys serve many identities: with --open, any identity
 whose authority lists the service enrolls itself (its devices do it on
 first use); --tenant ID=URL adds one by hand (and, without --open, only
-those are served).
+those are served). The content host takes identities by invite.
+
+--dev DIR is a self-contained server for trying things out with friends:
+every role, open enrollment, its key and its store (SQLite) in DIR. Delete
+DIR to start over (everyone's sites and accounts go with it). Invites print
+as one line a friend pastes into the app; they set up the site and the
+inbox, prekeys, sequencer and push service in one go. --public-url is the
+address friends reach the server at (default http://HOST:PORT/); plain
+http is accepted for localhost and private-network addresses only (a LAN,
+Tailscale); anything else needs TLS (--tls-cert/--tls-key, or a proxy).
 
 Everything here is optional: an identity on static hosting alone has
 messages, groups and everything else (C.L). The services add guarantees
-and speed. Put the server behind TLS. `wsgi_app(roles)` serves the same
-roles from any WSGI host.
+and speed. `wsgi_app(roles)` serves the same roles from any WSGI host.
 """
 
 from __future__ import annotations
@@ -25,9 +37,9 @@ import os
 from pathlib import Path
 
 from .crypto import SigningKey
+from .host import Host, invite_text
 from .kv import KV, open_kv
 from .services import (
-    MAX_REQUEST,
     Inbox,
     Prekeys,
     Push,
@@ -37,12 +49,17 @@ from .services import (
     now_ms,
 )
 
-ROLES = ("inbox", "prekeys", "sequencer", "witness", "push")
+ROLES = ("inbox", "prekeys", "sequencer", "witness", "push", "host")
+CORS = {"Access-Control-Allow-Origin": "*", "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+        "Access-Control-Allow-Headers": "Content-Type", "Access-Control-Max-Age": "86400"}
+STATUS = {200: "200 OK", 204: "204 No Content", 404: "404 Not Found", 405: "405 Method Not Allowed",
+          413: "413 Payload Too Large"}
 
 
 def make_roles(key: SigningKey, kv: KV, fetcher, roles=ROLES, tenants=(), open: bool = False,
-               clock=now_ms, net=None) -> dict[str, Service]:
-    """{path: service} for the chosen roles, sharing one store and key."""
+               clock=now_ms, net=None, public_url: str = "http://localhost:8080/", **host) -> dict[str, Service]:
+    """{path: service} for the chosen roles, sharing one store and key.
+    `host`: Host options (quota, open_signup)."""
     out: dict[str, Service] = {}
     for r in roles:
         if r == "inbox":
@@ -55,66 +72,112 @@ def make_roles(key: SigningKey, kv: KV, fetcher, roles=ROLES, tenants=(), open: 
             out["/witness"] = Witness(key, fetcher, kv, clock)
         elif r == "push":
             out["/push"] = Push(key, kv, clock, net)
+        elif r == "host":
+            out["/host"] = Host(key, kv, clock, net, base_url=public_url, fetcher=fetcher, **host)
         else:
             raise ValueError(f"unknown role {r!r} (roles: {', '.join(ROLES)})")
     return out
 
 
-def dispatch(roles: dict[str, Service], path: str, body: bytes) -> tuple[int, bytes]:
-    svc = roles.get("/" + path.strip("/").split("?")[0])
+def respond(roles: dict[str, Service], method: str, path: str, body: bytes = b"") -> tuple[int, dict, bytes]:
+    """(status, headers, body) for one HTTP request."""
+    path = path.split("?")[0]
+    if method == "OPTIONS":
+        return 204, dict(CORS), b""
+    host = roles.get("/host")
+    if path.startswith("/s/") and isinstance(host, Host):
+        if method not in ("GET", "HEAD"):
+            return 405, {"Allow": "GET", **CORS}, b""
+        status, headers, out = host.serve(path[3:])
+        return status, {**headers, **CORS}, out if method == "GET" else b""
+    svc = roles.get("/" + path.strip("/"))
     if svc is None:
-        return 404, b""
-    if len(body) > MAX_REQUEST:
-        return 413, b""
-    return 200, svc.handle(body)
+        return 404, dict(CORS), b""
+    if method != "POST":
+        return 405, {"Allow": "POST", **CORS}, b""
+    if len(body) > svc.max_request:
+        return 413, dict(CORS), b""
+    return 200, {"Content-Type": "application/cbor", **CORS}, svc.handle(body)
+
+
+def max_request(roles: dict[str, Service]) -> int:
+    return max(s.max_request for s in roles.values())
+
+
+def dispatch(roles: dict[str, Service], path: str, body: bytes) -> tuple[int, bytes]:
+    status, _, out = respond(roles, "POST", path, body)
+    return status, out
 
 
 def wsgi_app(roles: dict[str, Service]):
-    """A WSGI application serving `roles` (POST only)."""
+    """A WSGI application serving `roles`."""
+    limit = max_request(roles)
+
     def app(environ, start_response):
-        if environ.get("REQUEST_METHOD") != "POST":
-            start_response("405 Method Not Allowed", [("Allow", "POST")])
-            return [b""]
         n = int(environ.get("CONTENT_LENGTH") or 0)
-        if n > MAX_REQUEST:
-            start_response("413 Payload Too Large", [])
+        if n > limit:
+            start_response(STATUS[413], list(CORS.items()))
             return [b""]
-        status, out = dispatch(roles, environ.get("PATH_INFO", ""), environ["wsgi.input"].read(n))
-        start_response({200: "200 OK", 404: "404 Not Found", 413: "413 Payload Too Large"}[status],
-                       [("Content-Type", "application/cbor"), ("Content-Length", str(len(out)))])
+        body = environ["wsgi.input"].read(n) if n else b""
+        status, headers, out = respond(roles, environ.get("REQUEST_METHOD", "GET"), environ.get("PATH_INFO", ""),
+                                       body)
+        start_response(STATUS[status], [*headers.items(), ("Content-Length", str(len(out)))])
         return [out]
 
     return app
 
 
-def serve(roles: dict[str, Service], host: str = "127.0.0.1", port: int = 8080):  # pragma: no cover -- a socket
+def serve(roles: dict[str, Service], host: str = "127.0.0.1", port: int = 8080,
+          tls: tuple[str, str] | None = None):  # pragma: no cover -- a socket
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+    limit = max_request(roles)
+
     class H(BaseHTTPRequestHandler):
-        def do_POST(self):
+        def _go(self, method):
             n = int(self.headers.get("Content-Length") or 0)
-            if n > MAX_REQUEST:
-                self.send_error(413)
+            if n > limit:
+                self.send_response(413)
+                self.end_headers()
                 return
-            status, out = dispatch(roles, self.path, self.rfile.read(n))
-            if status != 200:
-                self.send_error(status)
-                return
-            self.send_response(200)
-            self.send_header("Content-Type", "application/cbor")
+            status, headers, out = respond(roles, method, self.path, self.rfile.read(n) if n else b"")
+            self.send_response(status)
+            for k, v in headers.items():
+                self.send_header(k, v)
             self.send_header("Content-Length", str(len(out)))
             self.end_headers()
-            self.wfile.write(out)
+            if method != "HEAD":
+                self.wfile.write(out)
+
+        def do_POST(self):
+            self._go("POST")
+
+        def do_GET(self):
+            self._go("GET")
+
+        def do_HEAD(self):
+            self._go("HEAD")
+
+        def do_OPTIONS(self):
+            self._go("OPTIONS")
 
         def log_message(self, *a):
             pass
 
-    ThreadingHTTPServer((host, port), H).serve_forever()
+    srv = ThreadingHTTPServer((host, port), H)
+    if tls:
+        import ssl
+
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.load_cert_chain(*tls)
+        srv.socket = ctx.wrap_socket(srv.socket, server_side=True)
+    srv.serve_forever()
 
 
 def load_key(path: str) -> SigningKey:
     kp = Path(path)
     if not kp.exists():
+        kp.parent.mkdir(parents=True, exist_ok=True)
         kp.write_bytes(os.urandom(32))
         kp.chmod(0o600)
     return SigningKey(kp.read_bytes())
@@ -123,16 +186,40 @@ def load_key(path: str) -> SigningKey:
 def parse_args(argv=None):
     import argparse
 
-    p = argparse.ArgumentParser(prog="coulomb.serve", description=__doc__.split("\n\n")[0])
+    p = argparse.ArgumentParser(prog="coulomb-serve", description=__doc__.split("\n\n")[0])
+    p.add_argument("--dev", metavar="DIR", help="a self-contained server in DIR: every role, open, its key and "
+                                               "store inside (delete DIR to start over)")
+    p.add_argument("--invite", action="append", default=[], metavar="NAME",
+                   help="print an invite for a site called NAME (repeatable; with the host role)")
     p.add_argument("--roles", default="all", help="comma-separated: " + ", ".join(ROLES) + ", or all")
     p.add_argument("--key", default="service.key", help="the server's signing key (created if missing)")
     p.add_argument("--store", default="memory:", help='"memory:", "sqlite:///path" or "postgres://…"')
     p.add_argument("--open", action="store_true", help="any identity listing this server may enroll")
+    p.add_argument("--open-signup", action="store_true", help="the content host takes anyone, no invite needed")
+    p.add_argument("--quota-mb", type=int, default=1024, help="bytes per site on the content host, in MB")
     p.add_argument("--tenant", action="append", default=[], metavar="ID=URL",
                    help="serve this identity (found at URL); repeatable")
-    p.add_argument("--host", default="127.0.0.1")
+    p.add_argument("--host", default="127.0.0.1", help="the address to listen on (0.0.0.0: every interface)")
     p.add_argument("--port", type=int, default=8080)
-    return p.parse_args(argv)
+    p.add_argument("--public-url", help="where others reach this server (default http://HOST:PORT/)")
+    p.add_argument("--tls-cert", help="serve https with this certificate (PEM) ...")
+    p.add_argument("--tls-key", help="... and this key")
+    a = p.parse_args(argv)
+    if a.dev:
+        d = Path(a.dev)
+        a.key, a.store, a.open, a.roles = str(d / "service.key"), f"sqlite:///{d / 'state.db'}", True, "all"
+    a.public_url = public_url(a)
+    return a
+
+
+def public_url(a) -> str:
+    if a.public_url:
+        u = a.public_url
+    else:
+        scheme = "https" if a.tls_cert else "http"
+        host = "localhost" if a.host in ("127.0.0.1", "0.0.0.0", "::") else a.host
+        u = f"{scheme}://{host}:{a.port}/"
+    return u if u.endswith("/") else u + "/"
 
 
 def build(a) -> dict[str, Service]:
@@ -144,19 +231,83 @@ def build(a) -> dict[str, Service]:
     for t in a.tenant:
         iid, _, url = t.partition("=")
         tenants.append((parse_identity(iid), [url]))
-    return make_roles(load_key(a.key), open_kv(a.store, now_ms), HttpFetcher(), roles, tenants, a.open)
+    if a.dev:
+        Path(a.dev).mkdir(parents=True, exist_ok=True)
+    kv = open_kv(a.store, now_ms)
+    kv.put("server", "public_url", a.public_url.encode())  # (for `coulomb-serve invite` later)
+    return make_roles(load_key(a.key), kv, HttpFetcher(), roles, tenants, a.open, public_url=a.public_url,
+                      quota=a.quota_mb * 1024 * 1024, open_signup=a.open_signup)
+
+
+def invite_for(roles: dict[str, Service], public: str, name: str | None) -> str:
+    host = roles["/host"]
+    assert isinstance(host, Host)
+    others = {s.kind: public + path.strip("/") + "/" for path, s in roles.items()
+              if s.kind in ("inbox", "prekeys", "sequencer", "push")}
+    return invite_text(public + "host/", host.key.public, host.invite(name), name, others)
+
+
+def admin(argv) -> int:
+    """`coulomb-serve invite NAME`, `sites`, `drop NAME` (on the server's store)."""
+    import argparse
+
+    p = argparse.ArgumentParser(prog="coulomb-serve " + argv[0])
+    if argv[0] in ("invite", "drop"):
+        p.add_argument("name", nargs="?" if argv[0] == "invite" else None)
+    p.add_argument("--dev", metavar="DIR")
+    p.add_argument("--key", default="service.key")
+    p.add_argument("--store", default="memory:")
+    p.add_argument("--roles", default="all")
+    a = p.parse_args(argv[1:])
+    if a.dev:
+        a.key, a.store = str(Path(a.dev) / "service.key"), f"sqlite:///{Path(a.dev) / 'state.db'}"
+    if a.store.startswith("memory"):
+        print("give the server's --store (or --dev DIR): an in-memory server can't be reached from here")
+        return 2
+    kv = open_kv(a.store, now_ms)
+    public = (kv.get("server", "public_url") or b"http://localhost:8080/").decode()
+    roles = make_roles(load_key(a.key), kv, None, ROLES if a.roles == "all" else a.roles.split(","),
+                       public_url=public)
+    host = roles.get("/host")
+    if not isinstance(host, Host):
+        print("this server has no content host role")
+        return 2
+    if argv[0] == "invite":
+        print(invite_for(roles, public, a.name))
+    elif argv[0] == "sites":
+        from .ids import b32
+
+        for s in host.sites():
+            print(f"{s['name']:20} {host.site_url(s['name'])}  {s['bytes'] // 1024} KB"
+                  f"{'' if s['published'] else '  (nothing published yet)'}  {b32(s['iid'])[:16]}…")
+    elif argv[0] == "drop":
+        print("dropped" if host.drop(a.name) else "no such site")
+    return 0
 
 
 def main(argv=None):  # pragma: no cover -- a server entry point
+    import sys
+
     from .ids import b32
 
+    argv = sys.argv[1:] if argv is None else argv
+    if argv and argv[0] in ("invite", "sites", "drop"):
+        raise SystemExit(admin(argv))
     a = parse_args(argv)
     roles = build(a)
     key = next(iter(roles.values())).key
     print(f"service key: {b32(key.public)}", flush=True)
     for path, svc in roles.items():
-        print(f"  {svc.kind:10} http://{a.host}:{a.port}{path}/", flush=True)
-    serve(roles, a.host, a.port)
+        print(f"  {svc.kind:10} {a.public_url}{path.strip('/')}/", flush=True)
+    if "/host" in roles:
+        print(f"  {'sites':10} {a.public_url}s/<name>/", flush=True)
+        for name in a.invite:
+            print(f"\ninvite for {name} (paste it into the app's setup):\n{invite_for(roles, a.public_url, name)}",
+                  flush=True)
+    if a.dev:
+        print(f"\ndev server: everything is in {a.dev} (delete it to start over). More invites:\n"
+              f"  coulomb-serve invite NAME --dev {a.dev}", flush=True)
+    serve(roles, a.host, a.port, (a.tls_cert, a.tls_key) if a.tls_cert else None)
 
 
 if __name__ == "__main__":  # pragma: no cover

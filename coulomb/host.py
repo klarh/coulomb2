@@ -1,0 +1,405 @@
+"""The content host (design C.L.1, layer 3): a publication target behind
+device-signed requests, serving each identity's site at once.
+
+    https://svc.example/host/        the service (POST, like the others)
+    https://svc.example/s/<name>/    a site (GET: the files, as any static host)
+
+An identity gets a site by claiming a name with an invite the operator made
+(`Host.invite`, or `coulomb-serve invite NAME`); with `open_signup`, without
+one. The claim binds the name to the identity and to the claiming device's
+key; once the site holds the identity's `coulomb/identity.cbor`, its
+authority decides which devices may write, as everywhere else. A new
+identity.cbor must verify against the identity and be no older than the
+last one, and its signer must be an active device of the current one or of
+the new one (a recovery: then the new one's recovery event must verify).
+
+Every file verifies itself, so the host is trusted for availability only.
+Files live in the key-value store (`coulomb.kv`): one namespace per site.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import os
+import re
+from collections.abc import Callable
+from typing import ClassVar
+
+from . import layout
+from .codec import decode, encode
+from .crypto import SigningKey, verify_struct
+from .ids import b32, unb32
+from .kv import KV
+from .services import Service, ServiceError, call, now_ms
+
+NAME = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}$")
+FILE_MAX = 72 * 1024 * 1024  # one file (a pack can be 64 MB)
+REQUEST_MAX = FILE_MAX + 1024 * 1024
+BATCH_BYTES = 4 * 1024 * 1024  # what the client sends per request (more, if one file is bigger)
+QUOTA = 1024 * 1024 * 1024  # bytes per site, by default
+INVITE_TTL_MS = 30 * 86400 * 1000
+INVITE_PREFIX = "coulomb-invite:"
+
+
+def valid_path(p) -> bool:
+    return (isinstance(p, str) and 0 < len(p) <= 400 and not p.startswith("/") and "\\" not in p
+            and not any(seg in ("", ".", "..") for seg in p.split("/")) and p.isprintable())
+
+
+def _h(b: bytes) -> str:
+    return hashlib.sha256(b).hexdigest()[:32]
+
+
+# --- invites ----------------------------------------------------------------------------------
+
+def invite_text(service_url: str, key: bytes, code: bytes, name: str | None = None,
+                roles: dict[str, str] | None = None) -> str:
+    """What a friend pastes into the app: the host, its key, the one-time
+    code, the site name (if the operator chose it), and the server's other
+    roles ({kind: url}: their inbox, prekeys, sequencer, push)."""
+    d = {"u": service_url, "k": key, "c": code}
+    if name:
+        d["n"] = name
+    if roles:  # (a role at the server's usual path is just its kind: shorter to paste)
+        base = service_url.rsplit("host/", 1)[0]
+        d["r"] = [k if u == f"{base}{k}/" else [k, u] for k, u in sorted(roles.items())]
+    return INVITE_PREFIX + b32(encode(d))
+
+
+def parse_invite(text: str) -> dict:
+    """{"url", "key", "code", "name" (or None), "roles": {kind: url}}."""
+    t = "".join(text.split())
+    if not t.startswith(INVITE_PREFIX):
+        raise ValueError("that isn't an invite (it starts with coulomb-invite:)")
+    try:
+        d = decode(unb32(t[len(INVITE_PREFIX):]))
+        base = d["u"].rsplit("host/", 1)[0]
+        roles = dict((r, f"{base}{r}/") if isinstance(r, str) else tuple(r) for r in d.get("r") or ())
+        out = {"url": d["u"], "key": d["k"], "code": d["c"], "name": d.get("n"), "roles": roles}
+    except (ValueError, KeyError, TypeError):
+        raise ValueError("that invite is damaged (copy all of it)") from None
+    if not (isinstance(out["url"], str) and isinstance(out["key"], bytes) and isinstance(out["code"], bytes)):
+        raise ValueError("that invite is damaged (copy all of it)")  # noqa: TRY004 -- a user's input
+    return out
+
+
+# --- the service ------------------------------------------------------------------------------
+
+class Host(Service):
+    """Keys in the "host" namespace: "inv/<hash>" an unused invite,
+    "site/<name>" {"iid", "claim": {"wid", "key"}, "seen": [gen, rev],
+    "bytes"}, "iid/<hex>" the identity's site name. A site's files are in
+    the namespace "site/<name>", by path."""
+
+    kind = "host"
+    ops: ClassVar[dict[str, str]] = {"claim": "claim", "apply": "apply", "put_if": "put_if", "get": "get"}
+    max_request = REQUEST_MAX
+    NS = "host"
+
+    def __init__(self, key: SigningKey, kv: KV | None = None, clock: Callable[[], int] = now_ms, net=None,
+                 base_url: str = "http://localhost:8080/", fetcher=None, quota: int = QUOTA,
+                 open_signup: bool = False):
+        super().__init__(key, kv, clock, net)
+        self.base_url = base_url if base_url.endswith("/") else base_url + "/"
+        self.quota, self.open_signup = quota, open_signup
+        self.fetcher = fetcher  # (for other locations of an identity's recovery events)
+        self._auth: dict[str, tuple] = {}  # name -> (identity.cbor bytes, store, VerifiedAuthority)
+
+    def site_url(self, name: str) -> str:
+        return f"{self.base_url}s/{name}/"
+
+    # -- operator side (the CLI calls these directly on the store) --
+
+    def invite(self, name: str | None = None, ttl_ms: int = INVITE_TTL_MS) -> bytes:
+        """A one-time invite code (for `name`, or any free name)."""
+        if name is not None and not NAME.match(name):
+            raise ValueError("a site name is 1-32 of a-z, 0-9 and -")
+        if name is not None and self.kv.get(self.NS, "site/" + name) is not None:
+            raise ValueError(f"{name} is taken")
+        code = os.urandom(16)
+        self.kv.putc(self.NS, "inv/" + _h(code), {"name": name}, ttl_ms)
+        return code
+
+    def sites(self) -> list[dict]:
+        out = []
+        for k, s in self.kv.scanc(self.NS, "site/"):
+            out.append({"name": k[5:], "iid": s["iid"], "bytes": s.get("bytes", 0),
+                        "published": self.kv.get("site/" + k[5:], layout.IDENTITY) is not None})
+        return out
+
+    def drop(self, name: str) -> bool:
+        """Delete a site and its files (its name is free again)."""
+        s = self.kv.getc(self.NS, "site/" + name)
+        if s is None:
+            return False
+        for k, _ in self.kv.scan("site/" + name):
+            self.kv.delete("site/" + name, k)
+        self.kv.delete(self.NS, "iid/" + s["iid"].hex())
+        self.kv.delete(self.NS, "site/" + name)
+        self._auth.pop(name, None)
+        return True
+
+    # -- device side --
+
+    def claim(self, req):
+        """{"device": the signing device's key, "code" (an invite), "name"
+        (if the invite doesn't fix one)} -> {"location"}. Claiming again,
+        by the same identity, is fine."""
+        a, iid, wid = req["args"], req.get("iid"), req.get("wid")
+        dev = a.get("device")
+        if not (isinstance(iid, bytes) and isinstance(wid, bytes) and isinstance(dev, bytes)):
+            raise ServiceError("bad claim")
+        if not verify_struct(dev, "service-request", req):
+            raise ServiceError("bad request signature")
+        self._fresh(req)
+        mine = self.kv.get(self.NS, "iid/" + iid.hex())
+        if mine is not None:
+            name = mine.decode()
+            s = self.kv.getc(self.NS, "site/" + name)
+            if self.kv.get("site/" + name, layout.IDENTITY) is None:  # nothing published yet: this device now
+                self.kv.putc(self.NS, "site/" + name, {**s, "claim": {"wid": wid, "key": dev}})
+            return {"location": self.site_url(name), "name": name}
+        code = a.get("code")
+        inv = self.kv.getc(self.NS, "inv/" + _h(code)) if isinstance(code, bytes) else None
+        if inv is None and not self.open_signup:
+            raise ServiceError("this invite isn't valid (used, expired, or for another host)")
+        name = (inv or {}).get("name") or a.get("name")
+        if not (isinstance(name, str) and NAME.match(name)):
+            raise ServiceError("a site name is 1-32 of a-z, 0-9 and -")
+        if inv is not None and not self.kv.delete(self.NS, "inv/" + _h(code)):
+            raise ServiceError("this invite was just used")
+        site = {"iid": iid, "claim": {"wid": wid, "key": dev}, "seen": None, "bytes": 0}
+        if not self.kv.addc(self.NS, "site/" + name, site):
+            if inv is not None:
+                self.kv.putc(self.NS, "inv/" + _h(code), inv, INVITE_TTL_MS)  # (not spent)
+            raise ServiceError(f"the name {name} is taken")
+        self.kv.put(self.NS, "iid/" + iid.hex(), name.encode())
+        return {"location": self.site_url(name), "name": name}
+
+    def _authority(self, name: str, site: dict):
+        """The identity as its site holds it (verified when it was written;
+        re-read when another process wrote a newer one)."""
+        from .store import Store
+        from .sync import SyncError, fetch_identity
+
+        data = self.kv.get("site/" + name, layout.IDENTITY)
+        if data is None:
+            return None
+        cached = self._auth.get(name)
+        if cached and cached[0] == data:
+            return cached[2]
+        store = cached[1] if cached else Store(":memory:", owner=site["iid"])
+        try:
+            auth, _ = fetch_identity(store, site["iid"], [self.site_url(name)], self._fetcher(name, data),
+                                     keep_file=False)
+        except SyncError as e:
+            raise ServiceError(f"the site's identity doesn't verify: {e}") from None
+        self._auth[name] = (data, store, auth)
+        return auth
+
+    def _fetcher(self, name: str, own: bytes):
+        host = self
+
+        class F:  # this site from the store; other locations over the network
+            log: ClassVar[list] = []
+
+            def get(self, url, mutable=False):
+                if url == host.site_url(name) + layout.IDENTITY:
+                    return own
+                if host.fetcher is None:
+                    return None
+                return host.fetcher.get(url, mutable)
+
+        return F()
+
+    def _writer(self, req, new_identity: bytes | None = None) -> tuple[str, dict]:
+        """(name, site) of the identity whose device signed `req`."""
+        iid, wid = req.get("iid"), req.get("wid")
+        mine = self.kv.get(self.NS, "iid/" + iid.hex()) if isinstance(iid, bytes) else None
+        if mine is None:
+            raise ServiceError("no site here for this identity (claim one with an invite)")
+        name = mine.decode()
+        site = self.kv.getc(self.NS, "site/" + name)
+        auth = self._authority(name, site)
+        keys = []
+        if auth is None:
+            if site.get("claim") and site["claim"]["wid"] == wid:
+                keys.append(site["claim"]["key"])
+        else:
+            keys.append(_active(auth).get(wid))
+        if new_identity is not None:
+            keys.append(_active(self._check_identity(name, site, new_identity)).get(wid))
+        if not any(k and verify_struct(k, "service-request", req) for k in keys):
+            raise ServiceError("not signed by an active device of this identity")
+        self._fresh(req)
+        return name, site
+
+    def _check_identity(self, name: str, site: dict, data: bytes):
+        """A new identity.cbor: it verifies, and isn't older than the last."""
+        from .identity import IdentityError, verify_identity
+        from .store import Store
+        from .sync import served_by
+
+        self._authority(name, site)
+        cached = self._auth.get(name)
+        store = cached[1] if cached else Store(":memory:", owner=site["iid"])
+        seen = store.last_seen(site["iid"])
+        try:
+            return verify_identity(data, site["iid"], seen,
+                                   served=served_by(data, self.site_url(name), seen, self._fetcher(name, data)))
+        except (IdentityError, ValueError) as e:
+            raise ServiceError(f"that identity doesn't verify: {e}") from None
+
+    def _write(self, name: str, site: dict, path: str, data: bytes | None, expect=False) -> bool:
+        ns = "site/" + name
+        old = self.kv.get(ns, path)
+        delta = (0 if data is None else len(data)) - (0 if old is None else len(old))
+        if delta > 0 and site.get("bytes", 0) + delta > self.quota:
+            raise ServiceError("this site is full (its quota on this host)")
+        if expect is not False:
+            if not self.kv.cas(ns, path, data, expect):
+                return False
+        elif data is None:
+            self.kv.delete(ns, path)
+        else:
+            self.kv.put(ns, path, data)
+        site["bytes"] = max(0, site.get("bytes", 0) + delta)
+        return True
+
+    def _done(self, name: str, site: dict):
+        cur = self.kv.getc(self.NS, "site/" + name)
+        self.kv.putc(self.NS, "site/" + name, {**cur, "bytes": site["bytes"],
+                                               "claim": None if self.kv.get("site/" + name, layout.IDENTITY)
+                                               else cur.get("claim")})
+        self._authority(name, cur)  # (verify and keep what's now there)
+
+    def apply(self, req):
+        """{"ops": [["put", path, bytes] | ["delete", path]]}, in order."""
+        ops = req["args"].get("ops")
+        if not (isinstance(ops, list) and all(
+                isinstance(o, list) and ((len(o) == 3 and o[0] == "put" and isinstance(o[2], bytes)
+                                          and len(o[2]) <= FILE_MAX) or (len(o) == 2 and o[0] == "delete"))
+                and valid_path(o[1]) for o in ops)):
+            raise ServiceError("bad operations")
+        ident = next((o[2] for o in ops if o[0] == "put" and o[1] == layout.IDENTITY), None)
+        if any(o[0] == "delete" and o[1] == layout.IDENTITY for o in ops):
+            raise ServiceError("the identity file can't be deleted")
+        name, site = self._writer(req, ident)
+        for o in ops:
+            self._write(name, site, o[1], o[2] if o[0] == "put" else None)
+        self._done(name, site)
+        return len(ops)
+
+    def put_if(self, req):
+        """{"path", "data", "expect" (bytes, or None: absent)} -> whether it wrote."""
+        a = req["args"]
+        path, data, expect = a.get("path"), a.get("data"), a.get("expect")
+        if not (valid_path(path) and isinstance(data, bytes) and len(data) <= FILE_MAX
+                and (expect is None or isinstance(expect, bytes))):
+            raise ServiceError("bad request")
+        name, site = self._writer(req, data if path == layout.IDENTITY else None)
+        ok = self._write(name, site, path, data, expect)
+        if ok:
+            self._done(name, site)
+        return ok
+
+    def get(self, req):
+        """{"name", "path"} -> the file, or None (unsigned: sites are public)."""
+        a = req["args"]
+        name, path = a.get("name"), a.get("path")
+        if not (isinstance(name, str) and NAME.match(name) and valid_path(path)):
+            raise ServiceError("bad request")
+        return self.kv.get("site/" + name, path)
+
+    # -- serving sites (GET /s/<name>/<path>) --
+
+    def serve(self, rest: str) -> tuple[int, dict, bytes]:
+        name, _, path = rest.partition("/")
+        if not NAME.match(name):
+            return 404, {}, b""
+        if path == "" or path.endswith("/"):
+            path += "index.html"
+        data = self.kv.get("site/" + name, path) if valid_path(path) else None
+        if data is None:
+            return 404, {"Cache-Control": "no-cache"}, b""
+        return 200, {"Content-Type": layout.content_type(path), "Cache-Control": layout.cache_control(path)}, data
+
+
+def _active(auth) -> dict[bytes, bytes]:
+    return {w: g["device"] for w, g in auth.writers.items() if g.get("end") is None and g.get("device")}
+
+
+# --- the client side --------------------------------------------------------------------------
+
+class HostTarget:
+    """Publish to a content host: puts and deletes are batched (sent at
+    `finish`, before a `put_if`, or once a batch is big); `put_if` is the
+    host's compare-and-swap; `read` reads back what the site holds. With an
+    invite code, the site is claimed first (claiming again is harmless)."""
+
+    def __init__(self, service: dict, site: str, signer: Callable[[], tuple] | None, net=None,
+                 code: bytes | None = None, name: str | None = None):
+        self.svc, self.site, self.signer, self.code = service, site, signer, code
+        self.net = net
+        self.site_name = name or site.rstrip("/").rsplit("/", 1)[-1]
+        self.name = f"host:{site}"
+        self.writes: list[str] = []
+        self.deletes: list[str] = []
+        self._ops: list[list] = []
+        self._size = 0
+        self._claimed = code is None
+
+    def _net(self):
+        if self.net is None:
+            from .services import HttpNet
+
+            self.net = HttpNet(timeout=120)
+        return self.net
+
+    def _call(self, op: str, args: dict):
+        if self.signer is None:
+            raise ServiceError("this device can't sign for the identity")
+        return call(self._net(), self.svc, op, args, self.signer())
+
+    def claim(self) -> dict:
+        device = self.signer()[0]
+        out = self._call("claim", {"device": device.public, "code": self.code or b"", "name": self.site_name})
+        self._claimed = True
+        return out
+
+    def put(self, path: str, data: bytes) -> None:
+        self._ops.append(["put", path, bytes(data)])
+        self._size += len(data)
+        self.writes.append(path)
+        if self._size >= BATCH_BYTES:
+            self.finish()
+
+    def delete(self, path: str) -> None:
+        self._ops.append(["delete", path])
+        self.deletes.append(path)
+
+    def finish(self):
+        if not self._claimed:
+            self.claim()
+        batch, size = [], 0
+        for o in self._ops:
+            n = len(o[2]) if o[0] == "put" else 0
+            if batch and size + n > BATCH_BYTES:
+                self._call("apply", {"ops": batch})
+                batch, size = [], 0
+            batch.append(o)
+            size += n
+        if batch:
+            self._call("apply", {"ops": batch})
+        self._ops, self._size = [], 0
+
+    def put_if(self, path: str, data: bytes, expect: bytes | None) -> bool:
+        self.finish()
+        ok = bool(self._call("put_if", {"path": path, "data": bytes(data), "expect": expect}))
+        if ok:
+            self.writes.append(path)
+        return ok
+
+    def read(self, path: str) -> bytes | None:
+        self.finish()
+        return call(self._net(), self.svc, "get", {"name": self.site_name, "path": path})

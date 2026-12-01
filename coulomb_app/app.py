@@ -70,6 +70,7 @@ CREATE, JOIN, RECOVER = ("Create a new identity", "Join my identity from another
                          "Recover with my recovery key")
 FOLDER = "Folder on this device"
 LATER = "Later (posts stay on this device until then)"
+INVITE = "An invite to a Coulomb host"
 
 
 def ago(ms: int) -> str:
@@ -399,7 +400,13 @@ class CoulombApp(toga.App):
         self.name_in = toga.TextInput(placeholder="Alice")
         self.ident_in = toga.TextInput(placeholder="c1i…")
         self.loc_in = toga.TextInput(placeholder="https://you.github.io/site/")
-        self.dest_mode = theme.selection(["GitHub Pages", FOLDER, LATER], self._dest_mode_changed)
+        self.dest_mode = theme.selection(["GitHub Pages", INVITE, FOLDER, LATER], self._dest_mode_changed)
+        self.invite_in = toga.MultilineTextInput(placeholder="coulomb-invite:…")
+        self.site_in = toga.TextInput(placeholder="alice")
+        self.invite_box = col(
+            field("Invite", self.invite_in, "From whoever runs the server (coulomb-serve prints it). It sets up "
+                                            "your site and the live services in one go."),
+            field("Site name", self.site_in, "Only if the invite doesn't name one: your site's address there."))
         self.repo_in = toga.TextInput(placeholder="you/site")
         self.branch_in = toga.TextInput(value="gh-pages")
         self.token_in = toga.PasswordInput(placeholder="github_pat_…")
@@ -452,6 +459,8 @@ class CoulombApp(toga.App):
         mode = widget.value or "GitHub"
         if mode.startswith("GitHub"):
             self.dest_box.add(self.github_box)
+        elif mode == INVITE:
+            self.dest_box.add(self.invite_box)
         elif mode == FOLDER:
             self.dest_box.add(self.folder_field())
         else:
@@ -469,6 +478,19 @@ class CoulombApp(toga.App):
 
     async def on_setup(self, widget):
         loc = self.loc_in.value.strip()
+        if (self.dest_mode.value or "") == INVITE:
+            if (self.mode.value or CREATE) != CREATE:
+                return self.set_status("An invite sets up a new identity. To add this device to yours, choose "
+                                       "publishing later (or add the host under Publish).", "err")
+            passphrase = self.pass_in.value if self.ov.get("needs_passphrase") and WEB else None
+            made = await self.run("Creating", "create_from_invite", self.name_in.value, self.invite_in.value,
+                                  self.site_in.value, None, passphrase)
+            if made is not FAILED:
+                self.pid, self.last_status = made["id"], None
+                await self.reload_overview()
+                self.show_recovery(made["recovery"])
+                await self._ensure_flusher()
+            return
         try:
             dests = self._destinations()
         except ValueError as e:

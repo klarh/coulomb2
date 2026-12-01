@@ -426,7 +426,10 @@ AuthorityState (v4) gains `? "revoked": [PublicKey, ...]` (sorted, unique): admi
 1. `tagged_hash(genesis.h, "identity-genesis", cbor(env.genesis)) == expected_id`.
 2. If `auth.gen == 0`: `cert` must be null; controller = `genesis.controller`. Else `cert.id == expected_id`, `cert.gen == auth.gen`, ≥ `k` **distinct** valid recovery signatures; controller = `cert.key`.
 3. `auth.id == expected_id`. Signer = controller if `admin` is absent. Otherwise `admin.id == expected_id`, `admin.gen == auth.gen`, `admin.sig` is valid under the controller, `admin.key ∉ auth.revoked`, and the signer is `admin.key`. `auth.sig` must be valid under the signer.
-4. Writers/publishers sorted, unique, well-formed; locations are `https://` (or `http://localhost`, `file:` in dev mode).
+4. Writers/publishers sorted, unique, well-formed; locations are `https://`; or, for development and trying things out, `file:` or plain
+   `http://` to this machine or a private network (localhost, RFC 1918 and Tailscale's 100.64/10
+   addresses, `.local`/`.lan`/`.internal`/`.home.arpa` names). What a location serves verifies
+   itself, and such addresses aren't reachable from the internet.
 5. Against `last_seen = (gen, rev, digest)`: lower `(gen, rev)` → **Rollback** (keep last_seen); equal `(gen, rev)` with different digest → **Conflict** (freeze identity); otherwise accept and remember.
 6. Against the remembered revoked admin keys of this generation: if the signer is one of them, or `auth.revoked` omits one → **Rollback**. A new generation starts a fresh set.
 
@@ -1900,8 +1903,8 @@ outside this project.
 
 ## C.L — Live infrastructure: layers, roles and deployment (partly implemented)
 
-**Status:** C.L.0, C.L.2 and the push service (layer 1) are implemented; the relay, the content
-host and the query layer are planned (C.L.3). Replaces §10's Stage 1 and Stage 2 note. The live services
+**Status:** C.L.0, C.L.2, the push service (layer 1), the sequencer relay and the content host
+(layer 3) are implemented; the query layer is planned (C.L.3). Replaces §10's Stage 1 and Stage 2 note. The live services
 of C.B.9 are one layer of it.
 
 **The rule is C.B's, for every layer.** Static hosting alone is a complete deployment. Every
@@ -2029,6 +2032,37 @@ The design, as planned:
   - A git or Pages copy can stay on as a mirror.
   - It needs no change to the authority: it's a location, plus a destination the devices are
     configured with.
+  - **Implemented** (`coulomb/host.py`: `Host`, `HostTarget`; the app's "host" destination and
+    `create_from_invite`; tests in `tests/test_host.py`). As built:
+    - **Sites:** `POST /host/` takes device-signed `apply` batches (puts and deletes, about 4 MB per
+      request) and `put_if`, the compare-and-swap for view heads. `GET /s/<name>/` serves the files
+      with each path class's caching headers, at once.
+    - **Storage:** files live in the server's key-value store, one namespace per site. A per-site
+      quota applies (1 GB by default); usage is counted approximately.
+    - **Accounts by invite:**
+      - The operator makes a one-time invite (`coulomb-serve invite NAME`, or `--invite NAME` at
+        start); `--open-signup` takes anyone.
+      - The invite is one line holding the host, its key, the code, the name, and the server's
+        other roles.
+      - A device claims the name with it; claiming binds the name to the identity and to that
+        device's key.
+    - **Who may write:**
+      - Once the site holds `coulomb/identity.cbor`, its authority decides which devices may write,
+        as for every service.
+      - A new identity file must verify and be no older than the last one. Its signer must be an
+        active device of the current authority or of the new one; the second case is a recovery,
+        whose events must verify.
+      - The identity file can't be deleted, and paths can't escape the site.
+    - **Setting up from an invite (the app):** pasting an invite at setup creates the identity at
+      `…/s/<name>/`, claims the site and makes the host its home destination. It also lists the
+      server's inbox, prekeys and sequencer in the identity and uses its push service. That's one
+      step for a friend joining a test server.
+    - **Gaps:**
+      - Adding a second device to a hosted identity has no invite path in the app yet; the
+        destination can be added by hand under Publish.
+      - A recovery event whose location factor is this host is counted as served by the host
+        itself, so the factor adds nothing for a hosted location.
+      - Postgres hasn't been tried.
 
 ### C.L.2 Deploying a subset
 
@@ -2064,7 +2098,20 @@ service's own key. On top of that:
   coulomb-serve --roles all --store postgres://… --open                        # several processes
   ```
 
-  The planned roles (push, the relay, the content host) join the same program.
+  The push service, the relay (part of the sequencer) and the content host (`--roles host`) are
+  in the same program.
+
+  **A throwaway server for trying things out with friends:** `coulomb-serve --dev DIR` runs every
+  role with open enrollment. Its key and its SQLite store live in DIR, so deleting DIR starts over,
+  with everyone's sites and accounts gone. The server also takes these options and commands:
+  - `--invite NAME` (repeatable) prints invites at start; `coulomb-serve invite NAME --dev DIR`
+    makes more while it runs.
+  - `coulomb-serve sites --dev DIR` lists the sites, and `coulomb-serve drop NAME --dev DIR`
+    deletes one.
+  - `--host 0.0.0.0 --public-url http://<LAN or Tailscale address>:8080/` makes it reachable by
+    others; plain http is accepted only for private addresses.
+  - `--tls-cert`/`--tls-key` serve https directly.
+  - Every response carries CORS headers, so the browser build can use the server.
 
 | You want | You run | You may borrow (never required) |
 |---|---|---|
@@ -2087,7 +2134,7 @@ service's own key. On top of that:
 2. The push service, wake tokens, the app's sync loop, and wake calls from the inbox and the
    sequencer. **Done**, with the 10-minute retry of C.B.9.
 3. The sequencer relay. **Done.**
-4. The content host.
+4. The content host. **Done.**
 5. The query layer, designed together with public rooms.
 
 ---

@@ -45,13 +45,18 @@ class Kind:
     required: tuple[str, ...]
     secrets: tuple[str, ...] = ()
     web: bool = True  # usable from a browser
+    shown: tuple[str, ...] = ()  # what describes it (default: the required fields)
 
     def describe(self, cfg: dict) -> str:
-        shown = self.required or self.fields[:1]
+        shown = self.shown or self.required or self.fields[:1]
         return self.title + " " + " ".join(str(cfg[f]) for f in shown if cfg.get(f))
 
 
 KINDS = {
+    # a coulomb content host (C.L.1): `url` its /host/ service, `key` its key
+    # (base32), `name` the site's name there; `invite` the one-time code that
+    # claims it (needed once, by the first device)
+    "host": Kind("Coulomb host", ("url", "key", "name"), ("url", "key", "name"), ("invite",), shown=("url", "name")),
     "github": Kind("GitHub", ("repo", "branch", "prefix", "api"), ("repo",), ("token",)),
     "s3": Kind("S3", ("endpoint", "bucket", "region", "prefix", "access_key"), ("endpoint", "bucket", "access_key"),
                ("secret_key",)),
@@ -114,12 +119,20 @@ def describe(cfg: dict) -> str:
 
 
 def build(cfg: dict, secrets: dict | None = None, github_request=None, owner: str = "",
-          folders: Path | None = None):
+          folders: Path | None = None, signer=None, net=None):
     """The transport target for a destination. Without secrets it still
     names the target (its journal cursor), it just can't authenticate.
-    `owner`: the identity (text) a folder is claimed for."""
+    `owner`: the identity (text) a folder is claimed for. `signer`, `net`:
+    the device's signed calls (a content host)."""
     s = secrets or {}
     k = cfg["kind"]
+    if k == "host":
+        from coulomb.host import HostTarget
+        from coulomb.ids import unb32
+
+        base = cfg["url"].rsplit("host/", 1)[0]
+        return HostTarget({"url": cfg["url"], "key": unb32(cfg["key"])}, f"{base}s/{cfg['name']}/", signer, net,
+                          code=unb32(s["invite"]) if s.get("invite") else None, name=cfg["name"])
     if k == "github":
         return GitHubTarget(cfg["repo"], cfg.get("branch") or "gh-pages", s.get("token"), prefix=cfg.get("prefix", ""),
                             request=github_request, api=cfg.get("api"))
