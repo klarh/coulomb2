@@ -451,7 +451,7 @@ class Messenger:
         tag = self.tag(peer, epoch(now))
         mode, auth = self.delivery(peer), self.authority(peer)
         inbox = auth.service("inbox") if auth and mode != "static" else None
-        sent = self._with_token(peer, inner)
+        sent = self._with_wake(peer, self._with_token(peer, inner))
         via = "published"
         if inbox is None and mode == "required":
             raise DMError("they have no inbox, and this conversation requires one")
@@ -469,6 +469,7 @@ class Messenger:
                 via = "published (their inbox was unreachable)"
         eid, ref = self._seal([peer], tag, secret, sent)
         self._remember(eid, peer, self.repo.iid, self.repo.keys["wid"], now, inner, via=via, ref=ref)
+        self._to_wake([peer])
         self.save()
         return eid
 
@@ -576,6 +577,111 @@ class Messenger:
                 inner["type"] == EDIT and isinstance(to, bytes) and gone.get(to.hex()) == sender):
             _scrub(x, at)
         return True
+
+    # --- wake-ups (design C.L.1, layer 1) ---------------------------------------------------
+    #
+    # Optional: without a push service, devices poll. With one (the reader's
+    # choice, like a witness: device-local, never in the authority), this
+    # device gets a wake token and hands it out: to our inbox and our
+    # groups' sequencers (they wake us at each delivery or post), and to the
+    # people we message, inside messages ("_wake"), so after publishing to
+    # us they can wake us. A wake-up only makes a device sync sooner.
+
+    def set_push(self, svc: dict | None):
+        """This device's push service ({"url", "key"}), or None for none."""
+        if svc is None:
+            self.st.pop("push", None)
+        else:
+            self.st["push"] = {"url": svc["url"], "key": svc["key"], "mailbox": os.urandom(16), "token": None,
+                               "watched": {}}
+        self.st["wake_out"] = {}  # everyone gets the new token with our next message
+        self.save()
+
+    def push_info(self) -> dict | None:
+        """{"url", "key", "mailbox"}: where this device waits for wake-ups."""
+        p = self.st.get("push")
+        return {"url": p["url"], "key": p["key"], "mailbox": p["mailbox"]} if p else None
+
+    def wake_ref(self) -> dict | None:
+        """Our wake token as others use it ({"url", "key", "token"}),
+        registering the first time; None without a push service."""
+        from .services import call
+
+        p = self.st.get("push")
+        if p is None:
+            return None
+        if p["token"] is None:
+            p["token"] = call(self._net(), p, "register", {"channel": {"kind": "mailbox", "id": p["mailbox"]}})
+            self.save()
+        return {"url": p["url"], "key": p["key"], "token": p["token"]}
+
+    def wait(self, timeout_ms: int = 25_000) -> bool:
+        """Long-poll our mailbox: True once something woke us."""
+        from .services import call
+
+        p = self.st.get("push")
+        return bool(p) and bool(call(self._net(), p, "wait", {"id": p["mailbox"], "timeout": timeout_ms}))
+
+    def watch(self) -> int:
+        """Register our wake token with our inbox and with each group's
+        sequencer (again after a day, so it never lapses); returns how many."""
+        ref = self.wake_ref()
+        if ref is None:
+            return 0
+        now, watched, n = self.repo.clock(), self.st["push"]["watched"], 0
+        inbox = self.repo.authority.service("inbox")
+        if inbox is not None and now - watched.get("inbox", 0) > RESET_EVERY_MS:
+            self._own(inbox, "watch", {"wake": ref})
+            watched["inbox"], n = now, n + 1
+        for gid, g in self._groups().items():
+            if g["state"].get("removed") or now - watched.get(gid, 0) <= RESET_EVERY_MS:
+                continue
+            self._seq_call(g, "watch", {"group": g["state"]["gid"], "wake": ref})
+            watched[gid], n = now, n + 1
+        self.save()
+        return n
+
+    def _with_wake(self, conv, inner: dict) -> dict:
+        """Our wake token rides along once per conversation (and again when it changes)."""
+        try:
+            ref = self.wake_ref()
+        except Exception:  # noqa: BLE001 -- the push service is out of reach: the message goes without it
+            return inner
+        out, k = self.st.setdefault("wake_out", {}), self._read_key(conv)
+        if ref is None or out.get(k) == ref["token"]:
+            return inner
+        out[k] = ref["token"]
+        return {**inner, "_wake": ref}
+
+    def _take_wake(self, inner: dict, owner: bytes):
+        w = inner.pop("_wake", None)
+        if (owner != self.repo.iid and isinstance(w, dict) and set(w) == {"url", "key", "token"}
+                and isinstance(w["url"], str) and isinstance(w["key"], bytes) and isinstance(w["token"], bytes)):
+            self.st.setdefault("wakes", {})[owner.hex()] = w
+
+    def _to_wake(self, iids):
+        """People to wake once what we just wrote is published (`wake_pending`)."""
+        pending = self.st.setdefault("to_wake", {})
+        for i in iids:
+            if i != self.repo.iid and i.hex() in self.st.get("wakes", {}):
+                pending[i.hex()] = 1
+
+    def wake_pending(self) -> int:
+        """(After a publish.) Wake the people we published messages to;
+        returns how many push services took it."""
+        from .services import ServiceError, call
+        from .transport import FetchError
+
+        pending, woke = self.st.pop("to_wake", {}), 0
+        for h in pending:
+            w = self.st.get("wakes", {}).get(h)
+            try:
+                woke += bool(w) and call(self._net(), w, "wake", {"token": w["token"]}) is not None
+            except (ServiceError, FetchError, OSError):
+                pass  # they'll find it when they poll
+        if pending:
+            self.save()
+        return woke
 
     # --- replies, reactions, edits, deletions (design C.V) ---------------------------------
 
@@ -755,6 +861,7 @@ class Messenger:
             tok = inner.pop("_inbox_token")
             if isinstance(tok, bytes) and owner != self.repo.iid:
                 self.st.setdefault("tokens_in", {})[owner.hex()] = tok
+        self._take_wake(inner, owner)
         if inner["type"] == GROUP and isinstance(conv, bytes):
             self._absorb_group(inner, owner)
         if inner["type"] == MLS_WELCOME and isinstance(conv, bytes):
@@ -1050,9 +1157,10 @@ class Messenger:
         g = self._static(gid)
         now = self.repo.clock()
         inner = {**inner, "group": gid}
-        eid, ref = self._seal([m for m in g["members"] if m != self.repo.iid], self.group_tag(g, epoch(now)),
-                              g["secret"], inner)
+        others = [m for m in g["members"] if m != self.repo.iid]
+        eid, ref = self._seal(others, self.group_tag(g, epoch(now)), g["secret"], self._with_wake(gid, inner))
         self._remember(eid, gid, self.repo.iid, self.repo.keys["wid"], now, inner, ref=ref)
+        self._to_wake(others)
         self.save()
         return eid
 
@@ -1462,10 +1570,11 @@ class Messenger:
         inner = {**inner, "group": gid}
         st = g["state"]
         tag, nonce = mls.tag(st, st["epoch"], epoch(now)), os.urandom(16)
-        st, msg = mls.encrypt(st, self._device(), _pad(encode(inner)), _aad(me, nonce, tag))
+        st, msg = mls.encrypt(st, self._device(), _pad(encode(self._with_wake(gid, inner))), _aad(me, nonce, tag))
         eid = self.repo.create({"type": SEALED, "suite": SUITE, "tag": tag, "seal": {"mls": msg}, "nonce": nonce})
         g["state"] = st
         self._remember(eid, gid, me, self.repo.keys["wid"], now, inner, ref=message_id(me, nonce))
+        self._to_wake({x["iid"] for x in mls.members(st)} - {me})
         self.save()
         return eid
 
@@ -1521,6 +1630,8 @@ class Messenger:
             inner = None
         g["state"] = st
         self.st["seen"][e.id.hex()] = 1
+        if isinstance(inner, dict) and who[0] == owner:
+            self._take_wake(inner, owner)
         if who[0] != owner or not (isinstance(inner, dict) and isinstance(inner.get("type"), str)):
             return None  # republished by someone else, or not a record
         if self._remember(e.id, gid, owner, who[1], e.created, inner, ref=message_id(owner, rec["nonce"])):
@@ -1570,6 +1681,7 @@ class Messenger:
         step("prekeys", self.replenish_prekeys)
         new = step("messages", lambda: self.receive(list(peers)), [])
         step("groups", self.maintain_groups)
+        step("wake-ups", self.watch)
         if backup:
             step("backup", self.backup)
         return new

@@ -774,7 +774,9 @@ class App:
         """Render what changed, then mirror changed files (protocol and site)
         to the target: work is proportional to the change, not the site."""
         self.render()
-        return self.repo.publish(target)
+        out = self.repo.publish(target)
+        self.repo.dm.wake_pending()  # (best effort: a wake-up makes them sync sooner)
+        return out
 
     def local_view(self, n: int = 100) -> dict[str, bytes]:
         """Private home timeline as static HTML (never published)."""

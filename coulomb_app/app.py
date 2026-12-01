@@ -142,6 +142,8 @@ class CoulombApp(toga.App):
         self.backoff = BACKOFF[0]
         self._flusher_task = None
         self._syncer_task = None
+        self._waker_task = None
+        self.push_on = False  # a push service is waking this device (polling slows down)
         self.msg_view = None  # which messages screen is open: "list", "conversation", "group", "new"
         if WEB:
             self.client = None
@@ -239,6 +241,8 @@ class CoulombApp(toga.App):
             self._flusher_task = asyncio.ensure_future(self._flusher())
         if self._syncer_task is None:
             self._syncer_task = asyncio.ensure_future(self._syncer())
+        if self._waker_task is None and not WEB:  # (the browser polls: no blocking waits in its worker)
+            self._waker_task = asyncio.ensure_future(self._waker())
         self.publish_soon(reset=True)
 
     # Fetching what's new needs no live service: the app polls the sites it
@@ -249,7 +253,42 @@ class CoulombApp(toga.App):
     def poll_delay(self, fails: int) -> int:
         if fails:
             return min(POLL[2], POLL[1] * 2 ** (fails - 1))
+        if self.push_on:
+            return POLL[1]
         return POLL[0] if self.screen == "messages" and self.msg_view in ("conversation", "group") else POLL[1]
+
+    async def _waker(self):
+        """With a push service set, wait for wake-ups (a long poll, on its own
+        thread so the app's calls don't queue behind it) and sync at each."""
+        from concurrent.futures import ThreadPoolExecutor
+
+        pool, fails = ThreadPoolExecutor(1, thread_name_prefix="coulomb-wake"), 0
+        while True:
+            info = None if self.pid is None else await self.run("Loading", "push_info", self.pid)
+            if not info or info is FAILED:
+                self.push_on = False
+                await asyncio.sleep(POLL[1])
+                continue
+            woke = await asyncio.get_running_loop().run_in_executor(pool, self.wait_once, info)
+            if woke is None:
+                self.push_on = False
+                fails += 1
+                await asyncio.sleep(min(POLL[2], 5 * 2 ** fails))
+                continue
+            self.push_on, fails = True, 0
+            if woke:
+                await self.background_sync()
+
+    def wait_once(self, info: dict) -> bool | None:
+        """One long poll of this device's mailbox: True (woken), False (timed
+        out), None (the push service is out of reach)."""
+        from coulomb.services import HttpNet, call
+
+        net = getattr(self.ctl, "service_net", None) or HttpNet(timeout=40)
+        try:
+            return bool(call(net, info, "wait", {"id": info["mailbox"], "timeout": 25_000}))
+        except Exception:  # noqa: BLE001 -- out of reach: fall back to polling for a while
+            return None
 
     async def _syncer(self):
         fails = 0
@@ -1344,6 +1383,19 @@ class CoulombApp(toga.App):
                     button("Add service", lambda w: asyncio.ensure_future(self._set_services(
                         [*sv["services"], {"kind": str(self.svc_kind.value), "url": self.svc_url.value,
                                            "key": self.svc_key.value}])), margin_top=M))
+        pu = sv.get("push")
+        box.add(h2("Wake-ups"), muted("A push service wakes this device when something new is for you, "
+                                      "instead of it checking every few minutes. Anyone's will do: it learns "
+                                      "only when this device is woken. "
+                                      + (f"Using {pu['url']}." if pu else "None set: this device polls."),
+                                      margin_bottom=8))
+        self.push_url = toga.TextInput(placeholder="https://push.example/push/")
+        self.push_key = toga.TextInput(placeholder="its key")
+        box.add(field("Address", self.push_url), field("Key", self.push_key),
+                row(button("Use it", lambda w_: asyncio.ensure_future(self._set_push(self.push_url.value,
+                                                                                     self.push_key.value)), "quiet"),
+                    button("None", lambda w_: asyncio.ensure_future(self._set_push(None, None)), "quiet"),
+                    margin_top=M))
         w = sv["witnesses"]
         box.add(h2("Witnesses"), muted("Yours, for following someone new: they check the identity you fetched "
                                        "is the one everyone sees. " + (f"{len(w['list'])} set, {w['k']} must agree."
@@ -1392,6 +1444,10 @@ class CoulombApp(toga.App):
     async def _set_services(self, services):
         if await self.run("Saving", "set_services", self.pid, services) is not FAILED:
             self.publish_soon(reset=True)
+            await self._services_loaded()
+
+    async def _set_push(self, url, key):
+        if await self.run("Saving", "set_push", self.pid, url, key) is not FAILED:
             await self._services_loaded()
 
     async def _set_witnesses(self, ws, k):

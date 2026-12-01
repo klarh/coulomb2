@@ -128,6 +128,19 @@ def test_app_flow(tmp_path, monkeypatch):
                                         "reactions": {}, "reply": None})
     assert run(app.background_sync()) and "new one" in texts(app.grp_list)
     assert app.status.text == ""  # quietly
+    # with a push service, the waker's long poll returns at a wake-up, and polling slows down
+    from coulomb.crypto import SigningKey
+    from coulomb.services import LocalNet, Push, call
+
+    push = Push(SigningKey.generate())
+    info = {"url": "https://push.example/push/", "key": push.key.public, "mailbox": bytes(16)}
+    old_net, app.ctl.service_net = getattr(app.ctl, "service_net", None), LocalNet({info["url"]: push})
+    tok = call(app.ctl.service_net, info, "register", {"channel": {"kind": "mailbox", "id": bytes(16)}})
+    call(app.ctl.service_net, info, "wake", {"token": tok})
+    assert app.wait_once(info) is True and app.wait_once({**info, "url": "https://gone/"}) is None
+    app.ctl.service_net, app.push_on = old_net, True
+    assert app.poll_delay(0) == POLL[1]
+    app.push_on = False
     assert "You joined, with Bob · " in "".join(texts(app.grp_list))
     assert "Bob" in texts(app.grp_members) and any(t.startswith("Group code: 0123456789") for t in
                                                    texts(app.grp_members))
@@ -253,7 +266,7 @@ def settle(run):
     loop = run.__self__
     for _ in range(100):
         pending = [t for t in asyncio.all_tasks(loop) if not t.done()
-                   and not any(f in repr(t.get_coro()) for f in ("_flusher", "_syncer"))]
+                   and not any(f in repr(t.get_coro()) for f in ("_flusher", "_syncer", "_waker"))]
         if not pending:
             return
         run(asyncio.wait(pending, timeout=2))

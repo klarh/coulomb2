@@ -1888,8 +1888,8 @@ outside this project.
 
 ## C.L — Live infrastructure: layers, roles and deployment (partly implemented)
 
-**Status:** C.L.0 and C.L.2 are implemented; the push service, the relay, the content host and
-the query layer are planned (C.L.3). Replaces §10's Stage 1 and Stage 2 note. The live services
+**Status:** C.L.0, C.L.2 and the push service (layer 1) are implemented; the relay, the content
+host and the query layer are planned (C.L.3). Replaces §10's Stage 1 and Stage 2 note. The live services
 of C.B.9 are one layer of it.
 
 **The rule is C.B's, for every layer.** Static hosting alone is a complete deployment. Every
@@ -1941,7 +1941,29 @@ group when we list a sequencer, else a static-tier one; `all_groups`, `group_add
 | **3. Fast transfer** | data before the static host has it | inbox (one-to-one, done); sequencer relay (groups); content host | bounded (relay); everything (host) |
 | **4. Query** | answers across identities | aggregators: replies from strangers, search, public rooms | everything it indexes (derived) |
 
-**Wake-ups (layer 1).**
+**Wake-ups (layer 1).** **Implemented** (`services.Push`, `Messenger.set_push`, `watch`,
+`wake_pending`, `wait`; the app's waker; tests in `tests/test_push.py`). As built:
+- **Channels:** a mailbox the device long-polls (`wait`, up to 30 s), and a webhook (an empty
+  POST, for servers). Web Push, APNs and FCM plug in as more channel kinds (`Push.dispatch`);
+  they need platform credentials and aren't built yet.
+- **Merging:** a mailbox flag is set again at no cost, so every wake-up counts (merging could drop
+  one that came just after the device took the last). Channels that cost something per delivery
+  merge wake-ups closer together than 2 s.
+- **Who wakes whom:**
+  - **Contacts:** our wake token rides along in our messages (`_wake`, once per conversation,
+    again when it changes; stripped before the history keeps them), and in group messages.
+    Whoever publishes a message to us wakes us once it's published (`wake_pending`, after a
+    successful publish: earlier, we'd sync before it's there).
+  - **Our inbox** wakes our devices at each delivery.
+  - **A group's sequencer** wakes members at each entry.
+  - Registrations (`watch`) last 30 days and are renewed daily by `Messenger.sync`.
+- **The app** long-polls on a thread of its own, syncs at each wake-up, and polls only every
+  2 minutes while the push service answers. The browser build keeps polling: a blocking wait
+  in its worker would hold up everything else.
+- **Gap:** a member of an MLS group who never sent a message hasn't given others its token, so
+  their messages wake it only through polling (commits do wake it). The relay (layer 3) closes this.
+
+The design, as planned:
 - **A wake-up carries no authority** (as hints today): it only decides *when* a device runs an
   ordinary verified sync. A forged one costs a sync.
 - **Readers register; publishers don't push.** Follows are private (C.B.6), so a publisher can't
@@ -2016,7 +2038,7 @@ service's own key. On top of that:
 | You want | You run | You may borrow (never required) |
 |---|---|---|
 | Just a site | a static host (GitHub Pages) | nothing: messages, groups and polling work on it alone (C.L.0) |
-| Phone notifications, no storage | + a push service (serverless, stateless) | — |
+| Phone notifications, no storage | + a push service (`--roles push`: nothing lasting stored) | — |
 | Private, fast messaging | + inbox, prekeys, sequencer (one process with SQLite, or serverless with KV) | a witness or two |
 | Everything | content host, relay, every service, the query layer, on Postgres or the filesystem | — |
 
@@ -2032,7 +2054,8 @@ service's own key. On top of that:
 1. The state interface, many tenants, and `coulomb-serve` with roles. **Done** (C.L.2), with the
    requirements of C.L.0: static-tier groups in the app and the app's polling loop.
 2. The push service, wake tokens, the app's sync loop, and wake calls from the inbox and the
-   sequencer. Also the 10-minute retry of C.B.9.
+   sequencer. **Done**, except the 10-minute retry of C.B.9 (an unreachable inbox still falls back
+   to publishing at once).
 3. The sequencer relay.
 4. The content host.
 5. The query layer, designed together with public rooms.

@@ -1,12 +1,12 @@
 """One program for the live services, with chosen roles (design C.L.2).
 
-    python -m coulomb.serve --roles witness                          # keeps nothing
+    python -m coulomb.serve --roles push,witness                     # keeps nothing lasting
     python -m coulomb.serve --roles inbox,prekeys,sequencer \\
         --store sqlite:///srv/coulomb.db --open                       # one small server
     python -m coulomb.serve --roles all --store postgres://… --open   # several processes, one database
 
 Each role answers at its own path: POST /inbox, /prekeys, /sequencer,
-/witness. An identity lists, e.g., {"kind": "inbox", "url":
+/witness, /push. An identity lists, e.g., {"kind": "inbox", "url":
 "https://svc.example/inbox/", "key": …}. All roles sign with the server's one
 key. Inbox and prekeys serve many identities: with --open, any identity
 whose authority lists the service enrolls itself (its devices do it on
@@ -26,24 +26,35 @@ from pathlib import Path
 
 from .crypto import SigningKey
 from .kv import KV, open_kv
-from .services import MAX_REQUEST, Inbox, Prekeys, Sequencer, Service, Witness, now_ms
+from .services import (
+    MAX_REQUEST,
+    Inbox,
+    Prekeys,
+    Push,
+    Sequencer,
+    Service,
+    Witness,
+    now_ms,
+)
 
-ROLES = ("inbox", "prekeys", "sequencer", "witness")
+ROLES = ("inbox", "prekeys", "sequencer", "witness", "push")
 
 
 def make_roles(key: SigningKey, kv: KV, fetcher, roles=ROLES, tenants=(), open: bool = False,
-               clock=now_ms) -> dict[str, Service]:
+               clock=now_ms, net=None) -> dict[str, Service]:
     """{path: service} for the chosen roles, sharing one store and key."""
     out: dict[str, Service] = {}
     for r in roles:
         if r == "inbox":
-            out["/inbox"] = Inbox(key, fetcher, kv, clock, tenants=tenants, open=open)
+            out["/inbox"] = Inbox(key, fetcher, kv, clock, tenants=tenants, open=open, net=net)
         elif r == "prekeys":
-            out["/prekeys"] = Prekeys(key, fetcher, kv, clock, tenants=tenants, open=open)
+            out["/prekeys"] = Prekeys(key, fetcher, kv, clock, tenants=tenants, open=open, net=net)
         elif r == "sequencer":
-            out["/sequencer"] = Sequencer(key, kv, clock)
+            out["/sequencer"] = Sequencer(key, kv, clock, net)
         elif r == "witness":
             out["/witness"] = Witness(key, fetcher, kv, clock)
+        elif r == "push":
+            out["/push"] = Push(key, kv, clock, net)
         else:
             raise ValueError(f"unknown role {r!r} (roles: {', '.join(ROLES)})")
     return out

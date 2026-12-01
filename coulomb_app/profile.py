@@ -564,6 +564,11 @@ class Profile:
         home_ok = True
         if self._pending(home) != 0:
             home_ok = self._attempt(home, offline, lambda: self._round(home))
+            if home_ok:  # what we wrote is out: wake the people it's for
+                try:
+                    self.repo.dm.wake_pending()
+                except Exception:  # noqa: BLE001 -- a wake-up is only a hint; they'll poll
+                    pass
         for d in self.destinations():
             if d["home"] or self._pending(d) == 0:
                 continue
@@ -718,11 +723,29 @@ class Profile:
         return self.settings["witnesses"]
 
     def services(self) -> dict:
-        """The identity's live services (C.B.9) and this reader's witnesses."""
+        """The identity's live services (C.B.9), this reader's witnesses, and
+        this device's push service (C.L: never needed; it wakes the device
+        instead of it polling)."""
+        p = self.repo.dm.push_info()
         return {"services": [{"kind": s["kind"], "url": s["url"], "key": b32(s["key"])}
                              for s in self.repo.authority.services],
                 "witnesses": self.settings.get("witnesses") or {"list": [], "k": 1},
+                "push": {"url": p["url"], "key": b32(p["key"])} if p else None,
                 "admin": self.repo.is_admin}
+
+    def set_push(self, url: str | None = None, key: str | None = None) -> dict:
+        """This device's push service (anyone's: it learns only when this
+        device is woken), or none: then the app polls."""
+        if url and key:
+            self.repo.dm.set_push({"url": url.strip(), "key": unb32(key.strip())})
+            self.repo.dm.wake_ref()  # register now, so a wrong address shows at once
+        else:
+            self.repo.dm.set_push(None)
+        return self.services()
+
+    def push_info(self) -> dict | None:
+        """{"url", "key" (bytes), "mailbox"} for the app's waiter, or None."""
+        return self.repo.dm.push_info()
 
     def set_services(self, services: list[dict]):
         """(Admin.) Replace the identity's service list: [{"kind": "inbox" or

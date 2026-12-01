@@ -35,8 +35,10 @@ import time
 from collections.abc import Callable
 from typing import ClassVar
 
+from . import chacha
 from .codec import decode, encode
 from .crypto import CryptoError, SigningKey, verify_struct
+from .hpke import hkdf
 from .identity import EVERY_LOCATION, VerifiedAuthority, verify_identity
 from .kv import KV, MemoryKV
 from .store import Store
@@ -55,6 +57,10 @@ SEQ_ENTRIES_MAX = 1000  # per group: older entries are dropped (a member that fa
 SEQ_ENTRY_MAX = 512 * 1024
 SEQ_FETCH_MAX = 100
 TENANTS_MAX = 10_000  # identities one inbox or prekey service takes by default
+WATCH_TTL_MS = 30 * 86400 * 1000  # a registered wake token lasts this long unless renewed
+WATCHERS_MAX = 64  # wake tokens per inbox device or sequencer group
+WAKE_EVERY_MS = 2000  # wake-ups to one token closer together than this are merged
+WAIT_MAX_MS = 30_000  # longest long-poll
 
 
 class ServiceError(Exception):
@@ -146,9 +152,32 @@ class Service:
     kind = ""
     ops: ClassVar[dict[str, str]] = {}  # op -> method name
 
-    def __init__(self, key: SigningKey, kv: KV | None = None, clock: Callable[[], int] = now_ms):
+    def __init__(self, key: SigningKey, kv: KV | None = None, clock: Callable[[], int] = now_ms, net=None):
         self.key, self.clock = key, clock
         self.kv = kv if kv is not None else MemoryKV(clock)
+        self.net = net  # for calling other services (wake-ups); HTTP by default
+
+    def _wake_all(self, ns: str, prefix: str):
+        """Wake every device registered under `prefix` (best effort: a wake-up
+        only makes a device sync sooner)."""
+        net = self.net or HttpNet(timeout=3)
+        for _, w in self.kv.scanc(ns, prefix):
+            try:
+                call(net, {"url": w["url"], "key": w["key"]}, "wake", {"token": w["token"]})
+            except (ServiceError, FetchError, OSError, ValueError, KeyError, TypeError):
+                pass
+
+    def _watch(self, ns: str, prefix: str, wake) -> bool:
+        """Register a wake token ({"url", "key", "token"} of a push service)."""
+        if not (isinstance(wake, dict) and set(wake) == {"url", "key", "token"} and isinstance(wake["url"], str)
+                and len(wake["url"]) < 400 and isinstance(wake["key"], bytes) and isinstance(wake["token"], bytes)
+                and len(wake["token"]) < 512):
+            raise ServiceError("bad wake token")
+        key = prefix + _h(wake["token"]).hex()
+        if self.kv.get(ns, key) is None and self.kv.count(ns, prefix) >= WATCHERS_MAX:
+            raise ServiceError("too many wake tokens")
+        self.kv.putc(ns, key, wake, WATCH_TTL_MS)
+        return True
 
     @property
     def public(self) -> dict:
@@ -188,8 +217,8 @@ class IdentityService(Service):
     kept monotonic (the highest version seen is stored)."""
 
     def __init__(self, key: SigningKey, fetcher, kv: KV | None = None, clock: Callable[[], int] = now_ms,
-                 tenants=(), open: bool = False, max_tenants: int = TENANTS_MAX):
-        super().__init__(key, kv, clock)
+                 tenants=(), open: bool = False, max_tenants: int = TENANTS_MAX, net=None):
+        super().__init__(key, kv, clock, net)
         self.fetcher, self.open, self.max_tenants = fetcher, open, max_tenants
         self._auth: dict[bytes, tuple[VerifiedAuthority, Store]] = {}
         for iid, locs in tenants:
@@ -284,7 +313,13 @@ class Inbox(IdentityService):
 
     kind = "inbox"
     ops: ClassVar[dict[str, str]] = {"submit": "submit", "fetch": "fetch", "ack": "ack", "unsend": "unsend",
-                                     "add_token": "add_token", "revoke_token": "revoke_token", "enroll": "enroll"}
+                                     "add_token": "add_token", "revoke_token": "revoke_token", "enroll": "enroll",
+                                     "watch": "watch"}
+
+    def watch(self, req):
+        """A device registers its wake token: woken at each new item."""
+        iid, wid = self.device_of(req)
+        return self._watch(self.ns(iid), f"w/{wid.hex()}/", req["args"].get("wake"))
 
     def items(self, iid: bytes) -> dict[str, dict]:
         """{id hex: item} waiting for `iid`'s devices (for operators and tests)."""
@@ -314,6 +349,7 @@ class Inbox(IdentityService):
         item_id, secret = _h(data), os.urandom(16)
         self.kv.putc(ns, "i/" + item_id.hex(), {"id": item_id, "data": data, "at": now, "request": not trusted,
                                                 "acked": [], "unsend": _h(secret)}, INBOX_TTL_MS)
+        self._wake_all(ns, "w/")
         return {"id": item_id, "unsend": secret}
 
     def fetch(self, req):
@@ -439,6 +475,88 @@ class Witness(Service):
         return observation(auth, loc, self.clock())
 
 
+class Push(Service):
+    """Wake-ups (design C.L.1, layer 1). It stores nothing about anyone:
+
+      * `register(channel)` returns a wake token, the channel sealed under a
+        key only this service has. Channels: {"kind": "mailbox", "id": 16
+        random bytes} (the device long-polls `wait`), {"kind": "webhook",
+        "url"} (a server gets an empty POST). Platform push (Web Push, APNs,
+        FCM) plugs in as more channel kinds (`dispatch`).
+      * `wake(token)` opens the token and pokes the channel; for channels
+        that cost something per delivery, wake-ups closer together than
+        WAKE_EVERY_MS are merged (a mailbox just stays flagged).
+      * `wait(id, timeout)` returns True once the mailbox was woken.
+
+    A wake-up carries no content and no authority: a device that gets one
+    runs an ordinary verified sync. Whoever holds a token can wake that
+    device (that's the point), and learns nothing else from it. Mailbox
+    flags and the merge window are the only state, short-lived, in the
+    store (so several processes can share them)."""
+
+    kind = "push"
+    ops: ClassVar[dict[str, str]] = {"register": "register", "wake": "wake", "wait": "wait"}
+    NS = "push"
+
+    def __init__(self, key: SigningKey, kv: KV | None = None, clock: Callable[[], int] = now_ms, net=None,
+                 sleep: Callable[[float], None] = time.sleep):
+        super().__init__(key, kv, clock, net)
+        self.sleep = sleep
+        self._k = hkdf(key.seed, b"coulomb-push-token/v1")
+        self.dispatch: dict[str, Callable[[dict], None]] = {"mailbox": self._mailbox, "webhook": self._webhook}
+
+    def register(self, req):
+        ch = req["args"].get("channel")
+        ok = isinstance(ch, dict) and ch.get("kind") in self.dispatch and (
+            (ch["kind"] == "mailbox" and set(ch) == {"kind", "id"} and isinstance(ch["id"], bytes)
+             and len(ch["id"]) == 16)
+            or (ch["kind"] == "webhook" and set(ch) == {"kind", "url"} and isinstance(ch["url"], str)
+                and ch["url"].startswith("https://") and len(ch["url"]) < 400)
+            or ch["kind"] not in ("mailbox", "webhook"))
+        if not ok or len(encode(ch)) > 400:
+            raise ServiceError("bad channel")
+        nonce = os.urandom(12)
+        return nonce + chacha.seal(self._k, nonce, encode(ch), b"coulomb-push-token")
+
+    def wake(self, req):
+        tok = req["args"].get("token")
+        if not isinstance(tok, bytes) or len(tok) < 13:
+            raise ServiceError("bad token")
+        try:
+            ch = decode(chacha.open(self._k, tok[:12], tok[12:], b"coulomb-push-token"))
+        except (CryptoError, ValueError):
+            raise ServiceError("not a token of this service") from None
+        # A mailbox flag is set again at no cost, so every wake-up counts (merging
+        # could drop one that came just after the device took the last). Other
+        # channels cost something per delivery: those within WAKE_EVERY_MS merge.
+        if ch["kind"] != "mailbox" and not self.kv.add(self.NS, "r/" + _h(tok).hex(), b"", WAKE_EVERY_MS):
+            return False
+        self.dispatch[ch["kind"]](ch)
+        return True
+
+    def _mailbox(self, ch: dict):
+        self.kv.put(self.NS, "m/" + ch["id"].hex(), b"", 2 * WAIT_MAX_MS)
+
+    def _webhook(self, ch: dict):
+        try:
+            http_request("POST", ch["url"], {"Content-Type": "application/cbor"}, encode({"t": "coulomb.wake"}), 3)
+        except (FetchError, OSError):
+            pass
+
+    def wait(self, req):
+        a = req["args"]
+        mid, timeout = a.get("id"), a.get("timeout", 0)
+        if not (isinstance(mid, bytes) and len(mid) == 16 and isinstance(timeout, int)):
+            raise ServiceError("bad request")
+        end = self.clock() + max(0, min(timeout, WAIT_MAX_MS))
+        while True:
+            if self.kv.delete(self.NS, "m/" + mid.hex()):
+                return True
+            if self.clock() >= end:
+                return False
+            self.sleep(0.25)
+
+
 class Sequencer(Service):
     """One agreed order of each group's handshake messages. `post` is a
     compare-and-swap on the group's head: a commit made from an older
@@ -448,8 +566,14 @@ class Sequencer(Service):
     can't both win even across processes."""
 
     kind = "sequencer"
-    ops: ClassVar[dict[str, str]] = {"create": "create", "post": "post", "fetch": "fetch"}
+    ops: ClassVar[dict[str, str]] = {"create": "create", "post": "post", "fetch": "fetch", "watch": "watch"}
     NS = "sequencer"
+
+    def watch(self, req):
+        """A member device registers its wake token (signed with any key the
+        group had, like a fetch): woken at each new entry."""
+        self._group(req, any_key=True)
+        return self._watch(self.NS, f"w/{req['args']['group'].hex()}/", req["args"].get("wake"))
 
     def entries(self, gid: bytes) -> list[tuple[str, dict]]:
         return self.kv.scanc(self.NS, f"e/{gid.hex()}/")
@@ -502,6 +626,7 @@ class Sequencer(Service):
             g["base"] += 1
             self.kv.delete(self.NS, f"e/{gx}/{g['base']:012d}")
         self.kv.putc(self.NS, "g/" + gx, g)
+        self._wake_all(self.NS, f"w/{gx}/")
         return {"seq": head + 1}
 
     def fetch(self, req):

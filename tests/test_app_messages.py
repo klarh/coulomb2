@@ -112,6 +112,16 @@ def test_inbox_service_and_witnesses_from_the_app(tmp_path):
     bob.sync(b)
     assert alice.delivery(a, bob_id) == {"mode": "live", "inbox": True}
 
+    # a push service for this device (anyone's; optional): it registers at once
+    from coulomb.services import Push
+
+    push = Push(SigningKey.generate())
+    net.services["https://push.example/push/"] = push
+    assert alice.services(a)["push"] is None
+    sv = alice.set_push(a, "https://push.example/push/", b32(push.key.public))
+    assert sv["push"]["url"] == "https://push.example/push/" and alice.push_info(a)["mailbox"]
+    assert alice.set_push(a)["push"] is None
+
     alice.send_message(a, bob_id, "by inbox")
     assert inbox.items(parse_identity(bob_id))
     bob.sync(b)
