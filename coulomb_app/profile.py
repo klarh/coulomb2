@@ -627,6 +627,13 @@ class Profile:
     def delete(self, eid: str):
         self.app.delete(parse_object(eid))
 
+    def edit_post(self, eid: str, text: str):
+        self.app.edit_post(parse_object(eid), text)
+
+    def react(self, eid: str, key: str, on: bool = True):
+        """React to a post with an emoji (public, like a like)."""
+        self.app.react(parse_object(eid), key, bool(on))
+
     def about(self) -> dict:
         """This identity's profile (name, bio, avatar)."""
         return self.app._profile_view()
@@ -775,21 +782,54 @@ class Profile:
         return self.app.settings()
 
     def conversations(self) -> list[dict]:
-        """[{"identity", "name", "at", "last"}], newest first."""
+        """[{"identity", "name", "at", "last", "unread"}], newest first."""
         return [{"identity": identity_text(c["peer"]), "name": c["name"], "at": c["at"], "last": c["last"],
-                 "request": c["request"]} for c in self.app.conversations()]
+                 "unread": c["unread"], "request": c["request"]} for c in self.app.conversations()]
+
+    @staticmethod
+    def _msg(m: dict) -> dict:
+        """A message for the UI: ids as text."""
+        out = {**m, "id": m["id"].hex()}
+        if m.get("ref") is not None:
+            out["ref"] = m["ref"].hex()
+        if isinstance(m.get("from"), bytes):
+            out["from"] = identity_text(m["from"])
+        if m.get("reply"):
+            out["reply"] = {**m["reply"], "ref": m["reply"]["ref"].hex() if m["reply"].get("ref") else None}
+        return out
+
+    @staticmethod
+    def _conv(conv: str):
+        """A conversation: someone's identity (text), or a group id."""
+        conv = conv.strip()
+        return parse_identity(conv) if conv.startswith("c1i") else conv
 
     def conversation(self, identity: str) -> list[dict]:
-        """[{"id", "at", "mine", "text"} or {"id", "at", "notice"}], oldest first."""
+        """[{"id", "ref", "at", "mine", "text", "edited", "deleted", "reactions":
+        {emoji: {"n", "mine", "names"}}, "reply": {"ref", "name", "text"}} or
+        {"id", "at", "notice"}], oldest first."""
         iid = parse_identity(identity.strip())
-        return [{**m, "id": m["id"].hex()} for m in self.app.conversation(iid)]
+        return [self._msg(m) for m in self.app.conversation(iid)]
+
+    def mark_read(self, conv: str):
+        self.app.mark_read(self._conv(conv))
+
+    def react_message(self, conv: str, ref: str, key: str, on: bool = True):
+        self.app.react_message(self._conv(conv), bytes.fromhex(ref), key, bool(on))
+
+    def edit_message(self, conv: str, ref: str, text: str):
+        self.app.edit_message(self._conv(conv), bytes.fromhex(ref), text)
+
+    def delete_message(self, conv: str, ref: str):
+        """Delete a message of yours for everyone (their devices drop it)."""
+        self.app.delete_message(self._conv(conv), bytes.fromhex(ref))
 
     def groups(self) -> dict:
         """{"groups": [{"id", "name", "members", "at", "last"}], "can_create"}:
         starting a group needs a sequencer among your services."""
         return {"can_create": self.app.can_create_groups(),
                 "groups": [{"id": g["id"], "name": g["name"], "members": len(g["members"]), "at": g["at"],
-                            "last": g["last"]} for g in self.app.groups()]}
+                            "last": g["last"], "unread": g["unread"]} for g in self.app.groups()]}
 
     def group(self, gid: str) -> dict:
         """{"id", "name", "code", "members": [{"identity", "name", "me"}],
@@ -800,10 +840,10 @@ class Profile:
                    for i in g["members"]]
         msgs = []
         for m in self.app.group_messages(gid):
-            m = {**m, "id": m["id"].hex()}
-            if "from" in m:
-                m["name"] = self.app.name(m["from"]) or ""
-                m["from"] = identity_text(m["from"])
+            name = self.app.name(m["from"]) or "" if "from" in m else None
+            m = self._msg(m)
+            if name is not None:
+                m["name"] = name
             msgs.append(m)
         return {"id": g["id"], "name": g["name"], "code": g["code"], "members": sorted(
             members, key=lambda x: (not x["me"], x["name"].lower() or x["identity"])), "messages": msgs}
@@ -812,8 +852,8 @@ class Profile:
         """An end-to-end encrypted group (MLS, C.B.9) with you and people you follow."""
         return {"id": self.app.create_group(name, [parse_identity(i.strip()) for i in identities])}
 
-    def send_group(self, gid: str, text: str):
-        self.app.send_group(gid, text)
+    def send_group(self, gid: str, text: str, reply: str | None = None):
+        self.app.send_group(gid, text, bytes.fromhex(reply) if reply else None)
 
     def group_add(self, gid: str, identity: str):
         self.app.group_add(gid, parse_identity(identity.strip()))
@@ -829,9 +869,10 @@ class Profile:
         auth = self.repo.dm.authority(iid)
         return {"mode": self.repo.dm.delivery(iid), "inbox": bool(auth and auth.service("inbox"))}
 
-    def send_message(self, identity: str, text: str):
-        """End-to-end encrypted to every device of theirs and yours (C.B.7)."""
-        self.app.send_message(parse_identity(identity.strip()), text)
+    def send_message(self, identity: str, text: str, reply: str | None = None):
+        """End-to-end encrypted to every device of theirs and yours (C.B.7).
+        `reply`: the ref of the message this answers."""
+        self.app.send_message(parse_identity(identity.strip()), text, bytes.fromhex(reply) if reply else None)
 
     def mute(self, identity: str, on: bool = True):
         """Hide an account from Home and notifications (private, in the box)."""

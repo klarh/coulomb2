@@ -56,7 +56,7 @@ def test_views_and_actions(tmp_path):
     kinds = [c["kind"] for c in home["cards"]]
     assert kinds == ["repost", "post", "post", "post"] and home["cards"][0]["target"]["id"] == first
     card = next(c for c in home["cards"] if c["id"] == first)
-    assert card["counts"] == {"reply": 1, "repost": 1, "like": 1} and card["liked"] and card["reposted"]
+    assert card["counts"] == {"reply": 1, "repost": 1, "like": 1, "react": {}} and card["liked"] and card["reposted"]
     assert card["tags"] == ["trip"] and card["mine"] and card["url"].startswith(LOC + "post/")
     assert [e["alt"] for e in card["embeds"]] == ["the sea", ""] and all(e["held"] for e in card["embeds"])
     q = next(c for c in home["cards"] if c["id"] == quote)
@@ -86,7 +86,7 @@ def test_views_and_actions(tmp_path):
     lap.repost(a, first, False)
     lap.delete(a, reply)
     card = next(c for c in lap.view(a, ["home"])["cards"] if c["id"] == first)
-    assert card["counts"] == {"reply": 0, "repost": 0, "like": 0} and not card["liked"]
+    assert card["counts"] == {"reply": 0, "repost": 0, "like": 0, "react": {}} and not card["liked"]
     assert lap.view(a, ["post", reply])["focus"]["state"] == "deleted"
     lap.flush()
     assert "post/" + reply + ".html" not in gh.files()

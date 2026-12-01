@@ -50,7 +50,8 @@ PROFILE_METHODS = {"whoami", "check_grant", "grant", "install_admin", "post", "f
                    "conversations", "conversation", "send_message", "set_message_backup",
                    "save_draft", "drafts", "delete_draft", "set_witnesses", "services", "set_services",
                    "set_delivery", "delivery", "box_backup", "set_box_backup", "restore_box",
-                   "groups", "group", "create_group", "send_group", "group_add", "group_remove", "leave_group"}
+                   "groups", "group", "create_group", "send_group", "group_add", "group_remove", "leave_group",
+                   "edit_post", "react", "mark_read", "react_message", "edit_message", "delete_message"}
 READ_ONLY = {"overview", "security", "whoami", "timeline", "status", "destinations", "following", "locations",
              "view", "blob", "about", "devices", "preferences", "conversations", "conversation", "drafts", "services", "delivery",
              "box_backup", "groups", "group"}

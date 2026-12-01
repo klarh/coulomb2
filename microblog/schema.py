@@ -7,6 +7,7 @@ me", ... with verified range reads, and selective sync can subscribe to them.
     post     {"text", ?"links", ?"embeds"}  rels: reply, root, quote, mention, tag
     repost   {"links": [["repost", post]]}
     like     {"links": [["like", post]]}
+    react    {"links": [["react", post]], "key": emoji}   one per account, post and emoji
     follow   {"links": [["follow", identity]], "locations": [url]}
     profile  {"name", ?"bio", ?"avatar": blob id}   one entity per identity, edited in place
 
@@ -25,6 +26,8 @@ NS = "coulomb.microblog"
 POST = f"{NS}.post@1"
 REPOST = f"{NS}.repost@1"
 LIKE = f"{NS}.like@1"
+REACT = f"{NS}.react@1"
+REACTION_MAX = 32  # characters in a reaction key (an emoji, possibly with modifiers)
 FOLLOW = "coulomb.follow@1"
 PROFILE = "coulomb.profile@1"
 
@@ -66,6 +69,12 @@ def repost(target: bytes) -> dict:
 
 def like(target: bytes) -> dict:
     return {"type": LIKE, "links": [["like", target]]}
+
+
+def react(target: bytes, key: str) -> dict:
+    if not isinstance(key, str) or not 0 < len(key.strip()) <= REACTION_MAX:
+        raise ValueError("a reaction is a short text (an emoji)")
+    return {"type": REACT, "links": [["react", target]], "key": key.strip()}
 
 
 def follow(identity: bytes, locations: list[str]) -> dict:

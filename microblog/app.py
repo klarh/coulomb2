@@ -22,7 +22,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
-from coulomb.dm import GROUP, MLS_MEMBERS, MLS_WELCOME, RESET
+from coulomb.dm import GROUP, MLS_MEMBERS, MLS_WELCOME, RESET, DMError
 from coulomb.ids import (
     ckey,
     entity_of_key,
@@ -41,15 +41,15 @@ from coulomb.sync import unfollow as core_unfollow
 from coulomb.transport import Fetcher, HttpFetcher
 
 from . import media, schema
-from .schema import FOLLOW, LIKE, POST, PROFILE, REPOST, first_oid, link_targets
+from .schema import FOLLOW, LIKE, POST, PROFILE, REACT, REPOST, first_oid, link_targets
 
 SETTINGS, MUTE, BOOKMARK = "microblog.settings@1", "microblog.mute@1", "microblog.bookmark@1"
 DRAFT = "microblog.draft@1"  # {"text", "reply_to"?, "quote"?} in the box
-MESSAGE = "microblog.message@1"  # a direct message's inner record: {"text"}
+MESSAGE = "microblog.message@1"  # a message's inner record: {"text", ?"reply": ref} (design C.V)
 from .views import make_engine, post_path
 
 DAY_MS = 86_400_000
-NOTIFY_RELS = ("reply", "quote", "mention", "like", "repost", "follow")
+NOTIFY_RELS = ("reply", "quote", "mention", "like", "repost", "react", "follow")
 MENTION_RE = re.compile(r"@(c1i[a-z2-7]{20,})")
 
 
@@ -130,6 +130,36 @@ class App:
                 pass
         embeds = [{"id": self.repo.put_blob(data), "mime": mime, "alt": alt} for data, mime, alt in cleaned]
         return self.repo.create(schema.post(text, reply_to, root, quote, mentions, embeds))
+
+    def edit_post(self, eid: bytes, text: str) -> bytes:
+        """Change a post's text, keeping what it replies to, quotes and shows
+        (tags and mentions follow the new text). Readers see "edited"."""
+        e = self.store.entity(eid)
+        if owner_of(eid) != self.me or e is None or not e.live or (e.record or {}).get("type") != POST:
+            raise ValueError("can only edit your own posts")
+        old = e.record
+        if not text.strip() and not old.get("embeds") and first_oid(old, "quote") is None:
+            raise ValueError("empty post")
+        mentions = []
+        for m in MENTION_RE.findall(text):
+            try:
+                mentions.append(parse_identity(m))
+            except ValueError:
+                pass
+        return self.repo.edit(eid, schema.post(text, first_oid(old, "reply"), first_oid(old, "root"),
+                                               first_oid(old, "quote"), mentions, old.get("embeds") or ()))
+
+    def react(self, target: bytes, key: str, on: bool = True) -> bytes | None:
+        """Add (or, with on=False, take back) a reaction to a post."""
+        rec = schema.react(target, key)
+        mine = [e for e in self._mine("links", links_prefix("react", target), REACT)
+                if (e.record or {}).get("key") == rec["key"]]
+        if on:
+            return mine[0].id if mine else self.repo.create(rec)
+        with self.repo.batch():
+            for e in mine:
+                self.repo.delete(e.id)
+        return None
 
     def _toggle(self, rel: str, type_: str, target: bytes, on: bool) -> bytes | None:
         existing = self._mine("links", links_prefix(rel, target), type_)
@@ -363,35 +393,90 @@ class App:
         and my groups. What it couldn't do is in `repo.dm.problems`."""
         return self.repo.dm.sync(self.following(), backup=self.settings()["message_backup"])
 
-    def send_message(self, iid: bytes, text: str) -> bytes:
+    @staticmethod
+    def _message(text: str, reply: bytes | None = None) -> dict:
         text = text.strip()
         if not text:
             raise ValueError("empty message")
+        return {"type": MESSAGE, "text": text[:4000]} | ({"reply": reply} if reply else {})
+
+    def send_message(self, iid: bytes, text: str, reply: bytes | None = None) -> bytes:
+        """Message someone (`reply`: the ref of a message in the conversation)."""
+        msg = self._message(text, reply)
         if iid not in self.following():
             raise ValueError("follow them first: that's how messages from them reach you")
-        return self.repo.dm.send(iid, {"type": MESSAGE, "text": text[:4000]})
+        if reply:
+            self.repo.dm._target(iid, reply)
+        return self.repo.dm.send(iid, msg)
+
+    def react_message(self, conv, ref: bytes, key: str, on: bool = True) -> bytes:
+        """React to a message (conv: a peer's identity or a group id)."""
+        try:
+            return self.repo.dm.react(conv, ref, key.strip(), on)
+        except DMError as e:
+            raise ValueError(str(e)) from None
+
+    def edit_message(self, conv, ref: bytes, text: str) -> bytes:
+        text = text.strip()
+        if not text:
+            raise ValueError("empty message (delete it instead)")
+        try:
+            return self.repo.dm.edit(conv, ref, {"text": text[:4000]})
+        except DMError as e:
+            raise ValueError(str(e)) from None
+
+    def delete_message(self, conv, ref: bytes) -> bytes:
+        try:
+            return self.repo.dm.retract(conv, ref)
+        except DMError as e:
+            raise ValueError(str(e)) from None
+
+    def mark_read(self, conv):
+        self.repo.dm.mark_read(conv)
+
+    def _shown(self, x: dict) -> dict:
+        """A message (folded by `Messenger.messages`) as the app shows it."""
+        def preview(y):
+            return "message deleted" if y.get("deleted") else str(y["inner"].get("text", ""))[:200]
+
+        out = {"id": x["id"], "ref": x.get("ref"), "mine": x["from"] == self.me, "at": x["at"], "from": x["from"],
+               "text": preview(x) if x.get("deleted") else str(x["inner"].get("text", "")),
+               "edited": x.get("edited"), "deleted": bool(x.get("deleted")),
+               "reactions": {k: {"n": len(v), "mine": self.me in v, "names": [self.name(i) or "someone" for i in v]}
+                             for k, v in x["reactions"].items()},
+               "reply": None}
+        r = x.get("reply_to")
+        if r is not None:
+            out["reply"] = {"ref": r.get("ref"), "name": "You" if r["from"] == self.me else self.name(r["from"]),
+                            "text": preview(r)}
+        elif isinstance(x["inner"].get("reply"), bytes):
+            out["reply"] = {"ref": x["inner"]["reply"], "name": "", "text": "a message not on this device"}
+        return out
+
+    def _last(self, items: list[dict]) -> str:
+        msgs = [x for x in items if x["inner"]["type"] == MESSAGE]
+        return ("message deleted" if msgs[-1].get("deleted") else msgs[-1]["inner"].get("text", "")) if msgs else ""
 
     def conversations(self) -> list[dict]:
-        """[{"peer", "name", "at", "last"}], newest first (1:1 conversations)."""
+        """[{"peer", "name", "at", "last", "unread"}], newest first (1:1 conversations)."""
         out = []
         for conv, at in self.repo.dm.conversations():
             if not isinstance(conv, bytes):
                 continue
-            items = [x for x in self.repo.dm.conversation(conv) if x["inner"]["type"] == MESSAGE]
-            out.append({"peer": conv, "name": self.name(conv) or "", "at": at,
-                        "last": items[-1]["inner"].get("text", "") if items else "",
+            items = self.repo.dm.messages(conv)
+            out.append({"peer": conv, "name": self.name(conv) or "", "at": at, "last": self._last(items),
+                        "unread": self.repo.dm.unread(conv),
                         "request": any(x.get("request") for x in items) and conv not in self.following()})
         return out
 
     def conversation(self, iid: bytes) -> list[dict]:
-        """[{"id", "mine", "at", "text"} or {"notice"}], oldest first."""
+        """[{"id", "ref", "mine", "at", "text", "edited", "deleted", "reactions",
+        "reply", "via", "request"} or {"notice"}], oldest first."""
         out = []
-        for x in self.repo.dm.conversation(iid):
+        for x in self.repo.dm.messages(iid):
             t = x["inner"]["type"]
             if t == MESSAGE:
-                out.append({"id": x["id"], "mine": x["from"] == self.me, "at": x["at"],
-                            "text": str(x["inner"].get("text", "")), "via": x.get("via", "published"),
-                            "request": bool(x.get("request"))})
+                out.append({**self._shown(x), "via": x.get("via", "published"), "request": bool(x.get("request"))})
             elif t == RESET:
                 who = "you" if x["from"] == self.me else (self.name(iid) or "they")
                 out.append({"id": x["id"], "at": x["at"], "notice": f"a device of {who} started a new session; "
@@ -410,13 +495,12 @@ class App:
         return self.repo.authority.service("sequencer") is not None
 
     def groups(self) -> list[dict]:
-        """[{"id", "name", "members": [iid], "at", "last", "code"}], newest first."""
+        """[{"id", "name", "members": [iid], "at", "last", "unread", "code"}], newest first."""
         out = []
         for g in self.repo.dm.mls_groups():
-            items = self.repo.dm.conversation(g["id"])
-            msgs = [x for x in items if x["inner"]["type"] == MESSAGE]
-            out.append({**g, "at": max((x["at"] for x in items), default=0),
-                        "last": msgs[-1]["inner"].get("text", "") if msgs else ""})
+            items = self.repo.dm.messages(g["id"])
+            out.append({**g, "at": max((x["at"] for x in items), default=0), "last": self._last(items),
+                        "unread": self.repo.dm.unread(g["id"])})
         return sorted(out, key=lambda g: -g["at"])
 
     def group(self, gid: str) -> dict:
@@ -434,12 +518,12 @@ class App:
             raise ValueError("starting a group needs a sequencer: add one under Devices, Live services")
         return self.repo.dm.create_mls_group(iids, name.strip()[:80])
 
-    def send_group(self, gid: str, text: str) -> bytes:
-        text = text.strip()
-        if not text:
-            raise ValueError("empty message")
+    def send_group(self, gid: str, text: str, reply: bytes | None = None) -> bytes:
+        msg = self._message(text, reply)
         self.group(gid)
-        return self.repo.dm.send_mls(gid, {"type": MESSAGE, "text": text[:4000]})
+        if reply:
+            self.repo.dm._target(gid, reply)
+        return self.repo.dm.send_mls(gid, msg)
 
     def group_add(self, gid: str, iid: bytes):
         self.group(gid)
@@ -454,13 +538,13 @@ class App:
         self.repo.dm.mls_leave(gid)
 
     def group_messages(self, gid: str) -> list[dict]:
-        """[{"id", "mine", "at", "text", "from"} or {"id", "at", "notice"}], oldest first."""
+        """[{"id", "ref", "mine", "at", "text", "from", "edited", "deleted",
+        "reactions", "reply"} or {"id", "at", "notice"}], oldest first."""
         out = []
-        for x in self.repo.dm.conversation(gid):
+        for x in self.repo.dm.messages(gid):
             t = x["inner"]["type"]
             if t == MESSAGE:
-                out.append({"id": x["id"], "mine": x["from"] == self.me, "at": x["at"], "from": x["from"],
-                            "text": str(x["inner"].get("text", ""))})
+                out.append(self._shown(x))
             elif t == MLS_MEMBERS:
                 out.append({"id": x["id"], "at": x["at"], "notice": self._members_notice(x["inner"])})
         return out
@@ -616,6 +700,8 @@ class App:
         if not nested:
             out["counts"] = eng.get("microblog.counts@1", eid)
             out["liked"] = bool(self._mine("links", links_prefix("like", eid), LIKE))
+            out["my_reactions"] = sorted({(e.record or {}).get("key") for e in
+                                          self._mine("links", links_prefix("react", eid), REACT)} - {None})
             out["reposted"] = bool(self._mine("links", links_prefix("repost", eid), REPOST))
             out["bookmarked"] = eid in self.bookmarks()
         return out

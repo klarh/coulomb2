@@ -48,7 +48,7 @@ from coulomb.index import links_prefix, time_prefix
 from coulomb.pages import mark_level, page_name
 from coulomb.store import Store
 
-from .schema import FOLLOW, POST, PROFILE, REPOST, first_oid, link_targets
+from .schema import FOLLOW, POST, PROFILE, REACTION_MAX, REPOST, first_oid, link_targets
 from .text import esc, identicon, render_text
 
 PAGE_TARGET = 16  # power of two: pages are runs between keys with mark_level >= log2(target)
@@ -233,13 +233,21 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
                 "reply_name": ctx.get("microblog.profile@1", owner_of(parent))["name"] if parent else None,
                 "quote": first_oid(e.record, "quote")}
 
-    @eng.rule("microblog.counts@1")
+    @eng.rule("microblog.counts@1", revision=1)
     def counts(ctx: Ctx, eid: bytes):
-        """{"reply", "repost", "like"}: replies count entities; reposts and
-        likes count distinct accounts."""
-        return {r: len({entity_of_key(k) if r == "reply" else owner_of(entity_of_key(k))
-                        for k, _ in ctx.range("links", *prefix_range(links_prefix(r, eid)))})
-                for r in ("reply", "repost", "like")}
+        """{"reply", "repost", "like", "react": {emoji: n}}: replies count
+        entities; reposts, likes and each reaction count distinct accounts."""
+        out = {r: len({entity_of_key(k) if r == "reply" else owner_of(entity_of_key(k))
+                       for k, _ in ctx.range("links", *prefix_range(links_prefix(r, eid)))})
+               for r in ("reply", "repost", "like")}
+        who: dict[str, set] = {}
+        for k, _ in ctx.range("links", *prefix_range(links_prefix("react", eid))):
+            e = ctx.entity(entity_of_key(k))
+            key = (e.record or {}).get("key") if e and e.live else None
+            if isinstance(key, str) and 0 < len(key) <= REACTION_MAX:
+                who.setdefault(key, set()).add(e.owner)
+        out["react"] = {k: len(v) for k, v in sorted(who.items(), key=lambda kv: (-len(kv[1]), kv[0]))}
+        return out
 
     @eng.rule("microblog.card@1")
     def card(ctx: Ctx, key):
@@ -272,6 +280,7 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
             n = ctx.get("microblog.counts@1", eid)
             spans = "".join(f"<span>{_count(n[r], word)}</span>"
                             for r, word in (("reply", "repl"), ("repost", "repost"), ("like", "like")))
+            spans += "".join(f"<span>{esc(k)} {v}</span>" for k, v in n.get("react", {}).items())
             parts.append(f"<div class=counts>{spans}</div>")
         return f'<article class=card>{avatar_html(ctx, d["owner"], depth)}<div class=body>{"".join(parts)}</div></article>'
 
@@ -681,7 +690,7 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
                 if rel == "tag" and own and isinstance(el[1], str):
                     list_change(["tag", el[1]], links_prefix("tag", el[1]), k[len(links_prefix("tag", el[1])):])
                     add_file("tags.html", "microblog.tags-page@1", None)
-                elif rel in ("reply", "like", "repost", "quote") and len(el) >= 6 \
+                elif rel in ("reply", "like", "repost", "quote", "react") and len(el) >= 6 \
                         and isinstance(el[1], bytes) and isinstance(el[2], bytes):
                     card_locations(el[1] + el[2])
                 elif rel == "follow" and own and isinstance(el[1], bytes):
@@ -714,4 +723,5 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
         cards = "".join(ctx.get("microblog.card@1", [eid, 0, False]) for eid in ctx.get("microblog.home@1", n))
         return page(ctx, "Home", f"<div class=page><h2>Home</h2>{cards}</div>", 0)
 
+    eng.upgrade("microblog.counts@1")  # (counts gained reactions: older memos recompute once)
     return eng

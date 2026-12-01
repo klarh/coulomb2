@@ -90,8 +90,16 @@ def test_app_flow(tmp_path, monkeypatch):
     canned = {"group": {"id": "ab" * 16, "name": "Book club", "code": "0123456789",
                         "members": [{"identity": "c1ime", "name": "Me", "me": True}, bob],
                         "messages": [{"id": "01", "at": 1, "notice": "You joined, with Bob"},
-                                     {"id": "02", "at": 2, "mine": False, "text": "page 40?", "from": "c1ibob",
-                                      "name": "Bob"}]},
+                                     {"id": "02", "ref": "aa" * 32, "at": 2, "mine": False, "text": "page 40?",
+                                      "from": "c1ibob", "name": "Bob", "edited": None, "deleted": False,
+                                      "reactions": {"👍": {"n": 1, "mine": True, "names": ["Me"]}}, "reply": None},
+                                     {"id": "03", "ref": "bb" * 32, "at": 3, "mine": True, "text": "yes",
+                                      "from": "c1ime", "name": "Me", "edited": 4, "deleted": False, "reactions": {},
+                                      "reply": {"ref": "aa" * 32, "name": "Bob", "text": "page 40?"}},
+                                     {"id": "04", "ref": "cc" * 32, "at": 5, "mine": False, "text": "message deleted",
+                                      "from": "c1ibob", "name": "Bob", "edited": None, "deleted": True,
+                                      "reactions": {}, "reply": None}]},
+              "mark_read": None,
               "following": [bob, {"identity": "c1icarol", "name": "Carol"}]}
 
     async def fake_run(label, method, *args):
@@ -101,6 +109,16 @@ def test_app_flow(tmp_path, monkeypatch):
     app.open_group("ab" * 16)
     run(app._group_loaded())
     assert "Book club" in texts(app.grp_title) and "page 40?" in texts(app.grp_list)
+    shown = texts(app.grp_list)
+    assert "↪ Bob: page 40?" in shown and "Message deleted" in shown
+    assert "👍 1 ✓" in [getattr(w, "text", None) for w in widgets(app.grp_list) if isinstance(w, toga.Button)]
+    assert any(t.endswith("· edited") for t in shown)
+    reply_btn = next(w for w in widgets(app.grp_list) if getattr(w, "text", None) == "Reply")
+    reply_btn.on_press()
+    assert any(t.startswith("Replying to Bob") for t in texts(app.msg_ctx["banner"]))
+    edit_btn = next(w for w in widgets(app.grp_list) if getattr(w, "text", None) == "Edit")
+    edit_btn.on_press()
+    assert app.grp_in.value == "yes" and "Editing your message" in texts(app.msg_ctx["banner"])
     assert "You joined, with Bob · " in "".join(texts(app.grp_list))
     assert "Bob" in texts(app.grp_members) and any(t.startswith("Group code: 0123456789") for t in
                                                    texts(app.grp_members))

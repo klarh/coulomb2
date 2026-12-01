@@ -52,6 +52,31 @@ def test_two_people_message_each_other(tmp_path):
         assert b"just us" not in blob and b"hi Alice" not in blob
     assert alice.set_message_backup(a, True)["message_backup"]
 
+    # replies, reactions, edits, deletions (C.V), and unread counts
+    bob_id, alice_id = bob.whoami(b)["identity"], alice.whoami(a)["identity"]
+    ref = conv[1]["ref"]
+    assert alice.conversations(a)[0]["unread"] == 1
+    alice.mark_read(a, bob_id)
+    assert alice.conversations(a)[0]["unread"] == 0
+    alice.react_message(a, bob_id, ref, "👍")
+    alice.send_message(a, bob_id, "replying", ref)
+    alice.flush()
+    bob.sync(b)
+    bc = bob.conversation(b, alice_id)
+    assert bc[1]["reactions"] == {"👍": {"n": 1, "mine": False, "names": ["Alice"]}}
+    assert bc[2]["reply"] == {"ref": ref, "name": "You", "text": "hi Alice"}
+    bob.edit_message(b, alice_id, ref, "hi Alice!")
+    bob.flush()
+    alice.sync(a)
+    m = alice.conversation(a, bob_id)[1]
+    assert m["text"] == "hi Alice!" and m["edited"] and m["reactions"]["👍"]["mine"]
+    bob.delete_message(b, alice_id, ref)
+    bob.flush()
+    alice.sync(a)
+    m = alice.conversation(a, bob_id)[1]
+    assert m["deleted"] and m["text"] == "message deleted"
+    assert alice.conversation(a, bob_id)[2]["reply"]["text"] == "message deleted"
+
 
 def test_inbox_service_and_witnesses_from_the_app(tmp_path):
     from coulomb.crypto import SigningKey

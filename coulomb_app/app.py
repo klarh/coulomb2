@@ -46,6 +46,7 @@ from .theme import (
 
 WEB = sys.platform == "emscripten"
 FAILED = object()  # run()'s result when the call raised (the message is in the status line)
+REACTIONS = ("👍", "❤️", "😂", "😮", "😢", "🎉")
 BACKOFF = (5, 300)  # seconds: first retry, longest wait
 
 VIEWS = (("home", "Home"), ("site", "Site"), ("people", "People"), ("messages", "Messages"), ("devices", "Devices"),
@@ -624,13 +625,47 @@ class CoulombApp(toga.App):
                    self._toggle("repost", c["id"], not c.get("reposted")), "quiet"),
             button(("Liked " if c.get("liked") else "Like ") + str(n.get("like") or ""),
                    self._toggle("like", c["id"], not c.get("liked")), "quiet"),
+            button("React", lambda w: self._pick_reaction(acts, lambda k: self._post_react(c["id"], k, True),
+                                                          self.refresh_page), "quiet"),
             button("Quote", lambda w: self.quote_post(c), "quiet"),
             button("Bookmarked" if c.get("bookmarked") else "Bookmark",
                    self._toggle("bookmark", c["id"], not c.get("bookmarked"), publish=False), "quiet"),
         )
         if c["mine"]:
-            acts.add(spacer(), button("Delete", lambda w: self._delete_confirm(acts, c), "quiet"))
-        return acts
+            acts.add(spacer(), button("Edit", lambda w: self._edit_post(acts, c), "quiet"),
+                     button("Delete", lambda w: self._delete_confirm(acts, c), "quiet"))
+        mine = set(c.get("my_reactions") or [])
+        reacts = [button(f"{k} {v}" + (" ✓" if k in mine else ""),
+                         lambda w, k=k: asyncio.ensure_future(self._post_react(c["id"], k, k not in mine)), "quiet")
+                  for k, v in (n.get("react") or {}).items()]
+        return col(row(*reacts), acts) if reacts else acts
+
+    def _pick_reaction(self, box, chosen, cancel):
+        """Swap `box`'s content for a row of reactions (async `chosen(key)`;
+        async `cancel()` puts things back)."""
+        box.clear()
+        for k in REACTIONS:
+            box.add(button(k, lambda w, k=k: asyncio.ensure_future(chosen(k)), "quiet"))
+        box.add(button("Cancel", lambda w: asyncio.ensure_future(cancel()), "quiet"))
+
+    async def _post_react(self, eid, key, on):
+        if await self.run("Saving", "react", self.pid, eid, key, on) is not FAILED:
+            self.publish_soon(reset=True)
+            await self.refresh_page()
+
+    def _edit_post(self, acts, c):
+        acts.clear()
+        area = theme.text_area(3)
+        area.value = c.get("text") or ""
+
+        async def save(w):
+            if await self.run("Saving", "edit_post", self.pid, c["id"], area.value) is not FAILED:
+                self.publish_soon(reset=True)
+                await self.refresh_page()
+
+        acts.add(col(area, row(spacer(), button("Cancel", lambda w: asyncio.ensure_future(self.refresh_page()),
+                                                "quiet"),
+                               button("Save", save, "primary"), margin_top=4), flex=1))
 
     def _toggle(self, method, eid, on, publish=True):
         async def act(widget):
@@ -908,8 +943,8 @@ class CoulombApp(toga.App):
         for c in [] if convs is FAILED else convs:
             have.add(c["identity"])
             self.conv_box.add(row(avatar(c["name"] or "?"), col(
-                Text((c["name"] or short_id(c["identity"])) + (" · message request" if c["request"] else ""),
-                     style=Pack(font_weight="bold")),
+                Text((c["name"] or short_id(c["identity"])) + (" · message request" if c["request"] else "")
+                     + (f" · {c['unread']} new" if c.get("unread") else ""), style=Pack(font_weight="bold")),
                 muted(f"{c['last'][:80]} · {when(c['at'])}"), flex=1),
                 button("Open", lambda w, i=c["identity"], n=c["name"]: self.open_conversation(i, n), "quiet"),
                 margin_bottom=M, align_items="center"))
@@ -929,13 +964,95 @@ class CoulombApp(toga.App):
         self.msg_list = col()
         self.msg_in = theme.text_area(2, placeholder="Message")
         self.msg_delivery = col()
+        banner = col()
+        self._compose_state(identity, self.msg_in, banner, self._conversation_loaded)
         back = row(button("← Messages", lambda w: self.go("messages"), "quiet"), margin_bottom=6)
         self.show(col(self.header(), self.nav("messages"), back,
-                      card(h2(name or short_id(identity)), self.msg_delivery, self.msg_list,
+                      card(h2(name or short_id(identity)), self.msg_delivery, self.msg_list, banner,
                            self.msg_in, row(spacer(), button("Refresh", self.on_message_refresh, "quiet"),
                                             button("Send", self.on_send_message, "primary"), margin_top=M))),
                   "messages")
         asyncio.ensure_future(self._conversation_loaded())
+
+    # (shared by conversations and groups: reply, react, edit, delete; design C.V)
+
+    def _compose_state(self, conv: str, entry, banner, reload):
+        self.msg_ctx = {"conv": conv, "entry": entry, "banner": banner, "reload": reload, "reply": None,
+                        "edit": None}
+
+    def _set_compose(self, reply=None, edit=None):
+        ctx = self.msg_ctx
+        ctx["reply"], ctx["edit"] = reply, edit
+        ctx["banner"].clear()
+        if reply or edit:
+            what = (f"Replying to {reply.get('who')}: {reply['text'][:60]}" if reply else "Editing your message")
+            ctx["banner"].add(row(muted(what, flex=1), button("Cancel", lambda w: self._set_compose(), "quiet"),
+                                  align_items="center"))
+        if edit:
+            ctx["entry"].value = edit["text"]
+        elif not reply:
+            ctx["entry"].value = ""
+
+    async def _send_composed(self, method: str):
+        """Send the entry: a new message, a reply, or an edit of ours."""
+        ctx = self.msg_ctx
+        text = ctx["entry"].value
+        if ctx["edit"]:
+            out = await self.run("Saving", "edit_message", self.pid, ctx["conv"], ctx["edit"]["ref"], text)
+        else:
+            out = await self.run("Sending", method, self.pid, ctx["conv"], text,
+                                 ctx["reply"]["ref"] if ctx["reply"] else None)
+        if out is not FAILED:
+            self._set_compose()
+            self.publish_soon(reset=True)
+            await ctx["reload"]()
+
+    def message_widget(self, m: dict, who: str):
+        conv = self.msg_ctx["conv"]
+        body = col(flex=1)
+        if m.get("reply"):
+            r = m["reply"]
+            body.add(muted(f"↪ {r['name'] or 'someone'}: {r['text'][:80]}"))
+        if m["deleted"]:
+            body.add(muted("Message deleted"))
+        else:
+            body.add(Text(m["text"]))
+        mine = {k for k, r in m["reactions"].items() if r["mine"]}
+        if m["reactions"]:
+            body.add(row(*[button(f"{k} {r['n']}" + (" ✓" if r["mine"] else ""), lambda w, k=k: asyncio.ensure_future(
+                self._msg_react(conv, m["ref"], k, k not in mine)), "quiet") for k, r in m["reactions"].items()]))
+        body.add(muted(who + when(m["at"]) + (" · edited" if m.get("edited") and not m["deleted"] else "")
+                       + m.get("how", "")))
+        acts = row()
+        if not m["deleted"] and m.get("ref"):
+            reload = self.msg_ctx["reload"]
+            acts.add(button("Reply", lambda w: self._set_compose(reply={**m, "who": who.rstrip(" ·") or "them"}),
+                            "quiet"),
+                     button("React", lambda w: self._pick_reaction(acts, lambda k: self._msg_react(
+                         conv, m["ref"], k, True), reload), "quiet"))
+            if m["mine"]:
+                acts.add(button("Edit", lambda w: self._set_compose(edit=m), "quiet"),
+                         button("Delete", lambda w: self._msg_delete_prompt(acts, m), "quiet"))
+        body.add(acts)
+        line = col(body, margin_bottom=8)
+        theme.add_class(line, "c-msg-mine" if m["mine"] else "c-msg")
+        return line
+
+    async def _msg_react(self, conv, ref, key, on):
+        if await self.run("Saving", "react_message", self.pid, conv, ref, key, on) is not FAILED:
+            self.publish_soon(reset=True)
+            await self.msg_ctx["reload"]()
+
+    def _msg_delete_prompt(self, acts, m):
+        async def really(w):
+            if await self.run("Deleting", "delete_message", self.pid, self.msg_ctx["conv"], m["ref"]) is not FAILED:
+                self.publish_soon(reset=True)
+                await self.msg_ctx["reload"]()
+
+        acts.clear()
+        acts.add(muted("Delete for everyone? Their apps remove it, but a copy can't be taken back.", flex=1),
+                 button("Delete", really, "danger"),
+                 button("Cancel", lambda w: asyncio.ensure_future(self.msg_ctx["reload"]()), "quiet"))
 
     async def _conversation_loaded(self):
         ms = await self.run("Loading", "conversation", self.pid, self.msg_peer)
@@ -954,18 +1071,14 @@ class CoulombApp(toga.App):
                 continue
             how = " · by inbox" if m.get("via") == "inbox" else (
                 " · published (their inbox was unreachable)" if "unreachable" in m.get("via", "") else "")
-            line = col(Text(m["text"]), muted(("You · " if m["mine"] else "") + when(m["at"]) + how),
-                       margin_bottom=8)
-            theme.add_class(line, "c-msg-mine" if m["mine"] else "c-msg")
-            self.msg_list.add(line)
+            self.msg_list.add(self.message_widget({**m, "how": how}, "You · " if m["mine"] else ""))
         if ms is not FAILED and not ms:
             self.msg_list.add(muted("No messages yet.", margin_bottom=8))
+        if ms is not FAILED:
+            await self.run("Saving", "mark_read", self.pid, self.msg_peer)
 
     async def on_send_message(self, widget):
-        if await self.run("Sending", "send_message", self.pid, self.msg_peer, self.msg_in.value) is not FAILED:
-            self.msg_in.value = ""
-            self.publish_soon(reset=True)
-            await self._conversation_loaded()
+        await self._send_composed("send_message")
 
     async def on_delivery(self, widget):
         await self.run("Saving", "set_delivery", self.pid, self.msg_peer, "required" if widget.value else "live")
@@ -981,7 +1094,8 @@ class CoulombApp(toga.App):
         for g in gs["groups"]:
             last = f"{g['last'][:80]} · " if g["last"] else ""
             box.add(row(avatar(g["name"] or "#"), col(
-                Text(g["name"] or "Unnamed group", style=Pack(font_weight="bold")),
+                Text((g["name"] or "Unnamed group") + (f" · {g['unread']} new" if g.get("unread") else ""),
+                     style=Pack(font_weight="bold")),
                 muted(f"{last}{g['members']} people · {when(g['at'])}"), flex=1),
                 button("Open", lambda w, i=g["id"]: self.open_group(i), "quiet"),
                 margin_bottom=M, align_items="center"))
@@ -1023,9 +1137,11 @@ class CoulombApp(toga.App):
         self.grp_list = col()
         self.grp_in = theme.text_area(2, placeholder="Message the group")
         self.grp_members = col()
+        banner = col()
+        self._compose_state(gid, self.grp_in, banner, self._group_loaded)
         back = row(button("← Messages", lambda w: self.go("messages"), "quiet"), margin_bottom=6)
         self.show(col(self.header(), self.nav("messages"), back,
-                      card(self.grp_title, self.grp_list, self.grp_in,
+                      card(self.grp_title, self.grp_list, banner, self.grp_in,
                            row(spacer(), button("Refresh", self.on_group_refresh, "quiet"),
                                button("Send", self.on_send_group, "primary"), margin_top=M)),
                       card(h2("Members"), self.grp_members)),
@@ -1046,11 +1162,10 @@ class CoulombApp(toga.App):
                 self.grp_list.add(muted(f"{m['notice']} · {when(m['at'])}", margin_bottom=6))
                 continue
             who = "You" if m["mine"] else (m["name"] or short_id(m["from"]))
-            line = col(Text(m["text"]), muted(f"{who} · {when(m['at'])}"), margin_bottom=8)
-            theme.add_class(line, "c-msg-mine" if m["mine"] else "c-msg")
-            self.grp_list.add(line)
+            self.grp_list.add(self.message_widget(m, f"{who} · "))
         if not any("notice" not in m for m in g["messages"]):
             self.grp_list.add(muted("No messages yet.", margin_bottom=8))
+        await self.run("Saving", "mark_read", self.pid, self.grp_id)
         await self._group_members(g)
 
     async def _group_members(self, g: dict):
@@ -1095,10 +1210,7 @@ class CoulombApp(toga.App):
             await self._group_loaded()
 
     async def on_send_group(self, widget):
-        if await self.run("Sending", "send_group", self.pid, self.grp_id, self.grp_in.value) is not FAILED:
-            self.grp_in.value = ""
-            self.publish_soon(reset=True)
-            await self._group_loaded()
+        await self._send_composed("send_group")
 
     async def on_group_refresh(self, widget):
         if await self.run("Fetching", "sync", self.pid) is not FAILED:

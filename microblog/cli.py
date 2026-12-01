@@ -137,7 +137,7 @@ def cmd_timeline(args):
 def cmd_notifications(args):
     app = _app(args)
     verbs = {"reply": "replied", "quote": "quoted you", "mention": "mentioned you", "like": "liked",
-             "repost": "reposted", "follow": "followed you"}
+             "repost": "reposted", "react": "reacted to", "follow": "followed you"}
     for n in app.notifications(args.n):
         what = ""
         if n.target != app.me and owner_of(n.target) == app.me:
