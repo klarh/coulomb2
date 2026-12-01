@@ -49,6 +49,7 @@ sources = ["coulomb", "microblog", "coulomb_app"]
 test_sources = ["tests"]
 requires = []
 test_requires = ["pytest"]
+permission.camera = "Scanning the code from your other device, to add this one."
 
 [tool.briefcase.app.coulomb_app.macOS]
 universal_build = true
@@ -74,10 +75,10 @@ flatpak_sdk = "org.gnome.Sdk"
 requires = ["toga-winforms~=0.5.0", "pynacl>=1.5"]
 
 [tool.briefcase.app.coulomb_app.iOS]
-requires = ["toga-iOS~=0.5.0"]
+requires = ["toga-iOS~=0.5.0", "pillow"]  # (pillow: reading camera photos when scanning a code)
 
 [tool.briefcase.app.coulomb_app.android]
-requires = ["toga-android~=0.5.0"]
+requires = ["toga-android~=0.5.0", "pillow"]  # (pillow: reading camera photos when scanning a code)
 base_theme = "Theme.MaterialComponents.Light.DarkActionBar"
 build_gradle_dependencies = ["com.google.android.material:material:1.13.0"]
 

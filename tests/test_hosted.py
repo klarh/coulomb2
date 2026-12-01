@@ -1,0 +1,323 @@
+"""The browser front end on coulomb-serve (coulomb_app/hosted.py): sign up
+(by invite, or open), sign in (remembered across a restart), post with
+images, reply, repost, like, quote, follow, message, sync in the
+background, and add an app as a second device, all through HTTP requests,
+with each account a real identity on the content host."""
+
+import base64
+import html
+import json
+import re
+import urllib.parse
+
+import pytest
+
+from coulomb.crypto import SigningKey
+from coulomb.kv import MemoryKV
+from coulomb.serve import invite_for, make_roles, respond
+from coulomb.services import now_ms
+from coulomb_app.controller import Client
+from coulomb_app.hosted import LoopFetcher, Web
+
+BASE = "http://localhost:8080/"
+PNG = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==")
+
+
+class Browser:
+    def __init__(self, server):
+        self.server, self.cookie, self.csrf, self.last = server, "", "", ""
+
+    def go(self, method, path, form=None, files=None):
+        fields = {**({"csrf": self.csrf} if self.csrf else {}), **(form or {})}
+        headers = {"cookie": self.cookie}
+        if files is not None:
+            bound = "xXbOuNdXx"
+            parts = [f'--{bound}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'.encode()
+                     for k, v in fields.items()]
+            parts += [f'--{bound}\r\nContent-Disposition: form-data; name="images"; filename="{n}"\r\n'
+                      f"Content-Type: image/png\r\n\r\n".encode() + d + b"\r\n" for n, d in files]
+            body = b"".join(parts) + f"--{bound}--\r\n".encode()
+            headers["content-type"] = f"multipart/form-data; boundary={bound}"
+        else:
+            body = urllib.parse.urlencode(fields).encode()
+            headers["content-type"] = "application/x-www-form-urlencoded"
+        status, h, out = respond(self.server.roles, method, path, body if method == "POST" else b"", headers,
+                                 self.server.web)
+        if "Set-Cookie" in h:
+            self.cookie = h["Set-Cookie"].split(";")[0]
+        if status == 303:
+            return self.go("GET", h["Location"].split("#")[0])  # (a browser keeps the #fragment to itself)
+        if not h.get("Content-Type", "").startswith("text/html"):
+            return status, out
+        text = out.decode()
+        m = re.search(r"name=csrf value='([^']+)'", text)
+        self.csrf = m.group(1) if m else self.csrf
+        self.last = text
+        return status, text
+
+    def get(self, path):
+        return self.go("GET", path)
+
+    def post(self, path, files=None, **form):
+        return self.go("POST", path, form, files)
+
+
+class Server:
+    def __init__(self, tmp, open_signup=True, remember_days=30):
+        fetcher = LoopFetcher({}, BASE)
+        self.tmp, self.remember = tmp, remember_days
+        self.roles = make_roles(SigningKey.generate(), MemoryKV(now_ms), fetcher, open=True, public_url=BASE,
+                                open_signup=open_signup)
+        fetcher.roles = self.roles
+        self.web = self._web()
+
+    def _web(self):
+        return Web(self.roles, BASE, self.tmp / "web", self.remember, background=False)
+
+    def restart(self):
+        """The web front end starts over (sessions in memory are gone)."""
+        self.web.stop()
+        self.web = self._web()
+
+
+@pytest.fixture
+def server(tmp_path):
+    s = Server(tmp_path)
+    yield s
+    s.web.stop()
+
+
+def first_id(page):
+    return re.search(r'<article class="card[^"]*" id="p-([^"]+)"', page).group(1)
+
+
+def card_of(page, cid):
+    """The HTML of one card on a page."""
+    return re.search(rf'<article class="card[^"]*" id="p-{re.escape(cid)}">.*?</article>', page, re.DOTALL).group(0)
+
+
+def follow_by_name(b, name):
+    _, page = b.get("/app/people")
+    row = re.search(rf"<tr><td><a href='{re.escape(BASE)}s/{name}/'>.*?</tr>", page).group(0)
+    ident = re.search(r"name=identity value='([^']+)'", row).group(1)
+    b.post("/app/follow", identity=ident, location=BASE + f"s/{name}/", back="/app/people")
+    return ident
+
+
+def test_sign_up_post_follow_message(server):
+    alice, bob = Browser(server), Browser(server)
+    status, page = alice.get("/")
+    assert status == 200 and "Sign up" in page
+    _, page = alice.post("/app/signup", name="alice", display="Alice", password="correct horse")
+    assert "Your site" in page and BASE + "s/alice/" in page
+    alice.post("/app/post", text="hello <b>world</b>\nsecond line")
+    _, page = alice.get("/app/")
+    assert "hello &lt;b&gt;world&lt;/b&gt;<br>second line" in page  # escaped
+    assert b"hello" in respond(server.roles, "GET", "/s/alice/")[2]  # published on the host
+
+    bob.post("/app/signup", name="bob", password="battery staple")
+    ident = follow_by_name(bob, "alice")
+    server.web.sync_all(wait=True)  # (the background sync, run now)
+    _, page = bob.get("/app/")
+    assert "hello &lt;b&gt;world" in page
+
+    bob.post("/app/send", identity=ident, text="hi alice", back="/app/messages")
+    alice_acct = server.web.accounts["alice"]
+    alice_acct.pool.submit(lambda: None).result()  # (the nudge bob's message gave alice's account)
+    _, page = alice.get("/app/")
+    assert "Messages <b class=dot>1</b>" in page  # unread, in the menu
+    _, page = alice.get("/app/messages")
+    assert "hi alice" in page and ">bob</a>" in page  # (named by the site, though alice doesn't follow bob)
+    bob_ident = re.search(r"/app/messages/([^']+)'", page).group(1)
+    _, page = alice.get("/app/messages/" + bob_ident)
+    assert "hi alice" in page and "Send" in page and "Follow bob" in page
+    assert "<b class=dot>" not in alice.get("/app/")[1]  # read now
+
+
+def test_reply_tree_reactions_repost_quote_and_images(server):
+    alice, bob = Browser(server), Browser(server)
+    alice.post("/app/signup", name="alice", password="correct horse")
+    _, page = alice.post("/app/post", text="with a picture", alt="a red dot", files=[("dot.png", PNG)])
+    m = re.search(r'<img class=embed src="(/app/media/[^"]+)" alt="a red dot"', page)
+    assert m
+    status, data = alice.get(m.group(1))
+    assert status == 200 and data.startswith(b"\x89PNG")
+    _, page = alice.post("/app/post", text="not a picture", files=[("x.png", b"hello")])
+    assert "only PNG, JPEG" in page
+    post_id = first_id(page)
+
+    bob.post("/app/signup", name="bob", password="battery staple")
+    follow_by_name(bob, "alice")
+    bob.post("/app/refresh")
+    _, page = bob.get("/app/")
+    assert "with a picture" in page
+    status, data = bob.get(re.search(r'<img class=embed src="(/app/media/[^"]+)"', page).group(1))
+    assert status == 200 and data == PNG  # alice's image, fetched from her site when shown
+
+    # reactions: any emoji, several per account, counted per account; a like is a ❤️
+    bob.post("/app/react", id=post_id, key="👍", on="1", back="/app/")
+    bob.post("/app/react", id=post_id, custom=" 🦀 ", on="1", back="/app/")
+    bob.post("/app/react", id=post_id, key="👍", on="1", back="/app/")  # (twice is still one)
+    acct = server.web.accounts["bob"]
+    acct.run(lambda: acct.p.like(post_id))  # (an app's like)
+    card = card_of(bob.get("/app/")[1], post_id)
+    for k in ("👍", "🦀", "❤️"):
+        assert f"<button class='chip mine' title='Take back your {k}'>{k} 1</button>" in card
+    assert "class=add-react" in card and "name=custom" in card
+    bob.post("/app/react", id=post_id, key="❤️", on="", back="/app/")  # taking ❤️ back takes the like back
+    card = card_of(bob.get("/app/")[1], post_id)
+    assert "❤️" not in card.split("class=palette")[0] and "🦀 1" in card
+    assert acct.run(lambda: acct.p.view(["post", post_id])["focus"]["liked"]) is False
+
+    bob.post("/app/repost", id=post_id, back="/app/")
+    _, page = bob.post("/app/post", text="first reply", reply_to=post_id, back="/app/post/" + post_id)
+    reply = first_id(page.split("class=tree>")[1])
+    # a reply to the reply, from the reply box under it: it nests under it
+    _, page = bob.post("/app/post", text="reply to the reply", reply_to=reply,
+                       back=f"/app/post/{post_id}#p-{reply}")
+    tree = page.split("class=tree>")[1]
+    assert "2 replies</h2>" in page  # (the whole thread)
+    assert tree.index("first reply") < tree.index("<div class=replies>") < tree.index("reply to the reply")
+    assert "class=reply-box" in card_of(page, reply) and "replying to" not in card_of(page, reply)
+    _, page = bob.get("/app/quote/" + post_id)
+    assert "with a picture" in page and "name=quote" in page
+    _, page = bob.post("/app/post", text="look at this", quote=post_id)
+    assert "look at this" in page and "class=quote" in page
+    assert "bob reposted" in page and "Reposted 1" in page
+
+    # alice sees the tree once bob's site is fetched (she follows him back), and so does her site
+    follow_by_name(alice, "bob")
+    alice.post("/app/refresh")
+    _, page = alice.get("/app/post/" + post_id)
+    assert "first reply" in page and "reply to the reply" in page and "👍 1" in page
+    site = respond(server.roles, "GET", f"/s/alice/post/{post_id}.html")[2].decode()
+    tree = site.split("class=tree>")[1]
+    assert tree.index("first reply") < tree.index("<div class=replies>") < tree.index("reply to the reply")
+    assert "<span class=chip>👍 1</span>" in site and "<details class=branch open>" in site
+    # the same cards: the site's and the web front end's differ only in links and buttons
+    web_card, site_card = card_of(page, reply), card_of(site, reply)
+    assert re.search(r"<div class=text>.*?</div>", web_card).group(0) == \
+        re.search(r"<div class=text>.*?</div>", site_card).group(0)
+    status, css = alice.get("/app/style.css")
+    assert status == 200 and css.decode().startswith(respond(server.roles, "GET", "/s/alice/style.css")[2].decode())
+
+
+def test_the_whole_emoji_set_and_words(server):
+    a = Browser(server)
+    a.post("/app/signup", name="fay", password="12345678")
+    _, page = a.post("/app/post", text="lunch: Thursday or Friday?")
+    pid = first_id(page)
+    more = re.search(r"<a class=more-emoji href='([^']+)'>All emoji…</a>", card_of(page, pid)).group(1)
+    _, page = a.get(html.unescape(more))
+    assert "lunch: Thursday" in page and "Smileys &amp; Emotion</h3>" in page and "title='grinning face'>😀" in page
+    assert page.count("<a href='/app/emoji/") >= 9 + 6  # (groups and skin tones)
+    here = f"/app/emoji/{pid}"
+    _, page = a.get(here + "?q=rocket&back=/app/")
+    assert "Results for “rocket”" in page and ">🚀</button>" in page and ">😀</button>" not in page
+    _, page = a.get(here + "?g=people&tone=3&back=/app/")
+    assert ">👍🏽</button>" in page and ">👍</button>" not in page and ">🧠</button>" in page  # (no tone for some)
+    assert "No emoji by that name" in a.get(here + "?q=zzzz")[1]
+    _, page = a.post("/app/react", id=pid, key="🚀", on="1", back=f"/app/#p-{pid}")
+    assert "🚀 1</button>" in card_of(page, pid)
+    _, page = a.get(here + "?back=/app/")
+    assert "Recently used" in page.split("Smileys &amp; Emotion</h3>")[0]
+    quick = re.search(r"class=palette><form[^>]*>(.*?)</form>", card_of(a.get("/app/")[1], pid)).group(1)
+    assert quick.index("🚀") < quick.index("👍")  # (recently used first in the quick row)
+    # the text bar: emoji.js shows matching emoji as you type (needing the list, and the policy to allow it);
+    # Enter submits with React, which comes before the candidates
+    status, js = a.get("/app/emoji.js")
+    assert status == 200 and b"data-emoji-search" in js
+    status, raw = a.get("/app/emoji.json")
+    listed = json.loads(raw)
+    assert status == 200 and listed[0] == ["😀", "grinning face", 0] and ["👍", "thumbs up", 1] in listed
+    headers = respond(server.roles, "GET", "/app/", b"", {"cookie": a.cookie}, server.web)[1]
+    assert "script-src 'self'" in headers["Content-Security-Policy"]
+    for page_ in (a.get("/app/")[1], a.get(here)[1]):
+        bar = re.search(r"<form method=post action=/app/react class='?custom.*?</form>", page_, re.DOTALL).group(0)
+        assert "data-emoji-search" in bar
+        assert bar.index("<button>React</button>") < re.search(r"class='?candidates", bar).start()
+    # a few words instead
+    _, page = a.post("/app/react", id=pid, custom="  Thursday ", on="1", back="/app/")
+    assert "Thursday 1</button>" in card_of(page, pid)
+    _, page = a.post("/app/react", id=pid, custom="far too long for a reaction", on="1", back="/app/")
+    assert "at most 16 characters" in page
+    assert "maxlength=16" in card_of(page, pid)
+    assert a.get(here + "?back=https://evil.example/")[1].count("value='/app/'") >= 1  # (back stays here)
+
+
+def test_sign_in_out_remembered_and_forms(server):
+    a = Browser(server)
+    a.post("/app/signup", name="carol", password="12345678")
+    a.post("/app/post", text="before")
+    server.restart()
+    _, page = a.get("/app/")
+    assert "before" in page and "Sign out" in page  # remembered across the restart
+    files = list((server.tmp / "web" / "_sessions").glob("*.json"))
+    assert len(files) == 1 and b"12345678" not in files[0].read_bytes()
+    a.post("/app/logout")
+    assert not list((server.tmp / "web" / "_sessions").glob("*.json"))
+    assert "Sign in" in a.get("/app/")[1]
+    _, page = a.post("/app/login", name="carol", password="wrong password")
+    assert "wrong password" in page
+    _, page = a.post("/app/login", name="carol", password="12345678")
+    assert "before" in page
+    # a session file is no use without the cookie's token
+    stolen = Browser(server)
+    stolen.cookie = "coulomb_session=" + "x" * 43
+    assert "Sign in" in stolen.get("/app/")[1]
+    # a form from elsewhere (no or a wrong CSRF token) does nothing
+    a.csrf = "forged"
+    assert a.post("/app/post", text="forged")[0] == 403
+    # a taken name, a short password; "back" stays on this site
+    b = Browser(server)
+    assert "taken" in b.post("/app/signup", name="carol", password="12345678")[1]
+    assert "at least 8" in b.post("/app/signup", name="dave", password="short")[1]
+    from coulomb_app.hosted import _back
+
+    assert _back({"back": "https://evil.example/"}) == "/app/" and _back({"back": "//evil"}) == "/app/"
+
+
+def test_not_remembered(tmp_path):
+    srv = Server(tmp_path, remember_days=0)
+    a = Browser(srv)
+    a.post("/app/signup", name="dan", password="12345678")
+    srv.restart()
+    assert "Sign in" in a.get("/app/")[1]
+    assert "Sign out" in a.post("/app/login", name="dan", password="12345678")[1]
+    srv.web.stop()
+
+
+def test_add_an_app_as_a_second_device(server):
+    a = Browser(server)
+    a.post("/app/signup", name="erin", password="12345678")
+    _, page = a.post("/app/devices/code", back="/app/devices")
+    assert "data:image/png;base64," in page and "http-equiv=refresh" in page
+    code = re.search(r"<textarea readonly rows=4>([^<]+)</textarea>", page).group(1)
+
+    phone = Client(server.tmp / "phone", server.web.fetcher, master=None)
+    phone.service_net = server.web.net
+    got = phone.join_with_code(code, "phone", passphrase="phone pass")
+    assert got["sent"]
+    _, page = a.get("/app/devices")
+    assert got["words"] in page and "They match" in page
+    pair_id = re.search(r"name=pair_id value='([^']+)'", page).group(1)
+    req = re.search(r"name=request value='([^']+)'", page).group(1)
+    _, page = a.post("/app/devices/approve", pair_id=pair_id, request=req, back="/app/devices")
+    assert "Added phone" in page
+    pid = got["id"]
+    assert phone.profile(pid).check_grant() is True  # (what the app's waiting screen does)
+    assert phone.profile(pid).state() == "ready"
+    phone.profile(pid).post("from the phone")
+    phone.profile(pid).flush()
+    assert "phone" in a.get("/app/devices")[1]
+    phone.profile(pid).close()
+
+
+def test_invite_needed_without_open_signup(tmp_path):
+    srv = Server(tmp_path, open_signup=False)
+    b = Browser(srv)
+    assert "needs an invite" in b.post("/app/signup", name="erin", password="12345678")[1]
+    inv = invite_for(srv.roles, BASE, "erin")
+    _, page = b.post("/app/signup", name="", password="12345678", invite=inv)
+    assert BASE + "s/erin/" in page
+    srv.web.stop()

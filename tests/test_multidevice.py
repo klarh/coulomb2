@@ -296,16 +296,20 @@ def test_shallow_phone_renders_exactly_the_full_site(world):
         for _ in range(3):
             op = rng.random()
             ops.append(round(op, 2))
-            if op < 0.45 or not mine:
+            if op < 0.35 or not mine:
                 mine.append(papp.post(f"phone {rnd} #t{rng.randrange(5)}"))
+            elif op < 0.5:  # a reply to one of mine (replies too: threads nest)
+                mine.append(papp.post(f"re {rnd} #t{rng.randrange(5)}", reply_to=rng.choice(mine)))
             elif op < 0.6:
                 papp.repo.edit(mine[-1], schema.post(f"edited {rnd} #t{rng.randrange(5)}", None, None, None, [], []))
             elif op < 0.75:
                 papp.repo.delete(mine.pop(rng.randrange(len(mine))))
             elif op < 0.85:
                 papp.repo.delete(posts.pop(rng.randrange(len(posts))))  # an old post, never held before
-            else:
+            elif op < 0.92:
                 papp.like(rng.choice(posts))
+            else:
+                papp.react(rng.choice(mine), rng.choice("👍🎉"))
         phone.sync_publish(world.fetcher, host, render=render(papp), backoff=0)
         assert papp._routed()  # never fell back to the whole site
         lap.repo.refresh(world.fetcher)
@@ -314,3 +318,11 @@ def test_shallow_phone_renders_exactly_the_full_site(world):
         got, want = site_on_host(world, "alice"), lap.site_files()
         bad = sorted(p for p in set(got) | set(want) if got.get(p) != want.get(p))
         assert not bad, (f"round {rnd}", ops, [(p, p in got, p in want) for p in bad])
+        bob.sync()  # bob answers deep in a thread: the phone's next sync must re-render the pages above it
+        if mine:
+            bob.post(f"bob {rnd}", reply_to=mine[-1])
+            bob.react(mine[0], "🔥")
+            bob.build()
+            bob.publish(world.host("bob"))
+    nested = [p for p, v in want.items() if b"<div class=replies>" in v and b"bob " in v]
+    assert nested  # (threads did nest, with bob's replies in them)

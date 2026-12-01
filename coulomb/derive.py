@@ -430,7 +430,7 @@ class Engine:
         files, subs = self._manifest(value)
         old_files, old_subs = decode(row[1]), decode(row[2])
         for path in old_files.keys() - files.keys():
-            self._drop_output(path, changes)
+            self._drop_output(path, changes, owner=(rule, kb))
         for path, (r, k) in files.items():
             if old_files.get(path) != [r, k]:
                 if path in old_files:
@@ -449,10 +449,16 @@ class Engine:
         self._x("UPDATE manifests SET hash=?, files=?, subs=? WHERE ns=? AND rule=? AND key=?",
                 h, encode(files), encode(subs), ns, rule, kb)
 
-    def _drop_output(self, path: str, changes: dict | None):
-        row = self._x("SELECT rule, key FROM outputs WHERE ns=? AND path=?", self.ns, path).fetchone()
+    def _drop_output(self, path: str, changes: dict | None, owner: tuple | None = None):
+        """`owner`: the manifest letting go of `path`; if another manifest
+        lists it by now (a post moving between pages, when the new page was
+        applied first), it stays."""
+        row = self._x("SELECT rule, key, mrule, mkey FROM outputs WHERE ns=? AND path=?", self.ns, path).fetchone()
         if row is None:
             return
+        if owner is not None and row[2] is not None and (row[2], row[3]) != owner:
+            return
+        row = row[:2]
         self._x("DELETE FROM outputs WHERE ns=? AND path=?", self.ns, path)
         self._x("INSERT OR IGNORE INTO gc_candidates VALUES(?,?,?)", self.ns, *row)
         if changes is not None:
@@ -465,7 +471,7 @@ class Engine:
         if row is None:
             return
         for path in decode(row[0]):
-            self._drop_output(path, changes)
+            self._drop_output(path, changes, owner=(rule, kb))
         for r, k in decode(row[1]):
             self._drop_manifest(r, encode(k), changes)
         self._x("DELETE FROM manifests WHERE ns=? AND rule=? AND key=?", ns, rule, kb)

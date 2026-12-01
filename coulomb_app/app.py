@@ -26,6 +26,8 @@ from concurrent.futures import ThreadPoolExecutor
 import toga
 from toga.style import Pack
 
+from microblog import render
+
 from . import theme
 from .theme import (
     M,
@@ -46,7 +48,7 @@ from .theme import (
 
 WEB = sys.platform == "emscripten"
 FAILED = object()  # run()'s result when the call raised (the message is in the status line)
-REACTIONS = ("👍", "❤️", "😂", "😮", "😢", "🎉")
+REACTIONS = render.REACTIONS
 BACKOFF = (5, 300)  # seconds: first retry, longest wait
 POLL = (20, 120, 600)  # seconds between background syncs: a conversation open, otherwise, longest after failures
 
@@ -430,6 +432,9 @@ class CoulombApp(toga.App):
             field("Code from your other device", self.code_in,
                   "On a device that already posts: Devices → Add a device → Make a code. With a code, "
                   "you can skip everything below."),
+            row(button("Scan the code", self.on_scan_code, "quiet"),
+                None if WEB else button("Read a picture…", self.on_scan_picture, "quiet", margin_left=M),
+                margin_bottom=M),
             field("Or, without a code: your identity", self.ident_in,
                   "On a device that already posts: You → copy the identity (c1i…). Then fill in your site "
                   "and where it's published."))
@@ -466,6 +471,65 @@ class CoulombApp(toga.App):
         parts.append(row(button("Continue", self.on_setup, "primary", flex=1),
                          None if first else button("Cancel", lambda w: self.go_identity(), margin_left=M)))
         self.show(col(*parts), "setup")
+
+    def _camera(self):
+        """Toga's camera, if this device has one we may use."""
+        try:
+            cam = self.camera
+            return cam if cam.devices else None
+        except Exception:  # noqa: BLE001 -- a backend without cameras
+            return None
+
+    def _code_read(self, text: str | None, where: str):
+        if text:
+            self.code_in.value = text.strip()
+            self.set_status("Code read. Choose Continue.", "ok")
+        else:
+            self.set_status(f"No code found in {where}. Try again closer, or paste the text.", "err")
+
+    async def on_scan_code(self, widget):
+        from . import scan
+
+        try:
+            if WEB:
+                text = await scan.browser_camera()
+                if text is None:
+                    return  # cancelled
+                return self._code_read(text, "the picture")
+            cam = self._camera()
+            if cam is None:
+                return await self.on_scan_picture(widget)
+            if not cam.has_permission:
+                await cam.request_permission()
+            photo = await cam.take_photo()
+            if photo is None:
+                return
+            self.set_status("Reading the code…")
+            text = await asyncio.get_running_loop().run_in_executor(None, scan.from_toga_image, photo)
+            self._code_read(text, "the photo")
+        except Exception as e:  # noqa: BLE001 -- no camera, no permission
+            self.set_status(f"Couldn't scan: {e}. Paste the text instead.", "err")
+
+    async def on_scan_picture(self, widget):
+        """A screenshot or photo of the code, from a file."""
+        from pathlib import Path
+
+        from . import scan
+
+        try:
+            path = await self.main_window.dialog(toga.OpenFileDialog(
+                "A picture of the code", file_types=["png", "jpg", "jpeg", "heic", "webp"]))
+        except Exception as e:  # noqa: BLE001 -- a backend without file dialogs
+            return self.set_status(f"Can't choose files here ({e}).", "err")
+        if not path:
+            return
+        self.set_status("Reading the code…")
+        try:
+            data = Path(path).read_bytes()
+            text = await asyncio.get_running_loop().run_in_executor(None, scan.from_picture, data)
+        except (OSError, ValueError) as e:
+            return self.set_status(str(e), "err")
+        self._code_read(text, Path(path).name)
 
     def _mode_changed(self, widget):
         self.who_box.clear()
@@ -716,10 +780,9 @@ class CoulombApp(toga.App):
             box.add(self.card_widget(v["focus"], focus=True))
             if v["focus"].get("state") == "ok":
                 box.add(self.composer(reply_to=v["focus"]))
-            if v["replies"]:
-                box.add(h2(f"Replies ({len(v['replies'])})"))
-            for c in v["replies"]:
-                box.add(self.card_widget(c))
+            if v["tree"]:
+                box.add(h2(f"Replies ({render.tree_size(v['tree'])})"))
+            self.add_tree(box, v["tree"], 0)
         elif kind == "tags":
             for t, n in v["tags"]:
                 box.add(row(button(f"#{t}", lambda w, t=t: self.open_route(["tag", t]), "quiet"),
@@ -737,6 +800,16 @@ class CoulombApp(toga.App):
                         spacer(),
                         button("Older →", lambda w: self.open_route(v["older"]), "quiet") if v["older"] else None,
                         margin_top=M))
+
+    def add_tree(self, box, nodes: list, level: int):
+        """Replies nested under the ones they answer (as on the site), indented by level."""
+        for n in nodes:
+            w = self.card_widget(n["card"])
+            box.add(col(w, margin_left=min(level, 6) * 14) if level else w)
+            self.add_tree(box, n["replies"], level + 1)
+            if n.get("more"):
+                box.add(button("Continue this thread →", lambda w, c=n["card"]: self.open_route(["post", c["id"]]),
+                               "quiet", margin_left=min(level + 1, 6) * 14))
 
     def site_header(self, prof: dict):
         pic = col()
@@ -806,8 +879,6 @@ class CoulombApp(toga.App):
             button(f"Reply {n.get('reply') or ''}".strip(), lambda w: self.open_route(["post", c["id"]]), "quiet"),
             button(("Reposted " if c.get("reposted") else "Repost ") + str(n.get("repost") or ""),
                    self._toggle("repost", c["id"], not c.get("reposted")), "quiet"),
-            button(("Liked " if c.get("liked") else "Like ") + str(n.get("like") or ""),
-                   self._toggle("like", c["id"], not c.get("liked")), "quiet"),
             button("React", lambda w: self._pick_reaction(acts, lambda k: self._post_react(c["id"], k, True),
                                                           self.refresh_page), "quiet"),
             button("Quote", lambda w: self.quote_post(c), "quiet"),
@@ -829,7 +900,47 @@ class CoulombApp(toga.App):
         box.clear()
         for k in REACTIONS:
             box.add(button(k, lambda w, k=k: asyncio.ensure_future(chosen(k)), "quiet"))
-        box.add(button("Cancel", lambda w: asyncio.ensure_future(cancel()), "quiet"))
+        box.add(button("All emoji…", lambda w: self._emoji_picker(box, chosen, cancel), "quiet"),
+                button("Cancel", lambda w: asyncio.ensure_future(cancel()), "quiet"))
+
+    def _emoji_picker(self, box, chosen, cancel):
+        """Every emoji (for computers without a picker of their own), by
+        group, in a skin tone. One bar: what's typed narrows the emoji as you
+        type; Enter (or React) reacts with the text itself."""
+        from microblog import emoji
+
+        box.clear()
+        grid = col()
+        search = toga.TextInput(placeholder="Search emoji", style=Pack(flex=1))
+        group_names = [f"{g['icon']} {g['label']}" for g in emoji.GROUPS]
+        tone_names = [emoji.with_tone("✋", i) for i in range(len(emoji.TONES))]
+        groups = theme.selection(group_names)
+        tones = theme.selection(tone_names)
+
+        def pick(k):
+            asyncio.ensure_future(chosen(k))
+
+        def react_text(*_):
+            if (search.value or "").strip():
+                pick(search.value)
+
+        def show(*_):
+            q = (search.value or "").strip()
+            g = emoji.GROUPS[group_names.index(groups.value)] if groups.value in group_names else emoji.GROUPS[0]
+            tone = tone_names.index(tones.value) if tones.value in tone_names else 0
+            keys = [emoji.with_tone(e, tone, t) for e, _n, t in (emoji.search(q) if q else g["items"])]
+            grid.clear()
+            for i in range(0, len(keys), 8):
+                grid.add(row(*[button(k, lambda w, k=k: pick(k), "quiet") for k in keys[i:i + 8]]))
+            if not keys:
+                grid.add(muted("No emoji by that name."))
+
+        search.on_change = groups.on_change = tones.on_change = show
+        search.on_confirm = react_text
+        box.add(col(row(search, button("React", react_text, "quiet"),
+                        button("Cancel", lambda w: asyncio.ensure_future(cancel()), "quiet"), align_items="center"),
+                    row(groups, tones, align_items="center"), grid, flex=1))
+        show()
 
     async def _post_react(self, eid, key, on):
         if await self.run("Saving", "react", self.pid, eid, key, on) is not FAILED:
@@ -1619,8 +1730,7 @@ class CoulombApp(toga.App):
             muted("Paste this into the new device. It works once, for an hour. It holds what the device needs "
                   "to publish your site (a token, if your site needs one): keep it to yourself.", margin_top=10),
             picture,
-            muted("On a phone: point its camera at the code, copy the text it finds, and paste it into the app's "
-                  "setup. Or copy the text:"),
+            muted("On the new device's setup, choose Scan the code and point it here. Or copy the text:"),
             readonly(made["code"], multiline=True),
             muted("Waiting for the new device's request…" if made["inbox"] else
                   "Your identity has no inbox, so the new device shows its request: paste it below.",

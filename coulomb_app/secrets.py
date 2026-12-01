@@ -75,6 +75,22 @@ class PassphraseMaster:
         return self._derive(salt)
 
 
+class KeyMaster:
+    """A master key already in hand (the web front end: unsealed from a
+    signed-in browser's session)."""
+
+    kind, secure = "session", True
+
+    def __init__(self, key: bytes):
+        self.key = key
+
+    def load(self) -> bytes | None:
+        return self.key
+
+    def create(self) -> bytes:
+        raise SecretsError("no new master key here")
+
+
 class KeyringMaster:
     """Desktop: the master key in the OS keyring, one entry per device directory."""
 

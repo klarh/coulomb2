@@ -1,0 +1,264 @@
+"""One look for posts wherever they're shown as HTML: the published site
+(views.py) and the web front end (coulomb_app.hosted) render the same
+cards, reply trees and stylesheet. What differs is behind `Links`: where
+links point, which images can be shown, and whether there are buttons (the
+published site is read-only; the web front end can reply and react).
+
+A card is App.card-shaped data (text ids): {"id", "owner", "state", "mine",
+"kind", "name", "avatar", "created", "edited", "text", "tags", "embeds",
+"reply_to", "reply_name", "quote", "target", "counts", "my_reactions", ...}.
+
+Replies nest as a tree (reddit-style): each reply sits under the one it
+answers, with a line down its branch and a [–] to fold it, TREE_DEPTH
+levels deep; deeper branches continue on the reply's own page. Reactions
+are any short emoji, counted per account (Slack-style chips); a like is
+shown as a ❤️ reaction."""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime
+
+from .text import esc, render_text
+
+TREE_DEPTH = 8
+HEART = "❤️"
+REACTIONS = ("👍", "❤️", "😂", "🎉", "😮", "😢", "🙏", "🔥", "👀", "🤔", "💯", "👎")
+
+
+def when(ms: int | None) -> str:
+    """UTC, the same wherever it's shown (a page can't know its reader's zone)."""
+    if ms is None:
+        return ""
+    d = datetime.fromtimestamp(ms / 1000, UTC)
+    return f'<time datetime="{d.isoformat()}" title="UTC">{d.strftime("%Y-%m-%d %H:%M")}</time>'
+
+
+def a(href: str | None, inner: str) -> str:
+    """A link if href is known, else just the (already escaped) inner HTML."""
+    return f'<a href="{esc(href)}">{inner}</a>' if href else inner
+
+
+def plural(n: int, one: str, many: str) -> str:
+    return f"{n} {one if n == 1 else many}"
+
+
+class Links:
+    """Where a card's links go and what it offers. The defaults are
+    read-only and link nowhere; views.py and hosted.py fill them in."""
+
+    def post(self, cid: str) -> str | None:
+        return None
+
+    def tag_href(self, c: dict):
+        """A function tag -> href for this card's #tags, or None (not linked)."""
+        return
+
+    def image(self, c: dict, emb: dict) -> str | None:
+        return None
+
+    def avatar(self, c: dict) -> str:
+        return ""
+
+    def when(self, ms: int | None) -> str:
+        return when(ms)
+
+    def reaction(self, c: dict, key: str, n: int, mine: bool) -> str:
+        return f'<span class=chip>{esc(key)} {n}</span>'
+
+    def add_reaction(self, c: dict) -> str:
+        return ""
+
+    def actions(self, c: dict, tree: bool) -> str:
+        n = c.get("counts") or {}
+        spans = [] if tree else [plural(replies(c), "reply", "replies")]  # (in a tree, they're right below)
+        if n.get("repost"):
+            spans.append(plural(n["repost"], "repost", "reposts"))
+        return "<div class=acts>" + "".join(f"<span>{s}</span>" for s in spans) + "</div>" if spans else ""
+
+
+def replies(c: dict) -> int:
+    """Replies to show for a card: its whole thread (all levels), as the
+    thread page counts them."""
+    return c.get("thread", (c.get("counts") or {}).get("reply") or 0)
+
+
+def card_html(c: dict, links: Links, nested: bool = False, tree: bool = False) -> str:
+    """A post (or repost) card. `nested`: inside a quote (no counts or
+    buttons); `tree`: in a reply tree (its parent is the branch above)."""
+    if c.get("state") != "ok":
+        what = "deleted" if c.get("state") == "deleted" else "not available here"
+        href = links.post(c["id"]) if c.get("state") == "missing" else None
+        return f'<article class="card gone">Post {what}{" · " + a(href, "view at source") if href else ""}</article>'
+    if c.get("kind") == "repost":
+        inner = card_html(c["target"], links, nested) if c.get("target") else ""
+        return f'<div class=repost><div class=repost-note>↻ {esc(c["name"])} reposted</div>{inner}</div>'
+    meta = [f'<b>{esc(c["name"])}</b>', a(links.post(c["id"]), links.when(c.get("created")))]
+    if c.get("edited"):
+        meta.append("edited")
+    parts = [f'<div class=meta>{" · ".join(meta)}</div>']
+    if c.get("reply_to") and not tree:
+        parts.append(f'<div class=meta>replying to '
+                     f'{a(links.post(c["reply_to"]), esc(c.get("reply_name") or "a post"))}</div>')
+    if c.get("text"):
+        parts.append(f'<div class=text>{render_text(c["text"], links.tag_href(c))}</div>')
+    imgs = []
+    for emb in c.get("embeds") or []:
+        src = links.image(c, emb)
+        if src:
+            imgs.append(f'<img class=embed src="{esc(src)}" alt="{esc(emb.get("alt") or "")}" '
+                        f'title="{esc(emb.get("alt") or "")}" loading=lazy>')
+        elif emb.get("alt"):
+            imgs.append(f'<span class=noimg>[image: {esc(emb["alt"])}]</span>')
+    if imgs:
+        parts.append(f'<div class=imgs>{"".join(imgs)}</div>')
+    if c.get("quote") and not nested:
+        parts.append(f'<div class=quote>{card_html(c["quote"], links, nested=True)}</div>')
+    if not nested:
+        mine = set(c.get("my_reactions") or [])
+        react = (c.get("counts") or {}).get("react") or {}
+        chips = "".join(links.reaction(c, k, n, k in mine) for k, n in react.items())
+        add, acts = links.add_reaction(c), links.actions(c, tree)
+        if chips:
+            parts.append(f"<div class=reactions>{chips}{add}</div>")
+        elif add:  # (no reactions yet: the button goes with the others)
+            acts = acts.replace("<div class=acts>", "<div class=acts>" + add, 1) if acts else f"<div class=acts>{add}</div>"
+        parts.append(acts)
+    cls = "card mine" if c.get("mine") else "card"
+    return (f'<article class="{cls}" id="p-{esc(c["id"])}">{links.avatar(c)}'
+            f'<div class=body>{"".join(parts)}</div></article>')
+
+
+def branch(card: str, children: str, c: dict, links: Links, more: bool = False) -> str:
+    """One reply in a tree: its card, then its own replies nested under it;
+    [–] folds the branch. `more`: it has replies deeper than the tree goes
+    (they continue on its own page)."""
+    n = replies(c) if c.get("state") == "ok" else 0
+    folded = esc(f'{c.get("name") or "deleted"} · {plural(n, "reply", "replies")}' if n
+                 else c.get("name") or "deleted")
+    cont = ""
+    if more:
+        href = links.post(c["id"])
+        cont = f'<div class=more>{a(href, "Continue this thread →") if href else "More replies"}</div>'
+    kids = f"<div class=replies>{children}</div>" if children else ""
+    return (f'<details class=branch open><summary title="Fold" data-folded="{folded}"></summary>'
+            f'{card}{kids}{cont}</details>')
+
+
+def tree_size(nodes: list) -> int:
+    return sum(1 + tree_size(n["replies"]) for n in nodes)
+
+
+def tree_html(nodes: list, links: Links) -> str:
+    """A reply tree from App.view's "tree": [{"card", "replies", "more"}]."""
+    return "".join(branch(card_html(n["card"], links, tree=True), tree_html(n["replies"], links), n["card"],
+                          links, n.get("more", False)) for n in nodes)
+
+
+CSS = """\
+:root{--fg:#1d2329;--muted:#66717c;--line:#e3e7eb;--bg:#fff;--accent:#2a6fdb;--card:#f7f9fa;
+--chip:#eef2f6;--chip-mine:#dce8fb;--err:#b42318;--ok:#256c37}
+@media (prefers-color-scheme:dark){:root{--fg:#e6e9ec;--muted:#98a2ad;--line:#2b3238;--bg:#14181c;
+--accent:#6aa5ff;--card:#1b2026;--chip:#222a31;--chip-mine:#1f3557;--err:#ff8a80;--ok:#7bd88f}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);
+font:16px/1.5 system-ui,-apple-system,Segoe UI,sans-serif}
+main,header.site{max-width:40rem;margin:0 auto;padding:0 1rem}a{color:var(--accent);text-decoration:none}
+a:hover{text-decoration:underline}header.site{padding-top:1.5rem;padding-bottom:.5rem;border-bottom:1px solid var(--line)}
+.who{display:flex;gap:.75rem;align-items:center}.who h1{font-size:1.3rem;margin:0}.bio{color:var(--muted);margin:.4rem 0}
+.who .bio{margin:0;font-size:.9rem}
+nav.site{display:flex;gap:1rem;font-size:.9rem;margin-top:.5rem;flex-wrap:wrap;align-items:center}
+nav.site .end{margin-left:auto}.avatar{border-radius:50%;flex:none;object-fit:cover}
+article.card{display:flex;gap:.7rem;padding:.9rem 0;border-bottom:1px solid var(--line)}
+article.card .body{min-width:0;flex:1}.meta{color:var(--muted);font-size:.85rem}.meta b{color:var(--fg)}
+.text p{margin:.3rem 0;overflow-wrap:anywhere}
+.acts{color:var(--muted);font-size:.85rem;display:flex;flex-wrap:wrap;gap:.2rem 1rem;align-items:center;margin-top:.2rem}
+.quote{border:1px solid var(--line);border-radius:.6rem;padding:.2rem .7rem;margin:.4rem 0;background:var(--card)}
+.quote article.card{border:0;padding:.4rem 0}.repost-note{color:var(--muted);font-size:.85rem;padding-top:.6rem}
+.repost article.card{padding-top:.3rem}
+.ancestors{border-left:2px solid var(--line);padding-left:.6rem}.focus{font-size:1.1rem}
+.replies-head,.page h2{font-size:1rem;color:var(--muted);margin:1rem 0 0}.gone{color:var(--muted);font-style:italic}
+nav.pager{display:flex;justify-content:space-between;padding:1rem 0}
+.imgs{display:flex;flex-wrap:wrap;gap:.4rem;margin:.4rem 0}img.embed{max-width:100%;max-height:28rem;border-radius:.5rem}
+.noimg{color:var(--muted);font-size:.85rem}
+ul.tags{columns:2;padding-left:1.2rem}code{background:var(--card);padding:0 .2rem;border-radius:.2rem}
+.reactions{display:flex;flex-wrap:wrap;gap:.3rem;margin:.35rem 0 .1rem;align-items:center}
+.chip{display:inline-flex;align-items:center;gap:.25rem;background:var(--chip);border:1px solid transparent;
+border-radius:1rem;padding:0 .55rem;font-size:.85rem;line-height:1.6rem;color:var(--fg)}
+.chip.mine{background:var(--chip-mine);border-color:var(--accent)}
+.tree{margin-top:.2rem}
+details.branch{position:relative;padding-left:1.3rem}
+details.branch>summary{list-style:none;position:absolute;left:0;top:.95rem;cursor:pointer;color:var(--muted);
+font:.75rem/1 ui-monospace,monospace}
+details.branch>summary::-webkit-details-marker{display:none}details.branch>summary::before{content:"[–]"}
+details.branch:not([open])>summary{position:static;padding:.5rem 0;margin-left:-1.3rem;border-bottom:1px solid var(--line)}
+details.branch:not([open])>summary::before{content:"[+] "}
+details.branch:not([open])>summary::after{content:attr(data-folded);font:.85rem system-ui,sans-serif}
+details.branch .replies{margin-left:.35rem;border-left:2px solid var(--line)}
+details.branch .replies>details.branch{padding-left:1.3rem;margin-left:-.1rem}
+details.branch article.card{padding:.6rem 0}.more{font-size:.85rem;padding:.2rem 0 .6rem}
+"""
+
+# What the web front end adds: forms and buttons.
+APP_CSS = """\
+label{display:block;margin:.5rem 0}label.check{display:flex;gap:.5rem;align-items:center}
+label.check input{width:auto;display:inline;margin:0}
+input,textarea{display:block;width:100%;font:inherit;padding:.4rem .5rem;margin-top:.15rem;color:var(--fg);
+border:1px solid var(--line);border-radius:.4rem;background:var(--bg)}
+input[type=file]{border:none;padding:.25rem 0;background:none}
+button{font:inherit;padding:.35rem .9rem;border-radius:.4rem;border:1px solid var(--accent);background:var(--accent);
+color:#fff;cursor:pointer}
+button.quiet{background:none;color:var(--accent);border-color:transparent;padding:0 .2rem;font-size:inherit}
+button.quiet:hover{text-decoration:underline}
+button.chip{cursor:pointer;font:inherit;font-size:.85rem}button.chip:hover{border-color:var(--accent)}
+form.inline{display:inline}
+.compose{margin:.6rem 0}.compose button{margin-top:.4rem}
+details>summary{cursor:pointer;color:var(--accent)}
+.acts details.reply-box>summary{list-style:none}
+.acts details.reply-box>summary::-webkit-details-marker{display:none}
+.acts details.reply-box[open]{flex-basis:100%;order:9}
+details.add-react{display:inline-block;position:relative}
+details.add-react>summary{list-style:none;padding:0 .5rem;line-height:1.6rem;border-radius:1rem;font-size:.85rem;
+border:1px dashed var(--line);color:var(--muted)}
+details.add-react>summary::-webkit-details-marker{display:none}
+details.add-react[open]>.palette{position:absolute;z-index:2;left:0;top:1.9rem;background:var(--bg);
+border:1px solid var(--line);border-radius:.6rem;padding:.4rem;box-shadow:0 4px 16px #0003;width:15.5rem}
+.palette form{display:flex;flex-wrap:wrap;gap:.15rem}.palette button.quiet{font-size:1.25rem;padding:.1rem .25rem}
+.palette form.custom{margin-top:.35rem;flex-wrap:nowrap;gap:.3rem}.palette form.custom input{margin:0;padding:.2rem .4rem}
+.palette form.custom button{padding:.2rem .6rem}
+.bar{display:flex;gap:.6rem;align-items:center;margin:.3rem 0}
+.muted{color:var(--muted)}.err{color:var(--err)}.ok{color:var(--ok)}
+.flash{padding:.4rem .7rem;border-radius:.4rem;background:var(--card);margin:.6rem 0}
+.dot{color:var(--err)}
+table{width:100%;border-collapse:collapse}td{padding:.4rem .25rem;border-bottom:1px solid var(--line);vertical-align:top}
+.two{display:grid;grid-template-columns:repeat(auto-fit,minmax(15rem,1fr));gap:1.5rem}
+.thread{display:flex;flex-direction:column;gap:.4rem}
+.msg{background:var(--card);border-radius:.7rem;padding:.4rem .7rem;max-width:80%;align-self:flex-start;
+overflow-wrap:anywhere}
+.msg.mine{background:var(--chip-mine);align-self:flex-end}.msg.notice{background:none;color:var(--muted);align-self:center}
+.msg .meta{font-size:.75rem}
+.qr{display:block;margin:.8rem auto;image-rendering:pixelated;max-width:100%;background:#fff;padding:.5rem}
+.request{background:var(--card);border-radius:.5rem;padding:.6rem .8rem;margin:.6rem 0}
+.check-words{font:1.25rem/1.4 ui-monospace,monospace;letter-spacing:2px}.emoji{font-size:1.75rem}
+code{word-break:break-all;font-size:.85rem}
+"""
+
+# The full emoji picker (/app/emoji/<post>).
+PICKER_CSS = """\
+.palette .more-emoji{display:block;margin-top:.35rem;font-size:.85rem}
+.palette form.custom{flex-wrap:wrap}.palette form.custom input{flex:1;min-width:0}
+.candidates{display:flex;flex-wrap:wrap;gap:.05rem;flex-basis:100%}.candidates:empty{display:none}
+.candidates button.quiet{font-size:1.25rem;line-height:1;padding:.2rem .2rem;border-radius:.3rem}
+.candidates button.quiet:hover,.candidates button.quiet:focus{background:var(--chip);text-decoration:none}
+form.bar-form{display:flex;flex-wrap:wrap;gap:.4rem;margin:.6rem 0}form.bar-form input{flex:1;margin:0}
+.candidates.big{display:grid;grid-template-columns:repeat(auto-fill,minmax(2.6rem,1fr));gap:.1rem}
+.candidates.big:empty{display:none}.candidates.big button.quiet{font-size:1.6rem;padding:.3rem 0}
+form.search{display:flex;gap:.4rem;margin:.6rem 0}form.search input{margin:0}
+nav.tabs{display:flex;flex-wrap:wrap;gap:.1rem;align-items:center;border-bottom:1px solid var(--line);margin:.4rem 0}
+nav.tabs a{font-size:1.35rem;padding:.15rem .35rem;border-bottom:2px solid transparent;text-decoration:none}
+nav.tabs a.on{border-bottom-color:var(--accent)}nav.tabs .tones{margin-left:auto;display:flex}
+nav.tabs .tones a{font-size:1.1rem;padding:.15rem .2rem}
+main h3{font-size:.9rem;color:var(--muted);margin:.8rem 0 .3rem;font-weight:600}
+form.emoji-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(2.6rem,1fr));gap:.1rem}
+form.emoji-grid button.quiet{font-size:1.6rem;line-height:1;padding:.3rem 0;border-radius:.4rem}
+form.emoji-grid button.quiet:hover{background:var(--chip);text-decoration:none}
+form.inline-form{display:flex;gap:.4rem}form.inline-form input{margin:0;max-width:16rem}
+"""

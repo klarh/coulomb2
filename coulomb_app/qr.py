@@ -23,6 +23,23 @@ BLOCKS = [-1, 1, 1, 1, 2, 2, 4, 4, 4, 5, 5, 5, 8, 9, 9, 10, 10, 11, 13, 14, 16, 
           31, 33, 35, 37, 38, 40, 43, 45, 47, 49]
 FORMAT_M = 0  # the format-information bits of level M
 
+# Every level, for reading codes others made: {format bits: (ecc codewords per block, blocks)}, by version.
+LEVELS = {
+    1: ("L", [-1, 7, 10, 15, 20, 26, 18, 20, 24, 30, 18, 20, 24, 26, 30, 22, 24, 28, 30, 28, 28, 28, 28, 30, 30, 26,
+              28, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30],
+         [-1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 4, 4, 4, 4, 4, 6, 6, 6, 6, 7, 8, 8, 9, 9, 10, 12, 12, 12, 13, 14, 15, 16, 17,
+          18, 19, 19, 20, 21, 22, 24, 25]),
+    0: ("M", ECC_PER_BLOCK, BLOCKS),
+    3: ("Q", [-1, 13, 22, 18, 26, 18, 24, 18, 22, 20, 24, 28, 26, 24, 20, 30, 24, 28, 28, 26, 30, 28, 30, 30, 30, 30,
+              28, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30],
+         [-1, 1, 1, 2, 2, 4, 4, 6, 6, 8, 8, 8, 10, 12, 16, 12, 17, 16, 18, 21, 20, 23, 23, 25, 27, 29, 34, 34, 35, 38,
+          40, 43, 45, 48, 51, 53, 56, 59, 62, 65, 68]),
+    2: ("H", [-1, 17, 28, 22, 16, 22, 28, 26, 26, 24, 28, 24, 28, 22, 24, 24, 30, 28, 28, 26, 28, 30, 24, 30, 30, 30,
+              30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30],
+         [-1, 1, 1, 2, 4, 4, 4, 5, 6, 8, 8, 11, 11, 16, 16, 18, 16, 19, 21, 25, 25, 25, 34, 30, 32, 35, 37, 40, 42, 45,
+          48, 51, 54, 57, 60, 63, 66, 70, 74, 77, 81]),
+}
+
 
 class QRError(ValueError):
     pass
@@ -142,6 +159,21 @@ def _interleave(ver: int, data: list[int]) -> list[int]:
     return out
 
 
+MASKS = [lambda x, y: (x + y) % 2 == 0, lambda x, y: y % 2 == 0, lambda x, y: x % 3 == 0,
+         lambda x, y: (x + y) % 3 == 0, lambda x, y: (x // 3 + y // 2) % 2 == 0,
+         lambda x, y: x * y % 2 + x * y % 3 == 0, lambda x, y: (x * y % 2 + x * y % 3) % 2 == 0,
+         lambda x, y: ((x + y) % 2 + x * y % 3) % 2 == 0]
+
+
+def format_word(level_bits: int, mask: int) -> int:
+    """The 15 format bits as placed (BCH-coded, masked)."""
+    data = level_bits << 3 | mask
+    rem = data
+    for _ in range(10):
+        rem = (rem << 1) ^ ((rem >> 9) * 0x537)
+    return (data << 10 | rem) ^ 0x5412
+
+
 class _Grid:
     def __init__(self, ver: int):
         self.ver, self.size = ver, ver * 4 + 17
@@ -192,11 +224,7 @@ class _Grid:
         return list(reversed([self.size - 7 - i * step for i in range(align - 1)] + [6]))
 
     def format_bits(self, mask: int):
-        data = FORMAT_M << 3 | mask
-        rem = data
-        for _ in range(10):
-            rem = (rem << 1) ^ ((rem >> 9) * 0x537)
-        bits = (data << 10 | rem) ^ 0x5412
+        bits = format_word(FORMAT_M, mask)
         n = self.size
 
         def bit(i):
@@ -229,10 +257,7 @@ class _Grid:
                         i += 1
 
     def apply_mask(self, mask: int):
-        test = [lambda x, y: (x + y) % 2 == 0, lambda x, y: y % 2 == 0, lambda x, y: x % 3 == 0,
-                lambda x, y: (x + y) % 3 == 0, lambda x, y: (x // 3 + y // 2) % 2 == 0,
-                lambda x, y: x * y % 2 + x * y % 3 == 0, lambda x, y: (x * y % 2 + x * y % 3) % 2 == 0,
-                lambda x, y: ((x + y) % 2 + x * y % 3) % 2 == 0][mask]
+        test = MASKS[mask]
         for y in range(self.size):
             for x in range(self.size):
                 if not self.fn[y][x] and test(x, y):

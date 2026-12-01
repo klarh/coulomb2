@@ -289,6 +289,25 @@ class Client:
         self.master, self._vault = master, vault
         self._migrate()
 
+    def unlock_key(self, key: bytes):
+        """Unlock with the master key itself (the web front end keeps it
+        sealed per session); a wrong one raises ValueError."""
+        from .secrets import KeyMaster
+
+        vault = Vault(key)
+        if not all(self.profile(p).check_vault(vault) for p in self.ids()):
+            raise ValueError("wrong passphrase")
+        self.master, self._vault = KeyMaster(key), vault
+        self._migrate()
+
+    def master_key(self) -> bytes:
+        """The master key in use (the web front end seals it per session)."""
+        self.vault()
+        key = self.master.load() if self.master else None
+        if key is None:
+            raise Locked("locked")
+        return key
+
     def security(self) -> dict:
         m = self.master
         return {"store": m.kind if m else "locked", "secure": bool(m and m.secure)}

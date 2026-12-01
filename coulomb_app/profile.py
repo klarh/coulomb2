@@ -784,11 +784,12 @@ class Profile:
     def view(self, route: list) -> dict:
         return self.app.view(list(route))
 
-    def blob(self, oid: str) -> str | None:
-        """An image this device holds, base64 (ours, or a followed account's)."""
+    def blob(self, oid: str, fetch: bool = False) -> str | None:
+        """An image this device holds, base64 (ours, or a followed account's).
+        `fetch`: if it isn't held, from its owner's site."""
         from microblog.media import IMAGE_MAX
 
-        data = self.app.blob(parse_object(oid))
+        data = self.app.blob(parse_object(oid), fetch)
         if data is None or len(data) > IMAGE_MAX:  # someone else's oversized blob isn't shown
             return None
         return base64.b64encode(data).decode()
@@ -1084,6 +1085,11 @@ class Profile:
                 self._finish_join()
             except Exception:  # noqa: BLE001, S110 -- tried again at the next sync
                 pass
+        changed = any(getattr(r, k, None) for r in reps.values() for k in ("added", "updated", "deleted"))
+        if changed and self.state() == "ready":
+            # what arrived can change my pages (replies to my posts, reactions): render them, so the next
+            # flush publishes them -- else they'd wait for my next change of my own
+            self.app.render()
         return sum(len(getattr(r, "added", ()) or ()) for r in reps.values())
 
     def timeline(self, n: int = 50) -> list[Post]:

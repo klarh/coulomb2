@@ -27,7 +27,7 @@ POST = f"{NS}.post@1"
 REPOST = f"{NS}.repost@1"
 LIKE = f"{NS}.like@1"
 REACT = f"{NS}.react@1"
-REACTION_MAX = 32  # characters in a reaction key (an emoji, possibly with modifiers)
+REACTION_MAX = 16  # characters in a reaction key: any emoji (the longest is 10), or a word or two (a poll)
 FOLLOW = "coulomb.follow@1"
 PROFILE = "coulomb.profile@1"
 
@@ -71,10 +71,31 @@ def like(target: bytes) -> dict:
     return {"type": LIKE, "links": [["like", target]]}
 
 
+def reaction_key(key) -> str | None:
+    """A reaction as stored and shown: one line of at most REACTION_MAX
+    characters, spaces and line breaks collapsed; None if it isn't one. Emoji sequences
+    keep their joiners and tag characters; other invisible and control
+    characters (bidi overrides...) aren't allowed."""
+    import unicodedata
+
+    if not isinstance(key, str):
+        return None
+    key = " ".join(key.split())
+    if not 0 < len(key) <= REACTION_MAX:
+        return None
+    for ch in key:
+        cat = unicodedata.category(ch)
+        if cat in ("Cc", "Co", "Cs", "Cn", "Zl", "Zp") or (cat == "Cf" and ch != "\u200d"
+                                                            and not 0xE0020 <= ord(ch) <= 0xE007F):
+            return None
+    return key
+
+
 def react(target: bytes, key: str) -> dict:
-    if not isinstance(key, str) or not 0 < len(key.strip()) <= REACTION_MAX:
-        raise ValueError("a reaction is a short text (an emoji)")
-    return {"type": REACT, "links": [["react", target]], "key": key.strip()}
+    k = reaction_key(key)
+    if k is None:
+        raise ValueError(f"a reaction is an emoji, or a short text (one line, at most {REACTION_MAX} characters)")
+    return {"type": REACT, "links": [["react", target]], "key": k}
 
 
 def follow(identity: bytes, locations: list[str]) -> dict:

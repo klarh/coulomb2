@@ -57,7 +57,7 @@ def test_post_reply_like_notifications_and_site(ab):
     home = page(world, "alice", "index.html")
     assert "Alice" in home and "hello" in home and 'href="tag/coulomb.html"' in home
     pp = page(world, "alice", post_path(p))
-    assert "hi alice!" in pp and "1 like<" in pp and "1 reply<" in pp
+    assert "hi alice!" in pp and "❤️ 1<" in pp and "1 reply<" in pp
     assert 'href="../style.css"' in pp  # relative links: works under any path prefix
     assert "Content-Security-Policy" in pp and "<script" not in pp
     assert "hello" in page(world, "alice", f"tag/{tag_slug('coulomb')}.html")
@@ -110,7 +110,7 @@ def test_deletes_and_unlikes_propagate(ab):
     assert r in rep.deleted
     publish(world, alice, "alice")
     pp = page(world, "alice", post_path(p))
-    assert "regret" not in pp and "0 likes" in pp and "0 replies" in pp
+    assert "regret" not in pp and "❤️" not in pp and "0 replies" in pp
     assert not [n for n in alice.notifications() if n.kind in ("reply", "like")]
 
 

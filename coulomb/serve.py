@@ -29,6 +29,13 @@ Tailscale); anything else needs TLS (--tls-cert/--tls-key, or a proxy).
 Everything here is optional: an identity on static hosting alone has
 messages, groups and everything else (C.L). The services add guarantees
 and speed. `wsgi_app(roles)` serves the same roles from any WSGI host.
+
+--web (part of --dev) adds a browser front end at /app/ for trying it out
+with no app: accounts sign up (with an invite, or none with
+--open-signup), post with images, reply, repost, follow, message and add
+an app as another device; each is an identity whose device lives on the
+server (coulomb_app/hosted.py). Signed-in accounts sync in the
+background; sign-ins are remembered across restarts (--web-remember-days).
 """
 
 from __future__ import annotations
@@ -52,8 +59,8 @@ from .services import (
 ROLES = ("inbox", "prekeys", "sequencer", "witness", "push", "host")
 CORS = {"Access-Control-Allow-Origin": "*", "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
         "Access-Control-Allow-Headers": "Content-Type", "Access-Control-Max-Age": "86400"}
-STATUS = {200: "200 OK", 204: "204 No Content", 404: "404 Not Found", 405: "405 Method Not Allowed",
-          413: "413 Payload Too Large"}
+STATUS = {200: "200 OK", 204: "204 No Content", 303: "303 See Other", 403: "403 Forbidden", 404: "404 Not Found",
+          405: "405 Method Not Allowed", 413: "413 Payload Too Large", 500: "500 Internal Server Error"}
 
 
 def make_roles(key: SigningKey, kv: KV, fetcher, roles=ROLES, tenants=(), open: bool = False,
@@ -79,9 +86,14 @@ def make_roles(key: SigningKey, kv: KV, fetcher, roles=ROLES, tenants=(), open: 
     return out
 
 
-def respond(roles: dict[str, Service], method: str, path: str, body: bytes = b"") -> tuple[int, dict, bytes]:
-    """(status, headers, body) for one HTTP request."""
-    path = path.split("?")[0]
+def respond(roles: dict[str, Service], method: str, path: str, body: bytes = b"", headers: dict | None = None,
+            web=None) -> tuple[int, dict, bytes]:
+    """(status, headers, body) for one HTTP request. `headers`: the
+    request's, lower-case names. `web`: the browser front end
+    (coulomb_app.hosted), at / and /app/."""
+    full, path = path, path.split("?")[0]
+    if web is not None and (path == "/" or path == "/app" or path.startswith("/app/")):
+        return web.handle(method, full, body, headers or {})  # (with its query: the emoji picker's search)
     if method == "OPTIONS":
         return 204, dict(CORS), b""
     host = roles.get("/host")
@@ -109,9 +121,9 @@ def dispatch(roles: dict[str, Service], path: str, body: bytes) -> tuple[int, by
     return status, out
 
 
-def wsgi_app(roles: dict[str, Service]):
-    """A WSGI application serving `roles`."""
-    limit = max_request(roles)
+def wsgi_app(roles: dict[str, Service], web=None):
+    """A WSGI application serving `roles` (and `web`, the browser front end)."""
+    limit = max(max_request(roles), web.max_request if web else 0)
 
     def app(environ, start_response):
         n = int(environ.get("CONTENT_LENGTH") or 0)
@@ -119,8 +131,10 @@ def wsgi_app(roles: dict[str, Service]):
             start_response(STATUS[413], list(CORS.items()))
             return [b""]
         body = environ["wsgi.input"].read(n) if n else b""
-        status, headers, out = respond(roles, environ.get("REQUEST_METHOD", "GET"), environ.get("PATH_INFO", ""),
-                                       body)
+        hdrs = {k[5:].lower().replace("_", "-"): v for k, v in environ.items() if k.startswith("HTTP_")}
+        qs = environ.get("QUERY_STRING")
+        path = environ.get("PATH_INFO", "") + (f"?{qs}" if qs else "")
+        status, headers, out = respond(roles, environ.get("REQUEST_METHOD", "GET"), path, body, hdrs, web)
         start_response(STATUS[status], [*headers.items(), ("Content-Length", str(len(out)))])
         return [out]
 
@@ -128,10 +142,10 @@ def wsgi_app(roles: dict[str, Service]):
 
 
 def serve(roles: dict[str, Service], host: str = "127.0.0.1", port: int = 8080,
-          tls: tuple[str, str] | None = None):  # pragma: no cover -- a socket
+          tls: tuple[str, str] | None = None, web=None):  # pragma: no cover -- a socket
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-    limit = max_request(roles)
+    limit = max(max_request(roles), web.max_request if web else 0)
 
     class H(BaseHTTPRequestHandler):
         def _go(self, method):
@@ -140,7 +154,8 @@ def serve(roles: dict[str, Service], host: str = "127.0.0.1", port: int = 8080,
                 self.send_response(413)
                 self.end_headers()
                 return
-            status, headers, out = respond(roles, method, self.path, self.rfile.read(n) if n else b"")
+            status, headers, out = respond(roles, method, self.path, self.rfile.read(n) if n else b"",
+                                           {k.lower(): v for k, v in self.headers.items()}, web)
             self.send_response(status)
             for k, v in headers.items():
                 self.send_header(k, v)
@@ -196,6 +211,12 @@ def parse_args(argv=None):
     p.add_argument("--store", default="memory:", help='"memory:", "sqlite:///path" or "postgres://…"')
     p.add_argument("--open", action="store_true", help="any identity listing this server may enroll")
     p.add_argument("--open-signup", action="store_true", help="the content host takes anyone, no invite needed")
+    p.add_argument("--web", action="store_true", help="a browser front end at /app/: sign up, post, read, follow "
+                                                      "and message with no app (for testing; --dev includes it)")
+    p.add_argument("--web-dir", metavar="DIR", help="where --web keeps its accounts (default: DIR/web with --dev, "
+                                                     "else ./web-accounts)")
+    p.add_argument("--web-remember-days", type=int, default=30, metavar="N",
+                   help="--web keeps browsers signed in for N days, across restarts (0: until a restart)")
     p.add_argument("--quota-mb", type=int, default=1024, help="bytes per site on the content host, in MB")
     p.add_argument("--tenant", action="append", default=[], metavar="ID=URL",
                    help="serve this identity (found at URL); repeatable")
@@ -208,6 +229,7 @@ def parse_args(argv=None):
     if a.dev:
         d = Path(a.dev)
         a.key, a.store, a.open, a.roles = str(d / "service.key"), f"sqlite:///{d / 'state.db'}", True, "all"
+        a.web = True
     a.public_url = public_url(a)
     return a
 
@@ -304,10 +326,16 @@ def main(argv=None):  # pragma: no cover -- a server entry point
         for name in a.invite:
             print(f"\ninvite for {name} (paste it into the app's setup):\n{invite_for(roles, a.public_url, name)}",
                   flush=True)
+    web = None
+    if a.web:
+        from coulomb_app.hosted import Web, default_dir
+
+        web = Web(roles, a.public_url, a.web_dir or default_dir(a.dev), a.web_remember_days)
+        print(f"\nin a browser (no app needed): {a.public_url}app/", flush=True)
     if a.dev:
         print(f"\ndev server: everything is in {a.dev} (delete it to start over). More invites:\n"
               f"  coulomb-serve invite NAME --dev {a.dev}", flush=True)
-    serve(roles, a.host, a.port, (a.tls_cert, a.tls_key) if a.tls_cert else None)
+    serve(roles, a.host, a.port, (a.tls_cert, a.tls_key) if a.tls_cert else None, web)
 
 
 if __name__ == "__main__":  # pragma: no cover

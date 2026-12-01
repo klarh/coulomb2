@@ -46,6 +46,7 @@ from .schema import FOLLOW, LIKE, POST, PROFILE, REACT, REPOST, first_oid, link_
 SETTINGS, MUTE, BOOKMARK = "microblog.settings@1", "microblog.mute@1", "microblog.bookmark@1"
 DRAFT = "microblog.draft@1"  # {"text", "reply_to"?, "quote"?} in the box
 MESSAGE = "microblog.message@1"  # a message's inner record: {"text", ?"reply": ref} (design C.V)
+from .render import HEART, TREE_DEPTH
 from .views import make_engine, post_path
 
 DAY_MS = 86_400_000
@@ -156,6 +157,8 @@ class App:
                 if (e.record or {}).get("key") == rec["key"]]
         if on:
             return mine[0].id if mine else self.repo.create(rec)
+        if rec["key"] == HEART:  # (a like shows as ❤️: taking ❤️ back takes the like back too)
+            mine += self._mine("links", links_prefix("like", target), LIKE)
         with self.repo.batch():
             for e in mine:
                 self.repo.delete(e.id)
@@ -646,7 +649,7 @@ class App:
         eng.refresh()
         prof = eng.get("microblog.profile@1", self.me)
         out = {"route": route, "title": prof["name"], "heading": None, "profile": self._profile_view(),
-               "cards": [], "focus": None, "ancestors": [], "replies": [], "tags": [], "newer": None, "older": None}
+               "cards": [], "focus": None, "ancestors": [], "replies": [], "tree": [], "tags": [], "newer": None, "older": None}
         kind = route[0] if route else "home"
         if kind == "home":  # private: the box's mutes apply (never part of a published page)
             muted = self.muted()
@@ -670,11 +673,24 @@ class App:
             eid = parse_object(route[1])
             t = eng.get("microblog.thread@1", eid)
             out.update(title="Post", focus=self.card(eid), ancestors=[self.card(e) for e in t["ancestors"]],
-                       replies=[self.card(e) for e in t["replies"]])
+                       replies=[self.card(e) for e in t["replies"]], tree=self._tree(t["replies"], 0))
         elif kind == "tags":
             out.update(title="Tags", heading="Tags", tags=[[t, c] for t, c in eng.get("microblog.tags@1").items()])
         else:
             raise ValueError(f"unknown view {kind!r}")
+        return out
+
+    def _tree(self, ids: list[bytes], level: int) -> list[dict]:
+        """Replies nested under the replies they answer: [{"card", "replies",
+        "more"}] (`more`: deeper than render.TREE_DEPTH, on the reply's page)."""
+        out, muted = [], self.muted()
+        for r in ids:
+            if owner_of(r) in muted:
+                continue
+            kids = self.engine.get("microblog.replies@1", r)
+            deeper = level + 1 < TREE_DEPTH
+            out.append({"card": self.card(r), "replies": self._tree(kids, level + 1) if deeper else [],
+                        "more": bool(kids) and not deeper})
         return out
 
     def _profile_view(self) -> dict:
@@ -705,9 +721,11 @@ class App:
                    quote=self.card(d["quote"], True) if d["quote"] and not nested else None)
         if not nested:
             out["counts"] = eng.get("microblog.counts@1", eid)
+            out["thread"] = eng.get("microblog.tree-size@1", [eid, 0])  # (replies at every level)
             out["liked"] = bool(self._mine("links", links_prefix("like", eid), LIKE))
             out["my_reactions"] = sorted({(e.record or {}).get("key") for e in
-                                          self._mine("links", links_prefix("react", eid), REACT)} - {None})
+                                          self._mine("links", links_prefix("react", eid), REACT)} - {None}
+                                         | ({HEART} if out["liked"] else set()))
             out["reposted"] = bool(self._mine("links", links_prefix("repost", eid), REPOST))
             out["bookmarked"] = eid in self.bookmarks()
         return out
@@ -727,9 +745,24 @@ class App:
         base = self.engine.get("microblog.location@1", owner_of(eid))
         return base + post_path(eid) if base else None
 
-    def blob(self, oid: bytes) -> bytes | None:
-        """An image we hold (ours, or one synced from a followed account)."""
-        return self.store.get_object(oid)
+    def blob(self, oid: bytes, fetch: bool = False) -> bytes | None:
+        """An image we hold (ours, or one synced from a followed account).
+        `fetch`: one we don't hold is fetched from its owner's site (checked
+        against its id) and kept; sync doesn't fetch images by itself."""
+        data = self.store.get_object(oid)
+        if data is None and fetch:
+            from coulomb.ids import split_oid
+            from coulomb.sync import fetch_object_any
+
+            owner = split_oid(oid)[0]
+            sub = subscriptions(self.store).get(owner)  # (where sync reads them)
+            bases = list(sub["locations"]) if sub else []
+            known = self.engine.get("microblog.location@1", owner)
+            bases += [known] if known and known not in bases else []
+            data = fetch_object_any(self.fetcher, bases, oid, "blob", media.IMAGE_MAX) if bases else None
+            if data is not None:
+                self.store.put_object(oid, "blob", data)
+        return data
 
     def name(self, owner: bytes) -> str:
         return self.engine.get("microblog.profile@1", owner)["name"]

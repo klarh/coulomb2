@@ -275,6 +275,12 @@ def settle(run):
         run(asyncio.wait(pending, timeout=2))
 
 
+def walk(widget):
+    yield widget
+    for c in getattr(widget, "children", ()):
+        yield from walk(c)
+
+
 def press(run, widget, label):
     """Press the first button under `widget` whose text starts with `label`."""
     def find(w):
@@ -308,8 +314,29 @@ def test_social_views(tmp_path, monkeypatch):
     first = app.page["cards"][0]
     assert first["embeds"][0]["held"] and first["embeds"][0]["id"] in app.blobs  # fetched and shown
 
-    press(run, app.page_box, "Like")
-    assert app.page["cards"][0]["liked"] and app.page["cards"][0]["counts"]["like"] == 1
+    press(run, app.page_box, "React")  # (a row of emoji in place of the actions)
+    press(run, app.page_box, "❤️")
+    assert app.page["cards"][0]["my_reactions"] == ["❤️"] and app.page["cards"][0]["counts"]["react"] == {"❤️": 1}
+    press(run, app.page_box, "React")
+    press(run, app.page_box, "All emoji…")  # (the whole set, searchable)
+    search = next(w for w in walk(app.page_box) if isinstance(w, toga.TextInput) and w.placeholder == "Search emoji")
+    search.value = "rocket"
+    press(run, app.page_box, "🚀")
+    assert app.page["cards"][0]["counts"]["react"] == {"❤️": 1, "🚀": 1}
+    press(run, app.page_box, "React")
+    press(run, app.page_box, "All emoji…")
+    search = next(w for w in walk(app.page_box) if isinstance(w, toga.TextInput) and w.placeholder == "Search emoji")
+    search.value = "Thursday"  # (no emoji by that name) ... and Enter reacts with the text
+    assert "No emoji by that name." in texts(app.page_box)
+    search.on_confirm()
+    settle(run)
+    assert app.page["cards"][0]["counts"]["react"] == {"❤️": 1, "🚀": 1, "Thursday": 1}
+    press(run, app.page_box, "Thursday 1 ✓")
+    press(run, app.page_box, "🚀 1 ✓")
+    press(run, app.page_box, "❤️ 1 ✓")  # (its chip takes it back)
+    assert app.page["cards"][0]["counts"]["react"] == {}
+    press(run, app.page_box, "React")
+    press(run, app.page_box, "❤️")
     press(run, app.page_box, "Reply")  # the post's page, with a reply box
     assert app.route == ["post", first["id"]]
     app.compose.value = "a reply"
@@ -416,6 +443,20 @@ def test_add_a_device_with_a_code(tmp_path, monkeypatch):
     run(app.flush_now())
     assert phone.check_grant(joined["id"]) is True
 
+    # the new device can read the code from a picture of the QR code
+    from coulomb_app import qr
+
+    shot = tmp_path / "code.png"
+    shot.write_bytes(qr.png(qr.encode(code), scale=3))
+    app.show_setup()
+    app.mode.value = "Join my identity from another device"
+
+    async def pick(dialog):
+        return str(shot)
+
+    monkeypatch.setattr(app.main_window, "dialog", pick)
+    run(app.on_scan_picture(None))
+    assert app.code_in.value == code and "Code read" in app.status.text
     app.check_emoji = True  # (the choice carries over to the other screen)
     app.show_waiting(None, joined["words"], sent=True, emoji=joined["emoji"])  # (how the new device's screen looks)
     assert joined["emoji"][0][1] in texts(app.root)

@@ -56,7 +56,7 @@ def test_views_and_actions(tmp_path):
     kinds = [c["kind"] for c in home["cards"]]
     assert kinds == ["repost", "post", "post", "post"] and home["cards"][0]["target"]["id"] == first
     card = next(c for c in home["cards"] if c["id"] == first)
-    assert card["counts"] == {"reply": 1, "repost": 1, "like": 1, "react": {}} and card["liked"] and card["reposted"]
+    assert card["counts"] == {"reply": 1, "repost": 1, "like": 1, "react": {"❤️": 1}} and card["liked"] and card["reposted"]
     assert card["tags"] == ["trip"] and card["mine"] and card["url"].startswith(LOC + "post/")
     assert [e["alt"] for e in card["embeds"]] == ["the sea", ""] and all(e["held"] for e in card["embeds"])
     q = next(c for c in home["cards"] if c["id"] == quote)
@@ -74,7 +74,7 @@ def test_views_and_actions(tmp_path):
     assert pv["focus"]["id"] == first and [r["id"] for r in pv["replies"]] == [reply]
     assert lap.view(a, ["post", reply])["ancestors"][0]["id"] == first
     page = site["post/" + first + ".html"].decode()
-    assert "and a reply" in page and "1 like" in page and "1 repost" in page
+    assert "and a reply" in page and "❤️ 1" in page and "1 repost" in page
     assert lap.view(a, ["tags"])["tags"] == [["trip", 1]]
     assert [c["id"] for c in lap.view(a, ["tag", "trip"])["cards"]] == [first]
     feed = lap.view(a, ["feed"])
