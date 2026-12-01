@@ -11,8 +11,11 @@ can't, each optional, each with the static tier as its fallback.
   * Witness (the reader's own): signed, timestamped observations of an
     identity's authority as served at a location, for first contact.
 
-The sequencer (MLS group ordering) isn't here yet: groups use pairwise
-slots on the static tier (`coulomb.dm`).
+  * Sequencer (chosen by a group's creator): one agreed order of an MLS
+    group's commits (`coulomb.mls`). It sees only ciphertext and a group
+    id. Requests are signed with the group's posting key, which members
+    get in the Welcome; each entry is signed with the sequencer's key over
+    (group, seq, hash chain), so a member can show what it was told.
 
 Wire: an HTTP POST of cbor {"op", "args"} (plus "iid", "wid", "at",
 "nonce", "sig" when a device signs it: domain "service-request"); the
@@ -45,6 +48,10 @@ INBOX_ITEMS_MAX = 10_000
 STRANGERS_PER_HOUR = 20
 PREKEYS_PER_DEVICE = 200
 CLAIMS_PER_MINUTE = 30
+SEQ_GROUPS_MAX = 10_000
+SEQ_ENTRIES_MAX = 1000  # per group: older entries are dropped (a member that far behind rejoins)
+SEQ_ENTRY_MAX = 512 * 1024
+SEQ_FETCH_MAX = 100
 
 
 class ServiceError(Exception):
@@ -96,11 +103,19 @@ def signed(device: SigningKey, iid: bytes, wid: bytes, op: str, args: dict, at: 
     return device.sign_struct("service-request", body)
 
 
+def signed_by(key: SigningKey, op: str, args: dict, at: int | None = None) -> dict:
+    """A request signed by a key that isn't a device's (a group's posting key)."""
+    body = {"op": op, "args": args, "at": now_ms() if at is None else at, "nonce": os.urandom(16)}
+    return key.sign_struct("service-request", body)
+
+
 def call(net, service: dict, op: str, args: dict | None = None, signer: tuple | None = None):
     """Call `op` on `service` ({"url", "key"}); signer: (device key, iid, wid[,
-    time in ms: the device's clock]).
+    time in ms: the device's clock]), or (a group's posting key, time in ms).
     Raises ServiceError (the service said no) or FetchError (unreachable)."""
-    if signer:
+    if signer and len(signer) == 2:
+        req = signed_by(signer[0], op, args or {}, signer[1])
+    elif signer:
         device, iid, wid, *at = signer
         req = signed(device, iid, wid, op, args or {}, at[0] if at else None)
     else:
@@ -372,6 +387,84 @@ class Witness(Service):
         return observation(auth, loc, self.clock())
 
 
+class Sequencer(Service):
+    """One agreed order of each group's handshake messages. `post` is a
+    compare-and-swap on the group's head: a commit made from an older
+    state is refused, and its author fetches, applies and tries again."""
+
+    kind = "sequencer"
+    ops: ClassVar[dict[str, str]] = {"create": "create", "post": "post", "fetch": "fetch"}
+
+    def initial(self):
+        return {"groups": {}}
+
+    def _group(self, req: dict, key: bytes | None = None) -> dict:
+        a = req["args"]
+        gid = a.get("group")
+        if not (isinstance(gid, bytes) and len(gid) == 16):
+            raise ServiceError("bad group id")
+        g = self.state["groups"].get(gid.hex())
+        if key is None:
+            if g is None:
+                raise ServiceError("no such group")
+            key = g["key"]
+        if not verify_struct(key, "service-request", req):
+            raise ServiceError("bad request signature")
+        self._fresh(req)
+        return g
+
+    def create(self, req):
+        key = req["args"].get("key")
+        if not isinstance(key, bytes):
+            raise ServiceError("bad posting key")
+        if self._group(req, key) is not None:
+            raise ServiceError("that group exists")
+        if len(self.state["groups"]) >= SEQ_GROUPS_MAX:
+            raise ServiceError("this sequencer is full")
+        self.state["groups"][req["args"]["group"].hex()] = {"key": key, "entries": [], "base": 0,
+                                                            "chain": bytes(32)}
+        self.save()
+        return {"seq": 0, "chain": bytes(32)}
+
+    def post(self, req):
+        g, a = self._group(req), req["args"]
+        head = g["base"] + len(g["entries"])
+        if a.get("after") != head:
+            raise ServiceError(f"conflict: the group is at {head}")
+        data = a.get("data")
+        if not isinstance(data, bytes) or len(data) > SEQ_ENTRY_MAX:
+            raise ServiceError("bad entry")
+        h = hashlib.sha256(data).digest()
+        chain = hashlib.sha256(g["chain"] + h).digest()
+        entry = self.key.sign_struct("sequencer-entry", {"group": a["group"], "seq": head + 1, "h": h,
+                                                         "chain": chain, "at": self.clock()})
+        g["entries"].append({**entry, "data": data})
+        g["chain"] = chain
+        drop = len(g["entries"]) - SEQ_ENTRIES_MAX
+        if drop > 0:
+            del g["entries"][:drop]
+            g["base"] += drop
+        self.save()
+        return {"seq": head + 1}
+
+    def fetch(self, req):
+        g, after = self._group(req), req["args"].get("after")
+        if not isinstance(after, int) or after < g["base"]:
+            raise ServiceError(f"entries up to {g['base']} are gone")
+        return g["entries"][after - g["base"]:after - g["base"] + SEQ_FETCH_MAX]
+
+
+def check_entry(service_key: bytes, group: bytes, prev_seq: int, prev_chain: bytes, entry: dict) -> bool:
+    """Is `entry` the sequencer's signed next entry after (prev_seq, prev_chain)?"""
+    if not isinstance(entry, dict) or not isinstance(entry.get("data"), bytes):
+        return False
+    body = {k: v for k, v in entry.items() if k != "data"}
+    h = hashlib.sha256(entry["data"]).digest()
+    return (body.get("group") == group and body.get("seq") == prev_seq + 1 and body.get("h") == h
+            and body.get("chain") == hashlib.sha256(prev_chain + h).digest()
+            and verify_struct(service_key, "sequencer-entry", body))
+
+
 def observation(auth: VerifiedAuthority, location: str, at: int) -> dict:
     env = auth.envelope
     return {"iid": auth.id, "gen": auth.gen, "rev": auth.rev, "digest": auth.digest, "chain": auth.chain,
@@ -437,7 +530,7 @@ def serve(service: Service, host: str = "127.0.0.1", port: int = 8080):  # pragm
 
 
 def main(argv=None):  # pragma: no cover -- a server entry point
-    """python -m coulomb.services inbox|prekeys|witness --key FILE --state FILE
+    """python -m coulomb.services inbox|prekeys|witness|sequencer --key FILE --state FILE
     [--identity ID --location URL ...] [--port N]"""
     import argparse
 
@@ -445,7 +538,7 @@ def main(argv=None):  # pragma: no cover -- a server entry point
     from .transport import HttpFetcher
 
     p = argparse.ArgumentParser(prog="coulomb.services")
-    p.add_argument("kind", choices=["inbox", "prekeys", "witness"])
+    p.add_argument("kind", choices=["inbox", "prekeys", "witness", "sequencer"])
     p.add_argument("--key", required=True, help="the service's signing key (created if missing)")
     p.add_argument("--state", required=True)
     p.add_argument("--identity")
@@ -460,6 +553,8 @@ def main(argv=None):  # pragma: no cover -- a server entry point
     key = SigningKey(kp.read_bytes())
     if a.kind == "witness":
         svc = Witness(key, HttpFetcher(), state_path=a.state)
+    elif a.kind == "sequencer":
+        svc = Sequencer(key, state_path=a.state)
     else:
         cls = Inbox if a.kind == "inbox" else Prekeys
         svc = cls(key, parse_identity(a.identity), a.location, HttpFetcher(), state_path=a.state)

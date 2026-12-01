@@ -35,6 +35,10 @@ DOMAINS = frozenset(
         "onetime-prekey",
         "service-request",
         "service-response",
+        "mls-commit",
+        "mls-group-info",
+        "mls-message",
+        "sequencer-entry",
     }
 )
 

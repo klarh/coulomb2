@@ -23,7 +23,7 @@ import re
 from dataclasses import dataclass
 
 from coulomb.box import KEYRING, SEALED
-from coulomb.dm import DEVKEYS, GROUP, RESET, TRANSFER, DMError
+from coulomb.dm import DEVKEYS, GROUP, MLS_WELCOME, RESET, TRANSFER, DMError
 from coulomb.ids import (
     ckey,
     entity_of_key,
@@ -400,7 +400,7 @@ class App:
             elif t == "coulomb.dm-device@1":
                 out.append({"id": x["id"], "at": x["at"],
                             "notice": f"{self.name(iid) or 'they'} added a device ({x['inner'].get('label', '')})"})
-            elif t == GROUP:
+            elif t in (GROUP, MLS_WELCOME):
                 continue
         return out
 

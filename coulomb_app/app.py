@@ -1035,7 +1035,7 @@ class CoulombApp(toga.App):
                             [x for x in sv["services"] if x is not s])), "quiet") if sv["admin"] else None,
                         align_items="center", margin_bottom=M))
         if sv["admin"]:
-            self.svc_kind = theme.selection(["inbox", "prekeys"])
+            self.svc_kind = theme.selection(["inbox", "prekeys", "sequencer"])
             self.svc_url = toga.TextInput(placeholder="https://inbox.you.example/")
             self.svc_key = toga.TextInput(placeholder="the key it printed when it started")
             box.add(field("Kind", self.svc_kind), field("Address", self.svc_url), field("Service key", self.svc_key),

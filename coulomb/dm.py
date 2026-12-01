@@ -5,8 +5,9 @@ the pair's weekly tag.
 
 Records:
   * `coulomb.devkeys@1`, one per device, signed by its device key:
-      {"wid", "ik", "spk": [id, pub], "pqspk": [id, pub], "dbox", "at", "sig"}
-    The signed prekeys rotate every 7 days; the device keeps the two before.
+      {"wid", "ik", "spk": [id, pub], "pqspk": [id, pub], "kp", "dbox", "at", "sig"}
+    The signed prekeys and the MLS key package `kp` (an X-Wing key) rotate
+    every 7 days; the device keeps the two before.
   * a message is a `coulomb.sealed@1`:
       {"suite": 1, "tag", "from": sender wid, "seal": {"ratchet": [slot...]},
        "body": ChaCha20-Poly1305(K, padded cbor(inner)), "nonce"}
@@ -20,11 +21,12 @@ never enters the store or any index.
 
 from __future__ import annotations
 
+import hashlib
 import os
 import random
 from pathlib import Path
 
-from . import chacha, hpke, mlkem, ratchet, x25519
+from . import chacha, hpke, mlkem, mls, ratchet, x25519
 from .box import SEALED, SUITE, _aad, _pad, _unpad, tag_from_shared
 from .codec import decode, encode
 from .crypto import CryptoError, SigningKey, verify_struct
@@ -37,6 +39,7 @@ RESET = "coulomb.dm-reset@1"
 TRANSFER = "coulomb.dm-transfer@1"
 HISTORY = "coulomb.dm-history@1"
 GROUP = "coulomb.dm-group@1"  # a group's state, sent to each member over the pairwise sessions
+MLS_WELCOME = "coulomb.mls-welcome@1"  # an MLS Welcome, sent over the pairwise sessions
 WEEK_MS = 7 * 86400 * 1000
 PREKEY_MS = WEEK_MS
 KEEP_PREKEYS = 3  # the current signed prekey and the two before it
@@ -129,7 +132,7 @@ class Messenger:
         dbox = hpke.xwing_public(repo.keys["dbox"])
         stale = not st["spk"] or now - st["spk"][0][2] >= PREKEY_MS
         if not (force or stale or st["devkeys"] is None or st.get("dbox") != dbox
-                or st.get("wid") != wid):
+                or st.get("wid") != wid or not st.get("kp")):
             e = repo.store.entity(st["devkeys"])
             if e is not None and e.live:
                 return st["devkeys"]
@@ -137,9 +140,13 @@ class Messenger:
             st["spk"].insert(0, [os.urandom(8), x25519.generate(), now])
             st["pq"].insert(0, [os.urandom(8), mlkem.generate(), now])
             del st["spk"][KEEP_PREKEYS:], st["pq"][KEEP_PREKEYS:]
+        if stale or st.get("wid") != wid or not st.get("kp"):
+            st.setdefault("kp", []).insert(0, [hpke.xwing_generate(), now])
+            del st["kp"][KEEP_PREKEYS:]
         rec = {"type": DEVKEYS, "wid": wid, "ik": x25519.public(st["ik"]),
                "spk": [st["spk"][0][0], x25519.public(st["spk"][0][1])],
-               "pqspk": [st["pq"][0][0], mlkem.public(st["pq"][0][1])], "dbox": dbox, "at": now,
+               "pqspk": [st["pq"][0][0], mlkem.public(st["pq"][0][1])], "kp": hpke.xwing_public(st["kp"][0][0]),
+               "dbox": dbox, "at": now,
                "nonce": os.urandom(16)}
         rec = SigningKey(repo.keys["publisher"]).sign_struct("devkeys", rec)
         old = repo.store.entity(st["devkeys"]) if st["devkeys"] and st.get("wid") == wid else None
@@ -587,6 +594,9 @@ class Messenger:
                 self.st.setdefault("tokens_in", {})[owner.hex()] = tok
         if inner["type"] == GROUP and isinstance(conv, bytes):
             self._absorb_group(inner, owner)
+        if inner["type"] == MLS_WELCOME and isinstance(conv, bytes):
+            self._absorb_welcome(inner, owner)
+            inner = {"type": MLS_WELCOME, "group": inner.get("group"), "name": inner.get("name")}  # no secrets kept
         if self._remember(e.id, conv, owner, rec["from"], e.created, inner, **extra):
             return self.st["history"][-1]
         return None
@@ -633,6 +643,7 @@ class Messenger:
                         if item:
                             new.append(item)
         new += self._receive_groups()
+        new += self.receive_mls()
         new += self.fetch_inbox(peers)
         self.save()
         return new
@@ -727,7 +738,7 @@ class Messenger:
         """[(peer or group id, latest at)], newest first."""
         latest = {}
         for x in self.st["history"]:
-            if x["inner"]["type"] in (RESET, GROUP):
+            if x["inner"]["type"] in (RESET, GROUP, MLS_WELCOME):
                 continue
             latest[x["conv"]] = max(latest.get(x["conv"], 0), x["at"])
         return sorted(latest.items(), key=lambda kv: -kv[1])
@@ -799,6 +810,12 @@ class Messenger:
             tags = [self.group_tag(g, e) for e in range(ep - WINDOW_WEEKS, ep + 2)]
             for m in g["members"]:
                 out.setdefault(m, []).extend(tags)
+        for g in self.st.get("mls", {}).values():
+            if g["state"].get("removed"):
+                continue
+            tags = self._mls_tags(g["state"])
+            for m in {x["iid"] for x in mls.members(g["state"])}:
+                out.setdefault(m, []).extend(tags)
         return out
 
     def _receive_groups(self) -> list[dict]:
@@ -819,6 +836,264 @@ class Messenger:
                         if item:
                             new.append(item)
         return new
+
+    # --- MLS groups, ordered by a sequencer (C.B.9) -------------------------------------
+
+    def _device(self) -> SigningKey:
+        return SigningKey(self.repo.keys["publisher"])
+
+    def _kps(self) -> dict[bytes, tuple[bytes, bytes]]:
+        out = {}
+        for seed, _at in self.st.get("kp", []):
+            pub = hpke.xwing_public(seed)
+            out[mls.kp_id(pub)] = (seed, pub)
+        return out
+
+    def _packages(self, iids: list[bytes]) -> list[dict]:
+        """Verified key packages of every device of `iids` (ours: the other ones)."""
+        out = []
+        for iid, wid, dk in self._targets([i for i in iids if i != self.repo.iid]):
+            if iid == self.repo.iid and self.repo.iid not in iids:
+                continue
+            g = self.authority(iid).writers.get(wid)
+            if dk.get("kp") and g and g.get("device"):
+                out.append({"iid": iid, "device": g["device"], "devkeys": dk})
+        return out
+
+    def _mls(self, gid: str) -> dict:
+        g = self.st.get("mls", {}).get(gid)
+        if g is None or g["state"].get("removed"):
+            raise DMError("no such group")
+        return g
+
+    def _seq_call(self, g: dict, op: str, args: dict):
+        from .services import ServiceError, call
+        from .transport import FetchError
+
+        try:
+            return call(self._net(), g["seq"], op, args, (SigningKey(g["post"]), self.repo.clock()))
+        except FetchError as e:
+            raise DMError(f"the group's sequencer is unreachable: {e}") from None
+        except ServiceError as e:
+            raise DMError(f"the group's sequencer said: {e}") from None
+
+    def create_mls_group(self, members: list[bytes], name: str = "", sequencer: dict | None = None) -> str:
+        """An MLS group with every device of `members` (identities, besides
+        us) and of ours, ordered by `sequencer` (default: the one our
+        authority lists). Returns the group id."""
+        svc = sequencer or self.repo.authority.service("sequencer")
+        if svc is None:
+            raise DMError("an MLS group needs a sequencer: list one under your services")
+        members = sorted({m for m in members if m != self.repo.iid})
+        if self.ensure_devkeys() is None:
+            raise DMError("this device isn't granted yet")
+        adds = self._packages([*members, self.repo.iid])
+        gid, post, seed = os.urandom(16), SigningKey.generate(), hpke.xwing_generate()
+        leaf = {"pub": hpke.xwing_public(seed), "sig": self._device().public, "iid": self.repo.iid,
+                "wid": self.repo.keys["wid"]}
+        g = {"state": mls.create(gid, leaf, seed), "name": name, "seq": {"url": svc["url"], "key": svc["key"]},
+             "post": post.seed, "head": 0, "chain": bytes(32), "at": self.repo.clock()}
+        self._seq_call(g, "create", {"group": gid, "key": post.public})
+        self.st.setdefault("mls", {})[gid.hex()] = g
+        self._mls_commit(gid.hex(), adds=adds)
+        return gid.hex()
+
+    def mls_add(self, gid: str, iid: bytes):
+        """Add every device of `iid` (one commit, and a Welcome)."""
+        g = self._mls(gid)
+        have = {(x["iid"], x["wid"]) for x in mls.members(g["state"])}
+        adds = [a for a in self._packages([iid]) if (a["iid"], a["devkeys"]["wid"]) not in have]
+        if adds:
+            self._mls_commit(gid, adds=adds)
+
+    def mls_remove(self, gid: str, iid: bytes):
+        """Remove every device of `iid`: nothing sent from the next epoch on
+        opens for it."""
+        g = self._mls(gid)
+        leaves = [x["leaf"] for x in mls.members(g["state"]) if x["iid"] == iid]
+        if iid == self.repo.iid or not leaves:
+            raise DMError("not a member (or that's you)")
+        self._mls_commit(gid, removes=leaves)
+
+    def mls_update(self, gid: str):
+        """A commit with nothing but a new path: new keys for this device
+        (forward secrecy and healing for the whole group)."""
+        self._mls_commit(gid)
+
+    def _mls_commit(self, gid: str, adds=(), removes=(), tries: int = 3):
+        g = self._mls(gid)
+        for _ in range(tries):
+            self.sync_mls(gid)
+            try:
+                new, msg, welcome = mls.commit(g["state"], self._device(), list(adds), list(removes))
+            except mls.MLSError as e:
+                raise DMError(str(e)) from None
+            data = encode(msg)
+            g["pending"] = {"h": hashlib.sha256(data).digest(), "state": new}
+            try:
+                self._seq_call(g, "post", {"group": g["state"]["gid"], "after": g["head"], "data": data})
+            except DMError as e:
+                g.pop("pending", None)
+                if "conflict" in str(e):
+                    continue  # someone else committed first: apply theirs, then try again
+                raise
+            self.save()
+            self.sync_mls(gid)
+            if welcome:
+                self._send_welcome(gid, g, welcome, {a["iid"] for a in adds})
+            return
+        raise DMError("the group kept changing; try again")
+
+    def _send_welcome(self, gid: str, g: dict, welcome: dict, to: set[bytes]):
+        """Over the pairwise sessions to each added identity; our own other
+        devices get the copy every message to a peer gets."""
+        to.discard(self.repo.iid)
+        if not to:
+            others = sorted({x["iid"] for x in mls.members(g["state"])} - {self.repo.iid})
+            to = set(others[:1])
+        inner = {"type": MLS_WELCOME, "group": gid, "name": g["name"], "welcome": welcome, "sequencer": g["seq"],
+                 "post": g["post"], "head": g["head"], "chain": g["chain"]}
+        for iid in sorted(to):
+            self.send(iid, inner)
+
+    def _absorb_welcome(self, inner: dict, sender: bytes):
+        gid = inner.get("group")
+        cur = self.st.get("mls", {}).get(gid)
+        if not isinstance(gid, str) or (cur is not None and not cur["state"].get("removed")):
+            return
+        try:
+            st = mls.join(inner["welcome"], self._kps())
+        except (mls.MLSError, KeyError, TypeError):
+            self.st.setdefault("flags", []).append({"at": self.repo.clock(), "what": "a bad group welcome"})
+            return
+        if st is None or st["gid"].hex() != gid or sender not in {x["iid"] for x in mls.members(st)}:
+            return
+        self.st.setdefault("mls", {})[gid] = {
+            "state": st, "name": str(inner.get("name", "")), "seq": inner["sequencer"], "post": inner["post"],
+            "head": inner["head"], "chain": inner["chain"], "at": self.repo.clock()}
+
+    def sync_mls(self, gid: str) -> int:
+        """Apply the sequencer's new entries in order: each valid commit
+        starts the next epoch, anything else is skipped (by every member
+        alike). Returns how many entries were read."""
+        from .services import check_entry
+
+        g, got = self._mls(gid), 0
+        while True:
+            entries = self._seq_call(g, "fetch", {"group": g["state"]["gid"], "after": g["head"]})
+            for e in entries:
+                if not check_entry(g["seq"]["key"], g["state"]["gid"], g["head"], g["chain"], e):
+                    self.st.setdefault("flags", []).append(
+                        {"at": self.repo.clock(), "what": "the group's sequencer sent an entry that doesn't "
+                                                          "follow its own hash chain"})
+                    self.save()
+                    raise DMError("the group's sequencer isn't consistent")
+                g["head"], g["chain"], got = e["seq"], e["chain"], got + 1
+                pend = g.get("pending")
+                if pend and pend["h"] == e["h"]:
+                    g["state"] = pend["state"]
+                    del g["pending"]
+                    continue
+                try:
+                    g["state"] = mls.process(g["state"], decode(e["data"]))
+                except (mls.MLSError, ValueError):
+                    continue
+                if g["state"].get("removed"):
+                    self.save()
+                    return got
+            if len(entries) < 100:
+                break
+        self.save()
+        return got
+
+    def _mls_tags(self, state: dict) -> list[bytes]:
+        ep = epoch(self.repo.clock())
+        return [mls.tag(state, int(e), w) for e in state["epochs"] for w in range(ep - WINDOW_WEEKS, ep + 2)]
+
+    def send_mls(self, gid: str, inner: dict) -> bytes:
+        """Publish `inner` to the group under this epoch's tag (after reading
+        the sequencer, so it's the latest epoch we can know)."""
+        g = self._mls(gid)
+        try:
+            self.sync_mls(gid)
+        except DMError:
+            pass  # unreachable: send in the epoch we have
+        g = self._mls(gid)
+        now, me = self.repo.clock(), self.repo.iid
+        inner = {**inner, "group": gid}
+        st = g["state"]
+        tag, nonce = mls.tag(st, st["epoch"], epoch(now)), os.urandom(16)
+        st, msg = mls.encrypt(st, self._device(), _pad(encode(inner)), _aad(me, nonce, tag))
+        eid = self.repo.create({"type": SEALED, "suite": SUITE, "tag": tag, "seal": {"mls": msg}, "nonce": nonce})
+        g["state"] = st
+        self._remember(eid, gid, me, self.repo.keys["wid"], now, inner)
+        self.save()
+        return eid
+
+    def receive_mls(self) -> list[dict]:
+        """New messages in our MLS groups (each group's sequencer read first)."""
+        store, new = self.repo.store, []
+        for gid, g in list(self.st.get("mls", {}).items()):
+            if g["state"].get("removed"):
+                continue
+            try:
+                self.sync_mls(gid)
+            except DMError:
+                pass
+            g = self.st["mls"][gid]
+            if g["state"].get("removed"):
+                continue
+            owners = sorted({x["iid"] for x in mls.members(g["state"])})
+            for tag in self._mls_tags(g["state"]):
+                for owner in owners:
+                    for k, _ in store.range("time", *prefix_range(tag_prefix(tag)), owner=owner):
+                        e = store.entity(entity_of_key(k))
+                        if not (e and e.live and e.type == SEALED) or e.id.hex() in self.st["seen"]:
+                            continue
+                        item = self._open_mls(g, gid, e, owner, tag)
+                        if item:
+                            new.append(item)
+        self.save()
+        return new
+
+    def _open_mls(self, g: dict, gid: str, e, owner: bytes, tag: bytes) -> dict | None:
+        rec = e.record
+        msg = (rec.get("seal") or {}).get("mls")
+        if not isinstance(msg, dict) or not isinstance(rec.get("nonce"), bytes):
+            return None
+        try:
+            r = mls.decrypt(g["state"], msg, _aad(owner, rec["nonce"], tag))
+        except mls.MLSError:
+            self.st["seen"][e.id.hex()] = 1
+            return None
+        if r is None:
+            return None
+        st, leaf, pt = r
+        who = st["epochs"][str(msg["epoch"])]["who"][str(leaf)]
+        try:
+            inner = decode(_unpad(pt))
+        except ValueError:
+            inner = None
+        g["state"] = st
+        self.st["seen"][e.id.hex()] = 1
+        if who[0] != owner or not (isinstance(inner, dict) and isinstance(inner.get("type"), str)):
+            return None  # republished by someone else, or not a record
+        if self._remember(e.id, gid, owner, who[1], e.created, inner):
+            return self.st["history"][-1]
+        return None
+
+    def mls_groups(self) -> list[dict]:
+        """[{"id", "name", "members": [iid], "epoch", "code"}]: "code" is the
+        epoch authenticator's first bytes, for members to compare (a
+        sequencer showing members different orders makes them differ)."""
+        out = []
+        for gid, g in self.st.get("mls", {}).items():
+            st = g["state"]
+            if st.get("removed"):
+                continue
+            out.append({"id": gid, "name": g["name"], "members": sorted({x["iid"] for x in mls.members(st)}),
+                        "epoch": st["epoch"], "code": st["auth"][:10].hex()})
+        return out
 
     # --- history on other devices (opt-in) -----------------------------------------------
 

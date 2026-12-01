@@ -774,7 +774,7 @@ Start with the smallest verifiable `mine` checkpoint, the three core maps, one f
 | Page chunking parameter | target 20, max 3×target, min-size merging opt-in (M5 measurement) | app UX feedback |
 | Secret key storage | **decided:** sealed (`coulomb.vault`) under a keystore- or passphrase-derived master key, in the app and the CLI (II.14) | — |
 | Recovery-key rotation | not supported (new identity); recovery itself works (`take_over`, C.R) | specified: pre-rotated user-defined recovery policies and resets (C.P) |
-| Private data (follows, mutes, drafts) and direct messages | **implemented (C.B):** private follows by default, mutes, bookmarks and drafts in the personal box; messages on PQXDH and the Double Ratchet (static tier); inbox, prekey and witness services | the sequencer with MLS groups (C.B.9); external review (C.B.10 step 7) before messages are offered to anyone |
+| Private data (follows, mutes, drafts) and direct messages | **implemented (C.B):** private follows by default, mutes, bookmarks and drafts in the personal box; messages on PQXDH and the Double Ratchet (static tier); inbox, prekey, witness and sequencer services; MLS groups; the box backup key | groups in the app; external review (C.B.10 step 7) before messages are offered to anyone |
 | Multiple competing publishers per view | **decided (v4, C.D):** every device publishes `mine` by pull-bump-push; siblings are tolerated; confirmation guarantees convergence. `full` stays with the publishers its scope names | — |
 | Notification/inbox for unknown repliers | messages: an identity's inbox takes message requests from strangers (C.B.9); public replies stay follow-based | Stage 1 design |
 | Encrypted/private messages | **implemented (C.B.7, C.B.9)** | external review |
@@ -1697,10 +1697,10 @@ state, starts a new session to the sender device and sends a control message
 
 ### C.B.9 Live services
 
-**Status: inbox, prekeys and witness implemented** (`coulomb/services.py`; tests in
-`tests/test_services.py`); the **sequencer and MLS groups are not** (groups use pairwise slots,
-C.B.7). Each service runs as `python -m coulomb.services inbox|prekeys|witness`, a small HTTP
-server that keeps its state in one file and prints its key. The authority lists `services`
+**Status: implemented** (`coulomb/services.py`, `coulomb/mls.py`; tests in
+`tests/test_services.py`, `tests/test_mls.py`, `tests/test_mls_groups.py`). Each service runs as
+`python -m coulomb.services inbox|prekeys|witness|sequencer`, a small HTTP server that keeps its
+state in one file and prints its key. The authority lists `services`
 (≤ 8; kinds inbox, prekeys, sequencer). Differences from the plan below:
 - **Fallback is immediate:** an unreachable inbox falls back to publishing at once (marked on the
   message), not after 10 minutes of retries. "Live required" fails instead.
@@ -1708,8 +1708,37 @@ server that keeps its state in one file and prints its key. The authority lists 
   message request opens without following them.
 - **The sender's own copy** goes to its own inbox as a device-signed submission (not counted
   as a stranger's).
+- **MLS** (`coulomb/mls.py`) is TreeKEM and the key schedule following RFC 9420's structure, with
+  this project's primitives (X-Wing HPKE, HKDF-SHA256, ChaCha20-Poly1305, Ed25519). It is not
+  wire-compatible with MLS, and has had no review: part of step 7. Simplifications:
+  - commits carry their proposals (adds, removes) by value and always an UpdatePath; there are
+    no standalone proposals, external commits, PSKs or tree truncation;
+  - a device's key package is `kp` in its devkeys (an X-Wing key, rotated weekly like the
+    signed prekeys). It serves for the Welcome and as the first leaf key, until the device's
+    first commit replaces it (`mls_update`);
+  - each leaf's message chain is derived from the epoch's encryption secret by label, not
+    through a secret tree. All chains are derived when the epoch starts, and the secret is
+    deleted.
+- **Groups.** `Messenger.create_mls_group` adds every device of each member (and our other
+  devices); `mls_add`, `mls_remove`, `mls_update`; `send_mls` publishes under the epoch's
+  exporter tag (weekly, for the last three epochs); `receive` reads the sequencer, then the
+  tags. Welcomes go over the pairwise sessions (`coulomb.mls-welcome@1`; the history keeps it
+  without its secrets). Pairwise groups (C.B.7) stay for when there is no sequencer.
+- **The sequencer** sees a group id, sizes and times, never members or content. Requests are
+  signed with the group's posting key, which comes in the Welcome. `post` is a compare-and-swap
+  on the head, so a commit made from a stale state is refused and its author applies the newer
+  ones and tries again. Each entry is signed over `(group, seq, h, chain)`; members check the
+  chain and flag a break. Members apply the first valid commit for their epoch and skip
+  anything else; the check is the same for everyone, so all skip alike.
+- **A sequencer showing members different orders** splits the group into parts that stop
+  hearing each other (each part has its own epoch keys and tags). `mls_groups` shows each
+  member a group code from the epoch authenticator to compare; comparing automatically isn't
+  done.
 - **Not yet:** push, witnesses standing in for a lapsed recovery location (C.P.3), and asking
   witnesses on first contact anywhere but the app's follow (it checks when witnesses are set).
+  MLS groups: adding a member's new device automatically, leaving a group, groups in the app,
+  and rotating the posting key on removal (a removed member can still post junk, which
+  everyone skips).
 
 An identity lists its services in the authority. Admins edit the list like locations, and
 each service signs its responses with its own key:
@@ -1826,9 +1855,8 @@ each service signs its responses with its own key:
    then prekeys, then witnesses, then the sequencer with MLS.
 7. **External review** of steps 2, 3 and 5 before messages are offered to anyone.
 
-**Progress:** steps 1–5 are done, the box backup key (C.B.2) included. Step 6 has the inbox,
-prekeys and witnesses; the sequencer with MLS is open. Step 7 is for people outside this
-project.
+**Progress:** steps 1–6 are done, the box backup key (C.B.2) included. Step 7 is for people
+outside this project.
 
 ---
 
