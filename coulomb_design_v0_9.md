@@ -1704,8 +1704,19 @@ state, starts a new session to the sender device and sends a control message
 from `coulomb-serve` with chosen roles, on a key-value store, serving many identities (C.L.2).
 The authority lists `services`
 (≤ 8; kinds inbox, prekeys, sequencer). Differences from the plan below:
-- **Fallback is immediate:** an unreachable inbox falls back to publishing at once (marked on the
-  message), not after 10 minutes of retries. "Live required" fails instead.
+- **Retries, as planned** (`Messenger.retry_outbox`, run by each sync; tests in
+  `tests/test_retry.py`):
+  - **Waiting:** a message whose inbox is out of reach waits ("waiting for their inbox") and is
+    tried again at each sync, at most every 30 s.
+  - **Live preferred:** after 10 minutes the message is published, marked "their inbox was
+    unreachable".
+  - **Live required:** the message keeps waiting until the inbox takes it, or the sender drops it
+    (`unsend`).
+  - **Idempotent tries:** every try keeps the message's nonce, and so its ref; the content key
+    is fresh each time. A try that got through although its answer was lost, followed by
+    another, is read once.
+  - **If they drop their inbox, or the conversation is set to static,** the message is
+    published at the next sync.
 - **The inbox item** carries the sender's identity envelope and device keys, so a stranger's
   message request opens without following them.
 - **The sender's own copy** goes to its own inbox as a device-signed submission (not counted
@@ -2074,8 +2085,7 @@ service's own key. On top of that:
 1. The state interface, many tenants, and `coulomb-serve` with roles. **Done** (C.L.2), with the
    requirements of C.L.0: static-tier groups in the app and the app's polling loop.
 2. The push service, wake tokens, the app's sync loop, and wake calls from the inbox and the
-   sequencer. **Done**, except the 10-minute retry of C.B.9 (an unreachable inbox still falls back
-   to publishing at once).
+   sequencer. **Done**, with the 10-minute retry of C.B.9.
 3. The sequencer relay. **Done.**
 4. The content host.
 5. The query layer, designed together with public rooms.

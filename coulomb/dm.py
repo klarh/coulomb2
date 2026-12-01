@@ -53,6 +53,9 @@ KEEP_PREKEYS = 3  # the current signed prekey and the two before it
 MAX_SLOTS = 32
 SESSIONS_PER_DEVICE = 3
 RESET_EVERY_MS = 86400 * 1000
+RETRY_MS = 10 * 60 * 1000  # how long a message waits for an unreachable inbox before it's published
+RETRY_EVERY_MS = 30 * 1000  # tries of a waiting message (at syncs) at most this often
+WAITING = "waiting for their inbox"
 WINDOW_WEEKS = 4  # how far back a device looks for messages it hasn't read
 GROUP_GRACE_MS = 86400 * 1000  # how long other members wait before doing a group's upkeep themselves
 TRANSFER_MAX = 200 * 1024
@@ -360,11 +363,13 @@ class Messenger:
             raise DMError(f"more than {MAX_SLOTS} devices")
         return targets
 
-    def _build(self, members: list[bytes], tag: bytes, secret: bytes, inner: dict) -> tuple[dict, list, list]:
+    def _build(self, members: list[bytes], tag: bytes, secret: bytes, inner: dict,
+               nonce: bytes | None = None) -> tuple[dict, list, list]:
         """(the record's common fields, [slots for members' devices], [slots
-        for our own other devices])."""
+        for our own other devices]). A given `nonce` keeps a message's ref
+        across tries (the content key is fresh each time)."""
         me = self.repo.iid
-        k, nonce = os.urandom(32), os.urandom(16)
+        k, nonce = os.urandom(32), nonce or os.urandom(16)
         binding = _aad(me, nonce, tag)
         ikey = self._init_key(secret, tag)
         theirs, ours = [], []
@@ -387,9 +392,10 @@ class Messenger:
         random.SystemRandom().shuffle(slots)
         return {**common, "seal": {"ratchet": slots}}
 
-    def _seal(self, members: list[bytes], tag: bytes, secret: bytes, inner: dict) -> tuple[bytes, bytes]:
+    def _seal(self, members: list[bytes], tag: bytes, secret: bytes, inner: dict,
+              nonce: bytes | None = None) -> tuple[bytes, bytes]:
         """Publish a message; (its entity id, its ref)."""
-        common, theirs, ours = self._build(members, tag, secret, inner)
+        common, theirs, ours = self._build(members, tag, secret, inner, nonce)
         return self.repo.create(self._record(common, theirs + ours)), message_id(self.repo.iid, common["nonce"])
 
     def _envelope(self, to: bytes, about: bytes, rec: dict, at: int) -> bytes:
@@ -452,32 +458,38 @@ class Messenger:
         mode, auth = self.delivery(peer), self.authority(peer)
         inbox = auth.service("inbox") if auth and mode != "static" else None
         sent = self._with_wake(peer, self._with_token(peer, inner))
-        via = "published"
         if inbox is None and mode == "required":
             raise DMError("they have no inbox, and this conversation requires one")
         if inbox is not None:
+            nonce = os.urandom(16)
             try:
-                mid, extra = self._send_live(peer, inbox, tag, secret, sent, now)
+                mid, extra = self._send_live(peer, inbox, tag, secret, sent, now, nonce)
                 self._remember(mid, peer, self.repo.iid, self.repo.keys["wid"], now, inner, via="inbox", ref=mid,
                                **extra)
                 self.save()
                 return mid
             except (ServiceError, FetchError, OSError) as e:
-                if mode == "required":
-                    self.save()
-                    raise DMError(f"their inbox didn't take it: {e}") from None
-                via = "published (their inbox was unreachable)"
+                # Their inbox is listed but out of reach: wait and retry (`retry_outbox`,
+                # at each sync). "Live preferred" publishes after RETRY_MS; "live
+                # required" keeps waiting. The nonce, and so the ref, stays the same,
+                # so a try that got through after all is read once.
+                mid = message_id(self.repo.iid, nonce)
+                self.st.setdefault("outbox", {})[mid.hex()] = {
+                    "peer": peer, "inner": sent, "nonce": nonce, "since": now, "tried": now, "error": str(e)}
+                self._remember(mid, peer, self.repo.iid, self.repo.keys["wid"], now, inner, via=WAITING, ref=mid)
+                self.save()
+                return mid
         eid, ref = self._seal([peer], tag, secret, sent)
-        self._remember(eid, peer, self.repo.iid, self.repo.keys["wid"], now, inner, via=via, ref=ref)
+        self._remember(eid, peer, self.repo.iid, self.repo.keys["wid"], now, inner, via="published", ref=ref)
         self._to_wake([peer])
         self.save()
         return eid
 
-    def _send_live(self, peer, inbox, tag, secret, inner, now) -> tuple[bytes, dict]:
+    def _send_live(self, peer, inbox, tag, secret, inner, now, nonce=None) -> tuple[bytes, dict]:
         from .services import call
 
         me = self.repo.iid
-        common, theirs, ours = self._build([peer], tag, secret, inner)
+        common, theirs, ours = self._build([peer], tag, secret, inner, nonce)
         mid = message_id(me, common["nonce"])
         tok = self.st.setdefault("tokens_in", {}).get(peer.hex())
         args = {"to": peer, "item": self._envelope(peer, peer, self._record(common, theirs), now)}
@@ -503,12 +515,70 @@ class Messenger:
             return False  # then it's published, under the pair's tag
         return True
 
+    def retry_outbox(self, force: bool = False) -> dict:
+        """Try again the messages waiting for an unreachable inbox (each at
+        most every RETRY_EVERY_MS unless `force`). Past RETRY_MS, a "live
+        preferred" message is published instead (marked so); "live required"
+        ones keep waiting. Returns {"sent", "published", "waiting"}."""
+        from .services import ServiceError
+        from .transport import FetchError
+
+        box, out = self.st.get("outbox") or {}, {"sent": 0, "published": 0, "waiting": 0}
+        now, changed = self.repo.clock(), False
+        for h, w in list(box.items()):
+            x = next((y for y in self.st["history"] if y["id"].hex() == h), None)
+            if x is None:  # (deleted meanwhile)
+                del box[h]
+                changed = True
+                continue
+            peer = w["peer"]
+            mode, auth = self.delivery(peer), self.authority(peer)
+            inbox = auth.service("inbox") if auth and mode != "static" else None
+            if inbox is not None and (force or now - w["tried"] >= RETRY_EVERY_MS):
+                w["tried"], changed = now, True
+                secret, _ = self._pair(peer)
+                try:
+                    _, extra = self._send_live(peer, inbox, self.tag(peer, epoch(now)), secret, w["inner"], now,
+                                               w["nonce"])
+                except (ServiceError, FetchError, OSError) as e:
+                    w["error"] = str(e)
+                else:
+                    x.update(via="inbox", **extra)
+                    del box[h]
+                    out["sent"] += 1
+                    continue
+            if inbox is None or (mode != "required" and now - w["since"] >= RETRY_MS):
+                secret, _ = self._pair(peer)
+                eid, _ = self._seal([peer], self.tag(peer, epoch(now)), secret, w["inner"], w["nonce"])
+                self.st["seen"][eid.hex()] = 1
+                x["via"] = "published (their inbox was unreachable)" if inbox is not None else "published"
+                del box[h]
+                self._to_wake([peer])
+                out["published"] += 1
+                changed = True
+            else:
+                out["waiting"] += 1
+        if changed:
+            self.save()
+        return out
+
+    def waiting(self) -> list[dict]:
+        """[{"id", "to", "since", "error"}]: messages waiting for an inbox."""
+        return [{"id": bytes.fromhex(h), "to": w["peer"], "since": w["since"], "error": w.get("error", "")}
+                for h, w in (self.st.get("outbox") or {}).items()]
+
     def unsend(self, mid: bytes) -> bool:
         """Ask their inbox to delete a message no device of theirs fetched yet.
-        (A published message can only be deleted: copies may exist.)"""
+        (A published message can only be deleted: copies may exist.) A
+        message still waiting for their inbox is just dropped."""
         from .services import ServiceError, call
         from .transport import FetchError
 
+        if mid.hex() in (self.st.get("outbox") or {}):
+            del self.st["outbox"][mid.hex()]
+            self.st["history"] = [x for x in self.st["history"] if x["id"] != mid]
+            self.save()
+            return True
         x = next((x for x in self.st["history"] if x["id"] == mid), None)
         u = x and x.get("unsend")
         if not u:
@@ -1759,6 +1829,7 @@ class Messenger:
         step("history backup", self.restore)
         step("prekeys", self.replenish_prekeys)
         new = step("messages", lambda: self.receive(list(peers)), [])
+        step("waiting messages", self.retry_outbox)
         step("groups", self.maintain_groups)
         step("wake-ups", self.watch)
         if backup:

@@ -118,12 +118,15 @@ def test_fallback_required_and_unsend(world):
     a, b = r["alice"], r["bob"]
     net.services[INBOX] = None  # unreachable
     a.dm.send(b.iid, note("published instead"))
+    a.dm.retry_outbox()  # (it waits for their inbox first: see tests/test_retry.py)
+    world.clock.t += 10 * 60 * 1000
+    assert a.dm.retry_outbox() == {"sent": 0, "published": 1, "waiting": 0}
     assert "unreachable" in a.dm.st["history"][-1]["via"]
     world.build_publish(a, "alice")
     b.sync(world.fetcher)
     a.dm.set_delivery(b.iid, "required")
-    with pytest.raises(DMError, match="inbox"):
-        a.dm.send(b.iid, note("must go live"))
+    held = a.dm.send(b.iid, note("must go live"))  # waits, never published
+    assert a.dm.unsend(held) and a.dm.waiting() == []
     net.services[INBOX] = inbox
     assert [x["inner"]["text"] for x in b.dm.receive([a.iid])] == ["published instead"]
     mid = a.dm.send(b.iid, note("oops"))

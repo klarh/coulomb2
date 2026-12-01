@@ -1149,15 +1149,18 @@ class CoulombApp(toga.App):
             sw = theme.switch("Only by their inbox (never published)", value=dv["mode"] == "required")
             sw.on_change = self.on_delivery
             self.msg_delivery.add(sw, muted("They have an inbox: messages go there and aren't published. "
-                                            "If it's unreachable, they're published instead unless this is on.",
+                                            "If it's unreachable, they wait and are tried again, then "
+                                            "published after 10 minutes unless this is on.",
                                             margin_bottom=8))
         self.msg_list.clear()
         for m in [] if ms is FAILED else ms:
             if "notice" in m:
                 self.msg_list.add(muted(f"{m['notice']} · {when(m['at'])}", margin_bottom=6))
                 continue
-            how = " · by inbox" if m.get("via") == "inbox" else (
-                " · published (their inbox was unreachable)" if "unreachable" in m.get("via", "") else "")
+            via = m.get("via", "")
+            how = " · by inbox" if via == "inbox" else (
+                " · published (their inbox was unreachable)" if "unreachable" in via else
+                " · waiting for their inbox" if via.startswith("waiting") else "")
             self.msg_list.add(self.message_widget({**m, "how": how}, "You · " if m["mine"] else ""))
         if ms is not FAILED and not ms:
             self.msg_list.add(muted("No messages yet.", margin_bottom=8))
