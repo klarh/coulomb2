@@ -75,6 +75,36 @@ def test_recovery_rotates_and_a_new_device_starts_a_new_box(world):
     assert [i["text"] for _, i in new.box.items()] == ["fresh"]
 
 
+def test_box_backup_key_survives_losing_every_device(world):
+    alice = world.identity("alice")
+    alice.box.put({"type": "note", "text": "kept"})
+    seed = alice.set_box_backup()
+    assert alice.box_backup() is not None and len(alice._backup_records()) == 1
+    phone = join(world, alice, "phone")
+    alice.pull(world.fetcher)
+    alice.revoke_device(phone.keys["wid"])  # n = 2: sealed to the backup key too, replacing the last one
+    alice.box.put({"type": "note", "text": "after the rotation"})
+    assert len(alice._backup_records()) == 1 and alice._backup_records()[0][1]["n"] == 2
+    world.build_publish(alice, "alice")
+    assert seed not in b"".join(p.read_bytes() for p in (world.tmp / "hosts" / "alice").rglob("*") if p.is_file())
+
+    # every device lost: a new one takes over with the recovery key, then opens the old box with the backup key
+    new = Repo.join(world.tmp / "devices" / "new", alice.iid, alice.envelope_bytes, "new", clock=world.clock)
+    new.bootstrap(world.fetcher, full=True)
+    new.take_over([alice.recovery[0]], "new")
+    assert new.box.items() == []
+    with pytest.raises(RepoError, match="backup key"):
+        new.restore_box(bytes(32))
+    assert new.restore_box(seed) == 2 and sorted(new.box_keyring()) == [1, 2, 3]
+    assert {i.get("text") for _, i in new.box.items("note")} == {"kept", "after the rotation"}
+    assert new._backup_records()[-1][1]["n"] == 3  # the new key is sealed to the backup key as well
+    # the backup key controls nothing: it's no recovery key
+    assert new.recovery_policy(seed) is None
+    new.remove_box_backup()
+    assert new.box_backup() is None and new._backup_records() == []
+
+
+
 def test_sealing_changes_no_published_page(world):
     """C.B.5: the boundary. A box write publishes the sealed record and the
     protocol files that carry it, never a page of the site."""

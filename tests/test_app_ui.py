@@ -19,6 +19,12 @@ def texts(widget):
     return out
 
 
+def widgets(widget):
+    for c in getattr(widget, "children", ()):
+        yield c
+        yield from widgets(c)
+
+
 def test_app_flow(tmp_path, monkeypatch):
     from coulomb_app import app as appmod
     from coulomb_app.controller import Client
@@ -284,4 +290,14 @@ def test_social_views(tmp_path, monkeypatch):
     run(app._devices_loaded())
     assert any("this device" in t for t in texts(app.device_box))
     run(app._services_loaded())
+    run(app._backup_loaded())
+    assert "Not set up." in texts(app.backup_box)
+    run(app.on_set_box_backup(None))
+    key = next(w.value for w in widgets(app.root) if isinstance(w, toga.MultilineTextInput))
+    app.go("devices")
+    run(app._backup_loaded())
+    assert "Set up." in texts(app.backup_box)
+    app.backup_in.value = key
+    run(app.on_restore_box(None))  # on a device that has the box already: nothing to add, and no error
+    assert app.status.text.startswith("Box restored: 0 key(s)"), app.status.text
     assert "Witnesses" in texts(app.services_box)

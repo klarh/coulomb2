@@ -16,6 +16,8 @@ from typing import Iterable
 
 from . import hpke, layout, tree
 from .box import (
+    BACKUP_WID,
+    BOX_BACKUP,
     KEYRING,
     SEALED,
     Box,
@@ -715,6 +717,7 @@ class Repo:
         to each device that remains active. A removed device keeps the keys
         it had and gets nothing sealed from now on."""
         ring = self.box_keyring()
+        backup = self.box_backup()
         cur = self.authority.box
         box, item = new_box_key((cur["n"] if cur else 0) + 1, cur)
         publish(box)
@@ -730,6 +733,78 @@ class Repo:
         for wid, g in self.authority.writers.items():
             if wid != self.keys.get("wid") and g.get("end") is None and wid in dboxes:
                 self.create(keyring_record(self.iid, wid, dboxes[wid], items))
+        if backup is not None:
+            self._seal_backup(backup)
+
+    # --- the box backup key (C.B.2) ------------------------------------------------------
+
+    def box_backup(self) -> bytes | None:
+        """The box backup key's public part, if one is set up (a box item)."""
+        try:
+            items = self.box.items(BOX_BACKUP)
+        except BoxError:
+            return None
+        return items[-1][1].get("pub") if items else None
+
+    def _backup_records(self) -> list[tuple[bytes, dict]]:
+        out = []
+        for k, _ in self.store.range("time", *prefix_range(time_prefix(KEYRING)), owner=self.iid):
+            e = self.store.entity(entity_of_key(k))
+            if e and e.live and e.type == KEYRING and e.record.get("wid") == BACKUP_WID:
+                out.append((e.id, e.record))
+        return out
+
+    def _seal_backup(self, pub: bytes):
+        """The whole keyring sealed to the backup key (replacing the last one)."""
+        for eid, _ in self._backup_records():
+            self.delete(eid)
+        ring = self.box_keyring()
+        self.create(keyring_record(self.iid, BACKUP_WID, pub, [[n, *k] for n, k in sorted(ring.items())]))
+
+    def set_box_backup(self) -> bytes:
+        """A new box backup key: every box key, now and after each rotation,
+        is also sealed to it. Returns its private part (32 bytes) to keep
+        offline, apart from the recovery keys; any old backup key is retired.
+        It opens the box, never controls the identity."""
+        seed = hpke.xwing_generate()
+        for eid, _ in self.box.items(BOX_BACKUP):
+            self.box.delete(eid)
+        pub = hpke.xwing_public(seed)
+        self.box.put({"type": BOX_BACKUP, "pub": pub})
+        self._seal_backup(pub)
+        return seed
+
+    def remove_box_backup(self):
+        for eid, _ in self.box.items(BOX_BACKUP):
+            self.box.delete(eid)
+        for eid, _ in self._backup_records():
+            self.delete(eid)
+
+    def restore_box(self, seed: bytes) -> int:
+        """(After losing every device: on the device that took over.) Open
+        the keyring sealed to the backup key and add its box keys to ours;
+        then seal the keyring (with any key made since) to it again. Returns
+        how many box keys were added."""
+        ring, opened = self.box_keyring(), False
+        added = 0
+        for _, rec in self._backup_records():
+            try:
+                items = open_keyring(self.iid, rec, seed)
+            except (BoxError, CryptoError, ValueError):
+                continue
+            opened = True
+            for n, xsk, tsk in items:
+                if n not in ring:
+                    ring[n], added = (xsk, tsk), added + 1
+        if not opened:
+            raise RepoError("that isn't this identity's box backup key (or no keyring is sealed to it)")
+        self.keys["box"] = [[n, *k] for n, k in sorted(ring.items())]
+        self._save_keys()
+        pub = hpke.xwing_public(seed)
+        if self.box_backup() != pub:
+            self.box.put({"type": BOX_BACKUP, "pub": pub})
+        self._seal_backup(pub)
+        return added
 
     def _recovery_chain(self, signers: list[SigningKey], new_controller: SigningKey) -> tuple[list, list[SigningKey]]:
         """The chain with one more recovery event: the current policy (opened

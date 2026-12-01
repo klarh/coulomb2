@@ -659,6 +659,22 @@ class Profile:
         repo.pull(self._home_fetcher(repo))
         repo.revoke_device(unb32(wid))
 
+    def box_backup(self) -> dict:
+        """Whether a box backup key is set up (C.B.2)."""
+        return {"set": self.repo.box_backup() is not None}
+
+    def set_box_backup(self) -> dict:
+        """A new box backup key (any old one is retired): {"key"}, shown once.
+        With it, a device that took over after every device was lost can
+        read the box again (follows, drafts, backed-up messages)."""
+        return {"key": self.repo.set_box_backup().hex()}
+
+    def restore_box(self, key: str) -> dict:
+        """Open the box again with the backup key, then merge the message
+        history backed up in it: {"keys", "messages"}."""
+        n = self.repo.restore_box(parse_recovery_key(key, "a box backup key"))
+        return {"keys": n, "messages": self.repo.dm.restore()}
+
     def replace_controller(self, recovery_key: str):
         """With the recovery key: a new controller generation in which this
         device is the controller and the only admin and publisher, every
@@ -811,14 +827,14 @@ def _unb64(data) -> bytes:
         raise ValueError("image data isn't valid base64") from None
 
 
-def parse_recovery_key(text: str) -> bytes:
+def parse_recovery_key(text: str, what: str = "a recovery key") -> bytes:
     t = "".join(text.split()).lower()
     try:
         seed = bytes.fromhex(t)
     except ValueError:
         seed = b""
     if len(seed) != 32:
-        raise ValueError("a recovery key is 64 hexadecimal characters")
+        raise ValueError(f"{what} is 64 hexadecimal characters")
     return seed
 
 

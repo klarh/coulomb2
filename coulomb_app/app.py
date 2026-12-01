@@ -983,8 +983,11 @@ class CoulombApp(toga.App):
         self.recovery_in = toga.PasswordInput(placeholder="64 hexadecimal characters")
         self.device_box = col()
         self.services_box = col()
+        self.backup_box = col()
+        self.backup_in = toga.PasswordInput(placeholder="64 hexadecimal characters")
         asyncio.ensure_future(self._devices_loaded())
         asyncio.ensure_future(self._services_loaded())
+        asyncio.ensure_future(self._backup_loaded())
         return col(
             card(h2("Add a device"),
                  muted("1. On the new device, choose “Join my identity from another device”.\n"
@@ -999,6 +1002,14 @@ class CoulombApp(toga.App):
                  self.cert_in, button("Install", self.on_install, margin_top=M)),
             card(h2("Your devices"), self.device_box),
             card(h2("Live services"), self.services_box),
+            card(h2("Box backup key"),
+                 muted("Your follows, mutes, drafts and backed-up messages are sealed so only your devices can "
+                       "read them. If every device is lost, the recovery key gets your identity back but not "
+                       "those, unless you keep a box backup key too. It can't control your identity; keep it "
+                       "apart from the recovery key.", margin_bottom=10),
+                 self.backup_box,
+                 field("Box backup key", self.backup_in, "To read your box again on a device that took over."),
+                 button("Restore my box", self.on_restore_box, margin_top=M)),
             card(h2("Lost the device you started on?"),
                  muted("The device you created this identity on holds its controller key. If it's lost or "
                        "stolen, your recovery key makes this device the controller instead: every other "
@@ -1043,6 +1054,38 @@ class CoulombApp(toga.App):
                     [*w["list"], {"url": self.wit_url.value, "key": self.wit_key.value}], w["k"])), "quiet"),
                     button("Clear", lambda w_: asyncio.ensure_future(self._set_witnesses([], 1)), "quiet"),
                     margin_top=M))
+
+    async def _backup_loaded(self):
+        bk = await self.run("Loading", "box_backup", self.pid)
+        self.backup_box.clear()
+        if bk is FAILED:
+            return
+        self.backup_box.add(muted("Set up." if bk["set"] else "Not set up.", margin_bottom=M),
+                            button("Make a new box backup key" if bk["set"] else "Make a box backup key",
+                                   self.on_set_box_backup, margin_bottom=M))
+
+    async def on_set_box_backup(self, widget):
+        out = await self.run("Making a box backup key", "set_box_backup", self.pid)
+        if out is FAILED:
+            return
+        self.publish_soon()
+        self.show(col(
+            title("Your box backup key"),
+            card(Text("With this key, a device that took over after every device was lost can read your box "
+                      "again. Write it down and keep it offline, apart from your recovery key. It isn't stored "
+                      "on this device and can't be shown again; any earlier box backup key works no more.",
+                      style=Pack(margin_bottom=10)),
+                 readonly(out["key"], multiline=True),
+                 button("I've written it down", lambda w: self.go("devices"), "primary", margin_top=12)),
+        ), "recovery")
+
+    async def on_restore_box(self, widget):
+        out = await self.run("Restoring the box", "restore_box", self.pid, self.backup_in.value)
+        if out is not FAILED:
+            self.backup_in.value = ""
+            self.publish_soon()
+            self.set_status(f"Box restored: {out['keys']} key(s), {out['messages']} message(s) of history.")
+            await self._backup_loaded()
 
     async def _set_services(self, services):
         if await self.run("Saving", "set_services", self.pid, services) is not FAILED:

@@ -1390,7 +1390,17 @@ can be added without ambiguity.
   - **The public/private boundary** holds by construction: decrypted records never enter the
     store or any index. A test checks that a box write changes no page and that nothing
     published contains the plaintext. Private engine rules come with private follows (step 4).
-- **Not yet:** the box backup key.
+- **The box backup key** is implemented (`Repo.set_box_backup`, `restore_box`; the app's Devices
+  view). Differences from the text below:
+  - **Where its public part lives:** a box item (`coulomb.box-backup@1`), not the authority. A
+    rotating device reads it there; a device that took over can't, until it restores.
+  - **The record:** a keyring record with `"wid"` all zeros, replaced at each rotation, so
+    there is one.
+  - **Restoring** adds the old box keys to the taken-over device's keyring, seals the whole
+    keyring (with the key the take-over made) to the backup key again, and merges the
+    message history backed up in the box.
+  - **It isn't offered during setup** yet; it's made from Devices at any time. Making a new one
+    retires the old one: its record is deleted (what it sealed was already published).
 
 
 **The identity box key** (one per identity, rotated). The authority gains:
@@ -1816,8 +1826,8 @@ each service signs its responses with its own key:
    then prekeys, then witnesses, then the sequencer with MLS.
 7. **External review** of steps 2, 3 and 5 before messages are offered to anyone.
 
-**Progress:** steps 1–5 are done. Step 6 has the inbox, prekeys and witnesses; the sequencer
-with MLS is open. The box backup key (C.B.2) is open too. Step 7 is for people outside this
+**Progress:** steps 1–5 are done, the box backup key (C.B.2) included. Step 6 has the inbox,
+prekeys and witnesses; the sequencer with MLS is open. Step 7 is for people outside this
 project.
 
 ---

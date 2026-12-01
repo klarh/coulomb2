@@ -40,6 +40,10 @@ INNER_MAX = 256 * 1024 - 4096  # leaves room for the envelope within a record
 SUITE = 1
 
 
+BOX_BACKUP = "coulomb.box-backup@1"  # a box item: {"pub"} of the box backup key
+BACKUP_WID = bytes(16)  # a keyring record sealed to the backup key carries this "wid"
+
+
 class BoxError(ValueError):
     pass
 
