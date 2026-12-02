@@ -8,7 +8,8 @@
 //   what you're typing stays. Enter sends (Shift+Enter: a new line; on a
 //   touch screen Enter is a new line). What you send shows at once.
 // - Reply and Edit fill the box without leaving the page; a message's "…"
-//   closes when you click elsewhere (or press Escape).
+//   (a link to its actions' page) opens just the menu under it, and closes
+//   when you click elsewhere (or press Escape).
 // - GET /app/events (a long poll) says when chats or posts changed: an open
 //   chat or the list of chats updates itself, the menu's count everywhere,
 //   and the feed offers the new posts.
@@ -223,12 +224,17 @@
     if (ev.defaultPrevented || ev.button !== 0 || ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey) return;
     const a = ev.target.closest && ev.target.closest("a[href]");
     if (!a || a.target || a.hasAttribute("download")) return;
+    if (a.matches(".thread a.more")) {
+      ev.preventDefault();
+      openMenu(a);
+      return;
+    }
     const u = new URL(a.href, location.href);
     if (!ours(u)) return;
     const here = u.pathname === location.pathname;
     if (here && u.search === location.search && u.hash) return;  // (a place on this page)
     ev.preventDefault();
-    closeMenus();
+    closeMenus(false);  // (what's fetched replaces it)
     if (here && $(".chat-main") && (u.searchParams.has("reply") || u.searchParams.has("edit") ||
                                      u.hash === "#compose")) {
       go(u, false, "compose", {edit: u.searchParams.has("edit")});
@@ -273,7 +279,7 @@
       pending(form, sent.trim());
       form.text.value = "";
     }
-    closeMenus();
+    closeMenus(false);  // (what's fetched replaces it)
     form.classList.add("busy");
     try {
       const {res, doc, text, fragment} = await fetchPage(url.href, {method: "POST", body},
@@ -324,31 +330,43 @@
 
   // --- a message's "…" ------------------------------------------------------------------------
 
-  function closeMenus(except) {
-    for (const d of document.querySelectorAll("details.msg-acts[open]")) if (d !== except) d.open = false;
+  function closeMenus(then = true) {
+    const open = document.querySelectorAll(".thread .msg-menu");
+    for (const m of open) m.remove();
+    if (then && open.length && stale) refresh();  // (an update that waited for it)
   }
 
-  document.addEventListener("toggle", ev => {
-    const d = ev.target;
-    if (d.matches && d.matches("details.msg-acts") && d.open) {
-      closeMenus(d);
-      const t = d.closest(".thread");
-      if (t && atEnd(t)) requestAnimationFrame(() => d.scrollIntoView({block: "nearest"}));
-    } else if (d.matches && d.matches("details.msg-acts") && stale) {
-      refresh();
+  // A message's "…": its actions, fetched (just the menu) and opened under it.
+  async function openMenu(a) {
+    const msg = a.closest(".msg");
+    const was = $(".msg-menu", msg);
+    closeMenus();
+    if (was) return;
+    let got;
+    try {
+      got = await fetchPage(a.href, {}, part("menu"));
+    } catch {
+      location.href = a.href;
+      return;
     }
-  }, true);
+    const menu = got.doc && got.res.ok && $(".msg-menu", got.doc);
+    if (!menu) { location.href = a.href; return; }
+    closeMenus();
+    msg.append(menu);
+    const t = msg.closest(".thread");
+    if (t) requestAnimationFrame(() => menu.scrollIntoView({block: "nearest"}));
+  }
 
   document.addEventListener("pointerdown", ev => {
-    const d = ev.target.closest && ev.target.closest("details.msg-acts");
-    closeMenus(d);
+    const t = ev.target;
+    if (t.closest && !t.closest(".msg-menu") && !t.closest("a.more")) closeMenus();
   });
 
   // --- live -----------------------------------------------------------------------------------
 
   // Someone's busy with the page: a menu open, the emoji search, a request out.
   function engaged() {
-    return inflight > 0 || $("details.msg-acts[open]") ||
+    return inflight > 0 || $(".thread .msg-menu") ||
       (document.activeElement && document.activeElement.matches("input[data-emoji-search]"));
   }
 

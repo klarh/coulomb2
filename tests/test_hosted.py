@@ -486,7 +486,7 @@ def test_groups(tmp_path, sequencer):
         assert "Book club" in page
         _, page = bob.get("/app/groups/" + gid)
         assert "first chapter?" in page and "<div class=sender>alice</div>" in page
-        ref = re.search(r"name=ref value='([^']+)'", page).group(1)
+        ref = re.search(r"data-ref='([^']+)'", page).group(1)
         bob.post("/app/messages/react", conv=gid, ref=ref, key="🎉", on="1", back="/app/groups/" + gid)
         bob.post("/app/groups/send", group=gid, text="sure", reply=ref, back="/app/groups/" + gid)
         _, page = bob.get(f"/app/groups/{gid}?reply={urllib.parse.quote(ref)}")
@@ -519,14 +519,14 @@ def test_message_reply_react_edit_delete(server):
     bob.post("/app/send", identity=a_id, text="lunch?", back="/app/messages/" + a_id)
     server.web.accounts["alice"].pool.submit(lambda: None).result()
     _, page = alice.get("/app/messages/" + b_id)
-    ref = re.search(r"name=ref value='([^']+)'", page).group(1)
+    ref = re.search(r"data-ref='([^']+)'", page).group(1)
     alice.post("/app/send", identity=b_id, text="yes, noon", reply=ref, back="/app/messages/" + b_id)
     alice.post("/app/messages/react", conv=b_id, ref=ref, key="👍", on="1", back="/app/messages/" + b_id)
     server.web.accounts["bob"].pool.submit(lambda: None).result()
     _, page = bob.get("/app/messages/" + a_id)
     assert "<div class=msg-reply>You: lunch?</div>yes, noon" in page
     assert "👍 1" in page
-    mine = re.search(r"<div class='msg mine' id=m-[^>]+>.*?name=ref value='([^']+)'", page, re.DOTALL).group(1)
+    mine = re.search(r"<div class='msg mine[^']*' id=m-\S+ data-ref='([^']+)'", page, re.DOTALL).group(1)
     bob.post("/app/messages/edit", conv=a_id, ref=mine, text="lunch at noon?", back="/app/messages/" + a_id)
     server.web.accounts["alice"].pool.submit(lambda: None).result()
     _, page = alice.get("/app/messages/" + b_id)
@@ -551,7 +551,7 @@ def test_public_rooms(server):
     assert html.escape(code, quote=True) in page
     _, page = bob.post("/app/rooms/join", code=code, back="/app/rooms/join")  # (bob doesn't follow alice)
     assert "<h2>Lobby <span" in page and "welcome, everyone" in page and "<div class=sender>alice</div>" in page
-    ref = re.search(r"name=msg value='([^']+)'", page).group(1)
+    ref = re.search(r"data-ref='([^']+)'", page).group(1)
     bob.post("/app/rooms/say", room=rid, text="hi alice", reply=ref, back="/app/rooms/" + rid)
     bob.post("/app/rooms/react", room=rid, msg=ref, key="👋", on="1", back="/app/rooms/" + rid)
     server.web.accounts["alice"].pool.submit(lambda: None).result()  # (the nudge bob's message gave alice)
@@ -559,8 +559,8 @@ def test_public_rooms(server):
     assert "<div class=msg-reply>You: welcome, everyone</div>hi alice" in page and "👋 1" in page
     _, page = alice.get("/app/messages")
     assert "<span class=chat-name>Lobby" in page and "🌐" in page
-    bob_msg = re.findall(r"name=msg value='([^']+)'", bob.get("/app/rooms/" + rid)[1])
-    mine = re.search(r"<div class='msg mine' id=m-[^>]+>.*?name=msg value='([^']+)'", bob.last, re.DOTALL).group(1)
+    bob_msg = re.findall(r"data-ref='([^']+)'", bob.get("/app/rooms/" + rid)[1])
+    mine = re.search(r"<div class='msg mine[^']*' id=m-\S+ data-ref='([^']+)'", bob.last, re.DOTALL).group(1)
     assert mine in bob_msg
     bob.post("/app/rooms/edit", room=rid, msg=mine, text="hi alice!", back="/app/rooms/" + rid)
     server.web.accounts["alice"].pool.submit(lambda: None).result()
@@ -593,12 +593,14 @@ def test_room_list_and_moderation(server):
     _, page = bob.get("/app/info/room/" + rid)
     assert "Moderators" in page and "Make moderator" not in page  # (a moderator, not the owner)
     _, page = bob.get("/app/rooms/" + rid)
-    spam = re.search(r"buy my stuff.*?name=msg value='([^']+)'", page, re.DOTALL).group(1)
+    spam = re.search(r"data-ref='([^']+)'>(?:(?!data-ref).)*?buy my stuff", page, re.DOTALL).group(1)
+    menu = f"/app/menu/room/{rid}?m={urllib.parse.quote(spam)}"
+    _, page = bob.get(menu)  # (a message's actions: a page of its own without the script)
     carol_id = re.search(r"name=identity value='([^']+)'><input type=hidden name=on value='1'>"
                          r"<input type=hidden name=back value='[^']+'><button class='quiet'>Ban carol", page).group(1)
     bob.post("/app/rooms/hide", room=rid, msg=spam, on="1", back="/app/rooms/" + rid)
     _, page = bob.get("/app/rooms/" + rid)
-    assert "hidden by a moderator" in page and "Unhide" in page  # (moderators still see it)
+    assert "hidden by a moderator" in page and "Unhide" in bob.get(menu)[1]  # (moderators still see it)
     server.web.accounts["alice"].pool.submit(lambda: None).result()
     _, page = alice.get("/app/rooms/" + rid)
     assert "buy my stuff" in page and "hidden by a moderator" in page  # (the owner moderates too)
@@ -630,7 +632,7 @@ def test_one_list_of_chats(server):
     bob.post("/app/chat/rooms-in-list", mode="to_me", back="/app/messages")
     assert re.findall(r"<span class=chat-name>([^< ]+)", bob.get("/app/messages")[1]) == ["alice"]
     _, page = bob.get("/app/rooms/" + rid)
-    mine = re.search(r"<div class='msg mine' id=m-[^>]+>.*?name=msg value='([^']+)'", page, re.DOTALL).group(1)
+    mine = re.search(r"<div class='msg mine[^']*' id=m-\S+ data-ref='([^']+)'", page, re.DOTALL).group(1)
     alice.post("/app/rooms/say", room=rid, text="hey bob", reply=mine, back="/app/rooms/" + rid)
     server.web.accounts["bob"].pool.submit(lambda: None).result()
     _, page = bob.get("/app/messages")
@@ -681,7 +683,7 @@ def test_fragments(server):
     headers, body = get(alice, here, f"person/{b_id}|chat,aside")
     assert headers.get("X-Fragment") == "1" and headers["X-Unread"] == "0"
     assert "lunch?" in body and "class=chat-rows" in body and "header" not in body and "compose-wrap" not in body
-    ref = re.search(r"name=ref value='([^']+)'", body).group(1)
+    ref = re.search(r"data-ref='([^']+)'", body).group(1)
     headers, body = get(alice, f"{here}?reply={urllib.parse.quote(ref)}", f"person/{b_id}|compose")
     assert "Replying to bob: lunch?" in body and "class=thread" not in body
     headers, body = get(alice, here, f"person/{a_id}|chat")  # (another page: the whole page)
@@ -695,3 +697,37 @@ def test_fragments(server):
     assert status == 303
     _, body = get(alice, headers["Location"], f"person/{b_id}|chat,aside")
     assert body.startswith("<p class='flash err'>choose a reaction</p>")
+
+
+def test_a_message_menu_and_the_newest_messages(server, monkeypatch):
+    """A message carries a link to its actions, not the actions: a page of
+    their own, or (X-Part "<chat>|menu") just the menu. A chat shows its
+    newest messages, and more on asking."""
+    from coulomb_app import web_chat
+
+    monkeypatch.setattr(web_chat, "WINDOW", 3)
+    alice, bob = Browser(server), Browser(server)
+    alice.post("/app/signup", name="alice", password="correct horse")
+    bob.post("/app/signup", name="bob", password="battery staple")
+    a_id, b_id = follow_by_name(bob, "alice"), follow_by_name(alice, "bob")
+    server.web.sync_all(wait=True)
+    for i in range(5):
+        bob.post("/app/send", identity=a_id, text=f"message {i}", back="/app/messages/" + a_id)
+    server.web.accounts["alice"].pool.submit(lambda: None).result()
+    here = "/app/messages/" + b_id
+    _, page = alice.get(here)
+    shown = re.findall(r"message (\d)", page)
+    assert shown[-3:] == ["2", "3", "4"] and "0" not in shown[:-1] and "Earlier messages" in page
+    assert "<form method=post action=/app/messages/react class=picks>" not in page  # (no menus in the page)
+    _, page = alice.get(here + "?n=6")
+    assert "message 0" in page and "Earlier messages" not in page
+    ref = re.findall(r"data-ref='([^']+)'", page)[-1]
+    link = f"/app/menu/person/{urllib.parse.quote(b_id)}?m={urllib.parse.quote(ref)}"
+    assert f"<a class=more href='{link}'" in page
+    _, page = alice.get(link)
+    assert "message 4" in page and "class=msg-menu" in page and "Reply</a>" in page and "Edit</a>" not in page
+    _, headers, body = server.web.handle("GET", link, b"", {"cookie": alice.cookie, "x-part": f"person/{b_id}|menu"})
+    assert headers.get("X-Fragment") == "1" and body.decode().startswith("<div class=msg-menu>")
+    assert "message 4" not in body.decode()
+    _, page = alice.get(f"/app/menu/person/{urllib.parse.quote(b_id)}?m=nope")
+    assert "That message isn't here." in page

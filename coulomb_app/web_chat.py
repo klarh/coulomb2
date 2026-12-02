@@ -7,11 +7,13 @@ making one needs a sequencer) -- and one conversation screen for all three.
     /app/messages              the list (?f=people|groups|rooms), and the setting for rooms in it
     /app/messages/<identity>   a conversation      /app/groups/<id>   a group      /app/rooms/<id>   a room
     /app/info/<kind>/<id>      who's in it, its address, moderation, leaving
+    /app/menu/<kind>/<id>?m=   a message's actions (opened in place by the script)
     /app/new-chat              message someone, new group, new room, find rooms
 
-On a wide screen a conversation shows the list beside it. Replying and
-editing happen in the box at the bottom (?reply= / ?edit=), the rest in each
-message's "…". See hosted.py for the shell."""
+On a wide screen a conversation shows the list beside it. A chat shows its
+newest messages (?n= for more). Replying and editing happen in the box at the
+bottom (?reply= / ?edit=), the rest in each message's "…". See hosted.py for
+the shell."""
 
 from __future__ import annotations
 
@@ -32,6 +34,7 @@ if TYPE_CHECKING:
 KINDS = {"people": "person", "groups": "group", "rooms": "room"}
 LOCK, GLOBE = "🔒", "🌐"
 RUN_MS = 5 * 60_000  # a sender's messages closer together than this show their name once
+WINDOW = 50  # messages a chat shows (?n= for more)
 WATCH_EVERY_S = 8  # an open page fetches new messages at most this often
 
 
@@ -67,6 +70,10 @@ class Chat(Part):
             return page("Join a room", self._join_page(sess, query.get("code", "")))
         if parts[0] == "rooms" and arg:
             return page("Room", acct.run(self._room, acct, sess, arg, query))
+        if parts[0] == "menu" and "/" in arg:
+            kind, cid = arg.split("/", 1)
+            if kind in ("person", "group", "room"):
+                return page("Message", acct.run(self._menu_page, acct, sess, kind, cid, query))
         if parts[0] == "info" and "/" in arg:
             kind, cid = arg.split("/", 1)
             if kind in ("person", "group", "room"):
@@ -241,14 +248,21 @@ class Chat(Part):
                 f"{LOCK if private else GLOBE}</span></h2><p class=muted>{sub}</p></div>"
                 f"<a class=info href='{info}' title='About'>ⓘ</a></div>")
 
-    def _thread(self, msgs: list[dict], acct: Account, sess: Session, here: str, how, names: bool) -> str:
-        """Messages with day separators; in groups and rooms each run of one
-        sender's messages is named once."""
+    def _thread(self, d: dict, acct: Account, sess: Session, query: dict) -> str:
+        """The newest messages (?n= widens the window), with day separators;
+        in groups and rooms each run of one sender's messages is named once."""
+        msgs = d["msgs"]
+        try:
+            n = max(WINDOW, min(int(query.get("n") or WINDOW), 100_000))
+        except ValueError:
+            n = WINDOW
         out, day, prev = [], None, None
-        for m in msgs:
-            d = time.strftime("%Y-%m-%d", time.localtime((m.get("at") or 0) / 1000))
-            if d != day:
-                day, prev = d, None
+        if len(msgs) > n:
+            out.append(f"<a class=earlier href='{d['here']}?n={n + WINDOW}'>Earlier messages</a>")
+        for m in msgs[-n:]:
+            dd = time.strftime("%Y-%m-%d", time.localtime((m.get("at") or 0) / 1000))
+            if dd != day:
+                day, prev = dd, None
                 out.append(f"<div class=day>{_day(m.get('at') or 0)}</div>")
             if "notice" in m:
                 out.append(f"<div class='msg notice'>{_e(m['notice'])}</div>")
@@ -256,18 +270,18 @@ class Chat(Part):
                 continue
             run = prev is not None and prev.get("from") == m.get("from") and \
                 (m.get("at") or 0) - (prev.get("at") or 0) < RUN_MS
-            if names and not m.get("mine") and not run:
+            if d["names"] and not m.get("mine") and not run:
                 out.append(f"<div class=sender>{_e(m.get('who') or '')}</div>")
-            out.append(self._bubble(m, acct, sess, here, how(m)))
+            out.append(self._bubble(m, d, sess))
             prev = m
         return "".join(out) or "<p class=muted>No messages yet.</p>"
 
-    def _bubble(self, m: dict, acct: Account, sess: Session, here: str, how: dict) -> str:
-        """One message: what it answers, its text, reactions, and its "…":
-        reply and edit (in the box below), react, delete, and moderators' hide and ban."""
+    def _bubble(self, m: dict, d: dict, sess: Session, more: bool = True) -> str:
+        """One message: what it answers, its text, its reactions, and "…" (a
+        link to its actions: `_menu`, which the page's script opens in place)."""
+        how = d["how"](m)
         mine, ref = m.get("mine"), how.get("ref")
         anchor = f"m-{m['id']}"
-        back = f"{here}#{anchor}"
         quote = ""
         if m.get("reply"):
             r = m["reply"]
@@ -280,31 +294,146 @@ class Chat(Part):
         cls = "msg" + (" mine" if mine else "") + (" hidden" if m.get("hidden") else "") + (" new" if m.get("new") else "")
         if ref is None or m.get("deleted"):
             return f"<div class='{cls}' id={anchor}>{quote}{text}{meta}</div>"
-        fields = how["fields"]
         chips = "".join(
-            button(sess, how["react"], f"{esc(k)} {v['n']}", back, "chip mine" if v["mine"] else "chip",
-                   tip=", ".join(v.get("names") or []), key=k, on="" if v["mine"] else "1", **fields)
+            button(sess, how["react"], f"{esc(k)} {v['n']}", f"{d['here']}#{anchor}",
+                   "chip mine" if v["mine"] else "chip", tip=", ".join(v.get("names") or []), key=k,
+                   on="" if v["mine"] else "1", **how["fields"])
             for k, v in (m.get("reactions") or {}).items())
+        link = (f"<a class=more href='/app/menu/{d['kind']}/{urllib.parse.quote(d['cid'])}?m="
+                f"{urllib.parse.quote(str(ref))}' title='Reply, react{', edit' if mine else ''}'>…</a>") if more else ""
+        return (f"<div class='{cls}' id={anchor} data-ref='{_e(str(ref))}'>{quote}{text}"
+                + (f"<div class=chips>{chips}</div>" if chips else "")
+                + f"<div class=msg-foot>{meta}{link}</div></div>")
+
+    def _menu(self, m: dict, d: dict, acct: Account, sess: Session) -> str:
+        """A message's actions: reply and edit (in the box), react, delete,
+        and moderators' hide and ban."""
+        how = d["how"](m)
+        here, ref, fields = d["here"], how["ref"], how["fields"]
+        back = f"{here}#m-{m['id']}"
         hidden = "".join(f"<input type=hidden name={k} value='{_e(v)}'>" for k, v in fields.items())
         hidden += f"<input type=hidden name=back value='{_e(back)}'><input type=hidden name=on value=1>"
         quick = [*acct.recent, *(k for k in render.REACTIONS if k not in acct.recent)][:8]
         picks = "".join(f"<button class=quiet name=key value='{_e(k)}' title='React with {_e(k)}'>{_e(k)}</button>"
                         for k in quick)
         q = urllib.parse.quote(str(ref))
-        menu = [f"<a href='{here}?reply={q}#compose'>Reply</a>"]
-        if mine:
-            menu += [f"<a href='{here}?edit={q}#compose'>Edit</a>",
+        acts = [f"<a href='{here}?reply={q}#compose'>Reply</a>"]
+        if m.get("mine"):
+            acts += [f"<a href='{here}?edit={q}#compose'>Edit</a>",
                      button(sess, how["delete"], "Delete for everyone", here, **fields)]
-        acts = (f"<div class=menu>{' '.join(menu)}</div>"
+        return (f"<div class=msg-menu><div class=menu>{' '.join(acts)}</div>"
                 f"<form method=post action=/app/{how['react']} class=picks>{csrf(sess)}{hidden}{picks}</form>"
                 f"<form method=post action=/app/{how['react']} class='custom bar-form'>{csrf(sess)}{hidden}"
                 f"<input name=custom maxlength={REACTION_MAX} required data-emoji-search autocomplete=off "
                 f"placeholder='Search emoji' aria-label='Search emoji'><button>React</button>"
-                f"<div class=candidates data-limit=24></div></form>" + how.get("more", ""))
-        return (f"<div class='{cls}' id={anchor}>{quote}{text}"
-                + (f"<div class=chips>{chips}</div>" if chips else "")
-                + f"<div class=msg-foot>{meta}<details class=msg-acts><summary title='Reply, react"
-                f"{', edit' if mine else ''}'>…</summary>{acts}</details></div></div>")
+                f"<div class=candidates data-limit=24></div></form>{how.get('more', '')}</div>")
+
+    def _menu_page(self, acct: Account, sess: Session, kind: str, cid: str, query: dict) -> str:
+        """GET /app/menu/<kind>/<id>?m=<ref>: one message's actions (a page;
+        the script asks for the menu alone: X-Part "<kind>/<id>|menu")."""
+        d = self._load(acct, sess, kind, cid)
+        if isinstance(d, str):
+            return f"<p class=err>{_e(d)}</p>"
+        m = next((m for m in d["msgs"] if str(d["how"](m).get("ref")) == query.get("m", "")
+                  and "notice" not in m and not m.get("deleted")), None)
+        if m is None:
+            return f"<p class=muted>That message isn't here.</p><p><a href='{d['here']}'>← Back</a></p>"
+        if "menu" in _wanted(query, f"{kind}/{cid}"):
+            return Fragment(self._menu(m, d, acct, sess))
+        return (f"<p><a href='{d['here']}#m-{m['id']}'>← Back</a></p><div class=thread>{self._bubble(m, d, sess, False)}"
+                f"</div>{self._menu(m, d, acct, sess)}")
+
+    def _load(self, acct: Account, sess: Session, kind: str, cid: str) -> dict | str:
+        """What a chat shows: {"kind", "cid", "msgs", "how" (a message's
+        actions), "here", "names" (senders named), "head", "extra",
+        "compose" (query → the box), "mark" (it's read)}; or why not (str)."""
+        p = acct.p
+        local = self.web.local_names()
+        q = urllib.parse.quote(cid)
+        if kind == "person":
+            msgs = p.conversation(cid)
+            name = _who(next((c["name"] for c in p.conversations() if c["identity"] == cid), ""), cid, local)
+            here = "/app/messages/" + q
+            extra = ""
+            if cid in local and cid != acct.identity and cid not in {f["identity"] for f in p.following()}:
+                extra = button(sess, "follow", f"Follow {esc(local[cid])}", here, identity=cid,
+                               location=self.web.host.site_url(local[cid]))
+            for m in msgs:
+                m["who"] = "You" if m.get("mine") else name
+                m["from"] = acct.identity if m.get("mine") else cid
+            return {"kind": kind, "cid": cid, "msgs": msgs, "here": here, "names": False, "extra": extra,
+                    "head": self._head(name, True, "end-to-end encrypted", "/app/info/person/" + q),
+                    "how": lambda m: {"ref": m.get("ref"), "react": "messages/react", "delete": "messages/delete",
+                                      "fields": {"conv": cid, "ref": m.get("ref")}},
+                    "compose": lambda query: self._composer(
+                        sess, here, msgs, query, "send", {"identity": cid}, "messages/edit",
+                        lambda m: {"conv": cid, "ref": m["ref"]}, "Message (end-to-end encrypted)"),
+                    "mark": lambda: msgs and p.mark_read(cid)}
+        if kind == "group":
+            try:
+                g = p.group(cid)
+            except ValueError as e:
+                return str(e)
+            here = "/app/groups/" + q
+            msgs = g["messages"]
+            for m in msgs:
+                m["who"] = "You" if m.get("mine") else _who(m.get("name") or "", m.get("from") or "", local)
+            return {"kind": kind, "cid": cid, "msgs": msgs, "here": here, "names": True, "extra": "",
+                    "head": self._head(g["name"] or "Unnamed group", True,
+                                       f"{len(g['members'])} in the group · end-to-end encrypted",
+                                       "/app/info/group/" + q),
+                    "how": lambda m: {"ref": m.get("ref"), "react": "messages/react", "delete": "messages/delete",
+                                      "fields": {"conv": cid, "ref": m.get("ref")}},
+                    "compose": lambda query: self._composer(
+                        sess, here, msgs, query, "groups/send", {"group": cid}, "messages/edit",
+                        lambda m: {"conv": cid, "ref": m["ref"]}, "Message the group"),
+                    "mark": lambda: any("notice" not in m for m in msgs) and p.mark_read(cid)}
+        try:
+            r = p.room(cid)
+        except ValueError as e:
+            return str(e)
+        here = "/app/rooms/" + q
+        if not r["ready"]:
+            return {"kind": kind, "cid": cid, "msgs": [], "here": here, "names": True, "extra": "", "head": "",
+                    "waiting": True, "how": lambda m: {},
+                    "compose": lambda query: button(sess, "rooms/leave", "Leave", here, room=cid),
+                    "mark": lambda: None}
+        mods = {x["identity"] for x in r["mods"]} | {r["owner"]}
+        for m in r["messages"]:
+            m["ref"] = m["id"]
+            m["who"] = "You" if m["mine"] else (m["name"] or m["from"][:16] + "…")
+
+        def how(m):
+            more = ""
+            if r["mod"]:
+                more = button(sess, "rooms/hide", "Unhide" if m["hidden"] else "Hide", here, room=cid, msg=m["id"],
+                              on="" if m["hidden"] else "1")
+                if not m["mine"] and m["from"] not in mods | {acct.identity} or r["mine"] and m["from"] != r["owner"]:
+                    more += " " + button(sess, "rooms/ban", f"Ban {_e(m['name'] or 'them')}", here, room=cid,
+                                         identity=m["from"], on="1")
+            return {"ref": m["id"], "react": "rooms/react", "delete": "rooms/delete",
+                    "fields": {"room": cid, "msg": m["id"]}, "more": f"<div class=mod-acts>{more}</div>" if more else ""}
+
+        return {"kind": kind, "cid": cid, "msgs": r["messages"], "here": here, "names": True, "extra": "",
+                "head": self._head(r["name"], False, _e(r["about"]) if r["about"] else "anyone can read it",
+                                   "/app/info/room/" + q),
+                "how": how,
+                "compose": lambda query: self._composer(
+                    sess, here, r["messages"], query, "rooms/say", {"room": cid}, "rooms/edit",
+                    lambda m: {"room": cid, "msg": m["id"]}, "Say something (anyone can read it)"),
+                "mark": lambda: p.mark_room_read(cid)}
+
+    def _chat_page(self, acct: Account, sess: Session, kind: str, cid: str, query: dict) -> str:
+        """A conversation, a group or a room (`_split`: with the list beside it)."""
+        d = self._load(acct, sess, kind, cid)
+        if isinstance(d, str):
+            return f"<p class=err>{_e(d)}</p>"
+        d["mark"]()
+        if d.get("waiting"):
+            return self._split(acct, query, kind, cid, "", lambda: "<p class=muted>Reading the room…</p>",
+                               lambda: d["compose"](query))
+        return self._split(acct, query, kind, cid, d["head"], lambda: self._thread(d, acct, sess, query),
+                           lambda: d["compose"](query), d["extra"])
 
     @staticmethod
     def _composer(sess: Session, here: str, msgs: list[dict], query: dict, send: str, to: dict, edit: str,
@@ -335,32 +464,7 @@ class Chat(Part):
 
     def _conversation(self, acct: Account, sess: Session, who: str, query: dict) -> str:
         self._receive(acct, 3)
-        p = acct.p
-        msgs = p.conversation(who)
-        local = self.web.local_names()
-        name = _who(next((c["name"] for c in p.conversations() if c["identity"] == who), ""), who, local)
-        follow = ""
-        if who in local and who != acct.identity and who not in {f["identity"] for f in p.following()}:
-            follow = button(sess, "follow", f"Follow {esc(local[who])}", "/app/messages/" + urllib.parse.quote(who),
-                            identity=who, location=self.web.host.site_url(local[who]))
-        if msgs:
-            p.mark_read(who)
-        here = "/app/messages/" + urllib.parse.quote(who)
-        for m in msgs:
-            m["who"] = "You" if m.get("mine") else name
-            m["from"] = acct.identity if m.get("mine") else who
-
-        def how(m):
-            return {"ref": m.get("ref"), "react": "messages/react", "delete": "messages/delete",
-                    "fields": {"conv": who, "ref": m.get("ref")}}
-
-        return self._split(
-            acct, query, "person", who,
-            self._head(name, True, "end-to-end encrypted", "/app/info/person/" + urllib.parse.quote(who)),
-            lambda: self._thread(msgs, acct, sess, here, how, False),
-            lambda: self._composer(sess, here, msgs, query, "send", {"identity": who}, "messages/edit",
-                                   lambda m: {"conv": who, "ref": m["ref"]}, "Message (end-to-end encrypted)"),
-            follow)
+        return self._chat_page(acct, sess, "person", who, query)
 
     # --- groups -------------------------------------------------------------------------------
 
@@ -378,30 +482,7 @@ class Chat(Part):
 
     def _group(self, acct: Account, sess: Session, gid: str, query: dict) -> str:
         self._receive(acct, 3)
-        p = acct.p
-        try:
-            g = p.group(gid)
-        except ValueError as e:
-            return f"<p class=err>{_e(e)}</p>"
-        local = self.web.local_names()
-        if any("notice" not in m for m in g["messages"]):
-            p.mark_read(gid)
-        here = "/app/groups/" + urllib.parse.quote(gid)
-        for m in g["messages"]:
-            m["who"] = "You" if m.get("mine") else _who(m.get("name") or "", m.get("from") or "", local)
-
-        def how(m):
-            return {"ref": m.get("ref"), "react": "messages/react", "delete": "messages/delete",
-                    "fields": {"conv": gid, "ref": m.get("ref")}}
-
-        n = len(g["members"])
-        return self._split(
-            acct, query, "group", gid,
-            self._head(g["name"] or "Unnamed group", True, f"{n} in the group · end-to-end encrypted",
-                       "/app/info/group/" + urllib.parse.quote(gid)),
-            lambda: self._thread(g["messages"], acct, sess, here, how, True),
-            lambda: self._composer(sess, here, g["messages"], query, "groups/send", {"group": gid}, "messages/edit",
-                                   lambda m: {"conv": gid, "ref": m["ref"]}, "Message the group"))
+        return self._chat_page(acct, sess, "group", gid, query)
 
     def _create(self, acct: Account, form: dict) -> dict:
         who = [v for k, v in form.items() if k.startswith("who-")]
@@ -420,38 +501,7 @@ class Chat(Part):
         if time.time() - acct.received >= 3:
             acct.received = time.time()
             self._read_room(acct, rid)
-        try:
-            r = acct.p.room(rid)
-        except ValueError as e:
-            return f"<p class=err>{_e(e)}</p>"
-        here = "/app/rooms/" + urllib.parse.quote(rid)
-        if not r["ready"]:
-            return self._split(acct, query, "room", rid, "", lambda: "<p class=muted>Reading the room…</p>",
-                               lambda: button(sess, "rooms/leave", "Leave", here, room=rid))
-        acct.p.mark_room_read(rid)
-        mods = {x["identity"] for x in r["mods"]} | {r["owner"]}
-        for m in r["messages"]:
-            m["ref"] = m["id"]
-            m["who"] = "You" if m["mine"] else (m["name"] or m["from"][:16] + "…")
-
-        def how(m):
-            more = ""
-            if r["mod"]:
-                more = button(sess, "rooms/hide", "Unhide" if m["hidden"] else "Hide", here, room=rid, msg=m["id"],
-                              on="" if m["hidden"] else "1")
-                if not m["mine"] and m["from"] not in mods | {acct.identity} or r["mine"] and m["from"] != r["owner"]:
-                    more += " " + button(sess, "rooms/ban", f"Ban {_e(m['name'] or 'them')}", here, room=rid,
-                                         identity=m["from"], on="1")
-            return {"ref": m["id"], "react": "rooms/react", "delete": "rooms/delete",
-                    "fields": {"room": rid, "msg": m["id"]}, "more": f"<div class=mod-acts>{more}</div>" if more else ""}
-
-        return self._split(
-            acct, query, "room", rid,
-            self._head(r["name"], False, _e(r["about"]) if r["about"] else "anyone can read it",
-                       "/app/info/room/" + urllib.parse.quote(rid)),
-            lambda: self._thread(r["messages"], acct, sess, here, how, True),
-            lambda: self._composer(sess, here, r["messages"], query, "rooms/say", {"room": rid}, "rooms/edit",
-                                   lambda m: {"room": rid, "msg": m["id"]}, "Say something (anyone can read it)"))
+        return self._chat_page(acct, sess, "room", rid, query)
 
     @staticmethod
     def _go_room(out: dict) -> dict:
@@ -681,16 +731,15 @@ def _day(ms: int) -> str:
 
 CSS = (".msg-reply{border-left:2px solid var(--accent);padding-left:.4rem;margin-bottom:.2rem;font-size:.85rem;"
        "color:var(--muted)}.msg .chips{display:flex;flex-wrap:wrap;gap:.25rem;margin-top:.25rem}"
-       ".msg-acts>summary{list-style:none;cursor:pointer;color:var(--muted);font-size:.85rem;display:inline}"
-       ".msg-acts>summary::-webkit-details-marker{display:none}.msg-acts[open]{margin-top:.3rem}"
-       ".msg-acts form{margin:.3rem 0}.msg-acts .picks{display:flex;flex-wrap:wrap;gap:.15rem}"
-       ".msg-acts .picks button.quiet{font-size:1.2rem;padding:.1rem .25rem}.msg-acts .menu{display:flex;gap:.8rem;"
+       ".msg-menu{margin-top:.4rem;border-top:1px solid var(--line);padding-top:.3rem}"
+       ".msg-menu form{margin:.3rem 0}.msg-menu .picks{display:flex;flex-wrap:wrap;gap:.15rem}"
+       ".msg-menu .picks button.quiet{font-size:1.2rem;padding:.1rem .25rem}.msg-menu .menu{display:flex;gap:.8rem;"
        "flex-wrap:wrap;align-items:center;font-size:.9rem}"
        ".msg-foot{display:flex;flex-wrap:wrap;align-items:baseline;gap:0 .5rem}.msg-foot .meta{flex:0 0 auto}"
-       ".msg-acts[open]{flex-basis:100%}.msg-acts>summary{padding:0 .3rem;border-radius:.3rem}"
-       ".msg-acts>summary:hover{background:var(--chip)}"
-       "@media(hover:hover){.msg .msg-acts:not([open])>summary{opacity:0}.msg:hover .msg-acts>summary,"
-       ".msg-acts>summary:focus-visible{opacity:1}}"
+       ".msg-foot .more{color:var(--muted);text-decoration:none;font-size:.85rem;padding:0 .3rem;border-radius:.3rem}"
+       ".msg-foot .more:hover{background:var(--chip)}"
+       "@media(hover:hover){.msg:not(:hover) .more:not(:focus-visible){opacity:0}}"
+       ".thread .earlier{align-self:center;font-size:.85rem;margin:.3rem 0}"
        "main.wide .chat-row:hover{text-decoration:none}body:has(main.wide) header.site{max-width:64rem}"
        ".msg.hidden{opacity:.55}.mod-acts{margin-top:.3rem;border-top:1px solid var(--line);padding-top:.3rem}"
        "main.wide{max-width:64rem}"
