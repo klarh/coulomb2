@@ -378,13 +378,16 @@ class App:
         projection do its upkeep. That can bring people to read (joining a
         group): they're read in the same call."""
         contacts = self._subscribe()
-        reps = self.repo.sync(fetcher or self.fetcher)
+        follows = set(self.following())
+        quiet = {i for p in self.projections for i in getattr(p, "quiet", set)()} - follows
+        reps = self.repo.sync(fetcher or self.fetcher, skip=quiet)
         for iid, locs in self.following().items():
             self._note_location(iid, (locs or [None])[0])
         for p in self.projections:
             p.after_sync()
-        if self._subscribe() - contacts:
-            reps.update(self.repo.sync(fetcher or self.fetcher))
+        new = self._subscribe() - contacts
+        if new:
+            reps.update(self.repo.sync(fetcher or self.fetcher, skip=quiet - new))
             for p in self.projections:
                 p.after_sync()
         return reps
@@ -392,7 +395,8 @@ class App:
     def add(self, projection):
         """Another projection of this identity (chat.Chat) read along with
         this one: its `selections(iid)` of everyone read, `people_to_read()`
-        beyond my follows, `after_sync()`, `after_publish()`."""
+        beyond my follows, `quiet()` (of those, who it reads itself, only
+        when there's something new), `after_sync()`, `after_publish()`."""
         self.projections.append(projection)
 
     def _note_location(self, iid: bytes, fallback: str | None):

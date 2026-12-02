@@ -39,6 +39,7 @@ DOMAINS = frozenset(
         "mls-group-info",
         "mls-message",
         "sequencer-entry",
+        "room-entry",
     }
 )
 

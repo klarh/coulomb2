@@ -40,6 +40,7 @@ from .codec import decode, encode
 from .crypto import CryptoError, SigningKey, verify_struct
 from .hpke import hkdf
 from .identity import EVERY_LOCATION, VerifiedAuthority, verify_identity
+from .ids import is_oid
 from .kv import KV, MemoryKV
 from .store import Store
 from .transport import FetchError, http_request
@@ -60,6 +61,10 @@ TENANTS_MAX = 10_000  # identities one inbox or prekey service takes by default
 RELAY_TTL_MS = 7 * 86400 * 1000  # a relayed group message is kept this long (C.L.1, layer 3)
 RELAY_ITEM_MAX = 256 * 1024
 RELAY_ITEMS_MAX = 10_000  # per group
+ROOMS_MAX = 10_000  # public rooms one sequencer keeps a log for
+ROOM_ENTRIES_MAX = 5000  # per room: older pointers are dropped (the messages stay on their authors' sites)
+ROOM_POSTS_PER_MINUTE = 120  # per room
+ROOM_FETCH_MAX = 500
 WATCH_TTL_MS = 30 * 86400 * 1000  # a registered wake token lasts this long unless renewed
 WATCHERS_MAX = 64  # wake tokens per inbox device or sequencer group
 WAKE_EVERY_MS = 2000  # wake-ups to one token closer together than this are merged
@@ -575,8 +580,73 @@ class Sequencer(Service):
 
     kind = "sequencer"
     ops: ClassVar[dict[str, str]] = {"create": "create", "post": "post", "fetch": "fetch", "watch": "watch",
-                                     "relay": "relay", "relayed": "relayed"}
+                                     "relay": "relay", "relayed": "relayed",
+                                     "room_post": "room_post", "room_read": "room_read", "room_watch": "room_watch"}
     NS = "sequencer"
+
+    # Public rooms (design C.O): one agreed order of a room's messages, as
+    # pointers. A message is a public record in its author's repository; a
+    # pointer says which (`item`, whose id names its owner) and where its
+    # author's site is (`loc`). Readers fetch and verify the record there, so
+    # a pointer proves nothing by itself: posting one needs no signature
+    # (a bad one points at nothing). Entries are signed and hash-chained
+    # like a group's, so readers can tell if they're shown different orders.
+
+    def _room(self, a: dict) -> tuple[bytes, str]:
+        room = a.get("room")
+        if not is_oid(room):
+            raise ServiceError("bad room id")
+        return room, "R/" + _h(room)[:16].hex()
+
+    def room_post(self, req):
+        a = req["args"]
+        room, rk = self._room(a)
+        item, loc = a.get("item"), a.get("loc")
+        if not is_oid(item) or not (isinstance(loc, str) and loc.startswith(("https://", "http://"))
+                                    and len(loc) < 400):
+            raise ServiceError("bad pointer")
+        now = self.clock()
+        r = self.kv.getc(self.NS, rk)
+        if r is None:
+            if self.kv.count(self.NS, "R/") >= ROOMS_MAX * 2:  # (each room: its head and its entries' prefix)
+                raise ServiceError("this sequencer is full")
+            r = {"room": room, "head": 0, "base": 0, "chain": bytes(32), "minute": 0, "n": 0}
+        minute = now // 60_000
+        if r["minute"] == minute and r["n"] >= ROOM_POSTS_PER_MINUTE:
+            raise ServiceError("this room is busy; try again in a minute")
+        r["minute"], r["n"] = minute, (r["n"] + 1 if r["minute"] == minute else 1)
+        head = r["head"]
+        h = _h(encode({"item": item, "loc": loc}))
+        chain = _h(r["chain"] + h)
+        entry = self.key.sign_struct("room-entry", {"room": room, "seq": head + 1, "item": item, "loc": loc,
+                                                    "chain": chain, "at": now})
+        if not self.kv.addc(self.NS, f"{rk}/e/{head + 1:012d}", entry):
+            raise ServiceError("busy; try again")
+        r["head"], r["chain"] = head + 1, chain
+        while r["head"] - r["base"] > ROOM_ENTRIES_MAX:
+            r["base"] += 1
+            self.kv.delete(self.NS, f"{rk}/e/{r['base']:012d}")
+        self.kv.putc(self.NS, rk, r)
+        self._wake_all(self.NS, f"{rk}/w/")
+        return {"seq": head + 1}
+
+    def room_read(self, req):
+        """Entries after `after` (0: from the oldest kept): {"base", "head", "entries"}."""
+        a = req["args"]
+        _, rk = self._room(a)
+        after = a.get("after", 0)
+        if not isinstance(after, int) or after < 0:
+            raise ServiceError("bad cursor")
+        r = self.kv.getc(self.NS, rk) or {"head": 0, "base": 0}
+        start = max(after, r["base"])
+        entries = [e for _, e in self.kv.scanc(self.NS, f"{rk}/e/", after=f"{rk}/e/{start:012d}",
+                                               limit=ROOM_FETCH_MAX)]
+        return {"base": r["base"], "head": r["head"], "entries": entries}
+
+    def room_watch(self, req):
+        """Be woken at each new entry of a room (anyone may: rooms are public)."""
+        _, rk = self._room(req["args"])
+        return self._watch(self.NS, f"{rk}/w/", req["args"].get("wake"))
 
     # The relay (C.L.1, layer 3): a group's application messages, kept for
     # RELAY_TTL_MS, in arrival order. No agreed order is needed for them
@@ -686,6 +756,19 @@ def check_entry(service_key: bytes, group: bytes, prev_seq: int, prev_chain: byt
     return (body.get("group") == group and body.get("seq") == prev_seq + 1 and body.get("h") == h
             and body.get("chain") == hashlib.sha256(prev_chain + h).digest()
             and verify_struct(service_key, "sequencer-entry", body))
+
+
+def check_room_entry(service_key: bytes, room: bytes, prev_seq: int, prev_chain: bytes | None, entry: dict) -> bool:
+    """Is `entry` the sequencer's signed entry after (prev_seq, prev_chain)?
+    prev_chain None: the first one read (older ones were dropped or skipped:
+    only the signature and the numbering can be checked)."""
+    if not isinstance(entry, dict) or entry.get("room") != room or entry.get("seq") != prev_seq + 1:
+        return False
+    if prev_chain is not None:
+        h = _h(encode({"item": entry.get("item"), "loc": entry.get("loc")}))
+        if entry.get("chain") != _h(prev_chain + h):
+            return False
+    return verify_struct(service_key, "room-entry", entry)
 
 
 def observation(auth: VerifiedAuthority, location: str, at: int) -> dict:

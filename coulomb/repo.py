@@ -9,10 +9,10 @@ from __future__ import annotations
 
 import os
 import time
+from collections.abc import Iterable
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Iterable
 
 from . import hpke, layout, tree
 from .box import (
@@ -1876,8 +1876,9 @@ class Repo:
     def follow(self, iid: bytes, locations: list[str], selections: list[Selection], private: bool = False):
         follow(self.store, iid, locations, selections, private=private)
 
-    def sync(self, fetcher: Fetcher) -> dict:
-        return {iid: sync_source(self.store, iid, fetcher) for iid in subscriptions(self.store)}
+    def sync(self, fetcher: Fetcher, skip=()) -> dict:
+        """Read every source subscribed to (but `skip`)."""
+        return {iid: sync_source(self.store, iid, fetcher) for iid in subscriptions(self.store) if iid not in skip}
 
     # --- build ---------------------------------------------------------------------------------
 

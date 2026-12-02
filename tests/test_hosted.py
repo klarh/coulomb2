@@ -485,7 +485,9 @@ def test_groups(tmp_path, sequencer):
         assert "Book club" in page
         _, page = bob.get("/app/groups/" + gid)
         assert "first chapter?" in page and "alice · " in page
-        bob.post("/app/groups/send", group=gid, text="sure", back="/app/groups/" + gid)
+        ref = re.search(r"name=ref value='([^']+)'", page).group(1)
+        bob.post("/app/messages/react", conv=gid, ref=ref, key="🎉", on="1", back="/app/groups/" + gid)
+        bob.post("/app/groups/send", group=gid, text="sure", reply=ref, back="/app/groups/" + gid)
         bob.post("/app/groups/add", group=gid, identity=ids["carol"], back="/app/groups/" + gid)
         for _ in range(2):
             s.web.sync_all(wait=True)
@@ -493,6 +495,7 @@ def test_groups(tmp_path, sequencer):
         assert "3 in the group" in page and "Message the group" in page
         _, page = alice.get("/app/groups/" + gid)
         assert "sure" in page and "3 in the group" in page
+        assert "🎉 1" in page and "<div class=msg-reply>You: first chapter?</div>sure" in page
         _, page = carol.post("/app/groups/leave", group=gid, back="/app/messages")
         assert "You left the group." in page and "Book club" not in page
         for _ in range(2):
@@ -500,3 +503,62 @@ def test_groups(tmp_path, sequencer):
         assert "2 in the group" in alice.get("/app/groups/" + gid)[1]
     finally:
         s.web.stop()
+
+
+def test_message_reply_react_edit_delete(server):
+    alice, bob = Browser(server), Browser(server)
+    alice.post("/app/signup", name="alice", password="correct horse")
+    bob.post("/app/signup", name="bob", password="battery staple")
+    a_id, b_id = follow_by_name(bob, "alice"), follow_by_name(alice, "bob")
+    server.web.sync_all(wait=True)
+    bob.post("/app/send", identity=a_id, text="lunch?", back="/app/messages/" + a_id)
+    server.web.accounts["alice"].pool.submit(lambda: None).result()
+    _, page = alice.get("/app/messages/" + b_id)
+    ref = re.search(r"name=ref value='([^']+)'", page).group(1)
+    alice.post("/app/send", identity=b_id, text="yes, noon", reply=ref, back="/app/messages/" + b_id)
+    alice.post("/app/messages/react", conv=b_id, ref=ref, key="👍", on="1", back="/app/messages/" + b_id)
+    server.web.accounts["bob"].pool.submit(lambda: None).result()
+    _, page = bob.get("/app/messages/" + a_id)
+    assert "<div class=msg-reply>You: lunch?</div>yes, noon" in page
+    assert "👍 1" in page
+    mine = re.search(r"<div class='msg mine' id=m-[^>]+>.*?name=ref value='([^']+)'", page, re.DOTALL).group(1)
+    bob.post("/app/messages/edit", conv=a_id, ref=mine, text="lunch at noon?", back="/app/messages/" + a_id)
+    server.web.accounts["alice"].pool.submit(lambda: None).result()
+    _, page = alice.get("/app/messages/" + b_id)
+    assert "lunch at noon?" in page and "edited" in page
+    bob.post("/app/messages/delete", conv=a_id, ref=mine, back="/app/messages/" + a_id)
+    server.web.accounts["alice"].pool.submit(lambda: None).result()
+    _, page = alice.get("/app/messages/" + b_id)
+    assert "lunch at noon?" not in page and "<i>deleted</i>" in page
+
+
+def test_public_rooms(server):
+    alice, bob = Browser(server), Browser(server)
+    alice.post("/app/signup", name="alice", password="correct horse")
+    bob.post("/app/signup", name="bob", password="battery staple")
+    _, page = alice.post("/app/rooms/new", name="Lobby", about="say hi", back="/app/rooms/new")
+    assert "<h2>Lobby</h2>" in page and "say hi" in page
+    rid = re.search(r"name=room value='([^']+)'", page).group(1)
+    alice.post("/app/rooms/say", room=rid, text="welcome, everyone", back="/app/rooms/" + rid)
+    code = html.unescape(re.search(r"<p><code>([^<]+)</code>", alice.get("/app/rooms/" + rid)[1]).group(1))
+
+    _, page = bob.get("/app/rooms/join?" + urllib.parse.urlencode({"code": code}))
+    assert html.escape(code, quote=True) in page
+    _, page = bob.post("/app/rooms/join", code=code, back="/app/rooms/join")  # (bob doesn't follow alice)
+    assert "<h2>Lobby</h2>" in page and "welcome, everyone" in page and "alice · " in page
+    ref = re.search(r"name=reply value='([^']+)'", page).group(1)
+    bob.post("/app/rooms/say", room=rid, text="hi alice", reply=ref, back="/app/rooms/" + rid)
+    bob.post("/app/rooms/react", room=rid, msg=ref, key="👋", on="1", back="/app/rooms/" + rid)
+    server.web.accounts["alice"].pool.submit(lambda: None).result()  # (the nudge bob's message gave alice)
+    _, page = alice.get("/app/rooms/" + rid)
+    assert "<div class=msg-reply>You: welcome, everyone</div>hi alice" in page and "👋 1" in page
+    _, page = alice.get("/app/messages")
+    assert ">Lobby</a>" in page
+    bob_msg = re.findall(r"name=msg value='([^']+)'", bob.get("/app/rooms/" + rid)[1])
+    mine = re.search(r"<div class='msg mine' id=m-[^>]+>.*?name=msg value='([^']+)'", bob.last, re.DOTALL).group(1)
+    assert mine in bob_msg
+    bob.post("/app/rooms/edit", room=rid, msg=mine, text="hi alice!", back="/app/rooms/" + rid)
+    server.web.accounts["alice"].pool.submit(lambda: None).result()
+    assert "hi alice!" in alice.get("/app/rooms/" + rid)[1]
+    _, page = bob.post("/app/rooms/leave", room=rid, back="/app/messages")
+    assert "You left the room." in page and "Lobby" not in page

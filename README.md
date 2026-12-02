@@ -317,7 +317,9 @@ the public API: `mb -C me init --name … --location …`, then `post`, `follow`
 ## Chat
 
 `chat/` is messages and groups (one-to-one, static-tier groups with no live
-service, and MLS groups with a sequencer), over the core's `coulomb.dm`. It
+service, and MLS groups with a sequencer), over the core's `coulomb.dm`, and
+public rooms (`chat/rooms.py`: messages are public records on their authors'
+sites; the room's sequencer keeps their order as signed pointers; design C.O). It
 is a second projection of the same identity: it keeps no follow graph of its
 own (who may message you is who you follow), and is read along with the
 microblog (`chat.attach(app)`: each sync reads what messaging needs of everyone

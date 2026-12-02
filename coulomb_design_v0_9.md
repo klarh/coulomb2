@@ -2173,7 +2173,65 @@ service's own key. On top of that:
    sequencer. **Done**, with the 10-minute retry of C.B.9.
 3. The sequencer relay. **Done.**
 4. The content host. **Done.**
-5. The query layer, designed together with public rooms.
+5. Public rooms (C.O). **Done**, as pointers on the sequencer; the query layer (search, topic
+   feeds across identities) is still to come.
+
+---
+
+## C.O — Projections, chat, and public rooms
+
+**Status: implemented** (`chat/`, `coulomb_app/web_chat.py`; tests in `tests/test_chat.py`,
+`tests/test_rooms.py`, `tests/test_hosted.py`).
+
+**Projections.** One identity can be shown in several ways. The microblog (the "Twitter-like"
+one: posts, follows, the static site) and chat (the "Matrix-like" one: conversations, groups,
+rooms) are separate packages over the same repository. Chat keeps no follow graph of its own:
+whoever you follow may message you, and names come from profiles. `microblog.App.add(projection)`
+merges what a projection needs to read into the follows' subscriptions:
+- `selections(iid)` of everyone read;
+- `people_to_read()`: people you don't follow (group members, people in your rooms), read
+  privately for that only;
+- `quiet()`: of those, people the projection reads itself, only when there's something new of
+  theirs (a room's log says so), so a big room doesn't cost a request per participant per sync;
+- `after_sync()` and `after_publish()`.
+
+The web front end (`coulomb-serve --web`) mirrors this: a shell (accounts, devices, follows) with
+parts chosen by `--web-apps`.
+
+**Public rooms** are conversations anyone can read, in one agreed order, with nothing
+encrypted. Each message is a public record in its author's own repository, so it is
+published, verified, edited and deleted like any record:
+
+| Record | Fields | Links |
+|---|---|---|
+| `chat.room@1` (the owner's) | `name`, `about`, `sequencer: {url, key}` | — |
+| `chat.say@1` | `text` | `room`, optional `chat-reply` → a say |
+| `chat.react@1` | `key` | `room`, `chat-react` → a say |
+
+(Own link types, not `reply` and `react`, so microblog notifications don't pick them up.)
+
+**The sequencer keeps the order, as pointers.** After a record is on its author's site, the
+author posts `room_post {room, item, loc}`; the sequencer appends a signed, hash-chained
+`room-entry` `{room, seq, item, loc, chain, at}`. Edits and deletions are pointed at again, so
+readers know to read that author again. `room_read {room, after}` returns entries. Rooms are
+public, so neither op is signed:
+- **A pointer proves nothing.** The item's id names its owner, and readers fetch the record
+  from that owner's site, verified, reading only `links "room" X`. A pointer to something
+  unpublished shows nothing; it stays pending (its author is read again at each sync, for a
+  day). A wrong `loc` fails the identity check; up to three sites are kept per participant.
+- **Limits:** 120 pointers a minute per room, 5,000 kept per room (older ones dropped; the
+  messages stay on their sites), 10,000 rooms per sequencer.
+- **Readers check the chain.** A sequencer that rewrites history or shows different orders is
+  caught at the first entry that doesn't follow on, and reading the log stops there.
+
+**Joining** takes the room's address, `<owner's site>#<room id>`. Joined rooms are kept in the
+personal box (private; every device knows them). The owner is read for their rooms' records;
+everyone in the room's log is read for what links to the room. Order is the log's, then any
+message it doesn't list (by creation time). The log is only an index: anyone who knows the
+participants can read a room from their sites alone.
+
+**Not yet:** moderation (the owner's list of hidden messages and banned identities, checked by
+readers), a directory of rooms per sequencer, and per-room unread counts.
 
 ---
 

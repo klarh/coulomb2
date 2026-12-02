@@ -8,6 +8,6 @@ __all__ = ["MESSAGE", "Chat", "attach"]
 
 def attach(app) -> Chat:
     """Chat for a microblog App, read as part of its sync and publish."""
-    chat = Chat(app.repo, app)
+    chat = Chat(app.repo, app, app.fetcher)
     app.add(chat)
     return chat

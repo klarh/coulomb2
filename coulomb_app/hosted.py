@@ -61,6 +61,7 @@ from microblog import render
 
 from .controller import Client
 from .secrets import PassphraseMaster, SecretsError
+from .web_chat import CSS as CHAT_CSS
 from .web_chat import Chat
 from .web_social import Social
 from .webpage import (  # noqa: F401 -- (_back, _same_origin: for tests)
@@ -835,4 +836,4 @@ STATIC = {  # (public: needs no session)
 }
 SCRIPT = (Path(__file__).parent / "emoji.js").read_bytes()
 STYLE = (render.CSS + render.APP_CSS + "main h2{font-size:1.05rem;margin:1.2rem 0 .4rem}"
-         "main>h2:first-child{margin-top:.8rem}" + render.PICKER_CSS).encode()
+         "main>h2:first-child{margin-top:.8rem}" + render.PICKER_CSS + CHAT_CSS).encode()

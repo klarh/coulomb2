@@ -32,6 +32,7 @@ from coulomb.ids import (
     b32,
     identity_text,
     object_text,
+    owner_of,
     parse_identity,
     parse_object,
     unb32,
@@ -751,6 +752,8 @@ class Profile:
                     self.repo.dm.wake_pending()
                 except Exception:  # noqa: BLE001, S110 -- a wake-up is only a hint; they'll poll
                     pass
+        if home_ok and self._pending(home) == 0:
+            self.chat.rooms.announce()  # (what I said in rooms is on my site now: point the rooms at it)
         for d in self.destinations():
             if d["home"] or self._pending(d) == 0:
                 continue
@@ -1070,6 +1073,70 @@ class Profile:
 
     def leave_group(self, gid: str):
         self.chat.leave_group(gid)
+
+    # --- public rooms (chat.rooms) -----------------------------------------------------------
+
+    def rooms(self) -> dict:
+        """{"can_create": (a sequencer among my services), "rooms": [{"id",
+        "name", "about", "code", "owner"}]}: rooms not read yet have no name."""
+        r = self.chat.rooms
+        out = []
+        for rid in r.joined():
+            rec = r.room(rid) or {}
+            out.append({"id": object_text(rid), "name": rec.get("name", ""), "about": rec.get("about", ""),
+                        "code": r.code(rid), "owner": identity_text(owner_of(rid))})
+        return {"can_create": self.repo.authority.service("sequencer") is not None,
+                "rooms": sorted(out, key=lambda x: (x["name"].lower(), x["id"]))}
+
+    def room(self, rid: str) -> dict:
+        """{"id", "name", "about", "code", "owner", "ready", "messages": [{"id",
+        "from", "name", "at", "text", "edited", "mine", "reply": {"id",
+        "name", "text"}, "reactions": {key: {"n", "mine", "names"}}}]}."""
+        r, room = self.chat.rooms, parse_object(rid.strip())
+        if room not in r.joined():
+            raise ValueError("you're not in that room")
+        rec = r.room(room) or {}
+        msgs = r.messages(room)
+        by_id = {m["id"]: m for m in msgs}
+        me, name = self.repo.iid, self.app.name
+
+        def shown(m):
+            rep = by_id.get(m["reply"]) if m["reply"] else None
+            return {"id": object_text(m["id"]), "from": identity_text(m["from"]), "name": name(m["from"]) or "",
+                    "at": m["at"], "text": m["text"], "edited": m["edited"], "mine": m["mine"],
+                    "reply": None if m["reply"] is None else {
+                        "id": object_text(m["reply"]),
+                        "name": "" if rep is None else ("You" if rep["mine"] else name(rep["from"]) or ""),
+                        "text": "a message not here" if rep is None else rep["text"]},
+                    "reactions": {k: {"n": len(v), "mine": me in v, "names": [name(i) or "someone" for i in v]}
+                                  for k, v in m["reactions"].items()}}
+
+        return {"id": object_text(room), "name": rec.get("name", ""), "about": rec.get("about", ""),
+                "code": r.code(room), "owner": identity_text(owner_of(room)), "ready": bool(rec),
+                "messages": [shown(m) for m in msgs]}
+
+    def create_room(self, name: str, about: str = "") -> dict:
+        """A public room (anyone can read it), ordered by your sequencer."""
+        return {"id": object_text(self.chat.rooms.create(name, about))}
+
+    def join_room(self, code: str) -> dict:
+        return {"id": object_text(self.chat.rooms.join(code))}
+
+    def leave_room(self, rid: str):
+        self.chat.rooms.leave(parse_object(rid.strip()))
+
+    def say(self, rid: str, text: str, reply: str | None = None) -> str:
+        return object_text(self.chat.rooms.say(parse_object(rid.strip()), text,
+                                               parse_object(reply.strip()) if reply else None))
+
+    def room_react(self, rid: str, msg: str, key: str, on: bool = True):
+        self.chat.rooms.react(parse_object(rid.strip()), parse_object(msg.strip()), key, bool(on))
+
+    def room_edit(self, msg: str, text: str):
+        self.chat.rooms.edit(parse_object(msg.strip()), text)
+
+    def room_delete(self, msg: str):
+        self.chat.rooms.delete(parse_object(msg.strip()))
 
     def delivery(self, identity: str) -> dict:
         iid = parse_identity(identity.strip())

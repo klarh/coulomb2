@@ -5,6 +5,9 @@
     chat.send_message(bob, "hi")
     chat.receive()                # (or as part of the social side's sync)
 
+Public rooms (readable by anyone, in one agreed order) are `Chat.rooms`
+(`chat.rooms`).
+
 The chat side keeps no follow graph of its own: who may message me is who
 I follow (that's how their messages reach me), and names are their
 profiles. `people` provides both (`following()`, `name(iid)`); the
@@ -39,25 +42,39 @@ class People(Protocol):
 
 
 class Chat:
-    def __init__(self, repo: Repo, people: People):
+    def __init__(self, repo: Repo, people: People, fetcher=None):
+        from .rooms import Rooms
+
         self.repo, self.people, self.me = repo, people, repo.iid
+        self.fetcher = fetcher if fetcher is not None else getattr(people, "fetcher", None)
+        self.rooms = Rooms(self)
 
     # --- as a projection (what the social side's sync asks) ---------------------------------
 
     def selections(self, iid: bytes) -> list[Selection]:
-        """What to read of someone for messaging: their device keys, our pairs' and groups' tags."""
-        return self.repo.dm.selections(iid)
+        """What to read of someone for messaging (their device keys, our
+        pairs' and groups' tags) and for the public rooms I'm in."""
+        return self.repo.dm.selections(iid) + self.rooms.selections(iid)
 
     def people_to_read(self) -> dict[bytes, list[str]]:
-        """Group members (and where they are), read privately for messaging only
-        when I don't follow them."""
-        return {i: w for i, w in self.repo.dm.contacts().items() if i != self.me}
+        """Group members and people in my rooms (and where they are), read
+        privately for that only when I don't follow them."""
+        out = self.rooms.people_to_read()
+        out.update({i: w for i, w in self.repo.dm.contacts().items() if i != self.me})
+        return out
+
+    def quiet(self) -> set[bytes]:
+        """People read only when there's something new of theirs (a room's log says so)."""
+        return self.rooms.quiet()
 
     def after_sync(self):
         self.receive()
+        if self.fetcher is not None:
+            self.rooms.read_logs(self.fetcher)
 
     def after_publish(self):
         self.repo.dm.wake_pending()  # (best effort: a wake-up makes them sync sooner)
+        self.rooms.announce()
 
     # --- settings ---------------------------------------------------------------------------
 
