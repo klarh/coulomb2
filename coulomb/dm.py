@@ -194,6 +194,8 @@ class Messenger:
         cached = self._auths.get(iid)
         if cached is None or cached[0] != seen:
             env = self.repo.store.envelope(iid)
+            if env is None:  # (seen without keeping its file: a point lookup, `sync.lookup`)
+                return self._extra[iid][0] if iid in self._extra else None
             cached = (seen, verify_identity(env, iid, served=EVERY_LOCATION))
             self._auths[iid] = cached
         return cached[1]

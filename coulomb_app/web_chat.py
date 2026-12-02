@@ -1,8 +1,17 @@
-"""The web front end's chat part (the "Matrix-like" projection): one-to-one
-conversations and groups -- MLS when the account lists a sequencer (this
-server's, if it runs one), else static-tier, through the members' sites
-alone -- and public rooms (chat.rooms: anyone can read them; they need a
-sequencer to make one). See hosted.py for the shell."""
+"""The web front end's chat part (the "Matrix-like" projection): one list of
+every chat -- one-to-one conversations and groups (end-to-end encrypted:
+MLS when the account lists a sequencer, else static-tier, through the
+members' sites alone) and public rooms (chat.rooms: anyone can read them;
+making one needs a sequencer) -- and one conversation screen for all three.
+
+    /app/messages              the list (?f=people|groups|rooms), and the setting for rooms in it
+    /app/messages/<identity>   a conversation      /app/groups/<id>   a group      /app/rooms/<id>   a room
+    /app/info/<kind>/<id>      who's in it, its address, moderation, leaving
+    /app/new-chat              message someone, new group, new room, find rooms
+
+On a wide screen a conversation shows the list beside it. Replying and
+editing happen in the box at the bottom (?reply= / ?edit=), the rest in each
+message's "…". See hosted.py for the shell."""
 
 from __future__ import annotations
 
@@ -15,10 +24,14 @@ from microblog import render
 from microblog.schema import REACTION_MAX
 from microblog.text import esc
 
-from .webpage import Part, _body, _e, _short, _text, _when, _who, button, csrf
+from .webpage import Part, _body, _e, _short, _text, _who, button, csrf
 
 if TYPE_CHECKING:
     from .hosted import Account, Session
+
+KINDS = {"people": "person", "groups": "group", "rooms": "room"}
+LOCK, GLOBE = "🔒", "🌐"
+RUN_MS = 5 * 60_000  # a sender's messages closer together than this show their name once
 
 
 class Chat(Part):
@@ -27,24 +40,34 @@ class Chat(Part):
 
     def nav(self, acct, sess) -> list[str]:
         unread = f" <b class=dot>{acct.unread}</b>" if acct.unread else ""
-        return [f"<a href=/app/messages>Messages{unread}</a>"]
+        return [f"<a href=/app/messages>Chat{unread}</a>"]
 
     def page(self, parts, arg, acct, sess, query):
-        page = self.web._page
+        def page(title, body):
+            return self.web._page(sess, title, body, wide=True)
+
         if parts == ["messages"]:
-            return page(sess, "Messages", acct.run(self._messages, acct, sess))
+            return page("Chat", acct.run(self._list, acct, sess, query.get("f", "")))
         if parts[0] == "messages" and arg:
-            return page(sess, "Messages", acct.run(self._conversation, acct, sess, arg))
+            return page("Chat", acct.run(self._conversation, acct, sess, arg, query))
+        if parts == ["new-chat"]:
+            return page("New", acct.run(self._new_chat, acct, sess))
         if parts == ["groups", "new"]:
-            return page(sess, "New group", acct.run(self._new_group, acct, sess))
+            return page("New group", acct.run(self._new_group, acct, sess))
         if parts[0] == "groups" and arg:
-            return page(sess, "Group", acct.run(self._group, acct, sess, arg))
+            return page("Group", acct.run(self._group, acct, sess, arg, query))
         if parts == ["rooms", "new"]:
-            return page(sess, "New room", acct.run(self._new_room, acct, sess))
+            return page("New room", acct.run(self._new_room, acct, sess))
+        if parts == ["rooms", "browse"]:
+            return page("Rooms", acct.run(self._browse, acct, sess))
         if parts == ["rooms", "join"]:
-            return page(sess, "Join a room", self._join_page(sess, query.get("code", "")))
+            return page("Join a room", self._join_page(sess, query.get("code", "")))
         if parts[0] == "rooms" and arg:
-            return page(sess, "Room", acct.run(self._room, acct, sess, arg))
+            return page("Room", acct.run(self._room, acct, sess, arg, query))
+        if parts[0] == "info" and "/" in arg:
+            kind, cid = arg.split("/", 1)
+            if kind in ("person", "group", "room"):
+                return page("About", f"<div class=chat-info>{acct.run(self._info, acct, sess, kind, cid)}</div>")
         return None
 
     def actions(self, acct, sess, form, files):
@@ -55,13 +78,18 @@ class Chat(Part):
             "messages/react": (lambda: self._react(acct, form), None),
             "messages/edit": (lambda: p.edit_message(conv, ref, _text(form, "text")), "Edited."),
             "messages/delete": (lambda: p.delete_message(conv, ref), "Deleted."),
+            "chat/rooms-in-list": (lambda: p.set_rooms_in_list(form.get("mode", "all")) and None, "Saved."),
             "groups/new": (lambda: self._create(acct, form), None),
             "groups/send": (lambda: p.send_group(gid, _text(form, "text"), reply), None),
             "groups/add": (lambda: p.group_add(gid, form["identity"]), "Added."),
             "groups/remove": (lambda: p.group_remove(gid, form["identity"]), "Removed."),
             "groups/leave": (lambda: self._leave(acct, gid), None),
-            "rooms/new": (lambda: self._go_room(acct.p.create_room(form.get("name", ""), form.get("about", ""))),
-                          None),
+            "rooms/new": (lambda: self._go_room(acct.p.create_room(form.get("name", ""), form.get("about", ""),
+                                                                   bool(form.get("listed")))), None),
+            "rooms/hide": (lambda: p.room_hide(form["room"], form["msg"], form.get("on") == "1"), None),
+            "rooms/ban": (lambda: p.room_ban(form["room"], form["identity"], form.get("on") == "1"),
+                          "Banned." if form.get("on") == "1" else "Unbanned."),
+            "rooms/mod": (lambda: p.room_mod(form["room"], form["identity"], form.get("on") == "1"), None),
             "rooms/join": (lambda: self._join(acct, form.get("code", "")), None),
             "rooms/say": (lambda: p.say(form["room"], _text(form, "text"), reply), None),
             "rooms/react": (lambda: self._room_react(acct, form), None),
@@ -92,37 +120,113 @@ class Chat(Part):
         self._count(acct)
 
     @staticmethod
-    def _count(acct: Account, but: str = ""):
-        """Conversations and groups with something unread (`but`: the one being read)."""
+    def _count(acct: Account, but: str = "") -> list[dict]:
+        """The chats with something new for the menu's count (a room counts
+        when something new is for me); returns them all (`but`: the one being
+        read, counted as read)."""
+        chats = acct.p.chats()
+        acct.unread = sum(1 for c in chats if c["id"] != but and (c["to_me"] if c["kind"] == "room" else c["new"]))
+        return chats
+
+    # --- the list ---------------------------------------------------------------------------
+
+    def _rows(self, chats: list[dict], local: dict, current: str = "") -> str:
+        rows = []
+        for c in chats:
+            href = {"person": "/app/messages/", "group": "/app/groups/", "room": "/app/rooms/"}[c["kind"]] \
+                + urllib.parse.quote(c["id"])
+            name = _e(_who(c["name"], c["id"], local) if c["kind"] == "person" else
+                      c["name"] or ("Unnamed group" if c["kind"] == "group" else "A room (reading…)"))
+            if c["kind"] == "group":
+                name += f" <span class=muted>({c['members']})</span>"
+            if c["kind"] == "room":
+                badge = (f" <b class=count>{c['to_me']}</b>" if c["to_me"] else "") + (" <b class=dot>●</b>"
+                                                                                       if c["new"] else "")
+            else:
+                badge = f" <b class=count>{c['new']}</b>" if c["new"] else ""
+            request = " <span class=muted>(request)</span>" if c.get("request") else ""
+            rows.append(f"<a class='chat-row{' on' if c['id'] == current else ''}' href='{href}'>"
+                        f"<span class=kind title='{'end-to-end encrypted' if c['private'] else 'anyone can read it'}'>"
+                        f"{LOCK if c['private'] else GLOBE}</span><span class=chat-name>{name}{request}{badge}"
+                        f"<span class=last>{_e(_short(c['last'], 70))}</span></span>"
+                        f"<span class=when>{_at(c['at']) if c['at'] else ''}</span></a>")
+        return "".join(rows)
+
+    def _list(self, acct: Account, sess: Session, f: str) -> str:
+        self._receive(acct, 3)
+        kind = KINDS.get(f)
         p = acct.p
-        acct.unread = (sum(1 for c in p.conversations() if c["unread"] and c["identity"] != but)
-                       + sum(1 for g in p.groups()["groups"] if g["unread"] and g["id"] != but))
+        chats = p.chats(kind) if kind else self._count(acct)
+        tabs = "".join(f"<a href='/app/messages{'?f=' + k if k else ''}'{' class=on' if k == f else ''}>{label}</a>"
+                       for k, label in (("", "All"), ("people", "People"), ("groups", "Groups"), ("rooms", "Rooms")))
+        mode = p.preferences()["rooms_in_list"]
+        empty = {"person": "No conversations yet. Message someone from People.", "group": "No groups yet.",
+                 "room": "No rooms yet."}.get(kind, "Nothing here yet.")
+        setting = (f"<form method=post action=/app/chat/rooms-in-list class=bar-form>{csrf(sess)}"
+                   "<input type=hidden name=back value=/app/messages><label for=rooms-mode>Rooms in this list</label>"
+                   "<select id=rooms-mode name=mode>"
+                   f"<option value=all{' selected' if mode == 'all' else ''}>All of them</option>"
+                   f"<option value=to_me{' selected' if mode == 'to_me' else ''}>Only with replies to me</option>"
+                   "</select><button class=quiet>Save</button></form>") if not kind else ""
+        return (f"<div class=chat-top><nav class=chat-tabs>{tabs}</nav><a class=new-chat href=/app/new-chat>+ New</a></div>"
+                + (f"<div class=chat-rows>{self._rows(chats, self.web.local_names())}</div>" if chats else
+                   f"<p class=muted>{empty}</p>") + setting)
+
+    def _new_chat(self, acct: Account, sess: Session) -> str:
+        p = acct.p
+        local = self.web.local_names()
+        people = "".join(f"<li><a href='/app/messages/{urllib.parse.quote(f['identity'])}'>"
+                         f"{_e(_who(f['name'], f['identity'], local))}</a></li>" for f in p.following())
+        can = p.rooms()["can_create"]
+        return ("<h2>Message someone</h2>" + (f"<ul class=plain>{people}</ul>" if people else
+                                              "<p class=muted>Follow someone first (People).</p>")
+                + f"<h2>Start</h2><p>{LOCK} <a href=/app/groups/new>A group</a>"
+                + (f"<br>{GLOBE} <a href=/app/rooms/new>A room</a>" if can else "")
+                + "</p><h2>Rooms</h2><p>" + ("<a href=/app/rooms/browse>Rooms on this server</a><br>" if can else "")
+                + "</p>" + self._join_page(sess, ""))
+
+    # --- one conversation screen --------------------------------------------------------------
+
+    def _split(self, acct: Account, sess: Session, current: str, main: str) -> str:
+        """The conversation, with the list beside it on a wide screen."""
+        chats = self._count(acct, but=current)
+        return (f"<div class=chat-split><aside class=chat-aside><div class=chat-top><b>Chat</b>"
+                f"<a class=new-chat href=/app/new-chat>+ New</a></div>"
+                f"<div class=chat-rows>{self._rows(chats, self.web.local_names(), current)}</div></aside>"
+                f"<section class=chat-main>{main}</section></div>")
 
     @staticmethod
-    def _react(acct: Account, form: dict):
-        key, on = (form.get("key") or form.get("custom") or "").strip(), form.get("on") == "1"
-        if not key:
-            raise ValueError("choose a reaction")
-        acct.p.react_message(form["conv"], form["ref"], key, on)
-        if on:
-            acct.recent = [key, *(k for k in acct.recent if k != key)][:12]
+    def _head(title: str, private: bool, sub: str, info: str) -> str:
+        return (f"<div class=chat-head><a class=back href=/app/messages title='All chats'>←</a>"
+                f"<div><h2>{_e(title)} <span title='{'end-to-end encrypted' if private else 'anyone can read it'}'>"
+                f"{LOCK if private else GLOBE}</span></h2><p class=muted>{sub}</p></div>"
+                f"<a class=info href='{info}' title='About'>ⓘ</a></div>")
 
-    def _msg(self, m: dict, acct: Account, sess: Session, conv: str, here: str, who: str = "") -> str:
-        """A message of a conversation (`conv`: their identity) or a group (its id)."""
-        one = conv.startswith("c1i")
-        how = {"send": "send" if one else "groups/send", "to": {"identity" if one else "group": conv},
-               "react": "messages/react", "edit": "messages/edit", "delete": "messages/delete",
-               "fields": {"conv": conv, "ref": m.get("ref")}}
-        return self._bubble(m, m.get("ref"), acct, sess, here, who, how)
+    def _thread(self, msgs: list[dict], acct: Account, sess: Session, here: str, how, names: bool) -> str:
+        """Messages with day separators; in groups and rooms each run of one
+        sender's messages is named once."""
+        out, day, prev = [], None, None
+        for m in msgs:
+            d = time.strftime("%Y-%m-%d", time.localtime((m.get("at") or 0) / 1000))
+            if d != day:
+                day, prev = d, None
+                out.append(f"<div class=day>{_day(m.get('at') or 0)}</div>")
+            if "notice" in m:
+                out.append(f"<div class='msg notice'>{_e(m['notice'])}</div>")
+                prev = None
+                continue
+            run = prev is not None and prev.get("from") == m.get("from") and \
+                (m.get("at") or 0) - (prev.get("at") or 0) < RUN_MS
+            if names and not m.get("mine") and not run:
+                out.append(f"<div class=sender>{_e(m.get('who') or '')}</div>")
+            out.append(self._bubble(m, acct, sess, here, how(m)))
+            prev = m
+        return "".join(out) or "<p class=muted>No messages yet.</p>"
 
-    def _bubble(self, m: dict, ref, acct: Account, sess: Session, here: str, who: str, how: dict) -> str:
-        """One message: what it answers, its text, reactions, and (in a "…")
-        reply, react, and for mine edit and delete (design C.V). `ref`: what
-        a reply names (None: it can't be answered); `how`: the actions and
-        their fields."""
-        if "notice" in m:
-            return f"<div class='msg notice'>{_e(m['notice'])}</div>"
-        mine = m.get("mine")
+    def _bubble(self, m: dict, acct: Account, sess: Session, here: str, how: dict) -> str:
+        """One message: what it answers, its text, reactions, and its "…":
+        reply and edit (in the box below), react, delete, and moderators' hide and ban."""
+        mine, ref = m.get("mine"), how.get("ref")
         anchor = f"m-{m['id']}"
         back = f"{here}#{anchor}"
         quote = ""
@@ -131,41 +235,178 @@ class Chat(Part):
             quote = (f"<div class=msg-reply>{_e(r.get('name') or '')}{': ' if r.get('name') else ''}"
                      f"{_e(_short(r.get('text') or '', 80))}</div>")
         text = "<i>deleted</i>" if m.get("deleted") else _body(m.get("text") or "")
-        meta = f"<div class=meta>{who}{_when(m['at'])}{' · edited' if m.get('edited') else ''}</div>"
+        meta = (f"<div class=meta>{time.strftime('%H:%M', time.localtime((m.get('at') or 0) / 1000))}"
+                f"{' · edited' if m.get('edited') else ''}{' · hidden by a moderator' if m.get('hidden') else ''}"
+                "</div>")
+        cls = "msg" + (" mine" if mine else "") + (" hidden" if m.get("hidden") else "") + (" new" if m.get("new") else "")
         if ref is None or m.get("deleted"):
-            return f"<div class='msg{' mine' if mine else ''}' id={anchor}>{quote}{text}{meta}</div>"
+            return f"<div class='{cls}' id={anchor}>{quote}{text}{meta}</div>"
         fields = how["fields"]
         chips = "".join(
             button(sess, how["react"], f"{esc(k)} {v['n']}", back, "chip mine" if v["mine"] else "chip",
                    tip=", ".join(v.get("names") or []), key=k, on="" if v["mine"] else "1", **fields)
             for k, v in (m.get("reactions") or {}).items())
         hidden = "".join(f"<input type=hidden name={k} value='{_e(v)}'>" for k, v in fields.items())
-        hidden += f"<input type=hidden name=back value='{_e(back)}'>"
-        recent = acct.recent
-        quick = [*recent, *(k for k in render.REACTIONS if k not in recent)][:8]
+        hidden += f"<input type=hidden name=back value='{_e(back)}'><input type=hidden name=on value=1>"
+        quick = [*acct.recent, *(k for k in render.REACTIONS if k not in acct.recent)][:8]
         picks = "".join(f"<button class=quiet name=key value='{_e(k)}' title='React with {_e(k)}'>{_e(k)}</button>"
                         for k in quick)
-        to = "".join(f"<input type=hidden name={k} value='{_e(v)}'>" for k, v in how["to"].items())
-        acts = (f"<form method=post action=/app/{how['send']} class=compose>{csrf(sess)}{to}"
-                f"<input type=hidden name=reply value='{_e(ref)}'><input type=hidden name=back value='{_e(here)}'>"
-                f"<textarea name=text rows=2 required placeholder=Reply></textarea><button>Reply</button></form>"
-                f"<form method=post action=/app/{how['react']} class=picks>{csrf(sess)}{hidden}"
-                f"<input type=hidden name=on value=1>{picks}</form>"
-                f"<form method=post action=/app/{how['react']} class='custom bar-form'>{csrf(sess)}{hidden}"
-                f"<input type=hidden name=on value=1><input name=custom maxlength={REACTION_MAX} required "
-                f"data-emoji-search autocomplete=off placeholder='Search emoji' aria-label='Search emoji'>"
-                f"<button>React</button><div class=candidates data-limit=24></div></form>")
+        q = urllib.parse.quote(str(ref))
+        menu = [f"<a href='{here}?reply={q}#compose'>Reply</a>"]
         if mine:
-            acts += (f"<form method=post action=/app/{how['edit']} class=compose>{csrf(sess)}{hidden}"
-                     f"<textarea name=text rows=2 required>{_e(m.get('text') or '')}</textarea>"
-                     f"<button>Save</button></form>"
-                     + button(sess, how["delete"], "Delete for everyone", here, **fields))
-        return (f"<div class='msg{' mine' if mine else ''}' id={anchor}>{quote}{text}{meta}"
+            menu += [f"<a href='{here}?edit={q}#compose'>Edit</a>",
+                     button(sess, how["delete"], "Delete for everyone", here, **fields)]
+        acts = (f"<div class=menu>{' '.join(menu)}</div>"
+                f"<form method=post action=/app/{how['react']} class=picks>{csrf(sess)}{hidden}{picks}</form>"
+                f"<form method=post action=/app/{how['react']} class='custom bar-form'>{csrf(sess)}{hidden}"
+                f"<input name=custom maxlength={REACTION_MAX} required data-emoji-search autocomplete=off "
+                f"placeholder='Search emoji' aria-label='Search emoji'><button>React</button>"
+                f"<div class=candidates data-limit=24></div></form>" + how.get("more", ""))
+        return (f"<div class='{cls}' id={anchor}>{quote}{text}{meta}"
                 + (f"<div class=chips>{chips}</div>" if chips else "")
                 + f"<details class=msg-acts><summary title='Reply, react{', edit' if mine else ''}'>…</summary>"
                 f"{acts}</details></div>")
 
-    # --- public rooms -----------------------------------------------------------------------
+    @staticmethod
+    def _composer(sess: Session, here: str, msgs: list[dict], query: dict, send: str, to: dict, edit: str,
+                  ref_fields, placeholder: str) -> str:
+        """The box at the bottom: a new message, or (?reply=) a reply, or (?edit=) an edit of mine."""
+        by_ref = {str(m.get("ref") or ""): m for m in msgs if m.get("ref") is not None}
+        reply, editing = by_ref.get(query.get("reply", "")), by_ref.get(query.get("edit", ""))
+        if editing is not None and not editing.get("mine"):
+            editing = None
+        fields = {**to, "back": here}
+        banner, text, action = "", "", send
+        if editing is not None:
+            banner = "Editing your message"
+            text, action = editing.get("text") or "", edit
+            fields = {**ref_fields(editing), "back": here}
+        elif reply is not None:
+            banner = f"Replying to {reply.get('who') or 'them'}: {_short(reply.get('text') or '', 60)}"
+            fields["reply"] = str(reply["ref"])
+        hidden = "".join(f"<input type=hidden name={k} value='{_e(v)}'>" for k, v in fields.items())
+        return ((f"<div class=compose-banner>{_e(banner)} <a href='{here}#compose' title=Cancel>✕</a></div>"
+                 if banner else "")
+                + f"<form method=post action=/app/{action} class='compose chat-compose' id=compose>{csrf(sess)}"
+                f"{hidden}<textarea name=text rows=2 required placeholder='{_e(placeholder)}'"
+                f"{' autofocus' if banner else ''}>{_e(text)}</textarea>"
+                f"<button>{'Save' if editing is not None else 'Send'}</button></form>")
+
+    def _conversation(self, acct: Account, sess: Session, who: str, query: dict) -> str:
+        self._receive(acct, 3)
+        p = acct.p
+        msgs = p.conversation(who)
+        local = self.web.local_names()
+        name = _who(next((c["name"] for c in p.conversations() if c["identity"] == who), ""), who, local)
+        follow = ""
+        if who in local and who != acct.identity and who not in {f["identity"] for f in p.following()}:
+            follow = button(sess, "follow", f"Follow {esc(local[who])}", "/app/messages/" + urllib.parse.quote(who),
+                            identity=who, location=self.web.host.site_url(local[who]))
+        if msgs:
+            p.mark_read(who)
+        here = "/app/messages/" + urllib.parse.quote(who)
+        for m in msgs:
+            m["who"] = "You" if m.get("mine") else name
+            m["from"] = acct.identity if m.get("mine") else who
+
+        def how(m):
+            return {"ref": m.get("ref"), "react": "messages/react", "delete": "messages/delete",
+                    "fields": {"conv": who, "ref": m.get("ref")}}
+
+        main = (self._head(name, True, "end-to-end encrypted", "/app/info/person/" + urllib.parse.quote(who))
+                + follow + f"<div class=thread>{self._thread(msgs, acct, sess, here, how, False)}</div>"
+                + self._composer(sess, here, msgs, query, "send", {"identity": who}, "messages/edit",
+                                 lambda m: {"conv": who, "ref": m["ref"]}, "Message (end-to-end encrypted)"))
+        return self._split(acct, sess, who, main)
+
+    # --- groups -------------------------------------------------------------------------------
+
+    def _new_group(self, acct: Account, sess: Session) -> str:
+        fs = acct.p.following()
+        local = self.web.local_names()
+        who = "".join(f"<label class=check><input type=checkbox name=who-{i} value='{_e(f['identity'])}'> "
+                      f"{_e(_who(f['name'], f['identity'], local))}</label>" for i, f in enumerate(fs))
+        if not fs:
+            return "<p class=muted>Follow someone first (People).</p>"
+        return (f"<form method=post action=/app/groups/new>{csrf(sess)}"
+                "<input type=hidden name=back value=/app/groups/new>"
+                "<label>Name <input name=name maxlength=80 placeholder='e.g. Book club'></label>"
+                f"<h2>Who's in it</h2>{who}<button>Create group</button></form>")
+
+    def _group(self, acct: Account, sess: Session, gid: str, query: dict) -> str:
+        self._receive(acct, 3)
+        p = acct.p
+        try:
+            g = p.group(gid)
+        except ValueError as e:
+            return f"<p class=err>{_e(e)}</p>"
+        local = self.web.local_names()
+        if any("notice" not in m for m in g["messages"]):
+            p.mark_read(gid)
+        here = "/app/groups/" + urllib.parse.quote(gid)
+        for m in g["messages"]:
+            m["who"] = "You" if m.get("mine") else _who(m.get("name") or "", m.get("from") or "", local)
+
+        def how(m):
+            return {"ref": m.get("ref"), "react": "messages/react", "delete": "messages/delete",
+                    "fields": {"conv": gid, "ref": m.get("ref")}}
+
+        n = len(g["members"])
+        main = (self._head(g["name"] or "Unnamed group", True, f"{n} in the group · end-to-end encrypted",
+                           "/app/info/group/" + urllib.parse.quote(gid))
+                + f"<div class=thread>{self._thread(g['messages'], acct, sess, here, how, True)}</div>"
+                + self._composer(sess, here, g["messages"], query, "groups/send", {"group": gid}, "messages/edit",
+                                 lambda m: {"conv": gid, "ref": m["ref"]}, "Message the group"))
+        return self._split(acct, sess, gid, main)
+
+    def _create(self, acct: Account, form: dict) -> dict:
+        who = [v for k, v in form.items() if k.startswith("who-")]
+        gid = acct.p.create_group(form.get("name", ""), who)["id"]
+        acct.last_group = gid
+        return {"go": "/app/groups/" + urllib.parse.quote(gid)}
+
+    def _leave(self, acct: Account, gid: str) -> dict:
+        acct.last_group = None
+        acct.p.leave_group(gid)
+        return {"go": "/app/messages", "flash": "You left the group."}
+
+    # --- rooms --------------------------------------------------------------------------------
+
+    def _room(self, acct: Account, sess: Session, rid: str, query: dict) -> str:
+        if time.time() - acct.received >= 3:
+            acct.received = time.time()
+            self._read_room(acct, rid)
+        try:
+            r = acct.p.room(rid)
+        except ValueError as e:
+            return f"<p class=err>{_e(e)}</p>"
+        here = "/app/rooms/" + urllib.parse.quote(rid)
+        if not r["ready"]:
+            return self._split(acct, sess, rid, "<p class=muted>Reading the room…</p>"
+                               + button(sess, "rooms/leave", "Leave", here, room=rid))
+        acct.p.mark_room_read(rid)
+        mods = {x["identity"] for x in r["mods"]} | {r["owner"]}
+        for m in r["messages"]:
+            m["ref"] = m["id"]
+            m["who"] = "You" if m["mine"] else (m["name"] or m["from"][:16] + "…")
+
+        def how(m):
+            more = ""
+            if r["mod"]:
+                more = button(sess, "rooms/hide", "Unhide" if m["hidden"] else "Hide", here, room=rid, msg=m["id"],
+                              on="" if m["hidden"] else "1")
+                if not m["mine"] and m["from"] not in mods | {acct.identity} or r["mine"] and m["from"] != r["owner"]:
+                    more += " " + button(sess, "rooms/ban", f"Ban {_e(m['name'] or 'them')}", here, room=rid,
+                                         identity=m["from"], on="1")
+            return {"ref": m["id"], "react": "rooms/react", "delete": "rooms/delete",
+                    "fields": {"room": rid, "msg": m["id"]}, "more": f"<div class=mod-acts>{more}</div>" if more else ""}
+
+        main = (self._head(r["name"], False, _e(r["about"]) if r["about"] else "anyone can read it",
+                           "/app/info/room/" + urllib.parse.quote(rid))
+                + f"<div class=thread>{self._thread(r['messages'], acct, sess, here, how, True)}</div>"
+                + self._composer(sess, here, r["messages"], query, "rooms/say", {"room": rid}, "rooms/edit",
+                                 lambda m: {"room": rid, "msg": m["id"]}, "Say something (anyone can read it)"))
+        return self._split(acct, sess, rid, main)
 
     @staticmethod
     def _go_room(out: dict) -> dict:
@@ -198,6 +439,7 @@ class Chat(Part):
                 return
             if p.chat.rooms.read_logs(self.web.fetcher) or not p.chat.rooms.room(parse_object(rid)):
                 p.sync()  # (someone new: subscribe and read them; or the room itself isn't read yet)
+            self._count(acct)
         except Exception as e:  # noqa: BLE001 -- the next sync tries again
             print(f"web: room for {acct.name}: {e}", file=sys.stderr, flush=True)
 
@@ -217,56 +459,108 @@ class Chat(Part):
                 "<input type=hidden name=back value=/app/rooms/new>"
                 "<label>Name <input name=name maxlength=80 required></label>"
                 "<label>About <input name=about maxlength=500></label>"
+                "<label class=check><input type=checkbox name=listed value=1 checked> List it on this server</label>"
                 "<p class=muted>Anyone can read a room.</p><button>Make the room</button></form>")
 
     @staticmethod
     def _join_page(sess: Session, code: str) -> str:
         return (f"<form method=post action=/app/rooms/join>{csrf(sess)}"
                 "<input type=hidden name=back value=/app/rooms/join>"
-                f"<label>The room's address <input name=code value='{_e(code)}' required "
+                f"<label>A room's address <input name=code value='{_e(code)}' required "
                 "placeholder='https://…#c1o…'></label><button>Join</button></form>")
 
-    def _room(self, acct: Account, sess: Session, rid: str) -> str:
-        if time.time() - acct.received >= 3:
-            acct.received = time.time()
-            self._read_room(acct, rid)
+    def _browse(self, acct: Account, sess: Session) -> str:
+        """The rooms this server's sequencer lists."""
         try:
-            r = acct.p.room(rid)
+            rooms = acct.p.listed_rooms()
+        except Exception as e:  # noqa: BLE001 -- shown
+            return f"<p class=err>Couldn't list the rooms: {_e(e)}</p>"
+        rows = "".join(
+            f"<tr><td>{GLOBE} {_e(x['name'])}<br><span class=muted>{_e(_short(x['about'], 80))}</span></td><td>"
+            + (f"<a href='/app/rooms/{urllib.parse.quote(x['id'])}'>Open</a>" if x["joined"] else
+               button(sess, "rooms/join", "Join", "/app/rooms/browse", "primary", code=x["code"]))
+            + "</td></tr>" for x in rooms)
+        return f"<table>{rows}</table>" if rows else "<p class=muted>No rooms listed here yet.</p>"
+
+    # --- about a chat ---------------------------------------------------------------------------
+
+    def _info(self, acct: Account, sess: Session, kind: str, cid: str) -> str:
+        p = acct.p
+        local = self.web.local_names()
+        back = {"person": "/app/messages/", "group": "/app/groups/", "room": "/app/rooms/"}[kind] \
+            + urllib.parse.quote(cid)
+        here = f"/app/info/{kind}/{urllib.parse.quote(cid)}"
+        top = f"<p><a href='{back}'>← Back to the chat</a></p>"
+        if kind == "person":
+            following = {f["identity"]: f for f in p.following()}
+            name = _who(following.get(cid, {}).get("name", ""), cid, local)
+            acts = (button(sess, "unfollow", "Unfollow", here, identity=cid) if cid in following else
+                    button(sess, "follow", "Follow", here, "primary", identity=cid,
+                           location=self.web.host.site_url(local[cid])) if cid in local else "")
+            profile = f"<a href='/app/people/{urllib.parse.quote(cid)}'>Their posts</a> " if self.web.has("social") \
+                else ""
+            return (top + f"<h2>{_e(name)} {LOCK}</h2><p>{profile}{acts}</p><p class=muted><code>{_e(cid)}</code></p>")
+        if kind == "group":
+            try:
+                g = p.group(cid)
+            except ValueError as e:
+                return top + f"<p class=err>{_e(e)}</p>"
+            rows = "".join(
+                f"<tr><td>{'You' if m['me'] else _e(_who(m['name'], m['identity'], local))}</td><td>"
+                + ("" if m["me"] else button(sess, "groups/remove", "Remove", here, group=cid, identity=m["identity"]))
+                + "</td></tr>" for m in g["members"])
+            inside = {m["identity"] for m in g["members"]}
+            others = [f for f in p.following() if f["identity"] not in inside]
+            add = (f"<form method=post action=/app/groups/add class=bar-form>{csrf(sess)}"
+                   f"<input type=hidden name=group value='{_e(cid)}'><input type=hidden name=back value='{_e(here)}'>"
+                   "<select name=identity>" + "".join(
+                       f"<option value='{_e(f['identity'])}'>{_e(_who(f['name'], f['identity'], local))}</option>"
+                       for f in others) + "</select><button>Add</button></form>") if others else ""
+            code = (f"<p class=muted>Group code: <code>{_e(g['code'])}</code> (everyone in the group sees the same)</p>"
+                    if g.get("code") else "")
+            return (top + f"<h2>{_e(g['name'] or 'Unnamed group')} {LOCK}</h2>"
+                    f"<h3>{len(g['members'])} in the group</h3><table>{rows}</table>{add}{code}"
+                    + button(sess, "groups/leave", "Leave the group", "/app/messages", group=cid))
+        try:
+            r = p.room(cid)
         except ValueError as e:
-            return f"<p class=err>{_e(e)}</p>"
-        here = "/app/rooms/" + urllib.parse.quote(rid)
-        if not r["ready"]:
-            return "<p class=muted>Reading the room…</p>" + button(sess, "rooms/leave", "Leave", here, room=rid)
-        out = []
-        for m in r["messages"]:
-            how = {"send": "rooms/say", "to": {"room": rid}, "react": "rooms/react", "edit": "rooms/edit",
-                   "delete": "rooms/delete", "fields": {"room": rid, "msg": m["id"]}}
-            who = "" if m["mine"] else _e(m["name"] or m["from"][:16] + "…") + " · "
-            out.append(self._bubble(m, m["id"], acct, sess, here, who, how))
+            return top + f"<p class=err>{_e(e)}</p>"
         join = f"{self.web.public}app/rooms/join?" + urllib.parse.urlencode({"code": r["code"]})
-        return (f"<h2>{_e(r['name'])}</h2>" + (f"<p class=bio>{_e(r['about'])}</p>" if r["about"] else "")
-                + f"<div class=thread>{''.join(out) or '<p class=muted>No messages yet.</p>'}</div>"
-                f"<form method=post action=/app/rooms/say class=compose>{csrf(sess)}"
-                f"<input type=hidden name=room value='{_e(rid)}'><input type=hidden name=back value='{_e(here)}'>"
-                "<textarea name=text rows=2 required placeholder='Say something (anyone can read it)'></textarea>"
-                "<button>Send</button></form>"
-                f"<details><summary>Share or leave</summary><p class=muted>The room's address:</p>"
-                f"<p><code>{_e(r['code'])}</code></p><p class=muted>On this server: <a href='{_e(join)}'>{_e(join)}</a>"
-                "</p>" + button(sess, "rooms/leave", "Leave the room", "/app/messages", room=rid) + "</details>")
+        return (top + f"<h2>{_e(r['name'] or 'A room')} {GLOBE}</h2>"
+                + (f"<p class=bio>{_e(r['about'])}</p>" if r["about"] else "")
+                + f"<h3>Its address</h3><p><code>{_e(r['code'])}</code></p>"
+                f"<p class=muted>On this server: <a href='{_e(join)}'>{_e(join)}</a></p>"
+                + (self._moderating(r, sess, here) if r["mod"] else "")
+                + button(sess, "rooms/leave", "Leave the room", "/app/messages", room=cid))
 
-    def _create(self, acct: Account, form: dict) -> dict:
-        who = [v for k, v in form.items() if k.startswith("who-")]
-        gid = acct.p.create_group(form.get("name", ""), who)["id"]
-        acct.last_group = gid
-        return {"go": "/app/groups/" + urllib.parse.quote(gid)}
+    @staticmethod
+    def _moderating(r: dict, sess: Session, here: str) -> str:
+        """Moderators and the banned (the owner names moderators)."""
+        rid = r["id"]
 
-    def _leave(self, acct: Account, gid: str) -> dict:
-        acct.last_group = None
-        acct.p.leave_group(gid)
-        return {"go": "/app/messages", "flash": "You left the group."}
+        def name(x):
+            return _e(x["name"] or x["identity"][:16] + "…")
+
+        mods = "".join(f"<tr><td>{name(x)}</td><td>"
+                       + (button(sess, "rooms/mod", "Remove", here, room=rid, identity=x["identity"], on="")
+                          if r["mine"] else "") + "</td></tr>" for x in r["mods"])
+        add = ""
+        if r["mine"] and r["people"]:
+            add = (f"<form method=post action=/app/rooms/mod class=bar-form>{csrf(sess)}"
+                   f"<input type=hidden name=room value='{_e(rid)}'><input type=hidden name=on value=1>"
+                   f"<input type=hidden name=back value='{_e(here)}'><select name=identity>"
+                   + "".join(f"<option value='{_e(x['identity'])}'>{name(x)}</option>" for x in r["people"])
+                   + "</select><button>Make moderator</button></form>")
+        banned = "".join(f"<tr><td>{name(x)}</td><td>"
+                         + button(sess, "rooms/ban", "Unban", here, room=rid, identity=x["identity"], on="")
+                         + "</td></tr>" for x in r["banned"])
+        return ("<h3>Moderators</h3>" + (f"<table>{mods}</table>" if mods else "<p class=muted>Just the owner.</p>")
+                + add + "<h3>Banned</h3>" + (f"<table>{banned}</table>" if banned else "<p class=muted>No one.</p>"))
+
+    # --- receiving ------------------------------------------------------------------------------
 
     def _receive(self, acct: Account, at_most_every: float = 0):
-        """New messages only (no followed sites): on the messages pages, and
+        """New messages only (no followed sites): on the chat pages, and
         when another account here sends one."""
         if time.time() - acct.received < at_most_every:
             return
@@ -286,103 +580,30 @@ class Chat(Part):
                 except RuntimeError:
                     pass
 
-    def _messages(self, acct: Account, sess: Session) -> str:
-        self._receive(acct, 3)
-        convs = acct.p.conversations()
-        local = self.web.local_names()
-        rows = "".join(
-            f"<tr><td><a href='/app/messages/{urllib.parse.quote(c['identity'])}'>"
-            f"{_e(_who(c['name'], c['identity'], local))}</a>{' <b class=dot>●</b>' if c['unread'] else ''}"
-            f"{' <span class=muted>(request)</span>' if c.get('request') else ''}</td>"
-            f"<td class=muted>{_e(_short(c['last']))}</td><td class=muted>{_when(c['at'])}</td></tr>"
-            for c in convs)
-        groups = "".join(
-            f"<tr><td><a href='/app/groups/{urllib.parse.quote(g['id'])}'>{_e(g['name'] or 'Unnamed group')}</a>"
-            f"{' <b class=dot>●</b>' if g['unread'] else ''}</td>"
-            f"<td class=muted>{_e(_short(g['last']))}</td><td class=muted>{_when(g['at']) if g['at'] else ''}</td></tr>"
-            for g in acct.p.groups()["groups"])
-        rs = acct.p.rooms()
-        rooms = "".join(
-            f"<tr><td><a href='/app/rooms/{urllib.parse.quote(r['id'])}'>{_e(r['name'] or 'A room (reading…)')}</a>"
-            f"</td><td class=muted>{_e(_short(r['about']))}</td></tr>" for r in rs["rooms"])
-        return ((f"<table>{rows}</table>" if rows else
-                 "<p class=muted>No conversations yet. Start one from People.</p>")
-                + "<h2>Groups</h2>" + (f"<table>{groups}</table>" if groups else "")
-                + "<p><a href=/app/groups/new>New group</a></p>"
-                + "<h2>Rooms</h2>" + (f"<table>{rooms}</table>" if rooms else "")
-                + "<p>" + ("<a href=/app/rooms/new>New room</a> · " if rs["can_create"] else "")
-                + "<a href=/app/rooms/join>Join a room</a></p>")
+    @staticmethod
+    def _react(acct: Account, form: dict):
+        key, on = (form.get("key") or form.get("custom") or "").strip(), form.get("on") == "1"
+        if not key:
+            raise ValueError("choose a reaction")
+        acct.p.react_message(form["conv"], form["ref"], key, on)
+        if on:
+            acct.recent = [key, *(k for k in acct.recent if k != key)][:12]
 
-    def _new_group(self, acct: Account, sess: Session) -> str:
-        fs = acct.p.following()
-        local = self.web.local_names()
-        who = "".join(f"<label class=check><input type=checkbox name=who-{i} value='{_e(f['identity'])}'> "
-                      f"{_e(_who(f['name'], f['identity'], local))}</label>" for i, f in enumerate(fs))
-        if not fs:
-            return "<p class=muted>Follow someone first (People).</p>"
-        return (f"<form method=post action=/app/groups/new>{csrf(sess)}"
-                "<input type=hidden name=back value=/app/groups/new>"
-                "<label>Name <input name=name maxlength=80 placeholder='e.g. Book club'></label>"
-                f"<h2>Who's in it</h2>{who}<button>Create group</button></form>")
 
-    def _group(self, acct: Account, sess: Session, gid: str) -> str:
-        self._receive(acct, 3)
-        p = acct.p
-        try:
-            g = p.group(gid)
-        except ValueError as e:
-            return f"<p class=err>{_e(e)}</p>"
-        local = self.web.local_names()
-        if any("notice" not in m for m in g["messages"]):
-            p.mark_read(gid)
-            self._count(acct, but=gid)
-        here = "/app/groups/" + urllib.parse.quote(gid)
-        out = [self._msg(m, acct, sess, gid, here, "" if m.get("mine") or "notice" in m else
-                         _e(_who(m.get("name") or "", m.get("from") or "", local)) + " · ")
-               for m in g["messages"]]
-        rows = "".join(
-            f"<tr><td>{'You' if m['me'] else _e(_who(m['name'], m['identity'], local))}</td><td>"
-            + ("" if m["me"] else button(sess, "groups/remove", "Remove", here, group=gid, identity=m["identity"]))
-            + "</td></tr>" for m in g["members"])
-        inside = {m["identity"] for m in g["members"]}
-        others = [f for f in p.following() if f["identity"] not in inside]
-        add = (f"<form method=post action=/app/groups/add class=bar-form>{csrf(sess)}"
-               f"<input type=hidden name=group value='{_e(gid)}'><input type=hidden name=back value='{_e(here)}'>"
-               "<select name=identity>" + "".join(
-                   f"<option value='{_e(f['identity'])}'>{_e(_who(f['name'], f['identity'], local))}</option>"
-                   for f in others) + "</select><button>Add</button></form>") if others else ""
-        code = f"<p class=muted>Group code: <code>{_e(g['code'])}</code></p>" if g.get("code") else ""
-        return (f"<h2>{_e(g['name'] or 'Unnamed group')}</h2>"
-                f"<div class=thread>{''.join(out) or '<p class=muted>No messages yet.</p>'}</div>"
-                f"<form method=post action=/app/groups/send class=compose>{csrf(sess)}"
-                f"<input type=hidden name=group value='{_e(gid)}'><input type=hidden name=back value='{_e(here)}'>"
-                "<textarea name=text rows=2 required placeholder='Message the group'></textarea>"
-                "<button>Send</button></form>"
-                f"<details><summary>{len(g['members'])} in the group</summary><table>{rows}</table>{add}{code}"
-                + button(sess, "groups/leave", "Leave the group", "/app/messages", group=gid)
-                + "</details>")
+def _at(ms: int) -> str:
+    """When, in the list: the time today, else the day."""
+    t = time.localtime(ms / 1000)
+    return time.strftime("%H:%M" if t[:3] == time.localtime()[:3] else "%Y-%m-%d", t)
 
-    def _conversation(self, acct: Account, sess: Session, who: str) -> str:
-        self._receive(acct, 3)
-        p = acct.p
-        msgs = p.conversation(who)
-        convs = p.conversations()
-        local = self.web.local_names()
-        name = _who(next((c["name"] for c in convs if c["identity"] == who), ""), who, local)
-        follow = ""
-        if who in local and who != acct.identity and who not in {f["identity"] for f in p.following()}:
-            follow = button(sess, "follow", f"Follow {esc(local[who])}", "/app/messages/" + urllib.parse.quote(who),
-                                  identity=who, location=self.web.host.site_url(local[who]))
-        if msgs:
-            p.mark_read(who)
-            self._count(acct, but=who)
-        here = "/app/messages/" + urllib.parse.quote(who)
-        out = [self._msg(m, acct, sess, who, here) for m in msgs]
-        return (f"<h2>{_e(name)}</h2>{follow}<div class=thread>{''.join(out) or '<p class=muted>No messages yet.</p>'}"
-                f"</div><form method=post action=/app/send class=compose>{csrf(sess)}"
-                f"<input type=hidden name=identity value='{_e(who)}'><input type=hidden name=back value='{_e(here)}'>"
-                f"<textarea name=text rows=2 required placeholder='Message (end-to-end encrypted)'></textarea>"
-                f"<button>Send</button></form>")
+
+def _day(ms: int) -> str:
+    t = time.localtime(ms / 1000)
+    today = time.localtime()
+    if t[:3] == today[:3]:
+        return "Today"
+    if t[:3] == time.localtime(time.time() - 86400)[:3]:
+        return "Yesterday"
+    return time.strftime("%Y-%m-%d", t)
 
 
 CSS = (".msg-reply{border-left:2px solid var(--accent);padding-left:.4rem;margin-bottom:.2rem;font-size:.85rem;"
@@ -390,4 +611,29 @@ CSS = (".msg-reply{border-left:2px solid var(--accent);padding-left:.4rem;margin
        ".msg-acts>summary{list-style:none;cursor:pointer;color:var(--muted);font-size:.85rem;display:inline}"
        ".msg-acts>summary::-webkit-details-marker{display:none}.msg-acts[open]{margin-top:.3rem}"
        ".msg-acts form{margin:.3rem 0}.msg-acts .picks{display:flex;flex-wrap:wrap;gap:.15rem}"
-       ".msg-acts .picks button.quiet{font-size:1.2rem;padding:.1rem .25rem}")
+       ".msg-acts .picks button.quiet{font-size:1.2rem;padding:.1rem .25rem}.msg-acts .menu{display:flex;gap:.8rem;"
+       "flex-wrap:wrap;align-items:center;font-size:.9rem}"
+       ".msg.hidden{opacity:.55}.mod-acts{margin-top:.3rem;border-top:1px solid var(--line);padding-top:.3rem}"
+       "main.wide{max-width:64rem}"
+       ".chat-top{display:flex;align-items:center;gap:1rem;margin:.6rem 0}.chat-top .new-chat{margin-left:auto}"
+       ".chat-tabs{display:flex;gap:.9rem}.chat-tabs a{text-decoration:none}.chat-tabs a.on{font-weight:600;"
+       "border-bottom:2px solid var(--accent)}"
+       ".chat-rows{display:flex;flex-direction:column;border-top:1px solid var(--line)}"
+       ".chat-row{display:flex;gap:.6rem;align-items:baseline;padding:.55rem .3rem;border-bottom:1px solid var(--line);"
+       "color:var(--fg);text-decoration:none}.chat-row:hover{background:var(--card)}.chat-row.on{background:var(--chip)}"
+       ".chat-row .chat-name{flex:1;min-width:0}.chat-row .last{display:block;color:var(--muted);font-size:.85rem;"
+       "white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.chat-row .when{color:var(--muted);font-size:.8rem;"
+       "white-space:nowrap}.count{background:var(--accent);color:var(--bg);border-radius:.7rem;padding:0 .4rem;"
+       "font-size:.75rem}"
+       ".chat-split{display:grid;grid-template-columns:1fr;gap:1.5rem}.chat-aside{display:none}"
+       "@media(min-width:56rem){.chat-split{grid-template-columns:18rem 1fr}.chat-aside{display:block}"
+       ".chat-aside .chat-row .when{display:none}.chat-head .back{visibility:hidden}}"
+       ".chat-head{display:flex;align-items:center;gap:.8rem;border-bottom:1px solid var(--line);margin-bottom:.6rem}"
+       ".chat-head h2{margin:.4rem 0 0}.chat-head p{margin:0 0 .4rem}.chat-head .info{margin-left:auto;"
+       "font-size:1.3rem;text-decoration:none}.chat-head .back{text-decoration:none;font-size:1.2rem}"
+       ".thread .day{align-self:center;color:var(--muted);font-size:.8rem;margin:.6rem 0 .2rem}"
+       ".thread .sender{font-size:.8rem;color:var(--muted);margin:.3rem 0 -.2rem .2rem}"
+       ".compose-banner{display:flex;justify-content:space-between;gap:.5rem;background:var(--card);"
+       "border-left:3px solid var(--accent);padding:.3rem .6rem;margin-top:.8rem;font-size:.85rem}"
+       ".compose-banner a{text-decoration:none}.chat-compose{margin-top:.4rem}ul.plain{list-style:none;padding:0}"
+       ".chat-info a,.chat-info code{overflow-wrap:anywhere}")

@@ -470,7 +470,7 @@ def follow(store: Store, iid: bytes, locations: list[str], selections: list[Sele
             # selection changed: forget per-selection state so the next sync
             # recomputes it, and re-evaluate everything held under the old one
             held = {e for (e,) in store.q("SELECT DISTINCT entity FROM sub_keys WHERE source=?", iid)}
-            store.set_meta("sub_retry:" + iid.hex(), sorted(held | set(store.get_meta("sub_retry:" + iid.hex(), []))))
+            store.set_meta("sub_retry:" + iid.hex(), sorted(held | set(store.get_meta("sub_retry:" + iid.hex()) or [])))
             _forget_selection_state(store, iid)
         store.log("config", "subs", iid)
     _mirror_subs(store)
@@ -569,7 +569,7 @@ def sync_source(store: Store, iid: bytes, fetcher: Fetcher, fetch_embeds: bool =
         # 1. selected ranges: apply the verified changes since the root our
         #    sub_keys reflect (a diff that skips unchanged subtrees), or walk
         #    the range in full the first time / if old nodes are gone
-        affected: set[bytes] = set(store.get_meta("sub_retry:" + iid.hex(), []))
+        affected: set[bytes] = set(store.get_meta("sub_retry:" + iid.hex()) or [])  # (None: unfollowed once)
         for i, sel in enumerate(sub["selections"]):
             if sel.map not in cp["roots"]:
                 raise SyncError(f"source has no index {sel.map!r}")

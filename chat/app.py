@@ -85,25 +85,64 @@ class Chat:
         return self.repo.box.items(type_)
 
     def settings(self) -> dict:
-        """Identity-wide, in the box (every device sees them)."""
+        """Identity-wide, in the box (every device sees them): {"message_backup",
+        "rooms_in_list": "all" | "to_me" (rooms show in the list of chats only
+        when something new is a reply to me or mentions me)}."""
         items = self._box(SETTINGS)
         if items:
-            return {"message_backup": bool(items[-1][1].get("message_backup"))}
-        old = self._box(OLD_SETTINGS)
-        return {"message_backup": bool(old and old[-1][1].get("message_backup"))}
+            got = items[-1][1]
+        else:
+            old = self._box(OLD_SETTINGS)
+            got = {"message_backup": bool(old and old[-1][1].get("message_backup"))}
+        return {"message_backup": bool(got.get("message_backup")),
+                "rooms_in_list": "to_me" if got.get("rooms_in_list") == "to_me" else "all"}
 
-    def set_message_backup(self, on: bool):
-        """Keep message history in the box too (C.B.7): every device of yours
-        can read it, including ones added later, at the cost of forward
-        secrecy for that history."""
-        new = {"type": SETTINGS, "message_backup": bool(on)}
+    def _set(self, **kw):
+        new = {**self.settings(), **kw, "type": SETTINGS}
         items = self._box(SETTINGS)
         if items:
             self.repo.box.edit(items[-1][0], new)
         else:
             self.repo.box.put(new)
+
+    def set_message_backup(self, on: bool):
+        """Keep message history in the box too (C.B.7): every device of yours
+        can read it, including ones added later, at the cost of forward
+        secrecy for that history."""
+        self._set(message_backup=bool(on))
         if on:
             self.repo.dm.backup()
+
+    def set_rooms_in_list(self, mode: str):
+        if mode not in ("all", "to_me"):
+            raise ValueError("rooms in the list: all, or to_me")
+        self._set(rooms_in_list=mode)
+
+    # --- every chat, in one list ------------------------------------------------------------
+
+    def chats(self, kind: str | None = None) -> list[dict]:
+        """Conversations, groups and rooms, most recent activity first:
+        [{"kind": "person" | "group" | "room", "id", "name", "at", "last",
+        "new", "to_me", "private", ...}]. `kind`: only those. Rooms follow the
+        "rooms_in_list" setting (unless `kind` is "room")."""
+        out = []
+        if kind in (None, "person"):
+            out += [{"kind": "person", "id": c["peer"], "name": c["name"], "at": c["at"], "last": c["last"],
+                     "new": c["unread"], "to_me": c["unread"], "private": True, "request": c["request"]}
+                    for c in self.conversations()]
+        if kind in (None, "group"):
+            out += [{"kind": "group", "id": g["id"], "name": g["name"], "at": g["at"], "last": g["last"],
+                     "new": g["unread"], "to_me": g["unread"], "private": True, "members": len(g["members"])}
+                    for g in self.groups()]
+        if kind in (None, "room"):
+            only_to_me = kind is None and self.settings()["rooms_in_list"] == "to_me"
+            for rid in self.rooms.joined():
+                rec = self.rooms.room(rid) or {}
+                x = self.rooms.summary(rid) if rec else {"at": 0, "last": "", "new": 0, "to_me": 0}
+                if only_to_me and not x["to_me"]:
+                    continue
+                out.append({"kind": "room", "id": rid, "name": rec.get("name", ""), "private": False, **x})
+        return sorted(out, key=lambda c: -c["at"])
 
     # --- one-to-one (C.B.7) -----------------------------------------------------------------
 

@@ -210,3 +210,15 @@ def test_example_d_full_view_carries_provenance(abc):
     assert not verify_import(bob_cp, reply, {**entry, "m": entry["m"] + 1}, record, fetch_src)
     # Alice's mine view does not include Bob's post
     assert tree.get(r.checkpoint["roots"]["archive"], entity_key(reply), alice.store.fetch_node) is tree.MISSING
+
+
+def test_follow_again_after_unfollowing(abc):
+    world, alice, bob, carol, post42, reply = abc
+    alice.sync(world.fetcher)
+    from coulomb.sync import unfollow
+
+    unfollow(alice.store, bob.iid)
+    assert alice.get(reply) is None
+    alice.follow(bob.iid, [world.url("bob")], [Selection("links", links_prefix("reply", alice.iid))])
+    assert alice.sync(world.fetcher)[bob.iid].added == [reply]
+

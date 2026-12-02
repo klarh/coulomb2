@@ -125,9 +125,9 @@ def test_sign_up_post_follow_message(server):
     alice_acct = server.web.accounts["alice"]
     alice_acct.pool.submit(lambda: None).result()  # (the nudge bob's message gave alice's account)
     _, page = alice.get("/app/")
-    assert "Messages <b class=dot>1</b>" in page  # unread, in the menu
+    assert "Chat <b class=dot>1</b>" in page  # unread, in the menu
     _, page = alice.get("/app/messages")
-    assert "hi alice" in page and ">bob</a>" in page  # (named by the site, though alice doesn't follow bob)
+    assert "hi alice" in page and "<span class=chat-name>bob" in page  # (named by the site, though alice doesn't follow bob)
     bob_ident = re.search(r"/app/messages/([^']+)'", page).group(1)
     _, page = alice.get("/app/messages/" + bob_ident)
     assert "hi alice" in page and "Send" in page and "Follow bob" in page
@@ -404,7 +404,7 @@ def test_only_chat(tmp_path):
     try:
         alice, bob = Browser(s), Browser(s)
         _, page = alice.post("/app/signup", name="alice", password="correct horse")
-        assert "<a href=/app/messages>Messages</a>" in page and "Everyone" not in page and "Home" not in page
+        assert "<a href=/app/messages>Chat</a>" in page and "Everyone" not in page and "Home" not in page
         bob.post("/app/signup", name="bob", password="battery staple")
         ident = follow_by_name(bob, "alice")  # (follows are the shell's: who may message whom)
         assert ">Message</a>" in bob.last
@@ -476,19 +476,24 @@ def test_groups(tmp_path, sequencer):
         alice, bob, carol = bs["alice"], bs["bob"], bs["carol"]
         _, page = alice.post("/app/groups/new", **_group_form(alice, "Book club", ids, ["bob"]),
                              back="/app/groups/new")
-        assert "<h2>Book club</h2>" in page and "2 in the group" in page
-        assert ("Group code" in page) == sequencer  # (MLS: one agreed order; static: none)
+        assert "<h2>Book club <span" in page and "2 in the group" in page
         gid = re.search(r"name=group value='([^']+)'", page).group(1)
+        _, info = alice.get("/app/info/group/" + gid)
+        assert ("Group code" in info) == sequencer  # (MLS: one agreed order; static: none)
         alice.post("/app/groups/send", group=gid, text="first chapter?", back="/app/groups/" + gid)
         s.web.sync_all(wait=True)
         _, page = bob.get("/app/messages")
         assert "Book club" in page
         _, page = bob.get("/app/groups/" + gid)
-        assert "first chapter?" in page and "alice · " in page
+        assert "first chapter?" in page and "<div class=sender>alice</div>" in page
         ref = re.search(r"name=ref value='([^']+)'", page).group(1)
         bob.post("/app/messages/react", conv=gid, ref=ref, key="🎉", on="1", back="/app/groups/" + gid)
         bob.post("/app/groups/send", group=gid, text="sure", reply=ref, back="/app/groups/" + gid)
-        bob.post("/app/groups/add", group=gid, identity=ids["carol"], back="/app/groups/" + gid)
+        _, page = bob.get(f"/app/groups/{gid}?reply={urllib.parse.quote(ref)}")
+        assert "Replying to alice: first chapter?" in page and f"name=reply value='{ref}'" in page
+        _, info = bob.get("/app/info/group/" + gid)
+        assert "carol</option>" in info
+        bob.post("/app/groups/add", group=gid, identity=ids["carol"], back="/app/info/group/" + gid)
         for _ in range(2):
             s.web.sync_all(wait=True)
         _, page = carol.get("/app/groups/" + gid)
@@ -537,23 +542,23 @@ def test_public_rooms(server):
     alice.post("/app/signup", name="alice", password="correct horse")
     bob.post("/app/signup", name="bob", password="battery staple")
     _, page = alice.post("/app/rooms/new", name="Lobby", about="say hi", back="/app/rooms/new")
-    assert "<h2>Lobby</h2>" in page and "say hi" in page
+    assert "<h2>Lobby <span" in page and "say hi" in page
     rid = re.search(r"name=room value='([^']+)'", page).group(1)
     alice.post("/app/rooms/say", room=rid, text="welcome, everyone", back="/app/rooms/" + rid)
-    code = html.unescape(re.search(r"<p><code>([^<]+)</code>", alice.get("/app/rooms/" + rid)[1]).group(1))
+    code = html.unescape(re.search(r"<p><code>([^<]+)</code>", alice.get("/app/info/room/" + rid)[1]).group(1))
 
     _, page = bob.get("/app/rooms/join?" + urllib.parse.urlencode({"code": code}))
     assert html.escape(code, quote=True) in page
     _, page = bob.post("/app/rooms/join", code=code, back="/app/rooms/join")  # (bob doesn't follow alice)
-    assert "<h2>Lobby</h2>" in page and "welcome, everyone" in page and "alice · " in page
-    ref = re.search(r"name=reply value='([^']+)'", page).group(1)
+    assert "<h2>Lobby <span" in page and "welcome, everyone" in page and "<div class=sender>alice</div>" in page
+    ref = re.search(r"name=msg value='([^']+)'", page).group(1)
     bob.post("/app/rooms/say", room=rid, text="hi alice", reply=ref, back="/app/rooms/" + rid)
     bob.post("/app/rooms/react", room=rid, msg=ref, key="👋", on="1", back="/app/rooms/" + rid)
     server.web.accounts["alice"].pool.submit(lambda: None).result()  # (the nudge bob's message gave alice)
     _, page = alice.get("/app/rooms/" + rid)
     assert "<div class=msg-reply>You: welcome, everyone</div>hi alice" in page and "👋 1" in page
     _, page = alice.get("/app/messages")
-    assert ">Lobby</a>" in page
+    assert "<span class=chat-name>Lobby" in page and "🌐" in page
     bob_msg = re.findall(r"name=msg value='([^']+)'", bob.get("/app/rooms/" + rid)[1])
     mine = re.search(r"<div class='msg mine' id=m-[^>]+>.*?name=msg value='([^']+)'", bob.last, re.DOTALL).group(1)
     assert mine in bob_msg
@@ -562,3 +567,75 @@ def test_public_rooms(server):
     assert "hi alice!" in alice.get("/app/rooms/" + rid)[1]
     _, page = bob.post("/app/rooms/leave", room=rid, back="/app/messages")
     assert "You left the room." in page and "Lobby" not in page
+
+
+def test_room_list_and_moderation(server):
+    alice, bob, carol = Browser(server), Browser(server), Browser(server)
+    for b, n in ((alice, "alice"), (bob, "bob"), (carol, "carol")):
+        b.post("/app/signup", name=n, password="correct horse " + n)
+    _, page = alice.post("/app/rooms/new", name="Lobby", about="say hi", listed="1", back="/app/rooms/new")
+    rid = re.search(r"name=room value='([^']+)'", page).group(1)
+    alice.post("/app/rooms/new", name="Back office", back="/app/rooms/new")  # (not listed)
+    _, page = bob.get("/app/rooms/browse")
+    assert "Lobby" in page and "say hi" in page and "Back office" not in page
+    code = html.unescape(re.search(r"name=code value='([^']+)'", page).group(1))
+    for b in (bob, carol):
+        _, page = b.post("/app/rooms/join", code=code, back="/app/rooms/browse")
+        assert "<h2>Lobby <span" in page and "Moderators" not in b.get("/app/info/room/" + rid)[1]
+    carol.post("/app/rooms/say", room=rid, text="buy my stuff", back="/app/rooms/" + rid)
+    bob.post("/app/rooms/say", room=rid, text="hello", back="/app/rooms/" + rid)
+    server.web.accounts["alice"].pool.submit(lambda: None).result()
+    _, page = alice.get("/app/info/room/" + rid)
+    assert "Moderators" in page and "Make moderator" in page
+    bob_id = re.search(r"<option value='([^']+)'>bob</option>", page).group(1)
+    alice.post("/app/rooms/mod", room=rid, identity=bob_id, on="1", back="/app/rooms/" + rid)
+    server.web.accounts["bob"].pool.submit(lambda: None).result()
+    _, page = bob.get("/app/info/room/" + rid)
+    assert "Moderators" in page and "Make moderator" not in page  # (a moderator, not the owner)
+    _, page = bob.get("/app/rooms/" + rid)
+    spam = re.search(r"buy my stuff.*?name=msg value='([^']+)'", page, re.DOTALL).group(1)
+    carol_id = re.search(r"name=identity value='([^']+)'><input type=hidden name=on value='1'>"
+                         r"<input type=hidden name=back value='[^']+'><button class='quiet'>Ban carol", page).group(1)
+    bob.post("/app/rooms/hide", room=rid, msg=spam, on="1", back="/app/rooms/" + rid)
+    _, page = bob.get("/app/rooms/" + rid)
+    assert "hidden by a moderator" in page and "Unhide" in page  # (moderators still see it)
+    server.web.accounts["alice"].pool.submit(lambda: None).result()
+    _, page = alice.get("/app/rooms/" + rid)
+    assert "buy my stuff" in page and "hidden by a moderator" in page  # (the owner moderates too)
+    _, page = bob.post("/app/rooms/ban", room=rid, identity=carol_id, on="1", back="/app/info/room/" + rid)
+    assert "Banned." in page and "Unban" in page
+
+
+def test_one_list_of_chats(server):
+    alice, bob = Browser(server), Browser(server)
+    alice.post("/app/signup", name="alice", password="correct horse")
+    bob.post("/app/signup", name="bob", password="battery staple")
+    follow_by_name(bob, "alice")
+    b_id = follow_by_name(alice, "bob")
+    server.web.sync_all(wait=True)
+    _, page = alice.post("/app/rooms/new", name="Lobby", listed="1", back="/app/rooms/new")
+    rid = re.search(r"name=room value='([^']+)'", page).group(1)
+    alice.post("/app/rooms/say", room=rid, text="welcome", back="/app/rooms/" + rid)
+    bob.post("/app/rooms/join", code=html.unescape(re.search(
+        r"name=code value='([^']+)'", bob.get("/app/rooms/browse")[1]).group(1)), back="/app/rooms/browse")
+    bob.post("/app/rooms/say", room=rid, text="hi", back="/app/rooms/" + rid)
+    alice.post("/app/send", identity=b_id, text="psst", back="/app/messages/" + b_id)
+    server.web.accounts["bob"].pool.submit(lambda: None).result()
+    _, page = bob.get("/app/messages")
+    rows = re.findall(r"<span class=chat-name>([^< ]+)", page)
+    assert rows == ["alice", "Lobby"]  # (newest first; the 🔒 one and the 🌐 one)
+    assert [re.findall(r"<span class=chat-name>([^< ]+)", bob.get(f"/app/messages?f={f}")[1])
+            for f in ("people", "rooms", "groups")] == [["alice"], ["Lobby"], []]
+    # rooms only when something's for me
+    bob.post("/app/chat/rooms-in-list", mode="to_me", back="/app/messages")
+    assert re.findall(r"<span class=chat-name>([^< ]+)", bob.get("/app/messages")[1]) == ["alice"]
+    _, page = bob.get("/app/rooms/" + rid)
+    mine = re.search(r"<div class='msg mine' id=m-[^>]+>.*?name=msg value='([^']+)'", page, re.DOTALL).group(1)
+    alice.post("/app/rooms/say", room=rid, text="hey bob", reply=mine, back="/app/rooms/" + rid)
+    server.web.accounts["bob"].pool.submit(lambda: None).result()
+    _, page = bob.get("/app/messages")
+    assert re.findall(r"<span class=chat-name>([^< ]+)", page) == ["Lobby", "alice"] and "<b class=count>1</b>" in page
+    # a conversation, with the list beside it; editing in the box at the bottom
+    _, page = bob.get(f"/app/rooms/{rid}?edit={urllib.parse.quote(mine)}")
+    assert "class=chat-aside" in page and "Editing your message" in page and ">hi</textarea>" in page
+    assert "action=/app/rooms/edit" in page

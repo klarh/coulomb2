@@ -5,9 +5,19 @@ Everything said is a public record in its author's own repository, linked
 to the room, so it is published, verified, edited and deleted like any
 record:
 
-    chat.room@1   {"name", "about", "sequencer": {"url", "key"}}   (the owner's)
+    chat.room@1   {"name", "about", "sequencer": {"url", "key"}, "listed"}   (the owner's)
     chat.say@1    {"text", "links": [["room", room], ?["chat-reply", say]]}
     chat.react@1  {"key", "links": [["room", room], ["chat-react", say]]}
+
+Moderation is records too, read and verified like the rest:
+
+    chat.mod@1    {"location", "links": [["room", room], ["chat-mod", iid]]}    (the owner's only)
+    chat.hide@1   {"links": [["room", room], ["chat-hide", say]]}               (the owner's or a moderator's)
+    chat.ban@1    {"links": [["room", room], ["chat-ban", iid]]}                (ditto)
+
+A hidden message isn't shown (moderators see it, marked); a banned
+person's messages and reactions aren't, and their site isn't read. The
+owner can't be banned; a moderator can't ban a moderator (only the owner can).
 
 The room's sequencer keeps the order: a signed, hash-chained log of
 pointers ("item X, its author's site is Y"), which also tells readers who
@@ -22,11 +32,19 @@ What a device has read of each room's log is a cache in its store.
 
 from __future__ import annotations
 
+import re
 import sys
 from typing import TYPE_CHECKING
 
 from coulomb.dm import REACTION_MAX
-from coulomb.ids import entity_of_key, object_text, owner_of, parse_object, prefix_range
+from coulomb.ids import (
+    entity_of_key,
+    identity_text,
+    object_text,
+    owner_of,
+    parse_object,
+    prefix_range,
+)
 from coulomb.index import links_prefix, time_prefix
 from coulomb.services import ServiceError, call, check_room_entry
 from coulomb.sync import Selection, subscriptions, sync_source
@@ -36,6 +54,9 @@ if TYPE_CHECKING:
     from .app import Chat
 
 ROOM, SAY, REACT = "chat.room@1", "chat.say@1", "chat.react@1"
+MOD, HIDE, BAN = "chat.mod@1", "chat.hide@1", "chat.ban@1"
+MENTION_RE = re.compile(r"@(c1i[a-z2-7]{20,})")
+LISTED_FOR_MS = 3_600_000  # a listed room's verified name and about, kept this long
 JOINED = "chat.joined@1"  # {"room", "location"} in the box: the owner's site
 TEXT_MAX = 4000
 KEEP = 2000  # pointers a device keeps of each room
@@ -54,8 +75,10 @@ class Rooms:
 
     # --- making, joining, leaving -----------------------------------------------------------
 
-    def create(self, name: str, about: str = "") -> bytes:
-        """A public room, ordered by my sequencer; I'm in it."""
+    def create(self, name: str, about: str = "", listed: bool = True) -> bytes:
+        """A public room, ordered by my sequencer; I'm in it. `listed`: in the
+        sequencer's list of rooms (unlisted, it's found by its address only;
+        anyone can still read it)."""
         seq = self.repo.authority.service("sequencer")
         if seq is None:
             raise RoomError("public rooms need a sequencer among your services")
@@ -63,8 +86,9 @@ class Rooms:
         if not name:
             raise RoomError("give the room a name")
         rid = self.repo.create({"type": ROOM, "name": name, "about": about.strip()[:500],
-                                "sequencer": {"url": seq["url"], "key": seq["key"]}})
+                                "sequencer": {"url": seq["url"], "key": seq["key"]}, "listed": bool(listed)})
         self._remember(rid, self.repo.authority.locations[0])
+        self._queue(rid, rid)  # (the room itself: the sequencer learns where my site is, for its list)
         return rid
 
     def code(self, rid: bytes) -> str:
@@ -98,6 +122,7 @@ class Rooms:
             if r.get("room") == rid:
                 self.repo.box.delete(eid)
         self.store.set_meta(_log_key(rid), None)
+        self.store.set_meta(_read_key(rid), None)
 
     def _box(self) -> list[tuple[bytes, dict]]:
         return self.repo.box.items(JOINED) if self.repo.authority.box is not None else []
@@ -125,6 +150,124 @@ class Rooms:
     def people(self, rid: bytes) -> dict[bytes, list[str]]:
         """Who has said something in the room (as far as this device has read), and their sites."""
         return {i: locs for i, locs in self._log(rid)["people"]}
+
+    # --- moderation ---------------------------------------------------------------------------
+
+    def _records(self, rid: bytes, type_: str, rel: str) -> list[tuple[object, bytes]]:
+        """[(entity, target)] of the room's records of a type (its `rel` link's target)."""
+        out = []
+        for k, _ in self.store.range("links", *prefix_range(links_prefix(rel))):
+            e = self.store.entity(entity_of_key(k))
+            if e is None or not e.live or not e.record or e.type != type_:
+                continue
+            links = e.record.get("links") or []
+            if ["room", rid] not in links:
+                continue
+            out += [(e, t) for r, t in links if r == rel and isinstance(t, bytes)]
+        return out
+
+    def mods(self, rid: bytes) -> dict[bytes, str | None]:
+        """The owner and the moderators the owner named: {iid: their site}."""
+        owner = owner_of(rid)
+        out: dict[bytes, str | None] = {owner: self.joined().get(rid)}
+        for e, t in self._records(rid, MOD, "chat-mod"):
+            if e.owner == owner and t != owner:
+                loc = e.record.get("location")
+                out[t] = loc if isinstance(loc, str) else None
+        return out
+
+    def moderation(self, rid: bytes) -> tuple[set[bytes], set[bytes]]:
+        """(hidden messages, banned people), as the owner and moderators say."""
+        owner, mods = owner_of(rid), self.mods(rid)
+        banned = set()
+        for e, t in self._records(rid, BAN, "chat-ban"):
+            if e.owner in mods and t != owner and (e.owner == owner or t not in mods):
+                banned.add(t)
+        hidden = {t for e, t in self._records(rid, HIDE, "chat-hide") if e.owner in mods}
+        return hidden, banned
+
+    def is_mod(self, rid: bytes) -> bool:
+        return self.me in self.mods(rid)
+
+    def _need_mod(self, rid: bytes, owner: bool = False):
+        self._member(rid)
+        if owner and self.me != owner_of(rid) or not self.is_mod(rid):
+            raise RoomError("only the room's owner can do that" if owner else "only the room's moderators can")
+
+    def _set(self, rid: bytes, type_: str, rel: str, target: bytes, on: bool, **fields):
+        mine = [e for e, t in self._records(rid, type_, rel) if e.owner == self.me and t == target]
+        if on and not mine:
+            eid = self.repo.create({"type": type_, **fields, "links": [[rel, target], ["room", rid]]})
+            self._queue(rid, eid)
+        elif not on:
+            with self.repo.batch():
+                for e in mine:
+                    self.repo.delete(e.id)
+            for e in mine:
+                self._queue(rid, e.id)
+
+    def hide(self, rid: bytes, msg: bytes, on: bool = True):
+        self._need_mod(rid)
+        self._set(rid, HIDE, "chat-hide", msg, on)
+
+    def ban(self, rid: bytes, iid: bytes, on: bool = True):
+        self._need_mod(rid)
+        if iid == owner_of(rid):
+            raise RoomError("the room's owner can't be banned")
+        if on and iid in self.mods(rid) and self.me != owner_of(rid):
+            raise RoomError("only the owner can ban a moderator")
+        self._set(rid, BAN, "chat-ban", iid, on)
+
+    def set_mod(self, rid: bytes, iid: bytes, on: bool = True):
+        """(The owner.) Make someone in the room a moderator, or not."""
+        self._need_mod(rid, owner=True)
+        if iid == self.me:
+            raise RoomError("you're the owner")
+        locs = self.people(rid).get(iid)
+        if on and not locs:
+            raise RoomError("only someone who has said something in the room")
+        self._set(rid, MOD, "chat-mod", iid, on, **({"location": locs[0]} if on else {}))
+
+    # --- the rooms a sequencer lists ----------------------------------------------------------
+
+    def listed(self, sequencer: dict | None = None, fetcher=None) -> list[dict]:
+        """The rooms my sequencer (or `sequencer`) lists, each checked against
+        its owner's site: [{"room", "code", "name", "about", "owner", "at",
+        "head"}], most recently active first; rooms whose owner didn't list
+        them, or that aren't there, are left out. Checked names are kept
+        for a while."""
+        from coulomb.sync import LIVE, lookup
+
+        seq = sequencer or self.repo.authority.service("sequencer")
+        if seq is None:
+            return []
+        got = call(self.repo.dm._net(), seq, "room_list", {})
+        cache = {r: v for r, v in self.store.get_meta("chat.rooms.listed") or []}
+        now, out, keep = self.repo.clock(), [], []
+        for x in got if isinstance(got, list) else []:
+            rid, locs = x.get("room"), x.get("locs")
+            if not (isinstance(rid, bytes) and isinstance(locs, list) and locs
+                    and all(isinstance(u, str) for u in locs)):
+                continue
+            hit = cache.get(rid)
+            if hit is None or now - hit["checked"] > LISTED_FOR_MS or hit["locs"] != locs:
+                rec, loc = (self.room(rid), self.joined()[rid]) if rid in self.joined() else (None, None)
+                for u in locs if rec is None else ():
+                    res = lookup(self.store, rid, fetcher or self.chat.fetcher, [u])
+                    if res.status == LIVE:
+                        rec, loc = res.record, u
+                        break
+                ok = bool(rec) and rec.get("type") == ROOM and rec.get("listed", True) is not False \
+                    and rec.get("sequencer", {}).get("key") == seq["key"]
+                hit = {"locs": locs, "checked": now, "ok": ok, "loc": loc if ok else None,
+                       "name": str(rec.get("name", "")) if ok else "", "about": str(rec.get("about", "")) if ok else ""}
+            keep.append([rid, hit])
+            if hit["ok"]:
+                out.append({"room": rid, "code": f"{hit['loc']}#{object_text(rid)}", "name": hit["name"],
+                            "about": hit["about"], "owner": owner_of(rid), "at": x.get("at", 0),
+                            "head": x.get("head", 0)})
+        self.store.set_meta("chat.rooms.listed", keep)
+        return out
 
     # --- writing (pointers go out after the record is published: `announce`) ------------------
 
@@ -225,22 +368,36 @@ class Rooms:
         if iid in {owner_of(r) for r in joined}:
             out.append(Selection("time", time_prefix(ROOM)))
         for rid in joined:
-            if iid == owner_of(rid) or iid in self.people(rid):
+            if iid in self._readable(rid):
                 out.append(Selection("links", links_prefix("room", rid)))
+        return out
+
+    def _readable(self, rid: bytes) -> dict[bytes, list[str]]:
+        """Who to read for a room: the owner, the moderators, everyone in its log but the banned."""
+        out = {i: list(locs) for i, locs in self.people(rid).items()}
+        for i in self.moderation(rid)[1]:
+            out.pop(i, None)
+        for i, loc in self.mods(rid).items():
+            out.setdefault(i, [loc] if loc else [])
         return out
 
     def people_to_read(self) -> dict[bytes, list[str]]:
         out: dict[bytes, list[str]] = {}
         for rid, loc in self.joined().items():
             out.setdefault(owner_of(rid), [loc])
-            for iid, locs in self.people(rid).items():
-                out.setdefault(iid, list(locs))
+            for iid, locs in self._readable(rid).items():
+                if locs:
+                    out.setdefault(iid, list(locs))
         out.pop(self.me, None)
         return out
 
     def quiet(self) -> set[bytes]:
-        """People read for rooms only when the log says they said something."""
-        return {i for rid in self.joined() for i in self.people(rid)} - {owner_of(r) for r in self.joined()}
+        """People read for rooms only when the log says they said something
+        (not the owners and moderators: what they say about the room counts
+        however old it is)."""
+        joined = self.joined()
+        loud = {i for rid in joined for i in self.mods(rid)}
+        return {i for rid in joined for i in self.people(rid)} - loud
 
     def read_logs(self, fetcher) -> set[bytes]:
         """New pointers of every joined room; reads the authors who have
@@ -260,7 +417,8 @@ class Rooms:
             new_people |= added
             dirty |= {owner_of(i) for i, _ in self._log(rid)["pending"]}
         subs = subscriptions(self.store)
-        for iid in dirty - new_people - {self.me}:
+        banned = {i for rid in self.joined() for i in self.moderation(rid)[1]}
+        for iid in dirty - new_people - banned - {self.me}:
             if iid in subs:
                 try:
                     sync_source(self.store, iid, fetcher)
@@ -314,20 +472,23 @@ class Rooms:
             raise ServiceError(broken)
         return added
 
-    def messages(self, rid: bytes) -> list[dict]:
+    def messages(self, rid: bytes, hidden: bool = False) -> list[dict]:
         """[{"id", "from", "at", "text", "edited", "reply", "reactions":
-        {key: [iid]}, "mine"}] in the room's order: as the sequencer
-        ordered them, then any it didn't list (newest last). Only records
-        held and verified (from their authors' sites)."""
+        {key: [iid]}, "mine", "hidden"}] in the room's order: as the
+        sequencer ordered them, then any it didn't list (newest last). Only
+        records held and verified (from their authors' sites); none of the
+        banned, and no hidden ones (`hidden`: those too, marked -- for
+        moderators)."""
+        gone, banned = self.moderation(rid)
         order: dict[bytes, int] = {}
         for seq, item, _ in self._log(rid)["items"]:
             order.setdefault(item, seq)
         says, reacts = [], {}
         for k, _ in self.store.range("links", *prefix_range(links_prefix("room", rid))):
             e = self.store.entity(entity_of_key(k))
-            if e is None or not e.live or not e.record:
+            if e is None or not e.live or not e.record or e.owner in banned:
                 continue
-            if e.type == SAY:
+            if e.type == SAY and (hidden or e.id not in gone):
                 says.append(e)
             elif e.type == REACT:
                 for rel, t in e.record.get("links") or []:
@@ -335,13 +496,37 @@ class Rooms:
                         reacts.setdefault(t, {}).setdefault(str(e.record.get("key")), []).append(e.owner)
         big = 1 << 62
         says.sort(key=lambda e: (order.get(e.id, big), e.created or 0))
+        mark = self.store.get_meta(_read_key(rid)) or {"seq": 0, "seen": []}
+        seen = set(mark["seen"])
+        me_text = identity_text(self.me)
         out = []
         for e in says:
             reply = next((t for rel, t in e.record.get("links") or [] if rel == "chat-reply"), None)
-            out.append({"id": e.id, "from": e.owner, "at": e.created or 0, "text": str(e.record.get("text", "")),
+            text = str(e.record.get("text", ""))
+            seq = order.get(e.id)
+            new = e.owner != self.me and e.id not in seen and (seq is None or seq > mark["seq"])
+            out.append({"id": e.id, "from": e.owner, "at": e.created or 0, "text": text,
                         "edited": e.entry.get("m") != e.entry.get("c"), "reply": reply,
-                        "reactions": reacts.get(e.id, {}), "mine": e.owner == self.me})
+                        "reactions": reacts.get(e.id, {}), "mine": e.owner == self.me, "hidden": e.id in gone,
+                        "new": new, "to_me": me_text in MENTION_RE.findall(text) or (
+                            reply is not None and owner_of(reply) == self.me)})
         return out
+
+    # --- what's new -------------------------------------------------------------------------------
+
+    def mark_read(self, rid: bytes):
+        """Everything in the room so far is read (on this device)."""
+        msgs = self.messages(rid)
+        self.store.set_meta(_read_key(rid), {"seq": self._log(rid)["seq"],
+                                             "seen": [m["id"] for m in msgs if m["new"]][-KEEP:]})
+
+    def summary(self, rid: bytes) -> dict:
+        """{"at", "last", "new", "to_me"}: the latest message, and how many are
+        new since I last read the room (of them, replies to me and mentions)."""
+        msgs = self.messages(rid)
+        last = msgs[-1] if msgs else None
+        return {"at": max((m["at"] for m in msgs), default=0), "last": last["text"] if last else "",
+                "new": sum(1 for m in msgs if m["new"]), "to_me": sum(1 for m in msgs if m["new"] and m["to_me"])}
 
     def _problem(self, text: str):
         self.problems = [*self.problems[-9:], text]
@@ -350,6 +535,10 @@ class Rooms:
 
 def _room_of(record: dict) -> bytes | None:
     return next((t for rel, t in record.get("links") or [] if rel == "room" and isinstance(t, bytes)), None)
+
+
+def _read_key(rid: bytes) -> str:
+    return "chat.room.read:" + rid.hex()
 
 
 def _log_key(rid: bytes) -> str:

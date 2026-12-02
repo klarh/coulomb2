@@ -328,7 +328,15 @@ followed, plus group members, privately).
 The web front end (`coulomb-serve --web`) is a shell (accounts, sign-in,
 devices, follows; `coulomb_app/hosted.py`) with parts: `social`
 (`web_social.py`) and `chat` (`web_chat.py`: conversations and groups, MLS when the
-server runs a sequencer, else static-tier), chosen with `--web-apps`.
+server runs a sequencer, else static-tier, and rooms), chosen with `--web-apps`.
+
+Both the web and the app show one list of chats, most recent activity first,
+marked 🔒 (end-to-end encrypted: people and groups) or 🌐 (anyone can read it:
+rooms), with one screen for any of them: replies and edits in the box at the
+bottom, the rest in each message's "…", and an ⓘ screen for who's in it, its
+address, moderation and leaving. Rooms show a dot for anything new and a count
+of replies and mentions for you; a setting (`rooms_in_list`) keeps rooms out of
+the list unless something new is for you.
 
 ## Status
 

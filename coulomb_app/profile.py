@@ -960,7 +960,7 @@ class Profile:
 
     def preferences(self) -> dict:
         """Identity-wide settings (in the personal box): {"public_follows",
-        "message_backup"}. (Not `settings`: that's this device's profile.json.)"""
+        "message_backup", "rooms_in_list"}. (Not `settings`: that's this device's profile.json.)"""
         return {**self.app.settings(), **self.chat.settings()}
 
     def set_public_follows(self, on: bool):
@@ -1074,6 +1074,29 @@ class Profile:
     def leave_group(self, gid: str):
         self.chat.leave_group(gid)
 
+    # --- every chat in one list -------------------------------------------------------------
+
+    def chats(self, kind: str | None = None) -> list[dict]:
+        """Conversations, groups and rooms, most recent activity first:
+        [{"kind": "person" | "group" | "room", "id" (identity, group id or
+        room id, as text), "name", "at", "last", "new" (how many new),
+        "to_me" (of them, for me: in a room, replies to me and mentions),
+        "private"}]; `kind`: only those. Rooms follow the preference
+        "rooms_in_list" ("all", or "to_me": only with something new for me)."""
+        out = []
+        for c in self.chat.chats(kind or None):
+            cid = identity_text(c["id"]) if c["kind"] == "person" else \
+                object_text(c["id"]) if c["kind"] == "room" else c["id"]
+            out.append({**c, "id": cid})
+        return out
+
+    def set_rooms_in_list(self, mode: str) -> dict:
+        self.chat.set_rooms_in_list(mode)
+        return self.preferences()
+
+    def mark_room_read(self, rid: str):
+        self.chat.rooms.mark_read(parse_object(rid.strip()))
+
     # --- public rooms (chat.rooms) -----------------------------------------------------------
 
     def rooms(self) -> dict:
@@ -1096,7 +1119,8 @@ class Profile:
         if room not in r.joined():
             raise ValueError("you're not in that room")
         rec = r.room(room) or {}
-        msgs = r.messages(room)
+        mod = bool(rec) and r.is_mod(room)
+        msgs = r.messages(room, hidden=mod)
         by_id = {m["id"]: m for m in msgs}
         me, name = self.repo.iid, self.app.name
 
@@ -1109,15 +1133,44 @@ class Profile:
                         "name": "" if rep is None else ("You" if rep["mine"] else name(rep["from"]) or ""),
                         "text": "a message not here" if rep is None else rep["text"]},
                     "reactions": {k: {"n": len(v), "mine": me in v, "names": [name(i) or "someone" for i in v]}
-                                  for k, v in m["reactions"].items()}}
+                                  for k, v in m["reactions"].items()},
+                    "hidden": m["hidden"], "new": m["new"], "to_me": m["to_me"]}
 
+        def who(iids):
+            return sorted(({"identity": identity_text(i), "name": name(i) or ""} for i in iids),
+                          key=lambda x: (x["name"].lower(), x["identity"]))
+
+        mods = r.mods(room) if rec else {}
+        banned = r.moderation(room)[1] if rec else set()
         return {"id": object_text(room), "name": rec.get("name", ""), "about": rec.get("about", ""),
                 "code": r.code(room), "owner": identity_text(owner_of(room)), "ready": bool(rec),
+                "listed": rec.get("listed", True) is not False,
+                "mine": owner_of(room) == me, "mod": mod, "mods": who(set(mods) - {owner_of(room)}),
+                "banned": who(banned) if mod else [],
+                "people": who(set(r.people(room)) - set(mods) - banned - {me}) if mod else [],
                 "messages": [shown(m) for m in msgs]}
 
-    def create_room(self, name: str, about: str = "") -> dict:
-        """A public room (anyone can read it), ordered by your sequencer."""
-        return {"id": object_text(self.chat.rooms.create(name, about))}
+    def create_room(self, name: str, about: str = "", listed: bool = True) -> dict:
+        """A public room (anyone can read it), ordered by your sequencer;
+        `listed`: in its list of rooms (else found by its address only)."""
+        return {"id": object_text(self.chat.rooms.create(name, about, bool(listed)))}
+
+    def listed_rooms(self) -> list[dict]:
+        """The rooms your sequencer lists (each checked against its owner's
+        site): [{"id", "code", "name", "about", "owner", "at", "joined"}]."""
+        joined = self.chat.rooms.joined()
+        return [{"id": object_text(x["room"]), "code": x["code"], "name": x["name"], "about": x["about"],
+                 "owner": identity_text(x["owner"]), "at": x["at"], "joined": x["room"] in joined}
+                for x in self.chat.rooms.listed()]
+
+    def room_hide(self, rid: str, msg: str, on: bool = True):
+        self.chat.rooms.hide(parse_object(rid.strip()), parse_object(msg.strip()), bool(on))
+
+    def room_ban(self, rid: str, identity: str, on: bool = True):
+        self.chat.rooms.ban(parse_object(rid.strip()), parse_identity(identity.strip()), bool(on))
+
+    def room_mod(self, rid: str, identity: str, on: bool = True):
+        self.chat.rooms.set_mod(parse_object(rid.strip()), parse_identity(identity.strip()), bool(on))
 
     def join_room(self, code: str) -> dict:
         return {"id": object_text(self.chat.rooms.join(code))}

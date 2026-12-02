@@ -77,10 +77,12 @@ def test_app_flow(tmp_path, monkeypatch):
     run(app._people_loaded())
     assert "Nobody yet." in texts(app.following_box)
     app.go("messages")
-    run(app._messages_loaded())
-    assert "Follow someone first (under People)." in texts(app.conv_box)
-    run(app._groups_loaded())
-    assert "New group" in [getattr(w, "text", None) for w in widgets(app.groups_box)]  # no sequencer needed
+    run(app._chats_loaded())
+    assert "Nothing here yet." in texts(app.chats_box)
+    run(app.open_new_chat())
+    assert "Follow someone first (under People)." in texts(app.root)
+    buttons = [getattr(w, "text", None) for w in widgets(app.root)]
+    assert "🔒 New group" in buttons and "🌐 New room" not in buttons  # (a group needs no sequencer; a room does)
     run(app.open_new_group())
     assert app.screen == "messages" and app.new_group_who == []
     assert any(t.startswith("It works through your sites alone.") for t in texts(app.root))
@@ -110,25 +112,29 @@ def test_app_flow(tmp_path, monkeypatch):
 
     app.run = fake_run
     app.open_group("ab" * 16)
-    run(app._group_loaded())
-    assert "Book club" in texts(app.grp_title) and "page 40?" in texts(app.grp_list)
-    shown = texts(app.grp_list)
-    assert "↪ Bob: page 40?" in shown and "Message deleted" in shown
-    assert "👍 1 ✓" in [getattr(w, "text", None) for w in widgets(app.grp_list) if isinstance(w, toga.Button)]
+    run(app._chat_loaded())
+    assert "Book club 🔒" in texts(app.chat_title) and "page 40?" in texts(app.msg_list)
+    shown = texts(app.msg_list)
+    assert "↪ Bob: page 40?" in shown and "Message deleted" in shown and shown.count("Bob") == 2  # (once per run)
+    assert "👍 1 ✓" in [getattr(w, "text", None) for w in widgets(app.msg_list) if isinstance(w, toga.Button)]
     assert any(t.endswith("· edited") for t in shown)
-    reply_btn = next(w for w in widgets(app.grp_list) if getattr(w, "text", None) == "Reply")
-    reply_btn.on_press()
+
+    def press(box, label, nth=0):
+        [w for w in widgets(box) if getattr(w, "text", None) == label][nth].on_press()
+
+    press(app.msg_list, "…")  # (page 40?)
+    press(app.msg_list, "Reply")
     assert any(t.startswith("Replying to Bob") for t in texts(app.msg_ctx["banner"]))
-    edit_btn = next(w for w in widgets(app.grp_list) if getattr(w, "text", None) == "Edit")
-    edit_btn.on_press()
-    assert app.grp_in.value == "yes" and "Editing your message" in texts(app.msg_ctx["banner"])
+    press(app.msg_list, "…", 1)  # (yes: mine)
+    press(app.msg_list, "Edit")
+    assert app.msg_in.value == "yes" and "Editing your message" in texts(app.msg_ctx["banner"])
     # polling needs no live service: sooner while a conversation is open, slower after failures
     from coulomb_app.app import POLL
     assert app.poll_delay(0) == POLL[0] and app.poll_delay(1) == POLL[1] and app.poll_delay(9) == POLL[2]
     canned["group"]["messages"].append({"id": "05", "ref": "dd" * 32, "at": 6, "mine": False, "text": "new one",
                                         "from": "c1ibob", "name": "Bob", "edited": None, "deleted": False,
                                         "reactions": {}, "reply": None})
-    assert run(app.background_sync()) and "new one" in texts(app.grp_list)
+    assert run(app.background_sync()) and "new one" in texts(app.msg_list)
     assert app.status.text == ""  # quietly
     # with a push service, the waker's long poll returns at a wake-up, and polling slows down
     from coulomb.crypto import SigningKey
@@ -143,9 +149,26 @@ def test_app_flow(tmp_path, monkeypatch):
     app.ctl.service_net, app.push_on = old_net, True
     assert app.poll_delay(0) == POLL[1]
     app.push_on = False
-    assert "You joined, with Bob · " in "".join(texts(app.grp_list))
+    assert "You joined, with Bob · " in "".join(texts(app.msg_list))
+    run(app.open_info())
     assert "Bob" in texts(app.grp_members) and any(t.startswith("Group code: 0123456789") for t in
-                                                   texts(app.grp_members))
+                                                   texts(app.info_box))
+    # a room: anyone can read it; a moderator can hide and ban
+    canned["room"] = {"id": "c1oroom", "name": "Lobby", "about": "say hi", "code": "https://x/#c1oroom",
+                      "owner": "c1ime", "ready": True, "listed": True, "mine": True, "mod": True,
+                      "mods": [], "banned": [], "people": [bob], "messages": [
+                          {"id": "c1o1", "from": "c1ibob", "name": "Bob", "at": 7, "text": "buy my stuff",
+                           "edited": False, "mine": False, "reply": None, "reactions": {}, "hidden": True,
+                           "new": True, "to_me": False}]}
+    canned["mark_room_read"] = None
+    app.open_room("c1oroom")
+    run(app._chat_loaded())
+    assert "Lobby 🌐" in texts(app.chat_title) and any("hidden by a moderator" in t for t in texts(app.msg_list))
+    press(app.msg_list, "…")
+    assert {"Unhide", "Ban Bob"} <= {getattr(w, "text", None) for w in widgets(app.msg_list)}
+    run(app.open_info())
+    assert "https://x/#c1oroom" in texts(app.info_box) and "Make moderator" in [
+        getattr(w, "text", None) for w in widgets(app.info_box)]
     app.run = real_run
     app.go("messages")
 

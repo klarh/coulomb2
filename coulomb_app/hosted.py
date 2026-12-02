@@ -786,7 +786,7 @@ class Web:
                 "</label><button>Sign in</button></form>"
                 + signup_html + "</div>")
 
-    def _page(self, sess: Session | None, title: str, body: str, refresh: int | None = None):
+    def _page(self, sess: Session | None, title: str, body: str, refresh: int | None = None, wide: bool = False):
         flash = ""
         if sess is not None and sess.flash:
             kind, msg = sess.flash
@@ -807,7 +807,7 @@ class Web:
         meta = f"<meta http-equiv=refresh content={refresh}>" if refresh else ""
         page = (f"<!doctype html><html lang=en><head><meta charset=utf-8>{meta}"
                 f"<meta name=viewport content='width=device-width,initial-scale=1'><title>{_e(title)} · Coulomb"
-                f"</title><link rel=stylesheet href=/app/style.css><script src=/app/emoji.js defer></script></head><body>{header}<main>{flash}{body}</main>"
+                f"</title><link rel=stylesheet href=/app/style.css><script src=/app/emoji.js defer></script></head><body>{header}<main{' class=wide' if wide else ''}>{flash}{body}</main>"
                 f"</body></html>")
         return 200, {"Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store",
                      "X-Frame-Options": "DENY", "X-Content-Type-Options": "nosniff",

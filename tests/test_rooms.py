@@ -9,6 +9,7 @@ import pytest
 from chat import attach
 from chat.rooms import RoomError
 from coulomb.crypto import SigningKey
+from coulomb.ids import identity_text
 from coulomb.services import LocalNet, Sequencer
 from microblog.app import App
 
@@ -130,14 +131,122 @@ def test_a_pointer_proves_nothing(lobby):
 
     # the sequencer rewrites history: the reader stops reading its log at the break
     # (what's on the participants' sites still shows: the log only orders it)
-    k = max(k for k, _ in seq.kv.scanc(seq.NS, "R/") if "/e/" in k)
+    k = max(k for k, _ in seq.kv.scanc(seq.NS, "RE/"))
     e = seq.kv.getc(seq.NS, k)
     ac.rooms.say(rid, "after")
     publish(world, people, "alice")
-    k2 = max(k for k, _ in seq.kv.scanc(seq.NS, "R/") if "/e/" in k)
+    k2 = max(k for k, _ in seq.kv.scanc(seq.NS, "RE/"))
     forged = seq.key.sign_struct("room-entry", {**{x: v for x, v in seq.kv.getc(seq.NS, k2).items() if x != "sig"},
                                                 "chain": e["chain"]})
     seq.kv.putc(seq.NS, k2, forged)
     bob.sync()
     assert any("doesn't follow on" in p for p in bc.rooms.problems)
-    assert bc.rooms._log(rid)["seq"] == 2  # (not past the break)
+    assert bc.rooms._log(rid)["seq"] == 3  # (the room itself, two messages: not past the break)
+
+
+def test_moderation(lobby):
+    world, people, _ = lobby
+    (alice, ac), (bob, bc), (carol, cc) = people["alice"], people["bob"], people["carol"]
+    rid = ac.rooms.create("Lobby")
+    publish(world, people, "alice")
+    for app, chat, name in ((bob, bc, "bob"), (carol, cc, "carol")):
+        chat.rooms.join(ac.rooms.code(rid))
+        app.sync()
+    spam = cc.rooms.say(rid, "buy my stuff")
+    publish(world, people, "carol")
+    bc.rooms.say(rid, "hi")
+    publish(world, people, "bob")
+    alice.sync()
+    with pytest.raises(RoomError, match="moderators"):
+        bc.rooms.hide(rid, spam)
+    with pytest.raises(RoomError, match="owner"):
+        bc.rooms.set_mod(rid, carol.me)
+
+    # the owner makes bob a moderator; bob hides carol's message, then bans her
+    ac.rooms.set_mod(rid, bob.me)
+    publish(world, people, "alice")
+    bob.sync()
+    assert bc.rooms.is_mod(rid) and not cc.rooms.is_mod(rid)
+    bc.rooms.hide(rid, spam)
+    publish(world, people, "bob")
+    for app in (alice, carol):
+        app.sync()
+    assert texts(ac, rid) == ["hi"] and texts(cc, rid) == ["hi"]  # (carol too: a moderator hid it)
+    assert [m["hidden"] for m in ac.rooms.messages(rid, hidden=True)] == [True, False]
+    bc.rooms.ban(rid, carol.me)
+    with pytest.raises(RoomError, match="owner can't"):
+        bc.rooms.ban(rid, alice.me)
+    publish(world, people, "bob")
+    alice.sync()
+    cc.rooms.say(rid, "still here")
+    publish(world, people, "carol")
+    world.fetcher.log.clear()
+    alice.sync()
+    assert texts(ac, rid) == ["hi"] and carol.me in ac.rooms.moderation(rid)[1]
+    assert not any(u.startswith(world.url("carol")) for u in world.fetcher.log)  # (not read at all)
+    # a moderator can't ban the owner's other moderators; the owner can undo a ban
+    ac.rooms.ban(rid, carol.me, False)
+    bc.rooms.ban(rid, carol.me, False)
+    publish(world, people, "alice")
+    publish(world, people, "bob")
+    alice.sync()
+    assert texts(ac, rid) == ["hi", "still here"]
+    # a moderator no more: bob's hiding doesn't count
+    ac.rooms.set_mod(rid, bob.me, False)
+    publish(world, people, "alice")
+    alice.sync()
+    assert texts(ac, rid) == ["buy my stuff", "hi", "still here"]
+
+
+def test_the_rooms_a_sequencer_lists(lobby):
+    world, people, _ = lobby
+    (alice, ac), (bob, bc) = people["alice"], people["bob"]
+    bob.repo.set_services(alice.repo.authority.services)
+    world.build_publish(bob.repo, "bob")
+    lobby_id = ac.rooms.create("Lobby", "say hi")
+    ac.rooms.create("Secret", listed=False)
+    publish(world, people, "alice")
+    got = bc.rooms.listed()
+    assert [(r["name"], r["about"], r["owner"]) for r in got] == [("Lobby", "say hi", alice.me)]
+    assert bc.rooms.join(got[0]["code"]) == lobby_id
+    bob.sync()  # (after a point lookup of alice's identity, which keeps no copy of it)
+    assert bc.rooms.room(lobby_id)["name"] == "Lobby"
+    # a pointer naming someone's room "at" another site (or a room that isn't) isn't listed
+    from coulomb.ids import object_id
+    from coulomb.services import call
+
+    seq = alice.repo.authority.service("sequencer")
+    nothing = object_id(bob.me, "record", b"no such room")
+    call(bob.repo.dm.net, seq, "room_post", {"room": nothing, "item": nothing, "loc": world.url("bob")})
+    call(bob.repo.dm.net, seq, "room_post", {"room": lobby_id, "item": lobby_id, "loc": world.url("bob")})
+    world.clock.t += 4_000_000  # (past how long checked names are kept)
+    got = bc.rooms.listed()  # (a wrong site for the lobby doesn't hide it; the room that isn't, isn't listed)
+    assert [(r["name"], r["code"]) for r in got] == [("Lobby", ac.rooms.code(lobby_id))]
+
+
+def test_whats_new_and_one_list(lobby):
+    world, people, _ = lobby
+    (alice, ac), (bob, bc) = people["alice"], people["bob"]
+    rid = ac.rooms.create("Lobby")
+    hello = ac.rooms.say(rid, "hello")
+    publish(world, people, "alice")
+    bc.rooms.join(ac.rooms.code(rid))
+    bob.sync()
+    assert bc.rooms.summary(rid) == {"at": bc.rooms.messages(rid)[0]["at"], "last": "hello", "new": 1, "to_me": 0}
+    bc.rooms.mark_read(rid)
+    assert bc.rooms.summary(rid)["new"] == 0
+    mine = bc.rooms.say(rid, "hi")
+    publish(world, people, "bob")
+    alice.sync()
+    ac.rooms.say(rid, "chatter")
+    ac.rooms.say(rid, "welcome bob", reply=mine)
+    ac.rooms.say(rid, f"@{identity_text(bob.me)} see above")
+    publish(world, people, "alice")
+    bob.sync()
+    assert {k: bc.rooms.summary(rid)[k] for k in ("new", "to_me")} == {"new": 3, "to_me": 2}
+    assert [c["kind"] for c in bc.chats()] == ["room"]
+    bc.set_rooms_in_list("to_me")
+    assert [c["name"] for c in bc.chats()] == ["Lobby"]  # (something for bob)
+    bc.rooms.mark_read(rid)
+    assert bc.chats() == [] and [c["name"] for c in bc.chats("room")] == ["Lobby"]
+    assert hello in {m["id"] for m in bc.rooms.messages(rid)}

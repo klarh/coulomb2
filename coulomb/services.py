@@ -65,6 +65,7 @@ ROOMS_MAX = 10_000  # public rooms one sequencer keeps a log for
 ROOM_ENTRIES_MAX = 5000  # per room: older pointers are dropped (the messages stay on their authors' sites)
 ROOM_POSTS_PER_MINUTE = 120  # per room
 ROOM_FETCH_MAX = 500
+ROOM_LIST_MAX = 200
 WATCH_TTL_MS = 30 * 86400 * 1000  # a registered wake token lasts this long unless renewed
 WATCHERS_MAX = 64  # wake tokens per inbox device or sequencer group
 WAKE_EVERY_MS = 2000  # wake-ups to one token closer together than this are merged
@@ -581,7 +582,8 @@ class Sequencer(Service):
     kind = "sequencer"
     ops: ClassVar[dict[str, str]] = {"create": "create", "post": "post", "fetch": "fetch", "watch": "watch",
                                      "relay": "relay", "relayed": "relayed",
-                                     "room_post": "room_post", "room_read": "room_read", "room_watch": "room_watch"}
+                                     "room_post": "room_post", "room_read": "room_read", "room_watch": "room_watch",
+                                     "room_list": "room_list"}
     NS = "sequencer"
 
     # Public rooms (design C.O): one agreed order of a room's messages, as
@@ -592,25 +594,29 @@ class Sequencer(Service):
     # (a bad one points at nothing). Entries are signed and hash-chained
     # like a group's, so readers can tell if they're shown different orders.
 
+    # Keys: "RH/<h>" a room's head (and where its owner's site is, once the
+    # room record itself is pointed at), "RE/<h>/<seq>" its entries,
+    # "RW/<h>/" its watchers; <h> is a hash of the room id.
+
     def _room(self, a: dict) -> tuple[bytes, str]:
         room = a.get("room")
         if not is_oid(room):
             raise ServiceError("bad room id")
-        return room, "R/" + _h(room)[:16].hex()
+        return room, _h(room)[:16].hex()
 
     def room_post(self, req):
         a = req["args"]
-        room, rk = self._room(a)
+        room, rh = self._room(a)
         item, loc = a.get("item"), a.get("loc")
         if not is_oid(item) or not (isinstance(loc, str) and loc.startswith(("https://", "http://"))
                                     and len(loc) < 400):
             raise ServiceError("bad pointer")
         now = self.clock()
-        r = self.kv.getc(self.NS, rk)
+        r = self.kv.getc(self.NS, "RH/" + rh)
         if r is None:
-            if self.kv.count(self.NS, "R/") >= ROOMS_MAX * 2:  # (each room: its head and its entries' prefix)
+            if self.kv.count(self.NS, "RH/") >= ROOMS_MAX:
                 raise ServiceError("this sequencer is full")
-            r = {"room": room, "head": 0, "base": 0, "chain": bytes(32), "minute": 0, "n": 0}
+            r = {"room": room, "head": 0, "base": 0, "chain": bytes(32), "minute": 0, "n": 0, "locs": [], "at": 0}
         minute = now // 60_000
         if r["minute"] == minute and r["n"] >= ROOM_POSTS_PER_MINUTE:
             raise ServiceError("this room is busy; try again in a minute")
@@ -620,33 +626,48 @@ class Sequencer(Service):
         chain = _h(r["chain"] + h)
         entry = self.key.sign_struct("room-entry", {"room": room, "seq": head + 1, "item": item, "loc": loc,
                                                     "chain": chain, "at": now})
-        if not self.kv.addc(self.NS, f"{rk}/e/{head + 1:012d}", entry):
+        if not self.kv.addc(self.NS, f"RE/{rh}/{head + 1:012d}", entry):
             raise ServiceError("busy; try again")
-        r["head"], r["chain"] = head + 1, chain
+        r["head"], r["chain"], r["at"] = head + 1, chain, now
+        if item == room and loc not in r["locs"] and len(r["locs"]) < 3:
+            r["locs"].append(loc)  # the room record itself: where its owner's site is (for `room_list`; the
+            # owner's comes first, at creation; a few more are kept, so a wrong one can't hide the room)
         while r["head"] - r["base"] > ROOM_ENTRIES_MAX:
             r["base"] += 1
-            self.kv.delete(self.NS, f"{rk}/e/{r['base']:012d}")
-        self.kv.putc(self.NS, rk, r)
-        self._wake_all(self.NS, f"{rk}/w/")
+            self.kv.delete(self.NS, f"RE/{rh}/{r['base']:012d}")
+        self.kv.putc(self.NS, "RH/" + rh, r)
+        self._wake_all(self.NS, f"RW/{rh}/")
         return {"seq": head + 1}
 
     def room_read(self, req):
         """Entries after `after` (0: from the oldest kept): {"base", "head", "entries"}."""
         a = req["args"]
-        _, rk = self._room(a)
+        _, rh = self._room(a)
         after = a.get("after", 0)
         if not isinstance(after, int) or after < 0:
             raise ServiceError("bad cursor")
-        r = self.kv.getc(self.NS, rk) or {"head": 0, "base": 0}
+        r = self.kv.getc(self.NS, "RH/" + rh) or {"head": 0, "base": 0}
         start = max(after, r["base"])
-        entries = [e for _, e in self.kv.scanc(self.NS, f"{rk}/e/", after=f"{rk}/e/{start:012d}",
+        entries = [e for _, e in self.kv.scanc(self.NS, f"RE/{rh}/", after=f"RE/{rh}/{start:012d}",
                                                limit=ROOM_FETCH_MAX)]
         return {"base": r["base"], "head": r["head"], "entries": entries}
 
+    def room_list(self, req):
+        """The rooms here whose owner pointed at the room itself, most recently
+        active first: [{"room", "locs", "head", "at"}]. Unverified: what a
+        room is called, and whether its owner wants it listed, is in its record."""
+        n = req["args"].get("limit", ROOM_LIST_MAX)
+        if not isinstance(n, int) or n < 1:
+            raise ServiceError("bad limit")
+        rooms = [r for _, r in self.kv.scanc(self.NS, "RH/") if r.get("locs")]
+        rooms.sort(key=lambda r: -r["at"])
+        return [{"room": r["room"], "locs": r["locs"], "head": r["head"], "at": r["at"]}
+                for r in rooms[:min(n, ROOM_LIST_MAX)]]
+
     def room_watch(self, req):
         """Be woken at each new entry of a room (anyone may: rooms are public)."""
-        _, rk = self._room(req["args"])
-        return self._watch(self.NS, f"{rk}/w/", req["args"].get("wake"))
+        _, rh = self._room(req["args"])
+        return self._watch(self.NS, f"RW/{rh}/", req["args"].get("wake"))
 
     # The relay (C.L.1, layer 3): a group's application messages, kept for
     # RELAY_TTL_MS, in arrival order. No agreed order is needed for them

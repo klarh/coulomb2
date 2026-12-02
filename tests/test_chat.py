@@ -10,11 +10,13 @@ def test_message_backup_setting_carries_over(world):
     app = App(world.identity("alice"), world.fetcher)
     app._set_setting(message_backup=True)  # (where it was kept when messages were part of microblog)
     chat = Chat(app.repo, app)
-    assert chat.settings() == {"message_backup": True}
+    assert chat.settings()["message_backup"] is True
     app.set_public_follows(True)  # (saving microblog's settings keeps it)
-    assert chat.settings() == {"message_backup": True} and app.settings() == {"public_follows": True}
+    assert chat.settings()["message_backup"] is True and app.settings() == {"public_follows": True}
     chat.set_message_backup(False)  # (now in chat's own)
-    assert chat.settings() == {"message_backup": False}
+    assert chat.settings() == {"message_backup": False, "rooms_in_list": "all"}
+    chat.set_rooms_in_list("to_me")
+    assert chat.settings() == {"message_backup": False, "rooms_in_list": "to_me"}
 
 
 def test_chat_reads_along_with_follows(world):

@@ -50,9 +50,11 @@ WEB = sys.platform == "emscripten"
 FAILED = object()  # run()'s result when the call raised (the message is in the status line)
 REACTIONS = render.REACTIONS
 BACKOFF = (5, 300)  # seconds: first retry, longest wait
-POLL = (20, 120, 600)  # seconds between background syncs: a conversation open, otherwise, longest after failures
+POLL = (20, 120, 600)
+LOCK, GLOBE = "🔒", "🌐"  # end-to-end encrypted; anyone can read it
+RUN_MS = 5 * 60_000  # a sender's messages closer together than this show their name once  # seconds between background syncs: a conversation open, otherwise, longest after failures
 
-VIEWS = (("home", "Home"), ("site", "Site"), ("people", "People"), ("messages", "Messages"), ("devices", "Devices"),
+VIEWS = (("home", "Home"), ("site", "Site"), ("people", "People"), ("messages", "Chat"), ("devices", "Devices"),
          ("publish", "Publish"), ("you", "You"))
 
 # destination forms: (field, label, input: text | secret | switch | folder, hint) per kind, in the order shown
@@ -108,6 +110,21 @@ def pill_for(st: dict) -> tuple[str, str]:
     return "Publishing…", "warn"
 
 
+def _at(ms: int) -> str:
+    """When, in the list of chats: the time today, else the day."""
+    t = time.localtime(ms / 1000)
+    return time.strftime("%H:%M" if t[:3] == time.localtime()[:3] else "%Y-%m-%d", t)
+
+
+def _day(ms: int) -> str:
+    t = time.localtime(ms / 1000)
+    if t[:3] == time.localtime()[:3]:
+        return "Today"
+    if t[:3] == time.localtime(time.time() - 86400)[:3]:
+        return "Yesterday"
+    return time.strftime("%Y-%m-%d", t)
+
+
 def short_id(identity: str) -> str:
     return identity[:14] + "…" if len(identity) > 16 else identity
 
@@ -159,7 +176,7 @@ class CoulombApp(toga.App):
         self._waker_task = None
         self.check_emoji = False  # device checks as emoji instead of words (this session)
         self.push_on = False  # a push service is waking this device (polling slows down)
-        self.msg_view = None  # which messages screen is open: "list", "conversation", "group", "new"
+        self.msg_view = None  # which chat screen is open: "list", "chat", "info", "new"
         if WEB:
             self.client = None
             self._listen_online()
@@ -270,7 +287,7 @@ class CoulombApp(toga.App):
             return min(POLL[2], POLL[1] * 2 ** (fails - 1))
         if self.push_on:
             return POLL[1]
-        return POLL[0] if self.screen == "messages" and self.msg_view in ("conversation", "group") else POLL[1]
+        return POLL[0] if self.screen == "messages" and self.msg_view == "chat" else POLL[1]
 
     async def _waker(self):
         """With a push service set, wait for wake-ups (a long poll, on its own
@@ -325,13 +342,10 @@ class CoulombApp(toga.App):
         if pid != self.pid or screen != self.screen:
             return True  # the user moved on meanwhile
         if screen == "messages":
-            if self.msg_view == "conversation":
-                await self._conversation_loaded()
-            elif self.msg_view == "group":
-                await self._group_loaded()
+            if self.msg_view == "chat":
+                await self._chat_loaded()
             elif self.msg_view == "list":
-                await self._messages_loaded()
-                await self._groups_loaded()
+                await self._chats_loaded()
         elif n and screen in ("home", "site") and not (getattr(self, "compose", None) and self.compose.value):
             await self.refresh_page()
         return True
@@ -1213,195 +1227,143 @@ class CoulombApp(toga.App):
             self.publish_soon()
             await self._people_loaded()
 
-    # --- Messages -----------------------------------------------------------------------
+    # --- Chat: one list of conversations, groups and rooms; one screen for each -------------
 
     def view_messages(self):
         self.msg_view = "list"
-        self.conv_box = col()
-        self.groups_box = col()
-        asyncio.ensure_future(self._messages_loaded())
-        asyncio.ensure_future(self._groups_loaded())
-        return col(
-            card(h2("Messages"),
-                 muted("End-to-end encrypted to every device of theirs and yours. You can message people you "
-                       "follow; they can message you if they follow you.", margin_bottom=10),
-                 self.conv_box),
-            card(h2("Groups"), self.groups_box),
-        )
+        self.chats_box = col()
+        self.chats_setting = col()
+        current = getattr(self, "chat_filter", None)
+        tabs = row(*[button(label, lambda w, k=k: self._filter_chats(k), "primary" if k == current else "quiet",
+                            margin_right=2) for k, label in ((None, "All"), ("person", "People"),
+                                                             ("group", "Groups"), ("room", "Rooms"))],
+                   spacer(), button("+ New", lambda w: asyncio.ensure_future(self.open_new_chat()), "quiet"),
+                   margin_bottom=8, align_items="center")
+        asyncio.ensure_future(self._chats_loaded())
+        return col(card(tabs, self.chats_box, self.chats_setting))
 
-    async def _messages_loaded(self):
-        convs = await self.run("Loading", "conversations", self.pid)
-        fs = await self.run("Loading", "following", self.pid)
-        self.conv_box.clear()
-        have = set()
-        for c in [] if convs is FAILED else convs:
-            have.add(c["identity"])
-            self.conv_box.add(row(avatar(c["name"] or "?"), col(
-                Text((c["name"] or short_id(c["identity"])) + (" · message request" if c["request"] else "")
-                     + (f" · {c['unread']} new" if c.get("unread") else ""), style=Pack(font_weight="bold")),
-                muted(f"{c['last'][:80]} · {when(c['at'])}"), flex=1),
-                button("Open", lambda w, i=c["identity"], n=c["name"]: self.open_conversation(i, n), "quiet"),
-                margin_bottom=M, align_items="center"))
-        others = [f for f in ([] if fs is FAILED else fs) if f["identity"] not in have]
-        if others:
-            self.conv_box.add(h2("Start a conversation"))
-            for f in others:
-                self.conv_box.add(row(avatar(f["name"] or "?"), Text(f["name"] or short_id(f["identity"]), flex=1),
-                                      button("Message", lambda w, i=f["identity"], n=f["name"]:
-                                             self.open_conversation(i, n), "quiet"),
-                                      margin_bottom=M, align_items="center"))
-        elif not have:
-            self.conv_box.add(muted("Follow someone first (under People)."))
+    def _filter_chats(self, kind):
+        self.chat_filter = kind
+        self.go("messages")
 
-    def open_conversation(self, identity: str, name: str):
-        self.msg_view = "conversation"
-        self.msg_peer, self.msg_name = identity, name
-        self.msg_list = col()
-        self.msg_in = theme.text_area(2, placeholder="Message")
-        self.msg_delivery = col()
-        banner = col()
-        self._compose_state(identity, self.msg_in, banner, self._conversation_loaded)
-        back = row(button("← Messages", lambda w: self.go("messages"), "quiet"), margin_bottom=6)
-        self.show(col(self.header(), self.nav("messages"), back,
-                      card(h2(name or short_id(identity)), self.msg_delivery, self.msg_list, banner,
-                           self.msg_in, row(spacer(), button("Refresh", self.on_message_refresh, "quiet"),
-                                            button("Send", self.on_send_message, "primary"), margin_top=M))),
-                  "messages")
-        asyncio.ensure_future(self._conversation_loaded())
-
-    # (shared by conversations and groups: reply, react, edit, delete; design C.V)
-
-    def _compose_state(self, conv: str, entry, banner, reload):
-        self.msg_ctx = {"conv": conv, "entry": entry, "banner": banner, "reload": reload, "reply": None,
-                        "edit": None}
-
-    def _set_compose(self, reply=None, edit=None):
-        ctx = self.msg_ctx
-        ctx["reply"], ctx["edit"] = reply, edit
-        ctx["banner"].clear()
-        if reply or edit:
-            what = (f"Replying to {reply.get('who')}: {reply['text'][:60]}" if reply else "Editing your message")
-            ctx["banner"].add(row(muted(what, flex=1), button("Cancel", lambda w: self._set_compose(), "quiet"),
-                                  align_items="center"))
-        if edit:
-            ctx["entry"].value = edit["text"]
-        elif not reply:
-            ctx["entry"].value = ""
-
-    async def _send_composed(self, method: str):
-        """Send the entry: a new message, a reply, or an edit of ours."""
-        ctx = self.msg_ctx
-        text = ctx["entry"].value
-        if ctx["edit"]:
-            out = await self.run("Saving", "edit_message", self.pid, ctx["conv"], ctx["edit"]["ref"], text)
-        else:
-            out = await self.run("Sending", method, self.pid, ctx["conv"], text,
-                                 ctx["reply"]["ref"] if ctx["reply"] else None)
-        if out is not FAILED:
-            self._set_compose()
-            self.publish_soon(reset=True)
-            await ctx["reload"]()
-
-    def message_widget(self, m: dict, who: str):
-        conv = self.msg_ctx["conv"]
-        body = col(flex=1)
-        if m.get("reply"):
-            r = m["reply"]
-            body.add(muted(f"↪ {r['name'] or 'someone'}: {r['text'][:80]}"))
-        if m["deleted"]:
-            body.add(muted("Message deleted"))
-        else:
-            body.add(Text(m["text"]))
-        mine = {k for k, r in m["reactions"].items() if r["mine"]}
-        if m["reactions"]:
-            body.add(row(*[button(f"{k} {r['n']}" + (" ✓" if r["mine"] else ""), lambda w, k=k: asyncio.ensure_future(
-                self._msg_react(conv, m["ref"], k, k not in mine)), "quiet") for k, r in m["reactions"].items()]))
-        body.add(muted(who + when(m["at"]) + (" · edited" if m.get("edited") and not m["deleted"] else "")
-                       + m.get("how", "")))
-        acts = row()
-        if not m["deleted"] and m.get("ref"):
-            reload = self.msg_ctx["reload"]
-            acts.add(button("Reply", lambda w: self._set_compose(reply={**m, "who": who.rstrip(" ·") or "them"}),
-                            "quiet"),
-                     button("React", lambda w: self._pick_reaction(acts, lambda k: self._msg_react(
-                         conv, m["ref"], k, True), reload), "quiet"))
-            if m["mine"]:
-                acts.add(button("Edit", lambda w: self._set_compose(edit=m), "quiet"),
-                         button("Delete", lambda w: self._msg_delete_prompt(acts, m), "quiet"))
-        body.add(acts)
-        line = col(body, margin_bottom=8)
-        theme.add_class(line, "c-msg-mine" if m["mine"] else "c-msg")
-        return line
-
-    async def _msg_react(self, conv, ref, key, on):
-        if await self.run("Saving", "react_message", self.pid, conv, ref, key, on) is not FAILED:
-            self.publish_soon(reset=True)
-            await self.msg_ctx["reload"]()
-
-    def _msg_delete_prompt(self, acts, m):
-        async def really(w):
-            if await self.run("Deleting", "delete_message", self.pid, self.msg_ctx["conv"], m["ref"]) is not FAILED:
-                self.publish_soon(reset=True)
-                await self.msg_ctx["reload"]()
-
-        acts.clear()
-        acts.add(muted("Delete for everyone? Their apps remove it, but a copy can't be taken back.", flex=1),
-                 button("Delete", really, "danger"),
-                 button("Cancel", lambda w: asyncio.ensure_future(self.msg_ctx["reload"]()), "quiet"))
-
-    async def _conversation_loaded(self):
-        ms = await self.run("Loading", "conversation", self.pid, self.msg_peer)
-        dv = await self.run("Loading", "delivery", self.pid, self.msg_peer)
-        self.msg_delivery.clear()
-        if dv is not FAILED and dv["inbox"]:
-            sw = theme.switch("Only by their inbox (never published)", value=dv["mode"] == "required")
-            sw.on_change = self.on_delivery
-            self.msg_delivery.add(sw, muted("They have an inbox: messages go there and aren't published. "
-                                            "If it's unreachable, they wait and are tried again, then "
-                                            "published after 10 minutes unless this is on.",
-                                            margin_bottom=8))
-        self.msg_list.clear()
-        for m in [] if ms is FAILED else ms:
-            if "notice" in m:
-                self.msg_list.add(muted(f"{m['notice']} · {when(m['at'])}", margin_bottom=6))
-                continue
-            via = m.get("via", "")
-            how = " · by inbox" if via == "inbox" else (
-                " · published (their inbox was unreachable)" if "unreachable" in via else
-                " · waiting for their inbox" if via.startswith("waiting") else "")
-            self.msg_list.add(self.message_widget({**m, "how": how}, "You · " if m["mine"] else ""))
-        if ms is not FAILED and not ms:
-            self.msg_list.add(muted("No messages yet.", margin_bottom=8))
-        if ms is not FAILED:
-            await self.run("Saving", "mark_read", self.pid, self.msg_peer)
-
-    async def on_send_message(self, widget):
-        await self._send_composed("send_message")
-
-    async def on_delivery(self, widget):
-        await self.run("Saving", "set_delivery", self.pid, self.msg_peer, "required" if widget.value else "live")
-
-    # --- Groups ---
-
-    async def _groups_loaded(self):
-        gs = await self.run("Loading", "groups", self.pid)
-        box = self.groups_box
+    async def _chats_loaded(self):
+        kind = getattr(self, "chat_filter", None)
+        chats = await self.run("Loading", "chats", self.pid, kind)
+        box = self.chats_box
         box.clear()
-        if gs is FAILED:
+        for c in [] if chats is FAILED else chats:
+            name = c["name"] or {"person": short_id(c["id"]), "group": "Unnamed group",
+                                 "room": "A room (reading…)"}[c["kind"]]
+            if c["kind"] == "room":
+                badge = (f" · {c['to_me']} for you" if c["to_me"] else "") + (" ●" if c["new"] else "")
+            else:
+                badge = f" · {c['new']} new" if c["new"] else ""
+            if c.get("request"):
+                badge += " · request"
+            box.add(row(Text(LOCK if c["private"] else GLOBE, margin_right=8),
+                        col(Text(name + badge, style=Pack(font_weight="bold")), muted(c["last"][:80]), flex=1),
+                        muted(_at(c["at"]) if c["at"] else "", margin_right=8),
+                        button("Open", lambda w, c=c: self.open_chat(c["kind"], c["id"], c["name"]), "quiet"),
+                        margin_bottom=M, align_items="center"))
+        if chats is not FAILED and not chats:
+            box.add(muted("Nothing here yet.", margin_bottom=8))
+        self.chats_setting.clear()
+        if kind is None:
+            prefs = await self.run("Loading", "preferences", self.pid)
+            if prefs is not FAILED:
+                choices = ["All rooms", "Only rooms with replies to me"]
+                pick = theme.selection(choices)
+                pick.value = choices[prefs.get("rooms_in_list") == "to_me"]
+
+                async def changed(w):
+                    mode = "to_me" if str(w.value) == choices[1] else "all"
+                    if mode != prefs.get("rooms_in_list") and await self.run(
+                            "Saving", "set_rooms_in_list", self.pid, mode) is not FAILED:
+                        prefs["rooms_in_list"] = mode
+                        self.publish_soon(reset=True)
+                        await self._chats_loaded()
+
+                pick.on_change = lambda w: asyncio.ensure_future(changed(w))
+                self.chats_setting.add(row(muted("In this list:", margin_right=M), pick, margin_top=10,
+                                           align_items="center"))
+
+    # --- starting a chat ---
+
+    def _back(self, label="← Chat", to=None):
+        return row(button(label, to or (lambda w: self.go("messages")), "quiet"), margin_bottom=6)
+
+    async def open_new_chat(self):
+        self.msg_view = "new"
+        fs = await self.run("Loading", "following", self.pid)
+        gs = await self.run("Loading", "groups", self.pid)
+        rs = await self.run("Loading", "rooms", self.pid)
+        if FAILED in (fs, gs, rs):
             return
-        for g in gs["groups"]:
-            last = f"{g['last'][:80]} · " if g["last"] else ""
-            box.add(row(avatar(g["name"] or "#"), col(
-                Text((g["name"] or "Unnamed group") + (f" · {g['unread']} new" if g.get("unread") else ""),
-                     style=Pack(font_weight="bold")),
-                muted(f"{last}{g['members']} people · {when(g['at'])}"), flex=1),
-                button("Open", lambda w, i=g["id"]: self.open_group(i), "quiet"),
-                margin_bottom=M, align_items="center"))
-        if not gs["groups"]:
-            box.add(muted("No groups yet. When someone adds you to one, it shows up here.", margin_bottom=8))
+        people = col()
+        for f in fs:
+            people.add(row(avatar(f["name"] or "?"), Text(f["name"] or short_id(f["identity"]), flex=1),
+                           button("Message", lambda w, f=f: self.open_chat("person", f["identity"], f["name"]),
+                                  "quiet"), margin_bottom=M, align_items="center"))
+        if not fs:
+            people.add(muted("Follow someone first (under People)."))
+        start = row()
         if gs["can_create"]:
-            box.add(button("New group", lambda w: asyncio.ensure_future(self.open_new_group(gs["kind"])),
-                           margin_top=M))
+            start.add(button(f"{LOCK} New group", lambda w: asyncio.ensure_future(self.open_new_group(gs["kind"])),
+                             margin_right=M))
+        if rs["can_create"]:
+            start.add(button(f"{GLOBE} New room", lambda w: self.open_new_room()))
+        self.rooms_listed = col()
+        self.join_in = toga.TextInput(placeholder="https://…#c1o…", style=Pack(flex=1))
+        self.show(col(self.header(), self.nav("messages"), self._back(),
+                      card(h2("Message someone"), people),
+                      card(h2("Start"), start),
+                      card(h2("Rooms"), self.rooms_listed,
+                           row(self.join_in, button("Join", self.on_join_room, margin_left=M), margin_top=M,
+                               align_items="center"))),
+                  "messages")
+        if rs["can_create"]:
+            await self._listed_loaded()
+
+    async def _listed_loaded(self):
+        rooms = await self.run("Loading the rooms", "listed_rooms", self.pid)
+        box = self.rooms_listed
+        box.clear()
+        for x in [] if rooms is FAILED else rooms:
+            act = (button("Open", lambda w, x=x: self.open_chat("room", x["id"], x["name"]), "quiet") if x["joined"]
+                   else button("Join", lambda w, x=x: asyncio.ensure_future(self._join(x["code"])), "primary"))
+            box.add(row(Text(GLOBE, margin_right=8), col(Text(x["name"], style=Pack(font_weight="bold")),
+                                                         muted(x["about"][:80]), flex=1), act,
+                        margin_bottom=M, align_items="center"))
+        if rooms is not FAILED and not rooms:
+            box.add(muted("No rooms listed here yet."))
+
+    async def on_join_room(self, widget):
+        await self._join(self.join_in.value)
+
+    async def _join(self, code: str):
+        out = await self.run("Joining", "join_room", self.pid, code)
+        if out is not FAILED:
+            self.publish_soon(reset=True)
+            await self.run("Reading the room", "sync", self.pid)
+            self.open_chat("room", out["id"], "")
+
+    def open_new_room(self):
+        self.msg_view = "new"
+        self.new_room_name = toga.TextInput()
+        self.new_room_about = toga.TextInput()
+        self.new_room_listed = theme.switch("List it on this server", value=True)
+        self.show(col(self.header(), self.nav("messages"), self._back(),
+                      card(h2(f"New room {GLOBE}"), field("Name", self.new_room_name),
+                           field("About", self.new_room_about), self.new_room_listed,
+                           button("Make the room", self.on_create_room, "primary", margin_top=M))),
+                  "messages")
+
+    async def on_create_room(self, widget):
+        out = await self.run("Making the room", "create_room", self.pid, self.new_room_name.value,
+                             self.new_room_about.value, bool(self.new_room_listed.value))
+        if out is not FAILED:
+            self.publish_soon(reset=True)
+            self.open_chat("room", out["id"], self.new_room_name.value)
 
     async def open_new_group(self, kind: str = "static"):
         self.msg_view = "new"
@@ -1410,12 +1372,9 @@ class CoulombApp(toga.App):
             return
         self.new_group_name = toga.TextInput(placeholder="e.g. Book club")
         self.new_group_who = [(f["identity"], theme.switch(f["name"] or short_id(f["identity"]))) for f in fs]
-        back = row(button("← Messages", lambda w: self.go("messages"), "quiet"), margin_bottom=6)
         people = col(*(sw for _, sw in self.new_group_who)) if fs else muted("Follow someone first (under People).")
-        self.show(col(self.header(), self.nav("messages"), back,
-                      card(h2("New group"),
-                           muted("End-to-end encrypted to every device of everyone in it. People's new devices "
-                                 "join by themselves.", margin_bottom=4),
+        self.show(col(self.header(), self.nav("messages"), self._back(),
+                      card(h2(f"New group {LOCK}"),
                            hint("It works through your sites alone. Changes made at the same moment by two people "
                                 "can conflict (the later one wins); a sequencer under Devices → Live services "
                                 "removes that, and makes larger groups cheaper.") if kind == "static" else None,
@@ -1429,56 +1388,269 @@ class CoulombApp(toga.App):
         out = await self.run("Creating the group", "create_group", self.pid, self.new_group_name.value, who)
         if out is not FAILED:
             self.publish_soon(reset=True)
-            self.open_group(out["id"])
+            self.open_chat("group", out["id"], self.new_group_name.value)
+
+    # --- one screen for a conversation, a group or a room ---
+
+    def open_conversation(self, identity: str, name: str):
+        self.open_chat("person", identity, name)
 
     def open_group(self, gid: str):
-        self.msg_view = "group"
-        self.grp_id = gid
-        self.grp_title = col()
-        self.grp_list = col()
-        self.grp_in = theme.text_area(2, placeholder="Message the group")
-        self.grp_members = col()
+        self.open_chat("group", gid, "")
+
+    def open_room(self, rid: str):
+        self.open_chat("room", rid, "")
+
+    def open_chat(self, kind: str, cid: str, name: str = ""):
+        self.msg_view = "chat"
+        self.chat = {"kind": kind, "id": cid, "name": name, "mod": False, "mods": set()}
+        self.chat_title = col(flex=1)
+        self.chat_title.add(h2(name or ""))
+        self.msg_list = col()
+        self.msg_in = theme.text_area(2, placeholder={"person": "Message (end-to-end encrypted)",
+                                                      "group": "Message the group",
+                                                      "room": "Say something (anyone can read it)"}[kind])
         banner = col()
-        self._compose_state(gid, self.grp_in, banner, self._group_loaded)
-        back = row(button("← Messages", lambda w: self.go("messages"), "quiet"), margin_bottom=6)
-        self.show(col(self.header(), self.nav("messages"), back,
-                      card(self.grp_title, self.grp_list, banner, self.grp_in,
-                           row(spacer(), button("Refresh", self.on_group_refresh, "quiet"),
-                               button("Send", self.on_send_group, "primary"), margin_top=M)),
-                      card(h2("Members"), self.grp_members)),
+        self._compose_state(cid, self.msg_in, banner, self._chat_loaded)
+        head = row(button("←", lambda w: self.go("messages"), "quiet"), self.chat_title,
+                   button("ⓘ", lambda w: asyncio.ensure_future(self.open_info()), "quiet"),
+                   margin_bottom=6, align_items="center")
+        self.show(col(self.header(), self.nav("messages"),
+                      card(head, self.msg_list, banner, self.msg_in,
+                           row(spacer(), button("Refresh", self.on_chat_refresh, "quiet"),
+                               button("Send", self.on_send_message, "primary"), margin_top=M))),
                   "messages")
-        asyncio.ensure_future(self._group_loaded())
+        asyncio.ensure_future(self._chat_loaded())
 
-    async def _group_loaded(self):
-        g = await self.run("Loading", "group", self.pid, self.grp_id)
-        if g is FAILED:
-            return self.go("messages")
-        self.grp_title.clear()
-        self.grp_title.add(h2(g["name"] or "Unnamed group"),
-                           muted(", ".join("You" if m["me"] else (m["name"] or short_id(m["identity"]))
-                                           for m in g["members"]), margin_bottom=8))
-        self.grp_list.clear()
-        for m in g["messages"]:
-            if "notice" in m:
-                self.grp_list.add(muted(f"{m['notice']} · {when(m['at'])}", margin_bottom=6))
-                continue
-            who = "You" if m["mine"] else (m["name"] or short_id(m["from"]))
-            self.grp_list.add(self.message_widget(m, f"{who} · "))
-        if not any("notice" not in m for m in g["messages"]):
-            self.grp_list.add(muted("No messages yet.", margin_bottom=8))
-        await self.run("Saving", "mark_read", self.pid, self.grp_id)
-        await self._group_members(g)
+    def _title(self, name: str, private: bool, sub: str):
+        self.chat["name"] = name
+        self.chat_title.clear()
+        self.chat_title.add(h2(f"{name} {LOCK if private else GLOBE}"), muted(sub))
 
-    async def _group_members(self, g: dict):
-        box = self.grp_members
+    async def _chat_loaded(self):
+        kind, cid = self.chat["kind"], self.chat["id"]
+        if kind == "person":
+            ms = await self.run("Loading", "conversation", self.pid, cid)
+            if ms is FAILED:
+                return
+            self._title(self.chat["name"] or short_id(cid), True, "end-to-end encrypted")
+            for m in ms:
+                via = m.get("via", "")
+                m["how"] = " · by inbox" if via == "inbox" else (
+                    " · published (their inbox was unreachable)" if "unreachable" in via else
+                    " · waiting for their inbox" if via.startswith("waiting") else "")
+                m["from"] = "me" if m.get("mine") else cid
+            self._thread(ms, names=False)
+            if ms:
+                await self.run("Saving", "mark_read", self.pid, cid)
+        elif kind == "group":
+            g = await self.run("Loading", "group", self.pid, cid)
+            if g is FAILED:
+                return self.go("messages")
+            self._title(g["name"] or "Unnamed group", True, f"{len(g['members'])} in the group · " + ", ".join(
+                "You" if m["me"] else (m["name"] or short_id(m["identity"])) for m in g["members"]))
+            self._thread(g["messages"], names=True)
+            await self.run("Saving", "mark_read", self.pid, cid)
+        else:
+            r = await self.run("Loading", "room", self.pid, cid)
+            if r is FAILED:
+                return self.go("messages")
+            if not r["ready"]:
+                self._title(self.chat["name"] or "A room", False, "reading…")
+                self.msg_list.clear()
+                return
+            self.chat.update(mod=r["mod"], mine=r["mine"], owner=r["owner"],
+                             mods={x["identity"] for x in r["mods"]} | {r["owner"]})
+            self._title(r["name"], False, r["about"] or "anyone can read it")
+            for m in r["messages"]:
+                m.update(ref=m["id"], deleted=False)
+            self._thread(r["messages"], names=True)
+            await self.run("Saving", "mark_room_read", self.pid, cid)
+
+    def _thread(self, msgs: list[dict], names: bool):
+        """Day separators; in groups and rooms, a sender's name once per run of their messages."""
+        box = self.msg_list
         box.clear()
+        day, prev = None, None
+        for m in msgs:
+            d = time.strftime("%Y-%m-%d", time.localtime((m.get("at") or 0) / 1000))
+            if d != day:
+                day, prev = d, None
+                box.add(row(spacer(), muted(_day(m.get("at") or 0)), spacer(), margin_top=6, margin_bottom=4))
+            if "notice" in m:
+                box.add(muted(f"{m['notice']} · {when(m['at'])}", margin_bottom=6))
+                prev = None
+                continue
+            who = "You" if m["mine"] else (m.get("name") or short_id(m.get("from") or "") or "")
+            run = prev is not None and prev.get("from") == m.get("from") and \
+                (m.get("at") or 0) - (prev.get("at") or 0) < RUN_MS
+            if names and not m["mine"] and not run:
+                box.add(muted(who, margin_top=4))
+            box.add(self.message_widget(m, who))
+            prev = m
+        if not any("notice" not in m for m in msgs):
+            box.add(muted("No messages yet.", margin_bottom=8))
+
+    async def on_chat_refresh(self, widget):
+        if await self.run("Fetching", "sync", self.pid) is not FAILED:
+            self.publish_soon()
+        await self._chat_loaded()
+
+    # (reply, react, edit, delete -- and, in rooms, moderators' hide and ban; design C.V, C.O)
+
+    def _compose_state(self, conv: str, entry, banner, reload):
+        self.msg_ctx = {"conv": conv, "entry": entry, "banner": banner, "reload": reload, "reply": None,
+                        "edit": None}
+
+    def _set_compose(self, reply=None, edit=None):
+        ctx = self.msg_ctx
+        ctx["reply"], ctx["edit"] = reply, edit
+        ctx["banner"].clear()
+        if reply or edit:
+            what = (f"Replying to {reply.get('who')}: {reply['text'][:60]}" if reply else "Editing your message")
+            ctx["banner"].add(row(muted(what, flex=1), button("✕", lambda w: self._set_compose(), "quiet"),
+                                  align_items="center"))
+        if edit:
+            ctx["entry"].value = edit["text"]
+        elif not reply:
+            ctx["entry"].value = ""
+
+    async def _op(self, doing: str, op: str, *args):
+        """A message operation for the open chat: "send", "react", "edit", "delete"."""
+        kind, cid = self.chat["kind"], self.chat["id"]
+        if kind == "room":
+            method, args = {"send": ("say", (cid, *args)), "react": ("room_react", (cid, *args)),
+                            "edit": ("room_edit", args), "delete": ("room_delete", args)}[op]
+        else:
+            method = {"send": "send_message" if kind == "person" else "send_group", "react": "react_message",
+                      "edit": "edit_message", "delete": "delete_message"}[op]
+            args = (cid, *args)
+        out = await self.run(doing, method, self.pid, *args)
+        if out is not FAILED:
+            self.publish_soon(reset=True)
+            await self.msg_ctx["reload"]()
+        return out
+
+    async def on_send_message(self, widget):
+        ctx = self.msg_ctx
+        text = ctx["entry"].value
+        if ctx["edit"]:
+            out = await self._op("Saving", "edit", ctx["edit"]["ref"], text)
+        else:
+            out = await self._op("Sending", "send", text, ctx["reply"]["ref"] if ctx["reply"] else None)
+        if out is not FAILED:
+            self._set_compose()
+
+    async def _msg_react(self, ref, key, on):
+        await self._op("Saving", "react", ref, key, on)
+
+    def message_widget(self, m: dict, who: str):
+        body = col(flex=1)
+        if m.get("reply"):
+            r = m["reply"]
+            body.add(muted(f"↪ {r['name'] or 'someone'}: {r['text'][:80]}"))
+        if m["deleted"]:
+            body.add(muted("Message deleted"))
+        else:
+            body.add(Text(m["text"]))
+        mine = {k for k, r in m["reactions"].items() if r["mine"]}
+        if m["reactions"]:
+            body.add(row(*[button(f"{k} {r['n']}" + (" ✓" if r["mine"] else ""), lambda w, k=k: asyncio.ensure_future(
+                self._msg_react(m["ref"], k, k not in mine)), "quiet") for k, r in m["reactions"].items()]))
+        acts = row()
+        meta = row(muted(time.strftime("%H:%M", time.localtime((m.get("at") or 0) / 1000))
+                         + (" · edited" if m.get("edited") and not m["deleted"] else "")
+                         + (" · hidden by a moderator" if m.get("hidden") else "") + m.get("how", ""), flex=1),
+                   align_items="center")
+        if not m["deleted"] and m.get("ref"):
+            meta.add(button("…", lambda w: self._msg_menu(acts, m, who), "quiet"))
+        body.add(meta, acts)
+        line = col(body, margin_bottom=8)
+        theme.add_class(line, "c-msg-mine" if m["mine"] else "c-msg")
+        return line
+
+    def _msg_menu(self, acts, m: dict, who: str):
+        """A message's actions, under it (pressing "…" again closes them)."""
+        if acts.children:
+            acts.clear()
+            return
+        reload = self.msg_ctx["reload"]
+        acts.add(button("Reply", lambda w: (acts.clear(), self._set_compose(reply={**m, "who": who or "them"})),
+                        "quiet"),
+                 button("React", lambda w: self._pick_reaction(acts, lambda k: self._msg_react(m["ref"], k, True),
+                                                               reload), "quiet"))
+        if m["mine"]:
+            acts.add(button("Edit", lambda w: (acts.clear(), self._set_compose(edit=m)), "quiet"),
+                     button("Delete", lambda w: self._msg_delete_prompt(acts, m), "quiet"))
+        c = self.chat
+        if c["kind"] == "room" and c.get("mod"):
+            acts.add(button("Unhide" if m.get("hidden") else "Hide", lambda w: asyncio.ensure_future(self._room_mod(
+                "Saving", "room_hide", m["ref"], not m.get("hidden"))), "quiet"))
+            if not m["mine"] and m["from"] != c.get("owner") and (c.get("mine") or m["from"] not in c["mods"]):
+                acts.add(button(f"Ban {who}", lambda w: asyncio.ensure_future(self._room_mod(
+                    "Banning", "room_ban", m["from"], True)), "quiet"))
+
+    async def _room_mod(self, doing: str, op: str, what: str, on: bool):
+        if await self.run(doing, op, self.pid, self.chat["id"], what, on) is not FAILED:
+            self.publish_soon(reset=True)
+            if self.msg_view == "chat":
+                await self._chat_loaded()
+            else:
+                await self.open_info()
+
+    def _msg_delete_prompt(self, acts, m):
+        async def really(w):
+            await self._op("Deleting", "delete", m["ref"])
+
+        acts.clear()
+        acts.add(muted("Delete for everyone? Their apps remove it, but a copy can't be taken back.", flex=1),
+                 button("Delete", really, "danger"),
+                 button("Cancel", lambda w: acts.clear(), "quiet"))
+
+    # --- about a chat: who's in it, its address, moderation, leaving ---
+
+    async def open_info(self):
+        self.msg_view = "info"
+        kind, cid = self.chat["kind"], self.chat["id"]
+        self.info_box = col()
+        self.show(col(self.header(), self.nav("messages"),
+                      self._back("← Back", lambda w: self.open_chat(kind, cid, self.chat["name"])),
+                      card(self.info_box)), "messages")
+        box = self.info_box
+        if kind == "person":
+            dv = await self.run("Loading", "delivery", self.pid, cid)
+            box.add(h2(f"{self.chat['name'] or short_id(cid)} {LOCK}"), Text(cid, "c-mono", margin_bottom=8))
+            if dv is not FAILED and dv["inbox"]:
+                sw = theme.switch("Only by their inbox (never published)", value=dv["mode"] == "required")
+                sw.on_change = self.on_delivery
+                box.add(sw, muted("They have an inbox: messages go there and aren't published. If it's "
+                                  "unreachable, they wait and are tried again, then published after 10 minutes "
+                                  "unless this is on."))
+        elif kind == "group":
+            g = await self.run("Loading", "group", self.pid, cid)
+            if g is not FAILED:
+                await self._group_info(g)
+        else:
+            r = await self.run("Loading", "room", self.pid, cid)
+            if r is not FAILED:
+                self._room_info(r)
+
+    async def on_delivery(self, widget):
+        await self.run("Saving", "set_delivery", self.pid, self.chat["id"], "required" if widget.value else "live")
+
+    async def _group_info(self, g: dict):
+        box = self.info_box
+        box.add(h2(f"{g['name'] or 'Unnamed group'} {LOCK}"), muted(f"{len(g['members'])} in the group",
+                                                                   margin_bottom=6))
+        self.grp_members = col()
         for m in g["members"]:
             line = row(avatar(m["name"] or "?"), Text("You" if m["me"] else (m["name"] or short_id(m["identity"])),
                                                       flex=1), margin_bottom=M, align_items="center")
             if not m["me"]:
                 line.add(button("Remove", lambda w, i=m["identity"]: asyncio.ensure_future(
                     self._group_change("Removing", "group_remove", i)), "quiet"))
-            box.add(line)
+            self.grp_members.add(line)
+        box.add(self.grp_members)
         fs = await self.run("Loading", "following", self.pid)
         inside = {m["identity"] for m in g["members"]}
         others = [f for f in ([] if fs is FAILED else fs) if f["identity"] not in inside]
@@ -1492,37 +1664,58 @@ class CoulombApp(toga.App):
             box.add(muted(f"Group code: {g['code']}. Everyone in the group sees the same code; if someone's "
                           "differs, the group's sequencer may be showing you different versions of it.",
                           margin_top=10, margin_bottom=M))
-        leave = row(button("Leave group…", lambda w: self._leave_prompt(leave), "danger"))
+        leave = row(button("Leave group…", lambda w: self._leave_prompt(leave, "group"), "danger"), margin_top=M)
         box.add(leave)
 
-    def _leave_prompt(self, line):
+    def _room_info(self, r: dict):
+        box = self.info_box
+        box.add(h2(f"{r['name'] or 'A room'} {GLOBE}"))
+        if r["about"]:
+            box.add(Text(r["about"], margin_bottom=6))
+        box.add(muted("Its address"), Text(r["code"], "c-mono", margin_bottom=8))
+        if r["mod"]:
+            box.add(h2("Moderators"))
+            for x in r["mods"]:
+                line = row(Text(x["name"] or short_id(x["identity"]), flex=1), align_items="center",
+                           margin_bottom=M)
+                if r["mine"]:
+                    line.add(button("Remove", lambda w, i=x["identity"]: asyncio.ensure_future(self._room_mod(
+                        "Saving", "room_mod", i, False)), "quiet"))
+                box.add(line)
+            if not r["mods"]:
+                box.add(muted("Just the owner."))
+            if r["mine"] and r["people"]:
+                names = [x["name"] or short_id(x["identity"]) for x in r["people"]]
+                pick = theme.selection(names)
+                box.add(row(pick, button("Make moderator", lambda w: asyncio.ensure_future(self._room_mod(
+                    "Saving", "room_mod", r["people"][names.index(str(pick.value))]["identity"], True)),
+                    margin_left=M), margin_top=M, align_items="center"))
+            box.add(h2("Banned"))
+            for x in r["banned"]:
+                box.add(row(Text(x["name"] or short_id(x["identity"]), flex=1),
+                            button("Unban", lambda w, i=x["identity"]: asyncio.ensure_future(self._room_mod(
+                                "Saving", "room_ban", i, False)), "quiet"), align_items="center", margin_bottom=M))
+            if not r["banned"]:
+                box.add(muted("No one."))
+        leave = row(button("Leave room…", lambda w: self._leave_prompt(leave, "room"), "danger"), margin_top=10)
+        box.add(leave)
+
+    def _leave_prompt(self, line, kind: str):
         async def really(w):
-            if await self.run("Leaving", "leave_group", self.pid, self.grp_id) is not FAILED:
-                self.set_status("You left the group. Your devices no longer read it.", "ok")
+            if await self.run("Leaving", "leave_group" if kind == "group" else "leave_room", self.pid,
+                              self.chat["id"]) is not FAILED:
+                self.set_status(f"You left the {kind}.", "ok")
                 self.go("messages")
         line.clear()
-        line.add(button("Leave it", really, "danger"),
-                 button("Cancel", lambda w: asyncio.ensure_future(self._group_loaded()), "quiet"))
-        self.set_status("Leaving takes all your devices out of the group; someone still in it has to add you "
-                        "to come back.")
+        line.add(button("Leave it", really, "danger"), button("Cancel", lambda w: asyncio.ensure_future(self.open_info()), "quiet"))
+        if kind == "group":
+            self.set_status("Leaving takes all your devices out of the group; someone still in it has to add you "
+                            "to come back.")
 
     async def _group_change(self, doing: str, op: str, identity: str):
-        if await self.run(doing, op, self.pid, self.grp_id, identity) is not FAILED:
+        if await self.run(doing, op, self.pid, self.chat["id"], identity) is not FAILED:
             self.publish_soon(reset=True)
-            await self._group_loaded()
-
-    async def on_send_group(self, widget):
-        await self._send_composed("send_group")
-
-    async def on_group_refresh(self, widget):
-        if await self.run("Fetching", "sync", self.pid) is not FAILED:
-            self.publish_soon()
-        await self._group_loaded()
-
-    async def on_message_refresh(self, widget):
-        if await self.run("Fetching", "sync", self.pid) is not FAILED:
-            self.publish_soon()
-        await self._conversation_loaded()
+            await self.open_info()
 
     # --- Devices ------------------------------------------------------------------------
 

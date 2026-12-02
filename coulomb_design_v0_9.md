@@ -2230,8 +2230,29 @@ everyone in the room's log is read for what links to the room. Order is the log'
 message it doesn't list (by creation time). The log is only an index: anyone who knows the
 participants can read a room from their sites alone.
 
-**Not yet:** moderation (the owner's list of hidden messages and banned identities, checked by
-readers), a directory of rooms per sequencer, and per-room unread counts.
+**Moderation is records too**, in the owner's and moderators' repositories, linked to the room,
+so readers verify it like the rest:
+
+| Record | Who counts | Effect |
+|---|---|---|
+| `chat.mod@1` `{location}`, link `chat-mod` → identity | the owner's only | a moderator (read in full, never "quiet") |
+| `chat.hide@1`, link `chat-hide` → a say | the owner's or a moderator's | not shown (moderators see it, marked) |
+| `chat.ban@1`, link `chat-ban` → identity | the owner's; a moderator's, of a non-moderator | their messages and reactions aren't shown, and their site isn't read |
+
+The owner can't be banned. Undoing is deleting the record. Moderation records are pointed at like
+messages, so readers know to read the moderator again. The sequencer doesn't enforce bans (it
+can't tell who the owner is); its per-room rate limit bounds what a banned person can still post
+there, and readers ignore it.
+
+**Room lists.** Creating a room points the sequencer at the room record itself, which tells it where
+the owner's site is (the first three sites given are kept, so a wrong one can't hide a room).
+`room_list` returns the rooms with such a pointer, most recently active first. The list is
+unverified: a client reads each room's record from its owner's site (`sync.lookup`, a verified
+point lookup that imports nothing) and shows only rooms whose record exists, names this
+sequencer, and isn't `listed: false`. Checked names are kept for an hour.
+
+**Not yet:** per-room unread counts, and wake-ups from a room's sequencer (`room_watch` exists;
+devices don't register yet).
 
 ---
 
