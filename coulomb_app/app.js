@@ -12,6 +12,10 @@
 // - GET /app/events (a long poll) says when chats or posts changed: an open
 //   chat or the list of chats updates itself, the menu's count everywhere,
 //   and the feed offers the new posts.
+// - On a chat page (and the list), these ask for pieces of the page only
+//   (X-Part: "<kind>/<id>|chat,aside,compose", "list|rows"); the server
+//   answers with just those (X-Fragment: 1), in the same wrappers, or with
+//   the whole page when the request landed elsewhere.
 "use strict";
 (() => {
   const H = {"X-Requested-With": "fetch"};
@@ -117,12 +121,33 @@
     return a && b && a.dataset.chat === b.dataset.chat;
   }
 
+  // What to ask for: pieces of this page (or nothing: the whole page).
+  function part(pieces) {
+    const chat = $(".chat-main");
+    if (chat && chat.dataset.chat) return `${chat.dataset.chat}|${pieces}`;
+    if (location.pathname === "/app/messages" && $(".chat-rows")) return "list|rows";
+    return null;
+  }
+
   // Put a fetched page in. how: "nav" (another page: to the top), "form"
   // (after a form: stay where you were), "live" (a change elsewhere: the open
   // chat or the list of chats, and the header), "compose" (reply/edit: the box).
   function swapIn(doc, how, opts = {}) {
     const newMain = $("main", doc), oldMain = $("main");
     if (!newMain || !oldMain || $("meta[http-equiv=refresh]", doc)) return false;
+    if (opts.fragment) {  // (pieces of this very page)
+      const flash = takeFlash(newMain);
+      if (!$(".chat-main")) return replace(".chat-rows", oldMain, newMain);
+      const composer = how === "compose" || !!opts.composer;
+      swapChat(oldMain, newMain, composer, how === "compose" ? !opts.edit : false);
+      const ta = $(".chat-compose textarea");
+      if (ta && composer) {
+        if (flash && flash.err && opts.sent) ta.value = opts.sent;
+        ta.focus();
+        ta.setSelectionRange(ta.value.length, ta.value.length);
+      }
+      return true;
+    }
     const newHeader = $("header.site", doc), oldHeader = $("header.site");
     if (newHeader && oldHeader) oldHeader.replaceWith(newHeader);
     document.title = doc.title;
@@ -155,14 +180,18 @@
     return true;
   }
 
-  async function fetchPage(url, init) {
+  async function fetchPage(url, init, pieces) {
     inflight++;
     try {
-      const res = await fetch(url, {...init, headers: H, credentials: "same-origin"});
+      const headers = pieces ? {...H, "X-Part": pieces} : H;
+      const res = await fetch(url, {...init, headers, credentials: "same-origin"});
       const type = res.headers.get("content-type") || "";
       if (!type.startsWith("text/html")) return {res, doc: null, text: await res.text()};
-      const doc = new DOMParser().parseFromString(await res.text(), "text/html");
-      return {res, doc};
+      const fragment = res.headers.get("X-Fragment") === "1";
+      const text = await res.text();
+      const doc = new DOMParser().parseFromString(fragment ? `<main>${text}</main>` : text, "text/html");
+      if (fragment && res.headers.has("X-Unread")) badge(Number(res.headers.get("X-Unread")));
+      return {res, doc, fragment};
     } finally {
       inflight--;
     }
@@ -171,13 +200,13 @@
   async function go(url, push, how = "nav", opts = {}) {
     let got;
     try {
-      got = await fetchPage(url.href);
+      got = await fetchPage(url.href, {}, how === "compose" ? part("compose") : null);
     } catch {
       location.href = url.href;
       return;
     }
-    const {res, doc} = got;
-    if (!res.ok || !doc || !ours(new URL(res.url)) || !swapIn(doc, how, {hash: url.hash, ...opts})) {
+    const {res, doc, fragment} = got;
+    if (!res.ok || !doc || !ours(new URL(res.url)) || !swapIn(doc, how, {hash: url.hash, fragment, ...opts})) {
       location.href = url.href;
       return;
     }
@@ -247,7 +276,8 @@
     closeMenus();
     form.classList.add("busy");
     try {
-      const {res, doc, text} = await fetchPage(url.href, {method: "POST", body});
+      const {res, doc, text, fragment} = await fetchPage(url.href, {method: "POST", body},
+                                                         part(composer ? "chat,aside,compose" : "chat,aside"));
       if (!doc) {
         if (res.status === 403) location.reload();  // (a stale form: the page is old)
         else toast(text || "Something went wrong.", true);
@@ -256,7 +286,7 @@
       }
       const at = new URL(res.url);
       const moved = at.pathname !== location.pathname;
-      if (!swapIn(doc, moved ? "nav" : "form", {composer, sent, hash: at.hash})) {
+      if (!swapIn(doc, moved && !fragment ? "nav" : "form", {composer, sent, hash: at.hash, fragment})) {
         location.href = res.url;
         return;
       }
@@ -329,8 +359,8 @@
     }
     stale = false;
     try {
-      const {res, doc} = await fetchPage(location.href);
-      if (res.ok && doc && !engaged()) swapIn(doc, "live");
+      const {res, doc, fragment} = await fetchPage(location.href, {}, part("chat,aside"));
+      if (res.ok && doc && !engaged()) swapIn(doc, "live", {fragment});
       else stale = true;
     } catch {
       stale = true;

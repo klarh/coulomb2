@@ -24,7 +24,7 @@ from microblog import render
 from microblog.schema import REACTION_MAX
 from microblog.text import esc
 
-from .webpage import Part, _body, _e, _short, _text, _who, button, csrf
+from .webpage import Fragment, Part, _body, _e, _short, _text, _who, button, csrf
 
 if TYPE_CHECKING:
     from .hosted import Account, Session
@@ -45,10 +45,12 @@ class Chat(Part):
 
     def page(self, parts, arg, acct, sess, query):
         def page(title, body):
+            if isinstance(body, Fragment):
+                return self.web._fragment(sess, body, {"X-Unread": str(acct.unread)})
             return self.web._page(sess, title, body, wide=True)
 
         if parts == ["messages"]:
-            return page("Chat", acct.run(self._list, acct, sess, query.get("f", "")))
+            return page("Chat", acct.run(self._list, acct, sess, query.get("f", ""), _wanted(query, "list")))
         if parts[0] == "messages" and arg:
             return page("Chat", acct.run(self._conversation, acct, sess, arg, query))
         if parts == ["new-chat"]:
@@ -171,11 +173,13 @@ class Chat(Part):
                         f"<span class=when>{_at(c['at']) if c['at'] else ''}</span></a>")
         return "".join(rows)
 
-    def _list(self, acct: Account, sess: Session, f: str) -> str:
+    def _list(self, acct: Account, sess: Session, f: str, want: set) -> str:
         self._receive(acct, 3)
         kind = KINDS.get(f)
         p = acct.p
         chats = p.chats(kind) if kind else self._count(acct)
+        if "rows" in want and chats:
+            return Fragment(f"<div class=chat-rows>{self._rows(chats, self.web.local_names())}</div>")
         tabs = "".join(f"<a href='/app/messages{'?f=' + k if k else ''}'{' class=on' if k == f else ''}>{label}</a>"
                        for k, label in (("", "All"), ("people", "People"), ("groups", "Groups"), ("rooms", "Rooms")))
         mode = p.preferences()["rooms_in_list"]
@@ -206,14 +210,29 @@ class Chat(Part):
 
     # --- one conversation screen --------------------------------------------------------------
 
-    def _split(self, acct: Account, sess: Session, current: str, main: str, kind: str = "") -> str:
+    def _split(self, acct: Account, query: dict, kind: str, current: str, head: str, thread, compose,
+               extra: str = "") -> str:
         """The conversation, with the list beside it on a wide screen (`kind`
-        and `current`: what's open, for the page's script)."""
-        chats = self._count(acct, but=current)
+        and `current`: what's open, for the page's script). `thread` and
+        `compose` are made only if wanted: a fragment (X-Part: "<kind>/<id>|
+        chat,aside,compose") has just the pieces asked for, in the same
+        wrappers, so the script swaps them in by the same selectors."""
+        want = _wanted(query, f"{kind}/{current}")
+
+        def rows():
+            return (f"<div class=chat-rows>{self._rows(self._count(acct, but=current), self.web.local_names(), current)}"
+                    "</div>")
+
+        def chat():
+            return f"{head}{extra}<div class=thread>{thread()}</div>"
+
+        if want:
+            return Fragment(f"<aside class=chat-aside>{rows() if 'aside' in want else ''}</aside>"
+                            f"<section class=chat-main>{chat() if 'chat' in want else ''}"
+                            f"{compose() if 'compose' in want else ''}</section>")
         return (f"<div class=chat-split><aside class=chat-aside><div class=chat-top><b>Chat</b>"
-                f"<a class=new-chat href=/app/new-chat>+ New</a></div>"
-                f"<div class=chat-rows>{self._rows(chats, self.web.local_names(), current)}</div></aside>"
-                f"<section class=chat-main data-chat='{_e(kind)}/{_e(current)}'>{main}</section></div>")
+                f"<a class=new-chat href=/app/new-chat>+ New</a></div>{rows()}</aside>"
+                f"<section class=chat-main data-chat='{_e(kind)}/{_e(current)}'>{chat()}{compose()}</section></div>")
 
     @staticmethod
     def _head(title: str, private: bool, sub: str, info: str) -> str:
@@ -335,11 +354,13 @@ class Chat(Part):
             return {"ref": m.get("ref"), "react": "messages/react", "delete": "messages/delete",
                     "fields": {"conv": who, "ref": m.get("ref")}}
 
-        main = (self._head(name, True, "end-to-end encrypted", "/app/info/person/" + urllib.parse.quote(who))
-                + follow + f"<div class=thread>{self._thread(msgs, acct, sess, here, how, False)}</div>"
-                + self._composer(sess, here, msgs, query, "send", {"identity": who}, "messages/edit",
-                                 lambda m: {"conv": who, "ref": m["ref"]}, "Message (end-to-end encrypted)"))
-        return self._split(acct, sess, who, main, "person")
+        return self._split(
+            acct, query, "person", who,
+            self._head(name, True, "end-to-end encrypted", "/app/info/person/" + urllib.parse.quote(who)),
+            lambda: self._thread(msgs, acct, sess, here, how, False),
+            lambda: self._composer(sess, here, msgs, query, "send", {"identity": who}, "messages/edit",
+                                   lambda m: {"conv": who, "ref": m["ref"]}, "Message (end-to-end encrypted)"),
+            follow)
 
     # --- groups -------------------------------------------------------------------------------
 
@@ -374,12 +395,13 @@ class Chat(Part):
                     "fields": {"conv": gid, "ref": m.get("ref")}}
 
         n = len(g["members"])
-        main = (self._head(g["name"] or "Unnamed group", True, f"{n} in the group · end-to-end encrypted",
-                           "/app/info/group/" + urllib.parse.quote(gid))
-                + f"<div class=thread>{self._thread(g['messages'], acct, sess, here, how, True)}</div>"
-                + self._composer(sess, here, g["messages"], query, "groups/send", {"group": gid}, "messages/edit",
-                                 lambda m: {"conv": gid, "ref": m["ref"]}, "Message the group"))
-        return self._split(acct, sess, gid, main, "group")
+        return self._split(
+            acct, query, "group", gid,
+            self._head(g["name"] or "Unnamed group", True, f"{n} in the group · end-to-end encrypted",
+                       "/app/info/group/" + urllib.parse.quote(gid)),
+            lambda: self._thread(g["messages"], acct, sess, here, how, True),
+            lambda: self._composer(sess, here, g["messages"], query, "groups/send", {"group": gid}, "messages/edit",
+                                   lambda m: {"conv": gid, "ref": m["ref"]}, "Message the group"))
 
     def _create(self, acct: Account, form: dict) -> dict:
         who = [v for k, v in form.items() if k.startswith("who-")]
@@ -404,8 +426,8 @@ class Chat(Part):
             return f"<p class=err>{_e(e)}</p>"
         here = "/app/rooms/" + urllib.parse.quote(rid)
         if not r["ready"]:
-            return self._split(acct, sess, rid, "<div class=thread><p class=muted>Reading the room…</p></div>"
-                               + button(sess, "rooms/leave", "Leave", here, room=rid), "room")
+            return self._split(acct, query, "room", rid, "", lambda: "<p class=muted>Reading the room…</p>",
+                               lambda: button(sess, "rooms/leave", "Leave", here, room=rid))
         acct.p.mark_room_read(rid)
         mods = {x["identity"] for x in r["mods"]} | {r["owner"]}
         for m in r["messages"]:
@@ -423,12 +445,13 @@ class Chat(Part):
             return {"ref": m["id"], "react": "rooms/react", "delete": "rooms/delete",
                     "fields": {"room": rid, "msg": m["id"]}, "more": f"<div class=mod-acts>{more}</div>" if more else ""}
 
-        main = (self._head(r["name"], False, _e(r["about"]) if r["about"] else "anyone can read it",
-                           "/app/info/room/" + urllib.parse.quote(rid))
-                + f"<div class=thread>{self._thread(r['messages'], acct, sess, here, how, True)}</div>"
-                + self._composer(sess, here, r["messages"], query, "rooms/say", {"room": rid}, "rooms/edit",
-                                 lambda m: {"room": rid, "msg": m["id"]}, "Say something (anyone can read it)"))
-        return self._split(acct, sess, rid, main, "room")
+        return self._split(
+            acct, query, "room", rid,
+            self._head(r["name"], False, _e(r["about"]) if r["about"] else "anyone can read it",
+                       "/app/info/room/" + urllib.parse.quote(rid)),
+            lambda: self._thread(r["messages"], acct, sess, here, how, True),
+            lambda: self._composer(sess, here, r["messages"], query, "rooms/say", {"room": rid}, "rooms/edit",
+                                   lambda m: {"room": rid, "msg": m["id"]}, "Say something (anyone can read it)"))
 
     @staticmethod
     def _go_room(out: dict) -> dict:
@@ -627,6 +650,13 @@ class Chat(Part):
         acct.p.react_message(form["conv"], form["ref"], key, on)
         if on:
             acct.recent = [key, *(k for k in acct.recent if k != key)][:12]
+
+
+def _wanted(query: dict, target: str) -> set[str]:
+    """The pieces an X-Part header asks of this page ("<target>|piece,..."):
+    none (the whole page) unless it names this page."""
+    got, _, pieces = (query.get("_part") or "").partition("|")
+    return {p for p in pieces.split(",") if p} if got == target else set()
 
 
 def _quietly(_out) -> None:

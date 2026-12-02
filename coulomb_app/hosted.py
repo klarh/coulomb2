@@ -334,6 +334,9 @@ class Web:
     def handle(self, method: str, path: str, body: bytes, headers: dict) -> tuple[int, dict, bytes]:
         path, _, qs = path.partition("?")
         query = {k: v[0] for k, v in urllib.parse.parse_qs(qs).items()}
+        query.pop("_part", None)
+        if headers.get("x-part"):  # (pieces of the page, for its script: see web_chat)
+            query["_part"] = headers["x-part"]
         if path in ("/", "/app"):
             return 303, {"Location": "/app/"}, b""
         if path in STATIC and method in ("GET", "HEAD"):
@@ -849,12 +852,16 @@ class Web:
                 f"<meta name=viewport content='width=device-width,initial-scale=1'><title>{_e(title)} · Coulomb"
                 f"</title><link rel=stylesheet href=/app/style.css><script src=/app/emoji.js defer></script><script src=/app/app.js defer></script></head><body>{header}<main{' class=wide' if wide else ''}>{flash}{body}</main>"
                 f"</body></html>")
-        return 200, {"Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store",
-                     "X-Frame-Options": "DENY", "X-Content-Type-Options": "nosniff",
-                     "Referrer-Policy": "same-origin",
-                     "Content-Security-Policy": "default-src 'none'; style-src 'self'; script-src 'self'; "
-                     "connect-src 'self'; img-src 'self' data:; "
-                     "form-action 'self'; frame-ancestors 'none'; base-uri 'none'"}, page.encode()
+        return 200, dict(HTML_HEADERS), page.encode()
+
+    def _fragment(self, sess: Session | None, body: str, extra: dict | None = None):
+        """Pieces of a page (X-Fragment: 1), with the flash if there's one."""
+        flash = ""
+        if sess is not None and sess.flash:
+            kind, msg = sess.flash
+            sess.flash = None
+            flash = f"<p class='flash {kind}'>{_e(msg)}</p>"
+        return 200, {**HTML_HEADERS, "X-Fragment": "1", "Vary": "X-Part", **(extra or {})}, (flash + body).encode()
 
 
 def default_dir(dev: str | None) -> str:
@@ -868,6 +875,11 @@ def _emoji_json() -> bytes:
     return json.dumps([[e, name, 1 if t else 0] for g in emoji.GROUPS for e, name, t in g["items"]],
                       ensure_ascii=False, separators=(",", ":")).encode()
 
+
+HTML_HEADERS = {"Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store",
+                "X-Frame-Options": "DENY", "X-Content-Type-Options": "nosniff", "Referrer-Policy": "same-origin",
+                "Content-Security-Policy": "default-src 'none'; style-src 'self'; script-src 'self'; "
+                "connect-src 'self'; img-src 'self' data:; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"}
 
 LIVE_CSS = (  # (app.js's: a toast for what happened, "New posts", a message on its way)
     ".toast{position:fixed;left:50%;bottom:1.2rem;transform:translate(-50%,1rem);opacity:0;pointer-events:none;"

@@ -661,3 +661,37 @@ def test_events_say_what_changed(server):
     assert "<script src=/app/app.js defer>" in alice.get("/app/")[1]
     _, page = alice.get("/app/messages/" + b_id)
     assert f"data-chat='person/{b_id}'" in page and "<div class=compose-wrap>" in page
+
+
+def test_fragments(server):
+    """X-Part: the pieces of a chat page its script asks for, or the whole page."""
+    alice, bob = Browser(server), Browser(server)
+    alice.post("/app/signup", name="alice", password="correct horse")
+    bob.post("/app/signup", name="bob", password="battery staple")
+    a_id, b_id = follow_by_name(bob, "alice"), follow_by_name(alice, "bob")
+    server.web.sync_all(wait=True)
+    bob.post("/app/send", identity=a_id, text="lunch?", back="/app/messages/" + a_id)
+    server.web.accounts["alice"].pool.submit(lambda: None).result()
+    here = "/app/messages/" + b_id
+
+    def get(b, path, part):
+        _, headers, body = server.web.handle("GET", path, b"", {"cookie": b.cookie, "x-part": part})
+        return headers, body.decode()
+
+    headers, body = get(alice, here, f"person/{b_id}|chat,aside")
+    assert headers.get("X-Fragment") == "1" and headers["X-Unread"] == "0"
+    assert "lunch?" in body and "class=chat-rows" in body and "header" not in body and "compose-wrap" not in body
+    ref = re.search(r"name=ref value='([^']+)'", body).group(1)
+    headers, body = get(alice, f"{here}?reply={urllib.parse.quote(ref)}", f"person/{b_id}|compose")
+    assert "Replying to bob: lunch?" in body and "class=thread" not in body
+    headers, body = get(alice, here, f"person/{a_id}|chat")  # (another page: the whole page)
+    assert "X-Fragment" not in headers and "<header class=site>" in body
+    headers, body = get(alice, "/app/messages", "list|rows")
+    assert headers.get("X-Fragment") == "1" and body.startswith("<div class=chat-rows>")
+    # a form's answer, through its redirect, keeps asking: the flash comes along
+    status, headers, _ = server.web.handle("POST", "/app/messages/react", urllib.parse.urlencode(
+        {"csrf": alice.csrf, "conv": b_id, "ref": ref, "key": "", "on": "1", "back": here}).encode(),
+        {"cookie": alice.cookie, "origin": BASE.rstrip("/"), "x-part": f"person/{b_id}|chat,aside"})
+    assert status == 303
+    _, body = get(alice, headers["Location"], f"person/{b_id}|chat,aside")
+    assert body.startswith("<p class='flash err'>choose a reaction</p>")

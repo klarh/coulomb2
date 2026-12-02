@@ -13,6 +13,10 @@ from microblog import render
 from microblog.text import identicon
 
 
+class Fragment(str):
+    """Pieces of a page, not a page (the answer to an X-Part request)."""
+
+
 class Part:
     """One projection of an identity on the web front end (social: posts and
     sites; chat: messages). The shell (hosted.Web) owns accounts, sign-in,
