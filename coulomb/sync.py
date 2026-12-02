@@ -10,6 +10,7 @@ Two paths:
 
 from __future__ import annotations
 
+import weakref
 from dataclasses import dataclass, field
 from dataclasses import replace as dc_replace
 
@@ -30,7 +31,7 @@ from .index import EntryError, parse_entry
 from .pack import CATALOG, open_pack, pack_path, read_catalog, view_chain
 from .store import Store
 from .transport import Fetcher, FetchError
-from .writer import check_commit, commit_digest
+from .writer import COMMIT_MAX, check_commit, commit_digest
 
 RECORD_MAX = 256 * 1024
 
@@ -166,6 +167,8 @@ class NodeFetcher:
 def fetch_object(fetcher: Fetcher, base: str, oid: bytes, kind: str, max_size: int) -> bytes | None:
     owner = split_oid(oid)[0]
     data = fetcher.get(base + layout.obj(oid))
+    if data is None and kind == "record":
+        data = packed_record(fetcher, base, oid)  # older records live in record packs only
     if data is None or len(data) > max_size:
         return None
     if object_id(owner, kind, data) != oid:
@@ -190,6 +193,80 @@ def fetch_pack(fetcher: Fetcher, base: str, entry: dict) -> list[tuple[str, byte
         return open_pack(data, entry["d"]) if data is not None else None
     except (FetchError, ValueError):
         return None
+
+
+class _Packs:
+    """A fetcher's catalogs and recently opened packs (packs are immutable;
+    a catalog is re-read when it doesn't list what's wanted)."""
+
+    def __init__(self):
+        self.catalogs: dict[str, list[dict]] = {}
+        self.opened: dict[bytes, dict] = {}
+
+
+_PACKS: weakref.WeakKeyDictionary[Fetcher, _Packs] = weakref.WeakKeyDictionary()
+
+
+def _packs_of(fetcher) -> _Packs:
+    try:
+        return _PACKS.setdefault(fetcher, _Packs())
+    except TypeError:  # not weak-referenceable: no caching
+        return _Packs()
+
+
+def _from_packs(fetcher, base: str, covers, key, index):
+    """The item `key` from a pack of the catalog at `base` that `covers`
+    (catalog entry -> bool); `index(items)` maps a pack's items by key."""
+    cache = _packs_of(fetcher)
+    for fresh in (False, True):
+        if fresh or base not in cache.catalogs:
+            got = fetch_catalog(fetcher, base)
+            if fresh and got == cache.catalogs.get(base):
+                return None
+            cache.catalogs[base] = got
+        for e in cache.catalogs[base]:
+            if not covers(e):
+                continue
+            items = cache.opened.pop(e["d"], None)
+            if items is None:
+                raw = fetch_pack(fetcher, base, e)
+                items = index(raw) if raw is not None else {}
+            cache.opened[e["d"]] = items
+            while len(cache.opened) > 8:
+                cache.opened.pop(next(iter(cache.opened)))
+            if key in items:
+                return items[key]
+    return None
+
+
+def packed_record(fetcher, base: str, oid: bytes) -> bytes | None:
+    """A record (unverified: callers check its id) from the record pack whose
+    id range holds it."""
+    owner = split_oid(oid)[0]
+    return _from_packs(
+        fetcher, base,
+        lambda e: e.get("kind") == "records" and isinstance(e.get("first"), bytes)
+        and isinstance(e.get("last"), bytes) and e["first"] <= oid <= e["last"],
+        oid, lambda raw: {object_id(owner, "record", b): b for k, b in raw if k == "record"})
+
+
+def packed_commit(fetcher, base: str, wid: bytes, seq: int) -> bytes | None:
+    """A commit (unverified) from the commit-range pack covering it."""
+    def index(raw):
+        out = {}
+        for k, b in raw:
+            if k == "commit":
+                try:
+                    c = decode(b, COMMIT_MAX)
+                    out[c["seq"]] = b
+                except (ValueError, KeyError, TypeError):
+                    continue
+        return out
+    return _from_packs(
+        fetcher, base,
+        lambda e: e.get("writer") == wid and isinstance(e.get("from"), int) and isinstance(e.get("to"), int)
+        and e["from"] <= seq <= e["to"],
+        seq, index)
 
 
 # --- history catch-up ----------------------------------------------------------------
@@ -264,6 +341,8 @@ def pull_writer(store: Store, auth: VerifiedAuthority, wid: bytes, base: str | l
             break
     for seq in range(store.head_seq(auth.id, wid) + 1, head["seq"] + 1):
         data = get_any(fetcher, bases, layout.commit(wid, seq))
+        if data is None:
+            data = packed_commit(fetcher, bases[-1], wid, seq)  # history lives in commit packs
         if data is None:
             break
         c, d = check_commit(data, auth)

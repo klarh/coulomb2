@@ -302,7 +302,7 @@ def test_scoped_writer_grant(world):
     assert alice.get(ok).live
     assert alice.get(bad) is None and alice.get(keep).live
     wid = web.keys["wid"]
-    assert {w: s for w, s, _ in r.checkpoint["frontier"]}[wid] == 3  # covered, without effect
+    assert {w: s for w, s, _ in r.checkpoint["frontier"]}[wid] == 1  # covered (one commit), without effect
     alice.rebuild_index()
     assert alice.get(bad) is None and alice.get(keep).live and alice.get(ok).live
     # retiring the scoped writer doesn't turn its rejected ops back on

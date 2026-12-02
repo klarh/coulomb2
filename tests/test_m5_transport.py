@@ -4,6 +4,7 @@ import hashlib
 import shutil
 import subprocess
 import threading
+import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
@@ -89,6 +90,7 @@ def _laptop(world, alice):
     lwid = alice.grant_writer(laptop.writer_request())
     world.publish(alice, "alice")
     laptop.refresh_identity(world.fetcher)
+    laptop.store.set_config("coalesce", False)  # a commit per write: many commits, for the commit packs
     return laptop, lwid
 
 
@@ -180,11 +182,12 @@ def test_erasure_repacks(world):
     world.build_publish(bob, "bob")
     host = world.hosts["bob"].root
     packs = lambda: [f for f in (host / "coulomb" / "p").glob("*.cbor") if f.name != "catalog.cbor"]
-    assert any(secret in f.read_bytes() for f in packs())
+    raw = lambda f: zlib.decompress(f.read_bytes())  # packs are compressed
+    assert any(secret in raw(f) for f in packs())
     bob.delete(p)
     out = world.build_publish(bob, "bob")
     assert out.erased == [p]
-    assert not any(secret in f.read_bytes() for f in packs())  # old pack deleted, not mutated
+    assert not any(secret in raw(f) for f in packs())  # old pack deleted, not mutated
     assert not any(secret in f.read_bytes() for f in host.rglob("*") if f.is_file())
 
 
@@ -317,6 +320,9 @@ def test_lookup_five_way(world):
     bob.delete(gone)
     world.build_publish(bob, "bob")
     (world.hosts["bob"].root / layout.obj(lost)).unlink()
+    for p in (world.hosts["bob"].root / "coulomb" / "p").glob("*.cbor"):  # (and any pack of it)
+        if p.name != "catalog.cbor":
+            p.unlink()
     st_ = alice.store
     locs = [world.url("bob")]
     assert lookup(st_, live, world.fetcher, locs).record["text"] == "live"

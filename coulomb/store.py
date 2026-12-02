@@ -32,7 +32,7 @@ from .fold import AcceptedOp, fold
 from .ids import entity_of_key, owner_of
 from .index import CORE_RULES, Entity, IndexRule
 from .pages import is_boundary, mark_level
-from .tree import MISSING, MissingNode, build, node_digest, update
+from .tree import MISSING, MissingNode, build, decode_node, node_digest, update
 
 RECORD_CHUNK = 64  # target records per record pack (content-defined over record ids)
 
@@ -73,6 +73,7 @@ CREATE TABLE IF NOT EXISTS packs(digest BLOB PRIMARY KEY, meta BLOB, objects BLO
 CREATE INDEX IF NOT EXISTS packs_range ON packs(kind, first);
 CREATE TABLE IF NOT EXISTS new_nodes(digest BLOB PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS journal(seq INTEGER PRIMARY KEY AUTOINCREMENT, path TEXT);
+CREATE TABLE IF NOT EXISTS deferred(path TEXT PRIMARY KEY, due INT);
 CREATE TABLE IF NOT EXISTS targets(name TEXT PRIMARY KEY, cursor INT);
 CREATE TABLE IF NOT EXISTS erase_queue(oid BLOB PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS records_dirty(v BLOB PRIMARY KEY);
@@ -106,6 +107,7 @@ class Store:
         self.remote_nodes = None  # fetch(digest) for own nodes not held (set by a shallow Repo)
         self.materializer = None  # a shallow Repo's on-demand reader (ensure_range / ensure_entity)
         self._rejects = self.q1("SELECT 1 FROM scoped WHERE ok=0 LIMIT 1") is not None
+        self._opened: dict[bytes, dict] = {}  # a few unpacked packs (history read back from them)
         self.rules: dict[str, IndexRule] = {r.name: r for r in CORE_RULES}
         for r in rules:
             self.add_rule(r)
@@ -175,6 +177,7 @@ class Store:
     def write_file(self, path: str, data: bytes, journal: bool = True) -> bool:
         """journal=False: a copy of something already published (e.g. a tree
         node fetched from our own location) -- kept, never re-uploaded."""
+        self.db.execute("DELETE FROM deferred WHERE path=?", (path,))  # wanted again
         if self.files.put(path, data):
             if journal:
                 self.db.execute("INSERT INTO journal(path) VALUES(?)", (path,))
@@ -189,6 +192,21 @@ class Store:
             self.db.execute("INSERT INTO journal(path) VALUES(?)", (path,))
             return True
         return False
+
+    def delete_later(self, path: str, due: int):
+        """Delete a file once `due` (ms) has passed (`reap`): it was replaced
+        (a pack) or folded into a pack (loose history), and readers holding
+        an older catalog may still fetch it for a while."""
+        self.db.execute("INSERT OR IGNORE INTO deferred VALUES(?,?)", (path, due))
+
+    def reap(self, now: int) -> int:
+        """Delete the deferred files that are due. O(due)."""
+        rows = self.q("SELECT path FROM deferred WHERE due<=?", now)
+        with self.tx():
+            for (path,) in rows:
+                self.db.execute("DELETE FROM deferred WHERE path=?", (path,))
+                self.delete_file(path, remote=True)
+        return len(rows)
 
     def drop_file(self, path: str):
         """Forget a local copy only (not journaled: hosts keep theirs)."""
@@ -258,7 +276,10 @@ class Store:
         r = self.q1("SELECT held FROM objects WHERE id=?", oid)
         if not r or not r[0]:
             return None
-        return self.files.get(self.obj_path(oid))
+        data = self.files.get(self.obj_path(oid))
+        if data is None and owner_of(oid) == self.owner:
+            data = self.packed_record(oid)  # folded into a record pack
+        return data
 
     def has_object(self, oid: bytes) -> bool:
         """True if the object is held *or was held and has since been erased*."""
@@ -302,8 +323,8 @@ class Store:
         self.db.execute("INSERT OR IGNORE INTO nodes VALUES(?,0)", (d,))
         if not fetched:
             self.db.execute("INSERT OR IGNORE INTO new_nodes VALUES(?)", (d,))
-        node = decode(data)
-        if node.get("l", 0) > 0:
+        node = decode_node(data)
+        if node["l"] > 0:
             for e in node["e"]:
                 self._ref(e[1], +1)
         return d
@@ -348,8 +369,8 @@ class Store:
                         continue
                     self.delete_file(self.node_path(d))
                     n += 1
-                    node = decode(data)
-                    if node.get("l", 0) > 0:
+                    node = decode_node(data)
+                    if node["l"] > 0:
                         for e in node["e"]:
                             self._ref(e[1], -1)
         return n
@@ -378,7 +399,10 @@ class Store:
     def commit_body(self, owner, writer, seq) -> bytes | None:
         if self.commit_digest(owner, writer, seq) is None:
             return None
-        return self.files.get(self.commit_path(owner, writer, seq))
+        data = self.files.get(self.commit_path(owner, writer, seq))
+        if data is None and owner == self.owner:
+            data = self.packed_commit(writer, seq)
+        return data
 
     def insert_commit(self, commit: dict, digest: bytes) -> str:
         """Insert a signature-checked commit. Returns 'new', 'dup', 'fork', or 'gap'."""
@@ -419,6 +443,21 @@ class Store:
     # (cold builder, anchored index rebuild) holds the whole archive, so a
     # missing base row means absent; an incomplete one (shallow writer)
     # resolves base entries on demand.
+
+    def amend_commit(self, commit: dict, digest: bytes):
+        """Replace our open head commit by a re-signed one with more ops (see
+        `Repo._amend`, which folds the new ones)."""
+        from .writer import op_entity, op_id
+
+        owner, w, seq = commit["id"], commit["w"], commit["seq"]
+        with self.tx():
+            self.write_file(self.commit_path(owner, w, seq), encode(commit))
+            self.db.execute("UPDATE commits SET digest=? WHERE owner=? AND writer=? AND seq=?", (digest, owner, w, seq))
+            for op in commit["ops"]:
+                self.db.execute(
+                    "INSERT OR IGNORE INTO ops VALUES(?,?,?,?,?,?,?)",
+                    (op_id(owner, op), owner, w, seq, op_entity(op), op.get("v"), encode(op)),
+                )
 
     def anchor(self, owner) -> dict[bytes, int]:
         a = self._anchors.get(owner)
@@ -942,11 +981,17 @@ class Store:
         self.db.execute("INSERT OR REPLACE INTO packs VALUES(?,?,?,?,?,?)",
                         (digest, encode(meta), encode(objects), meta.get("kind"), meta.get("first"), meta.get("last")))
 
-    def delete_pack(self, digest: bytes):
+    def delete_pack(self, digest: bytes, due: int | None = None):
+        """Drop a pack from the catalog; its file goes now, or at `due` (ms) if
+        readers holding the old catalog may still want it."""
         from .pack import pack_path
 
         self.db.execute("DELETE FROM packs WHERE digest=?", (digest,))
-        self.delete_file(pack_path(digest), remote=True)
+        self._opened.pop(digest, None)
+        if due is None:
+            self.delete_file(pack_path(digest), remote=True)
+        else:
+            self.delete_later(pack_path(digest), due)
 
     def packs(self, kinds: Iterable[str] | None = None) -> list[tuple[bytes, dict]]:
         """(digest, meta) of held packs, optionally of some kinds (meta["size"] is the byte size)."""
@@ -955,6 +1000,42 @@ class Store:
         kinds = list(kinds)
         return [(d, decode(m)) for d, m in self.q(
             f"SELECT digest, meta FROM packs WHERE kind IN ({','.join('?' * len(kinds))})", *kinds)]
+
+    def _unpacked(self, digest: bytes) -> dict:
+        """{key: item bytes} of one of our packs (records by id, commits by
+        (writer, seq)); a few stay open, since reads cluster."""
+        got = self._opened.pop(digest, None)
+        if got is None:
+            from .ids import object_id
+            from .pack import open_pack
+
+            data = self.pack_data(digest)
+            got = {}
+            if data is not None:
+                for kind, b in open_pack(data):
+                    if kind == "record":
+                        got[object_id(self.owner, "record", b)] = b
+                    elif kind == "commit":
+                        c = decode(b)
+                        got[(c["w"], c["seq"])] = b
+        self._opened[digest] = got
+        while len(self._opened) > 8:
+            self._opened.pop(next(iter(self._opened)))
+        return got
+
+    def packed_record(self, oid: bytes) -> bytes | None:
+        """One of our records from the record pack whose id range holds it."""
+        for (d,) in self.q("SELECT digest FROM packs WHERE kind='records' AND first<=? AND last>=?", oid, oid):
+            data = self._unpacked(d).get(oid)
+            if data is not None:
+                return data
+        return None
+
+    def packed_commit(self, writer: bytes, seq: int) -> bytes | None:
+        from .pack import COMMIT_BLOCK
+
+        d = self.get_meta(f"commitblock:{writer.hex()}:{(seq - 1) // COMMIT_BLOCK}")
+        return self._unpacked(d).get((writer, seq)) if d else None
 
     def pack_objects(self, digest: bytes) -> list:
         r = self.q1("SELECT objects FROM packs WHERE digest=?", digest)

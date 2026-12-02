@@ -91,18 +91,22 @@ from .sync import (
 )
 from .transport import Fetcher, PushRejected, Target
 from .writer import (
+    COMMIT_MAX,
     accepted_limit,
     check_commit,
     make_commit,
     op_create,
     op_delete,
     op_edit,
+    op_entity,
 )
 
 RECORD_MAX = 256 * 1024
 CORE_RULE_NAMES = {r.name for r in CORE_RULES}
 NODE_RETAIN = 3  # checkpoints per view whose tree nodes stay hosted
 RECORD_CHUNK = 64  # target records per record pack
+OPEN_MAX = 64  # ops an open commit gathers before a new one starts
+GRACE_MS = 24 * 3600 * 1000  # replaced or folded-in files stay this long for readers with an older catalog
 
 
 class RepoError(Exception):
@@ -942,10 +946,14 @@ class Repo:
         if signed >= seq:
             raise WriterStateError(f"this writer already signed commit {signed}, but local state ends at {seq - 1}: "
                                    "call recover_writer(fetcher) before writing")
+        if seq > 1 and self._open_seq() == seq - 1 == signed and self.store.config("coalesce", True):
+            got = self._amend(seq - 1, ops)
+            if got is not None:
+                return got
         prev = self.store.commit_digest(self.iid, wid, seq - 1)
         if seq > 1 and prev is None:
             raise WriterStateError("the writer chain's base is missing: bootstrap or recover_writer first")
-        self._note_signed(seq)  # write-ahead: a lost index can never make us sign this seq twice
+        self._note_signed(seq, open_=True)  # write-ahead: a lost index can never make us sign this seq twice
         c = make_commit(self.iid, wid, seq, prev, self.clock(), ops, self.writer_key)
         c, d = check_commit(c, self.authority)
         with self.store.tx():
@@ -955,6 +963,42 @@ class Repo:
             self.store.write_file(layout.writer_head(wid), encode(c))
         self.fold()  # own writes are visible locally at once; build() publishes them
         return c
+
+    def _amend(self, seq: int, ops) -> dict | None:
+        """Add `ops` to our open commit `seq` -- one nothing has seen yet (no
+        checkpoint covers it, no publish sent it): it is signed again with
+        them, so writes between two publishes share one commit (and one
+        signature). None if it would grow too large."""
+        st, wid = self.store, self.keys["wid"]
+        old = decode(st.commit_body(self.iid, wid, seq))  # (our own, checked when signed)
+        merged = old["ops"] + list(ops)
+        if len(merged) > OPEN_MAX or len(encode(merged)) > COMMIT_MAX // 4:
+            self._seal()
+            return None
+        c = make_commit(self.iid, wid, seq, old["prev"], self.clock(), merged, self.writer_key)
+        c, d = check_commit(c, self.authority)
+        with st.tx():
+            st.amend_commit(c, d)
+            st.write_file(layout.writer_head(wid), encode(c))
+        # only the new ops' entities change (the commit's seq is covered already)
+        ents = sorted({op_entity(op) for op in ops})
+        if st.anchor(self.iid) and not st.anchor_complete(self.iid):  # (as fold does on a shallow device)
+            self.resolve(set(ents))
+            st.set_meta("unresolved", sorted(st.unresolved(self.iid, set(ents) | set(st.get_meta("unresolved", [])))))
+        changed = st.refold(self.iid, ents, self._scopes())
+        with st.tx():
+            for op in ops:
+                if op.get("v") is not None:  # (as advance does for newly covered ops)
+                    st.db.execute("INSERT OR IGNORE INTO erase_queue VALUES(?)", (op["v"],))
+            if changed:
+                st.set_meta("unbuilt", sorted(set(st.get_meta("unbuilt", [])) | changed))
+        return c
+
+    def _seal(self):
+        """Our open commit may leave the device now (a build or a publish):
+        from here on it is never signed again."""
+        if self._open_seq():
+            self._note_signed(self._signed_seq())
 
     # --- the writer's own chain (never sign a seq twice) ------------------------------------
 
@@ -970,14 +1014,25 @@ class Repo:
         d = decode(p.read_bytes())
         return d["seq"] if d.get("wid") == wid else 0
 
-    def _note_signed(self, seq: int):
+    def _open_seq(self) -> int:
+        """Our open commit's seq (signed, but seen by nothing yet), or 0."""
         wid = self.keys.get("wid")
         if self.path is None:
-            self.keys["wseq"], self.keys["wseq_wid"] = seq, wid
+            return self.keys.get("wopen", 0) if self.keys.get("wseq_wid") == wid else 0
+        p = self.path / "writer.cbor"
+        if not p.exists():
+            return 0
+        d = decode(p.read_bytes())
+        return d.get("open", 0) if d.get("wid") == wid else 0
+
+    def _note_signed(self, seq: int, open_: bool = False):
+        wid = self.keys.get("wid")
+        if self.path is None:
+            self.keys["wseq"], self.keys["wseq_wid"], self.keys["wopen"] = seq, wid, seq if open_ else 0
             return
         tmp = self.path / "writer.cbor.tmp"
         with open(tmp, "wb") as f:
-            f.write(encode({"wid": wid, "seq": seq}))
+            f.write(encode({"wid": wid, "seq": seq, **({"open": seq} if open_ else {})}))
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp, self.path / "writer.cbor")
@@ -1523,6 +1578,7 @@ class Repo:
         """Upload what changed (deletions wait for a confirmed round), with
         the `mine` head last and, where the target supports it, as a
         compare-and-swap against the head the round started from."""
+        self._seal()  # (a write since the build may have opened another commit: it goes out now)
         head_path = layout.view_head("mine")
         cp = prep["checkpoint"]
         new = encode(cp) if cp is not None else None
@@ -1673,9 +1729,10 @@ class Repo:
                                 st.set_base(eid, parse_entry(eid, v)[0])
                             except EntryError:
                                 continue
+            self._rebuild_packs()  # (folded-in history is read back from them)
             for wid in auth.writers:
                 seq = st.chain_base(self.iid, wid) + 1
-                while (data := files.get(layout.commit(wid, seq))) is not None:
+                while (data := files.get(layout.commit(wid, seq)) or st.packed_commit(wid, seq)) is not None:
                     c, d = check_commit(data, auth)
                     if st.insert_commit(c, d) != "new":
                         break
@@ -1695,7 +1752,7 @@ class Repo:
                 if e["s"] == "live":
                     values.setdefault(e["v"], (None, 0))
             for v, (w, sq) in values.items():
-                data = files.get(layout.obj(v))
+                data = files.get(layout.obj(v)) or st.packed_record(v)
                 if data is not None:
                     st.put_object(v, "record", data)
                     for emb in decode(data).get("embeds") or []:
@@ -1712,6 +1769,9 @@ class Repo:
                 for emb in (st.record(v) or {}).get("embeds") or []:
                     if isinstance(emb, dict) and isinstance(emb.get("id"), bytes):
                         st.db.execute("INSERT OR IGNORE INTO authored VALUES(?)", (layout.obj(emb["id"]),))
+            for d, m in st.packs():  # loose copies of sealed history still around: as before, they go
+                if "writer" in m:
+                    self._fold_loose(m["writer"], m["from"])
             if cp is not None:
                 st.refold(self.iid, [e for (e,) in st.q("SELECT entity FROM base WHERE owner=?", self.iid)])
         self.fold()
@@ -1722,7 +1782,6 @@ class Repo:
                 st.delete_file(path)  # orphans from a crash between write and index
         for m in sorted(st.rules):
             st.build_root(m, own=True)
-        self._rebuild_packs()
         st.db.execute("DELETE FROM new_nodes")
         st.db.execute("DELETE FROM erase_queue")
         st.db.execute("DELETE FROM records_dirty")
@@ -1777,8 +1836,8 @@ class Repo:
             data = st.files.get(st.node_path(d))
             if data is None:
                 return
-            node = decode(data)
-            if node.get("l", 0) > 0:
+            node = tree.decode_node(data)
+            if node["l"] > 0:
                 for e in node["e"]:
                     visit(e[1])
             st.put_node(data)
@@ -1810,6 +1869,7 @@ class Repo:
                     if "writer" in meta:
                         k = "commitpack:" + meta["writer"].hex()
                         st.set_meta(k, max(st.get_meta(k, 1), meta["to"] + 1))
+                        st.set_meta(f"commitblock:{meta['writer'].hex()}:{(meta['from'] - 1) // COMMIT_BLOCK}", e["d"])
 
     # --- sources -------------------------------------------------------------------------------
 
@@ -1831,6 +1891,7 @@ class Repo:
         `new_nodes` / `records_dirty`, and retention moves pins."""
         st = self.store
         auth = self.authority
+        self._seal()  # a checkpoint may cover it
         self.fold()
         changed = set(st.get_meta("unbuilt", []))
         st.set_meta("unbuilt", [])
@@ -1862,6 +1923,7 @@ class Repo:
                 full_roots = {m: st.build_root(m) for m in sorted(st.rules)}
                 res.full_checkpoint = self._checkpoint("full", RULE_FULL, frontier, sources, full_roots)
             self._update_packs()
+        self.store.reap(self.clock())  # O(due): files folded into packs or replaced a while ago
         self.gc()  # O(garbage): nodes that just left the retention window
         st.prune_changes()
         return res
@@ -1896,6 +1958,8 @@ class Repo:
             if old is not None:
                 for r in old["roots"].values():
                     st.unpin_node(r)
+                # its nodes are going, so the checkpoint itself is no use to anyone
+                st.delete_later(st.checkpoint_path(self.iid, view, checkpoint_digest(old)), self._due())
         return cp
 
     # --- packs and garbage collection ------------------------------------------------------
@@ -1909,6 +1973,9 @@ class Repo:
         self.store.add_pack(d, data, meta, objects)
         return len(data)
 
+    def _due(self) -> int:
+        return self.clock() + self.store.config("grace_ms", GRACE_MS)
+
     def _update_packs(self):
         """Maintain derived transfer packs, each step proportional to what changed:
         * commit-range packs: aligned blocks of COMMIT_BLOCK per writer (never
@@ -1920,6 +1987,7 @@ class Repo:
           (`records_dirty`); only runs containing a changed record are rebuilt.
         Nodes hold no plaintext, so erasure never forces a node pack rebuild."""
         st = self.store
+        sealed = []
         with st.tx():
             changed = False
             for w in self.authority.writers:
@@ -1928,7 +1996,10 @@ class Repo:
                 while start + COMMIT_BLOCK - 1 <= head:
                     items = [("commit", st.commit_body(self.iid, w, s)) for s in range(start, start + COMMIT_BLOCK)]
                     if all(b is not None for _, b in items):  # an anchored builder lacks commits below its anchor
-                        self._add_pack(items, {"writer": w, "from": start, "to": start + COMMIT_BLOCK - 1}, [])
+                        d, data = make_pack(items)
+                        st.add_pack(d, data, {"writer": w, "from": start, "to": start + COMMIT_BLOCK - 1}, [])
+                        st.set_meta(f"commitblock:{w.hex()}:{(start - 1) // COMMIT_BLOCK}", d)
+                        sealed.append((w, start))
                         changed = True
                     start += COMMIT_BLOCK
                     st.set_meta("commitpack:" + w.hex(), start)
@@ -1940,6 +2011,25 @@ class Repo:
                 # O(#packs) metadata (≈ N/64 entries), no pack bytes read
                 catalog = [{**m, "d": d} for d, m in st.packs()]
                 st.write_file(CATALOG, make_catalog(catalog))
+            for w, start in sealed:
+                self._fold_loose(w, start)
+
+    def _fold_loose(self, w: bytes, start: int):
+        """A sealed commit block's loose files (its commits, and the records
+        they introduced that a record pack now holds) are stored once: in the
+        packs. They go after the grace period; the newest commits (the
+        unsealed block) and their records stay loose for readers fetching
+        just them. Reads fall back to the packs (`Store.packed_*`)."""
+        st, due = self.store, self._due()
+        paths = [st.commit_path(self.iid, w, seq) for seq in range(start, start + COMMIT_BLOCK)]
+        for (v,) in st.q("SELECT v FROM ops WHERE owner=? AND writer=? AND seq>=? AND seq<? AND v IS NOT NULL",
+                         self.iid, w, start, start + COMMIT_BLOCK):
+            if st.q1("SELECT 1 FROM packs WHERE kind='records' AND first<=? AND last>=?", v, v) and \
+                    st.q1("SELECT 1 FROM objects WHERE id=? AND kind='record' AND held=1", v):
+                paths.append(st.obj_path(v))
+        for p in paths:
+            if st.files.exists(p):
+                st.delete_later(p, due)
 
     def _update_node_packs(self, cp) -> bool:
         st = self.store
@@ -1959,7 +2049,7 @@ class Repo:
                                       "size": len(data)}, [])
                 return True
         for d, _ in views:
-            st.delete_pack(d)
+            st.delete_pack(d, self._due())  # nodes hold no plaintext: no hurry
         nodes = set()
         for r in cp["roots"].values():
             nodes |= tree.all_nodes(r, st.fetch_node)
@@ -1975,8 +2065,10 @@ class Repo:
         if not dirty:
             return False
         own = "owner=? AND src IS NULL"
-        done = set()
-        for x in sorted(dirty):
+        done, made, old = set(), set(), {}
+        todo = sorted(dirty, reverse=True)
+        while todo:
+            x = todo.pop()
             r = st.q1(f"SELECT MAX(v) FROM entities WHERE {own} AND vb=1 AND v<?", self.iid, x)
             lo = r[0] if r else None
             r = st.q1(f"SELECT MIN(v) FROM entities WHERE {own} AND vb=1 AND v>=?", self.iid, x)
@@ -1985,18 +2077,33 @@ class Repo:
                 continue
             done.add((lo, hi))
             # old packs overlapping this run (runs merge/split as boundary records come and go)
-            for (d,) in st.q("SELECT digest FROM packs WHERE kind='records' AND last>? AND (? IS NULL OR first<=?)",
-                             lo or b"", hi, hi):
-                st.delete_pack(d)
+            for (d, first, last) in st.q("SELECT digest, first, last FROM packs WHERE kind='records' AND last>? AND "
+                                         "(? IS NULL OR first<=?)", lo or b"", hi, hi):
+                if d not in old and d not in made:
+                    old[d] = None
+                    # a pack reaching past this run (a boundary appeared): its other runs are packed again
+                    # too, since packs are where folded-in history lives
+                    if lo is not None and first <= lo:
+                        todo.append(first)
+                    if hi is not None and last > hi:
+                        todo.append(last)
             sql = f"SELECT v FROM entities WHERE {own} AND v IS NOT NULL" + (" AND v>?" if lo else "") + \
                 (" AND v<=?" if hi else "") + " ORDER BY v"
             args = [self.iid] + ([lo] if lo else []) + ([hi] if hi else [])
             run = [(v, data) for (v,) in st.q(sql, *args) if (data := st.get_object(v)) is not None]
             for i in range(0, len(run), 3 * RECORD_CHUNK):
                 part = run[i:i + 3 * RECORD_CHUNK]
-                self._add_pack([("record", data) for _, data in part],
-                               {"view": "mine", "kind": "records", "seq": seq, "first": part[0][0],
-                                "last": part[-1][0]}, [v for v, _ in part])
+                d, data = make_pack([("record", data) for _, data in part])
+                st.add_pack(d, data, {"view": "mine", "kind": "records", "seq": seq, "first": part[0][0],
+                                      "last": part[-1][0]}, [v for v, _ in part])
+                made.add(d)
+        for d in old:  # (only now: every run's records may be read back from them)
+            if d in made:
+                continue
+            # erased content goes at once; otherwise readers of the old catalog get a grace period
+            held = st.pack_objects(d)
+            erased = not held or any(st.q1("SELECT 1 FROM objects WHERE id=? AND held=0", o) for o in held)
+            st.delete_pack(d, None if erased else self._due())
         return True
 
     def gc(self) -> int:
@@ -2108,6 +2215,7 @@ class Repo:
         time gets a full listing once)."""
         if extra is not None:
             self.write_site(extra)
+        self._seal()
         return publish_journal(self.store, target, self.publishable)
 
 

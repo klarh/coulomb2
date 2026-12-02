@@ -54,7 +54,57 @@ def boundary(level: int, key: bytes, q: int = Q, alg: int = HASH_SHA256) -> bool
     return int.from_bytes(h[1:9], "big") < (2**64) // q
 
 
-EMPTY_NODE = encode({"t": "tree", "l": 0, "e": []})
+def encode_node(level: int, entries: list) -> bytes:
+    """A node's bytes: [level, entries], each key front-coded against the one
+    before it ([shared prefix length, rest, value] in a leaf; [..., child,
+    count] above). Sorted keys in one node share long prefixes (a type and
+    the high bytes of a time; an owner), stored once instead of per entry."""
+    out, prev = [], b""
+    for e in entries:
+        k = e[0]
+        n = _shared(prev, k)
+        out.append([n, k[n:], *e[1:]])
+        prev = k
+    return encode([level, out])
+
+
+def _shared(a: bytes, b: bytes) -> int:
+    n = min(len(a), len(b))
+    i = 0
+    while i < n and a[i] == b[i]:
+        i += 1
+    return i
+
+
+def decode_node(data: bytes) -> dict:
+    """{"l": level, "e": [[key, value] | [key, child, count]]}; rejects any
+    encoding but the canonical one (longest shared prefix, increasing keys)."""
+    try:
+        raw = decode(data, NODE_MAX)
+    except ValueError as e:
+        raise TreeError("malformed node") from e
+    if not (isinstance(raw, list) and len(raw) == 2 and isinstance(raw[0], int) and not isinstance(raw[0], bool)
+            and 0 <= raw[0] <= FORCE_LEVEL and isinstance(raw[1], list)):
+        raise TreeError("malformed node")
+    level, es, prev = raw[0], [], None
+    width = 3 if level == 0 else 4
+    for x in raw[1]:
+        if not (isinstance(x, list) and len(x) == width and isinstance(x[0], int) and not isinstance(x[0], bool)
+                and isinstance(x[1], bytes)):
+            raise TreeError("malformed node entry")
+        n, rest = x[0], x[1]
+        base = prev or b""
+        if not 0 <= n <= len(base) or (prev is None and n) or (rest and n < len(base) and base[n] == rest[0]):
+            raise TreeError("non-canonical node key")
+        k = base[:n] + rest
+        if prev is not None and k <= prev:
+            raise TreeError("node keys out of order")
+        es.append([k, *x[2:]])
+        prev = k
+    return {"l": level, "e": es}
+
+
+EMPTY_NODE = encode_node(0, [])
 EMPTY_ROOT = node_digest(EMPTY_NODE)
 
 
@@ -77,7 +127,7 @@ def build(entries: Iterable[tuple[bytes, object]], put: Put, q: int = Q) -> byte
 
 def _ref(level: int, chunk: list, put: Put) -> list:
     count = len(chunk) if level == 0 else sum(e[2] for e in chunk)
-    return [chunk[0][0], put(encode({"t": "tree", "l": level, "e": chunk})), count]
+    return [chunk[0][0], put(encode_node(level, chunk)), count]
 
 
 def _build_from(level: int, level_entries: list, put: Put, q: int) -> bytes:
@@ -92,7 +142,7 @@ def _build_from(level: int, level_entries: list, put: Put, q: int) -> bytes:
         if cur or not chunks:
             chunks.append(cur)
         if len(chunks) == 1:
-            return put(encode({"t": "tree", "l": level, "e": chunks[0]}))
+            return put(encode_node(level, chunks[0]))
         level_entries = [_ref(level, c, put) for c in chunks]
         level += 1
 
@@ -245,12 +295,7 @@ def load(fetch: Fetch, digest: bytes) -> dict:
         raise TreeError("node too large")
     if node_digest(data, digest[0]) != digest:
         raise TreeError("node digest mismatch")
-    node = decode(data, NODE_MAX)
-    if not isinstance(node, dict) or set(node) != {"t", "l", "e"} or node["t"] != "tree":
-        raise TreeError("malformed node")
-    if not isinstance(node["l"], int) or not 0 <= node["l"] <= FORCE_LEVEL or not isinstance(node["e"], list):
-        raise TreeError("malformed node")
-    return node
+    return decode_node(data)
 
 
 def _intersects(a, b, lo, hi) -> bool:

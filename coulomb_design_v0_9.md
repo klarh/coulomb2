@@ -461,6 +461,8 @@ Commit = {
 
 Ops with identical encodings across commits are the same op (idempotent).
 
+**The open commit (v6).** Writes between two publishes share one commit: until a commit can have left the device, the writer *amends* it (same `seq` and `prev`, more ops, signed again) instead of starting the next one. It is sealed (never signed again) when `build()` runs (a checkpoint may cover it), when `publish()` runs, and when `push_round` starts. The seal is kept next to the writer key (`writer.cbor`: `{"wid", "seq", "open"?}`), with the same write-ahead rule as the signed seq, so a lost index can't reopen it. Only a version nothing has seen is ever replaced, so this is not equivocation. An open commit takes at most `OPEN_MAX = 64` ops. Store config `coalesce = false` restores a commit per write.
+
 ## II.7 Authenticated ordered maps ("trees")
 
 Archive and all indexes are **content-defined B-trees** (prolly-tree family): history-independent (the same key/value set always yields the same root, independent of insertion order — required for invariant 9), O(log n) node changes per update, static-hostable as immutable content-addressed nodes, and range/non-membership proofs are simply *the nodes visited*.
@@ -470,12 +472,12 @@ Archive and all indexes are **content-defined B-trees** (prolly-tree family): hi
 **Nodes:**
 
 ```python
-Leaf  = {"t": "tree", "l": 0, "e": [[key, value], ...]}                  # keys strictly increasing
-Inner = {"t": "tree", "l": L, "e": [[first_key, child_digest, count], ...]}   # L >= 1
+Leaf  = [0, [[shared, rest, value], ...]]                  # keys strictly increasing
+Inner = [L, [[shared, rest, child_digest, count], ...]]    # L >= 1
 node_digest = tagged_hash(alg, "tree-node", cbor(node))
 ```
 
-`first_key` is the smallest key in the child subtree; `count` is the number of leaf entries under it (enables counts and offset paging).
+Keys are **front-coded** (v6): an entry's key is the previous entry's first `shared` bytes followed by `rest` (the first entry has `shared = 0`). `shared` must be the longest common prefix, so each node has exactly one encoding. Sorted keys in one node share long prefixes (a type and the high bytes of a time; an owner), now stored once per node rather than per entry. The first key of an inner entry is the smallest key in the child subtree; `count` is the number of leaf entries under it (enables counts and offset paging).
 
 **Chunking:** parameter `Q` (target fanout; v1 = **32**, fixed by schema `coulomb.tree@1`). Entry `e` at level `L` closes its node iff
 
@@ -613,9 +615,9 @@ Paths are relative to each location base URL (which ends in `/`). `<d>` = b32 of
 | `coulomb/views/<view>/head.cbor` | latest Checkpoint | mutable · `no-cache` |
 | `coulomb/views/<view>/cp/<d>.cbor` | historical checkpoints by digest (v4; parallel pushes never collide) | immutable |
 | `coulomb/w/<writer>/head.cbor` | copy of that writer's latest Commit | mutable · `no-cache` |
-| `coulomb/w/<writer>/c/<seq>.cbor` | Commit | immutable |
+| `coulomb/w/<writer>/c/<seq>.cbor` | Commit (the unsealed tail; see below) | immutable |
 | `coulomb/n/<sh>/<d>` | tree node | immutable |
-| `coulomb/o/<sh>/<d>` | record/blob bytes (owner = this identity) | content-immutable, **removable** · short max-age |
+| `coulomb/o/<sh>/<d>` | record/blob bytes (owner = this identity); records of sealed history live in record packs only | content-immutable, **removable** · short max-age |
 | `coulomb/p/<d>.cbor` | pack | immutable |
 | `coulomb/p/catalog.cbor` | pack catalog (derived, unsigned hint) | mutable |
 | `coulomb/retired/<d>.cbor` | RetiredWriters link (named by the authority) | immutable |
@@ -624,7 +626,11 @@ Paths are relative to each location base URL (which ends in `/`). `<d>` = b32 of
 
 Clients add a cache-busting query on mutable paths when hosts ignore cache headers. Object URLs never serve tombstones: deletion status comes **only** from the archive. A removed object returns 404 ⇒ *Unavailable* unless the archive says deleted.
 
-**Pack:** `{"t": "coulomb.pack", "items": [[kind, bytes], ...]}` with kind ∈ `node | commit | object | checkpoint | envelope`. Each item self-verifies by recomputing its digest; a pack adds no authority. **Catalog:** `{"t": "coulomb.catalog", "packs": [{"d": Digest, "writer"?: [WriterId, from_seq, to_seq], "roots"?: [Digest...]}]}` — lets history catch-up and cold start fetch a few packs instead of many small files.
+**Pack:** `zlib(cbor({"t": "coulomb.pack", "items": [[kind, bytes], ...]}))` with kind ∈ `node | commit | record | blob | checkpoint | envelope`, named by the hash of the bytes served. Compression is applied to the whole pack because many small, similar items compress well together, where alone they don't. Each item self-verifies by recomputing its digest; a pack adds no authority. **Catalog:** `{"t": "coulomb.catalog", "packs": [{"d": Digest, "size", "writer", "from", "to"} | {"d", "size", "view", "kind": "snapshot" | "delta" | "records", "seq", "base"?, "first"?, "last"?}]}`. It lets history catch-up and cold start fetch a few packs instead of many small files.
+
+**History is stored once (v6).** Once a commit block (`COMMIT_BLOCK = 64` commits of one writer) is sealed into its immutable commit pack, the block's loose commit files are removed. So are the loose files of the records its ops introduced, which a record pack (a content-defined run over record ids) now holds. Only the newest, unsealed block and its records stay loose, for readers that fetch just them. A reader missing a loose file looks it up in the catalog: by `[from, to]` for a commit, by `[first, last]` for a record. It fetches that pack, and the item verifies itself as before. The device's own folder works the same way (`Store.packed_commit` / `packed_record`), and so does `rebuild_index`. Erased bytes still go at once: a record pack holding one is dropped immediately and its run repacked.
+
+**Grace period.** Files that are folded into packs or replaced are removed only after `grace_ms` (default 24 h; store config). These are loose history, superseded node and record packs, and checkpoints whose nodes left retention. Until then, a reader holding the previous catalog still finds them. Pending removals are kept in the `deferred` table and reaped by `build()`. On git targets, removing a file doesn't free space (history keeps it), but packs are added there anyway, so the repository grows no faster than before.
 
 ## II.12 Derivation engine (prototype design)
 
@@ -804,7 +810,7 @@ M0–M5 are implemented in `coulomb/` and tested in `tests/test_m{0..5}_*.py`; `
 - Devices with subscriptions and a `full` publisher scope publish `full` and source evidence.
 - Every device deletes the own objects it knows to be erased (after a confirmed round), including payloads another device introduced.
 
-Commits, checkpoints and objects are never deleted just because they left the current file set; only explicit erasure removes objects. Tree nodes and packs are derived: nodes reachable from the last `NODE_RETAIN = 3` checkpoints of each view stay hosted (so readers mid-sync across a head change still find them). Own nodes are reference-counted (parents + pins from cached and retained roots); `build()` collects the ones that reach zero, in O(garbage), and the deletions reach hosts through the publish journal. Derived app files (HTML) are deleted when they vanish. `Repo.publishable(path)` decides which device may publish which path: immutable content from anyone, a mutable head only from its producer.
+Commits and records are not dropped just because they left the current file set: only explicit erasure removes objects, and sealed history moves into packs (§II.11). Tree nodes, checkpoints and packs are derived: nodes reachable from the last `NODE_RETAIN = 3` checkpoints of each view stay hosted, and older checkpoints are removed after the grace period (so readers mid-sync across a head change still find them). Own nodes are reference-counted (parents + pins from cached and retained roots); `build()` collects the ones that reach zero, in O(garbage), and the deletions reach hosts through the publish journal. Derived app files (HTML) are deleted when they vanish. `Repo.publishable(path)` decides which device may publish which path: immutable content from anyone, a mutable head only from its producer.
 
 **Coverage cap.** `Store.advance` folds toward each writer's accepted limit. When an entity's resulting current value is not held locally, it lowers that writer's coverage below the op that set it, and repeats. A checkpoint therefore never covers a commit whose content the builder couldn't index (Appendix A.10). History catch-up retries missing payloads of uncovered ops on every pull.
 
@@ -2216,3 +2222,35 @@ service's own key. On top of that:
 ## One-paragraph reference description
 
 Coulomb is a decentralized, static-hostable, authenticated synchronization and derivation substrate. A stable identity directly authenticates its current authority against immutable genesis, and independently authorized devices publish signed append-only commits carrying create/edit/delete operations over owner-scoped entity IDs. An authorized checkpoint publisher signs the roots of content-defined authenticated trees (the current archive and generic indexes) together with the exact writer frontier they cover, enabling verifiable, complete range queries and selective synchronization without traversing historical commits. Each repository explicitly chooses external sources and preserves their origin proofs without recursive fetching. Stable IDs can resolve to authenticated tombstones after owners erase content, changing the archive root without requiring permanent payload retention. A single incremental build engine derives trees, packs, feeds, and static pages, invalidating only affected results and preserving strict no-op behavior for unchanged outputs.
+
+---
+
+## C.E — Storage efficiency (v6)
+
+Measured on a microblog site with short posts (83 B of text on average), published every 10 posts. The figures are protocol files only, excluding rendered HTML.
+
+| | before | v6 (4,000 posts) |
+|---|---|---|
+| bytes per post | ≈1,700 (20× the text) | **541 (6.6×)** |
+| files per post | 3.3 | **0.15** |
+
+What changed, roughly in order of payoff:
+1. **History stored once.** Sealed commits and their records exist only in packs (§II.11). Before, every one was both a loose file and a pack item.
+2. **Compressed packs.** zlib over a whole pack: commits shrink to ≈45%, records to ≈30%.
+3. **One commit per publish round** (the open commit, §II.6). The signature and `prev` are shared by every write in a round.
+4. **Front-coded tree nodes** (§II.7). They drop the repeated type, time and owner prefixes.
+5. **Old checkpoints removed** once their nodes leave retention.
+
+Where the 541 B go now:
+- current tree nodes: ≈220 B (two core indexes per post; each entry carries the entity's archive entry, with a 32-byte op digest);
+- the cold-start node snapshot and delta packs: ≈180 B;
+- commits: ≈47 B;
+- records: ≈47 B (text included);
+- the unsealed tail and retained nodes: the rest.
+
+Further levers, not taken yet:
+- Leave the op digest out of `time`/`links` values (≈60 B per post). Readers would then look up the archive entry for it.
+- Drop the node snapshot (≈150 B per post), at the cost of cold starts fetching nodes one by one.
+
+The device folder is separate: the derivation engine's memo tables still dominate it (≈34 KB per post).
+

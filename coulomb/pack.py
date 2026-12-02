@@ -18,6 +18,8 @@ pack contains (packs are never mutated: they are replaced and deleted).
 
 from __future__ import annotations
 
+import zlib
+
 from .codec import decode, encode
 from .crypto import tagged_hash
 from .ids import b32
@@ -32,11 +34,13 @@ class PackError(ValueError):
 
 
 def make_pack(items: list[tuple[str, bytes]]) -> tuple[bytes, bytes]:
-    """-> (digest, pack bytes). Items are sorted for determinism."""
+    """-> (digest, pack bytes). Items are sorted for determinism; the pack is
+    zlib-compressed (items are many small, similar objects: their shared
+    structure compresses well together, never alone)."""
     for k, _ in items:
         if k not in ITEM_KINDS:
             raise PackError(f"bad item kind {k}")
-    data = encode({"t": "coulomb.pack", "items": sorted([k, b] for k, b in items)})
+    data = zlib.compress(encode({"t": "coulomb.pack", "items": sorted([k, b] for k, b in items)}), 9)
     return tagged_hash("pack", data), data
 
 
@@ -45,7 +49,14 @@ def open_pack(data: bytes, digest: bytes | None = None) -> list[tuple[str, bytes
         raise PackError("pack too large")
     if digest is not None and tagged_hash("pack", data, digest[0]) != digest:
         raise PackError("pack digest mismatch")
-    p = decode(data, PACK_MAX)
+    z = zlib.decompressobj()
+    try:
+        raw = z.decompress(data, PACK_MAX + 1)
+    except zlib.error as e:
+        raise PackError("malformed pack") from e
+    if len(raw) > PACK_MAX or z.unconsumed_tail or not z.eof:
+        raise PackError("malformed pack")
+    p = decode(raw, PACK_MAX)
     if not isinstance(p, dict) or p.get("t") != "coulomb.pack" or not isinstance(p.get("items"), list):
         raise PackError("malformed pack")
     out = []

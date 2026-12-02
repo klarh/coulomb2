@@ -1,6 +1,6 @@
 """Deterministic cross-implementation test vectors.
 
-    python -m tests.vectors > tests/vectors/v5.json   # regenerate (only on purpose!)
+    python -m tests.vectors > tests/vectors/v6.json   # regenerate (only on purpose!)
 
 v4 = hashing/signing domains coulomb/v1 (unchanged, plus `admin`) + checkpoint
 rules @3: compact archive entries and entry-carrying core indexes (@2), fold
@@ -10,6 +10,10 @@ admin certificates: an envelope whose authority an admin signed, with a
 `revoked` set (`admin_envelope`), and content-addressed checkpoint paths.
 v5: genesis v2 commits to a recovery policy's hash (C.P); a recovery event
 (`recovery`) replaces the controller certificate; envelopes carry `chain`.
+v6: tree nodes are [level, entries] with front-coded keys (`tree.node_hex`),
+so every root changes. (Packs are zlib streams now: their bytes depend on
+the compressor, so they have no vector; a pack is named by the hash of the
+bytes served.)
 
 Byte strings are hex. Other implementations should reproduce every value.
 """
@@ -34,7 +38,7 @@ from coulomb.identity import (
 )
 from coulomb.ids import ckey, object_id, object_text, split_oid
 from coulomb.index import Entity, links_rule, time_rule, wire_entry
-from coulomb.tree import MemoryNodes, boundary, build
+from coulomb.tree import MemoryNodes, boundary, build, encode_node
 from coulomb.writer import make_commit, op_create
 
 SEEDS = [bytes([i]) * 32 for i in range(1, 5)]
@@ -136,6 +140,8 @@ def generate() -> dict:
         "root": build(entries, s.put).hex(),
         "nodes": len(s.nodes),
         "boundaries_level0": [i for i, (k, _) in enumerate(entries) if boundary(0, k)],
+        # a node's bytes: [level, entries], keys front-coded ([shared, rest, value])
+        "node_hex": encode_node(0, [[ckey("k", i), i] for i in range(3)]).hex(),
     }
     return out
 

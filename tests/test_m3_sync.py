@@ -4,11 +4,10 @@ import pytest
 
 from coulomb import layout, tree
 from coulomb.checkpoint import CheckpointError
-from coulomb.codec import decode, encode
+from coulomb.codec import decode
 from coulomb.identity import verify_identity
-from coulomb.index import parse_entry
 from coulomb.ids import entity_key
-from coulomb.index import links_prefix
+from coulomb.index import links_prefix, parse_entry
 from coulomb.store import Store
 from coulomb.sync import ALL, Selection, SyncError, follow, sync_source, verify_import
 
@@ -113,6 +112,9 @@ def test_example_b_delete_is_authenticated_tombstone(abc):
 def test_bare_404_is_unavailable_not_deleted(abc):
     world, alice, bob, carol, post42, reply = abc
     (world.hosts["bob"].root / layout.obj(reply)).unlink()  # host lost the bytes
+    for p in (world.hosts["bob"].root / "coulomb" / "p").glob("*.cbor"):  # (and any pack of them)
+        if p.name != "catalog.cbor":
+            p.unlink()
     rep = alice.sync(world.fetcher)[bob.iid]
     assert rep.unavailable == [reply] and not rep.deleted
     assert alice.get(reply) is None
@@ -137,9 +139,8 @@ def test_tampered_proof_rejected(abc):
     cp = decode((host / layout.view_head("mine")).read_bytes())
     root = cp["roots"]["links"]
     p = host / layout.node(root)
-    node = decode(p.read_bytes())
-    node["e"] = node["e"][1:]  # drop an entry (at leaf or inner level)
-    p.write_bytes(encode(node))  # served under the original digest
+    node = tree.decode_node(p.read_bytes())
+    p.write_bytes(tree.encode_node(node["l"], node["e"][1:]))  # an entry dropped, under the original digest
     with pytest.raises(tree.TreeError):
         alice.sync(world.fetcher)
     # nothing was imported (atomic)

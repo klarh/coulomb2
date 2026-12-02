@@ -189,9 +189,10 @@
    158
   ],
   "entries": "ckey('k', i) -> i for i in 0..199",
+  "node_hex": "82008383004c306b0010000000000000000000830b410101830b410202",
   "nodes": 11,
   "q": 32,
-  "root": "013c6aecb09c6a38cb1a7286c84b29666266e015992ed7bbb2116c715a134baf6c"
+  "root": "01898a2d8de653b98330638b9d3f22fe4b9f6d0e0100e59e31563fa7179ee45658"
  },
  "writer_grant": {
   "at": 3,

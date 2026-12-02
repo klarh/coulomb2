@@ -203,7 +203,7 @@ def test_shallow_phone_builds_and_publishes(world):
     rep = phone.sync_publish(world.fetcher, host, backoff=0)
     assert rep["rounds"] == 1
     head = live_head(world)
-    assert frontier(head)[phone.keys["wid"]] == 3
+    assert frontier(head)[phone.keys["wid"]] == 1  # three writes before a publish: one commit
     assert head["roots"] == replayed_roots(world, alice, "replay1")  # path-local tree updates are exact
     held = phone.store.q1("SELECT COUNT(*) FROM entities")[0]
     assert held <= 5  # it touched three entities (plus its keyring)
