@@ -124,7 +124,7 @@ def test_browser_passphrase_lock(tmp_path):
     a = c.create("Alice", LOC, dest, passphrase="correct horse")["id"]
     b = c.create("Bob", "https://bob.example/", [], passphrase="ignored: already unlocked")["id"]
     c.post(a, "hi")
-    assert not any(p.name == "master.key" for p in base.rglob("*"))  # only a salt is stored
+    assert not any(p.name == "master.key" for p in base.rglob("*"))  # only the wrapped key is stored
     # a new visit: locked until the passphrase is given; it unlocks every identity
     c2 = Client(base, DirFetcher({}), gh, master=None)
     assert c2.overview()["state"] == "locked" and c2.flush() == {}
@@ -136,6 +136,48 @@ def test_browser_passphrase_lock(tmp_path):
     c2.unlock("correct horse")
     assert c2.overview()["state"] == "ready" and [p.text for p in c2.timeline(a)] == ["hi"]
     assert c2.whoami(b)["name"] == "Bob"
+
+
+def test_changing_the_passphrase(tmp_path):
+    gh = FakeGitHub()
+    base = tmp_path / "web"
+    c = Client(base, DirFetcher({}), gh, master=None)
+    a = c.create("Alice", LOC, [{"kind": "github", "repo": gh.repo, "token": "t"}], passphrase="correct horse")["id"]
+    c.post(a, "hi")
+    sealed = {f: f.read_bytes() for f in base.rglob("*.sealed")}
+    with pytest.raises(ValueError, match="isn't right"):
+        c.change_passphrase("wrong horse", "battery staple")
+    with pytest.raises(ValueError, match="8 characters"):
+        c.change_passphrase("correct horse", "short")
+    c.change_passphrase("correct horse", "battery staple")
+    assert {f: f.read_bytes() for f in base.rglob("*.sealed")} == sealed  # (only the wrapping changed)
+    c.post(a, "still here")
+    c2 = Client(base, DirFetcher({}), gh, master=None)
+    with pytest.raises(ValueError):
+        c2.unlock("correct horse")
+    c2.unlock("battery staple")
+    assert [p.text for p in c2.timeline(a)] == ["still here", "hi"]
+
+
+def test_older_passphrase_layout_converts(tmp_path):
+    """master.salt alone (the master key was the passphrase's derived key):
+    still opens; a change wraps that same key."""
+    import hashlib
+
+    base = tmp_path / "web"
+    base.mkdir()
+    salt = os.urandom(16)
+    (base / "master.salt").write_bytes(salt)
+    old_key = hashlib.pbkdf2_hmac("sha256", b"correct horse", salt, secrets.PBKDF2_ITERATIONS, 32)
+    Repo.new(base / "ids" / "x", [LOC], vault=Vault(old_key))  # (sealed under the old key)
+    assert secrets.PassphraseMaster(base, "correct horse").load() == old_key
+    c = Client(base, DirFetcher({}), None, master=None)
+    c.unlock("correct horse")
+    c.change_passphrase("correct horse", "battery staple")
+    assert not (base / "master.salt").exists() and (base / "master.wrapped").exists()
+    assert secrets.PassphraseMaster(base, "battery staple").load() == old_key
+    with pytest.raises(secrets.SecretsError):
+        secrets.PassphraseMaster(base, "correct horse").load()
 
 
 def test_keyring_master(tmp_path, monkeypatch):

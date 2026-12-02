@@ -55,7 +55,7 @@ def test_cli_keys_are_sealed(tmp_path, capsys, monkeypatch):
     assert (tmp_path / "a" / "keys.sealed").exists() and not (tmp_path / "a" / "keys.cbor").exists()
     assert (tmp_path / "a" / "recovery-0.key").stat().st_mode & 0o077 == 0
     monkeypatch.setenv("COULOMB_PASSPHRASE", "not the passphrase")
-    with pytest.raises(SystemExit, match="wrong key"):
+    with pytest.raises(SystemExit, match="wrong passphrase"):
         run(mcli.main, capsys, "-C", a, "post", "hello")
     monkeypatch.setenv("COULOMB_PASSPHRASE", "test passphrase")
     run(mcli.main, capsys, "-C", a, "post", "hello")
@@ -71,3 +71,46 @@ def test_cli_keys_are_sealed(tmp_path, capsys, monkeypatch):
     run(ccli.main, capsys, "-C", b, "seal")
     assert (tmp_path / "b" / "keys.sealed").exists() and not (tmp_path / "b" / "keys.cbor").exists()
     run(ccli.main, capsys, "-C", b, "whoami")
+
+
+def test_cli_passphrase_change(tmp_path, capsys, monkeypatch):
+    """`coulomb passphrase`: only keys.kdf changes; the old one stops working."""
+    import pytest
+
+    loc = f"file://{tmp_path / 'site'}/"
+    a = str(tmp_path / "a")
+    run(mcli.main, capsys, "-C", a, "init", "--name", "Alice", "--location", loc)
+    run(mcli.main, capsys, "-C", a, "post", "before")
+    sealed = (tmp_path / "a" / "keys.sealed").read_bytes()
+    monkeypatch.setenv("COULOMB_NEW_PASSPHRASE", "a new passphrase")
+    monkeypatch.setenv("COULOMB_PASSPHRASE", "wrong passphrase!")
+    with pytest.raises(SystemExit, match="wrong passphrase"):
+        run(ccli.main, capsys, "-C", a, "passphrase")
+    monkeypatch.setenv("COULOMB_PASSPHRASE", "test passphrase")
+    assert "passphrase changed" in run(ccli.main, capsys, "-C", a, "passphrase").out
+    assert (tmp_path / "a" / "keys.sealed").read_bytes() == sealed
+    with pytest.raises(SystemExit, match="wrong passphrase"):
+        run(mcli.main, capsys, "-C", a, "post", "nope")
+    monkeypatch.setenv("COULOMB_PASSPHRASE", "a new passphrase")
+    run(mcli.main, capsys, "-C", a, "post", "after")
+
+
+def test_cli_older_kdf_layout_converts(tmp_path):
+    """keys.kdf without "wrapped" (the vault key was PBKDF2(passphrase)
+    itself): it opens, and a change wraps that same key."""
+    import hashlib
+    import json
+    import os
+
+    from coulomb.vault import Vault, change_passphrase, passphrase_vault
+
+    d = tmp_path / "dev"
+    d.mkdir()
+    p = {"kdf": "pbkdf2-sha256", "salt": os.urandom(16).hex(), "iterations": 1000}
+    (d / "keys.kdf").write_text(json.dumps(p))
+    key = hashlib.pbkdf2_hmac("sha256", b"old passphrase", bytes.fromhex(p["salt"]), 1000, 32)
+    blob = Vault(key).seal(b"secret", b"t")
+    assert passphrase_vault(d, "old passphrase").unseal(blob, b"t") == b"secret"
+    change_passphrase(d, "old passphrase", "new passphrase")
+    assert "wrapped" in json.loads((d / "keys.kdf").read_text())
+    assert passphrase_vault(d, "new passphrase").unseal(blob, b"t") == b"secret"

@@ -6,8 +6,9 @@ see coulomb.vault). One provider per platform:
   iOS       a Keychain item, this-device-only, readable after first unlock
   desktop   the OS keyring (macOS Keychain, Windows Credential Locker, Secret
             Service on Linux), via the `keyring` package
-  browser   derived from a passphrase (PBKDF2-SHA256) on every visit; nothing
-            usable is stored, so a copied browser profile reveals nothing
+  browser   a random master key wrapped by one derived from a passphrase
+            (PBKDF2-SHA256) on every visit, so a copied browser profile
+            reveals nothing and the passphrase can change
   fallback  a 0600 file next to the data (secure=False: the UI says so)
 
 The Android and iOS providers use the bridges Briefcase apps ship with
@@ -51,28 +52,49 @@ class FileMaster:
 
 
 class PassphraseMaster:
-    """Browser: the master key is PBKDF2(passphrase, salt). Only the salt is
-    stored; a wrong passphrase shows up as a VaultError when unsealing."""
+    """Browser: a random master key, wrapped (master.wrapped: salt, then the
+    sealed key) by PBKDF2(passphrase, salt). A wrong passphrase raises
+    SecretsError. Changing it (`rewrap`) rewrites that one file; nothing
+    the master key seals changes. (Older: master.salt alone, the master
+    key being PBKDF2(passphrase, salt) itself; a change converts it.)"""
 
     kind, secure = "passphrase", True
+    AAD = b"coulomb-app/master"
 
     def __init__(self, base: str | Path, passphrase: str):
         if len(passphrase) < 8:
             raise SecretsError("use a passphrase of at least 8 characters")
         self.salt_path = Path(base) / "master.salt"
+        self.wrapped_path = Path(base) / "master.wrapped"
         self.passphrase = passphrase
 
     def _derive(self, salt: bytes) -> bytes:
         return hashlib.pbkdf2_hmac("sha256", self.passphrase.encode(), salt, PBKDF2_ITERATIONS, MASTER_LEN)
 
     def load(self) -> bytes | None:
+        from coulomb.vault import Vault, VaultError
+
+        if self.wrapped_path.exists():
+            blob = self.wrapped_path.read_bytes()
+            try:
+                return Vault(self._derive(blob[:16])).unseal(blob[16:], self.AAD)
+            except VaultError:
+                raise SecretsError("wrong passphrase") from None
         return self._derive(self.salt_path.read_bytes()) if self.salt_path.exists() else None
 
     def create(self) -> bytes:
-        self.salt_path.parent.mkdir(parents=True, exist_ok=True)
+        key = os.urandom(MASTER_LEN)
+        self.rewrap(key)
+        return key
+
+    def rewrap(self, key: bytes):
+        """Wrap `key` (the master key in use) with this passphrase."""
+        from coulomb.vault import Vault, write_atomic
+
+        self.wrapped_path.parent.mkdir(parents=True, exist_ok=True)
         salt = os.urandom(16)
-        self.salt_path.write_bytes(salt)
-        return self._derive(salt)
+        write_atomic(self.wrapped_path, salt + Vault(self._derive(salt)).seal(key, self.AAD))
+        self.salt_path.unlink(missing_ok=True)
 
 
 class KeyMaster:

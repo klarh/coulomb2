@@ -15,7 +15,7 @@ from .index import links_prefix
 from .repo import Repo
 from .sync import ALL, Selection, audit_source, lookup, served_by
 from .transport import HttpFetcher, make_target, round_fetcher
-from .vault import VaultError, cli_vault, write_atomic
+from .vault import VaultError, change_passphrase, cli_vault, write_atomic
 
 POST = "coulomb.microblog.post@1"
 
@@ -271,6 +271,31 @@ def cmd_retire(args):
         print(f"retired writer {b32(w)}")
 
 
+def cmd_passphrase(args):
+    """A new passphrase for this device's keys (COULOMB_PASSPHRASE and
+    COULOMB_NEW_PASSPHRASE, or asked on the terminal)."""
+    import getpass
+    import sys
+
+    from .vault import KDF_FILE
+
+    if not (Path(args.dir) / KDF_FILE).exists():
+        raise SystemExit("this device's keys aren't sealed (coulomb seal)")
+    old, new = os.environ.get("COULOMB_PASSPHRASE"), os.environ.get("COULOMB_NEW_PASSPHRASE")
+    if old is None or new is None:
+        if not sys.stdin.isatty():
+            raise SystemExit("set COULOMB_PASSPHRASE and COULOMB_NEW_PASSPHRASE, or run in a terminal")
+        old = getpass.getpass("Current passphrase: ") if old is None else old
+        new = getpass.getpass("New passphrase: ")
+        if getpass.getpass("Again: ") != new:
+            raise SystemExit("the passphrases differ")
+    try:
+        change_passphrase(args.dir, old, new)
+    except VaultError as e:
+        raise SystemExit(str(e)) from None
+    print("passphrase changed")
+
+
 def cmd_seal(args):
     """Seal a device's plaintext keys under a passphrase."""
     if cli_vault(args.dir) is not None:
@@ -440,6 +465,8 @@ def main(argv=None):
 
     s = sub.add_parser("seal", help="encrypt this device's keys under a passphrase")
     s.set_defaults(fn=cmd_seal)
+    sub.add_parser("passphrase", help="change the passphrase sealing this device's keys").set_defaults(
+        fn=cmd_passphrase)
     sub.add_parser("devices", help="this identity's devices").set_defaults(fn=cmd_devices)
     s = sub.add_parser("revoke-device", help="(admin) revoke a lost device: its writer, publisher and admin keys")
     s.add_argument("wid", help="the device's writer id (see `devices`)")

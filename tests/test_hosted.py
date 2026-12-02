@@ -332,3 +332,22 @@ def test_invite_needed_without_open_signup(tmp_path):
     _, page = b2.get("/" + open_link[len(BASE):].split("#")[0])
     assert "readonly" not in page and "name=code" in page
     srv.web.stop()
+
+
+def test_change_password(server):
+    a, other = Browser(server), Browser(server)
+    a.post("/app/signup", name="erin", password="12345678")
+    other.post("/app/login", name="erin", password="12345678")  # (signed in elsewhere too)
+    _, page = a.get("/app/devices")
+    assert "Change password" in page
+    _, page = a.post("/app/password", old="wrong one", new="abcdefgh", back="/app/devices")
+    assert "isn&#x27;t right" in page or "isn't right" in page
+    _, page = a.post("/app/password", old="12345678", new="abcdefgh", back="/app/devices")
+    assert "Password changed." in page
+    assert "Sign out" in a.get("/app/")[1]  # (this sign-in carries on)
+    assert "Sign in" in other.get("/app/")[1]  # (the other one ended)
+    server.restart()
+    assert "Sign out" in a.get("/app/")[1]  # (remembered, still)
+    b = Browser(server)
+    assert "wrong password" in b.post("/app/login", name="erin", password="12345678")[1]
+    assert "Sign out" in b.post("/app/login", name="erin", password="abcdefgh")[1]

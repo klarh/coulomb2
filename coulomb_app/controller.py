@@ -23,6 +23,7 @@ identities never races a call in flight.
 
 from __future__ import annotations
 
+import hmac
 import json
 import os
 import sys
@@ -37,11 +38,11 @@ from coulomb.vault import Vault, write_atomic
 from . import destinations as dst
 from .models import Post
 from .profile import Profile, normalize_location, now_ms, parse_iid
-from .secrets import PassphraseMaster, platform_master
+from .secrets import PassphraseMaster, SecretsError, platform_master
 
 WEB = sys.platform == "emscripten"
 
-CLIENT_METHODS = {"overview", "security", "unlock", "create", "create_from_invite", "join", "join_with_code", "recover", "remove_identity",
+CLIENT_METHODS = {"overview", "security", "unlock", "change_passphrase", "create", "create_from_invite", "join", "join_with_code", "recover", "remove_identity",
                   "use", "flush"}
 PROFILE_METHODS = {"whoami", "check_grant", "grant", "install_admin", "add_device_code", "cancel_device_code",
                    "device_requests", "inspect_request", "approve_device", "post", "follow", "following", "sync", "timeline",
@@ -288,9 +289,13 @@ class Client:
     def unlock(self, passphrase: str):
         """(Browser.) Unlock with the passphrase; a wrong one raises ValueError."""
         master = PassphraseMaster(self.base, passphrase)
-        if master.load() is None:  # identities from before passphrases: protect them now
-            master.create()
-        vault = Vault(master.load())
+        try:
+            key = master.load()
+        except SecretsError:
+            raise ValueError("wrong passphrase") from None
+        if key is None:  # identities from before passphrases: protect them now
+            key = master.create()
+        vault = Vault(key)
         if not all(self.profile(p).check_vault(vault) for p in self.ids()):
             raise ValueError("wrong passphrase")
         self.master, self._vault = master, vault
@@ -306,6 +311,24 @@ class Client:
             raise ValueError("wrong passphrase")
         self.master, self._vault = KeyMaster(key), vault
         self._migrate()
+
+    def change_passphrase(self, old: str, new: str):
+        """(Browser, web front end.) A new passphrase; the old one must be
+        right. Only the wrapping of the master key changes."""
+        current = self.master_key()
+        try:
+            ok = hmac.compare_digest(PassphraseMaster(self.base, old).load() or b"", current)
+        except SecretsError:
+            ok = False
+        if not ok:
+            raise ValueError("the current passphrase isn't right")
+        try:
+            master = PassphraseMaster(self.base, new)
+        except SecretsError as e:
+            raise ValueError(str(e)) from None
+        master.rewrap(current)
+        if isinstance(self.master, PassphraseMaster):
+            self.master = master
 
     def master_key(self) -> bytes:
         """The master key in use (the web front end seals it per session)."""

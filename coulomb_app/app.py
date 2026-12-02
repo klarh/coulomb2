@@ -2083,9 +2083,24 @@ class CoulombApp(toga.App):
                          muted(f"Keys and tokens protected by {store}."), flex=1),
                      align_items="center", margin_bottom=10),
                  self.share_you),
+            *([self._passphrase_card()] if sec.get("store") == "passphrase" else []),
             self.identities_card(),
             card(h2("Remove from this device"), self.remove_box),
         )
+
+    def _passphrase_card(self):
+        self.old_pass = toga.PasswordInput()
+        self.new_pass = toga.PasswordInput(placeholder="at least 8 characters", on_confirm=self.on_change_passphrase)
+        return card(h2("Passphrase"), field("Current passphrase", self.old_pass),
+                    field("New passphrase", self.new_pass),
+                    button("Change passphrase", self.on_change_passphrase, "primary"))
+
+    async def on_change_passphrase(self, widget):
+        if len(self.new_pass.value) < 8:
+            return self.set_status("Use a passphrase of at least 8 characters.", "err")
+        if await self.run("Changing", "change_passphrase", self.old_pass.value, self.new_pass.value) is not FAILED:
+            self.old_pass.value = self.new_pass.value = ""
+            self.set_status("Passphrase changed.", "ok")
 
     async def _profile_loaded(self):
         prof = await self.run("Loading", "about", self.pid)

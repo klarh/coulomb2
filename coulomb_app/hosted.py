@@ -395,13 +395,14 @@ class Web:
             "devices/code": lambda: self._make_code(acct, sess, form),
             "devices/cancel": lambda: self._cancel_code(acct, sess),
             "devices/approve": lambda: self._approve(acct, sess, form),
+            "password": lambda: self._change_password(acct, sess, form),
         }
         if route not in actions:
             return 404, {"Content-Type": "text/plain"}, b"not found"
 
         def act():
             out = actions[route]()
-            if route not in ("refresh", "devices/code", "devices/cancel"):
+            if route not in ("refresh", "devices/code", "devices/cancel", "password"):
                 acct.p.flush()  # (publishing trouble is shown as the status; the background retries)
             return out
 
@@ -867,7 +868,7 @@ class Web:
                 "<input type=hidden name=back value=/app/devices>"
                 "<label class=check><input type=checkbox name=admin value=1> It may manage devices too (admin)"
                 "</label><label class=check><input type=checkbox name=history value=1> It may read message history "
-                "from before</label><button>Make a code</button></form>"), False
+                "from before</label><button>Make a code</button></form>") + self._password_form(sess), False
         code = sess.pairing["code"]
         reqs = [r for r in p.device_requests() if r["id"] == sess.pairing["id"]]
         png = base64.b64encode(qr.png(qr.encode(code.upper()), scale=4)).decode()
@@ -886,7 +887,32 @@ class Web:
                     f"the same:</p><p class=check-words>{_e(r['words'])}</p><p class=emoji>{_e(r['emoji'])}</p>"
                     f"{approve}</div>")
         out += self._button(sess, "devices/cancel", "Cancel the code", "/app/devices")
-        return out, not reqs
+        return out + self._password_form(sess), not reqs
+
+    def _password_form(self, sess: Session) -> str:
+        return ("<h2>Password</h2><form method=post action=/app/password>"
+                f"{self._csrf(sess)}<input type=hidden name=back value=/app/devices>"
+                f"<input type=text name=name value='{_e(sess.name)}' autocomplete=username hidden>"
+                "<label>Current password <input name=old type=password autocomplete=current-password required>"
+                "</label><label>New password <input name=new type=password minlength=8 "
+                "autocomplete=new-password required></label><button>Change password</button></form>")
+
+    def _change_password(self, acct: Account, sess: Session, form: dict) -> str:
+        """A new password; every other sign-in of the account ends (someone
+        who knew the old one is out)."""
+        acct.client.change_passphrase(form.get("old", ""), form.get("new", ""))
+        with self.lock:
+            for t, s in list(self.sessions.items()):
+                if s.name == sess.name and t != sess.token:
+                    del self.sessions[t]
+        mine = self._session_file(sess.token)
+        for f in (self.base / "_sessions").glob("*.json"):
+            try:
+                if f != mine and json.loads(f.read_text())["name"] == sess.name:
+                    f.unlink()
+            except (OSError, ValueError, KeyError):
+                pass
+        return "Password changed."
 
     # --- HTML -------------------------------------------------------------------------------
 

@@ -78,30 +78,71 @@ def write_atomic(path, data: bytes, mode: int = 0o600):
 # --- the command line's vault: device keys sealed under a passphrase ------------------------
 
 KDF_ITERATIONS = 300_000
-KDF_FILE = "keys.kdf"  # {"kdf": "pbkdf2-sha256", "salt": hex, "iterations": n}: no secret
+# {"kdf": "pbkdf2-sha256", "salt": hex, "iterations": n, "wrapped": hex}: the
+# vault's random key, sealed under PBKDF2(passphrase), so the passphrase can
+# change (`change_passphrase`) without resealing anything. (Older: no
+# "wrapped", the vault key being PBKDF2(passphrase) itself; a change converts.)
+KDF_FILE = "keys.kdf"
+_WRAP_AAD = b"coulomb-vault/v1/wrapped"
 
 
-def passphrase_vault(path, passphrase: str, create: bool = False) -> Vault:
-    """A vault from PBKDF2(passphrase) for the device directory `path`; the
-    salt and work factor are kept in `keys.kdf` (created if `create`)."""
+def _kdf(passphrase: str, p: dict) -> bytes:
+    if len(passphrase) < 8:
+        raise VaultError("use a passphrase of at least 8 characters")
+    if p.get("kdf") != "pbkdf2-sha256":
+        raise VaultError(f"unknown key derivation {p.get('kdf')!r}")
+    return hashlib.pbkdf2_hmac("sha256", passphrase.encode(), bytes.fromhex(p["salt"]), int(p["iterations"]), 32)
+
+
+def _wrap(path, key: bytes, passphrase: str):
     import json
     from pathlib import Path
 
-    if len(passphrase) < 8:
-        raise VaultError("use a passphrase of at least 8 characters")
+    p = {"kdf": "pbkdf2-sha256", "salt": os.urandom(16).hex(), "iterations": KDF_ITERATIONS}
+    p["wrapped"] = Vault(_kdf(passphrase, p)).seal(key, _WRAP_AAD).hex()
+    write_atomic(Path(path) / KDF_FILE, json.dumps(p).encode(), 0o600)
+
+
+def _vault_key(path, passphrase: str) -> bytes:
+    import json
+    from pathlib import Path
+
     f = Path(path) / KDF_FILE
-    if f.exists():
-        p = json.loads(f.read_text())
-    elif create:
-        Path(path).mkdir(parents=True, exist_ok=True)
-        p = {"kdf": "pbkdf2-sha256", "salt": os.urandom(16).hex(), "iterations": KDF_ITERATIONS}
-        write_atomic(f, json.dumps(p).encode(), 0o644)
-    else:
+    if not f.exists():
         raise VaultError(f"no {KDF_FILE} in {path}")
-    if p.get("kdf") != "pbkdf2-sha256":
-        raise VaultError(f"unknown key derivation {p.get('kdf')!r}")
-    return Vault(hashlib.pbkdf2_hmac("sha256", passphrase.encode(), bytes.fromhex(p["salt"]),
-                                     int(p["iterations"]), 32))
+    p = json.loads(f.read_text())
+    k = _kdf(passphrase, p)
+    if "wrapped" not in p:
+        return k
+    try:
+        return Vault(k).unseal(bytes.fromhex(p["wrapped"]), _WRAP_AAD)
+    except VaultError:
+        raise VaultError("wrong passphrase") from None
+
+
+def passphrase_vault(path, passphrase: str, create: bool = False) -> Vault:
+    """The vault for the device directory `path`, opened with the
+    passphrase (a new one, with `keys.kdf`, if `create` and there's none).
+    A wrong passphrase raises VaultError."""
+    from pathlib import Path
+
+    if create and not (Path(path) / KDF_FILE).exists():
+        if len(passphrase) < 8:
+            raise VaultError("use a passphrase of at least 8 characters")
+        Path(path).mkdir(parents=True, exist_ok=True)
+        key = os.urandom(32)
+        _wrap(path, key, passphrase)
+        return Vault(key)
+    return Vault(_vault_key(path, passphrase))
+
+
+def change_passphrase(path, old: str, new: str):
+    """A new passphrase for the device directory `path`: only keys.kdf is
+    rewritten. A wrong `old` raises VaultError."""
+    key = _vault_key(path, old)
+    if len(new) < 8:
+        raise VaultError("use a passphrase of at least 8 characters")
+    _wrap(path, key, new)
 
 
 def cli_vault(path, create: bool = False, confirm: bool = False) -> Vault | None:
