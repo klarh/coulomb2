@@ -36,6 +36,41 @@ with no app: accounts sign up (with an invite, or none with
 an app as another device; each is an identity whose device lives on the
 server (coulomb_app/hosted.py). Signed-in accounts sync in the
 background; sign-ins are remembered across restarts (--web-remember-days).
+
+--config FILE reads the same settings from a TOML file (flags given on the
+command line win; relative paths are from the file's folder):
+
+    public_url = "https://box.example.ts.net/"
+    listen = "127.0.0.1:8080"
+    store = "sqlite:///state.db"
+    key = "service.key"
+    open = true                 # any identity listing a service here may enroll
+    tenants = ["c1i…=https://…/"]
+
+    [roles]                     # what runs here (the rest doesn't)
+    host = true
+    inbox = true
+    prekeys = true
+    sequencer = true
+    push = false
+    witness = false
+
+    [host]
+    open_signup = false
+    quota_mb = 1024
+
+    [web]
+    enabled = true
+    dir = "web"
+    remember_days = 30
+
+    [tls]
+    cert = "cert.pem"
+    key = "key.pem"
+
+GET /.well-known/coulomb.json says what a server offers: its address and
+key, each role's URL, whether it enrolls anyone and takes sign-ups, and
+the web front end's address.
 """
 
 from __future__ import annotations
@@ -86,16 +121,46 @@ def make_roles(key: SigningKey, kv: KV, fetcher, roles=ROLES, tenants=(), open: 
     return out
 
 
+WELL_KNOWN = "/.well-known/coulomb.json"
+
+
+def server_info(roles: dict[str, Service], public_url: str, open: bool = False, web: bool = False) -> dict:
+    """What GET /.well-known/coulomb.json says: where each role answers, and
+    who may use them (enrolling: "open" -- any identity listing a service
+    here -- or "listed"; sign-up on the content host: "open" or "invite")."""
+    from .ids import b32
+
+    key = next(iter(roles.values())).key.public if roles else None
+    info = {"coulomb": 1, "url": public_url, "key": b32(key) if key else None,
+            "roles": {s.kind: public_url + path.strip("/") + "/" for path, s in roles.items()},
+            "enroll": "open" if open else "listed"}
+    host = roles.get("/host")
+    if isinstance(host, Host):
+        info["sites"] = public_url + "s/{name}/"
+        info["signup"] = "open" if host.open_signup else "invite"
+    info["web"] = public_url + "app/" if web else None
+    return info
+
+
 def respond(roles: dict[str, Service], method: str, path: str, body: bytes = b"", headers: dict | None = None,
-            web=None) -> tuple[int, dict, bytes]:
+            web=None, info: dict | None = None) -> tuple[int, dict, bytes]:
     """(status, headers, body) for one HTTP request. `headers`: the
     request's, lower-case names. `web`: the browser front end
-    (coulomb_app.hosted), at / and /app/."""
+    (coulomb_app.hosted), at / and /app/. `info`: what
+    /.well-known/coulomb.json says (`server_info`)."""
     full, path = path, path.split("?")[0]
     if web is not None and (path == "/" or path == "/app" or path.startswith("/app/")):
         return web.handle(method, full, body, headers or {})  # (with its query: the emoji picker's search)
     if method == "OPTIONS":
         return 204, dict(CORS), b""
+    if path == WELL_KNOWN and info is not None:
+        if method not in ("GET", "HEAD"):
+            return 405, {"Allow": "GET", **CORS}, b""
+        import json
+
+        out = json.dumps(info, indent=1).encode()
+        return 200, {"Content-Type": "application/json", "Cache-Control": "max-age=300", **CORS}, \
+            out if method == "GET" else b""
     host = roles.get("/host")
     if path.startswith("/s/") and isinstance(host, Host):
         if method not in ("GET", "HEAD"):
@@ -121,8 +186,9 @@ def dispatch(roles: dict[str, Service], path: str, body: bytes) -> tuple[int, by
     return status, out
 
 
-def wsgi_app(roles: dict[str, Service], web=None):
-    """A WSGI application serving `roles` (and `web`, the browser front end)."""
+def wsgi_app(roles: dict[str, Service], web=None, info: dict | None = None):
+    """A WSGI application serving `roles` (and `web`, the browser front end;
+    `info`, the well-known description)."""
     limit = max(max_request(roles), web.max_request if web else 0)
 
     def app(environ, start_response):
@@ -134,7 +200,7 @@ def wsgi_app(roles: dict[str, Service], web=None):
         hdrs = {k[5:].lower().replace("_", "-"): v for k, v in environ.items() if k.startswith("HTTP_")}
         qs = environ.get("QUERY_STRING")
         path = environ.get("PATH_INFO", "") + (f"?{qs}" if qs else "")
-        status, headers, out = respond(roles, environ.get("REQUEST_METHOD", "GET"), path, body, hdrs, web)
+        status, headers, out = respond(roles, environ.get("REQUEST_METHOD", "GET"), path, body, hdrs, web, info)
         start_response(STATUS[status], [*headers.items(), ("Content-Length", str(len(out)))])
         return [out]
 
@@ -142,7 +208,7 @@ def wsgi_app(roles: dict[str, Service], web=None):
 
 
 def serve(roles: dict[str, Service], host: str = "127.0.0.1", port: int = 8080,
-          tls: tuple[str, str] | None = None, web=None):  # pragma: no cover -- a socket
+          tls: tuple[str, str] | None = None, web=None, info: dict | None = None):  # pragma: no cover -- a socket
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
     limit = max(max_request(roles), web.max_request if web else 0)
@@ -155,7 +221,7 @@ def serve(roles: dict[str, Service], host: str = "127.0.0.1", port: int = 8080,
                 self.end_headers()
                 return
             status, headers, out = respond(roles, method, self.path, self.rfile.read(n) if n else b"",
-                                           {k.lower(): v for k, v in self.headers.items()}, web)
+                                           {k.lower(): v for k, v in self.headers.items()}, web, info)
             self.send_response(status)
             for k, v in headers.items():
                 self.send_header(k, v)
@@ -198,10 +264,99 @@ def load_key(path: str) -> SigningKey:
     return SigningKey(kp.read_bytes())
 
 
+class ConfigError(ValueError):
+    pass
+
+
+# [table] key -> (argparse dest, type); "" is the top level
+CONFIG = {
+    "": {"public_url": ("public_url", str), "listen": ("listen", str), "store": ("store", str),
+         "key": ("key", str), "open": ("open", bool), "tenants": ("tenant", list)},
+    "host": {"open_signup": ("open_signup", bool), "quota_mb": ("quota_mb", int)},
+    "web": {"enabled": ("web", bool), "dir": ("web_dir", str), "remember_days": ("web_remember_days", int)},
+    "tls": {"cert": ("tls_cert", str), "key": ("tls_key", str)},
+}
+PATHS = {"key", "web_dir", "tls_cert", "tls_key"}  # (relative to the config file's folder)
+
+
+def load_config(path: str) -> dict:
+    """Argument defaults from a TOML config file (see the module doc).
+    Unknown keys and wrong types are errors, so a typo doesn't quietly
+    leave something on or off."""
+    import tomllib
+
+    f = Path(path)
+    try:
+        doc = tomllib.loads(f.read_text())
+    except OSError as e:
+        raise ConfigError(f"{path}: {e.strerror or e}") from None
+    except tomllib.TOMLDecodeError as e:
+        raise ConfigError(f"{path}: {e}") from None
+    here = f.resolve().parent
+    out: dict = {}
+
+    def where(table, k):
+        return f"{path}: {'[' + table + '] ' if table else ''}{k}"
+
+    for table, items in doc.items():
+        if table == "roles":
+            if not isinstance(items, dict):
+                raise ConfigError(f"{path}: [roles] is a table of role = true/false")
+            for r, on in items.items():
+                if r not in ROLES:
+                    raise ConfigError(f"{where('roles', r)}: no such role (roles: {', '.join(ROLES)})")
+                if not isinstance(on, bool):
+                    raise ConfigError(f"{where('roles', r)} must be true or false")
+            on = [r for r in ROLES if items.get(r)]
+            if not on:
+                raise ConfigError(f"{path}: [roles] turns every role off")
+            out["roles"] = ",".join(on)
+            continue
+        scope, pairs = (table, items) if isinstance(items, dict) else ("", {table: items})
+        if scope not in CONFIG:
+            raise ConfigError(f"{path}: no such setting or table {table!r}")
+        for k, v in pairs.items():
+            if k not in CONFIG[scope]:
+                raise ConfigError(f"{where(scope, k)}: no such setting")
+            dest, typ = CONFIG[scope][k]
+            if typ is int and isinstance(v, bool) or not isinstance(v, typ) \
+                    or typ is list and not all(isinstance(x, str) for x in v):
+                kind = {str: "text", bool: "true or false", int: "a whole number", list: "a list of texts"}[typ]
+                raise ConfigError(f"{where(scope, k)} must be {kind}")
+            if dest in PATHS and not Path(v).is_absolute():
+                v = str(here / v)
+            elif dest == "store" and v.startswith("sqlite:///") and not Path(v[10:]).is_absolute():
+                v = f"sqlite:///{here / v[10:]}"
+            if dest == "listen":
+                h, sep, port = v.rpartition(":")
+                if not sep or not port.isdigit():
+                    raise ConfigError(f"{where(scope, k)} is host:port, e.g. 127.0.0.1:8080")
+                out["host"], out["port"] = h.strip("[]") or "127.0.0.1", int(port)
+                continue
+            out[dest] = v
+    return out
+
+
+def _with_config(p, argv) -> None:
+    """Set the parser's defaults from --config, if given (flags still win)."""
+    import argparse
+
+    pre = argparse.ArgumentParser(add_help=False)
+    pre.add_argument("--config")
+    c, _ = pre.parse_known_args(argv)
+    if c.config:
+        known = {a.dest for a in p._actions}
+        try:
+            p.set_defaults(**{k: v for k, v in load_config(c.config).items() if k in known})
+        except ConfigError as e:
+            p.error(str(e))
+
+
 def parse_args(argv=None):
     import argparse
 
     p = argparse.ArgumentParser(prog="coulomb-serve", description=__doc__.split("\n\n")[0])
+    p.add_argument("--config", metavar="FILE", help="settings from a TOML file (see the docs); flags win")
     p.add_argument("--dev", metavar="DIR", help="a self-contained server in DIR: every role, open, its key and "
                                                "store inside (delete DIR to start over)")
     p.add_argument("--invite", action="append", default=[], metavar="NAME",
@@ -225,6 +380,7 @@ def parse_args(argv=None):
     p.add_argument("--public-url", help="where others reach this server (default http://HOST:PORT/)")
     p.add_argument("--tls-cert", help="serve https with this certificate (PEM) ...")
     p.add_argument("--tls-key", help="... and this key")
+    _with_config(p, argv)
     a = p.parse_args(argv)
     if a.dev:
         d = Path(a.dev)
@@ -255,6 +411,8 @@ def build(a) -> dict[str, Service]:
         tenants.append((parse_identity(iid), [url]))
     if a.dev:
         Path(a.dev).mkdir(parents=True, exist_ok=True)
+    if a.store.startswith("sqlite:///"):  # (its folder, as for the key: a first run sets things up)
+        Path(a.store[len("sqlite:///"):]).parent.mkdir(parents=True, exist_ok=True)
     kv = open_kv(a.store, now_ms)
     kv.put("server", "public_url", a.public_url.encode())  # (for `coulomb-serve invite` later)
     return make_roles(load_key(a.key), kv, HttpFetcher(), roles, tenants, a.open, public_url=a.public_url,
@@ -280,6 +438,8 @@ def admin(argv) -> int:
     p.add_argument("--key", default="service.key")
     p.add_argument("--store", default="memory:")
     p.add_argument("--roles", default="all")
+    p.add_argument("--config", metavar="FILE")
+    _with_config(p, argv[1:])
     a = p.parse_args(argv[1:])
     if a.dev:
         a.key, a.store = str(Path(a.dev) / "service.key"), f"sqlite:///{Path(a.dev) / 'state.db'}"
@@ -332,10 +492,12 @@ def main(argv=None):  # pragma: no cover -- a server entry point
 
         web = Web(roles, a.public_url, a.web_dir or default_dir(a.dev), a.web_remember_days)
         print(f"\nin a browser (no app needed): {a.public_url}app/", flush=True)
+    info = server_info(roles, a.public_url, a.open, web is not None)
+    print(f"what it offers: {a.public_url}{WELL_KNOWN.lstrip('/')}", flush=True)
     if a.dev:
         print(f"\ndev server: everything is in {a.dev} (delete it to start over). More invites:\n"
               f"  coulomb-serve invite NAME --dev {a.dev}", flush=True)
-    serve(roles, a.host, a.port, (a.tls_cert, a.tls_key) if a.tls_cert else None, web)
+    serve(roles, a.host, a.port, (a.tls_cert, a.tls_key) if a.tls_cert else None, web, info)
 
 
 if __name__ == "__main__":  # pragma: no cover

@@ -126,3 +126,115 @@ def test_wsgi_app_routes_roles(world):
     assert status[-1] == "404 Not Found"  # not a role of this server
     app({"REQUEST_METHOD": "GET", "PATH_INFO": "/sequencer"}, start)
     assert status[-1] == "405 Method Not Allowed"
+
+
+# --- a config file, and what a server says it offers ---------------------------------------------
+
+CONFIG = """\
+public_url = "https://box.example.ts.net/"
+listen = "0.0.0.0:8090"
+store = "sqlite:///data/state.db"
+key = "data/service.key"
+open = true
+
+[roles]
+host = true
+inbox = true
+prekeys = true
+sequencer = true
+push = false
+
+[host]
+open_signup = true
+quota_mb = 50
+
+[web]
+enabled = true
+dir = "accounts"
+remember_days = 7
+"""
+
+
+def test_config_file(tmp_path):
+    from coulomb.serve import load_config, parse_args
+
+    f = tmp_path / "server.toml"
+    f.write_text(CONFIG)
+    c = load_config(str(f))
+    assert c == {"public_url": "https://box.example.ts.net/", "host": "0.0.0.0", "port": 8090,
+                 "store": f"sqlite:///{tmp_path}/data/state.db", "key": f"{tmp_path}/data/service.key",
+                 "open": True, "roles": "inbox,prekeys,sequencer,host", "open_signup": True, "quota_mb": 50,
+                 "web": True, "web_dir": f"{tmp_path}/accounts", "web_remember_days": 7}
+    a = parse_args(["--config", str(f), "--port", "9000", "--roles", "push"])  # (flags win)
+    assert (a.port, a.roles, a.host, a.quota_mb, a.web) == (9000, "push", "0.0.0.0", 50, True)
+    assert a.public_url == "https://box.example.ts.net/"
+    assert load_config(_toml(tmp_path, 'listen = "[::1]:8080"\nstore = "memory:"'))["host"] == "::1"
+
+
+def _toml(tmp_path, text):
+    f = tmp_path / "c.toml"
+    f.write_text(text)
+    return str(f)
+
+
+@pytest.mark.parametrize(("text", "says"), [
+    ("prot = 8080", "prot: no such setting"),
+    ("[roles]\nhosting = true", "no such role"),
+    ("[roles]\nhost = false", "turns every role off"),
+    ("[roles]\nhost = 1", "must be true or false"),
+    ('[host]\nquota_mb = "lots"', "must be a whole number"),
+    ("[host]\nopen_signup = 1", "must be true or false"),
+    ("[web]\nremember_days = true", "must be a whole number"),
+    ('listen = "8080"', "host:port"),
+    ("tenants = [1]", "a list of texts"),
+    ("[mail]\nx = 1", "no such setting or table"),
+    ("open = ", "Invalid"),
+])
+def test_config_mistakes_are_errors(tmp_path, text, says):
+    from coulomb.serve import ConfigError, load_config, parse_args
+
+    with pytest.raises(ConfigError, match=says):
+        load_config(_toml(tmp_path, text))
+    with pytest.raises(SystemExit):  # (the command line says so and stops)
+        parse_args(["--config", str(tmp_path / "c.toml")])
+
+
+def test_admin_commands_read_the_config(tmp_path, capsys):
+    from coulomb.host import parse_invite
+    from coulomb.serve import admin, build, parse_args
+
+    f = tmp_path / "server.toml"
+    f.write_text(CONFIG)
+    build(parse_args(["--config", str(f)]))  # (the server records its address in the store)
+    assert admin(["invite", "erin", "--config", str(f)]) == 0
+    inv = parse_invite(capsys.readouterr().out.strip())
+    assert inv["name"] == "erin" and inv["url"] == "https://box.example.ts.net/host/"
+    assert set(inv["roles"]) == {"inbox", "prekeys", "sequencer"}  # (no push here)
+
+
+def test_well_known(world):
+    import json
+
+    from coulomb.serve import WELL_KNOWN, respond, server_info
+
+    key = SigningKey.generate()
+    roles = make_roles(key, MemoryKV(world.clock), world.fetcher, ("inbox", "host"), clock=world.clock,
+                       public_url=SVC, open_signup=True)
+    info = server_info(roles, SVC, open=True, web=True)
+    status, headers, out = respond(roles, "GET", WELL_KNOWN, info=info)
+    assert status == 200 and headers["Content-Type"] == "application/json"
+    assert headers["Access-Control-Allow-Origin"] == "*"  # (an app in a browser may read it)
+    from coulomb.ids import b32
+
+    assert json.loads(out) == {"coulomb": 1, "url": SVC, "key": b32(key.public),
+                               "roles": {"inbox": SVC + "inbox/", "host": SVC + "host/"}, "enroll": "open",
+                               "sites": SVC + "s/{name}/", "signup": "open", "web": SVC + "app/"}
+    assert respond(roles, "POST", WELL_KNOWN, info=info)[0] == 405
+    only = make_roles(key, MemoryKV(world.clock), world.fetcher, ("push",), clock=world.clock)
+    small = server_info(only, SVC)
+    assert small["roles"] == {"push": SVC + "push/"} and small["enroll"] == "listed" and small["web"] is None
+    assert "signup" not in small and "sites" not in small
+    status = []
+    out = b"".join(wsgi_app(only, info=small)({"REQUEST_METHOD": "GET", "PATH_INFO": WELL_KNOWN},
+                                               lambda s, h: status.append(s)))
+    assert status == ["200 OK"] and json.loads(out)["roles"] == {"push": SVC + "push/"}
