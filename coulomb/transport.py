@@ -39,11 +39,15 @@ class PushRejected(IOError):
     push that isn't a fast-forward): another device won a race (C.D)."""
 
 
+RESPONSE_MAX = 80 * 1024 * 1024  # (above the largest pack)
+
+
 def http_request(method: str, url: str, headers: dict | None = None, body: bytes | None = None,
-                 timeout: float = 30) -> tuple[int, bytes]:
+                 timeout: float = 30, allow=None) -> tuple[int, bytes]:
     """The one place the core speaks HTTP: (status, body bytes); raises
-    FetchError only when no response arrived. urllib natively; synchronous
-    XMLHttpRequest under Pyodide (a browser has no sockets), see `webio`."""
+    FetchError only when no response arrived, or a body passes RESPONSE_MAX.
+    urllib natively; synchronous XMLHttpRequest under Pyodide (a browser has
+    no sockets), see `webio`. `allow(url)`: whether a redirect may go there."""
     import sys
 
     if sys.platform == "emscripten":
@@ -51,13 +55,31 @@ def http_request(method: str, url: str, headers: dict | None = None, body: bytes
 
         return xhr_request(method, url, headers or {}, body, timeout)
     req = urllib.request.Request(url, data=body, method=method, headers=headers or {})
+    opener = urllib.request.build_opener(_Redirects(allow)) if allow else None
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
-            return r.status, r.read()
+        with (opener.open if opener else urllib.request.urlopen)(req, timeout=timeout) as r:
+            return r.status, _read(r, url)
     except urllib.error.HTTPError as e:
-        return e.code, e.read()
+        return e.code, _read(e, url)
     except (urllib.error.URLError, TimeoutError, OSError) as e:
         raise FetchError(f"{method} {url}: {e}") from e
+
+
+def _read(r, url: str) -> bytes:
+    data = r.read(RESPONSE_MAX + 1)
+    if len(data) > RESPONSE_MAX:
+        raise FetchError(f"{url}: response too large")
+    return data
+
+
+class _Redirects(urllib.request.HTTPRedirectHandler):
+    def __init__(self, allow):
+        self.allow = allow
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not self.allow(newurl):
+            raise FetchError(f"{req.full_url}: redirected to {newurl}, which isn't allowed")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
 class Fetcher(Protocol):
@@ -91,13 +113,17 @@ class DirFetcher:
 
 
 class HttpFetcher:
-    def __init__(self, timeout: float = 30, user_agent: str = "coulomb/0.9"):
+    def __init__(self, timeout: float = 30, user_agent: str = "coulomb/0.9", allow=None):
+        """`allow(url)`: whether to fetch from there (and follow redirects there)."""
         self.timeout = timeout
         self.user_agent = user_agent
+        self.allow = allow
         self.log: list[str] = []
 
     def get(self, url: str, mutable: bool = False) -> bytes | None:
         self.log.append(url)
+        if self.allow and not self.allow(url):
+            raise FetchError(f"{url}: not allowed from here")
         if url.startswith("file://"):
             try:
                 return Path(url[7:]).read_bytes()
@@ -105,7 +131,8 @@ class HttpFetcher:
                 return None
         if mutable:  # defeat caches that ignore Cache-Control on mutable heads
             url += ("&" if "?" in url else "?") + f"_={int(time.time() * 1000)}"
-        status, data = http_request("GET", url, {"User-Agent": self.user_agent}, timeout=self.timeout)
+        status, data = http_request("GET", url, {"User-Agent": self.user_agent}, timeout=self.timeout,
+                                    allow=self.allow)
         if status in (404, 410):
             return None
         if status != 200:

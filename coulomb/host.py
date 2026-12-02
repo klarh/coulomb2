@@ -15,6 +15,11 @@ the new one (a recovery: then the new one's recovery event must verify).
 
 Every file verifies itself, so the host is trusted for availability only.
 Files live in the key-value store (`coulomb.kv`): one namespace per site.
+
+A site's owner can publish any file, scripts included, so sites are served
+sandboxed (SITE_HEADERS): no scripts, forms or plugins run, and a page
+gets an origin of its own, so it can't act as anything else on the server.
+`sites_url` serves them from another address altogether.
 """
 
 from __future__ import annotations
@@ -46,6 +51,14 @@ def valid_path(p) -> bool:
             and not any(seg in ("", ".", "..") for seg in p.split("/")) and p.isprintable())
 
 
+# (a page's own <meta> CSP can only narrow this, never lift it)
+SITE_HEADERS = {
+    "Content-Security-Policy": "sandbox; default-src 'none'; img-src 'self' data:; style-src 'self'; "
+                               "media-src 'self'; base-uri 'none'; form-action 'none'",
+    "X-Content-Type-Options": "nosniff",
+}
+
+
 def _h(b: bytes) -> str:
     return hashlib.sha256(b).hexdigest()[:32]
 
@@ -53,13 +66,16 @@ def _h(b: bytes) -> str:
 # --- invites ----------------------------------------------------------------------------------
 
 def invite_text(service_url: str, key: bytes, code: bytes, name: str | None = None,
-                roles: dict[str, str] | None = None) -> str:
+                roles: dict[str, str] | None = None, sites: str | None = None) -> str:
     """What a friend pastes into the app: the host, its key, the one-time
-    code, the site name (if the operator chose it), and the server's other
-    roles ({kind: url}: their inbox, prekeys, sequencer, push)."""
+    code, the site name (if the operator chose it), the server's other
+    roles ({kind: url}: their inbox, prekeys, sequencer, push), and where
+    sites are (if not under the host's /s/)."""
     d = {"u": service_url, "k": key, "c": code}
     if name:
         d["n"] = name
+    if sites and sites != service_url.rsplit("host/", 1)[0] + "s/":
+        d["s"] = sites
     if roles:  # (a role at the server's usual path is just its kind: shorter to paste)
         base = service_url.rsplit("host/", 1)[0]
         d["r"] = [k if u == f"{base}{k}/" else [k, u] for k, u in sorted(roles.items())]
@@ -67,7 +83,7 @@ def invite_text(service_url: str, key: bytes, code: bytes, name: str | None = No
 
 
 def parse_invite(text: str) -> dict:
-    """{"url", "key", "code", "name" (or None), "roles": {kind: url}}."""
+    """{"url", "key", "code", "name" (or None), "roles": {kind: url}, "sites"}."""
     t = "".join(text.split())
     if not t.startswith(INVITE_PREFIX):
         raise ValueError("that isn't an invite (it starts with coulomb-invite:)")
@@ -75,11 +91,13 @@ def parse_invite(text: str) -> dict:
         d = decode(unb32(t[len(INVITE_PREFIX):]))
         base = d["u"].rsplit("host/", 1)[0]
         roles = dict((r, f"{base}{r}/") if isinstance(r, str) else tuple(r) for r in d.get("r") or ())
-        out = {"url": d["u"], "key": d["k"], "code": d["c"], "name": d.get("n"), "roles": roles}
+        out = {"url": d["u"], "key": d["k"], "code": d["c"], "name": d.get("n"), "roles": roles,
+               "sites": d.get("s") or f"{base}s/"}
     except (ValueError, KeyError, TypeError):
         raise ValueError("that invite is damaged (copy all of it)") from None
-    if not (isinstance(out["url"], str) and isinstance(out["key"], bytes) and isinstance(out["code"], bytes)):
-        raise ValueError("that invite is damaged (copy all of it)")  # noqa: TRY004 -- a user's input
+    if not (isinstance(out["url"], str) and isinstance(out["key"], bytes) and isinstance(out["code"], bytes)
+            and isinstance(out["sites"], str) and out["sites"].endswith("/")):
+        raise ValueError("that invite is damaged (copy all of it)")
     return out
 
 
@@ -98,15 +116,21 @@ class Host(Service):
 
     def __init__(self, key: SigningKey, kv: KV | None = None, clock: Callable[[], int] = now_ms, net=None,
                  base_url: str = "http://localhost:8080/", fetcher=None, quota: int = QUOTA,
-                 open_signup: bool = False):
+                 open_signup: bool = False, sites_url: str | None = None):
         super().__init__(key, kv, clock, net)
         self.base_url = base_url if base_url.endswith("/") else base_url + "/"
+        self.sites_url = (sites_url.rstrip("/") + "/") if sites_url else self.base_url + "s/"
         self.quota, self.open_signup = quota, open_signup
         self.fetcher = fetcher  # (for other locations of an identity's recovery events)
         self._auth: dict[str, tuple] = {}  # name -> (identity.cbor bytes, store, VerifiedAuthority)
 
     def site_url(self, name: str) -> str:
-        return f"{self.base_url}s/{name}/"
+        return f"{self.sites_url}{name}/"
+
+    @property
+    def separate(self) -> bool:
+        """Sites are served from their own address, not under /s/."""
+        return self.sites_url != self.base_url + "s/"
 
     # -- operator side (the CLI calls these directly on the store) --
 
@@ -316,13 +340,14 @@ class Host(Service):
     def serve(self, rest: str) -> tuple[int, dict, bytes]:
         name, _, path = rest.partition("/")
         if not NAME.match(name):
-            return 404, {}, b""
+            return 404, dict(SITE_HEADERS), b""
         if path == "" or path.endswith("/"):
             path += "index.html"
         data = self.kv.get("site/" + name, path) if valid_path(path) else None
         if data is None:
-            return 404, {"Cache-Control": "no-cache"}, b""
-        return 200, {"Content-Type": layout.content_type(path), "Cache-Control": layout.cache_control(path)}, data
+            return 404, {"Cache-Control": "no-cache", **SITE_HEADERS}, b""
+        return 200, {"Content-Type": layout.content_type(path), "Cache-Control": layout.cache_control(path),
+                     **SITE_HEADERS}, data
 
 
 def _active(auth) -> dict[bytes, bytes]:

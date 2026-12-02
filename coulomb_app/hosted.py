@@ -47,7 +47,7 @@ import urllib.parse
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from coulomb.serve import invite_for, respond
+from coulomb.serve import invite_for, respond, respond_sites
 from coulomb.services import HttpNet
 from coulomb.transport import FetchError, HttpFetcher
 from coulomb.vault import Vault, VaultError, write_atomic
@@ -68,11 +68,63 @@ TOO_MANY = 5  # failed sign-ins for one name, then a pause
 PAUSE_S = 60
 
 
+def reachable(public: str):
+    """Which addresses the server may reach for its web accounts (`allow` for
+    the HTTP client): what anyone signed up can make it fetch. https; plain
+    http only on a private network; private networks (a LAN, Tailscale)
+    only from a server on one; this machine and link-local addresses (cloud
+    metadata) only from a server on this machine. Never file:."""
+    here = _where(urllib.parse.urlsplit(public).hostname or "")
+
+    def allow(url: str) -> bool:
+        u = urllib.parse.urlsplit(url)
+        if u.scheme not in ("https", "http") or not u.hostname:
+            return False
+        there = _where(u.hostname)
+        if u.scheme == "http" and there == "public":
+            return False
+        return there == "public" or there == "private" and here != "public" or here == "local"
+
+    return allow
+
+
+@functools.lru_cache(maxsize=512)
+def _where_cached(host: str, minute: int) -> str:
+    import ipaddress
+    import socket
+
+    if host == "localhost" or host.endswith(".localhost"):
+        return "local"
+    if host.endswith(".ts.net"):
+        return "private"
+    try:
+        ips = [ipaddress.ip_address(host.strip("[]"))]
+    except ValueError:
+        try:
+            ips = [ipaddress.ip_address(a[4][0].split("%")[0]) for a in socket.getaddrinfo(host, None)]
+        except (OSError, UnicodeError, ValueError):
+            return "public"  # (it won't connect either)
+    ranks = {"local": 2, "private": 1, "public": 0}
+    worst = "public"
+    for ip in ips:
+        ip = getattr(ip, "ipv4_mapped", None) or ip
+        kind = "local" if ip.is_loopback or ip.is_link_local or ip.is_unspecified else \
+            "private" if ip.is_private or ip in ipaddress.ip_network("100.64.0.0/10") else "public"
+        worst = max(worst, kind, key=ranks.__getitem__)
+    return worst
+
+
+def _where(host: str) -> str:
+    """"local" (this machine, link-local), "private" (a LAN, Tailscale) or
+    "public"; for a name, the most inward address it resolves to."""
+    return _where_cached(host.lower(), int(time.time() // 60))
+
+
 class LoopNet:
     """Service calls: this server's own roles in-process, others over HTTP."""
 
     def __init__(self, roles, public: str):
-        self.roles, self.public, self.http = roles, public, HttpNet()
+        self.roles, self.public, self.http = roles, public, HttpNet(allow=reachable(public))
 
     def __call__(self, url: str, body: bytes) -> bytes:
         if url.startswith(self.public):
@@ -87,10 +139,14 @@ class LoopFetcher:
     """Reading sites: this server's own in-process, others over HTTP."""
 
     def __init__(self, roles, public: str):
-        self.roles, self.public, self.http = roles, public, HttpFetcher()
+        self.roles, self.public, self.http = roles, public, HttpFetcher(allow=reachable(public))
         self.log: list[str] = []  # (kept empty: a long-running server)
 
     def get(self, url: str, mutable: bool = False) -> bytes | None:
+        host = self.roles.get("/host")
+        if host is not None and host.separate and url.startswith(host.sites_url):
+            status, _, out = respond_sites(self.roles, "GET", "/" + url[len(host.sites_url):].split("?")[0])
+            return out if status == 200 else None
         if url.startswith(self.public):
             status, _, out = respond(self.roles, "GET", "/" + url[len(self.public):].split("?")[0])
             return out if status == 200 else None
@@ -153,10 +209,14 @@ class Web:
                  background: bool = True, sync_every: float = SYNC_EVERY_S):
         self.roles, self.public, self.base = roles, public_url, Path(base)
         self.host = roles.get("/host")
+        self._local = (public_url,) + ((self.host.sites_url,) if self.host is not None else ())
+        self._reachable = reachable(public_url)
         if self.host is None:
             raise ValueError("the web front end needs the content host role")
         self.net, self.fetcher = LoopNet(roles, public_url), LoopFetcher(roles, public_url)
         self.secure = public_url.startswith("https:")
+        # (over https, __Host-: no other host -- a sibling domain -- can set or shadow it)
+        self.cookie_name = "__Host-" + COOKIE if self.secure else COOKIE
         self.remember_s = remember_days * 86400
         self.sessions: dict[str, Session] = {}
         self.accounts: dict[str, Account] = {}
@@ -245,6 +305,8 @@ class Web:
         sess = self._session(headers)
         form: dict = {}
         files: list = []
+        if method == "POST" and not _same_origin(headers, self.public):
+            return 403, {"Content-Type": "text/plain"}, b"forbidden"
         if method == "POST":
             ctype = headers.get("content-type", "")
             if ctype.startswith("multipart/form-data"):
@@ -278,7 +340,7 @@ class Web:
                 sess.flash = ("err", str(e) or type(e).__name__)
                 return 303, {"Location": _back(form)}, b""
             print(f"web: {method} {path}: {e!r}", file=sys.stderr, flush=True)
-            return 500, {"Content-Type": "text/plain; charset=utf-8"}, f"error: {e}".encode()
+            return 500, {"Content-Type": "text/plain; charset=utf-8"}, b"Something went wrong."
 
     def _get(self, route: str, acct: Account, sess: Session, query: dict | None = None):
         parts = route.split("/", 1)
@@ -324,7 +386,7 @@ class Web:
             "repost": lambda: p().repost(form["id"], True),
             "unrepost": lambda: p().repost(form["id"], False),
             "delete": lambda: p().delete(form["id"]),
-            "follow": lambda: p().follow(form["identity"], form["location"]),
+            "follow": lambda: p().follow(form["identity"], self._followable(form["location"])),
             "unfollow": lambda: p().unfollow(form["identity"]),
             "send": lambda: p().send_message(form["identity"], _text(form, "text")),
             "devices/code": lambda: self._make_code(acct, sess, form),
@@ -353,12 +415,12 @@ class Web:
     def _session(self, headers: dict) -> Session | None:
         for part in headers.get("cookie", "").split(";"):
             k, _, v = part.strip().partition("=")
-            if k == COOKIE and v:
+            if k == self.cookie_name and v:
                 return self.sessions.get(v) or self._restore(v)
         return None
 
     def _cookie(self, token: str, max_age: int | None = None) -> str:
-        c = f"{COOKIE}={token}; Path=/app; HttpOnly; SameSite=Lax"
+        c = f"{self.cookie_name}={token}; Path={'/' if self.secure else '/app'}; HttpOnly; SameSite=Lax"
         if max_age is not None:
             c += f"; Max-Age={max_age}"
         return c + ("; Secure" if self.secure else "")
@@ -715,7 +777,7 @@ class Web:
             f"<tr><td>{_e(f['name'] or f['identity'][:16] + '…')}<br><span class=muted>{_e(f['location'])}</span>"
             f"</td><td>{self._button(sess, 'unfollow', 'Unfollow', '/app/people', identity=f['identity'])} "
             f"<a href='/app/messages/{urllib.parse.quote(f['identity'])}'>Message</a></td></tr>"
-            for f in following.values() if not f["location"].startswith(self.public))
+            for f in following.values() if not f["location"].startswith(self._local))
         return (f"<h2>On this server</h2><table>{''.join(rows)}</table>"
                 + (f"<h2>Followed elsewhere</h2><table>{elsewhere}</table>" if elsewhere else "")
                 + f"<h2>Follow someone elsewhere</h2><form method=post action=/app/follow>{self._csrf(sess)}"
@@ -755,7 +817,7 @@ class Web:
         name = _who(next((c["name"] for c in convs if c["identity"] == who), ""), who, local)
         follow = ""
         if who in local and who != acct.identity and who not in {f["identity"] for f in p.following()}:
-            follow = self._button(sess, "follow", f"Follow {local[who]}", "/app/messages/" + urllib.parse.quote(who),
+            follow = self._button(sess, "follow", f"Follow {esc(local[who])}", "/app/messages/" + urllib.parse.quote(who),
                                   identity=who, location=self.host.site_url(local[who]))
         if msgs:
             p.mark_read(who)
@@ -814,6 +876,12 @@ class Web:
         return out, not reqs
 
     # --- HTML -------------------------------------------------------------------------------
+
+    def _followable(self, location: str) -> str:
+        loc = location.strip()
+        if not loc.startswith(self._local) and not self._reachable(loc if loc.endswith("/") else loc + "/"):
+            raise ValueError("That address can't be followed from here.")
+        return loc
 
     def _csrf(self, sess: Session) -> str:
         return f"<input type=hidden name=csrf value='{sess.csrf}'>"
@@ -1004,9 +1072,28 @@ def _who(name: str, identity: str, local: dict) -> str:
     return local.get(identity) or identity[:16] + "…"
 
 
+_SAFE_BACK = re.compile(r"^/app/[A-Za-z0-9._~!$&'()*+,;=:@%/?#-]*$")
+
+
 def _back(form: dict) -> str:
+    """Where a form returns to: only our own pages (no other site, no line
+    breaks into the headers, no "..")."""
     b = form.get("back") or "/app/"
-    return b if b.startswith("/app/") and "//" not in b and "\\" not in b else "/app/"  # (only our own pages)
+    path = b.split("?")[0].split("#")[0]
+    ok = _SAFE_BACK.match(b) and "//" not in path and not any(
+        seg in ("..", ".") for seg in urllib.parse.unquote(path).split("/"))
+    return b if ok else "/app/"
+
+
+def _same_origin(headers: dict, public: str) -> bool:
+    """A form posted from our own pages: browsers name the page's origin
+    (no header: not a browser -- curl, tests -- and so no one's cookies).
+    Ours is the public address, or the Host asked for (a proxy may change it)."""
+    origin = headers.get("origin")
+    if origin is None:
+        return headers.get("sec-fetch-site") in (None, "same-origin", "none")
+    o, p = urllib.parse.urlsplit(origin), urllib.parse.urlsplit(public)
+    return origin != "null" and ((o.scheme, o.netloc) == (p.scheme, p.netloc) or o.netloc == headers.get("host"))
 
 
 def _text(form: dict, key: str) -> str:

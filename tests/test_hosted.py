@@ -27,9 +27,9 @@ class Browser:
     def __init__(self, server):
         self.server, self.cookie, self.csrf, self.last = server, "", "", ""
 
-    def go(self, method, path, form=None, files=None):
+    def go(self, method, path, form=None, files=None, headers=None):
         fields = {**({"csrf": self.csrf} if self.csrf else {}), **(form or {})}
-        headers = {"cookie": self.cookie}
+        headers = {"cookie": self.cookie, **(headers or {})}
         if files is not None:
             bound = "xXbOuNdXx"
             parts = [f'--{bound}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'.encode()
@@ -63,16 +63,16 @@ class Browser:
 
 
 class Server:
-    def __init__(self, tmp, open_signup=True, remember_days=30):
-        fetcher = LoopFetcher({}, BASE)
-        self.tmp, self.remember = tmp, remember_days
-        self.roles = make_roles(SigningKey.generate(), MemoryKV(now_ms), fetcher, open=True, public_url=BASE,
-                                open_signup=open_signup)
+    def __init__(self, tmp, open_signup=True, remember_days=30, public=BASE, **host):
+        fetcher = LoopFetcher({}, public)
+        self.tmp, self.remember, self.public = tmp, remember_days, public
+        self.roles = make_roles(SigningKey.generate(), MemoryKV(now_ms), fetcher, open=True, public_url=public,
+                                open_signup=open_signup, **host)
         fetcher.roles = self.roles
         self.web = self._web()
 
     def _web(self):
-        return Web(self.roles, BASE, self.tmp / "web", self.remember, background=False)
+        return Web(self.roles, self.public, self.tmp / "web", self.remember, background=False)
 
     def restart(self):
         """The web front end starts over (sessions in memory are gone)."""

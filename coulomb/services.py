@@ -84,11 +84,15 @@ def _h(data: bytes) -> bytes:
 class HttpNet:
     """POST cbor to a service URL."""
 
-    def __init__(self, timeout: float = 15):
-        self.timeout = timeout
+    def __init__(self, timeout: float = 15, allow=None):
+        """`allow(url)`: whether to call there (and follow redirects there)."""
+        self.timeout, self.allow = timeout, allow
 
     def __call__(self, url: str, body: bytes) -> bytes:
-        status, data = http_request("POST", url, {"Content-Type": "application/cbor"}, body, self.timeout)
+        if self.allow and not self.allow(url):
+            raise FetchError(f"{url}: not allowed from here")
+        status, data = http_request("POST", url, {"Content-Type": "application/cbor"}, body, self.timeout,
+                                    allow=self.allow)
         if status != 200:
             raise FetchError(f"{url}: HTTP {status}")
         return data

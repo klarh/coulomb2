@@ -68,6 +68,10 @@ command line win; relative paths are from the file's folder):
     cert = "cert.pem"
     key = "key.pem"
 
+    [sites]                     # sites from an address of their own
+    url = "https://sites.example.ts.net/"
+    listen = "127.0.0.1:8081"
+
 GET /.well-known/coulomb.json says what a server offers: its address and
 key, each role's URL, whether it enrolls anyone and takes sign-ups, and
 the web front end's address.
@@ -136,7 +140,7 @@ def server_info(roles: dict[str, Service], public_url: str, open: bool = False, 
             "enroll": "open" if open else "listed"}
     host = roles.get("/host")
     if isinstance(host, Host):
-        info["sites"] = public_url + "s/{name}/"
+        info["sites"] = host.sites_url + "{name}/"
         info["signup"] = "open" if host.open_signup else "invite"
     info["web"] = public_url + "app/" if web else None
     return info
@@ -148,6 +152,28 @@ def respond(roles: dict[str, Service], method: str, path: str, body: bytes = b""
     request's, lower-case names. `web`: the browser front end
     (coulomb_app.hosted), at / and /app/. `info`: what
     /.well-known/coulomb.json says (`server_info`)."""
+    status, out_headers, out = _respond(roles, method, path, body, headers, web, info)
+    return status, {"X-Content-Type-Options": "nosniff", **out_headers}, out
+
+
+def respond_sites(roles: dict[str, Service], method: str, path: str) -> tuple[int, dict, bytes]:
+    """A request to the sites' own address (`Host.sites_url`): /<name>/<path>."""
+    host = roles.get("/host")
+    path = path.split("?")[0]
+    if not isinstance(host, Host):
+        return 404, {"X-Content-Type-Options": "nosniff"}, b""
+    prefix = "/" + host.sites_url.split("://", 1)[-1].partition("/")[2]
+    if prefix != "/" and path.startswith(prefix):  # (a proxy that passes the path on)
+        path = path[len(prefix) - 1:]
+    if method == "OPTIONS":
+        return 204, dict(CORS), b""
+    if method not in ("GET", "HEAD"):
+        return 405, {"Allow": "GET", **CORS}, b""
+    status, headers, out = host.serve(path.lstrip("/"))
+    return status, {**headers, **CORS}, out if method == "GET" else b""
+
+
+def _respond(roles, method, path, body, headers, web, info):
     full, path = path, path.split("?")[0]
     if web is not None and (path == "/" or path == "/app" or path.startswith("/app/")):
         return web.handle(method, full, body, headers or {})  # (with its query: the emoji picker's search)
@@ -165,6 +191,8 @@ def respond(roles: dict[str, Service], method: str, path: str, body: bytes = b""
     if path.startswith("/s/") and isinstance(host, Host):
         if method not in ("GET", "HEAD"):
             return 405, {"Allow": "GET", **CORS}, b""
+        if host.separate:  # (never user files on the web front end's origin; old links still work)
+            return 301, {"Location": host.sites_url + full[3:], **CORS}, b""
         status, headers, out = host.serve(path[3:])
         return status, {**headers, **CORS}, out if method == "GET" else b""
     svc = roles.get("/" + path.strip("/"))
@@ -186,10 +214,11 @@ def dispatch(roles: dict[str, Service], path: str, body: bytes) -> tuple[int, by
     return status, out
 
 
-def wsgi_app(roles: dict[str, Service], web=None, info: dict | None = None):
+def wsgi_app(roles: dict[str, Service], web=None, info: dict | None = None, sites: bool = False):
     """A WSGI application serving `roles` (and `web`, the browser front end;
-    `info`, the well-known description)."""
-    limit = max(max_request(roles), web.max_request if web else 0)
+    `info`, the well-known description). `sites`: serve only the sites, for
+    their own address (`Host.sites_url`)."""
+    limit = 0 if sites else max(max_request(roles), web.max_request if web else 0)
 
     def app(environ, start_response):
         n = int(environ.get("CONTENT_LENGTH") or 0)
@@ -200,7 +229,9 @@ def wsgi_app(roles: dict[str, Service], web=None, info: dict | None = None):
         hdrs = {k[5:].lower().replace("_", "-"): v for k, v in environ.items() if k.startswith("HTTP_")}
         qs = environ.get("QUERY_STRING")
         path = environ.get("PATH_INFO", "") + (f"?{qs}" if qs else "")
-        status, headers, out = respond(roles, environ.get("REQUEST_METHOD", "GET"), path, body, hdrs, web, info)
+        method = environ.get("REQUEST_METHOD", "GET")
+        status, headers, out = respond_sites(roles, method, path) if sites else \
+            respond(roles, method, path, body, hdrs, web, info)
         start_response(STATUS[status], [*headers.items(), ("Content-Length", str(len(out)))])
         return [out]
 
@@ -208,10 +239,43 @@ def wsgi_app(roles: dict[str, Service], web=None, info: dict | None = None):
 
 
 def serve(roles: dict[str, Service], host: str = "127.0.0.1", port: int = 8080,
-          tls: tuple[str, str] | None = None, web=None, info: dict | None = None):  # pragma: no cover -- a socket
+          tls: tuple[str, str] | None = None, web=None, info: dict | None = None,
+          sites: tuple[str, int] | None = None):  # pragma: no cover -- a socket
+    """Serve until stopped; `sites`: (host, port) to serve the sites on as
+    well, for their own address."""
+    import threading
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
     limit = max(max_request(roles), web.max_request if web else 0)
+
+    class S(BaseHTTPRequestHandler):
+        def _go(self, method):
+            status, headers, out = respond_sites(roles, method, self.path)
+            self.send_response(status)
+            for k, v in headers.items():
+                self.send_header(k, v)
+            self.send_header("Content-Length", str(len(out)))
+            self.end_headers()
+            if method != "HEAD":
+                self.wfile.write(out)
+
+        def do_GET(self):
+            self._go("GET")
+
+        def do_HEAD(self):
+            self._go("HEAD")
+
+        def do_OPTIONS(self):
+            self._go("OPTIONS")
+
+        def do_POST(self):
+            self._go("POST")
+
+        def log_message(self, *a):
+            pass
+
+    if sites:
+        threading.Thread(target=ThreadingHTTPServer(sites, S).serve_forever, daemon=True).start()
 
     class H(BaseHTTPRequestHandler):
         def _go(self, method):
@@ -275,6 +339,7 @@ CONFIG = {
     "host": {"open_signup": ("open_signup", bool), "quota_mb": ("quota_mb", int)},
     "web": {"enabled": ("web", bool), "dir": ("web_dir", str), "remember_days": ("web_remember_days", int)},
     "tls": {"cert": ("tls_cert", str), "key": ("tls_key", str)},
+    "sites": {"url": ("sites_url", str), "listen": ("sites_listen", str)},
 }
 PATHS = {"key", "web_dir", "tls_cert", "tls_key"}  # (relative to the config file's folder)
 
@@ -328,13 +393,25 @@ def load_config(path: str) -> dict:
             elif dest == "store" and v.startswith("sqlite:///") and not Path(v[10:]).is_absolute():
                 v = f"sqlite:///{here / v[10:]}"
             if dest == "listen":
-                h, sep, port = v.rpartition(":")
-                if not sep or not port.isdigit():
-                    raise ConfigError(f"{where(scope, k)} is host:port, e.g. 127.0.0.1:8080")
-                out["host"], out["port"] = h.strip("[]") or "127.0.0.1", int(port)
+                try:
+                    out["host"], out["port"] = _listen(v)
+                except ValueError:
+                    raise ConfigError(f"{where(scope, k)} is host:port, e.g. 127.0.0.1:8080") from None
                 continue
+            if dest == "sites_listen":
+                try:
+                    _listen(v)
+                except ValueError:
+                    raise ConfigError(f"{where(scope, k)} is host:port, e.g. 127.0.0.1:8081") from None
             out[dest] = v
     return out
+
+
+def _listen(v: str) -> tuple[str, int]:
+    h, sep, port = v.rpartition(":")
+    if not sep or not port.isdigit():
+        raise ValueError(v)
+    return h.strip("[]") or "127.0.0.1", int(port)
 
 
 def _with_config(p, argv) -> None:
@@ -380,8 +457,17 @@ def parse_args(argv=None):
     p.add_argument("--public-url", help="where others reach this server (default http://HOST:PORT/)")
     p.add_argument("--tls-cert", help="serve https with this certificate (PEM) ...")
     p.add_argument("--tls-key", help="... and this key")
+    p.add_argument("--sites-url", help="serve sites from this address of their own (with --sites-listen)")
+    p.add_argument("--sites-listen", metavar="HOST:PORT", help="... listening here for it")
     _with_config(p, argv)
     a = p.parse_args(argv)
+    if bool(a.sites_url) != bool(a.sites_listen):
+        p.error("--sites-url and --sites-listen go together")
+    if a.sites_listen:
+        try:
+            _listen(a.sites_listen)
+        except ValueError:
+            p.error("--sites-listen is host:port, e.g. 127.0.0.1:8081")
     if a.dev:
         d = Path(a.dev)
         a.key, a.store, a.open, a.roles = str(d / "service.key"), f"sqlite:///{d / 'state.db'}", True, "all"
@@ -415,8 +501,9 @@ def build(a) -> dict[str, Service]:
         Path(a.store[len("sqlite:///"):]).parent.mkdir(parents=True, exist_ok=True)
     kv = open_kv(a.store, now_ms)
     kv.put("server", "public_url", a.public_url.encode())  # (for `coulomb-serve invite` later)
+    kv.put("server", "sites_url", (a.sites_url or "").encode())
     return make_roles(load_key(a.key), kv, HttpFetcher(), roles, tenants, a.open, public_url=a.public_url,
-                      quota=a.quota_mb * 1024 * 1024, open_signup=a.open_signup)
+                      quota=a.quota_mb * 1024 * 1024, open_signup=a.open_signup, sites_url=a.sites_url or None)
 
 
 def invite_for(roles: dict[str, Service], public: str, name: str | None) -> str:
@@ -424,7 +511,7 @@ def invite_for(roles: dict[str, Service], public: str, name: str | None) -> str:
     assert isinstance(host, Host)
     others = {s.kind: public + path.strip("/") + "/" for path, s in roles.items()
               if s.kind in ("inbox", "prekeys", "sequencer", "push")}
-    return invite_text(public + "host/", host.key.public, host.invite(name), name, others)
+    return invite_text(public + "host/", host.key.public, host.invite(name), name, others, host.sites_url)
 
 
 def admin(argv) -> int:
@@ -449,7 +536,7 @@ def admin(argv) -> int:
     kv = open_kv(a.store, now_ms)
     public = (kv.get("server", "public_url") or b"http://localhost:8080/").decode()
     roles = make_roles(load_key(a.key), kv, None, ROLES if a.roles == "all" else a.roles.split(","),
-                       public_url=public)
+                       public_url=public, sites_url=(kv.get("server", "sites_url") or b"").decode() or None)
     host = roles.get("/host")
     if not isinstance(host, Host):
         print("this server has no content host role")
@@ -482,7 +569,8 @@ def main(argv=None):  # pragma: no cover -- a server entry point
     for path, svc in roles.items():
         print(f"  {svc.kind:10} {a.public_url}{path.strip('/')}/", flush=True)
     if "/host" in roles:
-        print(f"  {'sites':10} {a.public_url}s/<name>/", flush=True)
+        print(f"  {'sites':10} {roles['/host'].sites_url}<name>/"
+              + (f"  (listening on {a.sites_listen})" if a.sites_listen else ""), flush=True)
         for name in a.invite:
             print(f"\ninvite for {name} (paste it into the app's setup):\n{invite_for(roles, a.public_url, name)}",
                   flush=True)
@@ -497,7 +585,8 @@ def main(argv=None):  # pragma: no cover -- a server entry point
     if a.dev:
         print(f"\ndev server: everything is in {a.dev} (delete it to start over). More invites:\n"
               f"  coulomb-serve invite NAME --dev {a.dev}", flush=True)
-    serve(roles, a.host, a.port, (a.tls_cert, a.tls_key) if a.tls_cert else None, web, info)
+    serve(roles, a.host, a.port, (a.tls_cert, a.tls_key) if a.tls_cert else None, web, info,
+          _listen(a.sites_listen) if a.sites_listen else None)
 
 
 if __name__ == "__main__":  # pragma: no cover

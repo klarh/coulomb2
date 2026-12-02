@@ -219,10 +219,10 @@ class Profile:
         (`coulomb.host.parse_invite`): claim the site, and use the server's
         other roles (inbox, prekeys, sequencer: listed in the identity; push:
         this device's)."""
-        base = inv["url"].rsplit("host/", 1)[0]
-        rec = self.create(name, f"{base}s/{site}/", [
+        sites = inv.get("sites") or inv["url"].rsplit("host/", 1)[0] + "s/"
+        rec = self.create(name, f"{sites}{site}/", [
             {"kind": "host", "url": inv["url"], "key": b32(inv["key"]), "name": site, "invite": b32(inv["code"]),
-             "home": True}], bio)
+             "home": True, "sites": sites}], bio)
         if self.client.service_net is not None:
             self.repo.dm.net = self.client.service_net
         self.target(self._home()).claim()  # now: a used invite or a taken name shows at once
