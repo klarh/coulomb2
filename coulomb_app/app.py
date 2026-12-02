@@ -415,12 +415,11 @@ class CoulombApp(toga.App):
         self.ident_in = toga.TextInput(placeholder="c1i…")
         self.loc_in = toga.TextInput(placeholder="https://you.github.io/site/")
         self.dest_mode = theme.selection(["GitHub Pages", INVITE, FOLDER, LATER], self._dest_mode_changed)
-        self.invite_in = toga.MultilineTextInput(placeholder="coulomb-invite:…")
+        self.invite_in = toga.TextInput(placeholder="https://…/app/join/…")
         self.site_in = toga.TextInput(placeholder="alice")
         self.invite_box = col(
-            field("Invite", self.invite_in, "From whoever runs the server (coulomb-serve prints it). It sets up "
-                                            "your site and the live services in one go."),
-            field("Site name", self.site_in, "Only if the invite doesn't name one: your site's address there."))
+            field("Invite link", self.invite_in),
+            field("Site name", self.site_in, "Only if the invite doesn't name one."))
         self.repo_in = toga.TextInput(placeholder="you/site")
         self.branch_in = toga.TextInput(value="gh-pages")
         self.token_in = toga.PasswordInput(placeholder="github_pat_…")

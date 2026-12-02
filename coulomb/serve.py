@@ -83,7 +83,7 @@ import os
 from pathlib import Path
 
 from .crypto import SigningKey
-from .host import Host, invite_text
+from .host import Host, invite_link
 from .kv import KV, open_kv
 from .services import (
     Inbox,
@@ -179,6 +179,13 @@ def _respond(roles, method, path, body, headers, web, info):
         return web.handle(method, full, body, headers or {})  # (with its query: the emoji picker's search)
     if method == "OPTIONS":
         return 204, dict(CORS), b""
+    host = roles.get("/host")
+    if info is None and isinstance(host, Host):  # (in-process callers: what main() would say, less the web)
+        info = server_info(roles, host.base_url, any(getattr(s, "open", False) for s in roles.values()))
+    if path.startswith("/app/join/") and method in ("GET", "HEAD"):  # (no web front end here)
+        return 200, {"Content-Type": "text/html; charset=utf-8", "Referrer-Policy": "no-referrer"}, (
+            b"<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width'>"
+            b"<title>Coulomb invite</title><p>Open this link in the Coulomb app.</p>")
     if path == WELL_KNOWN and info is not None:
         if method not in ("GET", "HEAD"):
             return 405, {"Allow": "GET", **CORS}, b""
@@ -187,7 +194,6 @@ def _respond(roles, method, path, body, headers, web, info):
         out = json.dumps(info, indent=1).encode()
         return 200, {"Content-Type": "application/json", "Cache-Control": "max-age=300", **CORS}, \
             out if method == "GET" else b""
-    host = roles.get("/host")
     if path.startswith("/s/") and isinstance(host, Host):
         if method not in ("GET", "HEAD"):
             return 405, {"Allow": "GET", **CORS}, b""
@@ -507,11 +513,20 @@ def build(a) -> dict[str, Service]:
 
 
 def invite_for(roles: dict[str, Service], public: str, name: str | None) -> str:
+    """A new invite link (for a site called `name`, or any free name)."""
     host = roles["/host"]
     assert isinstance(host, Host)
-    others = {s.kind: public + path.strip("/") + "/" for path, s in roles.items()
-              if s.kind in ("inbox", "prekeys", "sequencer", "push")}
-    return invite_text(public + "host/", host.key.public, host.invite(name), name, others, host.sites_url)
+    return invite_link(public, host.key.public, host.invite(name), name)
+
+
+def hosted_invite(roles: dict[str, Service], public: str, code: bytes, name: str | None) -> dict:
+    """What `coulomb.host.resolve_invite` would give for an invite to this
+    server, without asking it over the network (the web front end)."""
+    host = roles["/host"]
+    assert isinstance(host, Host)
+    return {"url": public + "host/", "key": host.key.public, "code": code, "name": name, "sites": host.sites_url,
+            "roles": {s.kind: public + path.strip("/") + "/" for path, s in roles.items()
+                      if s.kind in ("inbox", "prekeys", "sequencer", "push")}}
 
 
 def admin(argv) -> int:
@@ -572,7 +587,7 @@ def main(argv=None):  # pragma: no cover -- a server entry point
         print(f"  {'sites':10} {roles['/host'].sites_url}<name>/"
               + (f"  (listening on {a.sites_listen})" if a.sites_listen else ""), flush=True)
         for name in a.invite:
-            print(f"\ninvite for {name} (paste it into the app's setup):\n{invite_for(roles, a.public_url, name)}",
+            print(f"\ninvite for {name}:\n{invite_for(roles, a.public_url, name)}",
                   flush=True)
     web = None
     if a.web:

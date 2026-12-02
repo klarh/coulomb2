@@ -217,29 +217,36 @@ def test_errors_say_little(server, monkeypatch):
     assert status == 500 and b"secret" not in out and h["X-Content-Type-Options"] == "nosniff"
 
 
-def test_invites_carry_the_sites_address(tmp_path):
-    from coulomb.host import parse_invite
+def test_invite_links(tmp_path):
+    from coulomb.host import parse_invite, resolve_invite
     from coulomb.serve import invite_for
+    from coulomb_app.controller import Client
 
     s = Server(tmp_path, sites_url=SITES)
     try:
-        inv = parse_invite(invite_for(s.roles, BASE, "carol"))
-        assert inv["sites"] == SITES
-        plain = Server(tmp_path / "2")
-        assert parse_invite(invite_for(plain.roles, BASE, "dan"))["sites"] == BASE + "s/"  # (and not in the code)
-        assert len(invite_for(plain.roles, BASE, "dan")) < len(invite_for(s.roles, BASE, "carol"))
-        plain.web.stop()
-
-        from coulomb_app.controller import Client
+        link = invite_for(s.roles, BASE, "carol")
+        assert link.startswith(BASE + "app/join/") and "?name=carol#" in link
+        inv = parse_invite(link)
+        got = resolve_invite(inv, s.web.fetcher)  # (the server's /.well-known/coulomb.json)
+        assert got["sites"] == SITES and got["url"] == BASE + "host/" and got["name"] == "carol"
+        assert set(got["roles"]) == {"inbox", "prekeys", "sequencer", "push"}
+        with pytest.raises(ValueError, match="key doesn't match"):
+            resolve_invite({**inv, "key": "aaaaaaaaaaaaaaaa"}, s.web.fetcher)
+        for bad in ("coulomb-invite:abc", "https://box.example/somewhere", "ftp://x/app/join/abc"):
+            with pytest.raises(ValueError, match="isn't an invite link"):
+                parse_invite(bad)
 
         app = Client(tmp_path / "app", s.web.fetcher, master=None)  # (an app, reaching the server in-process)
         app.service_net = s.web.net
-        out = app.create_from_invite("Carol", invite_for(s.roles, BASE, "carol"), passphrase="app pass")
+        out = app.create_from_invite("Carol", link, passphrase="app pass")
         assert out["location"] == SITES + "carol/"
         p = app.profile(out["id"])
         p.post("from the app")
         p.flush()
         assert b"from the app" in respond_sites(s.roles, "GET", "/carol/")[2]
         p.close()
+
+        status, _, page = respond(s.roles, "GET", "/app/join/xyz")  # (no web front end: the app opens it)
+        assert status == 200 and b"Coulomb app" in page
     finally:
         s.web.stop()

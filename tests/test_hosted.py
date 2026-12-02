@@ -317,7 +317,18 @@ def test_invite_needed_without_open_signup(tmp_path):
     srv = Server(tmp_path, open_signup=False)
     b = Browser(srv)
     assert "needs an invite" in b.post("/app/signup", name="erin", password="12345678")[1]
-    inv = invite_for(srv.roles, BASE, "erin")
-    _, page = b.post("/app/signup", name="", password="12345678", invite=inv)
+    assert "action=/app/signup" not in b.get("/")[1]  # (signing up takes an invite link)
+    link = invite_for(srv.roles, BASE, "erin")
+    path = "/" + link[len(BASE):].split("#")[0]
+    _, page = b.get(path)
+    assert "value='erin' readonly" in page and "name=code" in page
+    code = re.search(r"name=code value='([^']+)'", page).group(1)
+    _, page = b.post("/app/signup", code=code, name="mallory", password="12345678")  # (the invite's name wins)
     assert BASE + "s/erin/" in page
+    b2 = Browser(srv)
+    assert "used or has expired" in b2.get(path)[1]
+    assert "used or has expired" in b2.post("/app/signup", code=code, name="x", password="12345678")[1]
+    open_link = invite_for(srv.roles, BASE, None)  # (any free name: the visitor picks)
+    _, page = b2.get("/" + open_link[len(BASE):].split("#")[0])
+    assert "readonly" not in page and "name=code" in page
     srv.web.stop()

@@ -203,6 +203,7 @@ label{display:block;margin:.5rem 0}label.check{display:flex;gap:.5rem;align-item
 label.check input{width:auto;display:inline;margin:0}
 input,textarea{display:block;width:100%;font:inherit;padding:.4rem .5rem;margin-top:.15rem;color:var(--fg);
 border:1px solid var(--line);border-radius:.4rem;background:var(--bg)}
+input[readonly]{border-color:transparent;background:none;padding-left:0;color:var(--muted)}
 input[type=file]{border:none;padding:.25rem 0;background:none}
 button{font:inherit;padding:.35rem .9rem;border-radius:.4rem;border:1px solid var(--accent);background:var(--accent);
 color:#fff;cursor:pointer}

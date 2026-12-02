@@ -25,7 +25,8 @@ any account that's signed in. Real use is the app, where the keys never
 leave your devices; a web account can move there (Devices → Make a code,
 then scan it in the app).
 
-Signing up takes an invite (`coulomb-serve invite`), or none with
+Signing up takes an invite link (`coulomb-serve invite`, opened at
+/app/join/...), or none with
 --open-signup.
 """
 
@@ -47,7 +48,7 @@ import urllib.parse
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from coulomb.serve import invite_for, respond, respond_sites
+from coulomb.serve import hosted_invite, respond, respond_sites
 from coulomb.services import HttpNet
 from coulomb.transport import FetchError, HttpFetcher
 from coulomb.vault import Vault, VaultError, write_atomic
@@ -302,6 +303,8 @@ class Web:
             ctype, data = STATIC[path]()
             return 200, {"Content-Type": ctype, "Cache-Control": "public, max-age=3600",
                          "X-Content-Type-Options": "nosniff"}, data
+        if path.startswith("/app/join/") and method in ("GET", "HEAD"):
+            return self._join(path[len("/app/join/"):].strip("/"))
         sess = self._session(headers)
         form: dict = {}
         files: list = []
@@ -548,31 +551,41 @@ class Web:
         self.failures.pop(name, None)
         return self._start(name, key)
 
-    def _signup(self, form: dict):
-        from coulomb.host import parse_invite
+    def _join(self, code: str):
+        """An invite link, opened in a browser: sign up with it."""
+        inv = self.host.pending(_unb32(code))
+        if inv is None:
+            return self._page(None, "Coulomb", "<p class=err>This invite has been used or has expired.</p>"
+                              + self._welcome(signup_form=False))
+        return self._page(None, "Coulomb", self._welcome(signup={"code": code, "name": inv.get("name") or ""},
+                                                         fixed=bool(inv.get("name"))))
 
+    def _signup(self, form: dict):
         name, password = form.get("name", "").strip().lower(), form.get("password", "")
-        display, invite = form.get("display", "").strip(), form.get("invite", "").strip()
+        display, code = form.get("display", "").strip(), form.get("code", "").strip()
+        raw = _unb32(code) if code else None
+        pending = self.host.pending(raw) if raw else None
+        if pending and pending.get("name"):
+            name = pending["name"]
 
         def again(msg):
-            return self._page(None, "Coulomb", self._welcome(error=msg, signup=form))
+            fixed = bool(pending and pending.get("name"))
+            return self._page(None, "Coulomb", self._welcome(error=msg, signup=form, fixed=fixed))
 
-        if invite:
-            try:
-                name = parse_invite(invite)["name"] or name
-            except ValueError as e:
-                return again(f"That invite doesn't read: {e}")
+        if code and pending is None:
+            return again("This invite has been used or has expired.")
         if not NAME.match(name):
             return again("A site name is 1-32 of a-z, 0-9 and -.")
         if len(password) < 8:
             return again("Choose a password of at least 8 characters.")
-        if not invite:
+        if raw is None:
             if not self.host.open_signup:
                 return again("This server needs an invite to sign up: ask whoever runs it.")
             try:
-                invite = invite_for(self.roles, self.public, name)
+                raw = self.host.invite(name)
             except ValueError as e:
                 return again(str(e))
+        invite = hosted_invite(self.roles, self.public, raw, name)
         with self.lock:
             if (self.base / name).exists() or name in self.accounts:
                 return again(f"{name} is taken.")
@@ -580,7 +593,7 @@ class Web:
 
         def create():
             acct.client = self._client(name)
-            acct.pid = acct.client.create_from_invite(display or name, invite, name, passphrase=password)["id"]
+            acct.pid = acct.client.create_hosted(display or name, invite, name, passphrase=password)["id"]
             self._about(acct)
             acct.p.flush()
             return acct.client.master_key()
@@ -894,9 +907,24 @@ class Web:
         return (f"<form method=post action=/app/{action} class=inline>{self._csrf(sess)}{hidden}"
                 f"<input type=hidden name=back value='{_e(back)}'><button class='{cls}'{title}>{label}</button></form>")
 
-    def _welcome(self, error: str = "", signup: dict | None = None) -> str:
+    def _welcome(self, error: str = "", signup: dict | None = None, fixed: bool = False,
+                 signup_form: bool | None = None) -> str:
+        """Sign in, and sign up: open, or with an invite link's code."""
         f = signup or {}
-        need = "" if self.host.open_signup else " required"
+        code = f.get("code", "")
+        if signup_form is None:
+            signup_form = bool(code) or self.host.open_signup
+        name_in = (f"<label>Site name <input name=name value='{_e(f.get('name', ''))}' readonly></label>" if fixed
+                   else f"<label>Site name <input name=name value='{_e(f.get('name', ''))}' "
+                   "pattern='[a-z0-9\\-]{1,32}' autocapitalize=none placeholder='a-z, 0-9 and -' required></label>")
+        signup_html = (
+            "<form method=post action=/app/signup><h2>Sign up</h2>"
+            + (f"<input type=hidden name=code value='{_e(code)}'>" if code else "") + name_in
+            + f"<label>Display name <input name=display value='{_e(f.get('display', ''))}'></label>"
+            "<label>Password <input name=password type=password minlength=8 autocomplete=new-password "
+            "required></label>"
+            "<p class=muted>The password also locks your keys: it can't be reset.</p><button>Sign up</button></form>"
+        ) if signup_form else ""
         return ((f"<p class=err>{_e(error)}</p>" if error else "")
                 + "<p>A Coulomb server for trying things out: your own site, posts and messages, from the "
                 "browser. (Whoever runs this server can act as you while you're signed in: the app keeps your "
@@ -905,16 +933,7 @@ class Web:
                 "<label>Site name <input name=name autocomplete=username autocapitalize=none required></label>"
                 "<label>Password <input name=password type=password autocomplete=current-password required>"
                 "</label><button>Sign in</button></form>"
-                "<form method=post action=/app/signup><h2>Sign up</h2>"
-                f"<label>Site name <input name=name value='{_e(f.get('name', ''))}' pattern='[a-z0-9\\-]{{1,32}}' "
-                "autocapitalize=none placeholder='a-z, 0-9 and -'></label>"
-                f"<label>Display name <input name=display value='{_e(f.get('display', ''))}'></label>"
-                "<label>Password <input name=password type=password minlength=8 autocomplete=new-password "
-                "required></label>"
-                f"<label>Invite{'' if need else ' (optional)'} <textarea name=invite rows=2{need}>"
-                f"{_e(f.get('invite', ''))}</textarea></label>"
-                "<p class=muted>The password also locks your keys: it can't be reset. (An invite that names "
-                "a site sets the site name.)</p><button>Sign up</button></form></div>")
+                + signup_html + "</div>")
 
     def _page(self, sess: Session | None, title: str, body: str, refresh: int | None = None):
         flash = ""
@@ -1073,6 +1092,15 @@ def _who(name: str, identity: str, local: dict) -> str:
 
 
 _SAFE_BACK = re.compile(r"^/app/[A-Za-z0-9._~!$&'()*+,;=:@%/?#-]*$")
+
+
+def _unb32(code: str) -> bytes | None:
+    from coulomb.ids import unb32
+
+    try:
+        return unb32(code)
+    except ValueError:
+        return None
 
 
 def _back(form: dict) -> str:

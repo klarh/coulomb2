@@ -207,9 +207,10 @@ def test_admin_commands_read_the_config(tmp_path, capsys):
     f.write_text(CONFIG)
     build(parse_args(["--config", str(f)]))  # (the server records its address in the store)
     assert admin(["invite", "erin", "--config", str(f)]) == 0
-    inv = parse_invite(capsys.readouterr().out.strip())
-    assert inv["name"] == "erin" and inv["url"] == "https://box.example.ts.net/host/"
-    assert set(inv["roles"]) == {"inbox", "prekeys", "sequencer"}  # (no push here)
+    link = capsys.readouterr().out.strip()
+    assert link.startswith("https://box.example.ts.net/app/join/")
+    inv = parse_invite(link)
+    assert inv["name"] == "erin" and inv["server"] == "https://box.example.ts.net/" and len(inv["key"]) == 16
 
 
 def test_well_known(world):

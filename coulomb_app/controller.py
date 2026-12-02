@@ -156,13 +156,20 @@ class Client:
 
     def create_from_invite(self, name: str, invite: str, site: str = "", bio: str | None = None,
                            passphrase: str | None = None) -> dict:
-        """A new identity on a content host (`coulomb-serve` printed the
-        invite): its site, and the server's inbox, prekeys, sequencer and push
-        service, set up in one go. `site`: the name, if the invite doesn't fix
-        one. Returns {"id", "recovery", "location"}."""
-        from coulomb.host import parse_invite
+        """A new identity on a content host, from an invite link
+        (`coulomb-serve invite` printed it): its site, and the server's inbox,
+        prekeys, sequencer and push service, set up in one go. `site`: the
+        name, if the invite doesn't fix one. Returns {"id", "recovery",
+        "location"}."""
+        from coulomb.host import parse_invite, resolve_invite
 
-        inv = parse_invite(invite)
+        inv = resolve_invite(parse_invite(invite), self.fetcher)
+        return self.create_hosted(name, inv, site, bio, passphrase)
+
+    def create_hosted(self, name: str, inv: dict, site: str = "", bio: str | None = None,
+                      passphrase: str | None = None) -> dict:
+        """The same, from what `coulomb.host.resolve_invite` gives (or the
+        server, in-process: `coulomb.serve.hosted_invite`)."""
         site = (inv["name"] or site).strip().lower()
         if not site:
             raise ValueError("choose a name for your site (letters, digits and -)")

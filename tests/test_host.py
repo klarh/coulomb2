@@ -8,7 +8,7 @@ import pytest
 
 from coulomb import layout
 from coulomb.crypto import SigningKey
-from coulomb.host import Host, HostTarget, parse_invite
+from coulomb.host import Host, HostTarget, parse_invite, resolve_invite
 from coulomb.kv import MemoryKV, open_kv
 from coulomb.serve import invite_for, make_roles, respond
 from coulomb.services import LocalNet, ServiceError, call
@@ -28,10 +28,11 @@ class Server:
                                 public_url=BASE, **host)
         self.net = LocalNet({BASE + p.strip("/") + "/": s for p, s in self.roles.items()})
         self.host: Host = self.roles["/host"]
+        self.world = world
         world.fetcher = Fetcher(self, world.fetcher)
 
     def invite(self, name=None):
-        return parse_invite(invite_for(self.roles, BASE, name))
+        return resolve_invite(parse_invite(invite_for(self.roles, BASE, name)), self.world.fetcher)
 
 
 class Fetcher:

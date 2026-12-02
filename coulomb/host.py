@@ -5,8 +5,8 @@ device-signed requests, serving each identity's site at once.
     https://svc.example/s/<name>/    a site (GET: the files, as any static host)
 
 An identity gets a site by claiming a name with an invite the operator made
-(`Host.invite`, or `coulomb-serve invite NAME`); with `open_signup`, without
-one. The claim binds the name to the identity and to the claiming device's
+(`Host.invite`, or `coulomb-serve invite NAME`: a link, `invite_link`); with
+`open_signup`, without one. The claim binds the name to the identity and to the claiming device's
 key; once the site holds the identity's `coulomb/identity.cbor`, its
 authority decides which devices may write, as everywhere else. A new
 identity.cbor must verify against the identity and be no older than the
@@ -27,11 +27,11 @@ from __future__ import annotations
 import hashlib
 import os
 import re
+import urllib.parse
 from collections.abc import Callable
 from typing import ClassVar
 
 from . import layout
-from .codec import decode, encode
 from .crypto import SigningKey, verify_struct
 from .ids import b32, unb32
 from .kv import KV
@@ -43,7 +43,6 @@ REQUEST_MAX = FILE_MAX + 1024 * 1024
 BATCH_BYTES = 4 * 1024 * 1024  # what the client sends per request (more, if one file is bigger)
 QUOTA = 1024 * 1024 * 1024  # bytes per site, by default
 INVITE_TTL_MS = 30 * 86400 * 1000
-INVITE_PREFIX = "coulomb-invite:"
 
 
 def valid_path(p) -> bool:
@@ -64,41 +63,73 @@ def _h(b: bytes) -> str:
 
 
 # --- invites ----------------------------------------------------------------------------------
+#
+# An invite is a link to the server's web front end, which signs up from it
+# in a browser; pasted into the app, it reads the rest from the server's
+# /.well-known/coulomb.json:
+#
+#     https://box.example/app/join/<code>?name=alice#<key>
+#
+# `name` when the operator chose the site's name; after the #, which
+# browsers never send, the start of the server's key: the app checks what
+# the server says against it.
 
-def invite_text(service_url: str, key: bytes, code: bytes, name: str | None = None,
-                roles: dict[str, str] | None = None, sites: str | None = None) -> str:
-    """What a friend pastes into the app: the host, its key, the one-time
-    code, the site name (if the operator chose it), the server's other
-    roles ({kind: url}: their inbox, prekeys, sequencer, push), and where
-    sites are (if not under the host's /s/)."""
-    d = {"u": service_url, "k": key, "c": code}
-    if name:
-        d["n"] = name
-    if sites and sites != service_url.rsplit("host/", 1)[0] + "s/":
-        d["s"] = sites
-    if roles:  # (a role at the server's usual path is just its kind: shorter to paste)
-        base = service_url.rsplit("host/", 1)[0]
-        d["r"] = [k if u == f"{base}{k}/" else [k, u] for k, u in sorted(roles.items())]
-    return INVITE_PREFIX + b32(encode(d))
+JOIN = "app/join/"
+WELL_KNOWN = ".well-known/coulomb.json"
+KEY_CHARS = 16  # (80 bits of the key's base32)
+
+
+def invite_link(public_url: str, key: bytes, code: bytes, name: str | None = None) -> str:
+    q = "?" + urllib.parse.urlencode({"name": name}) if name else ""
+    return f"{public_url}{JOIN}{b32(code)}{q}#{b32(key)[:KEY_CHARS]}"
 
 
 def parse_invite(text: str) -> dict:
-    """{"url", "key", "code", "name" (or None), "roles": {kind: url}, "sites"}."""
-    t = "".join(text.split())
-    if not t.startswith(INVITE_PREFIX):
-        raise ValueError("that isn't an invite (it starts with coulomb-invite:)")
+    """{"server": its public address, "code", "name" (or None), "key": the
+    start of its key (or None)} from an invite link."""
+    u = urllib.parse.urlsplit(text.strip())
+    head, sep, code = u.path.rpartition("/" + JOIN.rstrip("/") + "/")
+    if u.scheme not in ("https", "http") or not u.netloc or not sep:
+        raise ValueError("that isn't an invite link")
     try:
-        d = decode(unb32(t[len(INVITE_PREFIX):]))
-        base = d["u"].rsplit("host/", 1)[0]
-        roles = dict((r, f"{base}{r}/") if isinstance(r, str) else tuple(r) for r in d.get("r") or ())
-        out = {"url": d["u"], "key": d["k"], "code": d["c"], "name": d.get("n"), "roles": roles,
-               "sites": d.get("s") or f"{base}s/"}
-    except (ValueError, KeyError, TypeError):
-        raise ValueError("that invite is damaged (copy all of it)") from None
-    if not (isinstance(out["url"], str) and isinstance(out["key"], bytes) and isinstance(out["code"], bytes)
-            and isinstance(out["sites"], str) and out["sites"].endswith("/")):
-        raise ValueError("that invite is damaged (copy all of it)")
-    return out
+        raw = unb32(code.strip("/"))
+    except ValueError:
+        raise ValueError("that invite link is cut short (copy all of it)") from None
+    name = urllib.parse.parse_qs(u.query).get("name", [None])[0]
+    return {"server": f"{u.scheme}://{u.netloc}{head}/", "code": raw, "name": name,
+            "key": u.fragment or None}
+
+
+def resolve_invite(inv: dict, fetcher) -> dict:
+    """What joining needs, from the server's /.well-known/coulomb.json:
+    {"url": its host service, "key", "code", "name", "roles": {kind: url}
+    (inbox, prekeys, sequencer, push), "sites": where sites are}."""
+    import json
+
+    from .transport import FetchError
+
+    where = inv["server"] + WELL_KNOWN
+    try:
+        data = fetcher.get(where, mutable=True)
+        info = json.loads(data) if data is not None else None
+    except FetchError as e:
+        raise ValueError(f"couldn't reach the server ({e})") from None
+    except ValueError:
+        info = None
+    roles = info.get("roles") if isinstance(info, dict) else None
+    if not isinstance(roles, dict) or not isinstance(roles.get("host"), str):
+        raise ValueError("that server doesn't take sign-ups (it has no content host)")  # noqa: TRY004 -- what a server said
+    try:
+        key = unb32(info["key"])
+    except (KeyError, TypeError, ValueError):
+        raise ValueError("that server's description is damaged") from None
+    if inv.get("key") and not b32(key).startswith(inv["key"]):
+        raise ValueError("that server isn't the one the link is for (its key doesn't match)")
+    sites = info.get("sites")
+    sites = sites[:-len("{name}/")] if isinstance(sites, str) and sites.endswith("/{name}/") else inv["server"] + "s/"
+    return {"url": roles["host"], "key": key, "code": inv["code"], "name": inv.get("name"), "sites": sites,
+            "roles": {k: u for k, u in roles.items() if k in ("inbox", "prekeys", "sequencer", "push")
+                      and isinstance(u, str)}}
 
 
 # --- the service ------------------------------------------------------------------------------
@@ -143,6 +174,11 @@ class Host(Service):
         code = os.urandom(16)
         self.kv.putc(self.NS, "inv/" + _h(code), {"name": name}, ttl_ms)
         return code
+
+    def pending(self, code: bytes) -> dict | None:
+        """An unused invite: {"name": the site's name, or None}; None if
+        there's no such invite (used, expired)."""
+        return self.kv.getc(self.NS, "inv/" + _h(code)) if isinstance(code, bytes) else None
 
     def sites(self) -> list[dict]:
         out = []
