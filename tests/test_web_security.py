@@ -59,7 +59,7 @@ def test_sites_from_their_own_address(tmp_path):
 
         bob.post("/app/signup", name="bob", password="battery staple")
         _, page = bob.get("/app/people")
-        assert f"href='{SITES}alice/'" in page and "Followed elsewhere" not in page
+        assert "location value='" + SITES + "alice/'" in page and "Followed elsewhere" not in page
         import re
 
         ident = re.search(r"name=identity value='([^']+)'", page).group(1)

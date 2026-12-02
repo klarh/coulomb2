@@ -59,6 +59,10 @@ class Links:
     def avatar(self, c: dict) -> str:
         return ""
 
+    def person(self, c: dict) -> str | None:
+        """Where the card's author's name links to (None: not linked)."""
+        return None
+
     def when(self, ms: int | None) -> str:
         return when(ms)
 
@@ -92,7 +96,7 @@ def card_html(c: dict, links: Links, nested: bool = False, tree: bool = False) -
     if c.get("kind") == "repost":
         inner = card_html(c["target"], links, nested) if c.get("target") else ""
         return f'<div class=repost><div class=repost-note>↻ {esc(c["name"])} reposted</div>{inner}</div>'
-    meta = [f'<b>{esc(c["name"])}</b>', a(links.post(c["id"]), links.when(c.get("created")))]
+    meta = [f'<b>{a(links.person(c), esc(c["name"]))}</b>', a(links.post(c["id"]), links.when(c.get("created")))]
     if c.get("edited"):
         meta.append("edited")
     parts = [f'<div class=meta>{" · ".join(meta)}</div>']
@@ -203,6 +207,8 @@ label{display:block;margin:.5rem 0}label.check{display:flex;gap:.5rem;align-item
 label.check input{width:auto;display:inline;margin:0}
 input,textarea{display:block;width:100%;font:inherit;padding:.4rem .5rem;margin-top:.15rem;color:var(--fg);
 border:1px solid var(--line);border-radius:.4rem;background:var(--bg)}
+.profile{padding:.75rem 0 1rem;border-bottom:1px solid var(--line)}.profile h2{margin:0}
+.profile-acts{display:flex;gap:1rem;align-items:center;margin-top:.75rem}.profile-acts form{margin:0}
 input[readonly]{border-color:transparent;background:none;padding-left:0;color:var(--muted)}
 input[type=file]{border:none;padding:.25rem 0;background:none}
 button{font:inherit;padding:.35rem .9rem;border-radius:.4rem;border:1px solid var(--accent);background:var(--accent);

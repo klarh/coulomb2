@@ -98,7 +98,7 @@ def card_of(page, cid):
 
 def follow_by_name(b, name):
     _, page = b.get("/app/people")
-    row = re.search(rf"<tr><td><a href='{re.escape(BASE)}s/{name}/'>.*?</tr>", page).group(0)
+    row = re.search(rf"<tr><td><a href='/app/people/[^']+'>{name}</a>.*?</tr>", page).group(0)
     ident = re.search(r"name=identity value='([^']+)'", row).group(1)
     b.post("/app/follow", identity=ident, location=BASE + f"s/{name}/", back="/app/people")
     return ident
@@ -351,3 +351,46 @@ def test_change_password(server):
     b = Browser(server)
     assert "wrong password" in b.post("/app/login", name="erin", password="12345678")[1]
     assert "Sign out" in b.post("/app/login", name="erin", password="abcdefgh")[1]
+
+
+def test_everyone_and_people_not_followed(server):
+    alice, bob, carol = Browser(server), Browser(server), Browser(server)
+    alice.post("/app/signup", name="alice", display="Alice", password="correct horse")
+    bob.post("/app/signup", name="bob", password="battery staple")
+    carol.post("/app/signup", name="carol", password="12345678")
+    alice.post("/app/post", text="alice was here", alt="a dot", files=[("dot.png", PNG)])
+    bob.post("/app/post", text="bob too")
+    server.web.sync_all(wait=True)
+
+    _, page = carol.get("/app/everyone")  # (carol follows no one)
+    assert "alice was here" in page and "bob too" in page and "href=/app/everyone>Everyone" in page
+    assert page.index("bob too") < page.index("alice was here")  # newest first
+    acid = re.search(r'id="p-([^"]+)">(?:(?!</article>).)*alice was here', page, re.DOTALL).group(1)
+    img = re.search(r'src="(/app/media/[^"]+)" alt="a dot"', card_of(page, acid))
+    assert img and respond(server.roles, "GET", img.group(1), b"", {"cookie": carol.cookie}, server.web)[0] == 200
+    assert carol.get("/app/")[1].count("<article") == 0  # (her own home stays hers)
+
+    # a person's page, from the People list or a card's name
+    alice_ident = re.search(r"href=\"/app/people/([^\"]+)\"><b>|href='/app/people/([^']+)'>alice<", carol.get("/app/people")[1])
+    ident = alice_ident.group(1) or alice_ident.group(2)
+    _, page = carol.get("/app/people/" + ident)
+    assert "<h2>Alice</h2>" in page and "alice was here" in page and "bob too" not in page and ">Follow<" in page
+
+    # a thread of someone not followed: readable, and reactions and replies work
+    _, page = carol.get("/app/everyone")
+    cid = re.search(r'id="p-([^"]+)">(?:(?!</article>).)*alice was here', page, re.DOTALL).group(1)
+    _, page = carol.get("/app/post/" + cid)
+    assert "alice was here" in page and "Write a reply" in page
+    carol.post("/app/react", id=cid, key="🎉", on="1", back="/app/everyone")
+    carol.post("/app/post", text="hi alice", reply_to=cid, back="/app/post/" + cid)
+    server.web.sync_all(wait=True)
+    _, page = carol.get("/app/post/" + cid)
+    assert "🎉 1" in page and "chip mine" in page and "hi alice" in page
+
+    # mutes apply
+    carol_acct = server.web.accounts["carol"]
+    from coulomb.ids import parse_identity
+
+    carol_acct.run(lambda: carol_acct.p.app.mute(parse_identity(ident)))
+    assert "alice was here" not in carol.get("/app/everyone")[1]
+    assert "bob too" in carol.get("/app/everyone")[1]

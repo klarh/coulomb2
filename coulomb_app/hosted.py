@@ -57,6 +57,7 @@ from microblog.schema import REACTION_MAX
 from microblog.text import esc, identicon
 
 from .controller import Client
+from .directory import Directory
 from .secrets import PassphraseMaster, SecretsError
 
 COOKIE = "coulomb_session"
@@ -224,6 +225,7 @@ class Web:
         self.failures: dict[str, list[float]] = {}
         self.lock = threading.Lock()
         self.base.mkdir(parents=True, exist_ok=True)
+        self.directory = Directory(self.base / "_directory", self.host, self.fetcher)
         self._prune_sessions()
         self._stop = threading.Event()
         self.sync_every = sync_every
@@ -234,6 +236,7 @@ class Web:
         self._stop.set()
         for acct in list(self.accounts.values()):
             acct.close()
+        self.directory.close()
 
     # --- background sync --------------------------------------------------------------------
 
@@ -255,6 +258,9 @@ class Web:
         if wait:
             for f in futs:
                 f.result()
+            self.directory.sync()
+        else:
+            self.directory.sync_soon()
 
     def _sync(self, acct: Account) -> int:
         try:
@@ -360,6 +366,10 @@ class Web:
             return acct.run(self._media, acct, arg)
         if route == "people":
             return self._page(sess, "People", acct.run(self._people, acct, sess))
+        if route == "everyone":
+            return self._page(sess, "Everyone", acct.run(self._everyone, acct, sess))
+        if parts[0] == "people" and arg:
+            return self._page(sess, "People", acct.run(self._person, acct, sess, arg))
         if route == "messages":
             return self._page(sess, "Messages", acct.run(self._messages, acct, sess))
         if parts[0] == "messages" and arg:
@@ -407,6 +417,8 @@ class Web:
             return out
 
         got = acct.run(act)
+        if acct.identity:
+            self.directory.sync_soon(_iid(acct.identity))  # (so Everyone shows it soon)
         if route == "send":
             self._nudge(form["identity"].strip())
         text = got if isinstance(got, str) else msg.get(route)
@@ -738,8 +750,15 @@ class Web:
     def _card(self, c: dict, sess: Session, back: str, nested: bool = False, acct: Account | None = None) -> str:
         return render.card_html(c, Links(self, sess, back, acct), nested)
 
+    def _viewer(self, acct: Account) -> tuple[bytes, set]:
+        return _iid(acct.identity), acct.p.app.muted()
+
     def _thread(self, acct: Account, sess: Session, eid: str) -> str:
         v = acct.p.view(["post", eid])
+        if (v["focus"] or {}).get("state") != "ok":  # (someone not followed: the directory may hold it)
+            other = self.directory.thread(eid, *self._viewer(acct))
+            if (other["focus"] or {}).get("state") == "ok":
+                v = other
         here = "/app/post/" + urllib.parse.quote(eid)
         links = Links(self, sess, here, acct, thread=True)
         anc = "".join(render.card_html(c, links) for c in v["ancestors"])
@@ -754,6 +773,8 @@ class Web:
 
     def _quote(self, acct: Account, sess: Session, eid: str) -> str:
         v = acct.p.view(["post", eid])
+        if (v["focus"] or {}).get("state") != "ok":
+            v = self.directory.thread(eid, *self._viewer(acct))
         return (self._compose(sess, "/app/", quote=eid, placeholder="Add a comment")
                 + f"<div class=quote>{self._card(v['focus'], sess, '/app/', nested=True, acct=acct)}</div>")
 
@@ -761,12 +782,52 @@ class Web:
         from microblog.media import sniff
 
         data = acct.p.blob(oid, fetch=True)  # (someone else's: fetched from their site the first time)
-        if data is None:
+        raw = base64.b64decode(data) if data is not None else self.directory.blob(oid)
+        if raw is None:
             return 404, {"Content-Type": "text/plain"}, b"not here"
-        raw = base64.b64decode(data)
         return 200, {"Content-Type": sniff(raw) or "application/octet-stream",
                      "Cache-Control": "private, max-age=31536000, immutable",
                      "X-Content-Type-Options": "nosniff"}, raw
+
+    def _everyone(self, acct: Account, sess: Session) -> str:
+        cards = "".join(self._card(c, sess, "/app/everyone", acct=acct)
+                        for c in self.directory.everyone(*self._viewer(acct)))
+        return cards or "<p class=muted>Nothing here yet.</p>"
+
+    def _person(self, acct: Account, sess: Session, ident: str) -> str:
+        from coulomb.ids import parse_identity
+
+        try:
+            iid = parse_identity(ident)
+        except ValueError:
+            return "<p class=err>That isn't an identity.</p>"
+        me = _iid(acct.identity)
+        if self.directory.holds(iid):
+            prof, cards = self.directory.person(iid, me)
+        else:  # (someone elsewhere: what following them brought)
+            app = acct.p.app
+            prof, cards = app.profile_of(iid), [app.card(e) for e in app.posts_by(iid)]
+        following = {f["identity"]: f for f in acct.p.following()}
+        here = "/app/people/" + urllib.parse.quote(ident)
+        site = next((self.host.site_url(s["name"]) for s in self.host.sites() if s["iid"] == iid), None)
+        if iid == me:
+            acts = ""
+        elif ident in following:
+            acts = self._button(sess, "unfollow", "Unfollow", here, identity=ident)
+        elif site:
+            acts = self._button(sess, "follow", "Follow", here, "primary", identity=ident, location=site)
+        else:
+            acts = ""
+        if iid != me:
+            acts += f" <a href='/app/messages/{urllib.parse.quote(ident)}'>Message</a>"
+        where = site or (following.get(ident) or {}).get("location")
+        if where:
+            acts += f" <a href='{_e(where)}'>Site</a>"
+        head = (f"<section class=profile><div class=who>{_avatar(prof, ident, 56)}<div><h2>{_e(prof['name'])}</h2>"
+                + (f"<p class=bio>{_e(prof['bio'])}</p>" if prof["bio"] else "") + "</div></div>"
+                + f"<div class=profile-acts>{acts}</div></section>")
+        body = "".join(self._card(c, sess, here, acct=acct) for c in cards)
+        return head + (body or "<p class=muted>No posts here.</p>")
 
     def _people(self, acct: Account, sess: Session) -> str:
         from coulomb.ids import identity_text
@@ -786,7 +847,8 @@ class Web:
             else:
                 action = self._button(sess, "follow", "Follow", "/app/people", identity=ident, location=url)
             msg = "" if ident == mine else f" <a href='/app/messages/{urllib.parse.quote(ident)}'>Message</a>"
-            rows.append(f"<tr><td><a href='{_e(url)}'>{_e(s['name'])}</a></td><td>{action}{msg}</td></tr>")
+            rows.append(f"<tr><td><a href='/app/people/{urllib.parse.quote(ident)}'>{_e(s['name'])}</a></td>"
+                        f"<td>{action}{msg}</td></tr>")
         elsewhere = "".join(
             f"<tr><td>{_e(f['name'] or f['identity'][:16] + '…')}<br><span class=muted>{_e(f['location'])}</span>"
             f"</td><td>{self._button(sess, 'unfollow', 'Unfollow', '/app/people', identity=f['identity'])} "
@@ -974,7 +1036,8 @@ class Web:
             site = f" · <a href='{_e(acct.site)}'>your site</a>" if acct.site else ""
             header = (f"<header class=site><div class=who>{_avatar(acct.about, acct.identity, 56)}<div><h1>"
                       f"<a href=/app/>{_e(name)}</a></h1><p class=bio>{_e(sess.name)}{site}</p></div></div>"
-                      f"<nav class=site><a href=/app/>Home</a><a href=/app/people>People</a>"
+                      f"<nav class=site><a href=/app/>Home</a><a href=/app/everyone>Everyone</a>"
+                      f"<a href=/app/people>People</a>"
                       f"<a href=/app/messages>Messages{unread}</a><a href=/app/devices>Devices</a>"
                       f"<span class=end>{self._button(sess, 'logout', 'Sign out', '/app/')}</span></nav></header>")
         else:
@@ -1005,6 +1068,9 @@ class Links(render.Links):
 
     def post(self, cid):
         return "/app/post/" + urllib.parse.quote(cid)
+
+    def person(self, c):
+        return "/app/people/" + urllib.parse.quote(c["owner"])
 
     def tag_href(self, c):
         from microblog.views import tag_slug
@@ -1118,6 +1184,12 @@ def _who(name: str, identity: str, local: dict) -> str:
 
 
 _SAFE_BACK = re.compile(r"^/app/[A-Za-z0-9._~!$&'()*+,;=:@%/?#-]*$")
+
+
+def _iid(identity: str) -> bytes:
+    from coulomb.ids import parse_identity
+
+    return parse_identity(identity)
 
 
 def _unb32(code: str) -> bytes | None:

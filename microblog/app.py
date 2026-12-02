@@ -73,9 +73,9 @@ class App:
 
     # --- profile and posting --------------------------------------------------------------
 
-    def _mine(self, map_: str, prefix: bytes, type_: str | None = None) -> list[Entity]:
+    def _mine(self, map_: str, prefix: bytes, type_: str | None = None, me: bytes | None = None) -> list[Entity]:
         out = []
-        for k, _ in self.store.range(map_, *prefix_range(prefix), owner=self.me):
+        for k, _ in self.store.range(map_, *prefix_range(prefix), owner=me or self.me):
             e = self.store.entity(entity_of_key(k))
             if e and e.live and (type_ is None or e.type == type_):
                 out.append(e)
@@ -644,7 +644,9 @@ class App:
     #   ["tags"], ["tag", t(, start)]  tags.html, tag/<slug>(/<name>).html
     # (start: a page start as hex, from a view's "newer"/"older")
 
-    def view(self, route: list, n: int = 50) -> dict:
+    def view(self, route: list, n: int = 50, viewer: bytes | None = None, muted: set | None = None) -> dict:
+        """`viewer`, `muted`: whose cards (theirs: "mine", their reactions)
+        and whose mutes, when not this identity's (the server's directory)."""
         eng = self.engine
         eng.refresh()
         prof = eng.get("microblog.profile@1", self.me)
@@ -672,26 +674,51 @@ class App:
         elif kind == "post":
             eid = parse_object(route[1])
             t = eng.get("microblog.thread@1", eid)
-            out.update(title="Post", focus=self.card(eid), ancestors=[self.card(e) for e in t["ancestors"]],
-                       replies=[self.card(e) for e in t["replies"]], tree=self._tree(t["replies"], 0))
+            out.update(title="Post", focus=self.card(eid, viewer=viewer),
+                       ancestors=[self.card(e, viewer=viewer) for e in t["ancestors"]],
+                       replies=[self.card(e, viewer=viewer) for e in t["replies"]],
+                       tree=self._tree(t["replies"], 0, viewer, muted))
         elif kind == "tags":
             out.update(title="Tags", heading="Tags", tags=[[t, c] for t, c in eng.get("microblog.tags@1").items()])
         else:
             raise ValueError(f"unknown view {kind!r}")
         return out
 
-    def _tree(self, ids: list[bytes], level: int) -> list[dict]:
+    def _tree(self, ids: list[bytes], level: int, viewer: bytes | None = None, muted: set | None = None) -> list[dict]:
         """Replies nested under the replies they answer: [{"card", "replies",
         "more"}] (`more`: deeper than render.TREE_DEPTH, on the reply's page)."""
-        out, muted = [], self.muted()
+        out, muted = [], self.muted() if muted is None else muted
         for r in ids:
             if owner_of(r) in muted:
                 continue
             kids = self.engine.get("microblog.replies@1", r)
             deeper = level + 1 < TREE_DEPTH
-            out.append({"card": self.card(r), "replies": self._tree(kids, level + 1) if deeper else [],
+            out.append({"card": self.card(r, viewer=viewer),
+                        "replies": self._tree(kids, level + 1, viewer, muted) if deeper else [],
                         "more": bool(kids) and not deeper})
         return out
+
+    def posts_by(self, owner: bytes, n: int = 50) -> list[bytes]:
+        """One account's newest posts and reposts (that this store holds)."""
+        rows = []
+        for t in (POST, REPOST):
+            rows += [(k[len(time_prefix(t)):], entity_of_key(k)) for k, _ in
+                     self.store.range("time", *prefix_range(time_prefix(t)), reverse=True, limit=n, owner=owner)]
+        rows.sort(reverse=True)
+        out = []
+        for _, eid in rows[:n]:
+            e = self.store.entity(eid)
+            if e and e.live:
+                out.append(eid)
+        return out
+
+    def profile_of(self, owner: bytes) -> dict:
+        """{"name", "bio", "identity", "avatar" (if held)} of any account here."""
+        self.engine.refresh()
+        p = self.engine.get("microblog.profile@1", owner)
+        av = self._avatar_id(owner)
+        return {"name": p["name"], "bio": p["bio"] or "", "identity": identity_text(owner),
+                "avatar": object_text(av) if av else None}
 
     def _profile_view(self) -> dict:
         self.engine.refresh()
@@ -701,33 +728,35 @@ class App:
         return {"name": p["name"], "bio": p["bio"] or "", "identity": identity_text(self.me),
                 "avatar": object_text(av) if isinstance(av, bytes) else None}
 
-    def card(self, eid: bytes, nested: bool = False) -> dict:
-        """One card's data for an app (see `view`)."""
+    def card(self, eid: bytes, nested: bool = False, viewer: bytes | None = None) -> dict:
+        """One card's data for an app (see `view`). `viewer`: whose card it
+        is, when not this identity's (the server's directory)."""
         eng = self.engine
+        me = viewer or self.me
         d = eng.get("microblog.card-data@1", eid)
         out = {"id": object_text(eid), "owner": identity_text(d["owner"]), "state": d["state"],
-               "mine": d["owner"] == self.me, "url": self._url(eid)}
+               "mine": d["owner"] == me, "url": self._url(eid)}
         if d["state"] != "ok":
             return out
         out.update(kind=d["kind"], name=d["name"], created=d["created"] or 0,
                    avatar=object_text(self._avatar_id(d["owner"])) if self._avatar_id(d["owner"]) else None)
         if d["kind"] == "repost":
-            out["target"] = self.card(d["target"], nested) if d["target"] else None
+            out["target"] = self.card(d["target"], nested, viewer) if d["target"] else None
             return out
         out.update(edited=d["edited"], text=d["text"], tags=d["tags"], reply_name=d["reply_name"],
                    reply_to=object_text(d["reply_to"]) if d["reply_to"] else None,
                    embeds=[{"id": object_text(m["id"]), "alt": m["alt"], "mime": m["mime"],
                             "held": self.store.get_object(m["id"]) is not None} for m in d["embeds"]],
-                   quote=self.card(d["quote"], True) if d["quote"] and not nested else None)
+                   quote=self.card(d["quote"], True, viewer) if d["quote"] and not nested else None)
         if not nested:
             out["counts"] = eng.get("microblog.counts@1", eid)
             out["thread"] = eng.get("microblog.tree-size@1", [eid, 0])  # (replies at every level)
-            out["liked"] = bool(self._mine("links", links_prefix("like", eid), LIKE))
+            out["liked"] = bool(self._mine("links", links_prefix("like", eid), LIKE, me))
             out["my_reactions"] = sorted({(e.record or {}).get("key") for e in
-                                          self._mine("links", links_prefix("react", eid), REACT)} - {None}
+                                          self._mine("links", links_prefix("react", eid), REACT, me)} - {None}
                                          | ({HEART} if out["liked"] else set()))
-            out["reposted"] = bool(self._mine("links", links_prefix("repost", eid), REPOST))
-            out["bookmarked"] = eid in self.bookmarks()
+            out["reposted"] = bool(self._mine("links", links_prefix("repost", eid), REPOST, me))
+            out["bookmarked"] = viewer is None and eid in self.bookmarks()
         return out
 
     def _avatar_id(self, owner: bytes) -> bytes | None:
