@@ -440,3 +440,63 @@ def test_unknown_part(tmp_path):
     with pytest.raises(ValueError, match="social, chat"):
         Server(tmp_path, apps=("forum",))
 
+
+
+# --- groups ------------------------------------------------------------------------------------
+
+
+def _three(s):
+    """alice, bob and carol, each following the other two."""
+    bs = {n: Browser(s) for n in ("alice", "bob", "carol")}
+    for n, b in bs.items():
+        b.post("/app/signup", name=n, password="correct horse " + n)
+    ids = {}
+    for n, b in bs.items():
+        for m in bs:
+            if m != n:
+                ids[m] = follow_by_name(b, m)
+    s.web.sync_all(wait=True)
+    return bs, ids
+
+
+def _group_form(b, name, ids, who):
+    _, page = b.get("/app/groups/new")
+    boxes = dict(re.findall(r"name=(who-\d+) value='([^']+)'", page))
+    return {"name": name, **{k: v for k, v in boxes.items() if v in {ids[w] for w in who}}}
+
+
+@pytest.mark.parametrize("sequencer", [True, False])
+def test_groups(tmp_path, sequencer):
+    from coulomb.serve import ROLES
+
+    roles = ROLES if sequencer else tuple(r for r in ROLES if r != "sequencer")
+    s = Server(tmp_path, roles=roles)
+    try:
+        bs, ids = _three(s)
+        alice, bob, carol = bs["alice"], bs["bob"], bs["carol"]
+        _, page = alice.post("/app/groups/new", **_group_form(alice, "Book club", ids, ["bob"]),
+                             back="/app/groups/new")
+        assert "<h2>Book club</h2>" in page and "2 in the group" in page
+        assert ("Group code" in page) == sequencer  # (MLS: one agreed order; static: none)
+        gid = re.search(r"name=group value='([^']+)'", page).group(1)
+        alice.post("/app/groups/send", group=gid, text="first chapter?", back="/app/groups/" + gid)
+        s.web.sync_all(wait=True)
+        _, page = bob.get("/app/messages")
+        assert "Book club" in page
+        _, page = bob.get("/app/groups/" + gid)
+        assert "first chapter?" in page and "alice · " in page
+        bob.post("/app/groups/send", group=gid, text="sure", back="/app/groups/" + gid)
+        bob.post("/app/groups/add", group=gid, identity=ids["carol"], back="/app/groups/" + gid)
+        for _ in range(2):
+            s.web.sync_all(wait=True)
+        _, page = carol.get("/app/groups/" + gid)
+        assert "3 in the group" in page and "Message the group" in page
+        _, page = alice.get("/app/groups/" + gid)
+        assert "sure" in page and "3 in the group" in page
+        _, page = carol.post("/app/groups/leave", group=gid, back="/app/messages")
+        assert "You left the group." in page and "Book club" not in page
+        for _ in range(2):
+            s.web.sync_all(wait=True)
+        assert "2 in the group" in alice.get("/app/groups/" + gid)[1]
+    finally:
+        s.web.stop()

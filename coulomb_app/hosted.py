@@ -195,6 +195,7 @@ class Account:
         self.unread = 0
         self.received = 0.0
         self.recent: list[str] = []
+        self.last_group: str | None = None
 
     def run(self, fn, *args):
         return self.pool.submit(fn, *args).result(timeout=300)
@@ -411,10 +412,13 @@ class Web:
         got = acct.run(act)
         if whose[route] is not None:
             whose[route].acted(route, form, acct)
+        go = _back(form)
+        if isinstance(got, dict):  # {"go": where to (one of our pages), "flash"}
+            go, got = _back({"back": got.get("go")}), got.get("flash")
         text = got if isinstance(got, str) else msg
         if text:
             sess.flash = ("ok", text)
-        return 303, {"Location": _back(form)}, b""
+        return 303, {"Location": go}, b""
 
     # --- sessions ---------------------------------------------------------------------------
 

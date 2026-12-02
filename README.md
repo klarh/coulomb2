@@ -325,7 +325,8 @@ followed, plus group members, privately).
 
 The web front end (`coulomb-serve --web`) is a shell (accounts, sign-in,
 devices, follows; `coulomb_app/hosted.py`) with parts: `social`
-(`web_social.py`) and `chat` (`web_chat.py`), chosen with `--web-apps`.
+(`web_social.py`) and `chat` (`web_chat.py`: conversations and groups, MLS when the
+server runs a sequencer, else static-tier), chosen with `--web-apps`.
 
 ## Status
 
