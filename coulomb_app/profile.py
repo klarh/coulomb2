@@ -1090,6 +1090,20 @@ class Profile:
             out.append({**c, "id": cid})
         return out
 
+    def receive(self, everyone: bool = False) -> dict:
+        """What's new in chat only: the sites of the people I'm talking with
+        (`everyone`: of everyone I follow too, who may start a conversation),
+        my inbox and groups, and the logs of the rooms I'm in -- a light
+        check, often, while a chat is open. {"changed": whether anything
+        arrived, "unread": chats with something new for me}."""
+        before = self.chat.mark()
+        self.app.sync(only=None if everyone else self.chat.peers())
+        return {"changed": self.chat.mark() != before, "unread": self.unread()}
+
+    def unread(self) -> int:
+        """Chats with something new for me (a room: replies to me and mentions)."""
+        return sum(1 for c in self.chat.chats() if (c["to_me"] if c["kind"] == "room" else c["new"]))
+
     def set_rooms_in_list(self, mode: str) -> dict:
         self.chat.set_rooms_in_list(mode)
         return self.preferences()

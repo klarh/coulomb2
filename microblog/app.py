@@ -372,14 +372,17 @@ class App:
             core_unfollow(self.store, iid)
         return set(contacts)
 
-    def sync(self, fetcher: Fetcher | None = None) -> dict:
+    def sync(self, fetcher: Fetcher | None = None, only=None) -> dict:
         """Bring subscriptions in line with my follows (and the projections'
         needs), slide time windows, sync every source, then let each
         projection do its upkeep. That can bring people to read (joining a
-        group): they're read in the same call."""
+        group): they're read in the same call. `only`: read just these
+        people this time (a light check: chat's), and the new ones."""
         contacts = self._subscribe()
         follows = set(self.following())
         quiet = {i for p in self.projections for i in getattr(p, "quiet", set)()} - follows
+        if only is not None:
+            quiet |= {row[0] for row in self.store.q("SELECT id FROM subs")} - set(only)
         reps = self.repo.sync(fetcher or self.fetcher, skip=quiet)
         for iid, locs in self.following().items():
             self._note_location(iid, (locs or [None])[0])

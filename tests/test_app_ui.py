@@ -136,6 +136,38 @@ def test_app_flow(tmp_path, monkeypatch):
                                         "reactions": {}, "reply": None})
     assert run(app.background_sync()) and "new one" in texts(app.msg_list)
     assert app.status.text == ""  # quietly
+    # live: a light check redraws only when something arrived; an open message menu waits
+    canned["receive"] = {"changed": True, "unread": 2}
+    real_call = app.call
+
+    async def fake_call(method, *args):  # (the check is quiet: call, not run)
+        return canned[method] if method == "receive" else await real_call(method, *args)
+
+    app.call = fake_call
+    canned["group"]["messages"].append({"id": "06", "ref": "ee" * 32, "at": 7, "mine": False, "text": "live one",
+                                        "from": "c1ibob", "name": "Bob", "edited": None, "deleted": False,
+                                        "reactions": {}, "reply": None})
+    press(app.msg_list, "…")
+    assert run(app.live_once()) and app.unread == 2 and app.nav_chat.text == "Chat 2"
+    assert "live one" not in texts(app.msg_list) and app.live_stale
+    press(app.msg_list, "…")  # (closing it lets the update in)
+    settle(run)
+    assert "live one" in texts(app.msg_list)
+    shown = app.msg_list.children[0]
+    canned["receive"] = {"changed": True, "unread": 0}
+    run(app.live_once())
+    assert app.msg_list.children[0] is shown and app.nav_chat.text == "Chat"  # (same messages: not redrawn)
+
+    async def sending(label, method, *args):  # (what's sent shows before the call returns)
+        if method == "send_group":
+            assert "sending…" in texts(app.msg_list) and app.msg_in.value == ""
+            return None
+        return await fake_run(label, method, *args)
+
+    app.run = sending
+    app.msg_in.value = "hi all"
+    run(app.on_send_message(None))
+    app.run, app.call = fake_run, real_call
     # with a push service, the waker's long poll returns at a wake-up, and polling slows down
     from coulomb.crypto import SigningKey
     from coulomb.services import LocalNet, Push, call
@@ -291,7 +323,7 @@ def settle(run):
     loop = run.__self__
     for _ in range(100):
         pending = [t for t in asyncio.all_tasks(loop) if not t.done()
-                   and not any(f in repr(t.get_coro()) for f in ("_flusher", "_syncer", "_waker", "_watch_pairing",
+                   and not any(f in repr(t.get_coro()) for f in ("_flusher", "_syncer", "_waker", "_live", "_watch_pairing",
                                                                    "_auto_check"))]
         if not pending:
             return

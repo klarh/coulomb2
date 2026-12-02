@@ -51,6 +51,7 @@ FAILED = object()  # run()'s result when the call raised (the message is in the 
 REACTIONS = render.REACTIONS
 BACKOFF = (5, 300)  # seconds: first retry, longest wait
 POLL = (20, 120, 600)
+LIVE = (4, 30)  # seconds between light chat checks (`receive`): a chat (or the list) open, otherwise
 LOCK, GLOBE = "🔒", "🌐"  # end-to-end encrypted; anyone can read it
 RUN_MS = 5 * 60_000  # a sender's messages closer together than this show their name once  # seconds between background syncs: a conversation open, otherwise, longest after failures
 
@@ -156,7 +157,8 @@ class CoulombApp(toga.App):
         # rather than replaces when window content is reassigned)
         self.root = col(margin=0 if WEB else 12)  # the web gutter is in the stylesheet
         theme.add_class(self.root, "c-root")
-        self.main_window.content = toga.ScrollContainer(content=self.root, horizontal=False)
+        self.scroller = toga.ScrollContainer(content=self.root, horizontal=False)
+        self.main_window.content = self.scroller
         self.root.add(muted("Loading…"))
         self.pid: str | None = None
         self.ov: dict = {}
@@ -177,6 +179,12 @@ class CoulombApp(toga.App):
         self.check_emoji = False  # device checks as emoji instead of words (this session)
         self.push_on = False  # a push service is waking this device (polling slows down)
         self.msg_view = None  # which chat screen is open: "list", "chat", "info", "new"
+        self._live_task = None
+        self.unread = 0  # chats with something new for me (the count on Chat)
+        self.nav_chat = None  # (its button)
+        self.menu_open = None  # a message's actions, while they're open (live updates wait)
+        self.live_stale = False  # something arrived while they were
+        self.chat_sig = self.list_sig = None  # what the open chat / the list shows (redrawn only on change)
         if WEB:
             self.client = None
             self._listen_online()
@@ -273,6 +281,8 @@ class CoulombApp(toga.App):
             self._flusher_task = asyncio.ensure_future(self._flusher())
         if self._syncer_task is None:
             self._syncer_task = asyncio.ensure_future(self._syncer())
+        if self._live_task is None:
+            self._live_task = asyncio.ensure_future(self._live())
         if self._waker_task is None and not WEB:  # (the browser polls: no blocking waits in its worker)
             self._waker_task = asyncio.ensure_future(self._waker())
         self.publish_soon(reset=True)
@@ -288,6 +298,59 @@ class CoulombApp(toga.App):
         if self.push_on:
             return POLL[1]
         return POLL[0] if self.screen == "messages" and self.msg_view == "chat" else POLL[1]
+
+    async def _live(self):
+        """Chat, live: a light check (`receive`: messages and room logs, no
+        followed sites) every few seconds while a chat or the list is open,
+        less often elsewhere (for the count on Chat)."""
+        fails, n = 0, 0
+        while True:
+            open_ = self.screen == "messages" and self.msg_view in ("chat", "list")
+            await asyncio.sleep(min(POLL[2], LIVE[1] * 2 ** fails) if fails else LIVE[0] if open_ else LIVE[1])
+            if self.pid is not None:
+                n += 1
+                ok = await self.live_once(everyone=not open_ or n % (LIVE[1] // LIVE[0]) == 0)
+                fails = 0 if ok else fails + 1
+
+    async def live_once(self, everyone: bool = True) -> bool:
+        """One check (`everyone`: the sites of everyone followed, else of the
+        people I'm talking with); redraws the open chat (or the list) if
+        something arrived. Returns whether the check worked."""
+        pid, screen, view = self.pid, self.screen, self.msg_view
+        try:
+            got = await self.call("receive", pid, everyone)
+        except Exception:  # noqa: BLE001 -- offline: the loop backs off
+            return False
+        self._set_unread(got["unread"])
+        if got["changed"]:
+            self.publish_soon()  # (receiving can write: this device's keys, group upkeep)
+            if (pid, screen, view) == (self.pid, self.screen, self.msg_view) and screen == "messages":
+                await self.refresh_chat()
+        return True
+
+    async def refresh_chat(self):
+        """The open chat or list, again (later, if a message's actions are open)."""
+        if self.menu_open is not None:
+            self.live_stale = True
+            return
+        self.live_stale = False
+        if self.msg_view == "chat":
+            await self._chat_loaded()
+        elif self.msg_view == "list":
+            await self._chats_loaded()
+
+    def _near_end(self) -> bool:
+        try:
+            return self.scroller.max_vertical_position - self.scroller.vertical_position < 160
+        except Exception:  # noqa: BLE001 -- (a backend without positions)
+            return True
+
+    async def _to_end(self):
+        await asyncio.sleep(0.05)  # (after the layout)
+        try:
+            self.scroller.vertical_position = self.scroller.max_vertical_position
+        except Exception:  # noqa: BLE001, S110 -- (a backend without positions)
+            pass
 
     async def _waker(self):
         """With a push service set, wait for wake-ups (a long poll, on its own
@@ -395,10 +458,20 @@ class CoulombApp(toga.App):
         return row(avatar(me["name"]), who, self.sync_pill, margin_bottom=12, align_items="center")
 
     def nav(self, current: str):
-        bar = row(*[button(label, lambda w, v=v: self.go(v), "primary" if v == current else "quiet",
-                           flex=1, margin_right=2) for v, label in VIEWS], margin_bottom=12)
+        buttons = {v: button(self._label(v, label), lambda w, v=v: self.go(v), "primary" if v == current else "quiet",
+                             flex=1, margin_right=2) for v, label in VIEWS}
+        self.nav_chat = buttons["messages"]
+        bar = row(*buttons.values(), margin_bottom=12)
         theme.add_class(bar, "c-nav")
         return bar
+
+    def _label(self, view: str, label: str) -> str:
+        return f"{label} {self.unread}" if view == "messages" and self.unread else label
+
+    def _set_unread(self, n: int):
+        self.unread = n
+        if self.nav_chat is not None:
+            self.nav_chat.text = self._label("messages", "Chat")
 
     def go(self, view: str):
         self.set_status("")
@@ -1231,6 +1304,7 @@ class CoulombApp(toga.App):
 
     def view_messages(self):
         self.msg_view = "list"
+        self.list_sig = None
         self.chats_box = col()
         self.chats_setting = col()
         current = getattr(self, "chat_filter", None)
@@ -1249,6 +1323,12 @@ class CoulombApp(toga.App):
     async def _chats_loaded(self):
         kind = getattr(self, "chat_filter", None)
         chats = await self.run("Loading", "chats", self.pid, kind)
+        sig = repr((kind, chats))
+        if sig == self.list_sig and self.chats_box.children:
+            return
+        self.list_sig = sig
+        if chats is not FAILED and kind is None:
+            self._set_unread(sum(1 for c in chats if (c["to_me"] if c["kind"] == "room" else c["new"])))
         box = self.chats_box
         box.clear()
         for c in [] if chats is FAILED else chats:
@@ -1403,6 +1483,7 @@ class CoulombApp(toga.App):
 
     def open_chat(self, kind: str, cid: str, name: str = ""):
         self.msg_view = "chat"
+        self.chat_sig, self.menu_open = None, None
         self.chat = {"kind": kind, "id": cid, "name": name, "mod": False, "mods": set()}
         self.chat_title = col(flex=1)
         self.chat_title.add(h2(name or ""))
@@ -1468,7 +1549,14 @@ class CoulombApp(toga.App):
             await self.run("Saving", "mark_room_read", self.pid, cid)
 
     def _thread(self, msgs: list[dict], names: bool):
-        """Day separators; in groups and rooms, a sender's name once per run of their messages."""
+        """Day separators; in groups and rooms, a sender's name once per run of
+        their messages. Redrawn only when something changed; follows the
+        newest message if you were there (or it's the first look)."""
+        sig = repr((msgs, self.chat.get("mod")))
+        if sig == self.chat_sig:
+            return
+        end = self.chat_sig is None or self._near_end()
+        self.chat_sig, self.menu_open = sig, None
         box = self.msg_list
         box.clear()
         day, prev = None, None
@@ -1490,6 +1578,8 @@ class CoulombApp(toga.App):
             prev = m
         if not any("notice" not in m for m in msgs):
             box.add(muted("No messages yet.", margin_bottom=8))
+        if end:
+            asyncio.ensure_future(self._to_end())
 
     async def on_chat_refresh(self, widget):
         if await self.run("Fetching", "sync", self.pid) is not FAILED:
@@ -1532,14 +1622,25 @@ class CoulombApp(toga.App):
         return out
 
     async def on_send_message(self, widget):
+        """Send (or save an edit). What's sent shows at once, as "sending…"."""
         ctx = self.msg_ctx
         text = ctx["entry"].value
         if ctx["edit"]:
-            out = await self._op("Saving", "edit", ctx["edit"]["ref"], text)
-        else:
-            out = await self._op("Sending", "send", text, ctx["reply"]["ref"] if ctx["reply"] else None)
-        if out is not FAILED:
+            if await self._op("Saving", "edit", ctx["edit"]["ref"], text) is not FAILED:
+                self._set_compose()
+            return
+        reply = ctx["reply"]["ref"] if ctx["reply"] else None
+        pending = None
+        if text.strip():
+            pending = col(Text(text.strip()), muted("sending…"), margin_bottom=8)
+            theme.add_class(pending, "c-msg-mine")
+            self.msg_list.add(pending)
             self._set_compose()
+            asyncio.ensure_future(self._to_end())
+        if await self._op("Sending", "send", text, reply) is FAILED:
+            ctx["entry"].value = text
+            if pending is not None and pending in self.msg_list.children:
+                self.msg_list.remove(pending)
 
     async def _msg_react(self, ref, key, on):
         await self._op("Saving", "react", ref, key, on)
@@ -1569,18 +1670,28 @@ class CoulombApp(toga.App):
         theme.add_class(line, "c-msg-mine" if m["mine"] else "c-msg")
         return line
 
+    def _close_menu(self, acts):
+        acts.clear()
+        self.menu_open = None
+        if self.live_stale:
+            asyncio.ensure_future(self.refresh_chat())
+
     def _msg_menu(self, acts, m: dict, who: str):
         """A message's actions, under it (pressing "…" again closes them)."""
         if acts.children:
-            acts.clear()
-            return
-        reload = self.msg_ctx["reload"]
-        acts.add(button("Reply", lambda w: (acts.clear(), self._set_compose(reply={**m, "who": who or "them"})),
-                        "quiet"),
+            return self._close_menu(acts)
+        if self.menu_open is not None and self.menu_open is not acts:
+            self.menu_open.clear()
+        self.menu_open = acts
+
+        async def cancel():
+            self._close_menu(acts)
+        acts.add(button("Reply", lambda w: (self._close_menu(acts),
+                                            self._set_compose(reply={**m, "who": who or "them"})), "quiet"),
                  button("React", lambda w: self._pick_reaction(acts, lambda k: self._msg_react(m["ref"], k, True),
-                                                               reload), "quiet"))
+                                                               cancel), "quiet"))
         if m["mine"]:
-            acts.add(button("Edit", lambda w: (acts.clear(), self._set_compose(edit=m)), "quiet"),
+            acts.add(button("Edit", lambda w: (self._close_menu(acts), self._set_compose(edit=m)), "quiet"),
                      button("Delete", lambda w: self._msg_delete_prompt(acts, m), "quiet"))
         c = self.chat
         if c["kind"] == "room" and c.get("mod"):
@@ -1605,7 +1716,7 @@ class CoulombApp(toga.App):
         acts.clear()
         acts.add(muted("Delete for everyone? Their apps remove it, but a copy can't be taken back.", flex=1),
                  button("Delete", really, "danger"),
-                 button("Cancel", lambda w: acts.clear(), "quiet"))
+                 button("Cancel", lambda w: self._close_menu(acts), "quiet"))
 
     # --- about a chat: who's in it, its address, moderation, leaving ---
 

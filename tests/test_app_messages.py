@@ -41,12 +41,15 @@ def test_two_people_message_each_other(tmp_path):
 
     alice.send_message(a, bob.whoami(b)["identity"], "hi Bob, just us")
     alice.flush()
+    assert bob.receive(b) == {"changed": False, "unread": 0}  # (the light check: only who bob talks with)
+    assert bob.receive(b, True) == {"changed": True, "unread": 1}  # (and everyone he follows)
+    assert bob.receive(b) == {"changed": False, "unread": 1}
     bob.sync(b)
     convs = bob.conversations(b)
     assert [(c["name"], c["last"]) for c in convs] == [("Alice", "hi Bob, just us")]
     bob.send_message(b, convs[0]["identity"], "hi Alice")
     bob.flush()
-    alice.sync(a)
+    assert alice.receive(a) == {"changed": True, "unread": 1}  # (now they talk: the light check reads bob)
     conv = alice.conversation(a, bob.whoami(b)["identity"])
     assert [(m["mine"], m["text"]) for m in conv] == [(True, "hi Bob, just us"), (False, "hi Alice")]
     for gh in (gha, ghb):

@@ -127,7 +127,7 @@ class Chat(Part):
         acct.received = time.time()
         what = query.get("c", "")
         try:
-            acct.pool.submit(self._receive, acct)
+            acct.pool.submit(self._check, acct)
             if what.startswith("room/"):
                 acct.pool.submit(self._read_room, acct, what[len("room/"):])
         except RuntimeError:  # (closed)
@@ -597,6 +597,18 @@ class Chat(Part):
             self._count(acct)
         except Exception as e:  # noqa: BLE001 -- the next sync tries again
             print(f"web: messages for {acct.name}: {e}", file=sys.stderr, flush=True)
+
+    @staticmethod
+    def _check(acct: Account):
+        """The light check for an open page: the sites of the people the
+        account talks with too (a message that came no other way), not
+        everyone it follows (the background sync reads them)."""
+        try:
+            if acct.p.receive()["changed"]:
+                acct.changed("chat")
+            Chat._count(acct)
+        except Exception as e:  # noqa: BLE001 -- the next check tries again
+            print(f"web: checking {acct.name}: {e}", file=sys.stderr, flush=True)
 
     def _nudge(self, identity: str):
         """An account here that was just sent a message: fetch it now."""

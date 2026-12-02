@@ -152,6 +152,20 @@ class Chat:
         and my groups. What it couldn't do is in `repo.dm.problems`."""
         return self.repo.dm.sync(self.people.following(), backup=self.settings()["message_backup"])
 
+    def peers(self) -> set[bytes]:
+        """Everyone I'm in a conversation or a group with."""
+        dm = self.repo.dm
+        out = {c for c, _ in dm.conversations() if isinstance(c, bytes)}
+        for g in dm.all_groups():
+            out |= {m for m in g["members"] if isinstance(m, bytes)}
+        return out - {self.repo.iid}
+
+    def mark(self) -> tuple:
+        """Changes when anything arrives (a message, a reaction, an edit, a room's pointer)."""
+        dm = self.repo.dm
+        return (len(dm.st.get("seen", ())), len(dm.st.get("history", ())),
+                tuple(self.rooms._log(rid)["seq"] for rid in sorted(self.rooms.joined())))
+
     @staticmethod
     def _message(text: str, reply: bytes | None = None) -> dict:
         text = text.strip()
