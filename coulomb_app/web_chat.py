@@ -32,6 +32,7 @@ if TYPE_CHECKING:
 KINDS = {"people": "person", "groups": "group", "rooms": "room"}
 LOCK, GLOBE = "🔒", "🌐"
 RUN_MS = 5 * 60_000  # a sender's messages closer together than this show their name once
+WATCH_EVERY_S = 8  # an open page fetches new messages at most this often
 
 
 class Chat(Part):
@@ -74,13 +75,13 @@ class Chat(Part):
         p, gid, conv, ref = acct.p, form.get("group", ""), form.get("conv", ""), form.get("ref", "")
         reply = form.get("reply") or None
         return {
-            "send": (lambda: p.send_message(form["identity"], _text(form, "text"), reply), None),
+            "send": (lambda: _quietly(p.send_message(form["identity"], _text(form, "text"), reply)), None),
             "messages/react": (lambda: self._react(acct, form), None),
             "messages/edit": (lambda: p.edit_message(conv, ref, _text(form, "text")), "Edited."),
             "messages/delete": (lambda: p.delete_message(conv, ref), "Deleted."),
             "chat/rooms-in-list": (lambda: p.set_rooms_in_list(form.get("mode", "all")) and None, "Saved."),
             "groups/new": (lambda: self._create(acct, form), None),
-            "groups/send": (lambda: p.send_group(gid, _text(form, "text"), reply), None),
+            "groups/send": (lambda: _quietly(p.send_group(gid, _text(form, "text"), reply)), None),
             "groups/add": (lambda: p.group_add(gid, form["identity"]), "Added."),
             "groups/remove": (lambda: p.group_remove(gid, form["identity"]), "Removed."),
             "groups/leave": (lambda: self._leave(acct, gid), None),
@@ -91,7 +92,7 @@ class Chat(Part):
                           "Banned." if form.get("on") == "1" else "Unbanned."),
             "rooms/mod": (lambda: p.room_mod(form["room"], form["identity"], form.get("on") == "1"), None),
             "rooms/join": (lambda: self._join(acct, form.get("code", "")), None),
-            "rooms/say": (lambda: p.say(form["room"], _text(form, "text"), reply), None),
+            "rooms/say": (lambda: _quietly(p.say(form["room"], _text(form, "text"), reply)), None),
             "rooms/react": (lambda: self._room_react(acct, form), None),
             "rooms/edit": (lambda: p.room_edit(form["msg"], _text(form, "text")), "Edited."),
             "rooms/delete": (lambda: p.room_delete(form["msg"]), "Deleted."),
@@ -119,6 +120,19 @@ class Chat(Part):
     def synced(self, acct):
         self._count(acct)
 
+    def watching(self, acct, query):
+        """New messages for an open page (and, with a room open, the room's)."""
+        if time.time() - acct.received < WATCH_EVERY_S or acct.client is None:
+            return
+        acct.received = time.time()
+        what = query.get("c", "")
+        try:
+            acct.pool.submit(self._receive, acct)
+            if what.startswith("room/"):
+                acct.pool.submit(self._read_room, acct, what[len("room/"):])
+        except RuntimeError:  # (closed)
+            pass
+
     @staticmethod
     def _count(acct: Account, but: str = "") -> list[dict]:
         """The chats with something new for the menu's count (a room counts
@@ -126,6 +140,11 @@ class Chat(Part):
         read, counted as read)."""
         chats = acct.p.chats()
         acct.unread = sum(1 for c in chats if c["id"] != but and (c["to_me"] if c["kind"] == "room" else c["new"]))
+        mark = tuple((c["id"], c["at"], c["last"]) for c in chats)
+        if mark != acct.chat_mark:
+            if acct.chat_mark is not None:
+                acct.changed("chat")
+            acct.chat_mark = mark
         return chats
 
     # --- the list ---------------------------------------------------------------------------
@@ -187,13 +206,14 @@ class Chat(Part):
 
     # --- one conversation screen --------------------------------------------------------------
 
-    def _split(self, acct: Account, sess: Session, current: str, main: str) -> str:
-        """The conversation, with the list beside it on a wide screen."""
+    def _split(self, acct: Account, sess: Session, current: str, main: str, kind: str = "") -> str:
+        """The conversation, with the list beside it on a wide screen (`kind`
+        and `current`: what's open, for the page's script)."""
         chats = self._count(acct, but=current)
         return (f"<div class=chat-split><aside class=chat-aside><div class=chat-top><b>Chat</b>"
                 f"<a class=new-chat href=/app/new-chat>+ New</a></div>"
                 f"<div class=chat-rows>{self._rows(chats, self.web.local_names(), current)}</div></aside>"
-                f"<section class=chat-main>{main}</section></div>")
+                f"<section class=chat-main data-chat='{_e(kind)}/{_e(current)}'>{main}</section></div>")
 
     @staticmethod
     def _head(title: str, private: bool, sub: str, info: str) -> str:
@@ -262,10 +282,10 @@ class Chat(Part):
                 f"<input name=custom maxlength={REACTION_MAX} required data-emoji-search autocomplete=off "
                 f"placeholder='Search emoji' aria-label='Search emoji'><button>React</button>"
                 f"<div class=candidates data-limit=24></div></form>" + how.get("more", ""))
-        return (f"<div class='{cls}' id={anchor}>{quote}{text}{meta}"
+        return (f"<div class='{cls}' id={anchor}>{quote}{text}"
                 + (f"<div class=chips>{chips}</div>" if chips else "")
-                + f"<details class=msg-acts><summary title='Reply, react{', edit' if mine else ''}'>…</summary>"
-                f"{acts}</details></div>")
+                + f"<div class=msg-foot>{meta}<details class=msg-acts><summary title='Reply, react"
+                f"{', edit' if mine else ''}'>…</summary>{acts}</details></div></div>")
 
     @staticmethod
     def _composer(sess: Session, here: str, msgs: list[dict], query: dict, send: str, to: dict, edit: str,
@@ -285,12 +305,14 @@ class Chat(Part):
             banner = f"Replying to {reply.get('who') or 'them'}: {_short(reply.get('text') or '', 60)}"
             fields["reply"] = str(reply["ref"])
         hidden = "".join(f"<input type=hidden name={k} value='{_e(v)}'>" for k, v in fields.items())
-        return ((f"<div class=compose-banner>{_e(banner)} <a href='{here}#compose' title=Cancel>✕</a></div>"
-                 if banner else "")
-                + f"<form method=post action=/app/{action} class='compose chat-compose' id=compose>{csrf(sess)}"
+        return ("<div class=compose-wrap>"
+                + (f"<div class=compose-banner>{_e(banner)} <a href='{here}#compose' title=Cancel>✕</a></div>"
+                   if banner else "")
+                + f"<form method=post action=/app/{action} class='compose chat-compose' id=compose"
+                f"{' data-edit' if editing is not None else ''}>{csrf(sess)}"
                 f"{hidden}<textarea name=text rows=2 required placeholder='{_e(placeholder)}'"
                 f"{' autofocus' if banner else ''}>{_e(text)}</textarea>"
-                f"<button>{'Save' if editing is not None else 'Send'}</button></form>")
+                f"<button>{'Save' if editing is not None else 'Send'}</button></form></div>")
 
     def _conversation(self, acct: Account, sess: Session, who: str, query: dict) -> str:
         self._receive(acct, 3)
@@ -317,7 +339,7 @@ class Chat(Part):
                 + follow + f"<div class=thread>{self._thread(msgs, acct, sess, here, how, False)}</div>"
                 + self._composer(sess, here, msgs, query, "send", {"identity": who}, "messages/edit",
                                  lambda m: {"conv": who, "ref": m["ref"]}, "Message (end-to-end encrypted)"))
-        return self._split(acct, sess, who, main)
+        return self._split(acct, sess, who, main, "person")
 
     # --- groups -------------------------------------------------------------------------------
 
@@ -357,7 +379,7 @@ class Chat(Part):
                 + f"<div class=thread>{self._thread(g['messages'], acct, sess, here, how, True)}</div>"
                 + self._composer(sess, here, g["messages"], query, "groups/send", {"group": gid}, "messages/edit",
                                  lambda m: {"conv": gid, "ref": m["ref"]}, "Message the group"))
-        return self._split(acct, sess, gid, main)
+        return self._split(acct, sess, gid, main, "group")
 
     def _create(self, acct: Account, form: dict) -> dict:
         who = [v for k, v in form.items() if k.startswith("who-")]
@@ -382,8 +404,8 @@ class Chat(Part):
             return f"<p class=err>{_e(e)}</p>"
         here = "/app/rooms/" + urllib.parse.quote(rid)
         if not r["ready"]:
-            return self._split(acct, sess, rid, "<p class=muted>Reading the room…</p>"
-                               + button(sess, "rooms/leave", "Leave", here, room=rid))
+            return self._split(acct, sess, rid, "<div class=thread><p class=muted>Reading the room…</p></div>"
+                               + button(sess, "rooms/leave", "Leave", here, room=rid), "room")
         acct.p.mark_room_read(rid)
         mods = {x["identity"] for x in r["mods"]} | {r["owner"]}
         for m in r["messages"]:
@@ -406,7 +428,7 @@ class Chat(Part):
                 + f"<div class=thread>{self._thread(r['messages'], acct, sess, here, how, True)}</div>"
                 + self._composer(sess, here, r["messages"], query, "rooms/say", {"room": rid}, "rooms/edit",
                                  lambda m: {"room": rid, "msg": m["id"]}, "Say something (anyone can read it)"))
-        return self._split(acct, sess, rid, main)
+        return self._split(acct, sess, rid, main, "room")
 
     @staticmethod
     def _go_room(out: dict) -> dict:
@@ -435,10 +457,14 @@ class Chat(Part):
 
         p = acct.p
         try:
-            if parse_object(rid) not in p.chat.rooms.joined():
+            room = parse_object(rid)
+            if room not in p.chat.rooms.joined():
                 return
-            if p.chat.rooms.read_logs(self.web.fetcher) or not p.chat.rooms.room(parse_object(rid)):
+            seq = p.chat.rooms._log(room)["seq"]
+            if p.chat.rooms.read_logs(self.web.fetcher) or not p.chat.rooms.room(room):
                 p.sync()  # (someone new: subscribe and read them; or the room itself isn't read yet)
+            if p.chat.rooms._log(room)["seq"] != seq:
+                acct.changed("chat")  # (every change in a room is a pointer: edits, reactions, hiding)
             self._count(acct)
         except Exception as e:  # noqa: BLE001 -- the next sync tries again
             print(f"web: room for {acct.name}: {e}", file=sys.stderr, flush=True)
@@ -566,7 +592,8 @@ class Chat(Part):
             return
         acct.received = time.time()
         try:
-            acct.p.chat.receive()
+            if acct.p.chat.receive():
+                acct.changed("chat")  # (reactions and edits too, which the list doesn't show)
             self._count(acct)
         except Exception as e:  # noqa: BLE001 -- the next sync tries again
             print(f"web: messages for {acct.name}: {e}", file=sys.stderr, flush=True)
@@ -588,6 +615,10 @@ class Chat(Part):
         acct.p.react_message(form["conv"], form["ref"], key, on)
         if on:
             acct.recent = [key, *(k for k in acct.recent if k != key)][:12]
+
+
+def _quietly(_out) -> None:
+    """(What sending returns isn't for the page: a returned string is shown.)"""
 
 
 def _at(ms: int) -> str:
@@ -613,6 +644,12 @@ CSS = (".msg-reply{border-left:2px solid var(--accent);padding-left:.4rem;margin
        ".msg-acts form{margin:.3rem 0}.msg-acts .picks{display:flex;flex-wrap:wrap;gap:.15rem}"
        ".msg-acts .picks button.quiet{font-size:1.2rem;padding:.1rem .25rem}.msg-acts .menu{display:flex;gap:.8rem;"
        "flex-wrap:wrap;align-items:center;font-size:.9rem}"
+       ".msg-foot{display:flex;flex-wrap:wrap;align-items:baseline;gap:0 .5rem}.msg-foot .meta{flex:0 0 auto}"
+       ".msg-acts[open]{flex-basis:100%}.msg-acts>summary{padding:0 .3rem;border-radius:.3rem}"
+       ".msg-acts>summary:hover{background:var(--chip)}"
+       "@media(hover:hover){.msg .msg-acts:not([open])>summary{opacity:0}.msg:hover .msg-acts>summary,"
+       ".msg-acts>summary:focus-visible{opacity:1}}"
+       "main.wide .chat-row:hover{text-decoration:none}body:has(main.wide) header.site{max-width:64rem}"
        ".msg.hidden{opacity:.55}.mod-acts{margin-top:.3rem;border-top:1px solid var(--line);padding-top:.3rem}"
        "main.wide{max-width:64rem}"
        ".chat-top{display:flex;align-items:center;gap:1rem;margin:.6rem 0}.chat-top .new-chat{margin-left:auto}"

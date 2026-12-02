@@ -82,6 +82,7 @@ from .webpage import (  # noqa: F401 -- (_back, _same_origin: for tests)
 COOKIE = "coulomb_session"
 PARTS = {"social": Social, "chat": Chat}  # (in the order they show)
 SYNC_EVERY_S = 20
+EVENTS_WAIT_S = 25  # how long GET /app/events waits for a change before answering "nothing new"
 MAX_FORM = 64 * 1024
 MAX_UPLOAD = 4 * 8 * 1024 * 1024 + 256 * 1024  # four images and the form
 NAME = re.compile(r"^[a-z0-9-]{1,32}$")
@@ -197,6 +198,22 @@ class Account:
         self.received = 0.0
         self.recent: list[str] = []
         self.last_group: str | None = None
+        # what's changed, for open pages (GET /app/events): a count per kind, and a condition to wait on
+        self.changes = threading.Condition()
+        self.versions = {"chat": 0, "posts": 0}
+        self.chat_mark = None  # (the chat part's: what the list showed last)
+
+    def changed(self, what: str):
+        """Something new of a kind ("chat", "posts"): wake the pages waiting."""
+        with self.changes:
+            self.versions[what] = self.versions.get(what, 0) + 1
+            self.changes.notify_all()
+
+    def wait_for_change(self, seen: dict, timeout: float) -> dict:
+        """The versions, once they differ from `seen` (or after `timeout`)."""
+        with self.changes:
+            self.changes.wait_for(lambda: self.versions != seen or self.client is None, timeout=timeout)
+            return dict(self.versions)
 
     def run(self, fn, *args):
         return self.pool.submit(fn, *args).result(timeout=300)
@@ -206,6 +223,9 @@ class Account:
         return self.client.profile(self.pid)
 
     def close(self):
+        with self.changes:
+            self.changes.notify_all()
+
         def shut():
             if self.client and self.pid:
                 self.client.profile(self.pid).close()
@@ -253,12 +273,14 @@ class Web:
         self._prune_sessions()
         self._stop = threading.Event()
         self.sync_every = sync_every
+        self.events_wait = EVENTS_WAIT_S
         if background:
             threading.Thread(target=self._background, name="web-sync", daemon=True).start()
 
     def stop(self):
         self._stop.set()
         for acct in list(self.accounts.values()):
+            acct.client = None  # (releases pages waiting for a change)
             acct.close()
         for part in self.parts:
             part.stop()
@@ -293,6 +315,8 @@ class Web:
         try:
             n = acct.p.sync()
             acct.p.flush()
+            if n:
+                acct.changed("posts")
             for part in self.parts:
                 part.synced(acct)
             acct.sync_error = None
@@ -361,6 +385,8 @@ class Web:
     def _get(self, route: str, acct: Account, sess: Session, query: dict | None = None):
         parts = route.split("/", 1)
         arg = urllib.parse.unquote(parts[1]) if len(parts) > 1 else ""
+        if route == "events":
+            return self._events(acct, query or {})
         if route == "people":
             return self._page(sess, "People", acct.run(self._people, acct, sess))
         if route == "devices":
@@ -373,6 +399,20 @@ class Web:
         if route == "":  # (no part takes the front page: the first one's)
             return 303, {"Location": self.parts[0].home}, b""
         return 404, {"Content-Type": "text/plain"}, b"not found"
+
+    def _events(self, acct: Account, query: dict):
+        """A long poll for an open page: {"chat": n, "posts": n, "unread": n},
+        answered once a version differs from the ones it has (?chat=&posts=),
+        or after a while. Waits on this request's thread, not the account's."""
+        for part in self.parts:
+            part.watching(acct, query)
+        try:
+            seen = {k: int(query[k]) for k in ("chat", "posts")}
+        except (KeyError, ValueError):
+            seen = None
+        got = dict(acct.versions) if seen is None else acct.wait_for_change(seen, self.events_wait)
+        return 200, {"Content-Type": "application/json", "Cache-Control": "no-store",
+                     "X-Content-Type-Options": "nosniff"}, json.dumps({**got, "unread": acct.unread}).encode()
 
     def _post(self, route: str, form: dict, files: list, sess: Session | None):
         if route == "login":
@@ -807,7 +847,7 @@ class Web:
         meta = f"<meta http-equiv=refresh content={refresh}>" if refresh else ""
         page = (f"<!doctype html><html lang=en><head><meta charset=utf-8>{meta}"
                 f"<meta name=viewport content='width=device-width,initial-scale=1'><title>{_e(title)} · Coulomb"
-                f"</title><link rel=stylesheet href=/app/style.css><script src=/app/emoji.js defer></script></head><body>{header}<main{' class=wide' if wide else ''}>{flash}{body}</main>"
+                f"</title><link rel=stylesheet href=/app/style.css><script src=/app/emoji.js defer></script><script src=/app/app.js defer></script></head><body>{header}<main{' class=wide' if wide else ''}>{flash}{body}</main>"
                 f"</body></html>")
         return 200, {"Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store",
                      "X-Frame-Options": "DENY", "X-Content-Type-Options": "nosniff",
@@ -829,11 +869,34 @@ def _emoji_json() -> bytes:
                       ensure_ascii=False, separators=(",", ":")).encode()
 
 
+LIVE_CSS = (  # (app.js's: a toast for what happened, "New posts", a message on its way)
+    ".toast{position:fixed;left:50%;bottom:1.2rem;transform:translate(-50%,1rem);opacity:0;pointer-events:none;"
+    "background:var(--fg);color:var(--bg);padding:.5rem .9rem;border-radius:.5rem;font-size:.9rem;z-index:10;"
+    "max-width:90vw;transition:opacity .2s,transform .2s}.toast.on{opacity:1;transform:translate(-50%,0)}"
+    ".toast.err{background:var(--err);color:#fff}"
+    ".new-posts{position:fixed;top:.8rem;left:50%;transform:translateX(-50%);z-index:10;border-radius:1rem;"
+    "box-shadow:0 2px 10px rgba(0,0,0,.25)}"
+    "form.busy button{opacity:.6;pointer-events:none}.msg.pending{opacity:.6}"
+    ".msg.flash-in{animation:flash-in 1.6s}@keyframes flash-in{from{box-shadow:0 0 0 3px var(--accent)}"
+    "to{box-shadow:0 0 0 0 transparent}}"
+    "body.chat-app{height:100vh;height:100dvh;display:flex;flex-direction:column;overflow:hidden}"
+    "body.chat-app>main{flex:1;min-height:0;display:flex;flex-direction:column;width:100%;box-sizing:border-box}"
+    "body.chat-app>header.site{width:100%;box-sizing:border-box;flex:0 0 auto}"
+    "body.chat-app .chat-split{flex:1;min-height:0;grid-template-rows:minmax(0,1fr);padding-bottom:.6rem}"
+    "body.chat-app .chat-aside{overflow-y:auto;min-height:0}"
+    "body.chat-app .chat-main{display:flex;flex-direction:column;min-height:0}"
+    "body.chat-app .chat-main .thread{flex:1;min-height:0;overflow-y:auto;padding:0 .3rem .5rem 0}"
+    ".chat-compose textarea{resize:none;max-height:220px}"
+    "form.chat-compose{display:flex;gap:.5rem;align-items:flex-end}form.chat-compose textarea{flex:1;margin:0}"
+    "form.chat-compose button{margin:0}"
+)
+
 STATIC = {  # (public: needs no session)
     "/app/style.css": lambda: ("text/css; charset=utf-8", STYLE),
     "/app/emoji.js": lambda: ("text/javascript; charset=utf-8", SCRIPT),
     "/app/emoji.json": lambda: ("application/json", _emoji_json()),
+    "/app/app.js": lambda: ("text/javascript; charset=utf-8", (Path(__file__).parent / "app.js").read_bytes()),
 }
 SCRIPT = (Path(__file__).parent / "emoji.js").read_bytes()
 STYLE = (render.CSS + render.APP_CSS + "main h2{font-size:1.05rem;margin:1.2rem 0 .4rem}"
-         "main>h2:first-child{margin-top:.8rem}" + render.PICKER_CSS + CHAT_CSS).encode()
+         "main>h2:first-child{margin-top:.8rem}" + render.PICKER_CSS + CHAT_CSS + LIVE_CSS).encode()

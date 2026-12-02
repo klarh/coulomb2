@@ -44,6 +44,11 @@ class Part:
     def synced(self, acct):
         """After the account's background sync (on the account's thread)."""
 
+    def watching(self, acct, query: dict):
+        """A page of the account's is open and waiting for changes (GET
+        /app/events?c=<what it shows>; on the request's thread, not the
+        account's): a chance to fetch what's new sooner than the background."""
+
     def background(self, wait: bool = False):
         """Its own background work, at each round of the shell's."""
 

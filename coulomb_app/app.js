@@ -1,0 +1,397 @@
+// The web front end without page loads (served at /app/app.js; everything
+// works without it):
+//
+// - Links and forms under /app/ fetch the next page and swap in its <main>
+//   and header; a form keeps your place on the page, a link goes to the top.
+// - A chat page is laid out like an app (the thread scrolls, the box stays at
+//   the bottom), opens at the newest message, and swaps only what changed:
+//   what you're typing stays. Enter sends (Shift+Enter: a new line; on a
+//   touch screen Enter is a new line). What you send shows at once.
+// - Reply and Edit fill the box without leaving the page; a message's "…"
+//   closes when you click elsewhere (or press Escape).
+// - GET /app/events (a long poll) says when chats or posts changed: an open
+//   chat or the list of chats updates itself, the menu's count everywhere,
+//   and the feed offers the new posts.
+"use strict";
+(() => {
+  const H = {"X-Requested-With": "fetch"};
+  const FULL = /^\/app\/(login|signup|logout|join\/|events)/;  // (pages that load the usual way)
+  const FEEDS = new Set(["/app/", "/app/everyone"]);
+  const touch = matchMedia("(pointer: coarse)").matches;
+  const $ = (s, r = document) => r.querySelector(s);
+  const busy = new WeakSet();
+  let inflight = 0, stale = false;
+
+  const ours = u => u.origin === location.origin && u.pathname.startsWith("/app/") && !FULL.test(u.pathname);
+
+  // --- swapping pages -----------------------------------------------------------------------
+
+  function toast(text, err) {
+    let t = $(".toast");
+    if (!t) {
+      t = document.createElement("div");
+      t.className = "toast";
+      t.setAttribute("role", "status");
+      document.body.append(t);
+    }
+    t.textContent = text;
+    t.classList.toggle("err", !!err);
+    t.classList.add("on");
+    clearTimeout(t.timer);
+    t.timer = setTimeout(() => t.classList.remove("on"), err ? 6000 : 2500);
+  }
+
+  // The page's .flash, as a toast (so it's seen wherever you are on the page). Returns it.
+  function takeFlash(main) {
+    const f = $(".flash", main);
+    if (!f) return null;
+    f.remove();
+    const err = f.classList.contains("err");
+    toast(f.textContent, err);
+    return {text: f.textContent, err};
+  }
+
+  function atEnd(el) {
+    return el.scrollHeight - el.scrollTop - el.clientHeight < 60;
+  }
+
+  function toEnd() {
+    const t = $(".chat-main .thread");
+    if (t) t.scrollTop = t.scrollHeight;
+  }
+
+  // After a page is in: the chat layout (when there's a chat), and where to look.
+  function settle(hash) {
+    document.body.classList.toggle("chat-app", !!$(".chat-split"));
+    const target = hash && hash.length > 1 && document.getElementById(hash.slice(1));
+    if (target && target.closest(".thread")) {
+      target.scrollIntoView({block: "center"});
+      target.classList.add("flash-in");
+    } else {
+      toEnd();
+    }
+    if (hash === "#compose") {
+      const ta = $(".chat-compose textarea");
+      if (ta) ta.focus();
+    }
+  }
+
+  function replace(sel, from, to) {
+    const a = $(sel, from), b = $(sel, to);
+    if (a && b) a.replaceWith(b);
+    return !!(a && b);
+  }
+
+  // Swap the parts of the same open chat: the thread, its heading, the list
+  // beside it, and the box (only when `compose`; what's typed carries over
+  // unless the new box has its own text, as when editing).
+  function swapChat(oldMain, newMain, compose, carry) {
+    const ot = $(".chat-main .thread", oldMain);
+    const end = !ot || atEnd(ot), top = ot ? ot.scrollTop : 0;
+    const sending = compose ? [] : [...oldMain.querySelectorAll(".thread .msg.pending")];  // (not answered yet)
+    replace(".chat-main .thread", oldMain, newMain);
+    if (sending.length) {  // (unless the message is in already)
+      const t = $(".chat-main .thread");
+      const mine = [...t.querySelectorAll(".msg.mine")].slice(-5).map(m => m.textContent);
+      t.append(...sending.filter(p => !mine.some(m => m.includes(p.firstChild.textContent))));
+    }
+    replace(".chat-head", oldMain, newMain);
+    replace(".chat-aside .chat-rows", oldMain, newMain);
+    if (compose) {
+      const typed = $(".chat-compose textarea", oldMain);
+      const kept = carry && typed ? typed.value : "";
+      if (replace(".compose-wrap", oldMain, newMain)) {
+        const ta = $(".chat-compose textarea");
+        if (ta && kept && !ta.value) ta.value = kept;
+      }
+    }
+    const nt = $(".chat-main .thread");
+    if (nt) {
+      if (end) nt.scrollTop = nt.scrollHeight;
+      else nt.scrollTop = top;
+    }
+  }
+
+  function sameChat(doc) {
+    const a = $(".chat-main"), b = $(".chat-main", doc);
+    return a && b && a.dataset.chat === b.dataset.chat;
+  }
+
+  // Put a fetched page in. how: "nav" (another page: to the top), "form"
+  // (after a form: stay where you were), "live" (a change elsewhere: the open
+  // chat or the list of chats, and the header), "compose" (reply/edit: the box).
+  function swapIn(doc, how, opts = {}) {
+    const newMain = $("main", doc), oldMain = $("main");
+    if (!newMain || !oldMain || $("meta[http-equiv=refresh]", doc)) return false;
+    const newHeader = $("header.site", doc), oldHeader = $("header.site");
+    if (newHeader && oldHeader) oldHeader.replaceWith(newHeader);
+    document.title = doc.title;
+    const flash = takeFlash(newMain);
+    if (how === "live") {
+      if (sameChat(doc)) swapChat(oldMain, newMain, false);
+      else if (!$(".chat-main") && replace(".chat-rows", oldMain, newMain)) { /* the list of chats */ }
+      return true;
+    }
+    if (how === "compose" && sameChat(doc)) {
+      swapChat(oldMain, newMain, true, !opts.edit);
+      const ta = $(".chat-compose textarea");
+      if (ta) { ta.focus(); ta.setSelectionRange(ta.value.length, ta.value.length); }
+      return true;
+    }
+    if (how === "form" && sameChat(doc)) {
+      swapChat(oldMain, newMain, opts.composer, !opts.composer);
+      if (opts.composer) {
+        if (flash && flash.err && opts.sent) $(".chat-compose textarea").value = opts.sent;
+        const ta = $(".chat-compose textarea");
+        if (ta) ta.focus();
+      }
+      return true;
+    }
+    const y = scrollY;
+    oldMain.replaceWith(newMain);
+    settle(opts.hash || "");
+    if (how === "form") scrollTo(0, y);
+    else if (!opts.hash) scrollTo(0, 0);
+    return true;
+  }
+
+  async function fetchPage(url, init) {
+    inflight++;
+    try {
+      const res = await fetch(url, {...init, headers: H, credentials: "same-origin"});
+      const type = res.headers.get("content-type") || "";
+      if (!type.startsWith("text/html")) return {res, doc: null, text: await res.text()};
+      const doc = new DOMParser().parseFromString(await res.text(), "text/html");
+      return {res, doc};
+    } finally {
+      inflight--;
+    }
+  }
+
+  async function go(url, push, how = "nav", opts = {}) {
+    let got;
+    try {
+      got = await fetchPage(url.href);
+    } catch {
+      location.href = url.href;
+      return;
+    }
+    const {res, doc} = got;
+    if (!res.ok || !doc || !ours(new URL(res.url)) || !swapIn(doc, how, {hash: url.hash, ...opts})) {
+      location.href = url.href;
+      return;
+    }
+    const at = new URL(res.url);
+    at.hash = url.hash;
+    if (push) history.pushState(null, "", at.href);
+    else history.replaceState(null, "", at.href);
+    if (how === "nav") listen.restart();
+  }
+
+  // --- links --------------------------------------------------------------------------------
+
+  document.addEventListener("click", ev => {
+    if (ev.defaultPrevented || ev.button !== 0 || ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey) return;
+    const a = ev.target.closest && ev.target.closest("a[href]");
+    if (!a || a.target || a.hasAttribute("download")) return;
+    const u = new URL(a.href, location.href);
+    if (!ours(u)) return;
+    const here = u.pathname === location.pathname;
+    if (here && u.search === location.search && u.hash) return;  // (a place on this page)
+    ev.preventDefault();
+    closeMenus();
+    if (here && $(".chat-main") && (u.searchParams.has("reply") || u.searchParams.has("edit") ||
+                                     u.hash === "#compose")) {
+      go(u, false, "compose", {edit: u.searchParams.has("edit")});
+    } else {
+      go(u, true);
+    }
+  });
+
+  addEventListener("popstate", () => go(new URL(location.href), false));
+
+  // --- forms --------------------------------------------------------------------------------
+
+  function pending(form, text) {
+    const t = $(".chat-main .thread");
+    if (!t) return;
+    const empty = $(":scope > p.muted", t);
+    if (empty) empty.remove();
+    const m = document.createElement("div");
+    m.className = "msg mine pending";
+    m.textContent = text;
+    const meta = document.createElement("div");
+    meta.className = "meta";
+    meta.textContent = "sending…";
+    m.append(meta);
+    t.append(m);
+    t.scrollTop = t.scrollHeight;
+  }
+
+  document.addEventListener("submit", async ev => {
+    const form = ev.target;
+    if (ev.defaultPrevented || (form.method || "").toLowerCase() !== "post") return;
+    const url = new URL(form.action, location.href);
+    if (!ours(url)) return;
+    ev.preventDefault();
+    if (busy.has(form)) return;
+    busy.add(form);
+    const data = new FormData(form, ev.submitter || undefined);
+    const body = form.enctype === "multipart/form-data" ? data : new URLSearchParams(data);
+    const composer = form.classList.contains("chat-compose");
+    const sent = composer ? (form.text && form.text.value) || "" : "";
+    if (composer && !form.hasAttribute("data-edit") && sent.trim()) {
+      pending(form, sent.trim());
+      form.text.value = "";
+    }
+    closeMenus();
+    form.classList.add("busy");
+    try {
+      const {res, doc, text} = await fetchPage(url.href, {method: "POST", body});
+      if (!doc) {
+        if (res.status === 403) location.reload();  // (a stale form: the page is old)
+        else toast(text || "Something went wrong.", true);
+        if (sent) form.text.value = sent;
+        return;
+      }
+      const at = new URL(res.url);
+      const moved = at.pathname !== location.pathname;
+      if (!swapIn(doc, moved ? "nav" : "form", {composer, sent, hash: at.hash})) {
+        location.href = res.url;
+        return;
+      }
+      if (moved) history.pushState(null, "", at.href);
+      else if (at.search !== location.search) history.replaceState(null, "", at.href);
+      if (moved) listen.restart();
+    } catch {
+      toast("Couldn't reach the server.", true);
+      if (sent) form.text.value = sent;
+      const p = $(".msg.pending");
+      if (p) p.remove();
+    } finally {
+      busy.delete(form);
+      form.classList.remove("busy");
+    }
+  });
+
+  // Enter sends; Shift+Enter (and Enter on a touch screen) is a new line.
+  document.addEventListener("keydown", ev => {
+    if (ev.key === "Escape") closeMenus();
+    const ta = ev.target;
+    if (ev.key !== "Enter" || ev.shiftKey || ev.isComposing || touch) return;
+    if (!ta.matches || !ta.matches(".chat-compose textarea")) return;
+    ev.preventDefault();
+    if (ta.value.trim()) ta.form.requestSubmit();
+  });
+
+  // The box grows with what's typed (up to a point).
+  document.addEventListener("input", ev => {
+    const ta = ev.target;
+    if (!ta.matches || !ta.matches(".chat-compose textarea")) return;
+    ta.style.height = "auto";
+    ta.style.height = Math.min(ta.scrollHeight + 2, 220) + "px";
+  });
+
+  // --- a message's "…" ------------------------------------------------------------------------
+
+  function closeMenus(except) {
+    for (const d of document.querySelectorAll("details.msg-acts[open]")) if (d !== except) d.open = false;
+  }
+
+  document.addEventListener("toggle", ev => {
+    const d = ev.target;
+    if (d.matches && d.matches("details.msg-acts") && d.open) {
+      closeMenus(d);
+      const t = d.closest(".thread");
+      if (t && atEnd(t)) requestAnimationFrame(() => d.scrollIntoView({block: "nearest"}));
+    } else if (d.matches && d.matches("details.msg-acts") && stale) {
+      refresh();
+    }
+  }, true);
+
+  document.addEventListener("pointerdown", ev => {
+    const d = ev.target.closest && ev.target.closest("details.msg-acts");
+    closeMenus(d);
+  });
+
+  // --- live -----------------------------------------------------------------------------------
+
+  // Someone's busy with the page: a menu open, the emoji search, a request out.
+  function engaged() {
+    return inflight > 0 || $("details.msg-acts[open]") ||
+      (document.activeElement && document.activeElement.matches("input[data-emoji-search]"));
+  }
+
+  async function refresh() {
+    if (document.hidden || engaged()) {
+      stale = true;
+      return;
+    }
+    stale = false;
+    try {
+      const {res, doc} = await fetchPage(location.href);
+      if (res.ok && doc && !engaged()) swapIn(doc, "live");
+      else stale = true;
+    } catch {
+      stale = true;
+    }
+  }
+
+  function badge(n) {
+    const a = $("header.site a[href='/app/messages']");
+    if (!a) return;
+    let b = $("b.dot", a);
+    if (!n) { if (b) b.remove(); return; }
+    if (!b) { b = document.createElement("b"); b.className = "dot"; a.append(" ", b); }
+    b.textContent = n;
+  }
+
+  function newPosts() {
+    if ($(".new-posts")) return;
+    const b = document.createElement("button");
+    b.className = "new-posts";
+    b.textContent = "New posts";
+    b.addEventListener("click", () => { b.remove(); go(new URL(location.href), false); });
+    document.body.append(b);
+  }
+
+  const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+  const listen = (() => {
+    let seen = null, run = 0;
+    async function loop(me) {
+      let fails = 0;
+      while (me === run) {
+        const q = new URLSearchParams();
+        const chat = $(".chat-main");
+        if (chat) q.set("c", chat.dataset.chat);
+        if (seen) { q.set("chat", seen.chat); q.set("posts", seen.posts); }
+        let got;
+        try {
+          const res = await fetch("/app/events?" + q, {headers: H, credentials: "same-origin"});
+          if (!res.ok || !(res.headers.get("content-type") || "").startsWith("application/json")) throw 0;
+          got = await res.json();
+          fails = 0;
+        } catch {
+          await sleep(Math.min(60000, 3000 * 2 ** fails++));
+          continue;
+        }
+        if (me !== run) return;
+        badge(got.unread);
+        if (seen && got.chat !== seen.chat && ($(".chat-main") || $(".chat-rows"))) refresh();
+        if (seen && got.posts !== seen.posts && FEEDS.has(location.pathname)) newPosts();
+        seen = {chat: got.chat, posts: got.posts};
+      }
+    }
+    return {
+      start() { loop(++run); },
+      restart() { run++; seen = null; loop(run); },
+    };
+  })();
+
+  document.addEventListener("visibilitychange", () => { if (!document.hidden && stale) refresh(); });
+  setInterval(() => { if (stale) refresh(); }, 3000);
+
+  settle(location.hash);
+  if ($("header.site nav")) listen.start();  // (signed in)
+})();

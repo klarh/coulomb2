@@ -639,3 +639,25 @@ def test_one_list_of_chats(server):
     _, page = bob.get(f"/app/rooms/{rid}?edit={urllib.parse.quote(mine)}")
     assert "class=chat-aside" in page and "Editing your message" in page and ">hi</textarea>" in page
     assert "action=/app/rooms/edit" in page
+
+
+def test_events_say_what_changed(server):
+    """GET /app/events: the open page's long poll (app.js)."""
+    alice, bob = Browser(server), Browser(server)
+    alice.post("/app/signup", name="alice", password="correct horse")
+    bob.post("/app/signup", name="bob", password="battery staple")
+    a_id, b_id = follow_by_name(bob, "alice"), follow_by_name(alice, "bob")
+    server.web.sync_all(wait=True)
+    alice.get("/app/messages")
+    status, body = alice.get("/app/events")
+    assert status == 200
+    now = json.loads(body)
+    server.web.events_wait = 0.05
+    assert json.loads(alice.get(f"/app/events?chat={now['chat']}&posts={now['posts']}")[1]) == now  # (nothing new)
+    bob.post("/app/send", identity=a_id, text="psst", back="/app/messages/" + a_id)
+    server.web.accounts["alice"].pool.submit(lambda: None).result()
+    got = json.loads(alice.get(f"/app/events?chat={now['chat']}&posts={now['posts']}")[1])
+    assert got["chat"] > now["chat"] and got["unread"] == 1
+    assert "<script src=/app/app.js defer>" in alice.get("/app/")[1]
+    _, page = alice.get("/app/messages/" + b_id)
+    assert f"data-chat='person/{b_id}'" in page and "<div class=compose-wrap>" in page

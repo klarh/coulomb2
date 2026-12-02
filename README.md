@@ -338,6 +338,12 @@ address, moderation and leaving. Rooms show a dot for anything new and a count
 of replies and mentions for you; a setting (`rooms_in_list`) keeps rooms out of
 the list unless something new is for you.
 
+On the web, `coulomb_app/app.js` makes it feel like an app (every page still
+works without it): links and forms swap in the next page instead of loading
+it, a chat updates live (`GET /app/events`, a long poll per open page, which
+also has the server fetch new messages sooner), keeps what you're typing,
+sends on Enter, and shows what you send at once.
+
 ## Status
 
 Milestones M0–M5 of the design are implemented and tested (`tests/test_m*.py`).
