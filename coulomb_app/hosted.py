@@ -28,6 +28,12 @@ then scan it in the app).
 Signing up takes an invite link (`coulomb-serve invite`, opened at
 /app/join/...), or none with
 --open-signup.
+
+This module is the shell: accounts, signing in and up, sessions, devices,
+passwords, follows (the people both parts use) and the page around. What
+an account does with its identity comes from its parts, the projections
+the server runs (--web-apps): web_social.py (posts, sites, Everyone) and
+web_chat.py (messages).
 """
 
 from __future__ import annotations
@@ -35,7 +41,6 @@ from __future__ import annotations
 import base64
 import functools
 import hashlib
-import html
 import json
 import os
 import re
@@ -53,15 +58,28 @@ from coulomb.services import HttpNet
 from coulomb.transport import FetchError, HttpFetcher
 from coulomb.vault import Vault, VaultError, write_atomic
 from microblog import render
-from microblog.schema import REACTION_MAX
-from microblog.text import esc, identicon
 
 from .controller import Client
-from .directory import Directory
 from .secrets import PassphraseMaster, SecretsError
+from .web_chat import Chat
+from .web_social import Social
+from .webpage import (  # noqa: F401 -- (_back, _same_origin: for tests)
+    Part,
+    _avatar,
+    _back,
+    _e,
+    _iid,
+    _multipart,
+    _same_origin,
+    _text,
+    _unb32,
+    _when,
+    button,
+    csrf,
+)
 
 COOKIE = "coulomb_session"
-RECENT = 12
+PARTS = {"social": Social, "chat": Chat}  # (in the order they show)
 SYNC_EVERY_S = 20
 MAX_FORM = 64 * 1024
 MAX_UPLOAD = 4 * 8 * 1024 * 1024 + 256 * 1024  # four images and the form
@@ -170,12 +188,13 @@ class Account:
         self.syncing = False
         self.synced = 0.0
         self.sync_error: str | None = None
-        self.unread = 0
         self.identity = ""
         self.about: dict = {}  # name, avatar (for the page header)
         self.site = ""
+        # (the parts': chat's unread count and last receive, social's recent reactions; in memory)
+        self.unread = 0
         self.received = 0.0
-        self.recent: list[str] = []  # reactions used lately (in memory)  # (messages only: quicker than a whole sync)
+        self.recent: list[str] = []
 
     def run(self, fn, *args):
         return self.pool.submit(fn, *args).result(timeout=300)
@@ -208,7 +227,7 @@ class Web:
     max_request = MAX_UPLOAD
 
     def __init__(self, roles: dict, public_url: str, base: str | Path, remember_days: int = 30,
-                 background: bool = True, sync_every: float = SYNC_EVERY_S):
+                 background: bool = True, sync_every: float = SYNC_EVERY_S, apps=tuple(PARTS)):
         self.roles, self.public, self.base = roles, public_url, Path(base)
         self.host = roles.get("/host")
         self._local = (public_url,) + ((self.host.sites_url,) if self.host is not None else ())
@@ -225,7 +244,10 @@ class Web:
         self.failures: dict[str, list[float]] = {}
         self.lock = threading.Lock()
         self.base.mkdir(parents=True, exist_ok=True)
-        self.directory = Directory(self.base / "_directory", self.host, self.fetcher)
+        unknown = set(apps) - set(PARTS)
+        if unknown or not apps:
+            raise ValueError(f"web apps are some of {', '.join(PARTS)} (not {', '.join(sorted(unknown)) or 'none'})")
+        self.parts: list[Part] = [cls(self) for name, cls in PARTS.items() if name in apps]
         self._prune_sessions()
         self._stop = threading.Event()
         self.sync_every = sync_every
@@ -236,7 +258,11 @@ class Web:
         self._stop.set()
         for acct in list(self.accounts.values()):
             acct.close()
-        self.directory.close()
+        for part in self.parts:
+            part.stop()
+
+    def has(self, part: str) -> bool:
+        return any(p.name == part for p in self.parts)
 
     # --- background sync --------------------------------------------------------------------
 
@@ -258,15 +284,15 @@ class Web:
         if wait:
             for f in futs:
                 f.result()
-            self.directory.sync()
-        else:
-            self.directory.sync_soon()
+        for part in self.parts:
+            part.background(wait)
 
     def _sync(self, acct: Account) -> int:
         try:
             n = acct.p.sync()
             acct.p.flush()
-            acct.unread = sum(1 for c in acct.p.conversations() if c["unread"])
+            for part in self.parts:
+                part.synced(acct)
             acct.sync_error = None
             self._about(acct)
             return n
@@ -276,27 +302,6 @@ class Web:
             return 0
         finally:
             acct.synced, acct.syncing = time.time(), False
-
-    def _receive(self, acct: Account, at_most_every: float = 0):
-        """New messages only (no followed sites): on the messages pages, and
-        when another account here sends one."""
-        if time.time() - acct.received < at_most_every:
-            return
-        acct.received = time.time()
-        try:
-            acct.p.app.receive_messages()
-            acct.unread = sum(1 for c in acct.p.conversations() if c["unread"])
-        except Exception as e:  # noqa: BLE001 -- the next sync tries again
-            print(f"web: messages for {acct.name}: {e}", file=sys.stderr, flush=True)
-
-    def _nudge(self, identity: str):
-        """An account here that was just sent a message: fetch it now."""
-        for other in list(self.accounts.values()):
-            if other.identity == identity and other.client is not None:
-                try:
-                    other.pool.submit(self._receive, other)
-                except RuntimeError:
-                    pass
 
     # --- HTTP -------------------------------------------------------------------------------
 
@@ -354,29 +359,17 @@ class Web:
     def _get(self, route: str, acct: Account, sess: Session, query: dict | None = None):
         parts = route.split("/", 1)
         arg = urllib.parse.unquote(parts[1]) if len(parts) > 1 else ""
-        if route == "":
-            return self._page(sess, "Home", acct.run(self._home, acct, sess))
-        if parts[0] == "post" and arg:
-            return self._page(sess, "Post", acct.run(self._thread, acct, sess, arg))
-        if parts[0] == "emoji" and arg:
-            return self._page(sess, "React", acct.run(self._emoji, acct, sess, arg, query or {}))
-        if parts[0] == "quote" and arg:
-            return self._page(sess, "Quote", acct.run(self._quote, acct, sess, arg))
-        if parts[0] == "media" and arg:
-            return acct.run(self._media, acct, arg)
         if route == "people":
             return self._page(sess, "People", acct.run(self._people, acct, sess))
-        if route == "everyone":
-            return self._page(sess, "Everyone", acct.run(self._everyone, acct, sess))
-        if parts[0] == "people" and arg:
-            return self._page(sess, "People", acct.run(self._person, acct, sess, arg))
-        if route == "messages":
-            return self._page(sess, "Messages", acct.run(self._messages, acct, sess))
-        if parts[0] == "messages" and arg:
-            return self._page(sess, "Messages", acct.run(self._conversation, acct, sess, arg))
         if route == "devices":
             body, waiting = acct.run(self._devices, acct, sess)
             return self._page(sess, "Devices", body, refresh=5 if waiting else None)
+        for part in self.parts:
+            out = part.page(parts, arg, acct, sess, query or {})
+            if out is not None:
+                return out
+        if route == "":  # (no part takes the front page: the first one's)
+            return 303, {"Location": self.parts[0].home}, b""
         return 404, {"Content-Type": "text/plain"}, b"not found"
 
     def _post(self, route: str, form: dict, files: list, sess: Session | None):
@@ -390,38 +383,35 @@ class Web:
         if route == "logout":
             return self._logout(sess, acct)
         p = lambda: acct.p
-        msg = {"post": "Posted.", "follow": "Following.", "unfollow": "Unfollowed.", "delete": "Deleted.",
-               "devices/cancel": "Code cancelled."}
-        actions = {
-            "post": lambda: self._do_post(acct, form, files),
-            "refresh": lambda: self._refresh(acct),
-            "react": lambda: self._react(acct, form),
-            "repost": lambda: p().repost(form["id"], True),
-            "unrepost": lambda: p().repost(form["id"], False),
-            "delete": lambda: p().delete(form["id"]),
-            "follow": lambda: p().follow(form["identity"], self._followable(form["location"])),
-            "unfollow": lambda: p().unfollow(form["identity"]),
-            "send": lambda: p().send_message(form["identity"], _text(form, "text")),
-            "devices/code": lambda: self._make_code(acct, sess, form),
-            "devices/cancel": lambda: self._cancel_code(acct, sess),
-            "devices/approve": lambda: self._approve(acct, sess, form),
-            "password": lambda: self._change_password(acct, sess, form),
+        own = {  # (the shell's; none of them publishes anything but follows)
+            "refresh": (lambda: self._refresh(acct), None),
+            "follow": (lambda: p().follow(form["identity"], self._followable(form["location"])), "Following."),
+            "unfollow": (lambda: p().unfollow(form["identity"]), "Unfollowed."),
+            "devices/code": (lambda: self._make_code(acct, sess, form), None),
+            "devices/cancel": (lambda: self._cancel_code(acct, sess), "Code cancelled."),
+            "devices/approve": (lambda: self._approve(acct, sess, form), None),
+            "password": (lambda: self._change_password(acct, sess, form), None),
         }
+        whose = {route: None for route in own}
+        actions = dict(own)
+        for part in self.parts:
+            mine = part.actions(acct, sess, form, files)
+            actions.update(mine)
+            whose.update({route: part for route in mine})
         if route not in actions:
             return 404, {"Content-Type": "text/plain"}, b"not found"
+        do, msg = actions[route]
 
         def act():
-            out = actions[route]()
+            out = do()
             if route not in ("refresh", "devices/code", "devices/cancel", "password"):
                 acct.p.flush()  # (publishing trouble is shown as the status; the background retries)
             return out
 
         got = acct.run(act)
-        if acct.identity:
-            self.directory.sync_soon(_iid(acct.identity))  # (so Everyone shows it soon)
-        if route == "send":
-            self._nudge(form["identity"].strip())
-        text = got if isinstance(got, str) else msg.get(route)
+        if whose[route] is not None:
+            whose[route].acted(route, form, acct)
+        text = got if isinstance(got, str) else msg
         if text:
             sess.flash = ("ok", text)
         return 303, {"Location": _back(form)}, b""
@@ -630,77 +620,6 @@ class Web:
             raise ValueError(f"couldn't refresh: {acct.sync_error}")
         return f"Up to date ({n} new)."
 
-    def _do_post(self, acct: Account, form: dict, files: list):
-        from microblog.media import IMAGE_MAX, IMAGES_PER_POST, sniff
-
-        text = _text(form, "text")
-        images = [f for f in files if f[0] == "images"]
-        if not text.strip() and not images:
-            raise ValueError("write something first")
-        if len(images) > IMAGES_PER_POST:
-            raise ValueError(f"at most {IMAGES_PER_POST} images per post")
-        for _, fname, data in images:
-            if sniff(data) is None or len(data) > IMAGE_MAX:
-                raise ValueError(f"{fname}: only PNG, JPEG, GIF and WebP images up to "
-                                 f"{IMAGE_MAX // (1024 * 1024)} MB")
-        alt = form.get("alt", "").strip()
-        acct.p.post(text, form.get("reply_to") or None, form.get("quote") or None,
-                    [{"data": base64.b64encode(d).decode(), "alt": alt} for _, _, d in images])
-
-    def _react(self, acct: Account, form: dict):
-        key, on = _reaction(form), form.get("on") == "1"
-        acct.p.react(form["id"], key, on)
-        if on:  # (first in the picker next time)
-            acct.recent = [key, *(k for k in acct.recent if k != key)][:RECENT]
-
-    def _emoji(self, acct: Account, sess: Session, eid: str, query: dict) -> str:
-        """The whole emoji set to react with: by group, or searched by name,
-        in a skin tone. Its bar reacts with the text typed, as the ☺+ one."""
-        from microblog import emoji
-
-        back = _back(query)
-        g = emoji.group(query.get("g", ""))
-        q = query.get("q", "").strip()[:60]
-        tone = int(query["tone"]) if query.get("tone", "").isdigit() and int(query["tone"]) < 6 else 0
-
-        def url(**kw):
-            args = {"back": back, "g": g["slug"], "q": q, "tone": str(tone), **kw}
-            return f"/app/emoji/{urllib.parse.quote(eid)}?" + urllib.parse.urlencode({k: v for k, v in args.items() if v})
-
-        v = acct.p.view(["post", eid])
-        hidden = (f"{self._csrf(sess)}<input type=hidden name=id value='{_e(eid)}'><input type=hidden name=on value=1>"
-                  f"<input type=hidden name=back value='{_e(back)}'>")
-
-        def grid(items):
-            return "".join(f"<button class=quiet name=key value='{_e(k)}' title='{_e(name)}'>{_e(k)}</button>"
-                           for k, name in items)
-
-        items = emoji.search(q) if q else g["items"]
-        shown = [(emoji.with_tone(e, tone, t), name) for e, name, t in items]
-        tabs = "".join(f"<a href='{_e(url(g=x['slug'], q=''))}' title='{_e(x['label'])}'"
-                       f"{' class=on' if x is g and not q else ''}>{x['icon']}</a>" for x in emoji.GROUPS)
-        tones = "".join(f"<a href='{_e(url(tone=str(i)))}' title='{_e(emoji.TONE_NAMES[i])}'"
-                        f"{' class=on' if i == tone else ''}>{emoji.with_tone('✋', i)}</a>" for i in range(6))
-        recent = ""
-        if acct.recent and not q:
-            recent = (f"<h3>Recently used</h3><form method=post action=/app/react class=emoji-grid>{hidden}"
-                      f"{grid((k, emoji.NAMES.get(k, k)) for k in acct.recent)}</form>")
-        title = f"Results for “{_e(q)}”" if q else _e(g["label"])
-        return ((f"<div class=quote>{self._card(v['focus'], sess, back, nested=True, acct=acct)}</div>"
-                 if v["focus"] else "")
-                # one bar: emoji matching what's typed show as you type (emoji.js), Enter reacts with the text
-                + f"<form method=post action=/app/react class='custom bar-form' data-grid=pickgrid data-tone={tone}>"
-                f"{hidden}<input name=custom maxlength={REACTION_MAX} required data-emoji-search autocomplete=off "
-                f"autofocus placeholder='Search emoji' aria-label='Search emoji'><button>React</button><div class='candidates big' data-limit=240></div></form>"
-                f"<noscript><form method=get action='/app/emoji/{_e(urllib.parse.quote(eid))}' class=search>"
-                f"<input type=hidden name=back value='{_e(back)}'><input type=hidden name=tone value={tone}>"
-                f"<input name=q value='{_e(q)}' placeholder='Search emoji' aria-label='Search emoji'>"
-                f"<button>Search</button></form></noscript>"
-                f"<div id=pickgrid><nav class=tabs>{tabs}<span class=tones>{tones}</span></nav>{recent}<h3>{title}</h3>"
-                + (f"<form method=post action=/app/react class=emoji-grid>{hidden}{grid(shown)}</form>" if shown
-                   else "<p class=muted>No emoji by that name.</p>")
-                + "</div>")
-
     def _make_code(self, acct: Account, sess: Session, form: dict):
         got = acct.p.add_device_code(admin=bool(form.get("admin")), history=bool(form.get("history")))
         sess.pairing = {"id": got["id"], "code": got["code"]}
@@ -719,116 +638,6 @@ class Web:
 
     # --- pages (each runs on the account's thread) ------------------------------------------
 
-    def _home(self, acct: Account, sess: Session) -> str:
-        p = acct.p
-        me = p.whoami()
-        cards = "".join(self._card(c, sess, "/app/", acct=acct) for c in p.view(["home"])["cards"])
-        status = ""
-        if acct.sync_error:
-            status = f"<p class=err>Last refresh: {_e(acct.sync_error)}</p>"
-        st = p.status()
-        if st.get("pending") and any(r.get("error") for r in st.get("destinations", [])):
-            status += f"<p class=err>{_e(st['summary'])} (tried again in the background)</p>"
-        return (f"<p class=muted>Your site: <a href='{_e(me['location'])}'>{_e(me['location'])}</a></p>{status}"
-                + self._compose(sess, "/app/")
-                + f"<div class=bar>{self._button(sess, 'refresh', 'Refresh', '/app/')}"
-                f"<span class=muted>{_ago(acct.synced)}</span></div>"
-                + (cards or "<p class=muted>Nothing yet: post something, or follow people (People).</p>"))
-
-    def _compose(self, sess: Session, back: str, reply_to: str = "", quote: str = "",
-                 placeholder: str = "What's happening?") -> str:
-        hidden = "".join(f"<input type=hidden name={k} value='{_e(v)}'>"
-                         for k, v in (("reply_to", reply_to), ("quote", quote), ("back", back)) if v)
-        return (f"<form method=post action=/app/post enctype=multipart/form-data class=compose id=compose>"
-                f"{self._csrf(sess)}{hidden}"
-                f"<textarea name=text rows=3 maxlength=5000 placeholder=\"{_e(placeholder)}\"></textarea>"
-                f"<details><summary>Images</summary><input type=file name=images multiple "
-                f"accept='image/png,image/jpeg,image/gif,image/webp'>"
-                f"<input name=alt maxlength=1000 placeholder='Describe them (alt text)'></details>"
-                f"<button>{'Reply' if reply_to else 'Post'}</button></form>")
-
-    def _card(self, c: dict, sess: Session, back: str, nested: bool = False, acct: Account | None = None) -> str:
-        return render.card_html(c, Links(self, sess, back, acct), nested)
-
-    def _viewer(self, acct: Account) -> tuple[bytes, set]:
-        return _iid(acct.identity), acct.p.app.muted()
-
-    def _thread(self, acct: Account, sess: Session, eid: str) -> str:
-        v = acct.p.view(["post", eid])
-        if (v["focus"] or {}).get("state") != "ok":  # (someone not followed: the directory may hold it)
-            other = self.directory.thread(eid, *self._viewer(acct))
-            if (other["focus"] or {}).get("state") == "ok":
-                v = other
-        here = "/app/post/" + urllib.parse.quote(eid)
-        links = Links(self, sess, here, acct, thread=True)
-        anc = "".join(render.card_html(c, links) for c in v["ancestors"])
-        focus = render.card_html(v["focus"], Links(self, sess, here, acct)) if v["focus"] else ""
-        n = render.tree_size(v["tree"])
-        tree = render.tree_html(v["tree"], links)
-        return ((f"<div class=ancestors>{anc}</div>" if anc else "") + f"<div class=focus>{focus}</div>"
-                + (self._compose(sess, here, reply_to=eid, placeholder="Write a reply")
-                   if (v["focus"] or {}).get("state") == "ok" else "")
-                + (f"<section class=replies-section><h2 class=replies-head>{render.plural(n, 'reply', 'replies')}"
-                   f"</h2><div class=tree>{tree}</div></section>" if tree else ""))
-
-    def _quote(self, acct: Account, sess: Session, eid: str) -> str:
-        v = acct.p.view(["post", eid])
-        if (v["focus"] or {}).get("state") != "ok":
-            v = self.directory.thread(eid, *self._viewer(acct))
-        return (self._compose(sess, "/app/", quote=eid, placeholder="Add a comment")
-                + f"<div class=quote>{self._card(v['focus'], sess, '/app/', nested=True, acct=acct)}</div>")
-
-    def _media(self, acct: Account, oid: str):
-        from microblog.media import sniff
-
-        data = acct.p.blob(oid, fetch=True)  # (someone else's: fetched from their site the first time)
-        raw = base64.b64decode(data) if data is not None else self.directory.blob(oid)
-        if raw is None:
-            return 404, {"Content-Type": "text/plain"}, b"not here"
-        return 200, {"Content-Type": sniff(raw) or "application/octet-stream",
-                     "Cache-Control": "private, max-age=31536000, immutable",
-                     "X-Content-Type-Options": "nosniff"}, raw
-
-    def _everyone(self, acct: Account, sess: Session) -> str:
-        cards = "".join(self._card(c, sess, "/app/everyone", acct=acct)
-                        for c in self.directory.everyone(*self._viewer(acct)))
-        return cards or "<p class=muted>Nothing here yet.</p>"
-
-    def _person(self, acct: Account, sess: Session, ident: str) -> str:
-        from coulomb.ids import parse_identity
-
-        try:
-            iid = parse_identity(ident)
-        except ValueError:
-            return "<p class=err>That isn't an identity.</p>"
-        me = _iid(acct.identity)
-        if self.directory.holds(iid):
-            prof, cards = self.directory.person(iid, me)
-        else:  # (someone elsewhere: what following them brought)
-            app = acct.p.app
-            prof, cards = app.profile_of(iid), [app.card(e) for e in app.posts_by(iid)]
-        following = {f["identity"]: f for f in acct.p.following()}
-        here = "/app/people/" + urllib.parse.quote(ident)
-        site = next((self.host.site_url(s["name"]) for s in self.host.sites() if s["iid"] == iid), None)
-        if iid == me:
-            acts = ""
-        elif ident in following:
-            acts = self._button(sess, "unfollow", "Unfollow", here, identity=ident)
-        elif site:
-            acts = self._button(sess, "follow", "Follow", here, "primary", identity=ident, location=site)
-        else:
-            acts = ""
-        if iid != me:
-            acts += f" <a href='/app/messages/{urllib.parse.quote(ident)}'>Message</a>"
-        where = site or (following.get(ident) or {}).get("location")
-        if where:
-            acts += f" <a href='{_e(where)}'>Site</a>"
-        head = (f"<section class=profile><div class=who>{_avatar(prof, ident, 56)}<div><h2>{_e(prof['name'])}</h2>"
-                + (f"<p class=bio>{_e(prof['bio'])}</p>" if prof["bio"] else "") + "</div></div>"
-                + f"<div class=profile-acts>{acts}</div></section>")
-        body = "".join(self._card(c, sess, here, acct=acct) for c in cards)
-        return head + (body or "<p class=muted>No posts here.</p>")
-
     def _people(self, acct: Account, sess: Session) -> str:
         from coulomb.ids import identity_text
 
@@ -843,20 +652,23 @@ class Web:
             if ident == mine:
                 action = "<span class=muted>you</span>"
             elif ident in following:
-                action = self._button(sess, "unfollow", "Unfollow", "/app/people", identity=ident)
+                action = button(sess, "unfollow", "Unfollow", "/app/people", identity=ident)
             else:
-                action = self._button(sess, "follow", "Follow", "/app/people", identity=ident, location=url)
-            msg = "" if ident == mine else f" <a href='/app/messages/{urllib.parse.quote(ident)}'>Message</a>"
+                action = button(sess, "follow", "Follow", "/app/people", identity=ident, location=url)
+            msg = "" if ident == mine or not self.has("chat") else \
+                f" <a href='/app/messages/{urllib.parse.quote(ident)}'>Message</a>"
             rows.append(f"<tr><td><a href='/app/people/{urllib.parse.quote(ident)}'>{_e(s['name'])}</a></td>"
                         f"<td>{action}{msg}</td></tr>")
+        message = (lambda f: f" <a href='/app/messages/{urllib.parse.quote(f['identity'])}'>Message</a>") \
+            if self.has("chat") else (lambda f: "")
         elsewhere = "".join(
             f"<tr><td>{_e(f['name'] or f['identity'][:16] + '…')}<br><span class=muted>{_e(f['location'])}</span>"
-            f"</td><td>{self._button(sess, 'unfollow', 'Unfollow', '/app/people', identity=f['identity'])} "
-            f"<a href='/app/messages/{urllib.parse.quote(f['identity'])}'>Message</a></td></tr>"
+            f"</td><td>{button(sess, 'unfollow', 'Unfollow', '/app/people', identity=f['identity'])}"
+            f"{message(f)}</td></tr>"
             for f in following.values() if not f["location"].startswith(self._local))
         return (f"<h2>On this server</h2><table>{''.join(rows)}</table>"
                 + (f"<h2>Followed elsewhere</h2><table>{elsewhere}</table>" if elsewhere else "")
-                + f"<h2>Follow someone elsewhere</h2><form method=post action=/app/follow>{self._csrf(sess)}"
+                + f"<h2>Follow someone elsewhere</h2><form method=post action=/app/follow>{csrf(sess)}"
                 f"<input type=hidden name=back value=/app/people>"
                 f"<label>Their identity <input name=identity required></label>"
                 f"<label>Their site address <input name=location required placeholder=https://…></label>"
@@ -864,54 +676,11 @@ class Web:
                 f"<h2>You</h2><p class=muted>For people following you from an app or another server: your "
                 f"identity is <code>{_e(mine)}</code> and your site is <code>{_e(p.whoami()['location'])}</code>.</p>")
 
-    def _local_names(self) -> dict[str, str]:
+    def local_names(self) -> dict[str, str]:
         """{identity: site name} of the accounts on this server's host."""
         from coulomb.ids import identity_text
 
         return {identity_text(s["iid"]): s["name"] for s in self.host.sites()}
-
-    def _messages(self, acct: Account, sess: Session) -> str:
-        self._receive(acct, 3)
-        convs = acct.p.conversations()
-        acct.unread = sum(1 for c in convs if c["unread"])
-        local = self._local_names()
-        rows = "".join(
-            f"<tr><td><a href='/app/messages/{urllib.parse.quote(c['identity'])}'>"
-            f"{_e(_who(c['name'], c['identity'], local))}</a>{' <b class=dot>●</b>' if c['unread'] else ''}"
-            f"{' <span class=muted>(request)</span>' if c.get('request') else ''}</td>"
-            f"<td class=muted>{_e(_short(c['last']))}</td><td class=muted>{_when(c['at'])}</td></tr>"
-            for c in convs)
-        return (f"<table>{rows}</table>" if rows else
-                "<p class=muted>No conversations yet. Start one from People.</p>")
-
-    def _conversation(self, acct: Account, sess: Session, who: str) -> str:
-        self._receive(acct, 3)
-        p = acct.p
-        msgs = p.conversation(who)
-        convs = p.conversations()
-        local = self._local_names()
-        name = _who(next((c["name"] for c in convs if c["identity"] == who), ""), who, local)
-        follow = ""
-        if who in local and who != acct.identity and who not in {f["identity"] for f in p.following()}:
-            follow = self._button(sess, "follow", f"Follow {esc(local[who])}", "/app/messages/" + urllib.parse.quote(who),
-                                  identity=who, location=self.host.site_url(local[who]))
-        if msgs:
-            p.mark_read(who)
-            acct.unread = sum(1 for c in convs if c["unread"] and c["identity"] != who)
-        out = []
-        for m in msgs:
-            if "notice" in m:
-                out.append(f"<div class='msg notice'>{_e(m['notice'])}</div>")
-            else:
-                text = "<i>deleted</i>" if m.get("deleted") else _body(m.get("text") or "")
-                out.append(f"<div class='msg{' mine' if m.get('mine') else ''}'>{text}"
-                           f"<div class=meta>{_when(m['at'])}{' · edited' if m.get('edited') else ''}</div></div>")
-        here = "/app/messages/" + urllib.parse.quote(who)
-        return (f"<h2>{_e(name)}</h2>{follow}<div class=thread>{''.join(out) or '<p class=muted>No messages yet.</p>'}"
-                f"</div><form method=post action=/app/send class=compose>{self._csrf(sess)}"
-                f"<input type=hidden name=identity value='{_e(who)}'><input type=hidden name=back value='{_e(here)}'>"
-                f"<textarea name=text rows=2 required placeholder='Message (end-to-end encrypted)'></textarea>"
-                f"<button>Send</button></form>")
 
     def _devices(self, acct: Account, sess: Session) -> tuple[str, bool]:
         from . import qr
@@ -926,7 +695,7 @@ class Web:
             return out + (
                 "<p>Use Coulomb on your phone or computer too: make a code here, then in the app's setup "
                 "choose <i>Join my identity from another device</i> and scan it (or paste its text).</p>"
-                f"<form method=post action=/app/devices/code>{self._csrf(sess)}"
+                f"<form method=post action=/app/devices/code>{csrf(sess)}"
                 "<input type=hidden name=back value=/app/devices>"
                 "<label class=check><input type=checkbox name=admin value=1> It may manage devices too (admin)"
                 "</label><label class=check><input type=checkbox name=history value=1> It may read message history "
@@ -943,17 +712,17 @@ class Web:
         if not reqs:
             out += "<p class=muted>Waiting for the new device… (this page checks by itself)</p>"
         for r in reqs:
-            approve = self._button(sess, "devices/approve", "They match: add it", "/app/devices", "primary",
+            approve = button(sess, "devices/approve", "They match: add it", "/app/devices", "primary",
                                    pair_id=r["id"], request=r["request"])
             out += (f"<div class=request><p><b>{_e(r['label'])}</b> asks to join. Check that the new device shows "
                     f"the same:</p><p class=check-words>{_e(r['words'])}</p><p class=emoji>{_e(r['emoji'])}</p>"
                     f"{approve}</div>")
-        out += self._button(sess, "devices/cancel", "Cancel the code", "/app/devices")
+        out += button(sess, "devices/cancel", "Cancel the code", "/app/devices")
         return out + self._password_form(sess), not reqs
 
     def _password_form(self, sess: Session) -> str:
         return ("<h2>Password</h2><form method=post action=/app/password>"
-                f"{self._csrf(sess)}<input type=hidden name=back value=/app/devices>"
+                f"{csrf(sess)}<input type=hidden name=back value=/app/devices>"
                 f"<input type=text name=name value='{_e(sess.name)}' autocomplete=username hidden>"
                 "<label>Current password <input name=old type=password autocomplete=current-password required>"
                 "</label><label>New password <input name=new type=password minlength=8 "
@@ -983,17 +752,6 @@ class Web:
         if not loc.startswith(self._local) and not self._reachable(loc if loc.endswith("/") else loc + "/"):
             raise ValueError("That address can't be followed from here.")
         return loc
-
-    def _csrf(self, sess: Session) -> str:
-        return f"<input type=hidden name=csrf value='{sess.csrf}'>"
-
-    def _button(self, sess: Session, action: str, label: str, back: str, cls: str = "quiet", tip: str = "",
-                **fields) -> str:
-        """A one-button form. `label` is HTML (escape what's not yours)."""
-        title = f" title='{_e(tip)}'" if tip else ""
-        hidden = "".join(f"<input type=hidden name={k} value='{_e(v)}'>" for k, v in fields.items())
-        return (f"<form method=post action=/app/{action} class=inline>{self._csrf(sess)}{hidden}"
-                f"<input type=hidden name=back value='{_e(back)}'><button class='{cls}'{title}>{label}</button></form>")
 
     def _welcome(self, error: str = "", signup: dict | None = None, fixed: bool = False,
                  signup_form: bool | None = None) -> str:
@@ -1031,15 +789,14 @@ class Web:
             flash = f"<p class='flash {kind}'>{_e(msg)}</p>"
         acct = self.accounts.get(sess.name) if sess is not None else None
         if acct is not None:
-            unread = f" <b class=dot>{acct.unread}</b>" if acct.unread else ""
+            navs = [x for part in self.parts for x in part.nav(acct, sess)]
+            navs += ["<a href=/app/people>People</a>", "<a href=/app/devices>Devices</a>"]
             name = acct.about.get("name") or sess.name
             site = f" · <a href='{_e(acct.site)}'>your site</a>" if acct.site else ""
             header = (f"<header class=site><div class=who>{_avatar(acct.about, acct.identity, 56)}<div><h1>"
                       f"<a href=/app/>{_e(name)}</a></h1><p class=bio>{_e(sess.name)}{site}</p></div></div>"
-                      f"<nav class=site><a href=/app/>Home</a><a href=/app/everyone>Everyone</a>"
-                      f"<a href=/app/people>People</a>"
-                      f"<a href=/app/messages>Messages{unread}</a><a href=/app/devices>Devices</a>"
-                      f"<span class=end>{self._button(sess, 'logout', 'Sign out', '/app/')}</span></nav></header>")
+                      f"<nav class=site>{''.join(navs)}"
+                      f"<span class=end>{button(sess, 'logout', 'Sign out', '/app/')}</span></nav></header>")
         else:
             header = "<header class=site><div class=who><div><h1><a href=/app/>Coulomb</a></h1></div></div></header>"
         meta = f"<meta http-equiv=refresh content={refresh}>" if refresh else ""
@@ -1053,205 +810,6 @@ class Web:
                      "Content-Security-Policy": "default-src 'none'; style-src 'self'; script-src 'self'; "
                      "connect-src 'self'; img-src 'self' data:; "
                      "form-action 'self'; frame-ancestors 'none'; base-uri 'none'"}, page.encode()
-
-
-class Links(render.Links):
-    """Cards on the web front end: links within /app/, images through
-    /app/media/, and buttons (reply, react, repost, quote, delete). `thread`:
-    on a thread page, where each card can be replied to in place."""
-
-    def __init__(self, web: Web, sess: Session, back: str, acct: Account | None = None, thread: bool = False):
-        self.web, self.sess, self.back, self.acct, self.thread = web, sess, back, acct, thread
-
-    def _here(self, c: dict) -> str:
-        return f"{self.back}#p-{c['id']}"
-
-    def post(self, cid):
-        return "/app/post/" + urllib.parse.quote(cid)
-
-    def person(self, c):
-        return "/app/people/" + urllib.parse.quote(c["owner"])
-
-    def tag_href(self, c):
-        from microblog.views import tag_slug
-
-        site = self.acct.site if self.acct else ""
-        return (lambda t: f"{site}tag/{tag_slug(t)}.html") if c.get("mine") and site else None
-
-    def image(self, c, emb):
-        return "/app/media/" + urllib.parse.quote(emb["id"])
-
-    def avatar(self, c):
-        return _avatar(c, c["owner"], 40)
-
-    def reaction(self, c, key, n, mine):
-        return self.web._button(self.sess, "react", f"{esc(key)} {n}", self._here(c), "chip mine" if mine else "chip",
-                                tip="Take back your " + key if mine else "React with " + key,
-                                id=c["id"], key=key, on="" if mine else "1")
-
-    def add_reaction(self, c):
-        csrf = self.web._csrf(self.sess)
-        hidden = (f"{csrf}<input type=hidden name=id value='{_e(c['id'])}'><input type=hidden name=on value=1>"
-                  f"<input type=hidden name=back value='{_e(self._here(c))}'>")
-        recent = self.acct.recent if self.acct else []
-        quick = [*recent, *(k for k in render.REACTIONS if k not in recent)][:len(render.REACTIONS)]
-        picks = "".join(f"<button class=quiet name=key value='{_e(k)}' title='React with {_e(k)}'>{_e(k)}</button>"
-                        for k in quick)
-        more = f"/app/emoji/{urllib.parse.quote(c['id'])}?" + urllib.parse.urlencode({"back": self._here(c)})
-        return (f"<details class=add-react><summary title='Add a reaction'>☺ +</summary><div class=palette>"
-                f"<form method=post action=/app/react>{hidden}{picks}</form>"
-                f"<form method=post action=/app/react class=custom>{hidden}"
-                f"<input name=custom maxlength={REACTION_MAX} required data-emoji-search autocomplete=off "
-                f"placeholder='Search emoji' aria-label='Search emoji'>"
-                f"<button>React</button><div class=candidates data-limit=24></div></form>"
-                f"<a class=more-emoji href='{_e(more)}'>All emoji…</a></div></details>")
-
-    def actions(self, c, tree):
-        n = c.get("counts") or {}
-        cid, sess, here = c["id"], self.sess, self._here(c)
-        if self.thread:
-            acts = [(f"<details class=reply-box><summary>Reply</summary>"
-                     f"<form method=post action=/app/post class=compose>{self.web._csrf(sess)}"
-                     f"<input type=hidden name=reply_to value='{_e(cid)}'>"
-                     f"<input type=hidden name=back value='{_e(here)}'>"
-                     f"<textarea name=text rows=2 required placeholder='Reply to {_e(c['name'])}'></textarea>"
-                     f"<button>Reply</button></form></details>")]
-        else:
-            k = render.replies(c)
-            label = render.plural(k, "reply", "replies") if k else "Reply"
-            acts = [f"<a href='{self.post(cid)}'>{label}</a>"]
-        acts.append(self.web._button(sess, "unrepost" if c.get("reposted") else "repost",
-                                     ("Reposted" if c.get("reposted") else "Repost") + _n(n.get("repost")), here,
-                                     id=cid))
-        acts.append(f"<a href='/app/quote/{urllib.parse.quote(cid)}'>Quote</a>")
-        if c.get("mine"):
-            acts.append(self.web._button(sess, "delete", "Delete", self.back, id=cid))
-        if c.get("url"):
-            acts.append(f"<a href='{_e(c['url'])}'>on the site</a>")
-        return f"<div class=acts>{''.join(acts)}</div>"
-
-
-def _avatar(c: dict, identity: str, size: int) -> str:
-    """Someone's picture if this server holds it, else their identicon."""
-    from coulomb.ids import parse_identity
-
-    if c.get("avatar"):
-        return (f"<img class=avatar src='/app/media/{urllib.parse.quote(c['avatar'])}' width={size} height={size} "
-                f"alt=''>")
-    try:
-        return identicon(parse_identity(identity), size)
-    except ValueError:
-        return ""
-
-
-def _reaction(form: dict) -> str:
-    key = (form.get("key") or form.get("custom") or "").strip()
-    if not key:
-        raise ValueError("choose a reaction")
-    return key
-
-
-def _multipart(ctype: str, body: bytes) -> tuple[dict, list]:
-    """(fields, [(field, filename, bytes)]) of a multipart/form-data body."""
-    from email import policy
-    from email.parser import BytesParser
-
-    msg = BytesParser(policy=policy.HTTP).parsebytes(
-        b"MIME-Version: 1.0\r\nContent-Type: " + ctype.encode("latin-1") + b"\r\n\r\n" + body)
-    form, files = {}, []
-    if not msg.is_multipart():
-        return form, files
-    for part in msg.iter_parts():
-        name = part.get_param("name", header="content-disposition")
-        if not name:
-            continue
-        data = part.get_payload(decode=True) or b""
-        fname = part.get_filename()
-        if fname is not None:
-            if data:
-                files.append((name, fname, data))
-        else:
-            form[name] = data.decode("utf-8", "replace")
-    return form, files
-
-
-def _who(name: str, identity: str, local: dict) -> str:
-    """A name to show: theirs if we know it, else their site's name here,
-    else the start of their identity."""
-    if name and name != identity[:12] + "…":  # (the app's stand-in for an unknown name)
-        return name
-    return local.get(identity) or identity[:16] + "…"
-
-
-_SAFE_BACK = re.compile(r"^/app/[A-Za-z0-9._~!$&'()*+,;=:@%/?#-]*$")
-
-
-def _iid(identity: str) -> bytes:
-    from coulomb.ids import parse_identity
-
-    return parse_identity(identity)
-
-
-def _unb32(code: str) -> bytes | None:
-    from coulomb.ids import unb32
-
-    try:
-        return unb32(code)
-    except ValueError:
-        return None
-
-
-def _back(form: dict) -> str:
-    """Where a form returns to: only our own pages (no other site, no line
-    breaks into the headers, no "..")."""
-    b = form.get("back") or "/app/"
-    path = b.split("?")[0].split("#")[0]
-    ok = _SAFE_BACK.match(b) and "//" not in path and not any(
-        seg in ("..", ".") for seg in urllib.parse.unquote(path).split("/"))
-    return b if ok else "/app/"
-
-
-def _same_origin(headers: dict, public: str) -> bool:
-    """A form posted from our own pages: browsers name the page's origin
-    (no header: not a browser -- curl, tests -- and so no one's cookies).
-    Ours is the public address, or the Host asked for (a proxy may change it)."""
-    origin = headers.get("origin")
-    if origin is None:
-        return headers.get("sec-fetch-site") in (None, "same-origin", "none")
-    o, p = urllib.parse.urlsplit(origin), urllib.parse.urlsplit(public)
-    return origin != "null" and ((o.scheme, o.netloc) == (p.scheme, p.netloc) or o.netloc == headers.get("host"))
-
-
-def _text(form: dict, key: str) -> str:
-    return form.get(key, "").replace("\r\n", "\n")
-
-
-def _e(s) -> str:
-    return html.escape(str(s), quote=True)
-
-
-def _body(text: str) -> str:
-    return _e(text).replace("\n", "<br>")
-
-
-def _n(k) -> str:
-    return f" {k}" if k else ""
-
-
-def _short(text: str, n: int = 60) -> str:
-    text = " ".join((text or "").split())
-    return text if len(text) <= n else text[:n - 1] + "…"
-
-
-def _when(ms) -> str:
-    return render.when(ms or 0)
-
-
-def _ago(t: float) -> str:
-    if not t:
-        return "fetching…"
-    s = int(time.time() - t)
-    return "updated just now" if s < 10 else f"updated {s}s ago" if s < 120 else f"updated {s // 60} min ago"
 
 
 def default_dir(dev: str | None) -> str:

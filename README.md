@@ -314,6 +314,19 @@ follows, tags, profiles, notifications, a static site with Atom) built only on
 the public API: `mb -C me init --name … --location …`, then `post`, `follow`,
 `sync`, `timeline`, `build`, `publish`. See [`microblog/README.md`](microblog/README.md).
 
+## Chat
+
+`chat/` is messages and groups (one-to-one, static-tier groups with no live
+service, and MLS groups with a sequencer), over the core's `coulomb.dm`. It
+is a second projection of the same identity: it keeps no follow graph of its
+own (who may message you is who you follow), and is read along with the
+microblog (`chat.attach(app)`: each sync reads what messaging needs of everyone
+followed, plus group members, privately).
+
+The web front end (`coulomb-serve --web`) is a shell (accounts, sign-in,
+devices, follows; `coulomb_app/hosted.py`) with parts: `social`
+(`web_social.py`) and `chat` (`web_chat.py`), chosen with `--web-apps`.
+
 ## Status
 
 Milestones M0–M5 of the design are implemented and tested (`tests/test_m*.py`).

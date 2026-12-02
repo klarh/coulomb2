@@ -24,6 +24,7 @@ import sys
 import time
 from pathlib import Path
 
+from chat import Chat, attach
 from coulomb import pairing
 from coulomb.codec import decode, encode
 from coulomb.identity import valid_location
@@ -177,10 +178,21 @@ class Profile:
     @property
     def app(self) -> App:
         if self._app is None:
-            self._app = App(self._open(), self.client.fetcher)
+            self._app = self._new_app(self._open())
             if self.client.service_net is not None:
                 self._app.repo.dm.net = self.client.service_net
         return self._app
+
+    def _new_app(self, repo: Repo) -> App:
+        """The identity's projections: microblog (the site, follows), with chat
+        (messages, groups) read along with it."""
+        app = App(repo, self.client.fetcher)
+        attach(app)
+        return app
+
+    @property
+    def chat(self) -> Chat:
+        return next(p for p in self.app.projections if isinstance(p, Chat))
 
     @property
     def repo(self) -> Repo:
@@ -207,7 +219,7 @@ class Profile:
 
     def create(self, name: str, location: str, destinations: list[dict], bio: str | None = None) -> list[str]:
         repo, rec = Repo.new(self.dir, [location], label="first device", vault=self.client.vault(create=True))
-        self._app = App(repo, self.client.fetcher)
+        self._app = self._new_app(repo)
         self._app.set_profile(name, bio)
         self._save(name=name, identity=identity_text(repo.iid), ready=True, destinations=[])
         for d in serving(destinations, location):
@@ -247,7 +259,7 @@ class Profile:
         self._save(identity=identity_text(iid), ready=False, destinations=[])
         for d in serving(destinations, location):
             self.add_destination(d)
-        app = App(repo, self.client.fetcher)
+        app = self._new_app(repo)
         repo.bootstrap(self._home_fetcher(repo), selections=app.own_selections())
         new = repo.take_over([signer])
         self._app = app
@@ -281,7 +293,7 @@ class Profile:
         if not (repo.keys.get("wid") and repo.is_publisher()):
             repo.store.close()
             return False
-        app = App(repo, self.client.fetcher)
+        app = self._new_app(repo)
         repo.bootstrap(f, selections=app.own_selections())
         self._app = app
         if self.client.service_net is not None:
@@ -944,14 +956,14 @@ class Profile:
         self.app.unfollow(parse_identity(identity.strip()))
 
     def preferences(self) -> dict:
-        """Identity-wide settings (in the personal box): {"public_follows"}.
-        (Not `settings`: that's this device's profile.json.)"""
-        return self.app.settings()
+        """Identity-wide settings (in the personal box): {"public_follows",
+        "message_backup"}. (Not `settings`: that's this device's profile.json.)"""
+        return {**self.app.settings(), **self.chat.settings()}
 
     def set_public_follows(self, on: bool):
         """"Publish who I follow" (off: follows are sealed in the box)."""
         self.app.set_public_follows(bool(on))
-        return self.app.settings()
+        return self.preferences()
 
     def save_draft(self, text: str, reply_to: str | None = None, quote: str | None = None,
                    draft: str | None = None) -> str:
@@ -972,13 +984,13 @@ class Profile:
     def set_message_backup(self, on: bool):
         """Keep message history in the personal box (readable by every device
         of yours, at the cost of forward secrecy for that history)."""
-        self.app.set_message_backup(bool(on))
-        return self.app.settings()
+        self.chat.set_message_backup(bool(on))
+        return self.preferences()
 
     def conversations(self) -> list[dict]:
         """[{"identity", "name", "at", "last", "unread"}], newest first."""
         return [{"identity": identity_text(c["peer"]), "name": c["name"], "at": c["at"], "last": c["last"],
-                 "unread": c["unread"], "request": c["request"]} for c in self.app.conversations()]
+                 "unread": c["unread"], "request": c["request"]} for c in self.chat.conversations()]
 
     @staticmethod
     def _msg(m: dict) -> dict:
@@ -1003,38 +1015,38 @@ class Profile:
         {emoji: {"n", "mine", "names"}}, "reply": {"ref", "name", "text"}} or
         {"id", "at", "notice"}], oldest first."""
         iid = parse_identity(identity.strip())
-        return [self._msg(m) for m in self.app.conversation(iid)]
+        return [self._msg(m) for m in self.chat.conversation(iid)]
 
     def mark_read(self, conv: str):
-        self.app.mark_read(self._conv(conv))
+        self.chat.mark_read(self._conv(conv))
 
     def react_message(self, conv: str, ref: str, key: str, on: bool = True):
-        self.app.react_message(self._conv(conv), bytes.fromhex(ref), key, bool(on))
+        self.chat.react_message(self._conv(conv), bytes.fromhex(ref), key, bool(on))
 
     def edit_message(self, conv: str, ref: str, text: str):
-        self.app.edit_message(self._conv(conv), bytes.fromhex(ref), text)
+        self.chat.edit_message(self._conv(conv), bytes.fromhex(ref), text)
 
     def delete_message(self, conv: str, ref: str):
         """Delete a message of yours for everyone (their devices drop it)."""
-        self.app.delete_message(self._conv(conv), bytes.fromhex(ref))
+        self.chat.delete_message(self._conv(conv), bytes.fromhex(ref))
 
     def groups(self) -> dict:
         """{"groups": [{"id", "name", "members", "at", "last", "unread", "kind"}],
         "can_create", "kind"}: "kind" of a new group is "mls" with a sequencer
         among your services, else "static" (no live service needed)."""
-        return {"can_create": self.app.can_create_groups(), "kind": self.app.group_kind(),
+        return {"can_create": self.chat.can_create_groups(), "kind": self.chat.group_kind(),
                 "groups": [{"id": g["id"], "name": g["name"], "members": len(g["members"]), "at": g["at"],
-                            "last": g["last"], "unread": g["unread"], "kind": g["kind"]} for g in self.app.groups()]}
+                            "last": g["last"], "unread": g["unread"], "kind": g["kind"]} for g in self.chat.groups()]}
 
     def group(self, gid: str) -> dict:
         """{"id", "name", "code", "members": [{"identity", "name", "me"}],
         "messages": [{"id", "at", "mine", "text", "from", "name"} or {"id", "at", "notice"}]}."""
-        g = self.app.group(gid)
+        g = self.chat.group(gid)
         me = self.repo.iid
         members = [{"identity": identity_text(i), "name": self.app.name(i) or "", "me": i == me}
                    for i in g["members"]]
         msgs = []
-        for m in self.app.group_messages(gid):
+        for m in self.chat.group_messages(gid):
             name = self.app.name(m["from"]) or "" if "from" in m else None
             m = self._msg(m)
             if name is not None:
@@ -1045,19 +1057,19 @@ class Profile:
 
     def create_group(self, name: str, identities: list[str]) -> dict:
         """An end-to-end encrypted group (MLS, C.B.9) with you and people you follow."""
-        return {"id": self.app.create_group(name, [parse_identity(i.strip()) for i in identities])}
+        return {"id": self.chat.create_group(name, [parse_identity(i.strip()) for i in identities])}
 
     def send_group(self, gid: str, text: str, reply: str | None = None):
-        self.app.send_group(gid, text, bytes.fromhex(reply) if reply else None)
+        self.chat.send_group(gid, text, bytes.fromhex(reply) if reply else None)
 
     def group_add(self, gid: str, identity: str):
-        self.app.group_add(gid, parse_identity(identity.strip()))
+        self.chat.group_add(gid, parse_identity(identity.strip()))
 
     def group_remove(self, gid: str, identity: str):
-        self.app.group_remove(gid, parse_identity(identity.strip()))
+        self.chat.group_remove(gid, parse_identity(identity.strip()))
 
     def leave_group(self, gid: str):
-        self.app.leave_group(gid)
+        self.chat.leave_group(gid)
 
     def delivery(self, identity: str) -> dict:
         iid = parse_identity(identity.strip())
@@ -1067,7 +1079,7 @@ class Profile:
     def send_message(self, identity: str, text: str, reply: str | None = None):
         """End-to-end encrypted to every device of theirs and yours (C.B.7).
         `reply`: the ref of the message this answers."""
-        self.app.send_message(parse_identity(identity.strip()), text, bytes.fromhex(reply) if reply else None)
+        self.chat.send_message(parse_identity(identity.strip()), text, bytes.fromhex(reply) if reply else None)
 
     def mute(self, identity: str, on: bool = True):
         """Hide an account from Home and notifications (private, in the box)."""

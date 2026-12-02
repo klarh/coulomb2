@@ -152,6 +152,7 @@ quota_mb = 50
 enabled = true
 dir = "accounts"
 remember_days = 7
+apps = ["chat"]
 """
 
 
@@ -164,7 +165,8 @@ def test_config_file(tmp_path):
     assert c == {"public_url": "https://box.example.ts.net/", "host": "0.0.0.0", "port": 8090,
                  "store": f"sqlite:///{tmp_path}/data/state.db", "key": f"{tmp_path}/data/service.key",
                  "open": True, "roles": "inbox,prekeys,sequencer,host", "open_signup": True, "quota_mb": 50,
-                 "web": True, "web_dir": f"{tmp_path}/accounts", "web_remember_days": 7}
+                 "web": True, "web_dir": f"{tmp_path}/accounts", "web_remember_days": 7,
+                 "web_apps": ["chat"]}
     a = parse_args(["--config", str(f), "--port", "9000", "--roles", "push"])  # (flags win)
     assert (a.port, a.roles, a.host, a.quota_mb, a.web) == (9000, "push", "0.0.0.0", 50, True)
     assert a.public_url == "https://box.example.ts.net/"

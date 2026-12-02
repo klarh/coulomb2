@@ -63,16 +63,16 @@ class Browser:
 
 
 class Server:
-    def __init__(self, tmp, open_signup=True, remember_days=30, public=BASE, **host):
+    def __init__(self, tmp, open_signup=True, remember_days=30, public=BASE, apps=("social", "chat"), **host):
         fetcher = LoopFetcher({}, public)
-        self.tmp, self.remember, self.public = tmp, remember_days, public
+        self.tmp, self.remember, self.public, self.apps = tmp, remember_days, public, apps
         self.roles = make_roles(SigningKey.generate(), MemoryKV(now_ms), fetcher, open=True, public_url=public,
                                 open_signup=open_signup, **host)
         fetcher.roles = self.roles
         self.web = self._web()
 
     def _web(self):
-        return Web(self.roles, self.public, self.tmp / "web", self.remember, background=False)
+        return Web(self.roles, self.public, self.tmp / "web", self.remember, background=False, apps=self.apps)
 
     def restart(self):
         """The web front end starts over (sessions in memory are gone)."""
@@ -394,3 +394,49 @@ def test_everyone_and_people_not_followed(server):
     carol_acct.run(lambda: carol_acct.p.app.mute(parse_identity(ident)))
     assert "alice was here" not in carol.get("/app/everyone")[1]
     assert "bob too" in carol.get("/app/everyone")[1]
+
+
+# --- the parts it runs (--web-apps) ----------------------------------------------------------
+
+
+def test_only_chat(tmp_path):
+    s = Server(tmp_path, apps=("chat",))
+    try:
+        alice, bob = Browser(s), Browser(s)
+        _, page = alice.post("/app/signup", name="alice", password="correct horse")
+        assert "<a href=/app/messages>Messages</a>" in page and "Everyone" not in page and "Home" not in page
+        bob.post("/app/signup", name="bob", password="battery staple")
+        ident = follow_by_name(bob, "alice")  # (follows are the shell's: who may message whom)
+        assert ">Message</a>" in bob.last
+        assert bob.get("/app/everyone")[0] == 404 and bob.go("POST", "/app/post", {"text": "hi"})[0] == 404
+        s.web.sync_all(wait=True)  # (bob reads alice's device keys)
+        bob.post("/app/send", identity=ident, text="hi alice", back="/app/messages")
+        s.web.accounts["alice"].pool.submit(lambda: None).result()
+        _, page = alice.get("/app/messages")
+        assert "hi alice" in page
+    finally:
+        s.web.stop()
+
+
+def test_only_social(tmp_path):
+    s = Server(tmp_path, apps=("social",))
+    try:
+        alice, bob = Browser(s), Browser(s)
+        alice.post("/app/signup", name="alice", password="correct horse")
+        alice.post("/app/post", text="just posts here")
+        _, page = bob.post("/app/signup", name="bob", password="battery staple")
+        assert "Messages" not in page and "Everyone" in page
+        follow_by_name(bob, "alice")
+        assert ">Message</a>" not in bob.last
+        s.web.sync_all(wait=True)
+        assert "just posts here" in bob.get("/app/")[1]
+        assert bob.get("/app/messages")[0] == 404
+        assert bob.go("POST", "/app/send", {"identity": "x", "text": "hi"})[0] == 404
+    finally:
+        s.web.stop()
+
+
+def test_unknown_part(tmp_path):
+    with pytest.raises(ValueError, match="social, chat"):
+        Server(tmp_path, apps=("forum",))
+

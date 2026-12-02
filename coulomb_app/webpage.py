@@ -1,0 +1,179 @@
+"""What the web front end's parts share: HTML bits, forms and small
+formatting helpers (see hosted.py for the shell, web_social.py and
+web_chat.py for the parts)."""
+
+from __future__ import annotations
+
+import html
+import re
+import time
+import urllib.parse
+
+from microblog import render
+from microblog.text import identicon
+
+
+class Part:
+    """One projection of an identity on the web front end (social: posts and
+    sites; chat: messages). The shell (hosted.Web) owns accounts, sign-in,
+    devices, follows and the page around; a part owns its pages and
+    actions, by the first segment of /app/<route>. Every method but `name`
+    is optional."""
+
+    name = ""
+    home = "/app/"  # its front page
+
+    def __init__(self, web):
+        self.web = web
+
+    def nav(self, acct, sess) -> list[str]:
+        """Its links in the page's header (HTML)."""
+        return []
+
+    def page(self, parts: list[str], arg: str, acct, sess, query: dict):
+        """A response to GET /app/<route>, or None: not this part's."""
+
+    def actions(self, acct, sess, form: dict, files: list) -> dict:
+        """{route: (do, flash)}: POST /app/<route> runs do() on the
+        account's thread; flash (or what do() returns) is shown after."""
+        return {}
+
+    def acted(self, route: str, form: dict, acct):
+        """After one of its actions (not on the account's thread)."""
+
+    def synced(self, acct):
+        """After the account's background sync (on the account's thread)."""
+
+    def background(self, wait: bool = False):
+        """Its own background work, at each round of the shell's."""
+
+    def stop(self):
+        pass
+
+
+def csrf(sess) -> str:
+    return f"<input type=hidden name=csrf value='{sess.csrf}'>"
+
+
+def button(sess, action: str, label: str, back: str, cls: str = "quiet", tip: str = "", **fields) -> str:
+    """A one-button form. `label` is HTML (escape what's not yours)."""
+    title = f" title='{_e(tip)}'" if tip else ""
+    hidden = "".join(f"<input type=hidden name={k} value='{_e(v)}'>" for k, v in fields.items())
+    return (f"<form method=post action=/app/{action} class=inline>{csrf(sess)}{hidden}"
+            f"<input type=hidden name=back value='{_e(back)}'><button class='{cls}'{title}>{label}</button></form>")
+
+
+def _avatar(c: dict, identity: str, size: int) -> str:
+    """Someone's picture if this server holds it, else their identicon."""
+    from coulomb.ids import parse_identity
+
+    if c.get("avatar"):
+        return (f"<img class=avatar src='/app/media/{urllib.parse.quote(c['avatar'])}' width={size} height={size} "
+                f"alt=''>")
+    try:
+        return identicon(parse_identity(identity), size)
+    except ValueError:
+        return ""
+
+
+def _who(name: str, identity: str, local: dict) -> str:
+    """A name to show: theirs if we know it, else their site's name here,
+    else the start of their identity."""
+    if name and name != identity[:12] + "…":  # (the app's stand-in for an unknown name)
+        return name
+    return local.get(identity) or identity[:16] + "…"
+
+
+_SAFE_BACK = re.compile(r"^/app/[A-Za-z0-9._~!$&'()*+,;=:@%/?#-]*$")
+
+
+def _iid(identity: str) -> bytes:
+    from coulomb.ids import parse_identity
+
+    return parse_identity(identity)
+
+
+def _unb32(code: str) -> bytes | None:
+    from coulomb.ids import unb32
+
+    try:
+        return unb32(code)
+    except ValueError:
+        return None
+
+
+def _back(form: dict) -> str:
+    """Where a form returns to: only our own pages (no other site, no line
+    breaks into the headers, no "..")."""
+    b = form.get("back") or "/app/"
+    path = b.split("?")[0].split("#")[0]
+    ok = _SAFE_BACK.match(b) and "//" not in path and not any(
+        seg in ("..", ".") for seg in urllib.parse.unquote(path).split("/"))
+    return b if ok else "/app/"
+
+
+def _same_origin(headers: dict, public: str) -> bool:
+    """A form posted from our own pages: browsers name the page's origin
+    (no header: not a browser -- curl, tests -- and so no one's cookies).
+    Ours is the public address, or the Host asked for (a proxy may change it)."""
+    origin = headers.get("origin")
+    if origin is None:
+        return headers.get("sec-fetch-site") in (None, "same-origin", "none")
+    o, p = urllib.parse.urlsplit(origin), urllib.parse.urlsplit(public)
+    return origin != "null" and ((o.scheme, o.netloc) == (p.scheme, p.netloc) or o.netloc == headers.get("host"))
+
+
+def _text(form: dict, key: str) -> str:
+    return form.get(key, "").replace("\r\n", "\n")
+
+
+def _e(s) -> str:
+    return html.escape(str(s), quote=True)
+
+
+def _body(text: str) -> str:
+    return _e(text).replace("\n", "<br>")
+
+
+def _n(k) -> str:
+    return f" {k}" if k else ""
+
+
+def _short(text: str, n: int = 60) -> str:
+    text = " ".join((text or "").split())
+    return text if len(text) <= n else text[:n - 1] + "…"
+
+
+def _when(ms) -> str:
+    return render.when(ms or 0)
+
+
+def _ago(t: float) -> str:
+    if not t:
+        return "fetching…"
+    s = int(time.time() - t)
+    return "updated just now" if s < 10 else f"updated {s}s ago" if s < 120 else f"updated {s // 60} min ago"
+
+
+def _multipart(ctype: str, body: bytes) -> tuple[dict, list]:
+    """(fields, [(field, filename, bytes)]) of a multipart/form-data body."""
+    from email import policy
+    from email.parser import BytesParser
+
+    msg = BytesParser(policy=policy.HTTP).parsebytes(
+        b"MIME-Version: 1.0\r\nContent-Type: " + ctype.encode("latin-1") + b"\r\n\r\n" + body)
+    form, files = {}, []
+    if not msg.is_multipart():
+        return form, files
+    for part in msg.iter_parts():
+        name = part.get_param("name", header="content-disposition")
+        if not name:
+            continue
+        data = part.get_payload(decode=True) or b""
+        fname = part.get_filename()
+        if fname is not None:
+            if data:
+                files.append((name, fname, data))
+        else:
+            form[name] = data.decode("utf-8", "replace")
+    return form, files

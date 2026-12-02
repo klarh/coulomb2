@@ -36,6 +36,8 @@ with no app: accounts sign up (with an invite, or none with
 an app as another device; each is an identity whose device lives on the
 server (coulomb_app/hosted.py). Signed-in accounts sync in the
 background; sign-ins are remembered across restarts (--web-remember-days).
+--web-apps chooses its parts: social (posts, sites, Everyone) and chat
+(messages); both by default.
 
 --config FILE reads the same settings from a TOML file (flags given on the
 command line win; relative paths are from the file's folder):
@@ -63,6 +65,7 @@ command line win; relative paths are from the file's folder):
     enabled = true
     dir = "web"
     remember_days = 30
+    apps = ["social", "chat"]
 
     [tls]
     cert = "cert.pem"
@@ -343,7 +346,8 @@ CONFIG = {
     "": {"public_url": ("public_url", str), "listen": ("listen", str), "store": ("store", str),
          "key": ("key", str), "open": ("open", bool), "tenants": ("tenant", list)},
     "host": {"open_signup": ("open_signup", bool), "quota_mb": ("quota_mb", int)},
-    "web": {"enabled": ("web", bool), "dir": ("web_dir", str), "remember_days": ("web_remember_days", int)},
+    "web": {"enabled": ("web", bool), "dir": ("web_dir", str), "remember_days": ("web_remember_days", int),
+            "apps": ("web_apps", list)},
     "tls": {"cert": ("tls_cert", str), "key": ("tls_key", str)},
     "sites": {"url": ("sites_url", str), "listen": ("sites_listen", str)},
 }
@@ -455,6 +459,8 @@ def parse_args(argv=None):
                                                      "else ./web-accounts)")
     p.add_argument("--web-remember-days", type=int, default=30, metavar="N",
                    help="--web keeps browsers signed in for N days, across restarts (0: until a restart)")
+    p.add_argument("--web-apps", default="social,chat", metavar="A,B",
+                   help="--web's parts: social (posts, sites, Everyone), chat (messages)")
     p.add_argument("--quota-mb", type=int, default=1024, help="bytes per site on the content host, in MB")
     p.add_argument("--tenant", action="append", default=[], metavar="ID=URL",
                    help="serve this identity (found at URL); repeatable")
@@ -593,7 +599,11 @@ def main(argv=None):  # pragma: no cover -- a server entry point
     if a.web:
         from coulomb_app.hosted import Web, default_dir
 
-        web = Web(roles, a.public_url, a.web_dir or default_dir(a.dev), a.web_remember_days)
+        apps = a.web_apps if isinstance(a.web_apps, list) else [x.strip() for x in a.web_apps.split(",") if x.strip()]
+        try:
+            web = Web(roles, a.public_url, a.web_dir or default_dir(a.dev), a.web_remember_days, apps=apps)
+        except ValueError as e:
+            raise SystemExit(f"coulomb-serve: --web-apps: {e}") from None
         print(f"\nin a browser (no app needed): {a.public_url}app/", flush=True)
     info = server_info(roles, a.public_url, a.open, web is not None)
     print(f"what it offers: {a.public_url}{WELL_KNOWN.lstrip('/')}", flush=True)

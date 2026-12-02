@@ -363,10 +363,12 @@ def test_messaging_needs_device_keys(world):
 
 
 def test_microblog_messages_over_windowed_follows(world):
+    from chat import attach
     from microblog.app import App
 
     alice = App(world.identity("alice"), world.fetcher)
     bob = App(world.identity("bob"), world.fetcher)
+    achat, bchat = attach(alice), attach(bob)
     for app, name in ((alice, "alice"), (bob, "bob")):
         app.set_profile(name.title())
         app.repo.dm.ensure_devkeys()
@@ -376,19 +378,19 @@ def test_microblog_messages_over_windowed_follows(world):
     alice.sync()
     bob.sync()
     with pytest.raises(ValueError, match="empty"):
-        alice.send_message(bob.me, "  ")
-    alice.send_message(bob.me, "hello, privately")
+        achat.send_message(bob.me, "  ")
+    achat.send_message(bob.me, "hello, privately")
     world.build_publish(alice.repo, "alice")
     bob.sync()
-    assert [m["text"] for m in bob.conversation(alice.me)] == ["hello, privately"]
-    assert bob.conversations()[0]["name"] == "Alice" and bob.conversations()[0]["last"] == "hello, privately"
-    bob.send_message(alice.me, "got it")
+    assert [m["text"] for m in bchat.conversation(alice.me)] == ["hello, privately"]
+    assert bchat.conversations()[0]["name"] == "Alice" and bchat.conversations()[0]["last"] == "hello, privately"
+    bchat.send_message(alice.me, "got it")
     world.build_publish(bob.repo, "bob")
     alice.sync()
-    conv = alice.conversation(bob.me)
+    conv = achat.conversation(bob.me)
     assert [(m["mine"], m["text"]) for m in conv] == [(True, "hello, privately"), (False, "got it")]
     # a reader without the pair's keys (carol follows alice) holds nothing she can place or open
     carol = App(world.identity("carol"), world.fetcher)
     carol.follow(alice.me, world.url("alice"))
     carol.sync()
-    assert carol.conversations() == []
+    assert attach(carol).conversations() == []

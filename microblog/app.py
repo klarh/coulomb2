@@ -22,7 +22,6 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
-from coulomb.dm import GROUP, MLS_MEMBERS, MLS_WELCOME, RESET, DMError
 from coulomb.ids import (
     ckey,
     entity_of_key,
@@ -45,7 +44,6 @@ from .schema import FOLLOW, LIKE, POST, PROFILE, REACT, REPOST, first_oid, link_
 
 SETTINGS, MUTE, BOOKMARK = "microblog.settings@1", "microblog.mute@1", "microblog.bookmark@1"
 DRAFT = "microblog.draft@1"  # {"text", "reply_to"?, "quote"?} in the box
-MESSAGE = "microblog.message@1"  # a message's inner record: {"text", ?"reply": ref} (design C.V)
 from .render import HEART, TREE_DEPTH
 from .views import make_engine, post_path
 
@@ -68,6 +66,7 @@ class App:
         self.me = repo.iid
         self.fetcher = fetcher or HttpFetcher()
         self.engine = make_engine(self.store, self.me)
+        self.projections: list = []  # (chat: see `add`)
         locs = repo.authority.locations
         self.store.set_config("microblog.base_url", locs[0] if locs else None)
 
@@ -205,19 +204,12 @@ class App:
     def settings(self) -> dict:
         """Identity-wide settings, in the box (every device sees them)."""
         items = self._box(SETTINGS)
-        return {"public_follows": False, "message_backup": False, **(items[-1][1] if items else {})}
-
-    def set_message_backup(self, on: bool):
-        """Keep message history in the box too (C.B.7): every device of yours
-        can read it, including ones added later, at the cost of forward
-        secrecy for that history."""
-        self._set_setting(message_backup=bool(on))
-        if on:
-            self.repo.dm.backup()
+        got = items[-1][1] if items else {}
+        return {"public_follows": bool(got.get("public_follows"))}
 
     def _set_setting(self, **kw):
         items = self._box(SETTINGS)
-        new = {**self.settings(), **kw, "type": SETTINGS}
+        new = {**(items[-1][1] if items else {}), **kw, "type": SETTINGS}  # (keeping what others set)
         if items:
             self.repo.box.edit(items[-1][0], new)
         else:
@@ -344,7 +336,11 @@ class App:
         sels = [Selection("time", time_prefix(t), ckey(t, since)) for t in (POST, REPOST)]
         sels.append(Selection("time", time_prefix(PROFILE)))
         sels += [Selection("links", links_prefix(rel, self.me)) for rel in NOTIFY_RELS]
-        return sels + self.repo.dm.selections(iid)  # messages: their device keys, our pairs' and groups' tags
+        return sels + self._more(iid)
+
+    def _more(self, iid: bytes) -> list[Selection]:
+        """What the other projections (chat) read of `iid`."""
+        return [s for p in self.projections for s in p.selections(iid)]
 
     def own_selections(self, days: int = 90) -> list[Selection]:
         """What a device starting from a checkpoint (shallow) reads of its own
@@ -357,14 +353,16 @@ class App:
 
     def _subscribe(self) -> set[bytes]:
         """Subscriptions in line with my follow records (they may come from
-        another of my devices) and my groups: people in a group I don't
-        follow are read privately, for messaging only. Returns who's read
-        for groups only."""
+        another of my devices) and what the other projections need: people
+        they need read whom I don't follow (a group's members, for chat) are
+        read privately, for that only, and their profile (their name).
+        Returns who's read for the projections only."""
         follows, subs, public = self.following(), subscriptions(self.store), self.following(public=True)
-        contacts = {i: w for i, w in self.repo.dm.contacts().items() if i not in follows and i != self.me}
+        contacts = {i: w for p in self.projections for i, w in p.people_to_read().items()
+                    if i not in follows and i != self.me}
         want = {iid: (locs, self.selections(iid), iid not in public) for iid, locs in follows.items()}
-        want.update({iid: (w, [Selection("time", time_prefix(PROFILE)), *self.repo.dm.selections(iid)], True)
-                     for iid, w in contacts.items()})  # (their name, their device keys, our tags)
+        want.update({iid: (w, [Selection("time", time_prefix(PROFILE)), *self._more(iid)], True)
+                     for iid, w in contacts.items()})
         for iid, (locs, sels, private) in want.items():
             cur = subs.get(iid)
             if locs and (cur is None or [s.to_cbor() for s in cur["selections"]] != [s.to_cbor() for s in sels]
@@ -375,204 +373,27 @@ class App:
         return set(contacts)
 
     def sync(self, fetcher: Fetcher | None = None) -> dict:
-        """Bring subscriptions in line with my follows and groups, slide time
-        windows, sync every source, and do messaging's upkeep. Joining a
-        group can bring people to read: they're read in the same call."""
+        """Bring subscriptions in line with my follows (and the projections'
+        needs), slide time windows, sync every source, then let each
+        projection do its upkeep. That can bring people to read (joining a
+        group): they're read in the same call."""
         contacts = self._subscribe()
         reps = self.repo.sync(fetcher or self.fetcher)
         for iid, locs in self.following().items():
             self._note_location(iid, (locs or [None])[0])
-        self.receive_messages()
+        for p in self.projections:
+            p.after_sync()
         if self._subscribe() - contacts:
             reps.update(self.repo.sync(fetcher or self.fetcher))
-            self.receive_messages()
+            for p in self.projections:
+                p.after_sync()
         return reps
 
-    # --- direct messages (C.B.7) ------------------------------------------------------------
-
-    def receive_messages(self) -> list[dict]:
-        """Messaging's upkeep (`Messenger.sync`): new messages from the people
-        I follow (who may message me), my other devices' messages to them,
-        and my groups. What it couldn't do is in `repo.dm.problems`."""
-        return self.repo.dm.sync(self.following(), backup=self.settings()["message_backup"])
-
-    @staticmethod
-    def _message(text: str, reply: bytes | None = None) -> dict:
-        text = text.strip()
-        if not text:
-            raise ValueError("empty message")
-        return {"type": MESSAGE, "text": text[:4000]} | ({"reply": reply} if reply else {})
-
-    def send_message(self, iid: bytes, text: str, reply: bytes | None = None) -> bytes:
-        """Message someone (`reply`: the ref of a message in the conversation)."""
-        msg = self._message(text, reply)
-        if iid not in self.following():
-            raise ValueError("follow them first: that's how messages from them reach you")
-        if reply:
-            self.repo.dm._target(iid, reply)
-        return self.repo.dm.send(iid, msg)
-
-    def react_message(self, conv, ref: bytes, key: str, on: bool = True) -> bytes:
-        """React to a message (conv: a peer's identity or a group id)."""
-        try:
-            return self.repo.dm.react(conv, ref, key.strip(), on)
-        except DMError as e:
-            raise ValueError(str(e)) from None
-
-    def edit_message(self, conv, ref: bytes, text: str) -> bytes:
-        text = text.strip()
-        if not text:
-            raise ValueError("empty message (delete it instead)")
-        try:
-            return self.repo.dm.edit(conv, ref, {"text": text[:4000]})
-        except DMError as e:
-            raise ValueError(str(e)) from None
-
-    def delete_message(self, conv, ref: bytes) -> bytes:
-        try:
-            return self.repo.dm.retract(conv, ref)
-        except DMError as e:
-            raise ValueError(str(e)) from None
-
-    def mark_read(self, conv):
-        self.repo.dm.mark_read(conv)
-
-    def _shown(self, x: dict) -> dict:
-        """A message (folded by `Messenger.messages`) as the app shows it."""
-        def preview(y):
-            return "message deleted" if y.get("deleted") else str(y["inner"].get("text", ""))[:200]
-
-        out = {"id": x["id"], "ref": x.get("ref"), "mine": x["from"] == self.me, "at": x["at"], "from": x["from"],
-               "text": preview(x) if x.get("deleted") else str(x["inner"].get("text", "")),
-               "edited": x.get("edited"), "deleted": bool(x.get("deleted")),
-               "reactions": {k: {"n": len(v), "mine": self.me in v, "names": [self.name(i) or "someone" for i in v]}
-                             for k, v in x["reactions"].items()},
-               "reply": None}
-        r = x.get("reply_to")
-        if r is not None:
-            out["reply"] = {"ref": r.get("ref"), "name": "You" if r["from"] == self.me else self.name(r["from"]),
-                            "text": preview(r)}
-        elif isinstance(x["inner"].get("reply"), bytes):
-            out["reply"] = {"ref": x["inner"]["reply"], "name": "", "text": "a message not on this device"}
-        return out
-
-    def _last(self, items: list[dict]) -> str:
-        msgs = [x for x in items if x["inner"]["type"] == MESSAGE]
-        return ("message deleted" if msgs[-1].get("deleted") else msgs[-1]["inner"].get("text", "")) if msgs else ""
-
-    def conversations(self) -> list[dict]:
-        """[{"peer", "name", "at", "last", "unread"}], newest first (1:1 conversations)."""
-        out = []
-        for conv, at in self.repo.dm.conversations():
-            if not isinstance(conv, bytes):
-                continue
-            items = self.repo.dm.messages(conv)
-            out.append({"peer": conv, "name": self.name(conv) or "", "at": at, "last": self._last(items),
-                        "unread": self.repo.dm.unread(conv),
-                        "request": any(x.get("request") for x in items) and conv not in self.following()})
-        return out
-
-    def conversation(self, iid: bytes) -> list[dict]:
-        """[{"id", "ref", "mine", "at", "text", "edited", "deleted", "reactions",
-        "reply", "via", "request"} or {"notice"}], oldest first."""
-        out = []
-        for x in self.repo.dm.messages(iid):
-            t = x["inner"]["type"]
-            if t == MESSAGE:
-                out.append({**self._shown(x), "via": x.get("via", "published"), "request": bool(x.get("request"))})
-            elif t == RESET:
-                who = "you" if x["from"] == self.me else (self.name(iid) or "they")
-                out.append({"id": x["id"], "at": x["at"], "notice": f"a device of {who} started a new session; "
-                            "messages sent just before may not have reached it"})
-            elif t == "coulomb.dm-device@1":
-                out.append({"id": x["id"], "at": x["at"],
-                            "notice": f"{self.name(iid) or 'they'} added a device ({x['inner'].get('label', '')})"})
-            elif t in (GROUP, MLS_WELCOME):
-                continue
-        return out
-
-    # --- groups (MLS, C.B.9) ----------------------------------------------------------------
-
-    def can_create_groups(self) -> bool:
-        """Groups always work. With a sequencer among my services, mine are
-        MLS groups; without one, static-tier groups (no live service)."""
-        return True
-
-    def group_kind(self) -> str:
-        """What a group I start now is: "mls" (I list a sequencer) or "static"."""
-        return "mls" if self.repo.authority.service("sequencer") is not None else "static"
-
-    def groups(self) -> list[dict]:
-        """[{"id", "name", "members": [iid], "at", "last", "unread", "code"}], newest first."""
-        out = []
-        for g in self.repo.dm.all_groups():
-            items = self.repo.dm.messages(g["id"])
-            out.append({**g, "at": max((x["at"] for x in items), default=0), "last": self._last(items),
-                        "unread": self.repo.dm.unread(g["id"])})
-        return sorted(out, key=lambda g: -g["at"])
-
-    def group(self, gid: str) -> dict:
-        g = next((x for x in self.repo.dm.all_groups() if x["id"] == gid), None)
-        if g is None:
-            raise ValueError("no such group (or you're no longer in it)")
-        return g
-
-    def create_group(self, name: str, iids: list[bytes]) -> str:
-        """A group with me and `iids` (people I follow, so their devices are known)."""
-        iids = [i for i in dict.fromkeys(iids) if i != self.me]
-        if not iids:
-            raise ValueError("choose who's in the group")
-        try:
-            return self.repo.dm.new_group(iids, name.strip()[:80])
-        except DMError as e:
-            raise ValueError(str(e)) from None
-
-    def send_group(self, gid: str, text: str, reply: bytes | None = None) -> bytes:
-        msg = self._message(text, reply)
-        self.group(gid)
-        if reply:
-            self.repo.dm._target(gid, reply)
-        return self.repo.dm.send_to(gid, msg)
-
-    def group_add(self, gid: str, iid: bytes):
-        self.group(gid)
-        self.repo.dm.group_add(gid, iid)
-
-    def group_remove(self, gid: str, iid: bytes):
-        self.group(gid)
-        self.repo.dm.group_remove(gid, iid)
-
-    def leave_group(self, gid: str):
-        self.group(gid)
-        self.repo.dm.group_leave(gid)
-
-    def group_messages(self, gid: str) -> list[dict]:
-        """[{"id", "ref", "mine", "at", "text", "from", "edited", "deleted",
-        "reactions", "reply"} or {"id", "at", "notice"}], oldest first."""
-        out = []
-        for x in self.repo.dm.messages(gid):
-            t = x["inner"]["type"]
-            if t == MESSAGE:
-                out.append(self._shown(x))
-            elif t == MLS_MEMBERS:
-                out.append({"id": x["id"], "at": x["at"], "notice": self._members_notice(x["inner"])})
-        return out
-
-    def _members_notice(self, inner: dict) -> str:
-        def names(ids):
-            return ", ".join(self.name(i) or "someone" for i in ids if i != self.me)
-
-        added, removed = inner.get("added", []), inner.get("removed", [])
-        parts = []
-        if self.me in added:
-            parts.append("you joined" + (f", with {names(added)}" if names(added) else ""))
-        elif added:
-            parts.append(f"{names(added)} joined")
-        if self.me in removed:
-            parts.append("you're no longer in the group")
-        elif removed:
-            parts.append(f"{names(removed)} left")
-        return "; ".join(parts).capitalize()
+    def add(self, projection):
+        """Another projection of this identity (chat.Chat) read along with
+        this one: its `selections(iid)` of everyone read, `people_to_read()`
+        beyond my follows, `after_sync()`, `after_publish()`."""
+        self.projections.append(projection)
 
     def _note_location(self, iid: bytes, fallback: str | None):
         """Where links to `iid`'s posts point: its own canonical location once
@@ -837,7 +658,8 @@ class App:
         to the target: work is proportional to the change, not the site."""
         self.render()
         out = self.repo.publish(target)
-        self.repo.dm.wake_pending()  # (best effort: a wake-up makes them sync sooner)
+        for p in self.projections:
+            p.after_publish()
         return out
 
     def local_view(self, n: int = 100) -> dict[str, bytes]:
