@@ -377,7 +377,13 @@ others": replies from people not followed. The query service points to them; eac
 at its author's site and never imported, so it never appears on the reader's own pages.
 
 Lists (`aggregate.list_record`, `list_item`: trust, curate, starter, mute, block) and labels
-(`aggregate.label`, read with `labels_for`) are ordinary records. Design: C.A.
+(`aggregate.label`, read with `labels_for`) are ordinary records. Readers choose labelers
+(`App.set_labeler`, on the web People page). A label on a post or its author hides it, puts it
+behind a warning, or blurs its media, by the reader's own mapping over `DEFAULT_ACTIONS`. Reports
+(`App.report`) go encrypted to the reader's labelers. Services take `--labeler ID=URL` and
+`--drop-label VALUE`: identities labeled with that value leave the set, and labeled hashes are
+refused. `--block-list` drops a list's people. Query answers carry proofs on request
+(`aggregate.verify_pointer`). Design: C.A.
 
 ## Status
 

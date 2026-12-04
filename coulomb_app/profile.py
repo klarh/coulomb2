@@ -53,6 +53,17 @@ from . import destinations as dst
 from .models import Post
 
 
+def _subject(text: str) -> bytes:
+    t = text.strip()
+    return parse_identity(t) if t.startswith("c1i") else parse_object(t)
+
+
+def _subject_text(subject: bytes) -> str:
+    from coulomb.ids import is_oid
+
+    return object_text(subject) if is_oid(subject) else identity_text(subject)
+
+
 def aggregator_info(info: dict) -> dict:
     """The aggregation services a server offers, from its
     /.well-known/coulomb.json."""
@@ -1290,6 +1301,43 @@ class Profile:
         """End-to-end encrypted to every device of theirs and yours (C.B.7).
         `reply`: the ref of the message this answers."""
         self.chat.send_message(parse_identity(identity.strip()), text, bytes.fromhex(reply) if reply else None)
+
+    def labelers(self) -> list[dict]:
+        """[{"identity", "name", "location", "actions"}]: whose labels I apply."""
+        app = self.app
+        return [{"identity": identity_text(i), "name": app.name(i), "location": (v["locations"] or [""])[0],
+                 "actions": v["actions"]} for i, v in app.labelers().items()]
+
+    def set_labeler(self, identity: str, location: str | None = None, actions: dict | None = None, on: bool = True):
+        """Apply a labeler's labels (C.A.5): {value: hide|warn|blur|show} over the defaults."""
+        self.app.set_labeler(parse_identity(identity.strip()), normalize_location(location) if location else None,
+                             actions, bool(on))
+        return self.labelers()
+
+    def report(self, subject: str, reason: str, note: str | None = None) -> int:
+        """Report a post (c1o…) or an account (c1i…) to my labelers, encrypted. Returns how many got it."""
+        return len(self.app.report(_subject(subject), reason, note))
+
+    def label(self, subject: str, value: str, neg: bool = False, note: str | None = None) -> str:
+        """Publish a label on a post or an account (for whoever applies mine)."""
+        return object_text(self.app.label(_subject(subject), value.strip(), bool(neg), note))
+
+    def reports(self) -> list[dict]:
+        """Reports sent to me: [{"from", "name", "at", "subject", "reason", "note"}], newest first."""
+        from coulomb.aggregate import REPORT
+
+        out = []
+        dm = self.repo.dm
+        for conv, _ in dm.conversations():
+            if not isinstance(conv, bytes):
+                continue
+            for x in dm.messages(conv):
+                inner = x["inner"]
+                if inner.get("type") == REPORT and x["from"] != self.app.me and isinstance(inner.get("subject"), bytes):
+                    out.append({"from": identity_text(x["from"]), "name": self.app.name(x["from"]), "at": x["at"],
+                                "subject": _subject_text(inner["subject"]), "reason": str(inner.get("reason", "")),
+                                "note": str(inner.get("note", ""))})
+        return sorted(out, key=lambda r: r["at"], reverse=True)
 
     def mute(self, identity: str, on: bool = True):
         """Hide an account from Home and notifications (private, in the box)."""

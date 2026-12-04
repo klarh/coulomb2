@@ -45,6 +45,7 @@ from .schema import FOLLOW, LIKE, POST, PROFILE, REACT, REPOST, first_oid, link_
 
 SETTINGS, MUTE, BOOKMARK = "microblog.settings@1", "microblog.mute@1", "microblog.bookmark@1"
 DRAFT = "microblog.draft@1"  # {"text", "reply_to"?, "quote"?} in the box
+LABELER = "microblog.labeler@1"  # {"who", "locations", "actions": {value: action}} in the box (C.A.5)
 from .render import HEART, TREE_DEPTH
 from .views import make_engine, post_path
 
@@ -297,6 +298,78 @@ class App:
             for eid in cur:
                 self.repo.box.delete(eid)
 
+    def labelers(self) -> dict[bytes, dict]:
+        """{labeler: {"locations", "actions": {value: action}}} whose labels I
+        apply (private, in the box). Unlisted values use DEFAULT_ACTIONS."""
+        out = {}
+        for _, r in self._box(LABELER):
+            if isinstance(r.get("who"), bytes):
+                out[r["who"]] = {"locations": list(r.get("locations") or []), "actions": dict(r.get("actions") or {})}
+        return out
+
+    def set_labeler(self, iid: bytes, location: str | None = None, actions: dict | None = None, on: bool = True):
+        """Apply `iid`'s labels (reading them from `location`), with `actions`
+        {value: hide|warn|blur|show} over the defaults; on=False stops."""
+        from coulomb.aggregate import ACTIONS
+
+        if iid == self.me:
+            raise ValueError("that's you")
+        cur = [(b, r) for b, r in self._box(LABELER) if r.get("who") == iid]
+        if not on:
+            for b, _ in cur:
+                self.repo.box.delete(b)
+            return
+        acts = {str(k): v for k, v in (actions or {}).items() if v in ACTIONS}
+        if cur:
+            r = cur[-1][1]
+            self.repo.box.edit(cur[-1][0], {**r, "locations": [location] if location else r.get("locations", []),
+                                           "actions": {**(r.get("actions") or {}), **acts}})
+        else:
+            if not location:
+                raise ValueError("where does the labeler publish?")
+            self.repo.box.put({"type": LABELER, "who": iid, "locations": [location if location.endswith("/")
+                                                                            else location + "/"], "actions": acts})
+
+    def labels(self, eid: bytes) -> list[dict]:
+        """[{"value", "by", "action"}] on a post or its author, from my labelers."""
+        from coulomb.aggregate import DEFAULT_ACTIONS, labels_for
+
+        mine = self.labelers()
+        if not mine:
+            return []
+        out = []
+        for subject in (eid, owner_of(eid)):
+            for value, who in labels_for(self.store, subject, set(mine)).items():
+                for w in who:
+                    act = mine[w]["actions"].get(value) or DEFAULT_ACTIONS.get(value, "show")
+                    out.append({"value": value, "by": identity_text(w), "action": act})
+        return out
+
+    def report(self, subject: bytes, reason: str, note: str | None = None, to=None) -> list[bytes]:
+        """Report a post or an identity to `to` (default: my labelers),
+        encrypted through the inbox (C.A.6). Returns the message ids."""
+        from coulomb.aggregate import report
+
+        rec = report(subject, reason, note)
+        to = list(to) if to is not None else list(self.labelers())
+        if not to:
+            raise ValueError("nobody to report to: add a labeler first")
+        unread = [who for who in to if self.repo.dm.authority(who) is None]
+        if unread:  # (a labeler just added: read it first, for its keys)
+            from coulomb.sync import sync_source
+
+            self._subscribe()
+            for who in unread:
+                if who in subscriptions(self.store):
+                    sync_source(self.store, who, self._fetcher())
+        return [self.repo.dm.send(who, rec) for who in to]
+
+    def label(self, subject: bytes, value: str, neg: bool = False, note: str | None = None) -> bytes:
+        """Publish a label (I'm a labeler for whoever applies my labels)."""
+        from coulomb.aggregate import label
+
+        return self.repo.create(label(subject, value, neg, note))
+
     def muted(self) -> set[bytes]:
         return {r["who"] for _, r in self._box(MUTE) if isinstance(r.get("who"), bytes)}
 
@@ -338,6 +411,11 @@ class App:
         days = self.store.get_meta("microblog.window:" + iid.hex())
         if days is None:
             return [ALL]
+        if iid in self.labelers():
+            return self._windowed(iid, days) + [Selection("links", links_prefix("label"))]
+        return self._windowed(iid, days)
+
+    def _windowed(self, iid: bytes, days: int) -> list[Selection]:
         # day-aligned so the selection (and thus a re-walk) changes at most daily
         since = max(0, (self.repo.clock() - days * DAY_MS) // DAY_MS * DAY_MS)
         sels = [Selection("time", time_prefix(t), ckey(t, since)) for t in (POST, REPOST)]
@@ -367,8 +445,12 @@ class App:
         follows, subs, public = self.following(), subscriptions(self.store), self.following(public=True)
         contacts = {i: w for p in self.projections for i, w in p.people_to_read().items()
                     if i not in follows and i != self.me}
+        labelers = {i: v["locations"] for i, v in self.labelers().items() if i not in follows and i != self.me}
+        for i, locs in labelers.items():
+            contacts.setdefault(i, locs)
         want = {iid: (locs, self.selections(iid), iid not in public) for iid, locs in follows.items()}
-        want.update({iid: (w, [Selection("time", time_prefix(PROFILE)), *self._more(iid)], True)
+        want.update({iid: (w, [Selection("time", time_prefix(PROFILE)), *self._more(iid),
+                               *([Selection("links", links_prefix("label"))] if iid in labelers else [])], True)
                      for iid, w in contacts.items()})
         for iid, (locs, sels, private) in want.items():
             cur = subs.get(iid)
@@ -485,13 +567,15 @@ class App:
             self._stranger_locs[owner] = locs
         parent = first_oid(rec, "reply")
         text = str(rec.get("text", ""))
-        return {"id": object_text(eid), "owner": identity_text(owner), "state": "ok", "mine": False,
+        card = {"id": object_text(eid), "owner": identity_text(owner), "state": "ok", "mine": False,
                 "url": locs[0] + post_path(eid) if locs else None, "kind": "post",
                 "name": self.name(owner), "created": r.entry.get("c") or 0, "avatar": None,
                 "edited": False, "text": text, "tags": schema.tags_in(text),
                 "reply_name": None, "reply_to": object_text(parent) if parent else None, "embeds": [],
                 "quote": None, "counts": self.engine.get("microblog.counts@1", eid), "thread": 0, "liked": False,
                 "my_reactions": [], "reposted": False, "bookmarked": False, "stranger": True}
+        self._moderate(card, eid)
+        return card
 
     def add(self, projection):
         """Another projection of this identity (chat.Chat) read along with
@@ -692,6 +776,7 @@ class App:
                "mine": d["owner"] == me, "url": self._url(eid)}
         if d["state"] != "ok":
             return out
+        self._moderate(out, eid)
         out.update(kind=d["kind"], name=d["name"], created=d["created"] or 0,
                    avatar=object_text(self._avatar_id(d["owner"])) if self._avatar_id(d["owner"]) else None)
         if d["kind"] == "repost":
@@ -712,6 +797,17 @@ class App:
             out["reposted"] = bool(self._mine("links", links_prefix("repost", eid), REPOST, me))
             out["bookmarked"] = viewer is None and eid in self.bookmarks()
         return out
+
+    def _moderate(self, out: dict, eid: bytes):
+        """A card's labels and the strongest action they call for (C.A.5)."""
+        from coulomb.aggregate import strongest
+
+        labels = self.labels(eid)
+        if not out.get("mine") and self._box(LABELER):
+            out["reportable"] = True  # (there's someone to report it to)
+        if labels:
+            out["labels"] = labels
+            out["moderation"] = strongest(lb["action"] for lb in labels)
 
     def _avatar_id(self, owner: bytes) -> bytes | None:
         """An avatar blob we hold (ours, or a followed account's, synced)."""

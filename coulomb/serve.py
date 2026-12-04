@@ -527,6 +527,12 @@ def parse_args(argv=None):
     g.add_argument("--trust-list", action="append", default=[], metavar="LIST=URL",
                    help="... and the identities on this list (its id, at its owner's location)")
     g.add_argument("--block", action="append", default=[], metavar="ID", help="never cover this identity")
+    g.add_argument("--block-list", action="append", default=[], metavar="LIST=URL",
+                   help="... nor anyone on this list")
+    g.add_argument("--labeler", action="append", default=[], metavar="ID=URL",
+                   help="follow this labeler: what it labels with a --drop-label value is dropped and refused")
+    g.add_argument("--drop-label", action="append", default=[], metavar="VALUE",
+                   help="a label value that drops (default: !takedown)")
     g.add_argument("--block-hash", action="append", default=[], metavar="HASH",
                    help="never cache this object (its id or hash, base32)")
     g.add_argument("--cache-media", action="store_true", help="the cache keeps media too (default: records only)")
@@ -584,7 +590,8 @@ def build(a) -> dict[str, Service]:
         from .aggregate import Aggregator, TrustedSet
         from .ids import unb32
 
-        trusted = TrustedSet.parse(a.trust, a.trust_seed, a.trust_hops, a.trust_list, a.block)
+        trusted = TrustedSet.parse(a.trust, a.trust_seed, a.trust_hops, a.trust_list, a.block,
+                                   block_lists=a.block_list, labelers=a.labeler, drop=a.drop_label)
         if not (trusted.explicit or trusted.hops or trusted.lists):
             raise SystemExit("coulomb-serve: the aggregation roles need --trust, --trust-seed or --trust-list")
         agg = Aggregator(trusted, fetcher, a.agg_dir, cache_media=a.cache_media,

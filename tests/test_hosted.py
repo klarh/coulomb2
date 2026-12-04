@@ -393,6 +393,40 @@ def test_replies_from_others_through_the_servers_aggregator(tmp_path):
         agg.close()
 
 
+def test_labelers_and_reports(server):
+    alice, mod, carol = Browser(server), Browser(server), Browser(server)
+    alice.post("/app/signup", name="alice", password="12345678")
+    mod.post("/app/signup", name="mod", password="12345678")
+    carol.post("/app/signup", name="carol", password="12345678")
+    carol.post("/app/post", text="something rude")
+    pid = first_id(carol.get("/app/")[1])
+    follow_by_name(alice, "carol")
+    server.web.sync_all(wait=True)
+    _, page = alice.get("/app/post/" + pid)
+    assert ">Report</a>" not in page  # (nobody to report to yet)
+    m = server.web.accounts["mod"]
+    alice.post("/app/labeler", identity=m.identity, location=m.site, back="/app/people")
+    assert "Labelers" in alice.get("/app/people")[1]
+    _, page = alice.get("/app/post/" + pid)
+    assert f"/app/report/{urllib.parse.quote(pid)}" in page
+    _, page = alice.get(f"/app/report/{urllib.parse.quote(pid)}")
+    assert "<select name=reason>" in page and "something rude" in page
+    _, page = alice.post("/app/report", subject=pid, reason="abuse", note="not nice", back="/app/post/" + pid)
+    assert "Reported." in page
+    server.web.sync_all(wait=True)
+    _, page = mod.get("/app/people")
+    assert "Reports to you" in page and "abuse: not nice" in page and f"/app/post/{urllib.parse.quote(pid)}" in page
+
+    # mod labels it; alice's view hides it
+    m.run(lambda: m.p.label(pid, "!hide"))
+    m.run(lambda: m.p.flush())
+    server.web.sync_all(wait=True)
+    _, page = alice.get("/app/post/" + pid)
+    assert "Hidden: !hide" in page and "something rude" not in page
+    alice.post("/app/unlabeler", identity=m.identity, back="/app/people")
+    assert "something rude" in alice.get("/app/post/" + pid)[1]
+
+
 def test_everyone_and_people_not_followed(server):
     alice, bob, carol = Browser(server), Browser(server), Browser(server)
     alice.post("/app/signup", name="alice", display="Alice", password="correct horse")

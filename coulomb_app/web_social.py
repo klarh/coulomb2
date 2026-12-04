@@ -56,6 +56,8 @@ class Social(Part):
             return page(sess, "React", acct.run(self._emoji, acct, sess, arg, query))
         if parts[0] == "quote" and arg:
             return page(sess, "Quote", acct.run(self._quote, acct, sess, arg))
+        if parts[0] == "report" and arg:
+            return page(sess, "Report", acct.run(self._report_form, acct, sess, arg, query))
         if parts[0] == "media" and arg:
             return acct.run(self._media, acct, arg)
         if route == "everyone":
@@ -72,6 +74,8 @@ class Social(Part):
             "repost": (lambda: p().repost(form["id"], True), None),
             "unrepost": (lambda: p().repost(form["id"], False), None),
             "delete": (lambda: p().delete(form["id"]), "Deleted."),
+            "report": (lambda: p().report(form["subject"], form.get("reason", ""), form.get("note") or None),
+                       "Reported."),
         }
 
     def acted(self, route, form, acct):
@@ -213,6 +217,18 @@ class Social(Part):
                 + ("<section class='replies-section more'><h2 class=replies-head>From others</h2>"
                    + "".join(render.card_html(c, links) for c in v.get("more") or []) + "</section>"
                    if v.get("more") else ""))
+
+    def _report_form(self, acct: Account, sess: Session, eid: str, query: dict) -> str:
+        from coulomb.aggregate import REASONS
+
+        v = acct.p.view(["post", eid])
+        card = self._card(v["focus"], sess, "/app/", nested=True, acct=acct) if v["focus"] else ""
+        opts = "".join(f"<option>{r}</option>" for r in REASONS)
+        return (f"<div class=quote>{card}</div><form method=post action=/app/report>{csrf(sess)}"
+                f"<input type=hidden name=subject value='{_e(eid)}'>"
+                f"<input type=hidden name=back value='{_e(_back(query))}'>"
+                f"<label>Reason <select name=reason>{opts}</select></label>"
+                "<label>Note <input name=note maxlength=1000></label><button>Report</button></form>")
 
     def _quote(self, acct: Account, sess: Session, eid: str) -> str:
         v = acct.p.view(["post", eid])
@@ -370,6 +386,8 @@ class Links(render.Links):
         acts.append(f"<a href='/app/quote/{urllib.parse.quote(cid)}'>Quote</a>")
         if c.get("mine"):
             acts.append(button(sess, "delete", "Delete", self.back, id=cid))
+        elif c.get("reportable"):
+            acts.append(f"<a href='/app/report/{urllib.parse.quote(cid)}?back={urllib.parse.quote(here)}'>Report</a>")
         return f"<div class=acts>{''.join(acts)}</div>"
 
 

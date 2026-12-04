@@ -33,10 +33,11 @@ from pathlib import Path
 from typing import ClassVar
 
 from . import layout
-from .checkpoint import SiblingCheckpoint
+from .checkpoint import CheckpointError, SiblingCheckpoint, verify_checkpoint
 from .codec import decode, encode
 from .ids import (
     b32,
+    entity_of_key,
     identity_text,
     is_oid,
     object_id,
@@ -76,6 +77,13 @@ LIST = "coulomb.list@1"
 LISTITEM = "coulomb.listitem@1"
 LABEL = "coulomb.label@1"
 PURPOSES = ("trust", "curate", "starter", "mute", "block")
+REPORT = "coulomb.report@1"  # sent through the inbox, encrypted (C.A.6)
+REASONS = ("spam", "abuse", "sexual", "violence", "illegal", "other")
+# what a client does with a label value (C.A.5), strongest first; unknown values are shown
+ACTIONS = ("hide", "warn", "blur", "show")
+DEFAULT_ACTIONS = {"!hide": "hide", "!takedown": "hide", "spam": "hide", "!warn": "warn", "sexual": "blur",
+                   "nudity": "blur", "porn": "blur", "graphic": "blur", "gore": "blur"}
+DROP = ("!takedown",)  # label values that drop a subject from services, by default
 
 
 # --- lists and labels (C.A.4, C.A.5) --------------------------------------------------------
@@ -116,11 +124,40 @@ def label(subject: bytes, value: str, neg: bool = False, note: str | None = None
     return rec
 
 
+def report(subject: bytes, reason: str, note: str | None = None) -> dict:
+    """A report to a labeler or moderator, sent with `dm.send` (encrypted)."""
+    if not isinstance(subject, bytes) or reason not in REASONS:
+        raise ValueError(f"a report names a subject and a reason ({', '.join(REASONS)})")
+    rec = {"type": REPORT, "subject": subject, "reason": reason}
+    if note:
+        rec["note"] = str(note)[:1000]
+    return rec
+
+
+def strongest(actions) -> str | None:
+    """The strongest of some actions (ACTIONS order), or None."""
+    have = set(actions)
+    got = [a for a in ACTIONS if a in have]
+    return got[0] if got else None
+
+
+def labeled(store: Store, labelers, values) -> set[bytes]:
+    """Subjects that any of `labelers` labels with any of `values` (in
+    force: a later `neg` from the same labeler cancels)."""
+    state: dict[tuple[bytes, bytes, str], bool] = {}
+    for who in labelers:
+        for eid, rec in sorted(_records(store, links_prefix("label"), owner=who, rtype=LABEL),
+                               key=lambda x: x[0]):
+            subject, value = rec.get("subject"), rec.get("value")
+            if isinstance(subject, bytes) and value in values:
+                key = (who, subject, value)
+                state[key] = state.get(key, True) and not rec.get("neg")
+    return {subject for (_, subject, _), on in state.items() if on}
+
+
 def _records(store: Store, prefix: bytes, owner: bytes | None = None, rtype: str | None = None):
     """(entity id, record) of the live entities under a `links` prefix."""
     for k, _ in store.range("links", *prefix_range(prefix), owner=owner):
-        from .ids import entity_of_key
-
         e = store.entity(entity_of_key(k))
         if e is not None and e.live and isinstance(e.record, dict) and (rtype is None or e.record.get("type") == rtype):
             yield e.id, e.record
@@ -132,6 +169,8 @@ def labels_for(store: Store, subject: bytes, labelers=None) -> dict[str, list[by
     its label."""
     got: dict[tuple[bytes, str], bool] = {}
     for eid, rec in _records(store, links_prefix("label", subject), rtype=LABEL):
+        if rec.get("subject") != subject:
+            continue  # (an identity's prefix also covers its objects' ids)
         who = split_oid(eid)[0]
         if labelers is not None and who not in labelers:
             continue
@@ -149,7 +188,7 @@ def list_members(store: Store, list_id: bytes) -> dict[bytes, list[str]]:
     out: dict[bytes, list[str]] = {}
     for _, rec in _records(store, links_prefix("listitem", list_id), owner=split_oid(list_id)[0], rtype=LISTITEM):
         subject = rec.get("subject")
-        if isinstance(subject, bytes):
+        if isinstance(subject, bytes) and rec.get("list") == list_id:
             out[subject] = [rec["location"]] if isinstance(rec.get("location"), str) else []
     return out
 
@@ -162,13 +201,18 @@ class TrustedSet:
     """Who an operator's services cover. Sources: `explicit` [(iid,
     [locations])]; `hops` {"seeds": [(iid, [locations])], "k": n} (public
     follows only); `lists` [(list entity id, [owner's locations])]. Minus
-    `blocks`; at most `max_members`."""
+    `blocks`, the items of `block_lists`, and whatever `labelers` [(iid,
+    [locations])] label with a value in `drop` (identities leave the set;
+    entities and blob digests are refused); at most `max_members`."""
 
     explicit: list = field(default_factory=list)
     hops: dict | None = None
     lists: list = field(default_factory=list)
     blocks: set = field(default_factory=set)
     max_members: int = SET_MAX
+    block_lists: list = field(default_factory=list)
+    labelers: list = field(default_factory=list)
+    drop: tuple = DROP
 
     def describe(self) -> dict:
         """What the services say they cover (in /.well-known/coulomb.json)."""
@@ -177,23 +221,33 @@ class TrustedSet:
             out["hops"] = {"seeds": [identity_text(i) for i, _ in self.hops["seeds"]], "k": self.hops["k"]}
         if self.lists:
             out["lists"] = [b32(lid) for lid, _ in self.lists]
+        if self.block_lists:
+            out["block_lists"] = [b32(lid) for lid, _ in self.block_lists]
+        if self.labelers:
+            out["labelers"] = [identity_text(i) for i, _ in self.labelers]
+            out["drop"] = list(self.drop)
         out["max"] = self.max_members
         return out
 
     @classmethod
-    def parse(cls, explicit=(), seeds=(), k: int = 0, lists=(), blocks=(), max_members: int = SET_MAX):
-        """From command-line forms: "ID=URL" (explicit, seeds), "LISTID=URL"
-        (a list, at its owner's location), "ID" (blocks)."""
+    def parse(cls, explicit=(), seeds=(), k: int = 0, lists=(), blocks=(), max_members: int = SET_MAX,
+              block_lists=(), labelers=(), drop=DROP):
+        """From command-line forms: "ID=URL" (explicit, seeds, labelers),
+        "LISTID=URL" (a list, at its owner's location), "ID" (blocks)."""
         def pair(s: str):
             ident, _, url = s.partition("=")
             return parse_identity(ident.strip()), [url.strip()] if url.strip() else []
 
-        lst = []
-        for s in lists:
-            lid, _, url = s.partition("=")
-            lst.append((unb32(lid.strip()), [url.strip()] if url.strip() else []))
+        def lists_of(items):
+            out = []
+            for s in items:
+                lid, _, url = s.partition("=")
+                out.append((unb32(lid.strip()), [url.strip()] if url.strip() else []))
+            return out
+
         return cls([pair(s) for s in explicit], {"seeds": [pair(s) for s in seeds], "k": k} if seeds else None,
-                   lst, {parse_identity(b.strip()) for b in blocks}, max_members)
+                   lists_of(lists), {parse_identity(b.strip()) for b in blocks}, max_members, lists_of(block_lists),
+                   [pair(s) for s in labelers], tuple(drop) or DROP)
 
 
 # --- the engine ---------------------------------------------------------------------------
@@ -212,6 +266,8 @@ class Aggregator:
         self.path = Path(path) if path else None
         self.check_every_ms, self.cache_media = check_every_ms, cache_media
         self.blocked = set(blocked_hashes)
+        self.label_blocked: set[bytes] = set()  # subjects labeled with a drop value (C.A.6)
+        self.blocked_members: set[bytes] = set()
         self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="aggregate")
         self._stores: tuple[Store, Store] | None = None
         self.members: dict[bytes, list[str]] = {}
@@ -267,9 +323,19 @@ class Aggregator:
         if not force and self._members_at is not None and now - self._members_at < MEMBERS_EVERY_MS:
             return self.members
         t, out = self.trusted, {}
+        blocks = set(t.blocks)
+        for lid, locs in t.block_lists:
+            blocks |= set(self._list_items(lid, locs))
+        if t.labelers:
+            for iid, locs in t.labelers:
+                self._read_graph(iid, locs, links_prefix("label"))
+            dropped = labeled(self.graph, [i for i, _ in t.labelers], set(t.drop))
+            blocks |= dropped
+            self.label_blocked = dropped
+        self.blocked_members = blocks
 
         def add(iid: bytes, locs) -> bool:
-            if iid in t.blocks or len(out) >= t.max_members:
+            if iid in blocks or len(out) >= t.max_members:
                 return False
             if iid not in out or not out[iid] and locs:
                 out[iid] = list(locs)
@@ -501,7 +567,7 @@ class Query(Service):
 
     def _answer(self, map_: str, prefix: bytes, req) -> dict:
         a = req["args"]
-        before, n = a.get("before"), a.get("n", 50)
+        before, n, proofs = a.get("before"), a.get("n", 50), bool(a.get("proof"))
         if before is not None and not isinstance(before, bytes):
             raise ServiceError("bad cursor")
         n = max(1, min(int(n), QUERY_MAX))
@@ -519,18 +585,37 @@ class Query(Service):
                         lo, (n + 1) * 2)
             out, last = [], None
             for source, s, key, value, eid in rows:
-                if s not in sel.get(source, ()):
+                if s not in sel.get(source, ()) or eid in self.agg.label_blocked:
                     continue
                 if len(out) == n:
                     break
                 env = store.envelope(source)
-                out.append({"entity": eid, "owner": source, "entry": decode(value),
-                            "cp": store.get_meta("sub_cp:" + source.hex()),
-                            "locations": list(env["auth"]["locations"]) if env else []})
+                cpd = store.get_meta("sub_cp:" + source.hex())
+                item = {"entity": eid, "owner": source, "entry": decode(value), "map": map_, "key": key, "cp": cpd,
+                        "locations": list(env["auth"]["locations"]) if env else []}
+                if proofs:
+                    item["proof"] = self._proof(store, source, cpd, map_, key)
+                out.append(item)
                 last = key
             more = len(out) == n and len(rows) > len(out)
             return {"items": out, "next": last if more else None}
         return self.agg.run(go)
+
+    @staticmethod
+    def _proof(store: Store, source: bytes, cpd, map_: str, key: bytes) -> dict | None:
+        """{"cp": the signed checkpoint, "nodes": the tree path to `key`}:
+        what `verify_pointer` checks against the owner's authority."""
+        from . import tree
+
+        cp = store.checkpoint_by_digest(cpd) if cpd else None
+        if cp is None or map_ not in cp["roots"]:
+            return None
+        seen: set = set()
+        try:
+            tree.get(cp["roots"][map_], key, lambda d: store.fetch_node(d, source, remote=False), seen)
+        except tree.TreeError:
+            return None
+        return {"cp": encode(cp), "nodes": [store.fetch_node(d, source, remote=False) for d in sorted(seen)]}
 
     def replies(self, req):
         return self._answer("links", links_prefix("reply", req["args"]["target"]), req)
@@ -639,7 +724,8 @@ class Cache(Service):
                         return None
                 else:
                     continue
-                if oid in self.agg.blocked or unb32(name) in self.agg.blocked:
+                refused = self.agg.blocked | self.agg.label_blocked
+                if oid in refused or unb32(name) in refused:
                     return None
             return data
         return None
@@ -653,6 +739,33 @@ def _is_digest(name: str) -> bool:
 
 
 # --- readers --------------------------------------------------------------------------------
+
+
+def verify_pointer(item: dict, auth) -> bool:
+    """Whether a query answer's item (asked for with proof) is what its
+    owner signed: the checkpoint verifies against `auth` (the owner's
+    authority, held or fetched) and the tree path gives the item's entry
+    at its key. A service can still leave items out; it can't make them up."""
+    from . import tree
+    from .index import parse_entry
+
+    proof = item.get("proof")
+    if not isinstance(proof, dict) or auth is None or auth.id != item.get("owner"):
+        return False
+    try:
+        cp, _ = verify_checkpoint(proof["cp"], auth, "mine")
+        nodes = {tree.node_digest(n): n for n in proof["nodes"] if isinstance(n, bytes)}
+
+        def fetch(d):
+            if d not in nodes:
+                raise tree.MissingNode(d)
+            return nodes[d]
+        got = tree.get(cp["roots"][item["map"]], item["key"], fetch)
+        if got is tree.MISSING or entity_of_key(item["key"]) != item["entity"]:
+            return False
+        return parse_entry(item["entity"], got)[0] == parse_entry(item["entity"], item["entry"])[0]
+    except (CheckpointError, tree.TreeError, KeyError, TypeError, ValueError):
+        return False
 
 
 def relay_sync(store: Store, net, relay: dict, fetcher, skip=(), **sync_kw) -> dict:

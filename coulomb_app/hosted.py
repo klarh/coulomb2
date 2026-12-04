@@ -468,6 +468,8 @@ class Web:
             "devices/approve": (lambda: self._approve(acct, sess, form), None),
             "password": (lambda: self._change_password(acct, sess, form), None),
             "aggregate": (lambda: p().set_aggregate(form.get("level") or None), "Saved."),
+            "labeler": (lambda: p().set_labeler(form["identity"], self._followable(form["location"])), "Added."),
+            "unlabeler": (lambda: p().set_labeler(form["identity"], on=False), "Removed."),
         }
         whose = {route: None for route in own}
         actions = dict(own)
@@ -754,8 +756,28 @@ class Web:
                 f"<label>Their identity <input name=identity required></label>"
                 f"<label>Their site address <input name=location required placeholder=https://…></label>"
                 f"<button>Follow</button></form>"
-                f"<h2>You</h2><p class=muted>For people following you from an app or another server: your "
+                + self._labelers(acct, sess)
+                + f"<h2>You</h2><p class=muted>For people following you from an app or another server: your "
                 f"identity is <code>{_e(mine)}</code> and your site is <code>{_e(p.whoami()['location'])}</code>.</p>")
+
+    def _labelers(self, acct: Account, sess: Session) -> str:
+        p = acct.p
+        rows = "".join(
+            f"<tr><td>{_e(lb['name'] or lb['identity'][:16] + '…')}<br><span class=muted>{_e(lb['location'])}"
+            f"</span></td><td>{button(sess, 'unlabeler', 'Remove', '/app/people', identity=lb['identity'])}</td></tr>"
+            for lb in p.labelers())
+        reports = "".join(
+            f"<tr><td>{_e(r['name'] or r['from'][:16] + '…')}<br><span class=muted>{_e(r['reason'])}"
+            f"{': ' + _e(r['note']) if r['note'] else ''}</span></td><td>"
+            + (f"<a href='/app/post/{urllib.parse.quote(r['subject'])}'>The post</a>" if r["subject"].startswith("c1o")
+               else f"<a href='/app/people/{urllib.parse.quote(r['subject'])}'>The account</a>")
+            + "</td></tr>" for r in p.reports())
+        return ("<h2>Labelers</h2>" + (f"<table>{rows}</table>" if rows else "")
+                + f"<form method=post action=/app/labeler>{csrf(sess)}<input type=hidden name=back value=/app/people>"
+                "<label>Identity <input name=identity required></label>"
+                "<label>Site address <input name=location required placeholder=https://…></label>"
+                "<button>Add</button></form>"
+                + (f"<h2>Reports to you</h2><table>{reports}</table>" if reports else ""))
 
     def local_names(self) -> dict[str, str]:
         """{identity: site name} of the accounts on this server's host."""

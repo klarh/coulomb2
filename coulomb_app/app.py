@@ -927,6 +927,10 @@ class CoulombApp(toga.App):
             inner = self.card_widget(c["target"], nested) if c.get("target") else None
             return col(Text(f"↻ {c['name']} reposted", "c-repost-note", style=Pack(color=theme.MUTED,
                                                                                    margin_bottom=2)), inner)
+        mod = c.get("moderation")
+        why = ", ".join(dict.fromkeys(lb["value"] for lb in c.get("labels") or [] if lb["action"] == mod))
+        if mod == "hide":
+            return card(Text(f"Hidden: {why}", "c-gone"), margin_bottom=8)
         pic = col()
         if c.get("avatar"):
             asyncio.ensure_future(self.load_picture(pic, c["avatar"], "", avatar_size=40))
@@ -936,21 +940,29 @@ class CoulombApp(toga.App):
                    muted(f"· {ago(c['created'])}" + (" · edited" if c.get("edited") else ""), margin_left=5),
                    margin_bottom=2)
         body = col(meta, flex=1)
+        outer = body
+        if mod == "warn":  # (the post behind a tap)
+            body = col()
+            outer.add(self._reveal(f"Warning: {why}", body))
         if c.get("reply_to"):
             body.add(row(muted("replying to"), button(c.get("reply_name") or "a post",
                                                       lambda w: self.open_route(["post", c["reply_to"]]), "quiet"),
                          align_items="center"))
         if c.get("text"):
             body.add(Text(c["text"], "c-post-text", style=Pack(font_size=15 if focus else 14)))
+        media = body
+        if mod == "blur" and c.get("embeds"):
+            media = col()
+            body.add(self._reveal(f"Media: {why}", media))
         for e in c.get("embeds") or []:
             holder = col()
-            body.add(holder)
+            media.add(holder)
             if e["held"]:
                 asyncio.ensure_future(self.load_picture(holder, e["id"], e["alt"]))
             else:
                 holder.add(muted("[image not on this device]"))
             if e["alt"]:
-                body.add(muted(e["alt"]))
+                media.add(muted(e["alt"]))
         if c.get("quote") and not nested:
             q = self.card_widget(c["quote"], nested=True)
             theme.add_class(q, "c-quote")
@@ -959,9 +971,19 @@ class CoulombApp(toga.App):
             body.add(row(*[button(f"#{t}", lambda w, t=t: self.open_route(["tag", t]), "quiet")
                            for t in c["tags"]]))
         if not nested:
-            body.add(self.card_actions(c))
-        box = row(pic, body)
+            outer.add(self.card_actions(c))
+        box = row(pic, outer)
         return box if nested else card(box, margin_bottom=8)
+
+    def _reveal(self, label: str, inner):
+        """`inner` behind a button (a label's warn or blur)."""
+        holder = col()
+
+        def show(w):
+            holder.clear()
+            holder.add(inner)
+        holder.add(button(f"{label} · Show", show, "quiet"))
+        return holder
 
     def card_actions(self, c: dict):
         n = c.get("counts") or {}
@@ -980,11 +1002,28 @@ class CoulombApp(toga.App):
         if c["mine"]:
             acts.add(spacer(), button("Edit", lambda w: self._edit_post(acts, c), "quiet"),
                      button("Delete", lambda w: self._delete_confirm(acts, c), "quiet"))
+        elif c.get("reportable"):
+            acts.add(spacer(), button("Report", lambda w: self._report(acts, c), "quiet"))
         mine = set(c.get("my_reactions") or [])
         reacts = [button(f"{k} {v}" + (" ✓" if k in mine else ""),
                          lambda w, k=k: asyncio.ensure_future(self._post_react(c["id"], k, k not in mine)), "quiet")
                   for k, v in (n.get("react") or {}).items()]
         return col(row(*reacts), acts) if reacts else acts
+
+    def _report(self, box, c: dict):
+        """Swap the card's actions for a report form (sent to my labelers)."""
+        reasons = ["spam", "abuse", "sexual", "violence", "illegal", "other"]  # (coulomb.aggregate.REASONS)
+        pick = theme.selection(reasons)
+        note = toga.TextInput(placeholder="Note", style=Pack(flex=1))
+
+        async def send(w):
+            if await self.run("Reporting", "report", self.pid, c["id"], pick.value, note.value.strip() or None) \
+                    is not FAILED:
+                self.set_status("Reported.", "ok")
+                await self.refresh_page()
+        box.clear()
+        box.add(pick, note, button("Report", send, "primary"),
+                button("Cancel", lambda w: asyncio.ensure_future(self.refresh_page()), "quiet"))
 
     def _pick_reaction(self, box, chosen, cancel):
         """Swap `box`'s content for a row of reactions (async `chosen(key)`;
@@ -1273,6 +1312,25 @@ class CoulombApp(toga.App):
         if await self.run("Saving", "set_aggregate", self.pid, level) is not FAILED:
             self.publish_soon(reset=True)
 
+    async def _labelers_card(self):
+        lbs = await self.run("Loading", "labelers", self.pid)
+        if lbs is FAILED:
+            return
+        for lb in lbs:
+            async def remove(w, ident=lb["identity"]):
+                if await self.run("Saving", "set_labeler", self.pid, ident, None, None, False) is not FAILED:
+                    await self._people_loaded()
+            self.following_box.add(row(Text(f"Labeler: {lb['name'] or short_id(lb['identity'])}", style=Pack(flex=1)),
+                                       button("Remove", lambda w, r=remove: asyncio.ensure_future(r(w)), "quiet"),
+                                       align_items="center"))
+        ident = toga.TextInput(placeholder="Labeler identity", style=Pack(flex=1))
+        loc = toga.TextInput(placeholder="Its site address", style=Pack(flex=1))
+
+        async def add(w):
+            if await self.run("Saving", "set_labeler", self.pid, ident.value, loc.value) is not FAILED:
+                await self._people_loaded()
+        self.following_box.add(row(ident, loc, button("Add", add, "quiet"), margin_bottom=M, align_items="center"))
+
     async def on_aggregator(self, widget):
         url = self.agg_url.value.strip()
         if await self.run("Saving", "set_aggregator", self.pid, url) is not FAILED:
@@ -1294,6 +1352,7 @@ class CoulombApp(toga.App):
             pick.on_change = self.on_aggregate
             self.following_box.add(row(Text("Aggregators", style=Pack(flex=1)), pick, margin_bottom=M,
                                        align_items="center"))
+            await self._labelers_card()
             agg = await self.run("Loading", "aggregator", self.pid)
             self.agg_url = toga.TextInput(value=((agg or {}).get("url") or "") if agg is not FAILED else "",
                                           placeholder="Aggregator address", style=Pack(flex=1))

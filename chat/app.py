@@ -254,6 +254,12 @@ class Chat:
                 who = "you" if x["from"] == self.me else (self.people.name(iid) or "they")
                 out.append({"id": x["id"], "at": x["at"], "notice": f"a device of {who} started a new session; "
                             "messages sent just before may not have reached it"})
+            elif t == "coulomb.report@1":  # (C.A.6: to a labeler or moderator)
+                who = "You" if x["from"] == self.me else (self.people.name(iid) or "They")
+                what = "an account" if len(x["inner"].get("subject") or b"") <= 33 else "a post"
+                note = f": {x['inner']['note']}" if x["inner"].get("note") else ""
+                out.append({"id": x["id"], "at": x["at"],
+                            "notice": f"{who} reported {what} ({x['inner'].get('reason', '')}){note}"})
             elif t == "coulomb.dm-device@1":
                 out.append({"id": x["id"], "at": x["at"],
                             "notice": f"{self.people.name(iid) or 'they'} added a device ({x['inner'].get('label', '')})"})

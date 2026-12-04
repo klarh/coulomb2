@@ -2187,8 +2187,8 @@ service's own key. On top of that:
 
 **Status:** core implemented (2026-12): `coulomb/aggregate.py`, the `heads`, `query` and `cache`
 roles of `coulomb-serve`, readers' use in `microblog.App` (`aggregator`, `more_replies`), tests in
-`tests/test_aggregate.py`. Not yet: proofs in query answers, the directory on the query service,
-reports through the inbox, full-text search (C.A.8). This is
+`tests/test_aggregate.py`. Not yet: the web directory on the query service, full-text search
+(C.A.8). This is
 layer 4 of C.L. It borrows
 Bluesky's split between a relay, feed skeletons, an AppView that serves reads, lists and labelers.
 It also takes the lessons Matrix operators report from automatic replication and moderation added
@@ -2365,10 +2365,14 @@ coulomb.label@1 {"subject": IdentityId | EntityId | blob digest, "value": text, 
 
 ### C.A.8 Order of work
 
-Done: 1; 2 (`relay_sync`; wake registration through `watch`); 3; 4 without proofs, with replies
-from strangers in the apps (looked up and verified, never imported: a reader's published pages show
-only what they follow); 5 (`CacheFetcher`); 6 for labels (`labels_for`) and refused hashes
-(`--block-hash`).
+Done: 1; 2 (`relay_sync`; wake registration through `watch`); 3, with block lists; 4, with
+proofs (`proof: true`, checked by `verify_pointer`) and replies from strangers in the apps (looked
+up and verified, never imported: a reader's published pages show only what they follow); 5
+(`CacheFetcher`); 6: labelers in the apps (`App.set_labeler`; hide, warn, blur), services dropping
+identities and refusing hashes a labeler marks with a drop value (`--labeler`, `--drop-label`,
+default `!takedown`), and reports (`coulomb.report@1`, sent with `dm.send` to the reader's
+labelers). The web directory still reads this server's own sites directly. Moving it onto the
+query service waits on lookups reusing held identities, which keeps an "Everyone" page cheap.
 
 1. The consent field: authority validation, an app setting, and the web front end's accounts.
 2. The head relay and readers' use of it (changes, wake registration, slow direct checks). This

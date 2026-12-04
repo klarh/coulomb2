@@ -96,6 +96,10 @@ def card_html(c: dict, links: Links, nested: bool = False, tree: bool = False) -
     if c.get("kind") == "repost":
         inner = card_html(c["target"], links, nested) if c.get("target") else ""
         return f'<div class=repost><div class=repost-note>↻ {esc(c["name"])} reposted</div>{inner}</div>'
+    mod = c.get("moderation")  # (an app's labels: never on a published page)
+    why = esc(", ".join(dict.fromkeys(lb["value"] for lb in c.get("labels") or [] if lb["action"] == mod)))
+    if mod == "hide":
+        return f'<article class="card gone" id="p-{esc(c["id"])}">Hidden: {why}</article>'
     meta = [f'<b>{a(links.person(c), esc(c["name"]))}</b>', a(links.post(c["id"]), links.when(c.get("created")))]
     if c.get("edited"):
         meta.append("edited")
@@ -114,9 +118,13 @@ def card_html(c: dict, links: Links, nested: bool = False, tree: bool = False) -
         elif emb.get("alt"):
             imgs.append(f'<span class=noimg>[image: {esc(emb["alt"])}]</span>')
     if imgs:
-        parts.append(f'<div class=imgs>{"".join(imgs)}</div>')
+        shown = f'<div class=imgs>{"".join(imgs)}</div>'
+        parts.append(f"<details class=blur><summary>Media: {why}</summary>{shown}</details>" if mod == "blur"
+                     else shown)
     if c.get("quote") and not nested:
         parts.append(f'<div class=quote>{card_html(c["quote"], links, nested=True)}</div>')
+    if mod == "warn":
+        parts[1:] = [f"<details class=warn><summary>Warning: {why}</summary>{''.join(parts[1:])}</details>"]
     if not nested:
         mine = set(c.get("my_reactions") or [])
         react = (c.get("counts") or {}).get("react") or {}
@@ -189,6 +197,7 @@ ul.tags{columns:2;padding-left:1.2rem}code{background:var(--card);padding:0 .2re
 border-radius:1rem;padding:0 .55rem;font-size:.85rem;line-height:1.6rem;color:var(--fg)}
 .chip.mine{background:var(--chip-mine);border-color:var(--accent)}
 .tree{margin-top:.2rem}
+details.warn>summary,details.blur>summary{color:var(--muted);cursor:pointer;font-size:.9rem;margin:.3rem 0}
 details.branch{position:relative;padding-left:1.3rem}
 details.branch>summary{list-style:none;position:absolute;left:0;top:.95rem;cursor:pointer;color:var(--muted);
 font:.75rem/1 ui-monospace,monospace}

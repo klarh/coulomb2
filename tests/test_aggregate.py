@@ -373,3 +373,119 @@ def _ot(oid):
     from coulomb.ids import object_text
 
     return object_text(oid)
+
+
+def test_services_drop_what_labelers_take_down_and_block_lists(three):
+    world, alice, bob, carol, _hello = three
+    mod = world.identity("mod")
+    post = carol.create({"type": POST, "text": "bad"})
+    world.build_publish(carol, "carol")
+    mod.create(ag.label(alice.iid, "!takedown"))
+    mod.create(ag.label(carol.get(post).entry["v"], "!takedown"))  # (a payload hash: refused by caches)
+    mod.create(ag.label(carol.iid, "spam"))  # (not a drop value)
+    world.build_publish(mod, "mod")
+    t = ag.TrustedSet([(alice.iid, [world.url("alice")]), (carol.iid, [world.url("carol")])],
+                      labelers=[(mod.iid, [world.url("mod")])])
+    agg = ag.Aggregator(t, world.fetcher)
+    cache = ag.Cache(SigningKey.generate(), agg)
+    agg.check_all()
+    assert set(agg.members) == {carol.iid}
+    assert cache.serve(f"{identity_text(carol.iid)}/{layout.obj(carol.get(post).entry['v'])}")[0] == 404
+    # a neg label reverses it
+    mod.create(ag.label(alice.iid, "!takedown", neg=True))
+    world.build_publish(mod, "mod")
+    agg.run(agg.refresh_members, True)
+    assert set(agg.members) == {alice.iid, carol.iid}
+
+    # a block list
+    lid = bob.create(ag.list_record("blocked", "block"))
+    bob.create(ag.list_item(lid, carol.iid))
+    world.build_publish(bob, "bob")
+    blocked = ag.Aggregator(ag.TrustedSet([(carol.iid, [world.url("carol")])], block_lists=[(lid, [world.url("bob")])]),
+                            world.fetcher)
+    assert blocked.run(blocked.refresh_members, True) == {}
+    assert ag.TrustedSet.parse(labelers=[f"{identity_text(mod.iid)}={world.url('mod')}"]).describe()["drop"] == \
+        ["!takedown"]
+
+
+def test_an_app_applies_its_labelers(three):
+    from microblog import render
+    from microblog.app import App
+
+    world, _alice, _bob, carol, _hello = three
+    mod = world.identity("mod")
+    spam = carol.create({"type": POST, "text": "buy now"})
+    racy = carol.create({"type": POST, "text": "look", "embeds": []})
+    fine = carol.create({"type": POST, "text": "fine"})
+    world.build_publish(carol, "carol")
+    mod.create(ag.label(spam, "spam"))
+    mod.create(ag.label(racy, "graphic"))
+    mod.create(ag.label(fine, "!warn"))
+    mod.create(ag.label(fine, "!warn", neg=True))
+    world.build_publish(mod, "mod")
+
+    dave = world.identity("dave")
+    app = App(dave, world.fetcher)
+    app.follow(carol.iid, world.url("carol"))
+    app.sync()
+    assert "moderation" not in app.card(spam) and "reportable" not in app.card(spam)
+    app.set_labeler(mod.iid, world.url("mod"))
+    app.sync()  # (reads mod's labels, privately: mod isn't followed)
+    assert mod.iid not in app.following()
+    c = app.card(spam)
+    assert c["moderation"] == "hide" and c["labels"] == [{"value": "spam", "by": identity_text(mod.iid),
+                                                           "action": "hide"}]
+    assert c["reportable"]
+    assert app.card(racy)["moderation"] == "blur"
+    assert "moderation" not in app.card(fine)  # (reversed)
+
+    class L(render.Links):
+        def post(self, cid):
+            return "#"
+
+        def person(self, c):
+            return "#"
+
+        def when(self, t):
+            return "now"
+
+        def actions(self, c, tree):
+            return ""
+    assert "Hidden: spam" in render.card_html(c, L())
+    # my own choice of action
+    app.set_labeler(mod.iid, actions={"spam": "warn"})
+    c = app.card(spam)
+    html = render.card_html(c, L())
+    assert c["moderation"] == "warn" and "<details class=warn><summary>Warning: spam</summary>" in html
+    assert "buy now" in html
+    # stopping
+    app.set_labeler(mod.iid, on=False)
+    assert "moderation" not in app.card(spam)
+    # labels on an account apply to its posts
+    app.set_labeler(mod.iid, world.url("mod"))
+    mod.create(ag.label(carol.iid, "!warn"))
+    world.build_publish(mod, "mod")
+    app.sync()
+    assert app.card(fine)["moderation"] == "warn"
+    with pytest.raises(ValueError):
+        ag.report(spam, "because")
+    assert ag.report(spam, "spam", "note")["reason"] == "spam"
+
+
+def test_query_answers_carry_proofs(three, net):
+    world, alice, _bob, carol, hello = three
+    reply = carol.create({"type": POST, "text": "proven", "links": [["reply", hello]]})
+    world.build_publish(carol, "carol")
+    agg = _agg(world, ("alice", alice), ("carol", carol))
+    q = net.add("https://agg.example/query/", ag.Query(SigningKey.generate(), agg))
+    agg.check_all()
+    plain = call(net, q, "replies", {"target": hello})["items"][0]
+    assert "proof" not in plain and not ag.verify_pointer(plain, carol.authority)
+    item = call(net, q, "replies", {"target": hello, "proof": True})["items"][0]
+    assert item["entity"] == reply and ag.verify_pointer(item, carol.authority)
+    assert not ag.verify_pointer(item, alice.authority)  # (someone else's key)
+    other = alice.get(hello)
+    assert not ag.verify_pointer({**item, "entity": hello}, carol.authority)
+    assert not ag.verify_pointer({**item, "entry": other.entry}, carol.authority)
+    assert not ag.verify_pointer({**item, "proof": {**item["proof"], "nodes": item["proof"]["nodes"][:-1]}},
+                                 carol.authority)
