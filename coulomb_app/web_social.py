@@ -158,7 +158,7 @@ class Social(Part):
         st = p.status()
         if st.get("pending") and any(r.get("error") for r in st.get("destinations", [])):
             status += f"<p class=err>{_e(st['summary'])} (tried again in the background)</p>"
-        return (f"<p class=muted>Your site: <a href='{_e(me['location'])}'>{_e(me['location'])}</a></p>{status}"
+        return (f"<p class=muted>Your site: {_e(me['location'])}</p>{status}"
                 + self._compose(sess, "/app/")
                 + f"<div class=bar>{button(sess, 'refresh', 'Refresh', '/app/')}"
                 f"<span class=muted>{_ago(acct.synced)}</span></div>"
@@ -356,8 +356,6 @@ class Links(render.Links):
         acts.append(f"<a href='/app/quote/{urllib.parse.quote(cid)}'>Quote</a>")
         if c.get("mine"):
             acts.append(button(sess, "delete", "Delete", self.back, id=cid))
-        if c.get("url"):
-            acts.append(f"<a href='{_e(c['url'])}'>on the site</a>")
         return f"<div class=acts>{''.join(acts)}</div>"
 
 

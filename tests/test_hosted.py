@@ -425,7 +425,7 @@ def test_a_site_as_our_own_pages(server, monkeypatch):
     older = re.search(r"href='([^']+)'>older →", page).group(1)
     _, page = carol.get(older)
     assert texts(page) == ["one #cats"] and "older →" not in page
-    assert f"href='{base}'>your page<" in alice.get("/app/")[1]
+    assert f"<a class=me href='{base}'" in alice.get("/app/")[1]
 
     # a browser opening alice's published pages lands on ours; readers get the files
     post = re.search(r'id="p-([^"]+)"', page).group(1)
@@ -730,7 +730,7 @@ def test_fragments(server):
     headers, body = get(alice, f"{here}?reply={urllib.parse.quote(ref)}", f"person/{b_id}|compose")
     assert "Replying to bob: lunch?" in body and "class=thread" not in body
     headers, body = get(alice, here, f"person/{a_id}|chat")  # (another page: the whole page)
-    assert "X-Fragment" not in headers and "<header class=site>" in body
+    assert "X-Fragment" not in headers and "<header class='site app'>" in body
     headers, body = get(alice, "/app/messages", "list|rows")
     assert headers.get("X-Fragment") == "1" and body.startswith("<div class=chat-rows>")
     # a form's answer, through its redirect, keeps asking: the flash comes along

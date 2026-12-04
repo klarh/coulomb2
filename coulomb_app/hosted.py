@@ -800,7 +800,8 @@ class Web:
                 f"<input type=text name=name value='{_e(sess.name)}' autocomplete=username hidden>"
                 "<label>Current password <input name=old type=password autocomplete=current-password required>"
                 "</label><label>New password <input name=new type=password minlength=8 "
-                "autocomplete=new-password required></label><button>Change password</button></form>")
+                "autocomplete=new-password required></label><button>Change password</button></form>"
+                f"<p class=sign-out>{button(sess, 'logout', 'Sign out', '/app/')}</p>")
 
     def _change_password(self, acct: Account, sess: Session, form: dict) -> str:
         """A new password; every other sign-in of the account ends (someone
@@ -866,18 +867,17 @@ class Web:
             navs = [x for part in self.parts for x in part.nav(acct, sess)]
             navs += ["<a href=/app/people>People</a>", "<a href=/app/devices>Devices</a>"]
             name = acct.about.get("name") or sess.name
-            site = f" · <a href='/app/people/{urllib.parse.quote(acct.identity)}'>your page</a>" \
-                if acct.identity else ""
-            header = (f"<header class=site><div class=who>{_avatar(acct.about, acct.identity, 56)}<div><h1>"
-                      f"<a href=/app/>{_e(name)}</a></h1><p class=bio>{_e(sess.name)}{site}</p></div></div>"
-                      f"<nav class=site>{''.join(navs)}"
-                      f"<span class=end>{button(sess, 'logout', 'Sign out', '/app/')}</span></nav></header>")
+            mine = f"/app/people/{urllib.parse.quote(acct.identity)}" if acct.identity else "/app/"
+            header = (f"<header class='site app'><a class=me href='{mine}' title='{_e(sess.name)}'>"
+                      f"{_avatar(acct.about, acct.identity, 32)}<b>{_e(name)}</b></a>"
+                      f"<nav class=site>{''.join(navs)}</nav>"
+                      f"<span class=end>{button(sess, 'logout', 'Sign out', '/app/')}</span></header>")
         else:
-            header = "<header class=site><div class=who><div><h1><a href=/app/>Coulomb</a></h1></div></div></header>"
+            header = "<header class='site app'><a class=me href=/app/><b>Coulomb</b></a></header>"
         meta = f"<meta http-equiv=refresh content={refresh}>" if refresh else ""
         page = (f"<!doctype html><html lang=en><head><meta charset=utf-8>{meta}"
                 f"<meta name=viewport content='width=device-width,initial-scale=1,interactive-widget=resizes-content'><title>{_e(title)} · Coulomb"
-                f"</title><link rel=stylesheet href=/app/style.css><script src=/app/emoji.js defer></script><script src=/app/app.js defer></script></head><body>{header}<main{' class=wide' if wide else ''}>{flash}{body}</main>"
+                f"</title><link rel=stylesheet href=/app/style.css><script src=/app/emoji.js defer></script><script src=/app/app.js defer></script></head><body{' class=app' if acct is not None else ''}>{header}<main{' class=wide' if wide else ''}>{flash}{body}</main>"
                 f"</body></html>")
         return 200, dict(HTML_HEADERS), page.encode()
 
@@ -908,6 +908,23 @@ HTML_HEADERS = {"Content-Type": "text/html; charset=utf-8", "Cache-Control": "no
                 "Content-Security-Policy": "default-src 'none'; style-src 'self'; script-src 'self'; "
                 "connect-src 'self'; img-src 'self' data:; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"}
 
+NAV_CSS = (  # (the account and where to go: a bar on top; on a wide screen, a sidebar)
+    "header.app{max-width:none;margin:0;padding:.45rem .75rem;display:flex;align-items:center;gap:.9rem}"
+    "header.app .me{display:flex;align-items:center;gap:.55rem;color:var(--fg);flex:none}"
+    "header.app .me:hover{text-decoration:none}header.app .me .avatar~b{display:none}"
+    "header.app nav.site{margin:0;flex:1;min-width:0;flex-wrap:nowrap;overflow-x:auto;gap:.75rem;font-size:.92rem}"
+    "header.app nav.site a{white-space:nowrap}header.app .end{display:none}header.app .end form{margin:0}"
+    ".sign-out{margin-top:2rem}"
+    "@media(min-width:56rem){body.app{display:grid;grid-template-columns:12.5rem minmax(0,1fr);align-items:start}"
+    "body.app>header.app{position:sticky;top:0;height:100vh;height:100dvh;flex-direction:column;align-items:stretch;"
+    "gap:.2rem;padding:1.2rem .7rem;border-bottom:0;border-right:1px solid var(--line);overflow-y:auto}"
+    "body.app>header.app .me{padding:0 .5rem .9rem}body.app>header.app .me .avatar~b{display:inline}"
+    "body.app>header.app nav.site{flex:none;flex-direction:column;align-items:stretch;gap:.1rem;overflow:visible;"
+    "font-size:1rem}body.app>header.app nav.site a{padding:.35rem .5rem;border-radius:.4rem}"
+    "body.app>header.app nav.site a:hover{background:var(--card);text-decoration:none}"
+    ".sign-out{display:none}body.app>header.app .end{display:block;margin-top:auto;padding:0 .5rem}body.app>main{width:100%;padding-top:.6rem}}"
+)
+
 LIVE_CSS = (  # (app.js's: a toast for what happened, "New posts", a message on its way)
     ".toast{position:fixed;left:50%;bottom:1.2rem;transform:translate(-50%,1rem);opacity:0;pointer-events:none;"
     "background:var(--fg);color:var(--bg);padding:.5rem .9rem;border-radius:.5rem;font-size:.9rem;z-index:10;"
@@ -930,6 +947,8 @@ LIVE_CSS = (  # (app.js's: a toast for what happened, "New posts", a message on 
     ".chat-compose textarea{resize:none;max-height:220px}"
     "form.chat-compose{display:flex;gap:.5rem;align-items:flex-end}form.chat-compose textarea{flex:1;margin:0}"
     "form.chat-compose button{margin:0}"
+    "@media(min-width:56rem){body.app.chat-app{display:grid;grid-template-rows:minmax(0,1fr)}"
+    "body.app.chat-app>main{height:100%}}"
 )
 
 STATIC = {  # (public: needs no session)
@@ -941,4 +960,4 @@ STATIC = {  # (public: needs no session)
 SCRIPT = (Path(__file__).parent / "emoji.js").read_bytes()
 STYLE = (render.CSS + render.APP_CSS + "main h2{font-size:1.05rem;margin:1.2rem 0 .4rem}"
          "main>h2:first-child{margin-top:.8rem}" ".person-tabs{display:flex;gap:.9rem;margin:.2rem 0 .6rem}.person-tabs a{text-decoration:none}"
-         ".person-tabs a.on{font-weight:600}" + render.PICKER_CSS + CHAT_CSS + LIVE_CSS).encode()
+         ".person-tabs a.on{font-weight:600}" + render.PICKER_CSS + CHAT_CSS + NAV_CSS + LIVE_CSS).encode()
