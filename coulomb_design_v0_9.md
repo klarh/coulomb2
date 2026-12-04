@@ -790,8 +790,8 @@ Start with the smallest verifiable `mine` checkpoint, the three core maps, one f
 | Recovery-key rotation | not supported (new identity); recovery itself works (`take_over`, C.R) | specified: pre-rotated user-defined recovery policies and resets (C.P) |
 | Private data (follows, mutes, drafts) and direct messages | **implemented (C.B):** private follows by default, mutes, bookmarks and drafts in the personal box; messages on PQXDH and the Double Ratchet (static tier); inbox, prekey, witness and sequencer services; MLS groups; the box backup key | external review (C.B.10 step 7) before messages are offered to anyone |
 | Multiple competing publishers per view | **decided (v4, C.D):** every device publishes `mine` by pull-bump-push; siblings are tolerated; confirmation guarantees convergence. `full` stays with the publishers its scope names | — |
-| Notification/inbox for unknown repliers | messages: an identity's inbox takes message requests from strangers (C.B.9); public replies stay follow-based | the query layer (C.L) |
-| Push and low latency | **planned (C.L):** layered live infrastructure (wake-ups, guarantees, fast transfer, query), each layer deployable alone | — |
+| Notification/inbox for unknown repliers | messages: an identity's inbox takes message requests from strangers (C.B.9); public replies stay follow-based | query services (C.A) |
+| Push and low latency | **implemented (C.L), layers 1–3:** wake-ups, guarantees, fast transfer; layer 4 (query) designed in C.A | — |
 | Replies, reactions, edits in messages and posts | **implemented (C.V)** | read receipts with C.L |
 | Encrypted/private messages | **implemented (C.B.7, C.B.9)** | external review |
 | Profile as singleton | latest `coulomb.profile@1` by `time` | if apps need other singletons |
@@ -1947,7 +1947,7 @@ outside this project.
 ## C.L — Live infrastructure: layers, roles and deployment (partly implemented)
 
 **Status:** C.L.0, C.L.2, the push service (layer 1), the sequencer relay and the content host
-(layer 3) are implemented; the query layer is planned (C.L.3). Replaces §10's Stage 1 and Stage 2 note. The live services
+(layer 3) are implemented; the query layer (layer 4) is designed in C.A. Replaces §10's Stage 1 and Stage 2 note. The live services
 of C.B.9 are one layer of it.
 
 **The rule is C.B's, for every layer.** Static hosting alone is a complete deployment. Every
@@ -1997,7 +1997,7 @@ group when we list a sequencer, else a static-tier one; `all_groups`, `group_add
 | **1. Wake-ups** | "something is new: sync now", to phones and browsers | push service | **none** |
 | **2. Guarantees** (C.B.9) | first-message forward secrecy, unpublished and deniable delivery, MLS ordering, first-contact checks | prekeys, inbox, sequencer; witness | bounded and expiring; witness none |
 | **3. Fast transfer** | data before the static host has it | inbox (one-to-one, done); sequencer relay (groups); content host | bounded (relay); everything (host) |
-| **4. Query** | answers across identities | aggregators: replies from strangers, search, public rooms | everything it indexes (derived) |
+| **4. Query** (C.A) | answers across identities | head relays, query services, caches: replies from strangers, tags, search later | signed heads and pointers; copies only with the author's consent |
 
 **Wake-ups (layer 1).** **Implemented** (`services.Push`, `Messenger.set_push`, `watch`,
 `wake_pending`, `wait`; the app's waker; tests in `tests/test_push.py`). As built:
@@ -2178,8 +2178,198 @@ service's own key. On top of that:
    sequencer. **Done**, with the 10-minute retry of C.B.9.
 3. The sequencer relay. **Done.**
 4. The content host. **Done.**
-5. Public rooms (C.O). **Done**, as pointers on the sequencer; the query layer (search, topic
-   feeds across identities) is still to come.
+5. Public rooms (C.O). **Done**, as pointers on the sequencer.
+6. The query layer: designed in C.A, with its own order of work (C.A.8).
+
+---
+
+## C.A — Aggregation: head relays, queries, caches, lists and labels (designed, not implemented)
+
+**Status:** designed (2026-12); nothing is implemented yet. This is layer 4 of C.L. It borrows
+Bluesky's split between a relay, feed skeletons, an AppView that serves reads, lists and labelers.
+It also takes the lessons Matrix operators report from automatic replication and moderation added
+late.
+
+**Goals.**
+- **Readers stop polling every author,** and an author's storage is read about once per change
+  per service instead of once per reader.
+- **Nothing is copied automatically.** A service holds someone's data only if they consented
+  (C.A.1) and its operator's trusted set includes them (C.A.2).
+- **Every answer can be checked.** A malicious or broken service can leave things out or be late.
+  It can't invent or alter anything, and C.L's rule holds: without it, things are only slower.
+- **Little legal exposure by default.** Services hold pointers and signed heads unless the author
+  allows serving copies. Deletions are followed, and moderation is part of each service from the
+  start (C.A.6).
+- **Each piece deploys alone,** as a `coulomb-serve` role.
+
+### C.A.1 Consent: an authority field
+
+```python
+"aggregate": "index" | "serve"      # absent: neither
+```
+
+- **`index`:** services may watch the identity's heads, index its public index entries, and
+  answer queries with pointers to them.
+- **`serve`:** additionally, services may serve copies of its published immutable files (objects,
+  tree nodes, packs) by digest.
+
+Admins set the field like locations. It serves as a signed licence grant, and it's the reason a
+service may hold the data at all. Withdrawing consent takes effect when services next read the
+identity. A head signed under a newer authority makes them read it at once (II.13). Services hold
+consenting identities' public data only: sealed records (C.B), pair-tagged entries and the box
+are never indexed, relayed or cached.
+
+### C.A.2 Trusted sets
+
+A service indexes an identity only if it's in the operator's **trusted set** and has consented.
+The set is the union of configured sources, minus blocks:
+- **explicit:** identities the admin lists;
+- **hops:** `{seeds, k}`, where people followed by the seeds, k hops out, are in. This uses public
+  follows only; follows are private by default (C.B.6), so hops reach only people who publish
+  theirs;
+- **lists:** members of subscribed `trust` lists (C.A.4), whoever publishes them;
+- **later:** web-of-trust scores (from vouches or labels).
+
+Sources are pluggable, so new kinds can be added without changing the others. The operator caps
+the set's size. The service publishes its sources, signed, in `/.well-known/coulomb.json`, and
+answers "is X indexed here?", so what it covers can be inspected.
+
+The web front end's directory ("Everyone", `coulomb_app/directory.py`) is already a small
+aggregator: its trusted set is the content host's own sites. It becomes a query service with an
+explicit source.
+
+### C.A.3 The three services
+
+**1. Head relay (`--roles heads`).** It keeps no content: per member, only the latest verified
+head (a signed checkpoint, about 0.5 KB) and a log of changes over a bounded window.
+- **Watching:** it checks members' heads at an interval of its operator's choosing, at one
+  request per member per check (II.13). It also takes `ping(iid)` hints from members' devices
+  after a publish. A ping costs only a fetch, and pings are rate-limited.
+- **Answering:** `changes(cursor) -> {cursor, heads}` returns every member head that changed
+  since the cursor; `head(iid)` returns one.
+- **Readers register a wake token for changes** (layer 1), so they need not poll at all.
+- **Readers verify every head** against the authority they hold, exactly as if they had fetched
+  it from the author. A relay can withhold or delay but not forge. To limit withholding, readers
+  still check authors directly at a slow rate, for example hourly.
+- **Privacy:** a reader asks for all changes and filters for its follows locally, so the relay
+  never learns whom anyone follows.
+- **Cost:** an author with 1,000 followers polling every 10 minutes gets about 144k requests a
+  day today. With relays, it gets about 144 per relay per day, or about none when idle if its
+  devices ping. Each reader sends one request per interval for all its follows, or none with
+  wake-ups.
+
+**2. Query service (`--roles query`).** It answers across the trusted set with **skeletons**:
+pointers, never content.
+- **What it keeps:** members' verified `time` and `links` entries (II.9). These carry ids and
+  timestamps, no plaintext, and their keys name reply targets, mentions and tags.
+- **Queries:** replies to a post, quotes, reactions, mentions of an identity, a tag, and a
+  timeline of the set or of a list. Results come in pages with a cursor.
+- **An answer** is a list of `{entity, owner, entry, checkpoint digest, proof?}`. The proof, when
+  asked for, is the tree path proving the entry against the owner's signed root, the same check
+  as `verify_range`. Readers fetch the content itself from a cache or from the author.
+- **What it enables:** replies and mentions from people a reader doesn't follow (the old
+  "unknown repliers" gap), tag feeds, and an "Everyone" view across servers.
+- **Full-text search comes later, behind a flag.** It needs a token index derived from post
+  text: the one place a query service processes text. It answers with pointers only, and it must
+  repack when a post is erased (II.9).
+
+**3. Cache (`--roles cache`).** It serves immutable files by hash, for members who gave `serve`
+consent.
+- **Paths:** `/c/<owner>/<path>`, in the same layout as a site, for immutable paths only:
+  objects, tree nodes, packs and commit packs. Mutable files (heads, identity, catalog) never come
+  from a cache.
+- **Readers list caches as extra locations for immutable paths,** tried before the author's own.
+  Every file is checked against its digest, as from any location.
+- **Filling:** it reads files through on demand, or prefetches when a member's head changes.
+  Retention is the operator's choice.
+- **Deletions:** when a new head shows a tombstone, the deleted entity's payload is evicted, as a
+  reader would purge it (§5).
+- **Media is off by default** (`--cache-media`), with size caps. Hash blocklists are enforced
+  (C.A.6).
+- **Files never change once written,** so responses carry long cache headers and a CDN can sit in
+  front. This is the efficient core of the network: an author's storage is read about once per
+  file per cache.
+
+### C.A.4 Lists
+
+One general record type, public, on its author's site like everything else:
+
+```python
+coulomb.list@1     {"name": text, "purpose": "trust" | "curate" | "starter" | "mute" | "block",
+                    ?"about": text}
+coulomb.listitem@1 {"list": EntityId, "subject": IdentityId | EntityId | blob digest, ?"note": text}
+```
+
+- **Items are records of their own,** linked `["listitem", list]`, so a list grows and shrinks
+  with changes proportional to the change. Deleting an item removes it.
+- **Subscribing** is a follow with the selection `links` prefix `("listitem", list)`.
+- **Purposes:**
+  - `trust`: sources for trusted sets (C.A.2);
+  - `curate`: inputs to feeds;
+  - `starter`: people to follow, offered to newcomers;
+  - `mute` and `block`: moderation lists anyone can subscribe to, like Matrix's shared policy
+    lists or Bluesky's moderation lists.
+
+### C.A.5 Labels
+
+```python
+coulomb.label@1 {"subject": IdentityId | EntityId | blob digest, "value": text, ?"neg": bool,
+                 ?"note": text}
+```
+
+- **Any identity is a labeler** by publishing labels on its own site; static hosting is enough. A
+  labeler may also run a label service for speed. Labels are linked `["label", subject]`, so
+  finding the labels for a subject is one range read.
+- **Consumers choose:** clients and services subscribe to labelers, and map each value to an
+  action:
+  - for clients: hide, warn, or blur media;
+  - for services: drop, or refuse a hash.
+  
+  A reversal is a deletion, or a `neg` label.
+- **A label on a blob digest** lets a cache refuse a file without anyone looking at it again.
+- **One labeler's work serves everyone who trusts it.** That's what makes moderation scale
+  without a central authority.
+
+### C.A.6 Moderation at every point
+
+| Point | Enforces | Using |
+|---|---|---|
+| A content host | its own users' uploads: scanning, quotas, terms | the operator |
+| A room's sequencer | the room's policy **before** it accepts a pointer: bans, rate limits, limits on new accounts | the room's moderators (C.O); like Matrix's policy servers, at the one place a room passes through anyway |
+| Head relay, query service | which identities are in; dropping identities | trusted sets, `block` lists, labels |
+| Cache | refusing files by hash; no media by default | hash lists (industry CSAM lists, its own), labels |
+| Client | hide, warn, blur; images from people you don't follow load on a tap | the user's labelers and lists |
+
+- **Reports** go through the inbox: an encrypted message to the labeler or moderator that a room
+  or service names, carrying the subject and the reason.
+- **Transparency:** a service may publish a signed log of what it removed and why.
+- **Avoiding Matrix's failure modes:** content is never replicated onto servers that didn't
+  choose it, so no operator ends up hosting a room's media by participating. A room's sequencer
+  is its single point of policy, so a ban can't be dodged by going through another server.
+
+### C.A.7 Legal posture (not legal advice)
+
+- **Head relays and query services** hold signed metadata and pointers for consenting,
+  trusted identities. That's closest to a search engine: delisting duties apply, and pointers to
+  personal data are still personal data (the EU treats search engines as controllers). Consent
+  and following tombstones cover most of this.
+- **Caches** hold copies under the author's `serve` licence. They need notice and takedown (in
+  the US, a registered DMCA agent), and they have reporting duties for illegal material. That's
+  why media is off by default.
+- **Encrypted content** is never relayed or cached by these services, so they can't be accused
+  of wilfully not looking at what they carry.
+
+### C.A.8 Order of work
+
+1. The consent field: authority validation, an app setting, and the web front end's accounts.
+2. The head relay and readers' use of it (changes, wake registration, slow direct checks). This
+   saves the most requests.
+3. Lists, and trusted sets from explicit, hops and list sources.
+4. The query service and proofs; the app uses it for replies from strangers and for
+   notifications. The directory moves onto it.
+5. The cache, and readers' cache locations.
+6. Labels and the client's actions; caches refusing hashes; reports through the inbox.
+7. Full-text search, behind a flag.
 
 ---
 
