@@ -257,6 +257,14 @@ def serve(roles: dict[str, Service], host: str = "127.0.0.1", port: int = 8080,
 
     limit = max(max_request(roles), web.max_request if web else 0)
 
+    class Server(ThreadingHTTPServer):
+        def handle_error(self, request, client_address):
+            import sys
+
+            if isinstance(sys.exc_info()[1], ConnectionError):
+                return  # (the client went away: a page left mid-request, a long poll given up)
+            super().handle_error(request, client_address)
+
     class S(BaseHTTPRequestHandler):
         def _go(self, method):
             status, headers, out = respond_sites(roles, method, self.path)
@@ -284,7 +292,7 @@ def serve(roles: dict[str, Service], host: str = "127.0.0.1", port: int = 8080,
             pass
 
     if sites:
-        threading.Thread(target=ThreadingHTTPServer(sites, S).serve_forever, daemon=True).start()
+        threading.Thread(target=Server(sites, S).serve_forever, daemon=True).start()
 
     class H(BaseHTTPRequestHandler):
         def _go(self, method):
@@ -318,7 +326,7 @@ def serve(roles: dict[str, Service], host: str = "127.0.0.1", port: int = 8080,
         def log_message(self, *a):
             pass
 
-    srv = ThreadingHTTPServer((host, port), H)
+    srv = Server((host, port), H)
     if tls:
         import ssl
 
