@@ -65,9 +65,30 @@
     if (t) t.scrollTop = t.scrollHeight;
   }
 
+  // On a phone the keyboard covers the bottom of the page (iOS doesn't make the page
+  // smaller for it): a chat fits what's visible, and the site's header steps aside
+  // while the keyboard is up. (Not while zoomed in.)
+  const vv = window.visualViewport;
+  function fit() {
+    const b = document.body, on = !!vv && b.classList.contains("chat-app") && Math.abs(vv.scale - 1) < 0.01;
+    const t = $(".chat-main .thread"), end = t && atEnd(t);
+    b.classList.toggle("fit", on);
+    b.classList.toggle("squeezed", on && touch && vv.height < 480);
+    if (on) {
+      b.style.setProperty("--app-h", vv.height + "px");
+      b.style.setProperty("--app-top", vv.offsetTop + "px");
+    }
+    if (end) toEnd();
+  }
+  if (vv) {
+    vv.addEventListener("resize", fit);
+    vv.addEventListener("scroll", fit);
+  }
+
   // After a page is in: the chat layout (when there's a chat), and where to look.
   function settle(hash) {
     document.body.classList.toggle("chat-app", !!$(".chat-split"));
+    fit();
     const target = hash && hash.length > 1 && document.getElementById(hash.slice(1));
     if (target && target.closest(".thread")) {
       target.scrollIntoView({block: "center"});

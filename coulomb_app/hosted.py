@@ -849,7 +849,7 @@ class Web:
             header = "<header class=site><div class=who><div><h1><a href=/app/>Coulomb</a></h1></div></div></header>"
         meta = f"<meta http-equiv=refresh content={refresh}>" if refresh else ""
         page = (f"<!doctype html><html lang=en><head><meta charset=utf-8>{meta}"
-                f"<meta name=viewport content='width=device-width,initial-scale=1'><title>{_e(title)} · Coulomb"
+                f"<meta name=viewport content='width=device-width,initial-scale=1,interactive-widget=resizes-content'><title>{_e(title)} · Coulomb"
                 f"</title><link rel=stylesheet href=/app/style.css><script src=/app/emoji.js defer></script><script src=/app/app.js defer></script></head><body>{header}<main{' class=wide' if wide else ''}>{flash}{body}</main>"
                 f"</body></html>")
         return 200, dict(HTML_HEADERS), page.encode()
@@ -892,6 +892,8 @@ LIVE_CSS = (  # (app.js's: a toast for what happened, "New posts", a message on 
     ".msg.flash-in{animation:flash-in 1.6s}@keyframes flash-in{from{box-shadow:0 0 0 3px var(--accent)}"
     "to{box-shadow:0 0 0 0 transparent}}"
     "body.chat-app{height:100vh;height:100dvh;display:flex;flex-direction:column;overflow:hidden}"
+    "body.chat-app.fit{position:fixed;left:0;right:0;top:var(--app-top);height:var(--app-h)}"
+    "body.chat-app.squeezed>header.site{display:none}"
     "body.chat-app>main{flex:1;min-height:0;display:flex;flex-direction:column;width:100%;box-sizing:border-box}"
     "body.chat-app>header.site{width:100%;box-sizing:border-box;flex:0 0 auto}"
     "body.chat-app .chat-split{flex:1;min-height:0;grid-template-rows:minmax(0,1fr);padding-bottom:.6rem}"
