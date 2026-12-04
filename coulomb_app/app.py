@@ -1002,13 +1002,34 @@ class CoulombApp(toga.App):
         if c["mine"]:
             acts.add(spacer(), button("Edit", lambda w: self._edit_post(acts, c), "quiet"),
                      button("Delete", lambda w: self._delete_confirm(acts, c), "quiet"))
-        elif c.get("reportable"):
-            acts.add(spacer(), button("Report", lambda w: self._report(acts, c), "quiet"))
+        else:
+            if c.get("reportable") or c.get("labelable"):
+                acts.add(spacer())
+            if c.get("reportable"):
+                acts.add(button("Report", lambda w: self._report(acts, c), "quiet"))
+            if c.get("labelable"):
+                acts.add(button("Label", lambda w: asyncio.ensure_future(self._label_post(acts, c)), "quiet"))
         mine = set(c.get("my_reactions") or [])
         reacts = [button(f"{k} {v}" + (" ✓" if k in mine else ""),
                          lambda w, k=k: asyncio.ensure_future(self._post_react(c["id"], k, k not in mine)), "quiet")
                   for k, v in (n.get("react") or {}).items()]
         return col(row(*reacts), acts) if reacts else acts
+
+    async def _label_post(self, box, c: dict):
+        """Swap the card's actions for my labels on it: withdraw one, add one."""
+        mine = await self.run("Loading", "my_labels", self.pid, c["id"])
+        value = toga.TextInput(placeholder="Label (spam, !warn, …)", style=Pack(flex=1))
+
+        async def apply(v, on):
+            if v and await self.run("Labeling", "label", self.pid, c["id"], v, on) is not FAILED:
+                self.set_status("Labeled." if on else "Withdrawn.", "ok")
+                self.publish_soon()
+                await self.refresh_page()
+        box.clear()
+        for v in [] if mine is FAILED else mine:
+            box.add(button(f"{v} ✕", lambda w, v=v: asyncio.ensure_future(apply(v, False)), "quiet"))
+        box.add(value, button("Label", lambda w: asyncio.ensure_future(apply(value.value.strip(), True)), "primary"),
+                button("Cancel", lambda w: asyncio.ensure_future(self.refresh_page()), "quiet"))
 
     def _report(self, box, c: dict):
         """Swap the card's actions for a report form (sent to my labelers)."""
@@ -1316,6 +1337,14 @@ class CoulombApp(toga.App):
         lbs = await self.run("Loading", "labelers", self.pid)
         if lbs is FAILED:
             return
+        prefs = await self.run("Loading", "preferences", self.pid)
+        if prefs is not FAILED:
+            sw = theme.switch("Label posts myself", value=prefs.get("labeling", False))
+
+            async def labeling(w):
+                await self.run("Saving", "set_labeling", self.pid, w.value)
+            sw.on_change = labeling
+            self.following_box.add(sw)
         for lb in lbs:
             async def remove(w, ident=lb["identity"]):
                 if await self.run("Saving", "set_labeler", self.pid, ident, None, None, False) is not FAILED:

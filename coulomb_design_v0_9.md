@@ -2183,12 +2183,11 @@ service's own key. On top of that:
 
 ---
 
-## C.A — Aggregation: head relays, queries, caches, lists and labels (core implemented)
+## C.A — Aggregation: head relays, queries, caches, lists and labels (implemented)
 
 **Status:** core implemented (2026-12): `coulomb/aggregate.py`, the `heads`, `query` and `cache`
 roles of `coulomb-serve`, readers' use in `microblog.App` (`aggregator`, `more_replies`), tests in
-`tests/test_aggregate.py`. Not yet: the web directory on the query service, full-text search
-(C.A.8). This is
+`tests/test_aggregate.py` and `tests/test_search.py`. Everything in C.A.8 is done. This is
 layer 4 of C.L. It borrows
 Bluesky's split between a relay, feed skeletons, an AppView that serves reads, lists and labelers.
 It also takes the lessons Matrix operators report from automatic replication and moderation added
@@ -2371,8 +2370,15 @@ up and verified, never imported: a reader's published pages show only what they 
 (`CacheFetcher`); 6: labelers in the apps (`App.set_labeler`; hide, warn, blur), services dropping
 identities and refusing hashes a labeler marks with a drop value (`--labeler`, `--drop-label`,
 default `!takedown`), and reports (`coulomb.report@1`, sent with `dm.send` to the reader's
-labelers). The web directory still reads this server's own sites directly. Moving it onto the
-query service waits on lookups reusing held identities, which keeps an "Everyone" page cheap.
+labelers; labelers label from the apps, and withdrawing a label deletes it). The web front end's
+"Everyone" and pages of people not followed come from the server's query service when it runs
+one (`--trust-local` covers its own sites; only those who consented appear, and nothing is copied
+whole). Lookups share a `LookupCache` in memory, with identities for an hour, heads briefly, and
+nodes and records bounded. A stranger's second post costs its own object, and nothing of theirs
+joins the reader's files. 7: `--search` (`coulomb/search.py`). It keeps a token index only (FTS5,
+contentless), within `--search-days`, `--search-max-posts` and `--search-max-mb`, and fetches at
+most `--search-fetch` records per check round. It answers at most `--search-qps` searches a second,
+with pointers like every answer. Edits re-index, and deletions and withdrawn consent remove.
 
 1. The consent field: authority validation, an app setting, and the web front end's accounts.
 2. The head relay and readers' use of it (changes, wake registration, slow direct checks). This

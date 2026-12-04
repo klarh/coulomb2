@@ -489,3 +489,29 @@ def test_query_answers_carry_proofs(three, net):
     assert not ag.verify_pointer({**item, "entry": other.entry}, carol.authority)
     assert not ag.verify_pointer({**item, "proof": {**item["proof"], "nodes": item["proof"]["nodes"][:-1]}},
                                  carol.authority)
+
+
+def test_lookups_share_identities_heads_and_nodes(three):
+    """A second post by the same stranger costs its own object, not their
+    identity and head again."""
+    from microblog.app import App
+
+    world, _alice, _bob, carol, _hello = three
+    first = carol.create({"type": POST, "text": "one"})
+    second = carol.create({"type": POST, "text": "two"})
+    world.build_publish(carol, "carol")
+    dave = world.identity("dave")
+    app = App(dave, world.fetcher)
+    world.fetcher.log.clear()
+    assert app.stranger_card(first, [world.url("carol")])["text"] == "one"
+    assert any(u.endswith("identity.cbor") for u in world.fetcher.log)
+    world.fetcher.log.clear()
+    assert app.stranger_card(second)["text"] == "two"
+    log = world.fetcher.log
+    assert not any(u.endswith(("identity.cbor", "head.cbor")) for u in log)
+    assert sum("/o/" in u for u in log) == 1 and len(log) <= 3  # (the record; a node or two at most)
+    world.fetcher.log.clear()
+    app.stranger_card(second)
+    assert world.fetcher.log == []  # (all held: nodes and the record are content-addressed)
+    # nothing of theirs joins dave's files
+    assert not any(identity_text(carol.iid)[3:] in p for p in dave.store.files.list(""))

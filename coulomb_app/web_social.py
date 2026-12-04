@@ -9,6 +9,7 @@ import urllib.parse
 from typing import TYPE_CHECKING
 
 from coulomb.ids import parse_object
+from coulomb.sync import subscriptions
 from microblog import render
 from microblog.schema import REACTION_MAX
 from microblog.text import esc
@@ -32,12 +33,22 @@ class Social(Part):
 
     def __init__(self, web):
         super().__init__(web)
-        self.directory = Directory(web.base / "_directory", web.host, web.fetcher)
+        # with this server's own query service, Everyone and people not followed come from it
+        # (across servers, for those who consented); else a directory reads every site here
+        agg = getattr(web, "aggregator", None)
+        self.engine = next((s.agg for s in web.roles.values() if s.kind == "query"), None) \
+            if agg and agg.get("query") else None
+        self.directory = None if self.engine else Directory(web.base / "_directory", web.host, web.fetcher)
 
     def stop(self):
-        self.directory.close()
+        if self.directory:
+            self.directory.close()
 
     def background(self, wait: bool = False):
+        if self.engine:
+            if wait:
+                self.engine.check_all()
+            return
         if wait:
             self.directory.sync()
         else:
@@ -56,12 +67,14 @@ class Social(Part):
             return page(sess, "React", acct.run(self._emoji, acct, sess, arg, query))
         if parts[0] == "quote" and arg:
             return page(sess, "Quote", acct.run(self._quote, acct, sess, arg))
+        if parts[0] == "label" and arg:
+            return page(sess, "Label", acct.run(self._label_form, acct, sess, arg, query))
         if parts[0] == "report" and arg:
             return page(sess, "Report", acct.run(self._report_form, acct, sess, arg, query))
         if parts[0] == "media" and arg:
             return acct.run(self._media, acct, arg)
         if route == "everyone":
-            return page(sess, "Everyone", acct.run(self._everyone, acct, sess))
+            return page(sess, "Everyone", acct.run(self._everyone, acct, sess, query))
         if parts[0] == "people" and arg:
             return page(sess, "People", acct.run(self._person, acct, sess, arg, query))
         return None
@@ -74,13 +87,18 @@ class Social(Part):
             "repost": (lambda: p().repost(form["id"], True), None),
             "unrepost": (lambda: p().repost(form["id"], False), None),
             "delete": (lambda: p().delete(form["id"]), "Deleted."),
+            "label": (lambda: p().label(form["subject"], form.get("value", ""), form.get("on") != "0",
+                                        form.get("note") or None), None),
             "report": (lambda: p().report(form["subject"], form.get("reason", ""), form.get("note") or None),
                        "Reported."),
         }
 
     def acted(self, route, form, acct):
-        if acct.identity:
-            self.directory.sync_soon(_iid(acct.identity))  # (so Everyone shows it soon)
+        if acct.identity:  # (so Everyone shows it soon)
+            if self.engine:
+                self.engine.hint(_iid(acct.identity))
+            else:
+                self.directory.sync_soon(_iid(acct.identity))
 
     # --- actions (on the account's thread) ----------------------------------------------------
 
@@ -195,7 +213,7 @@ class Social(Part):
         v = acct.p.view(["post", eid])
         app = acct.p.app
         if (v["focus"] or {}).get("state") != "ok":  # (someone not followed: the directory may hold it)
-            other = self.directory.thread(eid, *self._viewer(acct))
+            other = self.directory.thread(eid, *self._viewer(acct)) if self.directory else {"focus": None}
             if (other["focus"] or {}).get("state") == "ok":
                 v = other
                 v["more"] = app.more_replies(parse_object(eid), _tree_ids(v["tree"]), app.muted())
@@ -218,11 +236,35 @@ class Social(Part):
                    + "".join(render.card_html(c, links) for c in v.get("more") or []) + "</section>"
                    if v.get("more") else ""))
 
+    def _label_form(self, acct: Account, sess: Session, subject: str, query: dict) -> str:
+        """My labels on a post (c1o…) or an account (c1i…): add one, withdraw one."""
+        from coulomb.aggregate import DEFAULT_ACTIONS
+
+        back = _back(query)
+        here = f"/app/label/{urllib.parse.quote(subject)}?back={urllib.parse.quote(back)}"
+        if subject.startswith("c1i"):
+            app = acct.p.app
+            shown = f"<p><a href='/app/people/{urllib.parse.quote(subject)}'>{_e(app.stranger_name(_iid(subject)))}</a></p>"
+        else:
+            focus = self._focus(acct, subject)
+            shown = f"<div class=quote>{self._card(focus, sess, back, nested=True, acct=acct)}</div>" \
+                if focus else ""
+        mine = "".join(f"<li>{_e(x)} "
+                       + button(sess, "label", "Withdraw", here, subject=subject, value=x, on="0") + "</li>"
+                       for x in acct.p.my_labels(subject))
+        values = "".join(f"<option value='{_e(x)}'>" for x in DEFAULT_ACTIONS)
+        return (shown + (f"<ul class=labels>{mine}</ul>" if mine else "")
+                + f"<form method=post action=/app/label>{csrf(sess)}"
+                f"<input type=hidden name=subject value='{_e(subject)}'><input type=hidden name=back value='{_e(here)}'>"
+                f"<label>Label <input name=value list=label-values maxlength=64 required></label>"
+                f"<datalist id=label-values>{values}</datalist>"
+                "<label>Note <input name=note maxlength=500></label><button>Label</button></form>")
+
     def _report_form(self, acct: Account, sess: Session, eid: str, query: dict) -> str:
         from coulomb.aggregate import REASONS
 
-        v = acct.p.view(["post", eid])
-        card = self._card(v["focus"], sess, "/app/", nested=True, acct=acct) if v["focus"] else ""
+        focus = self._focus(acct, eid)
+        card = self._card(focus, sess, "/app/", nested=True, acct=acct) if focus else ""
         opts = "".join(f"<option>{r}</option>" for r in REASONS)
         return (f"<div class=quote>{card}</div><form method=post action=/app/report>{csrf(sess)}"
                 f"<input type=hidden name=subject value='{_e(eid)}'>"
@@ -231,32 +273,72 @@ class Social(Part):
                 "<label>Note <input name=note maxlength=1000></label><button>Report</button></form>")
 
     def _quote(self, acct: Account, sess: Session, eid: str) -> str:
-        v = acct.p.view(["post", eid])
-        if (v["focus"] or {}).get("state") != "ok":
-            v = self.directory.thread(eid, *self._viewer(acct))
+        focus = self._focus(acct, eid)
         return (self._compose(sess, "/app/", quote=eid, placeholder="Add a comment")
-                + f"<div class=quote>{self._card(v['focus'], sess, '/app/', nested=True, acct=acct)}</div>")
+                + (f"<div class=quote>{self._card(focus, sess, '/app/', nested=True, acct=acct)}</div>"
+                   if focus else ""))
+
+    def _focus(self, acct: Account, eid: str) -> dict | None:
+        """A post's card: the account's own, the directory's, or looked up through the aggregator."""
+        focus = acct.p.view(["post", eid])["focus"]
+        if (focus or {}).get("state") == "ok":
+            return focus
+        if self.directory:
+            other = self.directory.thread(eid, *self._viewer(acct))["focus"]
+            if (other or {}).get("state") == "ok":
+                return other
+        elif acct.p.app.aggregator:
+            return acct.p.app.stranger_card(parse_object(eid)) or focus
+        return focus
 
     def _media(self, acct: Account, oid: str):
         from microblog.media import sniff
 
         data = acct.p.blob(oid, fetch=True)  # (someone else's: fetched from their site the first time)
-        raw = base64.b64decode(data) if data is not None else self.directory.blob(oid)
+        raw = base64.b64decode(data) if data is not None else self.directory.blob(oid) if self.directory else None
         if raw is None:
             return 404, {"Content-Type": "text/plain"}, b"not here"
         return 200, {"Content-Type": sniff(raw) or "application/octet-stream",
                      "Cache-Control": "private, max-age=31536000, immutable",
                      "X-Content-Type-Options": "nosniff"}, raw
 
-    def _everyone(self, acct: Account, sess: Session) -> str:
-        cards = "".join(self._card(c, sess, "/app/everyone", acct=acct)
-                        for c in self.directory.everyone(*self._viewer(acct)))
-        return cards or "<p class=muted>Nothing here yet.</p>"
+    def _everyone(self, acct: Account, sess: Session, query: dict | None = None) -> str:
+        older = None
+        query = query or {}
+        app = acct.p.app
+        box = ""
+        if (app.aggregator or {}).get("search"):
+            q = query.get("q", "")[:200]
+            box = (f"<form method=get action=/app/everyone class=search><input type=search name=q value='{_e(q)}' "
+                   "maxlength=200 placeholder='Search'><button>Search</button></form>")
+            if q.strip():
+                try:
+                    created, rid = (int(x) for x in query.get("before", "").split("-"))
+                    before = [created, rid]
+                except ValueError:
+                    before = None
+                got, older = app.search(q, PAGE, before)
+                cards = "".join(self._card(c, sess, "/app/everyone", acct=acct) for c in got)
+                pager = (f"<nav class=pager><span></span><span><a href='/app/everyone?q={urllib.parse.quote(q)}"
+                         f"&before={older[0]}-{older[1]}'>older →</a></span></nav>" if older else "")
+                return box + ((cards + pager) or "<p class=muted>Nothing found.</p>")
+        if self.directory:
+            got = self.directory.everyone(*self._viewer(acct))
+        else:
+            try:
+                before = bytes.fromhex(query.get("before", "")) or None
+            except ValueError:
+                before = None
+            got, older = app.everyone(PAGE, before)
+        cards = "".join(self._card(c, sess, "/app/everyone", acct=acct) for c in got)
+        pager = (f"<nav class=pager><span></span><span><a href='/app/everyone?before={older.hex()}'>older →</a>"
+                 "</span></nav>" if older else "")
+        return box + ((cards + pager) or "<p class=muted>Nothing here yet.</p>")
 
     def _reader(self, acct: Account, iid: bytes):
         """`read(fn)`: fn(app) on whichever reader holds them: the directory
         (everyone here) or the account's own (someone followed elsewhere)."""
-        if self.directory.holds(iid):
+        if self.directory and self.directory.holds(iid):
             return self.directory.run
         return lambda fn: fn(acct.p.app)
 
@@ -287,6 +369,12 @@ class Social(Part):
             items = "".join(f"<li><a href='{base}/tags/{urllib.parse.quote(t, safe='')}'>#{_e(t)}</a> ({n})</li>"
                             for t, n in tags.items())
             body = f"<ul class=tags>{items}</ul>" if items else "<p class=muted>No tags.</p>"
+        elif self.engine and not tag and iid != me and iid not in subscriptions(acct.p.app.store):
+            app = acct.p.app  # (not followed: their posts through the query service)
+            cards, older = app.posts_of(iid, PAGE, before)
+            prof = {**app.profile_of(iid), "name": app.stranger_name(iid)}
+            body = "".join(self._card(c, sess, here, acct=acct) for c in cards) or \
+                "<p class=muted>No posts here.</p>"
         else:
             def go(app):
                 eids, nxt = app.page_by(iid, PAGE, before, tag or None)
@@ -310,6 +398,8 @@ class Social(Part):
             acts = ""
         if iid != me and self.web.has("chat"):
             acts += f" <a href='/app/messages/{urllib.parse.quote(ident)}'>Message</a>"
+        if iid != me and acct.p.app.settings()["labeling"]:
+            acts += f" <a href='/app/label/{urllib.parse.quote(ident)}?back={urllib.parse.quote(base)}'>Label</a>"
         tabs = "".join(f"<a href='{h}'{' class=on' if on else ''}>{label}</a>"
                        for label, h, on in (("Posts", base, view == ""), ("Tags", base + "/tags", view == "tags")))
         head = (f"<section class=profile><div class=who>{_avatar(prof, ident, 56)}<div><h2>{_e(prof['name'])}</h2>"
@@ -328,6 +418,14 @@ class Links(render.Links):
 
     def _here(self, c: dict) -> str:
         return f"{self.back}#p-{c['id']}"
+
+    def _can(self) -> dict:
+        """What the viewer can do with others' cards (the directory's cards don't say)."""
+        if not hasattr(self, "_can_cache"):
+            app = self.acct.p.app if self.acct else None
+            self._can_cache = {"report": bool(app and app.labelers()),
+                               "label": bool(app and app.settings()["labeling"])}
+        return self._can_cache
 
     def post(self, cid):
         return "/app/post/" + urllib.parse.quote(cid)
@@ -386,8 +484,13 @@ class Links(render.Links):
         acts.append(f"<a href='/app/quote/{urllib.parse.quote(cid)}'>Quote</a>")
         if c.get("mine"):
             acts.append(button(sess, "delete", "Delete", self.back, id=cid))
-        elif c.get("reportable"):
-            acts.append(f"<a href='/app/report/{urllib.parse.quote(cid)}?back={urllib.parse.quote(here)}'>Report</a>")
+        else:
+            q = f"{urllib.parse.quote(cid)}?back={urllib.parse.quote(here)}"
+            can = self._can()
+            if c.get("reportable") or can["report"]:
+                acts.append(f"<a href='/app/report/{q}'>Report</a>")
+            if c.get("labelable") or can["label"]:
+                acts.append(f"<a href='/app/label/{q}'>Label</a>")
         return f"<div class=acts>{''.join(acts)}</div>"
 
 

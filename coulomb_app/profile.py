@@ -71,7 +71,8 @@ def aggregator_info(info: dict) -> dict:
     if not isinstance(roles, dict) or not isinstance(info.get("key"), str):
         raise ValueError("not a Coulomb server")  # noqa: TRY004 -- (shown to people: a bad answer, not a bug)
     out = {"url": info.get("url"), "key": info["key"], "heads": roles.get("heads"), "query": roles.get("query"),
-           "cache": (info.get("cache") or "").split("c/{identity}")[0] or None}
+           "cache": (info.get("cache") or "").split("c/{identity}")[0] or None,
+           "search": bool(roles.get("query") and (info.get("aggregate") or {}).get("search"))}
     if not (out["heads"] or out["query"] or out["cache"]):
         raise ValueError("that server doesn't aggregate")
     return out
@@ -233,7 +234,8 @@ class Profile:
         key = unb32(a["key"])
         return {"heads": {"url": a["heads"], "key": key} if a.get("heads") else None,
                 "query": {"url": a["query"], "key": key} if a.get("query") else None,
-                "cache": a.get("cache"), "net": self.client.service_net or HttpNet(timeout=20)}
+                "cache": a.get("cache"), "search": bool(a.get("search")),
+                "net": self.client.service_net or HttpNet(timeout=20)}
 
     def aggregator(self) -> dict | None:
         """The aggregator this device reads through: {"url", "heads", "query",
@@ -1318,9 +1320,22 @@ class Profile:
         """Report a post (c1o…) or an account (c1i…) to my labelers, encrypted. Returns how many got it."""
         return len(self.app.report(_subject(subject), reason, note))
 
-    def label(self, subject: str, value: str, neg: bool = False, note: str | None = None) -> str:
-        """Publish a label on a post or an account (for whoever applies mine)."""
-        return object_text(self.app.label(_subject(subject), value.strip(), bool(neg), note))
+    def label(self, subject: str, value: str, on: bool = True, note: str | None = None) -> list[str]:
+        """Label a post or an account (for whoever applies my labels), or
+        withdraw it; returns my labels on it."""
+        value = value.strip()
+        if not 0 < len(value) <= 64:
+            raise ValueError("a label is a word or two")
+        self.app.label(_subject(subject), value, bool(on), note)
+        return self.my_labels(subject)
+
+    def my_labels(self, subject: str) -> list[str]:
+        return self.app.my_labels(_subject(subject))
+
+    def set_labeling(self, on: bool):
+        """Offer a Label action on others' posts and accounts."""
+        self.app.set_labeling(bool(on))
+        return self.preferences()
 
     def reports(self) -> list[dict]:
         """Reports sent to me: [{"from", "name", "at", "subject", "reason", "note"}], newest first."""

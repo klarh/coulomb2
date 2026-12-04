@@ -314,7 +314,7 @@ class Web:
             return base + "/tags"
         if rest.startswith("tag/"):
             slug = rest[len("tag/"):].split("/")[0].removesuffix(".html")
-            tags = social.directory.run(lambda app: app.tags_of(site["iid"]))
+            tags = social.directory.run(lambda app: app.tags_of(site["iid"])) if social.directory else {}
             t = next((t for t in tags if tag_slug(t) == slug), None)
             return base + "/tags" + ("/" + urllib.parse.quote(t, safe="") if t is not None else "")
         return base
@@ -470,6 +470,7 @@ class Web:
             "aggregate": (lambda: p().set_aggregate(form.get("level") or None), "Saved."),
             "labeler": (lambda: p().set_labeler(form["identity"], self._followable(form["location"])), "Added."),
             "unlabeler": (lambda: p().set_labeler(form["identity"], on=False), "Removed."),
+            "labeling": (lambda: p().set_labeling(form.get("on") == "1"), "Saved."),
         }
         whose = {route: None for route in own}
         actions = dict(own)
@@ -771,12 +772,17 @@ class Web:
             f"{': ' + _e(r['note']) if r['note'] else ''}</span></td><td>"
             + (f"<a href='/app/post/{urllib.parse.quote(r['subject'])}'>The post</a>" if r["subject"].startswith("c1o")
                else f"<a href='/app/people/{urllib.parse.quote(r['subject'])}'>The account</a>")
+            + f" <a href='/app/label/{urllib.parse.quote(r['subject'])}?back=/app/people'>Label</a>"
             + "</td></tr>" for r in p.reports())
+        labeling = p.app.settings()["labeling"]
         return ("<h2>Labelers</h2>" + (f"<table>{rows}</table>" if rows else "")
                 + f"<form method=post action=/app/labeler>{csrf(sess)}<input type=hidden name=back value=/app/people>"
                 "<label>Identity <input name=identity required></label>"
                 "<label>Site address <input name=location required placeholder=https://…></label>"
                 "<button>Add</button></form>"
+                + f"<form method=post action=/app/labeling>{csrf(sess)}<input type=hidden name=back value=/app/people>"
+                + f"<input type=hidden name=on value={'0' if labeling else '1'}>"
+                + f"<button>{'Stop labeling' if labeling else 'Label posts myself'}</button></form>"
                 + (f"<h2>Reports to you</h2><table>{reports}</table>" if reports else ""))
 
     def local_names(self) -> dict[str, str]:
@@ -969,6 +975,7 @@ LIVE_CSS = (  # (app.js's: a toast for what happened, "New posts", a message on 
     "background:var(--fg);color:var(--bg);padding:.5rem .9rem;border-radius:.5rem;font-size:.9rem;z-index:10;"
     "max-width:90vw;transition:opacity .2s,transform .2s}.toast.on{opacity:1;transform:translate(-50%,0)}"
     ".toast.err{background:var(--err);color:#fff}"
+    "form.search{display:flex;gap:.5rem;margin:1rem 0}form.search input{flex:1}"
     ".new-posts{position:fixed;top:.8rem;left:50%;transform:translateX(-50%);z-index:10;border-radius:1rem;"
     "box-shadow:0 2px 10px rgba(0,0,0,.25)}"
     "form.busy button{opacity:.6;pointer-events:none}.msg.pending{opacity:.6}"

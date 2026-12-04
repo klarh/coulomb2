@@ -149,10 +149,11 @@ class NodeFetcher:
     digest-checked; they are kept as evidence for `source` (and so published
     with our full view), or only in memory when source is None (lookups)."""
 
-    def __init__(self, store: Store, base: str, fetcher: Fetcher, source: bytes | None):
+    def __init__(self, store: Store, base: str, fetcher: Fetcher, source: bytes | None, cache=None):
         self.store, self.base, self.fetcher, self.source = store, base, fetcher, source
         self.remote = 0
-        self._mem: dict[bytes, bytes] = {}
+        self.cache = cache  # (a LookupCache: lookups' nodes, shared and bounded)
+        self._mem: dict[bytes, bytes] = cache.nodes if cache is not None else {}
 
     def __call__(self, d: bytes) -> bytes:
         if self.source is not None:
@@ -169,6 +170,8 @@ class NodeFetcher:
         if self.source is not None:
             # our own nodes read back from our location: kept, not re-published
             self.store.put_node(data, self.source, fetched=self.source == self.store.owner)
+        elif self.cache is not None:
+            self.cache.keep_node(d, data)
         else:
             self._mem[d] = data
         return data
@@ -782,18 +785,68 @@ class Lookup:
     reason: str = ""
 
 
-def lookup(store: Store, eid: bytes, fetcher: Fetcher, locations: list[str] | None = None) -> Lookup:
+class LookupCache:
+    """What point lookups of people not followed can share, in memory only
+    (their files never join ours, so never our published ones): verified
+    authorities for IDENTITY_EVERY_MS, heads for `fresh_ms`, and up to
+    `max_nodes` tree nodes (content-addressed: never stale)."""
+
+    def __init__(self, fresh_ms: int = 60_000, max_nodes: int = 20_000):
+        self.fresh_ms, self.max_nodes = fresh_ms, max_nodes
+        self.auths: dict[bytes, tuple[VerifiedAuthority, str, int]] = {}
+        self.heads: dict[bytes, tuple[dict, bytes, int]] = {}
+        self.nodes: dict[bytes, bytes] = {}
+        self.records: dict[bytes, bytes] = {}  # (by object id: content-addressed too)
+        self.names: dict[bytes, tuple[str | None, float]] = {}  # (an app's: profile names, briefly)
+
+    def keep_node(self, d: bytes, data: bytes):
+        self._keep(self.nodes, d, data)
+
+    def _keep(self, where: dict, k: bytes, v: bytes):
+        if len(where) >= self.max_nodes:
+            for old in list(where)[: self.max_nodes // 4]:  # (oldest first: dicts keep insertion order)
+                del where[old]
+        where[k] = v
+
+
+def lookup(store: Store, eid: bytes, fetcher: Fetcher, locations: list[str] | None = None,
+           cache: LookupCache | None = None) -> Lookup:
     """Verified point lookup of one entity in its owner's current `mine` view,
     without importing it (e.g. to render an unresolved reply parent). Never
-    infers deletion from a missing file: only the signed archive says so."""
+    infers deletion from a missing file: only the signed archive says so.
+    `cache`: shared by lookups, so a second post by the same author costs
+    its object alone (and its tree path's nodes not held)."""
     owner = split_oid(eid)[0]
+    now = now_ms()
     try:
-        auth, base = fetch_identity(store, owner, locations or [], fetcher, keep_file=False)
-        cp, cpd = fetch_checkpoint(store, auth, base, fetcher)
+        held = cache.auths.get(owner) if cache else None
+        if held is not None and 0 <= now - held[2] < IDENTITY_EVERY_MS:
+            auth, base = held[0], held[1]
+        else:
+            auth, base = fetch_identity(store, owner, locations or [], fetcher, keep_file=False)
+            if cache is not None:
+                cache.auths[owner] = (auth, base, now)
+        head = cache.heads.get(owner) if cache else None
+        if head is not None and 0 <= now - head[2] < cache.fresh_ms:
+            cp, cpd = head[0], head[1]
+        elif cache is not None:  # (checked against the last head we saw: no rollback; nothing written)
+            data = fetcher.get(base + layout.view_head("mine"), mutable=True)
+            if data is None:
+                raise SyncError(f"{base}: no checkpoint")
+            try:
+                cp, cpd = verify_checkpoint(data, auth, "mine", (head[0]["seq"], head[1]) if head else None)
+            except SiblingCheckpoint:
+                cp, cpd = head[0], head[1]
+            cache.heads[owner] = (cp, cpd, now)
+        else:
+            cp, cpd = fetch_checkpoint(store, auth, base, fetcher)
     except (SyncError, ValueError, FetchError) as e:
+        if cache is not None:
+            cache.auths.pop(owner, None)  # (it may have moved: read it again next time)
         return Lookup(NOT_COVERED, reason=str(e))
-    store.save_checkpoint(cp, cpd)
-    nf = NodeFetcher(store, base, fetcher, None)
+    if cache is None:
+        store.save_checkpoint(cp, cpd)
+    nf = NodeFetcher(store, base, fetcher, None, cache)
     try:
         entry = tree.get(cp["roots"]["archive"], entity_key(eid), nf)
     except tree.TreeError as e:
@@ -806,10 +859,14 @@ def lookup(store: Store, eid: bytes, fetcher: Fetcher, locations: list[str] | No
         return Lookup(UNAVAILABLE, checkpoint_seq=cp["seq"], reason=str(e))
     if entry["s"] == "del":
         return Lookup(DELETED, entry, checkpoint_seq=cp["seq"])
-    try:
-        data = fetch_object(fetcher, base, entry["v"], "record", RECORD_MAX)
-    except (SyncError, FetchError) as e:
-        return Lookup(UNAVAILABLE, entry, checkpoint_seq=cp["seq"], reason=str(e))
+    data = cache.records.get(entry["v"]) if cache is not None else None
+    if data is None:
+        try:
+            data = fetch_object(fetcher, base, entry["v"], "record", RECORD_MAX)
+        except (SyncError, FetchError) as e:
+            return Lookup(UNAVAILABLE, entry, checkpoint_seq=cp["seq"], reason=str(e))
+        if data is not None and cache is not None:
+            cache._keep(cache.records, entry["v"], data)
     if data is None:
         return Lookup(UNAVAILABLE, entry, checkpoint_seq=cp["seq"], reason="payload not served")
     return Lookup(LIVE, entry, decode(data, RECORD_MAX), cp["seq"])

@@ -49,7 +49,7 @@ PROFILE_METHODS = {"whoami", "check_grant", "grant", "install_admin", "add_devic
                    "status", "destinations", "add_destination", "update_destination", "remove_destination",
                    "locations", "add_location", "remove_location", "set_primary_location",
                    "view", "blob", "like", "repost", "delete", "about", "set_profile", "devices", "revoke_device",
-                   "replace_controller", "unfollow", "preferences", "set_public_follows", "set_aggregate", "aggregator", "set_aggregator", "labelers", "set_labeler", "report", "label", "reports", "mute", "bookmark",
+                   "replace_controller", "unfollow", "preferences", "set_public_follows", "set_aggregate", "aggregator", "set_aggregator", "labelers", "set_labeler", "report", "label", "reports", "my_labels", "set_labeling", "mute", "bookmark",
                    "conversations", "conversation", "send_message", "set_message_backup",
                    "save_draft", "drafts", "delete_draft", "set_witnesses", "services", "set_services",
                    "set_delivery", "delivery", "box_backup", "set_box_backup", "restore_box",

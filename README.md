@@ -383,7 +383,18 @@ behind a warning, or blurs its media, by the reader's own mapping over `DEFAULT_
 (`App.report`) go encrypted to the reader's labelers. Services take `--labeler ID=URL` and
 `--drop-label VALUE`: identities labeled with that value leave the set, and labeled hashes are
 refused. `--block-list` drops a list's people. Query answers carry proofs on request
-(`aggregate.verify_pointer`). Design: C.A.
+(`aggregate.verify_pointer`). People who turn on "Label posts myself" get a Label action on
+posts and accounts.
+
+With `--trust-local` (included in `--dev`), a server's own sites join its set, and the web
+front end's Everyone and stranger pages come from its query service.
+
+`--search` adds full-text search to the query service, with costs the operator bounds:
+
+    --search-days 30 --search-max-posts 1000000 --search-max-mb 512 --search-fetch 500 --search-qps 20
+
+It keeps a token index only, never post text. The oldest posts leave first, and edits and
+deletions are followed. Design: C.A.
 
 ## Status
 

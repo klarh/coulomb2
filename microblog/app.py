@@ -73,6 +73,9 @@ class App:
         self.aggregator: dict | None = None
         self._more_cache: dict[bytes, tuple[float, list]] = {}
         self._stranger_locs: dict[bytes, list[str]] = {}  # (where the query service said they live)
+        from coulomb.sync import LookupCache
+
+        self.lookups = LookupCache()  # (people not followed: in memory, never among my files)
         self.engine = make_engine(self.store, self.me)
         self.projections: list = []  # (chat: see `add`)
         locs = repo.authority.locations
@@ -213,7 +216,11 @@ class App:
         """Identity-wide settings, in the box (every device sees them)."""
         items = self._box(SETTINGS)
         got = items[-1][1] if items else {}
-        return {"public_follows": bool(got.get("public_follows"))}
+        return {"public_follows": bool(got.get("public_follows")), "labeling": bool(got.get("labeling"))}
+
+    def set_labeling(self, on: bool):
+        """Offer a Label action on others' posts and accounts (I'm a labeler)."""
+        self._set_setting(labeling=bool(on))
 
     def _set_setting(self, **kw):
         items = self._box(SETTINGS)
@@ -364,11 +371,26 @@ class App:
                     sync_source(self.store, who, self._fetcher())
         return [self.repo.dm.send(who, rec) for who in to]
 
-    def label(self, subject: bytes, value: str, neg: bool = False, note: str | None = None) -> bytes:
-        """Publish a label (I'm a labeler for whoever applies my labels)."""
-        from coulomb.aggregate import label
+    def label(self, subject: bytes, value: str, on: bool = True, note: str | None = None) -> bytes | None:
+        """Publish a label (I'm a labeler for whoever applies my labels);
+        on=False withdraws it (a deletion: readers drop it at their next sync)."""
+        from coulomb.aggregate import LABEL, label
 
-        return self.repo.create(label(subject, value, neg, note))
+        mine = [e for e in self._mine("links", links_prefix("label", subject), LABEL)
+                if (e.record or {}).get("subject") == subject and (e.record or {}).get("value") == value]
+        if not on:
+            with self.repo.batch():
+                for e in mine:
+                    self.repo.delete(e.id)
+            return None
+        live = next((e.id for e in mine if not e.record.get("neg")), None)
+        return live or self.repo.create(label(subject, value, False, note))
+
+    def my_labels(self, subject: bytes) -> list[str]:
+        """The label values I have on `subject`."""
+        from coulomb.aggregate import labels_for
+
+        return sorted(labels_for(self.store, subject, {self.me}))
 
     def muted(self) -> set[bytes]:
         return {r["who"] for _, r in self._box(MUTE) if isinstance(r.get("who"), bytes)}
@@ -549,6 +571,77 @@ class App:
         muted = {identity_text(m) for m in muted}
         return [c for c in cards if c["id"] not in known and c["owner"] not in muted]
 
+    def stranger_name(self, owner: bytes, locs=()) -> str:
+        """Someone's name: theirs if I hold their profile, else from the
+        aggregator (their profile, looked up and verified; kept a while)."""
+        import time
+
+        held = self.name(owner)
+        if not held.startswith("c1i"):
+            return held
+        hit = self.lookups.names.get(owner)
+        if hit is not None and time.monotonic() - hit[1] < MORE_TTL_S:
+            return hit[0] or held
+        name = None
+        agg = self.aggregator or {}
+        if agg.get("query"):
+            from coulomb.services import ServiceError, call
+            from coulomb.sync import LIVE, lookup
+            from coulomb.transport import FetchError
+
+            try:
+                got = call(agg["net"], agg["query"], "author", {"iid": owner, "type": PROFILE, "n": 1})
+                items = got.get("items") or []
+                if items and isinstance(items[0].get("entity"), bytes) and owner_of(items[0]["entity"]) == owner:
+                    r = lookup(self.store, items[0]["entity"], self._fetcher(), list(locs), self.lookups)
+                    if r.status == LIVE and isinstance(r.record, dict) and r.record.get("type") == PROFILE:
+                        name = str(r.record.get("name") or "")[:100] or None
+            except (ServiceError, FetchError, OSError, ValueError):
+                pass
+        self.lookups.names[owner] = (name, time.monotonic())
+        return name or held
+
+    def everyone(self, n: int = 50, before: bytes | None = None) -> tuple[list[dict], bytes | None]:
+        """Posts across the aggregator's set, newest first: ([card], the
+        cursor for older). Cards of people I hold are mine; the rest are
+        looked up and verified (never imported)."""
+        return self._query_cards("timeline", {"type": POST}, n, before)
+
+    def posts_of(self, iid: bytes, n: int = 50, before: bytes | None = None) -> tuple[list[dict], bytes | None]:
+        """Someone's posts through the aggregator (see `everyone`)."""
+        return self._query_cards("author", {"iid": iid}, n, before)
+
+    def search(self, q: str, n: int = 50, before: list | None = None) -> tuple[list[dict], list | None]:
+        """Posts with every word of `q`, across the aggregator's set (if it
+        searches), newest first: ([card], the cursor for older)."""
+        if not (self.aggregator or {}).get("search") or not q.strip():
+            return [], None
+        return self._query_cards("search", {"q": q}, n, before)
+
+    def _query_cards(self, op: str, args: dict, n: int, before) -> tuple[list[dict], bytes | None]:
+        agg = self.aggregator or {}
+        if not agg.get("query"):
+            return [], None
+        from coulomb.services import ServiceError, call
+        from coulomb.transport import FetchError
+
+        try:
+            got = call(agg["net"], agg["query"], op, {**args, "n": n, **({"before": before} if before else {})})
+        except (ServiceError, FetchError, OSError, ValueError):
+            return [], None
+        muted, out = self.muted(), []
+        for item in got.get("items") or []:
+            eid, owner = item.get("entity"), item.get("owner")
+            if not (isinstance(eid, bytes) and isinstance(owner, bytes)) or owner_of(eid) != owner or owner in muted:
+                continue
+            held = self.store.entity(eid)
+            c = self.card(eid) if held is not None and held.live else \
+                self.stranger_card(eid, [u for u in item.get("locations") or [] if isinstance(u, str)])
+            if c is not None:
+                out.append(c)
+        nxt = got.get("next")
+        return out, nxt if isinstance(nxt, (bytes, list)) else None
+
     def stranger_card(self, eid: bytes, locs=(), reply_to: bytes | None = None) -> dict | None:
         """A card for a post this device doesn't hold, looked up at its
         author's site and verified (see `card`); None if it isn't there, or
@@ -557,7 +650,7 @@ class App:
 
         owner = owner_of(eid)
         locs = list(locs) or self._stranger_locs.get(owner, [])
-        r = lookup(self.store, eid, self._fetcher(), locs)
+        r = lookup(self.store, eid, self._fetcher(), locs, self.lookups)
         rec = r.record if r.status == LIVE and isinstance(r.record, dict) else None
         if rec is None or rec.get("type") != POST:
             return None
@@ -567,13 +660,22 @@ class App:
             self._stranger_locs[owner] = locs
         parent = first_oid(rec, "reply")
         text = str(rec.get("text", ""))
+        liked = bool(self._mine("links", links_prefix("like", eid), LIKE))
         card = {"id": object_text(eid), "owner": identity_text(owner), "state": "ok", "mine": False,
                 "url": locs[0] + post_path(eid) if locs else None, "kind": "post",
-                "name": self.name(owner), "created": r.entry.get("c") or 0, "avatar": None,
+                "name": self.stranger_name(owner, locs), "created": r.entry.get("c") or 0, "avatar": None,
                 "edited": False, "text": text, "tags": schema.tags_in(text),
-                "reply_name": None, "reply_to": object_text(parent) if parent else None, "embeds": [],
-                "quote": None, "counts": self.engine.get("microblog.counts@1", eid), "thread": 0, "liked": False,
-                "my_reactions": [], "reposted": False, "bookmarked": False, "stranger": True}
+                "reply_name": None, "reply_to": object_text(parent) if parent else None,
+                "embeds": [{"id": object_text(m["id"]), "alt": str(m.get("alt") or "")[:1000],
+                            "mime": str(m.get("mime") or ""), "held": False}
+                           for m in rec.get("embeds") or [] if isinstance(m, dict) and isinstance(m.get("id"), bytes)
+                           and owner_of(m["id"]) == owner][:4],
+                "quote": None, "counts": self.engine.get("microblog.counts@1", eid), "thread": 0, "liked": liked,
+                "my_reactions": sorted({(e.record or {}).get("key") for e in
+                                        self._mine("links", links_prefix("react", eid), REACT)} - {None}
+                                       | ({HEART} if liked else set())),
+                "reposted": bool(self._mine("links", links_prefix("repost", eid), REPOST)),
+                "bookmarked": eid in self.bookmarks(), "stranger": True}
         self._moderate(card, eid)
         return card
 
@@ -805,6 +907,8 @@ class App:
         labels = self.labels(eid)
         if not out.get("mine") and self._box(LABELER):
             out["reportable"] = True  # (there's someone to report it to)
+        if not out.get("mine") and self.settings()["labeling"]:
+            out["labelable"] = True
         if labels:
             out["labels"] = labels
             out["moderation"] = strongest(lb["action"] for lb in labels)
@@ -838,8 +942,10 @@ class App:
             bases = list(sub["locations"]) if sub else []
             known = self.engine.get("microblog.location@1", owner)
             bases += [known] if known and known not in bases else []
-            data = fetch_object_any(self.fetcher, bases, oid, "blob", media.IMAGE_MAX) if bases else None
-            if data is not None:
+            stranger = not bases
+            bases = bases or self._stranger_locs.get(owner, [])  # (someone an aggregator showed me)
+            data = fetch_object_any(self._fetcher(), bases, oid, "blob", media.IMAGE_MAX) if bases else None
+            if data is not None and not stranger:  # (strangers' are never kept: never among my files)
                 self.store.put_object(oid, "blob", data)
         return data
 

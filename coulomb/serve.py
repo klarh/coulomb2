@@ -159,6 +159,8 @@ def server_info(roles: dict[str, Service], public_url: str, open: bool = False, 
     agg = next((s.agg for s in roles.values() if s.kind in AGG_ROLES), None)
     if agg is not None:
         info["aggregate"] = agg.trusted.describe()
+        if agg.search is not None and "/query" in roles:
+            info["aggregate"]["search"] = agg.search.describe()
         if "/cache" in roles:
             info["cache"] = public_url + "c/{identity}/{path}"
     return info
@@ -526,6 +528,8 @@ def parse_args(argv=None):
     g.add_argument("--trust-hops", type=int, default=1, metavar="K")
     g.add_argument("--trust-list", action="append", default=[], metavar="LIST=URL",
                    help="... and the identities on this list (its id, at its owner's location)")
+    g.add_argument("--trust-local", action="store_true",
+                   help="cover this server's own sites (with the host role; --dev includes it)")
     g.add_argument("--block", action="append", default=[], metavar="ID", help="never cover this identity")
     g.add_argument("--block-list", action="append", default=[], metavar="LIST=URL",
                    help="... nor anyone on this list")
@@ -536,6 +540,14 @@ def parse_args(argv=None):
     g.add_argument("--block-hash", action="append", default=[], metavar="HASH",
                    help="never cache this object (its id or hash, base32)")
     g.add_argument("--cache-media", action="store_true", help="the cache keeps media too (default: records only)")
+    g.add_argument("--search", action="store_true",
+                   help="the query service searches post text (a token index; the caps below bound its cost)")
+    g.add_argument("--search-days", type=int, default=30, metavar="N", help="... of posts from the last N days")
+    g.add_argument("--search-max-posts", type=int, default=1_000_000, metavar="N", help="... at most N (oldest leave)")
+    g.add_argument("--search-max-mb", type=int, default=512, metavar="MB", help="... in at most MB of index")
+    g.add_argument("--search-fetch", type=int, default=500, metavar="N",
+                   help="... fetching at most N posts per check round from authors' sites")
+    g.add_argument("--search-qps", type=float, default=20, metavar="N", help="... answering at most N searches a second")
     g.add_argument("--agg-dir", metavar="DIR", help="where aggregation keeps what it read (default: in memory; "
                                                     "DIR/aggregate with --dev)")
     _with_config(p, argv)
@@ -553,6 +565,7 @@ def parse_args(argv=None):
         a.key, a.store, a.open = str(d / "service.key"), f"sqlite:///{d / 'state.db'}", True
         a.roles = ",".join(["all", *extra])
         a.agg_dir = a.agg_dir or str(d / "aggregate")
+        a.trust_local = True
         a.web = True
     a.public_url = public_url(a)
     return a
@@ -592,12 +605,26 @@ def build(a) -> dict[str, Service]:
 
         trusted = TrustedSet.parse(a.trust, a.trust_seed, a.trust_hops, a.trust_list, a.block,
                                    block_lists=a.block_list, labelers=a.labeler, drop=a.drop_label)
-        if not (trusted.explicit or trusted.hops or trusted.lists):
-            raise SystemExit("coulomb-serve: the aggregation roles need --trust, --trust-seed or --trust-list")
+        local = a.trust_local and "host" in roles
+        if not (trusted.explicit or trusted.hops or trusted.lists or local):
+            raise SystemExit("coulomb-serve: the aggregation roles need --trust, --trust-seed, --trust-list or "
+                             "--trust-local")
+        search = None
+        if a.search:
+            if "query" not in roles:
+                raise SystemExit("coulomb-serve: --search goes with the query role")
+            from .search import SearchIndex
+
+            search = SearchIndex(Path(a.agg_dir) / "search.sqlite" if a.agg_dir else None, a.search_days,
+                                 a.search_max_posts, a.search_max_mb, a.search_fetch, a.search_qps)
         agg = Aggregator(trusted, fetcher, a.agg_dir, cache_media=a.cache_media,
-                         blocked_hashes=[unb32(h) for h in a.block_hash])
-    return make_roles(load_key(a.key), kv, fetcher, roles, tenants, a.open, public_url=a.public_url, agg=agg,
-                      quota=a.quota_mb * 1024 * 1024, open_signup=a.open_signup, sites_url=a.sites_url or None)
+                         blocked_hashes=[unb32(h) for h in a.block_hash], search=search)
+    out = make_roles(load_key(a.key), kv, fetcher, roles, tenants, a.open, public_url=a.public_url, agg=agg,
+                     quota=a.quota_mb * 1024 * 1024, open_signup=a.open_signup, sites_url=a.sites_url or None)
+    if agg is not None and a.trust_local and "/host" in out:
+        host = out["/host"]
+        agg.trusted.local = lambda: [(s["iid"], [host.site_url(s["name"])]) for s in host.sites() if s["published"]]
+    return out
 
 
 def invite_for(roles: dict[str, Service], public: str, name: str | None) -> str:

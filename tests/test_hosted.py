@@ -385,9 +385,58 @@ def test_replies_from_others_through_the_servers_aggregator(tmp_path):
         bob.post("/app/post", text="I am, though you don't follow me", reply_to=pid)
         b = s.web.accounts["bob"]
         agg.trusted.explicit = [(parse_identity(b.identity), [b.site])]
+        agg.run(agg.refresh_members, True)
         agg.check_all()
         _, page = alice.get("/app/post/" + pid)
         assert "From others" in page and "you don&#x27;t follow me" in page.replace("&#39;", "&#x27;")
+    finally:
+        s.web.stop()
+        agg.close()
+
+
+def test_everyone_through_the_servers_query_service(tmp_path):
+    """With a query service of its own, Everyone and people not followed
+    come from it: only those who consented, nothing copied whole."""
+    from coulomb.aggregate import Aggregator, TrustedSet
+    from coulomb.search import SearchIndex
+    from coulomb.serve import ROLES
+
+    agg = Aggregator(TrustedSet(), None, search=SearchIndex())
+    s = Server(tmp_path, roles=(*ROLES, "heads", "query", "cache"), agg=agg)
+    agg.fetcher = s.web.fetcher
+    host = s.roles["/host"]
+    agg.trusted.local = lambda: [(x["iid"], [host.site_url(x["name"])]) for x in host.sites() if x["published"]]
+    try:
+        alice, bob, carol = Browser(s), Browser(s), Browser(s)
+        alice.post("/app/signup", name="alice", password="12345678")
+        bob.post("/app/signup", name="bob", display="Bob B", password="12345678")
+        carol.post("/app/signup", name="carol", password="12345678")
+        bob.post("/app/aggregate", level="serve", back="/app/devices")
+        bob.post("/app/post", text="bob, aggregated", files=[("x.png", PNG)])
+        carol.post("/app/post", text="carol, not aggregated")
+        agg.run(agg.refresh_members, True)
+        agg.check_all()
+        social = next(p for p in s.web.parts if p.name == "social")
+        assert social.directory is None  # (nobody's site read whole)
+        _, page = alice.get("/app/everyone")
+        assert "bob, aggregated" in page and "carol, not aggregated" not in page and "Bob B" in page
+        img = re.search(r'src="(/app/media/[^"]+)"', card_of(page, first_id(page))).group(1)
+        st, _ = alice.get(img)
+        assert st == 200
+        b = s.web.accounts["bob"]
+        _, page = alice.get("/app/people/" + urllib.parse.quote(b.identity))
+        assert "bob, aggregated" in page and "Bob B" in page
+        pid = first_id(page)
+        _, page = alice.get("/app/post/" + pid)
+        assert "bob, aggregated" in page
+        assert s.web.accounts["alice"].run(lambda: s.web.accounts["alice"].p.app.store.entity(
+            __import__("coulomb.ids").ids.parse_object(pid))) is None  # (looked up, not imported)
+        # searching
+        _, page = alice.get("/app/everyone")
+        assert "<form method=get action=/app/everyone class=search>" in page
+        _, page = alice.get("/app/everyone?q=aggregated")
+        assert "bob, aggregated" in page and "carol" not in page.split("class=search>")[1].split("</form>", 1)[1]
+        assert "Nothing found." in alice.get("/app/everyone?q=zebra")[1]
     finally:
         s.web.stop()
         agg.close()
@@ -417,12 +466,28 @@ def test_labelers_and_reports(server):
     _, page = mod.get("/app/people")
     assert "Reports to you" in page and "abuse: not nice" in page and f"/app/post/{urllib.parse.quote(pid)}" in page
 
-    # mod labels it; alice's view hides it
-    m.run(lambda: m.p.label(pid, "!hide"))
-    m.run(lambda: m.p.flush())
+    # mod labels it (from the report); alice's view hides it
+    assert f"/app/label/{urllib.parse.quote(pid)}" in page
+    _, page = mod.get("/app/post/" + pid)
+    assert ">Label</a>" not in page  # (labeling is opt-in)
+    mod.post("/app/labeling", on="1", back="/app/people")
+    _, page = mod.get("/app/post/" + pid)
+    assert f"/app/label/{urllib.parse.quote(pid)}" in page
+    _, page = mod.get(f"/app/label/{urllib.parse.quote(pid)}?back=/app/")
+    assert "<datalist id=label-values>" in page and "something rude" in page
+    mod.post("/app/label", subject=pid, value="!hide", back="/app/")
+    assert "Withdraw" in mod.get(f"/app/label/{urllib.parse.quote(pid)}?back=/app/")[1]
     server.web.sync_all(wait=True)
     _, page = alice.get("/app/post/" + pid)
     assert "Hidden: !hide" in page and "something rude" not in page
+    # withdrawn: shown again
+    mod.post("/app/label", subject=pid, value="!hide", on="0", back="/app/")
+    assert "Withdraw" not in mod.get(f"/app/label/{urllib.parse.quote(pid)}?back=/app/")[1]
+    server.web.sync_all(wait=True)
+    assert "something rude" in alice.get("/app/post/" + pid)[1]
+    mod.post("/app/label", subject=pid, value="!hide", back="/app/")
+    server.web.sync_all(wait=True)
+    assert "something rude" not in alice.get("/app/post/" + pid)[1]
     alice.post("/app/unlabeler", identity=m.identity, back="/app/people")
     assert "something rude" in alice.get("/app/post/" + pid)[1]
 

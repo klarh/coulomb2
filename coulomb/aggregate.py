@@ -73,6 +73,7 @@ CACHE_FILE_MAX = 1024 * 1024
 CACHE_MEDIA_MAX = 8 * 1024 * 1024
 DIRECT_EVERY_MS = 3_600_000  # readers using a relay still check each source directly this often
 
+POST_TYPE = "coulomb.microblog.post@1"  # (what full-text search indexes)
 LIST = "coulomb.list@1"
 LISTITEM = "coulomb.listitem@1"
 LABEL = "coulomb.label@1"
@@ -213,10 +214,13 @@ class TrustedSet:
     block_lists: list = field(default_factory=list)
     labelers: list = field(default_factory=list)
     drop: tuple = DROP
+    local: object = None  # () -> [(iid, [locations])]: this server's own sites (the content host)
 
     def describe(self) -> dict:
         """What the services say they cover (in /.well-known/coulomb.json)."""
         out: dict = {"explicit": [identity_text(i) for i, _ in self.explicit]}
+        if self.local is not None:
+            out["local"] = True
         if self.hops:
             out["hops"] = {"seeds": [identity_text(i) for i, _ in self.hops["seeds"]], "k": self.hops["k"]}
         if self.lists:
@@ -261,11 +265,13 @@ class Aggregator:
     entries) and `graph` (follows and list items, with their records)."""
 
     def __init__(self, trusted: TrustedSet, fetcher, path: str | Path | None = None, clock=now_ms,
-                 check_every_ms: int = CHECK_EVERY_MS, cache_media: bool = False, blocked_hashes=()):
+                 check_every_ms: int = CHECK_EVERY_MS, cache_media: bool = False, blocked_hashes=(), search=None):
         self.trusted, self.fetcher, self.clock = trusted, fetcher, clock
         self.path = Path(path) if path else None
         self.check_every_ms, self.cache_media = check_every_ms, cache_media
         self.blocked = set(blocked_hashes)
+        self.search = search  # a search.SearchIndex (full-text search, behind --search), or None
+        self._pruned_at = None
         self.label_blocked: set[bytes] = set()  # subjects labeled with a drop value (C.A.6)
         self.blocked_members: set[bytes] = set()
         self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="aggregate")
@@ -343,6 +349,8 @@ class Aggregator:
 
         for iid, locs in t.explicit:
             add(iid, locs)
+        for iid, locs in (t.local() if t.local is not None else []):
+            add(iid, locs)
         if t.hops:
             frontier = list(t.hops["seeds"])
             for iid, locs in frontier:
@@ -393,6 +401,8 @@ class Aggregator:
         return list_members(self.graph, lid)
 
     def _forget(self, iid: bytes):
+        if self.search is not None:
+            self.search.forget_owner(iid)
         self.indexed.discard(iid)
         self.serving.discard(iid)
         if iid in subscriptions(self.index):
@@ -435,21 +445,83 @@ class Aggregator:
                 changed = True
             if changed or store.get_meta("sub_cp:" + iid.hex()) != cpd:
                 try:
-                    sync_source(store, iid, self.fetcher, payloads=False, head=encode(cp))
+                    rep = sync_source(store, iid, self.fetcher, payloads=False, head=encode(cp))
                 except (SyncError, FetchError, ValueError) as e:
                     self.errors[iid] = str(e)
+                else:
+                    if self.search is not None:
+                        self._note_for_search(iid, rep)
         return changed
+
+    def _note_for_search(self, iid: bytes, rep):
+        """Posts that appeared or changed wait to be indexed; gone ones leave."""
+        store, s = self.index, self.search
+        lo, hi = prefix_range(time_prefix(POST_TYPE))
+        for eid in [*rep.deleted, *rep.dropped]:
+            s.remove(eid)
+        for eid in [*rep.added, *rep.updated]:
+            e = store.entity(eid)
+            is_post = store.q1("SELECT 1 FROM sub_keys WHERE source=? AND entity=? AND key>=? AND key<? LIMIT 1",
+                               iid, eid, lo, hi) is not None
+            if e is not None and e.live and is_post:
+                s.want(eid, iid, e.entry.get("c"))
+            else:
+                s.remove(eid)
+
+    def fill_search(self) -> int:
+        """Fetch up to a round's budget of waiting posts and index them (on
+        the pool's thread); hourly, enforce the caps. Returns how many."""
+        from .sync import RECORD_MAX, fetch_object
+
+        s, store, done = self.search, self.index, 0
+        for eid, owner, created in s.take():
+            e = store.entity(eid)
+            locs = self.members.get(owner)
+            if e is None or not e.live or not locs or owner not in self.indexed or eid in self.label_blocked:
+                s.skip(eid)
+                continue
+            try:
+                data = fetch_object(self.fetcher, locs[0], e.entry["v"], "record", RECORD_MAX)
+            except (SyncError, FetchError):
+                continue  # (tried again next round)
+            rec = decode(data) if data is not None else None
+            if isinstance(rec, dict) and rec.get("type") == POST_TYPE and isinstance(rec.get("text"), str):
+                s.add(eid, owner, created, rec["text"])
+                done += 1
+            else:
+                s.skip(eid)
+        now = self.clock()
+        if self._pruned_at is None or now - self._pruned_at >= MEMBERS_EVERY_MS:
+            s.prune()
+            self._pruned_at = now
+        return done
 
     def check_all(self) -> list[bytes]:
         """One round: the trusted set (if due), then every member's head.
         Returns the members whose head changed."""
         def go():
             self.refresh_members()
-            return [iid for iid in list(self.members) if self.check(iid)]
+            out = [iid for iid in list(self.members) if self.check(iid)]
+            if self.search is not None:
+                self.fill_search()
+            return out
         changed = self.run(go)
         if changed and self.heads is not None:
             self.heads.wake()
         return changed
+
+    def hint(self, iid: bytes, wait: bool = False):
+        """`iid` may have published (a site of this server's): check its head
+        soon, working out the set again first if it isn't a member yet."""
+        def go():
+            if iid not in self.members:
+                self.refresh_members(force=True)
+            if self.check(iid) and self.heads is not None:
+                self.heads.wake()
+        if wait:
+            self.run(go)
+        else:
+            self.submit(go)
 
     def start(self):
         """Check members in the background, every `check_every_ms`."""
@@ -463,7 +535,10 @@ class Aggregator:
         threading.Thread(target=loop, name="aggregate-loop", daemon=True).start()
 
     def describe(self) -> dict:
-        return {**self.trusted.describe(), "indexed": len(self.indexed)}
+        out = {**self.trusted.describe(), "indexed": len(self.indexed)}
+        if self.search is not None:
+            out["search"] = self.search.describe()
+        return out
 
 
 # --- the head relay (C.A.3, 1) --------------------------------------------------------------
@@ -558,14 +633,14 @@ class Query(Service):
 
     kind = "query"
     ops: ClassVar[dict[str, str]] = {"replies": "replies", "quotes": "quotes", "reactions": "reactions", "mentions": "mentions",
-           "tag": "tag", "timeline": "timeline", "info": "info"}
+           "tag": "tag", "timeline": "timeline", "author": "author", "search": "search", "info": "info"}
 
     def __init__(self, key, agg: Aggregator, kv=None, clock=now_ms, net=None):
         super().__init__(key, kv, clock, net)
         self.agg = agg
         agg.query = True
 
-    def _answer(self, map_: str, prefix: bytes, req) -> dict:
+    def _answer(self, map_: str, prefix: bytes, req, source: bytes | None = None) -> dict:
         a = req["args"]
         before, n, proofs = a.get("before"), a.get("n", 50), bool(a.get("proof"))
         if before is not None and not isinstance(before, bytes):
@@ -575,31 +650,70 @@ class Query(Service):
         def go():
             store = self.agg.index
             lo, hi = prefix_range(prefix)
-            if before is not None and lo <= before < (hi or before + b"\x00"):
+            if before is not None and lo <= before and (hi is None or before < hi):
                 hi = before
             sel = {iid: [i for i, s in enumerate(sub["selections"]) if s.map == map_]
                    for iid, sub in subscriptions(store).items() if iid in self.agg.indexed}
-            rows = store.q("SELECT source, sel, key, value, entity FROM sub_keys WHERE key>=? AND key<? "
-                           "ORDER BY key DESC LIMIT ?", lo, hi, (n + 1) * 2) if hi else \
-                store.q("SELECT source, sel, key, value, entity FROM sub_keys WHERE key>=? ORDER BY key DESC LIMIT ?",
-                        lo, (n + 1) * 2)
-            out, last = [], None
-            for source, s, key, value, eid in rows:
-                if s not in sel.get(source, ()) or eid in self.agg.label_blocked:
-                    continue
-                if len(out) == n:
+            out, last, more = [], None, False
+            while not more:
+                where = "key>=?" + (" AND key<?" if hi is not None else "") + (" AND source=?" if source else "")
+                args = [lo, *([hi] if hi is not None else []), *([source] if source else [])]
+                rows = store.q(f"SELECT source, sel, key, value, entity FROM sub_keys WHERE {where} "
+                               "ORDER BY key DESC LIMIT ?", *args, 4 * n)
+                for src, s, key, value, eid in rows:
+                    hi = key  # (the next batch starts below it)
+                    if s not in sel.get(src, ()) or eid in self.agg.label_blocked:
+                        continue
+                    if len(out) == n:
+                        more = True
+                        break
+                    env = store.envelope(src)
+                    cpd = store.get_meta("sub_cp:" + src.hex())
+                    item = {"entity": eid, "owner": src, "entry": decode(value), "map": map_, "key": key, "cp": cpd,
+                            "locations": list(env["auth"]["locations"]) if env else []}
+                    if proofs:
+                        item["proof"] = self._proof(store, src, cpd, map_, key)
+                    out.append(item)
+                    last = key
+                if len(rows) < 4 * n:
                     break
-                env = store.envelope(source)
-                cpd = store.get_meta("sub_cp:" + source.hex())
-                item = {"entity": eid, "owner": source, "entry": decode(value), "map": map_, "key": key, "cp": cpd,
-                        "locations": list(env["auth"]["locations"]) if env else []}
-                if proofs:
-                    item["proof"] = self._proof(store, source, cpd, map_, key)
-                out.append(item)
-                last = key
-            more = len(out) == n and len(rows) > len(out)
             return {"items": out, "next": last if more else None}
         return self.agg.run(go)
+
+    def search(self, req):
+        """Posts whose text has every term (newest first), if this service
+        searches (--search): pointers, like every answer."""
+        from .search import SearchError
+
+        s = self.agg.search
+        if s is None:
+            raise ServiceError("this service doesn't search")
+        a = req["args"]
+        n = max(1, min(int(a.get("n", 50)), QUERY_MAX))
+        try:
+            s.limit()
+
+            def go():
+                found, nxt = s.search(a.get("q", ""), n, a.get("before"))
+                store, out = self.agg.index, []
+                for eid, owner, _ in found:
+                    e = store.entity(eid)
+                    if e is None or not e.live or owner not in self.agg.indexed or eid in self.agg.label_blocked:
+                        continue
+                    env = store.envelope(owner)
+                    out.append({"entity": eid, "owner": owner, "entry": e.entry,
+                                "locations": list(env["auth"]["locations"]) if env else []})
+                return {"items": out, "next": nxt}
+            return self.agg.run(go)
+        except SearchError as e:
+            raise ServiceError(str(e)) from None
+
+    def author(self, req):
+        """One member's posts (or another record type, e.g. their profile), newest first."""
+        iid, t = req["args"].get("iid"), req["args"].get("type", "coulomb.microblog.post@1")
+        if not isinstance(iid, bytes) or not isinstance(t, str):
+            raise ServiceError("bad request")
+        return self._answer("time", time_prefix(t), req, source=iid)
 
     @staticmethod
     def _proof(store: Store, source: bytes, cpd, map_: str, key: bytes) -> dict | None:

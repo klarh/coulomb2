@@ -12,7 +12,7 @@ def test_message_backup_setting_carries_over(world):
     chat = Chat(app.repo, app)
     assert chat.settings()["message_backup"] is True
     app.set_public_follows(True)  # (saving microblog's settings keeps it)
-    assert chat.settings()["message_backup"] is True and app.settings() == {"public_follows": True}
+    assert chat.settings()["message_backup"] is True and app.settings() == {"public_follows": True, "labeling": False}
     chat.set_message_backup(False)  # (now in chat's own)
     assert chat.settings() == {"message_backup": False, "rooms_in_list": "all"}
     chat.set_rooms_in_list("to_me")
