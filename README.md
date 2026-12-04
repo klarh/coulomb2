@@ -330,6 +330,12 @@ devices, follows; `coulomb_app/hosted.py`) with parts: `social`
 (`web_social.py`) and `chat` (`web_chat.py`: conversations and groups, MLS when the
 server runs a sequencer, else static-tier, and rooms), chosen with `--web-apps`.
 
+People's sites are shown as the front end's own pages, built from their
+verified posts (`/app/people/<id>`: posts, tags, a tag's posts), never their
+published HTML: what a site publishes (scripts, say) never runs here. The
+raw files under `/s/` are for readers and stay sandboxed; a browser opening
+one of a site's pages there is sent to the matching page of ours.
+
 Both the web and the app show one list of chats, most recent activity first,
 marked 🔒 (end-to-end encrypted: people and groups) or 🌐 (anyone can read it:
 rooms), with one screen for any of them: replies and edits in the box at the

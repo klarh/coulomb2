@@ -159,7 +159,8 @@ def respond(roles: dict[str, Service], method: str, path: str, body: bytes = b""
     return status, {"X-Content-Type-Options": "nosniff", **out_headers}, out
 
 
-def respond_sites(roles: dict[str, Service], method: str, path: str) -> tuple[int, dict, bytes]:
+def respond_sites(roles: dict[str, Service], method: str, path: str, headers: dict | None = None,
+                  web=None) -> tuple[int, dict, bytes]:
     """A request to the sites' own address (`Host.sites_url`): /<name>/<path>."""
     host = roles.get("/host")
     path = path.split("?")[0]
@@ -172,8 +173,21 @@ def respond_sites(roles: dict[str, Service], method: str, path: str) -> tuple[in
         return 204, dict(CORS), b""
     if method not in ("GET", "HEAD"):
         return 405, {"Allow": "GET", **CORS}, b""
+    view = _site_view(web, headers, path.lstrip("/"))
+    if view is not None:
+        return 303, {"Location": host.base_url + view.lstrip("/")}, b""
     status, headers, out = host.serve(path.lstrip("/"))
     return status, {**headers, **CORS}, out if method == "GET" else b""
+
+
+def _site_view(web, headers: dict | None, path: str) -> str | None:
+    """A browser opening a site's page, with a web front end here: its own
+    view of it instead (a person's posts, tags, a post), never the
+    published HTML on our origin. Readers (no Sec-Fetch-Dest: document)
+    get the files."""
+    if web is None or (headers or {}).get("sec-fetch-dest") != "document":
+        return None
+    return web.site_view(path)
 
 
 def _respond(roles, method, path, body, headers, web, info):
@@ -202,6 +216,9 @@ def _respond(roles, method, path, body, headers, web, info):
             return 405, {"Allow": "GET", **CORS}, b""
         if host.separate:  # (never user files on the web front end's origin; old links still work)
             return 301, {"Location": host.sites_url + full[3:], **CORS}, b""
+        view = _site_view(web, headers, path[3:])
+        if view is not None:
+            return 303, {"Location": view}, b""
         status, headers, out = host.serve(path[3:])
         return status, {**headers, **CORS}, out if method == "GET" else b""
     svc = roles.get("/" + path.strip("/"))
@@ -239,7 +256,7 @@ def wsgi_app(roles: dict[str, Service], web=None, info: dict | None = None, site
         qs = environ.get("QUERY_STRING")
         path = environ.get("PATH_INFO", "") + (f"?{qs}" if qs else "")
         method = environ.get("REQUEST_METHOD", "GET")
-        status, headers, out = respond_sites(roles, method, path) if sites else \
+        status, headers, out = respond_sites(roles, method, path, hdrs, web) if sites else \
             respond(roles, method, path, body, hdrs, web, info)
         start_response(STATUS[status], [*headers.items(), ("Content-Length", str(len(out)))])
         return [out]
@@ -267,7 +284,8 @@ def serve(roles: dict[str, Service], host: str = "127.0.0.1", port: int = 8080,
 
     class S(BaseHTTPRequestHandler):
         def _go(self, method):
-            status, headers, out = respond_sites(roles, method, self.path)
+            status, headers, out = respond_sites(roles, method, self.path,
+                                                 {k.lower(): v for k, v in self.headers.items()}, web)
             self.send_response(status)
             for k, v in headers.items():
                 self.send_header(k, v)

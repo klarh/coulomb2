@@ -396,6 +396,49 @@ def test_everyone_and_people_not_followed(server):
     assert "bob too" in carol.get("/app/everyone")[1]
 
 
+
+def test_a_site_as_our_own_pages(server, monkeypatch):
+    """Someone's site is shown as the front end's own pages (posts, tags, a
+    tag), never their published HTML; a browser opening that goes there."""
+    from coulomb_app import web_social
+    from microblog.views import tag_slug
+
+    alice, carol = Browser(server), Browser(server)
+    alice.post("/app/signup", name="alice", display="Alice", password="correct horse")
+    carol.post("/app/signup", name="carol", password="12345678")
+    for text in ("one #cats", "two #cats #été", "three"):
+        alice.post("/app/post", text=text)
+    server.web.sync_all(wait=True)
+    ident = server.web.accounts["alice"].identity
+    base = "/app/people/" + ident
+
+    texts = lambda page: [re.sub("<[^>]+>", "", t) for t in re.findall(r"class=text>(.*?)</div>", page)]
+    _, page = carol.get(base + "/tags")
+    assert f"<a href='{base}/tags/cats'>#cats</a> (2)" in page and "#été</a> (1)" in page
+    _, page = carol.get(base + "/tags/cats")
+    assert "<h2>#cats</h2>" in page and [t[:3] for t in texts(page)] == ["two", "one"]
+    assert f'href="{base}/tags/cats"' in page and ">Site<" not in page  # (a card's #tag: here too)
+
+    monkeypatch.setattr(web_social, "PAGE", 2)
+    _, page = carol.get(base)
+    assert texts(page) == ["three", "two #cats #été"]
+    older = re.search(r"href='([^']+)'>older →", page).group(1)
+    _, page = carol.get(older)
+    assert texts(page) == ["one #cats"] and "older →" not in page
+    assert f"href='{base}'>your page<" in alice.get("/app/")[1]
+
+    # a browser opening alice's published pages lands on ours; readers get the files
+    post = re.search(r'id="p-([^"]+)"', page).group(1)
+    doc = {"sec-fetch-dest": "document"}
+    for path, to in (("", base), ("index.html", base), ("tags.html", base + "/tags"),
+                     ("tag/cats.html", base + "/tags/cats"),
+                     (f"tag/{tag_slug('été')}.html", base + "/tags/%C3%A9t%C3%A9"),
+                     (f"post/{post}.html", "/app/post/" + post)):
+        status, h, _ = respond(server.roles, "GET", "/s/alice/" + path, b"", doc, server.web)
+        assert (status, h.get("Location")) == (303, to), path
+    assert respond(server.roles, "GET", "/s/alice/tags.html", b"", {}, server.web)[0] == 200
+    assert respond(server.roles, "GET", "/s/alice/style.css", b"", doc, server.web)[0] == 200
+
 # --- the parts it runs (--web-apps) ----------------------------------------------------------
 
 

@@ -12,7 +12,9 @@ password is the passphrase that seals its keys. Sites are on this server's
 content host and use its inbox, prekeys, sequencer and push service, as an
 app that took an invite would; following and messaging reach anyone,
 anywhere, as usual. Signed-in accounts sync in the background (new posts,
-messages, retrying what couldn't be sent).
+messages, retrying what couldn't be sent). People's sites are shown as our own
+pages, from their data (`site_view`: where a browser opening their HTML
+goes instead).
 
 Signing in is remembered for --web-remember-days (default 30; 0: until
 the server restarts). The server keeps each session's copy of the
@@ -287,6 +289,30 @@ class Web:
 
     def has(self, part: str) -> bool:
         return any(p.name == part for p in self.parts)
+
+    def site_view(self, path: str) -> str | None:
+        """Our own page for a site's published page ("<name>/<path>"), for a
+        browser that opened it: their posts, tags, a tag, a post. None:
+        not a page (the file itself is served)."""
+        from coulomb.ids import identity_text
+        from microblog.views import tag_slug
+
+        social = next((p for p in self.parts if p.name == "social"), None)
+        name, _, rest = path.partition("/")
+        site = next((s for s in self.host.sites() if s["name"] == name), None)
+        if social is None or site is None or not (rest == "" or rest.endswith(".html")):
+            return None
+        base = "/app/people/" + urllib.parse.quote(identity_text(site["iid"]))
+        if rest.startswith("post/"):
+            return "/app/post/" + urllib.parse.quote(rest[len("post/"):-len(".html")])
+        if rest == "tags.html":
+            return base + "/tags"
+        if rest.startswith("tag/"):
+            slug = rest[len("tag/"):].split("/")[0].removesuffix(".html")
+            tags = social.directory.run(lambda app: app.tags_of(site["iid"]))
+            t = next((t for t in tags if tag_slug(t) == slug), None)
+            return base + "/tags" + ("/" + urllib.parse.quote(t, safe="") if t is not None else "")
+        return base
 
     # --- background sync --------------------------------------------------------------------
 
@@ -840,7 +866,8 @@ class Web:
             navs = [x for part in self.parts for x in part.nav(acct, sess)]
             navs += ["<a href=/app/people>People</a>", "<a href=/app/devices>Devices</a>"]
             name = acct.about.get("name") or sess.name
-            site = f" · <a href='{_e(acct.site)}'>your site</a>" if acct.site else ""
+            site = f" · <a href='/app/people/{urllib.parse.quote(acct.identity)}'>your page</a>" \
+                if acct.identity else ""
             header = (f"<header class=site><div class=who>{_avatar(acct.about, acct.identity, 56)}<div><h1>"
                       f"<a href=/app/>{_e(name)}</a></h1><p class=bio>{_e(sess.name)}{site}</p></div></div>"
                       f"<nav class=site>{''.join(navs)}"
@@ -913,4 +940,5 @@ STATIC = {  # (public: needs no session)
 }
 SCRIPT = (Path(__file__).parent / "emoji.js").read_bytes()
 STYLE = (render.CSS + render.APP_CSS + "main h2{font-size:1.05rem;margin:1.2rem 0 .4rem}"
-         "main>h2:first-child{margin-top:.8rem}" + render.PICKER_CSS + CHAT_CSS + LIVE_CSS).encode()
+         "main>h2:first-child{margin-top:.8rem}" ".person-tabs{display:flex;gap:.9rem;margin:.2rem 0 .6rem}.person-tabs a{text-decoration:none}"
+         ".person-tabs a.on{font-weight:600}" + render.PICKER_CSS + CHAT_CSS + LIVE_CSS).encode()

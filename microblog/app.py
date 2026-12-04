@@ -31,6 +31,7 @@ from coulomb.ids import (
     parse_identity,
     parse_object,
     prefix_range,
+    unckey,
 )
 from coulomb.index import Entity, links_prefix, time_prefix
 from coulomb.repo import Repo
@@ -528,17 +529,44 @@ class App:
 
     def posts_by(self, owner: bytes, n: int = 50) -> list[bytes]:
         """One account's newest posts and reposts (that this store holds)."""
+        return self.page_by(owner, n)[0]
+
+    def page_by(self, owner: bytes, n: int = 50, before: bytes | None = None,
+                tag: str | None = None) -> tuple[list[bytes], bytes | None]:
+        """A page of one account's posts and reposts (`tag`: their posts
+        tagged so), newest first, older than `before`; and where the next
+        older page starts (None: no more). Pages are cut at a (created,
+        owner, digest) key, as on their site."""
+        prefixes = [links_prefix("tag", tag)] if tag is not None else [time_prefix(POST), time_prefix(REPOST)]
         rows = []
-        for t in (POST, REPOST):
-            rows += [(k[len(time_prefix(t)):], entity_of_key(k)) for k, _ in
-                     self.store.range("time", *prefix_range(time_prefix(t)), reverse=True, limit=n, owner=owner)]
+        for prefix in prefixes:
+            lo, hi = prefix_range(prefix)
+            rows += [(k[len(prefix):], entity_of_key(k)) for k, _ in
+                     self.store.range("time" if tag is None else "links", lo,
+                                      prefix + before if before is not None else hi,
+                                      reverse=True, limit=n + 1, owner=owner)]
         rows.sort(reverse=True)
+        older = rows[n - 1][0] if len(rows) > n else None
         out = []
         for _, eid in rows[:n]:
             e = self.store.entity(eid)
             if e and e.live:
                 out.append(eid)
-        return out
+        return out, older
+
+    def tags_of(self, owner: bytes) -> dict[str, int]:
+        """{tag: how many posts} of one account (as on their site's Tags):
+        one short read per tag."""
+        out: dict[str, int] = {}
+        lo, hi = prefix_range(links_prefix("tag"))
+        while True:
+            rows = self.store.range("links", lo, hi, owner=owner, limit=1)
+            if not rows:
+                return out
+            t = unckey(rows[0][0])[1]
+            if isinstance(t, str):
+                out[t] = self.store.count("links", *prefix_range(links_prefix("tag", t)), owner=owner)
+            lo = prefix_range(links_prefix("tag", t))[1]
 
     def profile_of(self, owner: bytes) -> dict:
         """{"name", "bio", "identity", "avatar" (if held)} of any account here."""

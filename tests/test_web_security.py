@@ -54,6 +54,8 @@ def test_sites_from_their_own_address(tmp_path):
         status, h, out = respond_sites(s.roles, "GET", "/alice/")
         assert status == 200 and b"over there" in out and h["Content-Security-Policy"].startswith("sandbox")
         assert respond_sites(s.roles, "POST", "/alice/")[0] == 405
+        status, h, _ = respond_sites(s.roles, "GET", "/alice/", {"sec-fetch-dest": "document"}, s.web)
+        assert status == 303 and h["Location"] == BASE + "app/people/" + s.web.accounts["alice"].identity
         assert respond_sites(s.roles, "GET", "/app/")[0] == 404  # (only sites there)
         assert server_info(s.roles, BASE)["sites"] == SITES + "{name}/"
 

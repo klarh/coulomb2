@@ -16,6 +16,7 @@ from .directory import Directory
 from .webpage import Part, _ago, _avatar, _back, _e, _iid, _n, _text, button, csrf
 
 RECENT = 12  # reactions used lately, first in the picker
+PAGE = 50  # posts on a page of someone's
 
 if TYPE_CHECKING:
     from .hosted import Account, Session
@@ -55,7 +56,7 @@ class Social(Part):
         if route == "everyone":
             return page(sess, "Everyone", acct.run(self._everyone, acct, sess))
         if parts[0] == "people" and arg:
-            return page(sess, "People", acct.run(self._person, acct, sess, arg))
+            return page(sess, "People", acct.run(self._person, acct, sess, arg, query))
         return None
 
     def actions(self, acct, sess, form, files):
@@ -222,40 +223,69 @@ class Social(Part):
                         for c in self.directory.everyone(*self._viewer(acct)))
         return cards or "<p class=muted>Nothing here yet.</p>"
 
-    def _person(self, acct: Account, sess: Session, ident: str) -> str:
+    def _reader(self, acct: Account, iid: bytes):
+        """`read(fn)`: fn(app) on whichever reader holds them: the directory
+        (everyone here) or the account's own (someone followed elsewhere)."""
+        if self.directory.holds(iid):
+            return self.directory.run
+        return lambda fn: fn(acct.p.app)
+
+    def _person(self, acct: Account, sess: Session, arg: str, query: dict) -> str:
+        """Someone's site, as our own pages (never their published HTML):
+        /app/people/<id> (posts), .../tags, .../tags/<tag>; ?before= pages."""
         from coulomb.ids import parse_identity
 
+        ident, _, rest = arg.partition("/")
+        view, _, tag = rest.partition("/")
         try:
             iid = parse_identity(ident)
         except ValueError:
             return "<p class=err>That isn't an identity.</p>"
+        if view not in ("", "tags"):
+            return "<p class=err>No such page.</p>"
         me = _iid(acct.identity)
-        if self.directory.holds(iid):
-            prof, cards = self.directory.person(iid, me)
-        else:  # (someone elsewhere: what following them brought)
-            app = acct.p.app
-            prof, cards = app.profile_of(iid), [app.card(e) for e in app.posts_by(iid)]
+        try:
+            before = bytes.fromhex(query.get("before", "")) or None
+        except ValueError:
+            before = None
+        read = self._reader(acct, iid)
+        base = "/app/people/" + urllib.parse.quote(ident)
+        here = base + (f"/tags/{urllib.parse.quote(tag, safe='')}" if tag else "/tags" if view else "")
+        older = None
+        if view == "tags" and not tag:
+            prof, tags = read(lambda app: (app.profile_of(iid), app.tags_of(iid)))
+            items = "".join(f"<li><a href='{base}/tags/{urllib.parse.quote(t, safe='')}'>#{_e(t)}</a> ({n})</li>"
+                            for t, n in tags.items())
+            body = f"<ul class=tags>{items}</ul>" if items else "<p class=muted>No tags.</p>"
+        else:
+            def go(app):
+                eids, nxt = app.page_by(iid, PAGE, before, tag or None)
+                return app.profile_of(iid), [app.card(e, viewer=me) for e in eids], nxt
+            prof, cards, older = read(go)
+            body = "".join(self._card(c, sess, here, acct=acct) for c in cards) or \
+                "<p class=muted>No posts here.</p>"
+            if tag:
+                body = f"<h2>#{_e(tag)}</h2>" + body
+        if older is not None:
+            body += f"<nav class=pager><span></span><span><a href='{here}?before={older.hex()}'>older →</a></span></nav>"
         following = {f["identity"]: f for f in acct.p.following()}
-        here = "/app/people/" + urllib.parse.quote(ident)
         site = next((self.web.host.site_url(s["name"]) for s in self.web.host.sites() if s["iid"] == iid), None)
         if iid == me:
             acts = ""
         elif ident in following:
-            acts = button(sess, "unfollow", "Unfollow", here, identity=ident)
+            acts = button(sess, "unfollow", "Unfollow", base, identity=ident)
         elif site:
-            acts = button(sess, "follow", "Follow", here, "primary", identity=ident, location=site)
+            acts = button(sess, "follow", "Follow", base, "primary", identity=ident, location=site)
         else:
             acts = ""
         if iid != me and self.web.has("chat"):
             acts += f" <a href='/app/messages/{urllib.parse.quote(ident)}'>Message</a>"
-        where = site or (following.get(ident) or {}).get("location")
-        if where:
-            acts += f" <a href='{_e(where)}'>Site</a>"
+        tabs = "".join(f"<a href='{h}'{' class=on' if on else ''}>{label}</a>"
+                       for label, h, on in (("Posts", base, view == ""), ("Tags", base + "/tags", view == "tags")))
         head = (f"<section class=profile><div class=who>{_avatar(prof, ident, 56)}<div><h2>{_e(prof['name'])}</h2>"
                 + (f"<p class=bio>{_e(prof['bio'])}</p>" if prof["bio"] else "") + "</div></div>"
-                + f"<div class=profile-acts>{acts}</div></section>")
-        body = "".join(self._card(c, sess, here, acct=acct) for c in cards)
-        return head + (body or "<p class=muted>No posts here.</p>")
+                + f"<div class=profile-acts>{acts}</div></section><nav class=person-tabs>{tabs}</nav>")
+        return head + body
 
 
 class Links(render.Links):
@@ -276,10 +306,8 @@ class Links(render.Links):
         return "/app/people/" + urllib.parse.quote(c["owner"])
 
     def tag_href(self, c):
-        from microblog.views import tag_slug
-
-        site = self.acct.site if self.acct else ""
-        return (lambda t: f"{site}tag/{tag_slug(t)}.html") if c.get("mine") and site else None
+        base = "/app/people/" + urllib.parse.quote(c["owner"]) + "/tags/"
+        return lambda t: base + urllib.parse.quote(t, safe="")
 
     def image(self, c, emb):
         return "/app/media/" + urllib.parse.quote(emb["id"])
