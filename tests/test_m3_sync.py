@@ -52,7 +52,38 @@ def test_unchanged_sync_is_cheap(abc):
     world.fetcher.log.clear()
     rep = alice.sync(world.fetcher)[bob.iid]
     assert rep.unchanged
-    assert len(world.fetcher.log) == 2  # identity + checkpoint head
+    assert world.fetcher.log == [world.url("bob") + "coulomb/views/mine/head.cbor"]  # (the head alone)
+
+
+def test_the_identity_is_read_hourly_or_when_a_head_needs_it(abc, monkeypatch):
+    """Between reads of an identity (IDENTITY_EVERY_MS), a check reads only
+    the head; a checkpoint signed under a newer authority has the identity
+    read in the same sync."""
+    from coulomb import sync
+
+    world, alice, bob, *_ = abc
+    t = [sync.now_ms()]
+    monkeypatch.setattr(sync, "now_ms", lambda: t[0])
+    ident = world.url("bob") + "coulomb/identity.cbor"
+    alice.sync(world.fetcher)
+    world.fetcher.log.clear()
+    t[0] += sync.IDENTITY_EVERY_MS - 1
+    alice.sync(world.fetcher)
+    assert ident not in world.fetcher.log
+    t[0] += 1  # (an hour since)
+    alice.sync(world.fetcher)
+    assert ident in world.fetcher.log
+
+    # bob's authority changes: his next checkpoint names it, and alice reads it then
+    from coulomb.crypto import SigningKey
+
+    bob.set_services([{"kind": "sequencer", "url": "https://seq.example/", "key": SigningKey.generate().public}])
+    bob.create({"type": POST, "text": "after the change"})
+    world.build_publish(bob, "bob")
+    world.fetcher.log.clear()
+    rep = alice.sync(world.fetcher)[bob.iid]
+    assert ident in world.fetcher.log and not rep.unchanged
+    assert alice.store.last_seen(bob.iid)[1] == bob.authority.rev
 
 
 def test_unrelated_change_fetches_little(abc):

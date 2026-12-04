@@ -681,6 +681,9 @@ class Fetcher(Protocol):
     def get(self, url: str) -> bytes | NotFound | Error     # implementations: HTTP, directory, in-memory (tests)
 
 sync_source(sub, store) -> SyncReport:
+    if read sub.id's identity within IDENTITY_EVERY_MS (1 h):       # most checks: the head alone
+        cp = head that verifies against the held authority; on any failure (incl. a cp["auth"]
+             newer than held) fall through and read the identity as below
     env  = fetch_first_ok(loc + "coulomb/identity.cbor" for loc in known_locations ++ sub.locations)
     auth = verify_identity(env, sub.id, store.last_seen(sub.id))
     if loc not in auth.locations: auth = refetch from auth.locations   # the identity moved (see below)
@@ -694,6 +697,8 @@ sync_source(sub, store) -> SyncReport:
     payloads = fetch + check digest for live entries (and embeds per policy)
     store.commit_atomically(env, cp, proof_nodes, entries, payloads)   # then derive
 ```
+
+**Reading the identity.** A checkpoint names the authority it was signed under (`auth`: generation, revision, digest), so a reader that read an identity within the last hour checks only the head against the authority it holds. An unchanged site then costs one request per check. A head signed under a newer authority (a device added, a location changed) has the identity read in the same sync. The hourly re-read bounds how late a reader learns of a removed device or a move.
 
 **Evolving locations.** An identity has any number of canonical locations, in order of preference, and any admin device can change them with a new authority revision. Readers try the locations of the newest authority they've verified before their own hints (e.g. the address they followed). A location that lags (a mirror catching up) or serves no checkpoint is skipped in favor of the next one. To move, the owner adds the new address, makes it primary, then retires the old one while still publishing there. The old copy then carries an authority that lists only the new addresses. A reader who arrives through the old link verifies that authority, sees it was found at an address no longer listed, and re-fetches the identity from the listed ones. Once readers have seen the move, the old address can go stale or disappear.
 

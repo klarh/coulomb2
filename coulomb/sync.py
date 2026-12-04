@@ -10,6 +10,7 @@ Two paths:
 
 from __future__ import annotations
 
+import time
 import weakref
 from dataclasses import dataclass, field
 from dataclasses import replace as dc_replace
@@ -34,6 +35,15 @@ from .transport import Fetcher, FetchError
 from .writer import COMMIT_MAX, check_commit, commit_digest
 
 RECORD_MAX = 256 * 1024
+# How often a reader re-reads an identity it holds: in between, a check reads
+# only the head, whose checkpoint names the authority it was signed under (a
+# newer one: read then). This bounds how late a reader learns of a removed
+# device or a move.
+IDENTITY_EVERY_MS = 3_600_000
+
+
+def now_ms() -> int:
+    return int(time.time() * 1000)
 
 
 class SyncError(Exception):
@@ -515,25 +525,47 @@ def _drop(store: Store, eid: bytes):
         store.forget_object(ent.entry["v"])
 
 
+def _held_identity(store: Store, iid: bytes) -> VerifiedAuthority | None:
+    """The authority we hold for `iid`, if it was read within IDENTITY_EVERY_MS."""
+    at, env = store.get_meta("sub_auth_at:" + iid.hex()), store.envelope(iid)
+    if at is None or env is None or not 0 <= now_ms() - at < IDENTITY_EVERY_MS:
+        return None
+    try:
+        return verify_identity(env, iid, store.last_seen(iid))
+    except ValueError:
+        return None
+
+
 def sync_source(store: Store, iid: bytes, fetcher: Fetcher, fetch_embeds: bool = False,
                 use_packs: bool = True) -> SyncReport:
     sub = subscriptions(store).get(iid)
     if sub is None:
         raise SyncError("not subscribed")
     report = SyncReport(iid)
-    auth, base = fetch_identity(store, iid, sub["locations"], fetcher)
-    if auth.locations and base not in auth.locations:
-        # found at an address the identity no longer lists (it moved): its current
-        # locations may hold a newer authority, which newer checkpoints rely on
+    auth = _held_identity(store, iid)
+    if auth is not None:  # (read lately: the head alone, checked against it)
         try:
-            auth, base = fetch_identity(store, iid, auth.locations, fetcher)
-        except SyncError:
-            pass
-    try:
-        cp, cpd, base = fetch_checkpoint_any(store, auth, [*auth.locations, base, *sub["locations"]], fetcher)
-    except SiblingCheckpoint:  # a parallel push by another of their devices: not newer (C.D)
-        report.unchanged = True
-        return report
+            cp, cpd, base = fetch_checkpoint_any(store, auth, [*auth.locations, *sub["locations"]], fetcher)
+        except SiblingCheckpoint:
+            report.unchanged = True
+            return report
+        except (SyncError, FetchError, ValueError):
+            auth = None  # (signed under a newer authority, moved, or failing: read the identity too)
+    if auth is None:
+        auth, base = fetch_identity(store, iid, sub["locations"], fetcher)
+        if auth.locations and base not in auth.locations:
+            # found at an address the identity no longer lists (it moved): its current
+            # locations may hold a newer authority, which newer checkpoints rely on
+            try:
+                auth, base = fetch_identity(store, iid, auth.locations, fetcher)
+            except SyncError:
+                pass
+        store.set_meta("sub_auth_at:" + iid.hex(), now_ms())
+        try:
+            cp, cpd, base = fetch_checkpoint_any(store, auth, [*auth.locations, base, *sub["locations"]], fetcher)
+        except SiblingCheckpoint:  # a parallel push by another of their devices: not newer (C.D)
+            report.unchanged = True
+            return report
     report.checkpoint_seq = cp["seq"]
     prev_cpd = store.get_meta("sub_cp:" + iid.hex())
     if prev_cpd == cpd:
