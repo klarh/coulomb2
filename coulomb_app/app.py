@@ -46,6 +46,8 @@ from .theme import (
     title,
 )
 
+AGGREGATE_CHOICES = (("", "Off"), ("index", "Index my posts"), ("serve", "Index and serve copies"))  # (profile.py)
+
 WEB = sys.platform == "emscripten"
 FAILED = object()  # run()'s result when the call raised (the message is in the status line)
 REACTIONS = render.REACTIONS
@@ -1262,6 +1264,11 @@ class CoulombApp(toga.App):
             self.publish_soon(reset=True)
             await self._people_loaded()
 
+    async def on_aggregate(self, widget):
+        level = {t: v for v, t in AGGREGATE_CHOICES}.get(widget.value)
+        if await self.run("Saving", "set_aggregate", self.pid, level) is not FAILED:
+            self.publish_soon(reset=True)
+
     async def _people_loaded(self):
         fs = await self.run("Loading", "following", self.pid)
         st = await self.run("Loading", "preferences", self.pid)
@@ -1273,6 +1280,11 @@ class CoulombApp(toga.App):
                                              "know, nobody else does, and nobody gets a \u201cfollowed you\u201d "
                                              "notice. Turning it off can't recall copies others already have.",
                                              margin_bottom=M))
+            pick = theme.selection([t for _, t in AGGREGATE_CHOICES])
+            pick.value = dict(AGGREGATE_CHOICES)[st.get("aggregate") or ""]
+            pick.on_change = self.on_aggregate
+            self.following_box.add(row(Text("Aggregators", style=Pack(flex=1)), pick, margin_bottom=M,
+                                       align_items="center"))
         for f in [] if fs is FAILED else fs:
             self.following_box.add(row(avatar(f["name"] or "?"), col(
                 Text(f["name"] or "Unknown", style=Pack(font_weight="bold")),

@@ -69,6 +69,7 @@ CREATE TABLE IF NOT EXISTS subs(id BLOB PRIMARY KEY, body BLOB);
 CREATE TABLE IF NOT EXISTS sub_keys(source BLOB, sel INT, key BLOB, value BLOB, entity BLOB,
     PRIMARY KEY(source, sel, key));
 CREATE INDEX IF NOT EXISTS sub_keys_entity ON sub_keys(source, entity);
+CREATE INDEX IF NOT EXISTS sub_keys_key ON sub_keys(key);
 CREATE TABLE IF NOT EXISTS packs(digest BLOB PRIMARY KEY, meta BLOB, objects BLOB, kind TEXT, first BLOB, last BLOB);
 CREATE INDEX IF NOT EXISTS packs_range ON packs(kind, first);
 CREATE TABLE IF NOT EXISTS new_nodes(digest BLOB PRIMARY KEY);

@@ -443,7 +443,7 @@ class Repo:
 
     def _publish_authority(self, *, writers=None, publishers=None, locations=None, gen=None, chain="keep",
                            controller: SigningKey | None = None, retired="keep", revoked=None, box="keep",
-                           services="keep"):
+                           services="keep", aggregate="keep"):
         """Sign and store the next authority state, as the controller or as an
         admin (the envelope then carries this device's admin cert)."""
         cur = self.authority
@@ -465,6 +465,7 @@ class Repo:
             revoked,
             cur.box if box == "keep" else box,
             cur.services if services == "keep" else services,
+            cur.aggregate if aggregate == "keep" else aggregate,
         )
         new_env = make_envelope(env["genesis"], env["chain"] if chain == "keep" else chain, auth, admin)
         # our own location factors are met by publishing this to them (readers check that)
@@ -851,6 +852,11 @@ class Repo:
         """(Admin.) The identity's live services (C.B.9): [{"kind": "inbox" |
         "prekeys" | "sequencer", "url", "key": the service's public key}]."""
         self._publish_authority(services=[{"kind": s["kind"], "url": s["url"], "key": s["key"]} for s in services])
+
+    def set_aggregate(self, level: str | None):
+        """(Admin.) Consent to aggregation (C.A.1): None, "index" (services may
+        watch heads and answer with pointers) or "serve" (also serve copies)."""
+        self._publish_authority(aggregate=level)
 
     def set_locations(self, locations: list[str]):
         self._publish_authority(locations=locations)

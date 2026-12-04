@@ -350,6 +350,29 @@ it, a chat updates live (`GET /app/events`, a long poll per open page, which
 also has the server fetch new messages sooner), keeps what you're typing,
 sends on Enter, and shows what you send at once.
 
+## Aggregation
+
+People opt in: `Profile.set_aggregate` (the web front end's Devices page, the app's
+People settings) puts `aggregate: "index"` or `"serve"` in the identity's authority. Without it,
+no aggregation service reads them. An operator serves the identities they trust, of those who
+consented:
+
+    coulomb-serve --roles all,heads,query,cache \
+        --trust c1i…=https://alice.example/ --trust-seed c1i…=https://me.example/ --trust-hops 1 \
+        --trust-list LISTID=https://bob.example/ --block c1i… --agg-dir ./aggregate
+
+* `heads`: a head relay. It keeps each member's latest head and a log of changes, and no content.
+  `aggregate.relay_sync` checks only the heads that changed, verifies each one as if fetched,
+  and checks every source directly once an hour.
+* `query`: pointers across the set (replies, quotes, reactions, mentions, tags, a timeline),
+  with no records. Readers fetch the content from the author or a cache.
+* `cache`: `GET /c/<identity>/<path>`, immutable files only, for `"serve"` consent. Media only
+  with `--cache-media`; `--block-hash` refuses objects. `aggregate.CacheFetcher` tries caches
+  first.
+
+Lists (`aggregate.list_record`, `list_item`: trust, curate, starter, mute, block) and labels
+(`aggregate.label`, read with `labels_for`) are ordinary records. Design: C.A.
+
 ## Status
 
 Milestones M0–M5 of the design are implemented and tested (`tests/test_m*.py`).

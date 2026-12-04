@@ -31,6 +31,7 @@ ENVELOPE_MAX = 256 * 1024
 WRITER_ID_LEN = 16
 POLICY_DEPTH, POLICY_LEAVES, POLICY_LOCATIONS = 4, 16, 8
 SERVICES_MAX, SERVICE_KINDS = 8, frozenset({"inbox", "prekeys", "sequencer"})  # C.B.9 (witnesses are the reader's)
+AGGREGATE = ("index", "serve")  # C.A.1: what aggregation services may do (absent: nothing)
 RECOVERY_MAX = 64  # recovery events per identity (each needs the owner's own factors)
 
 
@@ -306,7 +307,7 @@ def retired_digest(body: dict) -> bytes:
 
 
 def make_authority(iid, gen, rev, locations, writers, publishers, prev, at, controller: SigningKey, retired=None,
-                   revoked=(), box=None, services=None):
+                   revoked=(), box=None, services=None, aggregate=None):
     """writers: {writer_id: grant}; publishers: {pubkey: [views]};
     retired: digest of the latest retired-writers link, if any; revoked: admin
     keys revoked in this generation; box: the identity's box key
@@ -331,6 +332,8 @@ def make_authority(iid, gen, rev, locations, writers, publishers, prev, at, cont
         body["box"] = box
     if services:
         body["services"] = [dict(s) for s in services]
+    if aggregate is not None:
+        body["aggregate"] = aggregate
     return controller.sign_struct("authority", body)
 
 
@@ -361,6 +364,11 @@ class VerifiedAuthority:
     chain: bytes | None = None  # digest of the latest recovery event (None: never recovered)
     box: dict | None = None  # the identity's box key {"n", "suite", "pub", "tag", "prev"?: [n, tag]} (C.B.2)
     services: list = field(default_factory=list)  # live services [{"kind", "url", "key"}] (C.B.9)
+    aggregate: str | None = None  # consent to aggregation (C.A.1): None, "index" or "serve"
+
+    def allows(self, what: str) -> bool:
+        """May aggregation services do `what` ("index" or "serve") for this identity?"""
+        return self.aggregate is not None and AGGREGATE.index(self.aggregate) >= AGGREGATE.index(what)
 
     def service(self, kind: str) -> dict | None:
         return next((s for s in self.services if s["kind"] == kind), None)
@@ -552,6 +560,8 @@ def verify_identity(env, expected_id: bytes, last_seen=None, served=None) -> Ver
         _require(isinstance(s, dict) and set(s) == {"kind", "url", "key"} and s["kind"] in SERVICE_KINDS
                  and valid_location(s["url"]), "bad service")
         check_pubkey(s["key"])
+    aggregate = auth.get("aggregate")
+    _require(aggregate is None or aggregate in AGGREGATE, "bad aggregate")
 
     digest = struct_digest("authority", auth)
 
@@ -582,4 +592,5 @@ def verify_identity(env, expected_id: bytes, last_seen=None, served=None) -> Ver
         chain=head,
         box=box,
         services=list(services),
+        aggregate=aggregate,
     )

@@ -52,6 +52,9 @@ from microblog.app import App
 from . import destinations as dst
 from .models import Post
 
+# consent to aggregation (C.A.1): (value, as shown)
+AGGREGATE_CHOICES = (("", "Off"), ("index", "Index my posts"), ("serve", "Index and serve copies"))
+
 WEB = sys.platform == "emscripten"
 
 
@@ -959,9 +962,17 @@ class Profile:
         self.app.unfollow(parse_identity(identity.strip()))
 
     def preferences(self) -> dict:
-        """Identity-wide settings (in the personal box): {"public_follows",
-        "message_backup", "rooms_in_list"}. (Not `settings`: that's this device's profile.json.)"""
-        return {**self.app.settings(), **self.chat.settings()}
+        """Identity-wide settings: {"public_follows", "message_backup",
+        "rooms_in_list"} (in the personal box) and "aggregate" (in the
+        authority: None, "index" or "serve", C.A.1). (Not `settings`: that's
+        this device's profile.json.)"""
+        return {**self.app.settings(), **self.chat.settings(), "aggregate": self.repo.authority.aggregate}
+
+    def set_aggregate(self, level: str | None):
+        """(Admin.) Consent to aggregation services: None, "index" (they may
+        point to your posts) or "serve" (also serve copies of them)."""
+        self.repo.set_aggregate(level or None)
+        return self.preferences()
 
     def set_public_follows(self, on: bool):
         """"Publish who I follow" (off: follows are sealed in the box)."""

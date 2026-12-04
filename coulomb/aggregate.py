@@ -1,0 +1,721 @@
+"""Aggregation (design C.A): layer 4 of C.L, for a trusted set of identities
+that consented.
+
+  * TrustedSet: who an operator's services cover, from pluggable sources
+    (an explicit list, k hops of public follows, subscribed lists), minus
+    blocks. Only identities whose authority consents (`aggregate`, C.A.1)
+    are indexed.
+  * Aggregator: the engine the three services share. It reads its members'
+    heads (one request each per check, II.13), keeps their index entries
+    without the records (pointers only), and reads the public follows and
+    list items that sources need. Its stores are used from one thread.
+  * Heads (role "heads"): a head relay. It keeps no content: each member's
+    latest verified head and a bounded log of changes. Readers verify every
+    head as if they had fetched it (`relay_sync`).
+  * Query (role "query"): answers across the set with pointers (skeletons):
+    replies, quotes, reactions, mentions, tags, a timeline. Readers fetch
+    the content from a cache or the author.
+  * Cache (role "cache"): serves members' immutable files by hash, for
+    those whose consent is "serve"; media only if the operator allows it.
+    Objects are checked against the origin again after their owner's head
+    changes, or hourly, so deletions are followed.
+
+Lists (C.A.4) and labels (C.A.5) are records of their own: `list_record`,
+`list_item`, `label`; `labels_for` reads the labels a store holds.
+"""
+
+from __future__ import annotations
+
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import ClassVar
+
+from . import layout
+from .checkpoint import SiblingCheckpoint
+from .codec import decode, encode
+from .ids import (
+    b32,
+    identity_text,
+    is_oid,
+    object_id,
+    parse_identity,
+    prefix_range,
+    split_oid,
+    unb32,
+)
+from .index import links_prefix, time_prefix
+from .services import Service, ServiceError, now_ms
+from .store import Store
+from .sync import (
+    Selection,
+    SyncError,
+    check_head,
+    follow,
+    subscriptions,
+    sync_source,
+    unfollow,
+)
+from .transport import FetchError
+
+CHECK_EVERY_MS = 10 * 60_000  # how often members' heads are checked (pings come sooner)
+MEMBERS_EVERY_MS = 3_600_000  # how often the trusted set is worked out again
+HEADS_WINDOW_MS = 7 * 86_400_000  # the head relay's log of changes
+CHANGES_MAX = 500  # heads in one answer
+PING_EVERY_MS = 10_000  # per member
+QUERY_MAX = 100
+SET_MAX = 10_000
+REVALIDATE_MS = 3_600_000  # a cached object is checked against its origin again after this
+CACHE_TTL_MS = 30 * 86_400_000
+CACHE_FILE_MAX = 1024 * 1024
+CACHE_MEDIA_MAX = 8 * 1024 * 1024
+DIRECT_EVERY_MS = 3_600_000  # readers using a relay still check each source directly this often
+
+LIST = "coulomb.list@1"
+LISTITEM = "coulomb.listitem@1"
+LABEL = "coulomb.label@1"
+PURPOSES = ("trust", "curate", "starter", "mute", "block")
+
+
+# --- lists and labels (C.A.4, C.A.5) --------------------------------------------------------
+
+
+def list_record(name: str, purpose: str, about: str | None = None) -> dict:
+    if purpose not in PURPOSES:
+        raise ValueError(f"a list's purpose is one of {', '.join(PURPOSES)}")
+    if not isinstance(name, str) or not 0 < len(name) <= 200:
+        raise ValueError("a list needs a name")
+    rec = {"type": LIST, "name": name, "purpose": purpose}
+    if about:
+        rec["about"] = str(about)[:1000]
+    return rec
+
+
+def list_item(list_id: bytes, subject: bytes, location: str | None = None, note: str | None = None) -> dict:
+    """An item of a list: `subject` is an identity, an entity or a blob id;
+    `location`: where an identity lives (so a reader of the list can follow)."""
+    if not is_oid(list_id) or not isinstance(subject, bytes):
+        raise ValueError("a list item names its list and a subject")
+    rec = {"type": LISTITEM, "links": [["listitem", list_id]], "list": list_id, "subject": subject}
+    if location:
+        rec["location"] = location if location.endswith("/") else location + "/"
+    if note:
+        rec["note"] = str(note)[:500]
+    return rec
+
+
+def label(subject: bytes, value: str, neg: bool = False, note: str | None = None) -> dict:
+    if not isinstance(subject, bytes) or not isinstance(value, str) or not 0 < len(value) <= 64:
+        raise ValueError("a label names a subject and a value")
+    rec = {"type": LABEL, "links": [["label", subject]], "subject": subject, "value": value}
+    if neg:
+        rec["neg"] = True
+    if note:
+        rec["note"] = str(note)[:500]
+    return rec
+
+
+def _records(store: Store, prefix: bytes, owner: bytes | None = None, rtype: str | None = None):
+    """(entity id, record) of the live entities under a `links` prefix."""
+    for k, _ in store.range("links", *prefix_range(prefix), owner=owner):
+        from .ids import entity_of_key
+
+        e = store.entity(entity_of_key(k))
+        if e is not None and e.live and isinstance(e.record, dict) and (rtype is None or e.record.get("type") == rtype):
+            yield e.id, e.record
+
+
+def labels_for(store: Store, subject: bytes, labelers=None) -> dict[str, list[bytes]]:
+    """{value: [labelers]} of the labels on `subject` this store holds (from
+    `labelers` only, if given); a `neg` label from the same labeler cancels
+    its label."""
+    got: dict[tuple[bytes, str], bool] = {}
+    for eid, rec in _records(store, links_prefix("label", subject), rtype=LABEL):
+        who = split_oid(eid)[0]
+        if labelers is not None and who not in labelers:
+            continue
+        key = (who, rec.get("value"))
+        got[key] = got.get(key, True) and not rec.get("neg")
+    out: dict[str, list[bytes]] = {}
+    for (who, value), on in sorted(got.items()):
+        if on and isinstance(value, str):
+            out.setdefault(value, []).append(who)
+    return out
+
+
+def list_members(store: Store, list_id: bytes) -> dict[bytes, list[str]]:
+    """{subject: [location]} of a list's items this store holds."""
+    out: dict[bytes, list[str]] = {}
+    for _, rec in _records(store, links_prefix("listitem", list_id), owner=split_oid(list_id)[0], rtype=LISTITEM):
+        subject = rec.get("subject")
+        if isinstance(subject, bytes):
+            out[subject] = [rec["location"]] if isinstance(rec.get("location"), str) else []
+    return out
+
+
+# --- the trusted set (C.A.2) ----------------------------------------------------------------
+
+
+@dataclass
+class TrustedSet:
+    """Who an operator's services cover. Sources: `explicit` [(iid,
+    [locations])]; `hops` {"seeds": [(iid, [locations])], "k": n} (public
+    follows only); `lists` [(list entity id, [owner's locations])]. Minus
+    `blocks`; at most `max_members`."""
+
+    explicit: list = field(default_factory=list)
+    hops: dict | None = None
+    lists: list = field(default_factory=list)
+    blocks: set = field(default_factory=set)
+    max_members: int = SET_MAX
+
+    def describe(self) -> dict:
+        """What the services say they cover (in /.well-known/coulomb.json)."""
+        out: dict = {"explicit": [identity_text(i) for i, _ in self.explicit]}
+        if self.hops:
+            out["hops"] = {"seeds": [identity_text(i) for i, _ in self.hops["seeds"]], "k": self.hops["k"]}
+        if self.lists:
+            out["lists"] = [b32(lid) for lid, _ in self.lists]
+        out["max"] = self.max_members
+        return out
+
+    @classmethod
+    def parse(cls, explicit=(), seeds=(), k: int = 0, lists=(), blocks=(), max_members: int = SET_MAX):
+        """From command-line forms: "ID=URL" (explicit, seeds), "LISTID=URL"
+        (a list, at its owner's location), "ID" (blocks)."""
+        def pair(s: str):
+            ident, _, url = s.partition("=")
+            return parse_identity(ident.strip()), [url.strip()] if url.strip() else []
+
+        lst = []
+        for s in lists:
+            lid, _, url = s.partition("=")
+            lst.append((unb32(lid.strip()), [url.strip()] if url.strip() else []))
+        return cls([pair(s) for s in explicit], {"seeds": [pair(s) for s in seeds], "k": k} if seeds else None,
+                   lst, {parse_identity(b.strip()) for b in blocks}, max_members)
+
+
+# --- the engine ---------------------------------------------------------------------------
+
+
+class Aggregator:
+    """What the head relay, the query service and the cache share: the
+    trusted set, its members' verified heads and index entries (no
+    records), and the follows and list items its sources need. Two stores,
+    both used from one thread (`run`): `index` (members' heads and index
+    entries) and `graph` (follows and list items, with their records)."""
+
+    def __init__(self, trusted: TrustedSet, fetcher, path: str | Path | None = None, clock=now_ms,
+                 check_every_ms: int = CHECK_EVERY_MS, cache_media: bool = False, blocked_hashes=()):
+        self.trusted, self.fetcher, self.clock = trusted, fetcher, clock
+        self.path = Path(path) if path else None
+        self.check_every_ms, self.cache_media = check_every_ms, cache_media
+        self.blocked = set(blocked_hashes)
+        self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="aggregate")
+        self._stores: tuple[Store, Store] | None = None
+        self.members: dict[bytes, list[str]] = {}
+        self.indexed: set[bytes] = set()  # members whose consent was seen
+        self.serving: set[bytes] = set()  # members whose consent is "serve"
+        self._members_at = None
+        self.heads: Heads | None = None
+        self.query = False  # (whether a query service needs members' index entries)
+        self.errors: dict[bytes, str] = {}
+        self._stop = threading.Event()
+
+    # (the stores belong to the pool's one thread)
+    def run(self, fn, *a):
+        return self.pool.submit(lambda: fn(*a)).result()
+
+    def submit(self, fn, *a):
+        try:
+            return self.pool.submit(lambda: fn(*a))
+        except RuntimeError:  # closed
+            return None
+
+    @property
+    def index(self) -> Store:
+        return self._open()[0]
+
+    @property
+    def graph(self) -> Store:
+        return self._open()[1]
+
+    def _open(self) -> tuple[Store, Store]:
+        if self._stores is None:
+            if self.path:
+                from .files import DirFiles
+
+                p = self.path
+                for n in ("index", "graph"):
+                    (p / n).mkdir(parents=True, exist_ok=True)
+                self._stores = tuple(Store(str(p / n / "index.sqlite"), files=DirFiles(p / n / "files"),
+                                           cache=DirFiles(p / n / "cache")) for n in ("index", "graph"))
+            else:
+                self._stores = (Store(), Store())
+        return self._stores
+
+    def close(self):
+        self._stop.set()
+        self.pool.shutdown(wait=False)
+
+    # --- members ------------------------------------------------------------------------------
+
+    def refresh_members(self, force: bool = False) -> dict[bytes, list[str]]:
+        """Work out the trusted set again (hourly, or `force`). On the pool's thread."""
+        now = self.clock()
+        if not force and self._members_at is not None and now - self._members_at < MEMBERS_EVERY_MS:
+            return self.members
+        t, out = self.trusted, {}
+
+        def add(iid: bytes, locs) -> bool:
+            if iid in t.blocks or len(out) >= t.max_members:
+                return False
+            if iid not in out or not out[iid] and locs:
+                out[iid] = list(locs)
+            return True
+
+        for iid, locs in t.explicit:
+            add(iid, locs)
+        if t.hops:
+            frontier = list(t.hops["seeds"])
+            for iid, locs in frontier:
+                add(iid, locs)
+            for _ in range(max(0, int(t.hops.get("k", 0)))):
+                nxt = []
+                for iid, locs in frontier:
+                    for fid, flocs in self._public_follows(iid, locs).items():
+                        if fid not in out and flocs and add(fid, flocs):
+                            nxt.append((fid, flocs))
+                frontier = nxt
+        for lid, locs in t.lists:
+            for sid, slocs in self._list_items(lid, locs).items():
+                if slocs:
+                    add(sid, slocs)
+        gone = set(self.members) - set(out)
+        for iid in gone:
+            self._forget(iid)
+        self.members, self._members_at = out, now
+        return out
+
+    def _read_graph(self, iid: bytes, locs, prefix: bytes):
+        """Follow `iid` in the graph store with one more `links` selection
+        (records included) and read it."""
+        g = self.graph
+        sub = subscriptions(g).get(iid)
+        sels = list(sub["selections"]) if sub else []
+        if not any(s.map == "links" and s.prefix == prefix for s in sels):
+            sels.append(Selection("links", prefix))
+            follow(g, iid, list(locs) or (sub["locations"] if sub else []), sels)
+        try:
+            sync_source(g, iid, self.fetcher)
+        except (SyncError, FetchError, ValueError) as e:
+            self.errors[iid] = str(e)
+
+    def _public_follows(self, iid: bytes, locs) -> dict[bytes, list[str]]:
+        self._read_graph(iid, locs, links_prefix("follow"))
+        out = {}
+        for _, rec in _records(self.graph, links_prefix("follow"), owner=iid):
+            target = next((t for r, t in rec.get("links", []) if r == "follow"), None)
+            locations = [u for u in rec.get("locations") or [] if isinstance(u, str)]
+            if isinstance(target, bytes):
+                out[target] = locations
+        return out
+
+    def _list_items(self, lid: bytes, locs) -> dict[bytes, list[str]]:
+        self._read_graph(split_oid(lid)[0], locs, links_prefix("listitem", lid))
+        return list_members(self.graph, lid)
+
+    def _forget(self, iid: bytes):
+        self.indexed.discard(iid)
+        self.serving.discard(iid)
+        if iid in subscriptions(self.index):
+            unfollow(self.index, iid)
+        if self.heads is not None:
+            self.heads.drop(iid)
+
+    # --- checking heads ---------------------------------------------------------------------
+
+    def check(self, iid: bytes) -> bool:
+        """Check a member's head (on the pool's thread); True if it changed.
+        A member without consent is forgotten."""
+        locs = self.members.get(iid)
+        if locs is None:
+            return False
+        store = self.index
+        try:
+            auth, cp, cpd, _ = check_head(store, iid, self.fetcher, locs)
+        except SiblingCheckpoint:
+            return False
+        except (SyncError, FetchError, ValueError) as e:
+            self.errors[iid] = str(e)
+            return False
+        self.errors.pop(iid, None)
+        if not auth.allows("index"):
+            self._forget(iid)
+            return False
+        self.indexed.add(iid)
+        (self.serving.add if auth.allows("serve") else self.serving.discard)(iid)
+        last = store.latest_checkpoint(iid, "mine")[1]
+        changed = last != cpd
+        if changed:
+            store.save_checkpoint(cp, cpd)
+            if self.heads is not None:
+                self.heads.record(iid, cp, cpd)
+        if self.query:
+            if iid not in subscriptions(store):
+                follow(store, iid, list(auth.locations) or list(locs),
+                       [Selection("time", b""), Selection("links", b"")])
+                changed = True
+            if changed or store.get_meta("sub_cp:" + iid.hex()) != cpd:
+                try:
+                    sync_source(store, iid, self.fetcher, payloads=False, head=encode(cp))
+                except (SyncError, FetchError, ValueError) as e:
+                    self.errors[iid] = str(e)
+        return changed
+
+    def check_all(self) -> list[bytes]:
+        """One round: the trusted set (if due), then every member's head.
+        Returns the members whose head changed."""
+        def go():
+            self.refresh_members()
+            return [iid for iid in list(self.members) if self.check(iid)]
+        changed = self.run(go)
+        if changed and self.heads is not None:
+            self.heads.wake()
+        return changed
+
+    def start(self):
+        """Check members in the background, every `check_every_ms`."""
+        def loop():
+            while not self._stop.is_set():
+                try:
+                    self.check_all()
+                except Exception as e:  # noqa: BLE001 -- a bad round doesn't stop the next
+                    print(f"aggregate: {e}", flush=True)
+                self._stop.wait(self.check_every_ms / 1000)
+        threading.Thread(target=loop, name="aggregate-loop", daemon=True).start()
+
+    def describe(self) -> dict:
+        return {**self.trusted.describe(), "indexed": len(self.indexed)}
+
+
+# --- the head relay (C.A.3, 1) --------------------------------------------------------------
+
+
+class Heads(Service):
+    """A head relay: members' latest verified heads and a log of changes,
+    no content. ops: changes(cursor), head(iid), ping(iid), watch(wake),
+    info."""
+
+    kind = "heads"
+    ops: ClassVar[dict[str, str]] = {"changes": "changes", "head": "head", "ping": "ping", "watch": "watch", "info": "info"}
+    NS = "heads"
+
+    def __init__(self, key, agg: Aggregator, kv=None, clock=now_ms, net=None):
+        super().__init__(key, kv, clock, net)
+        self.agg = agg
+        agg.heads = self
+        self._lock = threading.Lock()
+
+    def record(self, iid: bytes, cp: dict, cpd: bytes):
+        with self._lock:
+            self.kv.putc(self.NS, "h/" + iid.hex(), {"cp": encode(cp), "d": cpd, "at": self.clock()})
+            n = int(self.kv.getc(self.NS, "n") or 0) + 1
+            while not self.kv.add(self.NS, f"log/{n:016d}", encode({"iid": iid}), HEADS_WINDOW_MS):
+                n += 1
+            self.kv.putc(self.NS, "n", n)
+
+    def drop(self, iid: bytes):
+        self.kv.delete(self.NS, "h/" + iid.hex())
+
+    def wake(self):
+        self._wake_all(self.NS, "w/")
+
+    def changes(self, req):
+        """{cursor, heads, reset}: every member head that changed after
+        `cursor` (0, or one older than the log: every head, with reset)."""
+        cursor = req["args"].get("cursor", 0)
+        if not isinstance(cursor, int) or cursor < 0:
+            raise ServiceError("bad cursor")
+        first = self.kv.scan(self.NS, "log/", limit=1)
+        newer = self.kv.scan(self.NS, "log/", after=f"log/{cursor:016d}")
+        top = int(newer[-1][0][4:]) if newer else max(cursor, int(self.kv.getc(self.NS, "n") or 0))
+        oldest = int(first[0][0][4:]) if first else top + 1
+        reset = cursor == 0 or oldest > cursor + 1  # (new, or older than the log: every head)
+        if reset:
+            iids = [bytes.fromhex(k[2:]) for k, _ in self.kv.scanc(self.NS, "h/")]
+        else:
+            iids = list(dict.fromkeys(decode(v)["iid"] for _, v in newer))
+        heads = []
+        for iid in iids[:CHANGES_MAX]:
+            h = self.kv.getc(self.NS, "h/" + iid.hex())
+            if h is not None:
+                heads.append(h["cp"])
+        return {"cursor": top, "heads": heads, "reset": reset}
+
+    def head(self, req):
+        iid = req["args"].get("iid")
+        h = self.kv.getc(self.NS, "h/" + iid.hex()) if isinstance(iid, bytes) else None
+        return {"head": h["cp"] if h else None, "indexed": iid in self.agg.indexed}
+
+    def ping(self, req):
+        """A member published: check its head soon (rate-limited)."""
+        iid = req["args"].get("iid")
+        if not isinstance(iid, bytes) or iid not in self.agg.members:
+            return False
+        if not self.kv.add(self.NS, "ping/" + iid.hex(), b"", PING_EVERY_MS):
+            return False
+
+        def go():
+            if self.agg.check(iid):
+                self.wake()
+        self.agg.submit(go)
+        return True
+
+    def watch(self, req):
+        return self._watch(self.NS, "w/", req["args"].get("wake"))
+
+    def info(self, req):
+        return self.agg.describe()
+
+
+# --- the query service (C.A.3, 2) ------------------------------------------------------------
+
+
+class Query(Service):
+    """Answers across the trusted set with pointers: [{entity, owner,
+    entry, cp, locations}], newest first, paged with `before` (the last
+    answer's `next`). ops: replies(target), quotes(target),
+    reactions(target), mentions(iid), tag(tag), timeline(type), info.
+    The content comes from a cache or the author; looking it up verifies it."""
+
+    kind = "query"
+    ops: ClassVar[dict[str, str]] = {"replies": "replies", "quotes": "quotes", "reactions": "reactions", "mentions": "mentions",
+           "tag": "tag", "timeline": "timeline", "info": "info"}
+
+    def __init__(self, key, agg: Aggregator, kv=None, clock=now_ms, net=None):
+        super().__init__(key, kv, clock, net)
+        self.agg = agg
+        agg.query = True
+
+    def _answer(self, map_: str, prefix: bytes, req) -> dict:
+        a = req["args"]
+        before, n = a.get("before"), a.get("n", 50)
+        if before is not None and not isinstance(before, bytes):
+            raise ServiceError("bad cursor")
+        n = max(1, min(int(n), QUERY_MAX))
+
+        def go():
+            store = self.agg.index
+            lo, hi = prefix_range(prefix)
+            if before is not None and lo <= before < (hi or before + b"\x00"):
+                hi = before
+            sel = {iid: [i for i, s in enumerate(sub["selections"]) if s.map == map_]
+                   for iid, sub in subscriptions(store).items() if iid in self.agg.indexed}
+            rows = store.q("SELECT source, sel, key, value, entity FROM sub_keys WHERE key>=? AND key<? "
+                           "ORDER BY key DESC LIMIT ?", lo, hi, (n + 1) * 2) if hi else \
+                store.q("SELECT source, sel, key, value, entity FROM sub_keys WHERE key>=? ORDER BY key DESC LIMIT ?",
+                        lo, (n + 1) * 2)
+            out, last = [], None
+            for source, s, key, value, eid in rows:
+                if s not in sel.get(source, ()):
+                    continue
+                if len(out) == n:
+                    break
+                env = store.envelope(source)
+                out.append({"entity": eid, "owner": source, "entry": decode(value),
+                            "cp": store.get_meta("sub_cp:" + source.hex()),
+                            "locations": list(env["auth"]["locations"]) if env else []})
+                last = key
+            more = len(out) == n and len(rows) > len(out)
+            return {"items": out, "next": last if more else None}
+        return self.agg.run(go)
+
+    def replies(self, req):
+        return self._answer("links", links_prefix("reply", req["args"]["target"]), req)
+
+    def quotes(self, req):
+        return self._answer("links", links_prefix("quote", req["args"]["target"]), req)
+
+    def reactions(self, req):
+        return self._answer("links", links_prefix("react", req["args"]["target"]), req)
+
+    def mentions(self, req):
+        return self._answer("links", links_prefix("mention", req["args"]["iid"]), req)
+
+    def tag(self, req):
+        t = req["args"]["tag"]
+        if not isinstance(t, str):
+            raise ServiceError("bad tag")
+        return self._answer("links", links_prefix("tag", t.lower()), req)
+
+    def timeline(self, req):
+        t = req["args"].get("type", "coulomb.microblog.post@1")
+        if not isinstance(t, str):
+            raise ServiceError("bad type")
+        return self._answer("time", time_prefix(t), req)
+
+    def info(self, req):
+        return self.agg.describe()
+
+
+# --- the cache (C.A.3, 3) -------------------------------------------------------------------
+
+
+class Cache(Service):
+    """Members' immutable files by hash, for those who consented to "serve":
+    GET /c/<identity>/<path>. Objects are checked against their origin
+    again after the owner's head changed, or hourly; a file the origin no
+    longer has goes. Blobs (media) only with `cache_media`."""
+
+    kind = "cache"
+    ops: ClassVar[dict[str, str]] = {"info": "info"}
+    NS = "cache"
+
+    def __init__(self, key, agg: Aggregator, kv=None, clock=now_ms, net=None):
+        super().__init__(key, kv, clock, net)
+        self.agg = agg
+
+    def info(self, req):
+        return {**self.agg.describe(), "media": self.agg.cache_media}
+
+    def serve(self, path: str) -> tuple[int, dict, bytes]:
+        ident, _, rel = path.partition("/")
+        try:
+            iid = parse_identity(ident)
+        except ValueError:
+            return 404, {}, b""
+        if not rel.startswith(layout.ROOT) or layout.is_mutable(rel) or ".." in rel.split("/"):
+            return 404, {}, b""
+        if iid not in self.agg.serving:
+            return 404, {}, b""
+        key = f"f/{iid.hex()}/{rel}"
+        hit = self.kv.getc(self.NS, key)
+        now = self.clock()
+        kind = "node" if rel.startswith(layout.ROOT + "n/") else "obj" if rel.startswith(layout.ROOT + "o/") else "file"
+        stale = hit is not None and kind == "obj" and (
+            now - hit["checked"] > REVALIDATE_MS or hit["checked"] < self._changed_at(iid))
+        if hit is None or stale:
+            data = self._fetch(iid, rel, kind)
+            if data is None:
+                self.kv.delete(self.NS, key)
+                return 404, {}, b""
+            hit = {"data": data, "checked": now}
+            self.kv.putc(self.NS, key, hit, CACHE_TTL_MS)
+        return 200, {"Content-Type": layout.content_type(rel), "Cache-Control": layout.cache_control(rel)}, hit["data"]
+
+    def _changed_at(self, iid: bytes) -> int:
+        h = self.agg.heads.kv.getc(Heads.NS, "h/" + iid.hex()) if self.agg.heads else None
+        return h["at"] if h else 0
+
+    def _fetch(self, iid: bytes, rel: str, kind: str) -> bytes | None:
+        from .tree import node_digest
+
+        for loc in self.agg.members.get(iid) or []:
+            try:
+                data = self.agg.fetcher.get(loc + rel)
+            except FetchError:
+                continue
+            if not isinstance(data, bytes):
+                continue
+            if len(data) > (CACHE_MEDIA_MAX if self.agg.cache_media else CACHE_FILE_MAX):
+                return None
+            name = rel.rsplit("/", 1)[-1].split(".")[0]
+            if kind == "node":
+                try:
+                    if node_digest(data) != unb32(name):
+                        continue
+                except ValueError:
+                    continue
+            elif kind == "obj":
+                oid = iid + unb32(name) if _is_digest(name) else None
+                if oid is None:
+                    continue
+                if object_id(iid, "record", data) == oid:
+                    pass
+                elif object_id(iid, "blob", data) == oid:
+                    if not self.agg.cache_media:
+                        return None
+                else:
+                    continue
+                if oid in self.agg.blocked or unb32(name) in self.agg.blocked:
+                    return None
+            return data
+        return None
+
+
+def _is_digest(name: str) -> bool:
+    try:
+        return len(unb32(name)) >= 32
+    except ValueError:
+        return False
+
+
+# --- readers --------------------------------------------------------------------------------
+
+
+def relay_sync(store: Store, net, relay: dict, fetcher, **sync_kw) -> dict:
+    """Sync this store's subscriptions through a head relay ({"url", "key"}):
+    the heads that changed since the last cursor are verified as if fetched
+    (`sync_source(head=...)`); sources not checked directly for
+    DIRECT_EVERY_MS are synced directly too, so a relay that withholds
+    heads is noticed. Returns {iid: SyncReport}."""
+    from .services import call
+
+    mk = "relay_cursor:" + relay["url"]
+    got = call(net, relay, "changes", {"cursor": store.get_meta(mk) or 0})
+    subs = subscriptions(store)
+    out = {}
+    for raw in got["heads"]:
+        try:
+            iid = decode(raw)["id"]
+        except (ValueError, KeyError, TypeError):
+            continue
+        if iid in subs:
+            try:
+                out[iid] = sync_source(store, iid, fetcher, head=raw, **sync_kw)
+            except (SyncError, FetchError, ValueError):
+                continue  # (verified like a fetched head: a bad one is skipped; the direct check catches up)
+    now = now_ms()
+    for iid in subs:
+        dk = "direct_at:" + iid.hex()
+        if iid not in out and now - (store.get_meta(dk) or 0) >= DIRECT_EVERY_MS:
+            try:
+                out[iid] = sync_source(store, iid, fetcher, **sync_kw)
+                store.set_meta(dk, now)
+            except (SyncError, FetchError, ValueError):
+                continue
+    store.set_meta(mk, got["cursor"])
+    return out
+
+
+class CacheFetcher:
+    """A fetcher that tries caches (C.A.3) first for immutable files of the
+    sources it knows: `owners` {location base: identity}. Everything is
+    verified downstream, as from any location."""
+
+    def __init__(self, inner, caches: list[str], owners: dict[str, bytes]):
+        self.inner, self.caches, self.owners = inner, list(caches), dict(owners)
+        self.hits = 0
+
+    def get(self, url: str, mutable: bool = False):
+        if not mutable:
+            for base, iid in self.owners.items():
+                if url.startswith(base):
+                    rel = url[len(base):]
+                    if rel.startswith(layout.ROOT) and not layout.is_mutable(rel):
+                        for c in self.caches:
+                            try:
+                                data = self.inner.get(f"{c}c/{identity_text(iid)}/{rel}")
+                            except FetchError:
+                                data = None
+                            if isinstance(data, bytes):
+                                self.hits += 1
+                                return data
+                    break
+        return self.inner.get(url, mutable) if mutable else self.inner.get(url)
+
+    def __getattr__(self, k):
+        return getattr(self.inner, k)
+

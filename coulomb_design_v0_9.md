@@ -2183,9 +2183,12 @@ service's own key. On top of that:
 
 ---
 
-## C.A — Aggregation: head relays, queries, caches, lists and labels (designed, not implemented)
+## C.A — Aggregation: head relays, queries, caches, lists and labels (core implemented)
 
-**Status:** designed (2026-12); nothing is implemented yet. This is layer 4 of C.L. It borrows
+**Status:** core implemented (2026-12): `coulomb/aggregate.py`, the `heads`, `query` and `cache`
+roles of `coulomb-serve`, tests in `tests/test_aggregate.py`. Not yet: proofs in query answers,
+the apps using a relay, query or cache, reports through the inbox, full-text search (C.A.8). This is
+layer 4 of C.L. It borrows
 Bluesky's split between a relay, feed skeletons, an AppView that serves reads, lists and labelers.
 It also takes the lessons Matrix operators report from automatic replication and moderation added
 late.
@@ -2360,6 +2363,9 @@ coulomb.label@1 {"subject": IdentityId | EntityId | blob digest, "value": text, 
   of wilfully not looking at what they carry.
 
 ### C.A.8 Order of work
+
+Done: 1; 2 (`relay_sync`; wake registration through `watch`); 3; 4 without proofs, and without app
+use yet; 5 (`CacheFetcher`); 6 for labels (`labels_for`) and refused hashes (`--block-hash`).
 
 1. The consent field: authority validation, an app setting, and the web front end's accounts.
 2. The head relay and readers' use of it (changes, wake registration, slow direct checks). This

@@ -462,6 +462,7 @@ class Web:
             "devices/cancel": (lambda: self._cancel_code(acct, sess), "Code cancelled."),
             "devices/approve": (lambda: self._approve(acct, sess, form), None),
             "password": (lambda: self._change_password(acct, sess, form), None),
+            "aggregate": (lambda: p().set_aggregate(form.get("level") or None), "Saved."),
         }
         whose = {route: None for route in own}
         actions = dict(own)
@@ -766,7 +767,7 @@ class Web:
             f"<td class=muted>{_when(d['at'])}</td></tr>" for d in p.devices())
         out = f"<h2>Your devices</h2><table>{rows}</table><h2>Add a device</h2>"
         if sess.pairing is None:
-            return out + (
+            return out + self._consent_form(acct, sess) + (
                 "<p>Use Coulomb on your phone or computer too: make a code here, then in the app's setup "
                 "choose <i>Join my identity from another device</i> and scan it (or paste its text).</p>"
                 f"<form method=post action=/app/devices/code>{csrf(sess)}"
@@ -793,6 +794,16 @@ class Web:
                     f"{approve}</div>")
         out += button(sess, "devices/cancel", "Cancel the code", "/app/devices")
         return out + self._password_form(sess), not reqs
+
+    def _consent_form(self, acct: Account, sess: Session) -> str:
+        from .profile import AGGREGATE_CHOICES
+
+        cur = acct.p.preferences()["aggregate"] or ""
+        opts = "".join(f"<option value='{v}'{' selected' if v == cur else ''}>{t}</option>"
+                       for v, t in AGGREGATE_CHOICES)
+        return (f"<h2>Aggregators</h2><form method=post action=/app/aggregate>{csrf(sess)}"
+                f"<input type=hidden name=back value=/app/devices><select name=level>{opts}</select>"
+                "<button>Save</button></form>")
 
     def _password_form(self, sess: Session) -> str:
         return ("<h2>Password</h2><form method=post action=/app/password>"

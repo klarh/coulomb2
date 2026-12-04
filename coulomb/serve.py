@@ -99,6 +99,7 @@ from .services import (
 )
 
 ROLES = ("inbox", "prekeys", "sequencer", "witness", "push", "host")
+AGG_ROLES = ("heads", "query", "cache")  # aggregation (C.A): only when named, with a trusted set
 CORS = {"Access-Control-Allow-Origin": "*", "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
         "Access-Control-Allow-Headers": "Content-Type", "Access-Control-Max-Age": "86400"}
 STATUS = {200: "200 OK", 204: "204 No Content", 303: "303 See Other", 403: "403 Forbidden", 404: "404 Not Found",
@@ -106,10 +107,14 @@ STATUS = {200: "200 OK", 204: "204 No Content", 303: "303 See Other", 403: "403 
 
 
 def make_roles(key: SigningKey, kv: KV, fetcher, roles=ROLES, tenants=(), open: bool = False,
-               clock=now_ms, net=None, public_url: str = "http://localhost:8080/", **host) -> dict[str, Service]:
+               clock=now_ms, net=None, public_url: str = "http://localhost:8080/", agg=None,
+               **host) -> dict[str, Service]:
     """{path: service} for the chosen roles, sharing one store and key.
+    `agg`: the aggregate.Aggregator the aggregation roles share.
     `host`: Host options (quota, open_signup)."""
     out: dict[str, Service] = {}
+    if agg is None and any(r in AGG_ROLES for r in roles):
+        raise ValueError("the aggregation roles need a trusted set (--trust, --trust-seed or --trust-list)")
     for r in roles:
         if r == "inbox":
             out["/inbox"] = Inbox(key, fetcher, kv, clock, tenants=tenants, open=open, net=net)
@@ -123,8 +128,13 @@ def make_roles(key: SigningKey, kv: KV, fetcher, roles=ROLES, tenants=(), open: 
             out["/push"] = Push(key, kv, clock, net)
         elif r == "host":
             out["/host"] = Host(key, kv, clock, net, base_url=public_url, fetcher=fetcher, **host)
+        elif r in AGG_ROLES:
+            from . import aggregate
+
+            cls = {"heads": aggregate.Heads, "query": aggregate.Query, "cache": aggregate.Cache}[r]
+            out["/" + r] = cls(key, agg, kv, clock, net)
         else:
-            raise ValueError(f"unknown role {r!r} (roles: {', '.join(ROLES)})")
+            raise ValueError(f"unknown role {r!r} (roles: {', '.join(ROLES + AGG_ROLES)})")
     return out
 
 
@@ -146,6 +156,11 @@ def server_info(roles: dict[str, Service], public_url: str, open: bool = False, 
         info["sites"] = host.sites_url + "{name}/"
         info["signup"] = "open" if host.open_signup else "invite"
     info["web"] = public_url + "app/" if web else None
+    agg = next((s.agg for s in roles.values() if s.kind in AGG_ROLES), None)
+    if agg is not None:
+        info["aggregate"] = agg.trusted.describe()
+        if "/cache" in roles:
+            info["cache"] = public_url + "c/{identity}/{path}"
     return info
 
 
@@ -220,6 +235,12 @@ def _respond(roles, method, path, body, headers, web, info):
         if view is not None:
             return 303, {"Location": view}, b""
         status, headers, out = host.serve(path[3:])
+        return status, {**headers, **CORS}, out if method == "GET" else b""
+    cache = roles.get("/cache")
+    if path.startswith("/c/") and cache is not None:
+        if method not in ("GET", "HEAD"):
+            return 405, {"Allow": "GET", **CORS}, b""
+        status, headers, out = cache.serve(path[3:])
         return status, {**headers, **CORS}, out if method == "GET" else b""
     svc = roles.get("/" + path.strip("/"))
     if svc is None:
@@ -474,7 +495,8 @@ def parse_args(argv=None):
                                                "store inside (delete DIR to start over)")
     p.add_argument("--invite", action="append", default=[], metavar="NAME",
                    help="print an invite for a site called NAME (repeatable; with the host role)")
-    p.add_argument("--roles", default="all", help="comma-separated: " + ", ".join(ROLES) + ", or all")
+    p.add_argument("--roles", default="all", help="comma-separated: " + ", ".join(ROLES) + ", or all; and "
+                   "the aggregation roles " + ", ".join(AGG_ROLES) + " (only when named, e.g. all,heads)")
     p.add_argument("--key", default="service.key", help="the server's signing key (created if missing)")
     p.add_argument("--store", default="memory:", help='"memory:", "sqlite:///path" or "postgres://…"')
     p.add_argument("--open", action="store_true", help="any identity listing this server may enroll")
@@ -497,6 +519,19 @@ def parse_args(argv=None):
     p.add_argument("--tls-key", help="... and this key")
     p.add_argument("--sites-url", help="serve sites from this address of their own (with --sites-listen)")
     p.add_argument("--sites-listen", metavar="HOST:PORT", help="... listening here for it")
+    g = p.add_argument_group("aggregation (the heads, query and cache roles: identities that consented, of these)")
+    g.add_argument("--trust", action="append", default=[], metavar="ID=URL", help="cover this identity; repeatable")
+    g.add_argument("--trust-seed", action="append", default=[], metavar="ID=URL",
+                   help="... and whoever it publicly follows, to --trust-hops hops")
+    g.add_argument("--trust-hops", type=int, default=1, metavar="K")
+    g.add_argument("--trust-list", action="append", default=[], metavar="LIST=URL",
+                   help="... and the identities on this list (its id, at its owner's location)")
+    g.add_argument("--block", action="append", default=[], metavar="ID", help="never cover this identity")
+    g.add_argument("--block-hash", action="append", default=[], metavar="HASH",
+                   help="never cache this object (its id or hash, base32)")
+    g.add_argument("--cache-media", action="store_true", help="the cache keeps media too (default: records only)")
+    g.add_argument("--agg-dir", metavar="DIR", help="where aggregation keeps what it read (default: in memory; "
+                                                    "DIR/aggregate with --dev)")
     _with_config(p, argv)
     a = p.parse_args(argv)
     if bool(a.sites_url) != bool(a.sites_listen):
@@ -508,7 +543,10 @@ def parse_args(argv=None):
             p.error("--sites-listen is host:port, e.g. 127.0.0.1:8081")
     if a.dev:
         d = Path(a.dev)
-        a.key, a.store, a.open, a.roles = str(d / "service.key"), f"sqlite:///{d / 'state.db'}", True, "all"
+        extra = [r for r in a.roles.split(",") if r.strip() in AGG_ROLES]
+        a.key, a.store, a.open = str(d / "service.key"), f"sqlite:///{d / 'state.db'}", True
+        a.roles = ",".join(["all", *extra])
+        a.agg_dir = a.agg_dir or str(d / "aggregate")
         a.web = True
     a.public_url = public_url(a)
     return a
@@ -528,7 +566,8 @@ def build(a) -> dict[str, Service]:
     from .ids import parse_identity
     from .transport import HttpFetcher
 
-    roles = ROLES if a.roles == "all" else tuple(r.strip() for r in a.roles.split(",") if r.strip())
+    names = [r.strip() for r in a.roles.split(",") if r.strip()]
+    roles = tuple(dict.fromkeys(x for r in names for x in (ROLES if r == "all" else (r,))))
     tenants = []
     for t in a.tenant:
         iid, _, url = t.partition("=")
@@ -540,7 +579,17 @@ def build(a) -> dict[str, Service]:
     kv = open_kv(a.store, now_ms)
     kv.put("server", "public_url", a.public_url.encode())  # (for `coulomb-serve invite` later)
     kv.put("server", "sites_url", (a.sites_url or "").encode())
-    return make_roles(load_key(a.key), kv, HttpFetcher(), roles, tenants, a.open, public_url=a.public_url,
+    fetcher, agg = HttpFetcher(), None
+    if any(r in AGG_ROLES for r in roles):
+        from .aggregate import Aggregator, TrustedSet
+        from .ids import unb32
+
+        trusted = TrustedSet.parse(a.trust, a.trust_seed, a.trust_hops, a.trust_list, a.block)
+        if not (trusted.explicit or trusted.hops or trusted.lists):
+            raise SystemExit("coulomb-serve: the aggregation roles need --trust, --trust-seed or --trust-list")
+        agg = Aggregator(trusted, fetcher, a.agg_dir, cache_media=a.cache_media,
+                         blocked_hashes=[unb32(h) for h in a.block_hash])
+    return make_roles(load_key(a.key), kv, fetcher, roles, tenants, a.open, public_url=a.public_url, agg=agg,
                       quota=a.quota_mb * 1024 * 1024, open_signup=a.open_signup, sites_url=a.sites_url or None)
 
 
@@ -582,7 +631,7 @@ def admin(argv) -> int:
         return 2
     kv = open_kv(a.store, now_ms)
     public = (kv.get("server", "public_url") or b"http://localhost:8080/").decode()
-    roles = make_roles(load_key(a.key), kv, None, ROLES if a.roles == "all" else a.roles.split(","),
+    roles = make_roles(load_key(a.key), kv, None, [r for r in (ROLES if a.roles == "all" else a.roles.split(",")) if r not in AGG_ROLES],
                        public_url=public, sites_url=(kv.get("server", "sites_url") or b"").decode() or None)
     host = roles.get("/host")
     if not isinstance(host, Host):
@@ -631,6 +680,12 @@ def main(argv=None):  # pragma: no cover -- a server entry point
         except ValueError as e:
             raise SystemExit(f"coulomb-serve: --web-apps: {e}") from None
         print(f"\nin a browser (no app needed): {a.public_url}app/", flush=True)
+    agg = next((s.agg for s in roles.values() if s.kind in AGG_ROLES), None)
+    if agg is not None:
+        agg.start()
+        print(f"\naggregating: {len(agg.trusted.explicit)} trusted, "
+              f"{len(agg.trusted.hops['seeds']) if agg.trusted.hops else 0} seeds, {len(agg.trusted.lists)} lists "
+              f"(identities that consented only)", flush=True)
     info = server_info(roles, a.public_url, a.open, web is not None)
     print(f"what it offers: {a.public_url}{WELL_KNOWN.lstrip('/')}", flush=True)
     if a.dev:

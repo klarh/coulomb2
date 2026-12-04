@@ -353,6 +353,19 @@ def test_change_password(server):
     assert "Sign out" in b.post("/app/login", name="erin", password="abcdefgh")[1]
 
 
+def test_consent_to_aggregators(server):
+    a = Browser(server)
+    a.post("/app/signup", name="gil", password="12345678")
+    _, page = a.get("/app/devices")
+    assert "<option value='' selected>Off</option>" in page
+    a.post("/app/aggregate", level="serve", back="/app/devices")
+    assert "<option value='serve' selected>" in a.get("/app/devices")[1]
+    acct = server.web.accounts["gil"]
+    assert acct.run(lambda: acct.p.repo.authority.aggregate) == "serve"
+    a.post("/app/aggregate", level="", back="/app/devices")
+    assert acct.run(lambda: acct.p.repo.authority.aggregate) is None
+
+
 def test_everyone_and_people_not_followed(server):
     alice, bob, carol = Browser(server), Browser(server), Browser(server)
     alice.post("/app/signup", name="alice", display="Alice", password="correct horse")

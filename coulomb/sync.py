@@ -536,36 +536,59 @@ def _held_identity(store: Store, iid: bytes) -> VerifiedAuthority | None:
         return None
 
 
+def check_head(store: Store, iid: bytes, fetcher: Fetcher, locations=(), head: bytes | None = None):
+    """A source's current head, verified: (auth, checkpoint, digest, base).
+    `head`: its bytes as a head relay gave them (C.A.3), else fetched. An
+    identity read within IDENTITY_EVERY_MS is checked against as held, so
+    an unchanged source costs one request (none with `head`); a head signed
+    under a newer authority, or any failure, has the identity read (II.13).
+    Raises SiblingCheckpoint (a parallel push: nothing newer), SyncError."""
+    def verify(auth, base):
+        last, last_d = store.latest_checkpoint(iid, "mine")
+        cp, d = verify_checkpoint(head, auth, "mine", (last["seq"], last_d) if last else None)
+        return auth, cp, d, base
+
+    auth = _held_identity(store, iid)
+    if auth is not None:  # (read lately: the head alone, checked against it)
+        try:
+            if head is not None:
+                return verify(auth, (auth.locations or list(locations))[0])
+            cp, cpd, base = fetch_checkpoint_any(store, auth, [*auth.locations, *locations], fetcher)
+            return auth, cp, cpd, base
+        except SiblingCheckpoint:
+            raise
+        except (SyncError, FetchError, ValueError):
+            pass  # (signed under a newer authority, moved, or failing: read the identity too)
+    auth, base = fetch_identity(store, iid, locations, fetcher)
+    if auth.locations and base not in auth.locations:
+        # found at an address the identity no longer lists (it moved): its current
+        # locations may hold a newer authority, which newer checkpoints rely on
+        try:
+            auth, base = fetch_identity(store, iid, auth.locations, fetcher)
+        except SyncError:
+            pass
+    store.set_meta("sub_auth_at:" + iid.hex(), now_ms())
+    if head is not None:
+        return verify(auth, base)
+    cp, cpd, base = fetch_checkpoint_any(store, auth, [*auth.locations, base, *locations], fetcher)
+    return auth, cp, cpd, base
+
+
 def sync_source(store: Store, iid: bytes, fetcher: Fetcher, fetch_embeds: bool = False,
-                use_packs: bool = True) -> SyncReport:
+                use_packs: bool = True, payloads: bool = True, head: bytes | None = None) -> SyncReport:
+    """Bring a subscription up to its source's current checkpoint. `head`:
+    the head's bytes from a head relay (C.A.3), verified like a fetched one.
+    `payloads=False`: index entries only, no records (a query service's
+    pointers, C.A.3)."""
     sub = subscriptions(store).get(iid)
     if sub is None:
         raise SyncError("not subscribed")
     report = SyncReport(iid)
-    auth = _held_identity(store, iid)
-    if auth is not None:  # (read lately: the head alone, checked against it)
-        try:
-            cp, cpd, base = fetch_checkpoint_any(store, auth, [*auth.locations, *sub["locations"]], fetcher)
-        except SiblingCheckpoint:
-            report.unchanged = True
-            return report
-        except (SyncError, FetchError, ValueError):
-            auth = None  # (signed under a newer authority, moved, or failing: read the identity too)
-    if auth is None:
-        auth, base = fetch_identity(store, iid, sub["locations"], fetcher)
-        if auth.locations and base not in auth.locations:
-            # found at an address the identity no longer lists (it moved): its current
-            # locations may hold a newer authority, which newer checkpoints rely on
-            try:
-                auth, base = fetch_identity(store, iid, auth.locations, fetcher)
-            except SyncError:
-                pass
-        store.set_meta("sub_auth_at:" + iid.hex(), now_ms())
-        try:
-            cp, cpd, base = fetch_checkpoint_any(store, auth, [*auth.locations, base, *sub["locations"]], fetcher)
-        except SiblingCheckpoint:  # a parallel push by another of their devices: not newer (C.D)
-            report.unchanged = True
-            return report
+    try:
+        _, cp, cpd, base = check_head(store, iid, fetcher, sub["locations"], head)
+    except SiblingCheckpoint:  # a parallel push by another of their devices: not newer (C.D)
+        report.unchanged = True
+        return report
     report.checkpoint_seq = cp["seq"]
     prev_cpd = store.get_meta("sub_cp:" + iid.hex())
     if prev_cpd == cpd:
@@ -581,7 +604,7 @@ def sync_source(store: Store, iid: bytes, fetcher: Fetcher, fetch_embeds: bool =
         chain = view_chain(catalog, "mine", prev_cp["seq"] if prev_cp else None, cp["seq"]) or []
         seen_packs = set(store.get_meta("packs_seen:" + iid.hex(), []))
         rec_packs = [e for e in catalog if e.get("view") == "mine" and e.get("kind") == "records"
-                     and e["d"] not in seen_packs]
+                     and e["d"] not in seen_packs] if payloads else []
         for e in [*chain, *rec_packs]:
             items = fetch_pack(fetcher, base, e)
             if items is None:
@@ -645,7 +668,7 @@ def sync_source(store: Store, iid: bytes, fetcher: Fetcher, fetch_embeds: bool =
                 continue
             if cur is not None and cur.entry == entry:
                 continue
-            if not store.has_object(entry["v"]) or store.get_object(entry["v"]) is None:
+            if payloads and (not store.has_object(entry["v"]) or store.get_object(entry["v"]) is None):
                 data = records.get(entry["v"]) or fetch_object(fetcher, base, entry["v"], "record", RECORD_MAX)
                 if data is None:
                     report.unavailable.append(eid)
