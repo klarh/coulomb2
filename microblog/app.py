@@ -49,6 +49,7 @@ from .render import HEART, TREE_DEPTH
 from .views import make_engine, post_path
 
 DAY_MS = 86_400_000
+MORE_TTL_S = 300  # replies from people not followed (an aggregator's): kept this long
 NOTIFY_RELS = ("reply", "quote", "mention", "like", "repost", "react", "follow")
 MENTION_RE = re.compile(r"@(c1i[a-z2-7]{20,})")
 
@@ -66,6 +67,11 @@ class App:
         self.store = repo.store
         self.me = repo.iid
         self.fetcher = fetcher or HttpFetcher()
+        # aggregation services this reader uses (C.A.3): {"heads", "query": {"url", "key"},
+        # "cache": base url, "net": how to call them}; None: read every author directly
+        self.aggregator: dict | None = None
+        self._more_cache: dict[bytes, tuple[float, list]] = {}
+        self._stranger_locs: dict[bytes, list[str]] = {}  # (where the query service said they live)
         self.engine = make_engine(self.store, self.me)
         self.projections: list = []  # (chat: see `add`)
         locs = repo.authority.locations
@@ -384,17 +390,108 @@ class App:
         quiet = {i for p in self.projections for i in getattr(p, "quiet", set)()} - follows
         if only is not None:
             quiet |= {row[0] for row in self.store.q("SELECT id FROM subs")} - set(only)
-        reps = self.repo.sync(fetcher or self.fetcher, skip=quiet)
+        reps = self._read(fetcher, quiet)
         for iid, locs in self.following().items():
             self._note_location(iid, (locs or [None])[0])
         for p in self.projections:
             p.after_sync()
         new = self._subscribe() - contacts
         if new:
-            reps.update(self.repo.sync(fetcher or self.fetcher, skip=quiet - new))
+            reps.update(self.repo.sync(self._fetcher(fetcher), skip=quiet - new))
             for p in self.projections:
                 p.after_sync()
         return reps
+
+    def _fetcher(self, fetcher: Fetcher | None = None) -> Fetcher:
+        """Ours, trying the aggregator's cache first for immutable files (verified the same)."""
+        f = fetcher or self.fetcher
+        agg = self.aggregator or {}
+        if not agg.get("cache"):
+            return f
+        from coulomb.aggregate import CacheFetcher
+
+        owners = {loc: iid for iid, sub in subscriptions(self.store).items() for loc in sub["locations"]}
+        return CacheFetcher(f, [agg["cache"]], owners)
+
+    def _read(self, fetcher, skip) -> dict:
+        """Every source (but `skip`): through the head relay if there is one
+        (only the heads that changed, verified as if fetched), else directly."""
+        f = self._fetcher(fetcher)
+        agg = self.aggregator or {}
+        if agg.get("heads"):
+            from coulomb.aggregate import relay_sync
+            from coulomb.services import ServiceError
+            from coulomb.transport import FetchError
+
+            try:
+                return relay_sync(self.store, agg["net"], agg["heads"], f, skip=skip)
+            except (ServiceError, FetchError, OSError, ValueError):
+                pass  # (the relay is down: read everyone directly)
+        return self.repo.sync(f, skip=skip)
+
+    def more_replies(self, eid: bytes, known=(), muted=(), n: int = 20) -> list[dict]:
+        """Replies to `eid` from people not followed, as the aggregator's query
+        service points to them: each one looked up at its author's site and
+        verified, never imported (so never on my published pages). Cards are
+        kept for a few minutes."""
+        import time
+
+        agg = self.aggregator or {}
+        if not agg.get("query"):
+            return []
+        hit = self._more_cache.get(eid)
+        if hit is not None and time.monotonic() - hit[0] < MORE_TTL_S:
+            cards = hit[1]
+        else:
+            from coulomb.services import ServiceError, call
+            from coulomb.transport import FetchError
+
+            try:
+                got = call(agg["net"], agg["query"], "replies", {"target": eid, "n": n})
+            except (ServiceError, FetchError, OSError, ValueError):
+                return []
+            cards = []
+            for item in got.get("items") or []:
+                rid, owner = item.get("entity"), item.get("owner")
+                if not (isinstance(rid, bytes) and isinstance(owner, bytes)) or owner_of(rid) != owner:
+                    continue
+                if self.store.entity(rid) is not None:
+                    continue  # (held: already in the thread)
+                locs = [u for u in item.get("locations") or [] if isinstance(u, str)]
+                c = self.stranger_card(rid, locs, reply_to=eid)
+                if c is not None:
+                    cards.append(c)
+            cards.sort(key=lambda c: (c["created"], c["id"]))
+            self._more_cache[eid] = (time.monotonic(), cards)
+        known = {object_text(k) if isinstance(k, bytes) else k for k in known}
+        muted = {identity_text(m) for m in muted}
+        return [c for c in cards if c["id"] not in known and c["owner"] not in muted]
+
+    def stranger_card(self, eid: bytes, locs=(), reply_to: bytes | None = None) -> dict | None:
+        """A card for a post this device doesn't hold, looked up at its
+        author's site and verified (see `card`); None if it isn't there, or
+        (`reply_to`) doesn't reply to that post."""
+        from coulomb.sync import LIVE, lookup
+
+        owner = owner_of(eid)
+        locs = list(locs) or self._stranger_locs.get(owner, [])
+        r = lookup(self.store, eid, self._fetcher(), locs)
+        rec = r.record if r.status == LIVE and isinstance(r.record, dict) else None
+        if rec is None or rec.get("type") != POST:
+            return None
+        if reply_to is not None and reply_to not in link_targets(rec, "reply"):
+            return None  # (the pointer has to match what the author signed)
+        if locs:
+            self._stranger_locs[owner] = locs
+        parent = first_oid(rec, "reply")
+        text = str(rec.get("text", ""))
+        return {"id": object_text(eid), "owner": identity_text(owner), "state": "ok", "mine": False,
+                "url": locs[0] + post_path(eid) if locs else None, "kind": "post",
+                "name": self.name(owner), "created": r.entry.get("c") or 0, "avatar": None,
+                "edited": False, "text": text, "tags": schema.tags_in(text),
+                "reply_name": None, "reply_to": object_text(parent) if parent else None, "embeds": [],
+                "quote": None, "counts": self.engine.get("microblog.counts@1", eid), "thread": 0, "liked": False,
+                "my_reactions": [], "reposted": False, "bookmarked": False, "stranger": True}
 
     def add(self, projection):
         """Another projection of this identity (chat.Chat) read along with
@@ -479,7 +576,7 @@ class App:
         eng = self.engine
         eng.refresh()
         prof = eng.get("microblog.profile@1", self.me)
-        out = {"route": route, "title": prof["name"], "heading": None, "profile": self._profile_view(),
+        out = {"route": route, "more": [], "title": prof["name"], "heading": None, "profile": self._profile_view(),
                "cards": [], "focus": None, "ancestors": [], "replies": [], "tree": [], "tags": [], "newer": None, "older": None}
         kind = route[0] if route else "home"
         if kind == "home":  # private: the box's mutes apply (never part of a published page)
@@ -507,6 +604,7 @@ class App:
                        ancestors=[self.card(e, viewer=viewer) for e in t["ancestors"]],
                        replies=[self.card(e, viewer=viewer) for e in t["replies"]],
                        tree=self._tree(t["replies"], 0, viewer, muted))
+            out["more"] = self.more_replies(eid, t["replies"], self.muted() if muted is None else muted)
         elif kind == "tags":
             out.update(title="Tags", heading="Tags", tags=[[t, c] for t, c in eng.get("microblog.tags@1").items()])
         else:

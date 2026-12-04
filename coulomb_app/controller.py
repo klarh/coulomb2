@@ -49,7 +49,7 @@ PROFILE_METHODS = {"whoami", "check_grant", "grant", "install_admin", "add_devic
                    "status", "destinations", "add_destination", "update_destination", "remove_destination",
                    "locations", "add_location", "remove_location", "set_primary_location",
                    "view", "blob", "like", "repost", "delete", "about", "set_profile", "devices", "revoke_device",
-                   "replace_controller", "unfollow", "preferences", "set_public_follows", "set_aggregate", "mute", "bookmark",
+                   "replace_controller", "unfollow", "preferences", "set_public_follows", "set_aggregate", "aggregator", "set_aggregator", "mute", "bookmark",
                    "conversations", "conversation", "send_message", "set_message_backup",
                    "save_draft", "drafts", "delete_draft", "set_witnesses", "services", "set_services",
                    "set_delivery", "delivery", "box_backup", "set_box_backup", "restore_box",
@@ -78,6 +78,7 @@ class Client:
         self.fetcher = fetcher or HttpFetcher()
         self.github_request = github_request  # tests: an in-memory GitHub
         self.service_net = None  # posts to live services (C.B.9); None: HTTP (tests: coulomb.services.LocalNet)
+        self.aggregator = None  # the aggregator profiles use unless they choose one (the web: its server's)
         self.master = platform_master(self.base) if master == "platform" else master
         self._vault: Vault | None = None
         self._profiles: dict[str, Profile] = {}

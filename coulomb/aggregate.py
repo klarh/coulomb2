@@ -655,17 +655,19 @@ def _is_digest(name: str) -> bool:
 # --- readers --------------------------------------------------------------------------------
 
 
-def relay_sync(store: Store, net, relay: dict, fetcher, **sync_kw) -> dict:
+def relay_sync(store: Store, net, relay: dict, fetcher, skip=(), **sync_kw) -> dict:
     """Sync this store's subscriptions through a head relay ({"url", "key"}):
     the heads that changed since the last cursor are verified as if fetched
     (`sync_source(head=...)`); sources not checked directly for
     DIRECT_EVERY_MS are synced directly too, so a relay that withholds
-    heads is noticed. Returns {iid: SyncReport}."""
+    heads is noticed. `skip`: sources not read this time. Returns {iid:
+    SyncReport}; a relay that can't be reached raises FetchError or
+    ServiceError (the caller syncs directly instead)."""
     from .services import call
 
     mk = "relay_cursor:" + relay["url"]
     got = call(net, relay, "changes", {"cursor": store.get_meta(mk) or 0})
-    subs = subscriptions(store)
+    subs = {i: s for i, s in subscriptions(store).items() if i not in skip}
     out = {}
     for raw in got["heads"]:
         try:

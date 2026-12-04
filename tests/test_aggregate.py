@@ -316,3 +316,60 @@ def test_query_index_selections_are_links_and_time(three):
     sels = agg.run(lambda: __import__("coulomb.sync").sync.subscriptions(agg.index)[alice.iid]["selections"])
     assert {s.map for s in sels} == {"links", "time"}
     assert Selection("links", b"") in sels and links_prefix("tag", "coulomb")
+
+
+def test_an_app_reads_through_an_aggregator(three, net):
+    """Replies from people not followed come from the query service, are
+    verified at their author's site and never imported (so never on my
+    pages); syncing goes through the head relay."""
+    from microblog.app import App
+
+    world, alice, _bob, carol, hello = three
+    reply = carol.create({"type": POST, "text": "a stranger replies", "links": [["reply", hello], ["root", hello]]})
+    lie = carol.create({"type": POST, "text": "not a reply"})
+    world.build_publish(carol, "carol")
+    agg = _agg(world, ("alice", alice), ("carol", carol))
+    key = SigningKey.generate()
+    heads = net.add("https://agg.example/heads/", ag.Heads(key, agg))
+    query = net.add("https://agg.example/query/", ag.Query(key, agg))
+    agg.check_all()
+
+    app = App(alice, world.fetcher)
+    assert app.view(["post", _ot(hello)])["more"] == []  # (no aggregator)
+    app.aggregator = {"heads": heads, "query": query, "cache": None, "net": net}
+    more = app.view(["post", _ot(hello)])["more"]
+    assert [c["id"] for c in more] == [_ot(reply)] and more[0]["text"] == "a stranger replies"
+    assert alice.store.entity(reply) is None  # (looked up, not imported)
+    # a query service can't make a post a reply: the author's record has to say so
+    app._more_cache.clear()
+    real = ag.Query.replies
+
+    def lying(self, req):
+        out = real(self, req)
+        out["items"].append({**out["items"][0], "entity": lie})
+        return out
+
+    ag.Query.replies = lying
+    try:
+        assert [c["id"] for c in app.view(["post", _ot(hello)])["more"]] == [_ot(reply)]
+    finally:
+        ag.Query.replies = real
+    # muting hides them
+    app.mute(carol.iid)
+    app._more_cache.clear()
+    assert app.view(["post", _ot(hello)])["more"] == []
+    # a stranger's post on its own
+    assert app.stranger_card(reply)["text"] == "a stranger replies"
+
+    # reading through the relay: dave follows carol, and syncs through it
+    dave = world.identity("dave")
+    dapp = App(dave, world.fetcher)
+    dapp.aggregator = {"heads": heads, "query": None, "cache": None, "net": net}
+    dapp.follow(carol.iid, world.url("carol"))
+    assert reply in dapp.sync()[carol.iid].added
+
+
+def _ot(oid):
+    from coulomb.ids import object_text
+
+    return object_text(oid)

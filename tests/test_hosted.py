@@ -366,6 +366,33 @@ def test_consent_to_aggregators(server):
     assert acct.run(lambda: acct.p.repo.authority.aggregate) is None
 
 
+def test_replies_from_others_through_the_servers_aggregator(tmp_path):
+    from coulomb.aggregate import Aggregator, TrustedSet
+    from coulomb.ids import parse_identity
+    from coulomb.serve import ROLES
+
+    agg = Aggregator(TrustedSet(), None)
+    s = Server(tmp_path, roles=(*ROLES, "heads", "query"), agg=agg)
+    agg.fetcher = s.web.fetcher
+    try:
+        alice, bob = Browser(s), Browser(s)
+        alice.post("/app/signup", name="alice", password="12345678")
+        bob.post("/app/signup", name="bob", password="12345678")
+        alice.post("/app/post", text="anyone there?")
+        _, page = alice.get("/app/")
+        pid = first_id(page)
+        bob.post("/app/aggregate", level="index", back="/app/devices")
+        bob.post("/app/post", text="I am, though you don't follow me", reply_to=pid)
+        b = s.web.accounts["bob"]
+        agg.trusted.explicit = [(parse_identity(b.identity), [b.site])]
+        agg.check_all()
+        _, page = alice.get("/app/post/" + pid)
+        assert "From others" in page and "you don&#x27;t follow me" in page.replace("&#39;", "&#x27;")
+    finally:
+        s.web.stop()
+        agg.close()
+
+
 def test_everyone_and_people_not_followed(server):
     alice, bob, carol = Browser(server), Browser(server), Browser(server)
     alice.post("/app/signup", name="alice", display="Alice", password="correct horse")

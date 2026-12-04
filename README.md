@@ -370,6 +370,12 @@ consented:
   with `--cache-media`; `--block-hash` refuses objects. `aggregate.CacheFetcher` tries caches
   first.
 
+Readers choose an aggregator by its address (`Profile.set_aggregator`, in the app's People
+settings). The web front end uses its own server's roles when it has them. `App.sync` then goes
+through the relay, immutable files come from the cache first, and a post's view gains "From
+others": replies from people not followed. The query service points to them; each is checked
+at its author's site and never imported, so it never appears on the reader's own pages.
+
 Lists (`aggregate.list_record`, `list_item`: trust, curate, starter, mute, block) and labels
 (`aggregate.label`, read with `labels_for`) are ordinary records. Design: C.A.
 

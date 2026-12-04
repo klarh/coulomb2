@@ -55,7 +55,7 @@ import urllib.parse
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from coulomb.serve import hosted_invite, respond, respond_sites
+from coulomb.serve import hosted_invite, respond, respond_sites, server_info
 from coulomb.services import HttpNet
 from coulomb.transport import FetchError, HttpFetcher
 from coulomb.vault import Vault, VaultError, write_atomic
@@ -259,6 +259,11 @@ class Web:
         if self.host is None:
             raise ValueError("the web front end needs the content host role")
         self.net, self.fetcher = LoopNet(roles, public_url), LoopFetcher(roles, public_url)
+        self.aggregator = None  # this server's own aggregation roles, if it has them (accounts read through them)
+        if any(path in roles for path in ("/heads", "/query", "/cache")):
+            from .profile import aggregator_info
+
+            self.aggregator = aggregator_info(server_info(roles, public_url))
         self.secure = public_url.startswith("https:")
         # (over https, __Host-: no other host -- a sibling domain -- can set or shadow it)
         self.cookie_name = "__Host-" + COOKIE if self.secure else COOKIE
@@ -583,6 +588,7 @@ class Web:
     def _client(self, name: str) -> Client:
         c = Client(self.base / name, self.fetcher, master=None)
         c.service_net = self.net
+        c.aggregator = self.aggregator
         return c
 
     def _load(self, name: str, unlock) -> Account:

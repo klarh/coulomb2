@@ -52,6 +52,20 @@ from microblog.app import App
 from . import destinations as dst
 from .models import Post
 
+
+def aggregator_info(info: dict) -> dict:
+    """The aggregation services a server offers, from its
+    /.well-known/coulomb.json."""
+    roles = info.get("roles") if isinstance(info, dict) else None
+    if not isinstance(roles, dict) or not isinstance(info.get("key"), str):
+        raise ValueError("not a Coulomb server")  # noqa: TRY004 -- (shown to people: a bad answer, not a bug)
+    out = {"url": info.get("url"), "key": info["key"], "heads": roles.get("heads"), "query": roles.get("query"),
+           "cache": (info.get("cache") or "").split("c/{identity}")[0] or None}
+    if not (out["heads"] or out["query"] or out["cache"]):
+        raise ValueError("that server doesn't aggregate")
+    return out
+
+
 # consent to aggregation (C.A.1): (value, as shown)
 AGGREGATE_CHOICES = (("", "Off"), ("index", "Index my posts"), ("serve", "Index and serve copies"))
 
@@ -192,7 +206,58 @@ class Profile:
         (messages, groups) read along with it."""
         app = App(repo, self.client.fetcher)
         attach(app)
+        app.aggregator = self._aggregator_services()
         return app
+
+    def _aggregator_services(self) -> dict | None:
+        """What App.aggregator wants: the chosen aggregator's services, how to call them."""
+        a = self.settings.get("aggregator", "default")
+        if a == "default":
+            a = self.client.aggregator
+        if not a:
+            return None
+        from coulomb.ids import unb32
+        from coulomb.services import HttpNet
+
+        key = unb32(a["key"])
+        return {"heads": {"url": a["heads"], "key": key} if a.get("heads") else None,
+                "query": {"url": a["query"], "key": key} if a.get("query") else None,
+                "cache": a.get("cache"), "net": self.client.service_net or HttpNet(timeout=20)}
+
+    def aggregator(self) -> dict | None:
+        """The aggregator this device reads through: {"url", "heads", "query",
+        "cache", "own"} (own: chosen here, not the default), or None."""
+        own = self.settings.get("aggregator", "default")
+        a = self.client.aggregator if own == "default" else own
+        return {**a, "own": own != "default"} if a else None
+
+    def set_aggregator(self, url: str | None):
+        """Read through the aggregator at `url` (its /.well-known/coulomb.json
+        says what it offers); "" turns aggregators off; None goes back to the
+        default."""
+        if url is None:
+            self._save(aggregator="default")
+        elif not url.strip():
+            self._save(aggregator=None)
+        else:
+            self._save(aggregator=self._discover_aggregator(url.strip()))
+        if self._app is not None:
+            self._app.aggregator = self._aggregator_services()
+        return self.aggregator()
+
+    def _discover_aggregator(self, url: str) -> dict:
+        import json as _json
+
+        from coulomb.transport import FetchError
+
+        base = url if url.endswith("/") else url + "/"
+        if "://" not in base:
+            base = "https://" + base
+        try:
+            info = _json.loads(self.client.fetcher.get(base + ".well-known/coulomb.json", mutable=True))
+        except (FetchError, ValueError, TypeError, OSError) as e:
+            raise ValueError(f"{base} doesn't answer as a Coulomb server") from e
+        return aggregator_info(info)
 
     @property
     def chat(self) -> Chat:

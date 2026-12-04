@@ -871,6 +871,10 @@ class CoulombApp(toga.App):
             if v["tree"]:
                 box.add(h2(f"Replies ({render.tree_size(v['tree'])})"))
             self.add_tree(box, v["tree"], 0)
+            if v.get("more"):
+                box.add(h2("From others"))
+                for c in v["more"]:
+                    box.add(self.card_widget(c))
         elif kind == "tags":
             for t, n in v["tags"]:
                 box.add(row(button(f"#{t}", lambda w, t=t: self.open_route(["tag", t]), "quiet"),
@@ -1269,6 +1273,11 @@ class CoulombApp(toga.App):
         if await self.run("Saving", "set_aggregate", self.pid, level) is not FAILED:
             self.publish_soon(reset=True)
 
+    async def on_aggregator(self, widget):
+        url = self.agg_url.value.strip()
+        if await self.run("Saving", "set_aggregator", self.pid, url) is not FAILED:
+            self.set_status("Saved.", "ok")
+
     async def _people_loaded(self):
         fs = await self.run("Loading", "following", self.pid)
         st = await self.run("Loading", "preferences", self.pid)
@@ -1284,6 +1293,11 @@ class CoulombApp(toga.App):
             pick.value = dict(AGGREGATE_CHOICES)[st.get("aggregate") or ""]
             pick.on_change = self.on_aggregate
             self.following_box.add(row(Text("Aggregators", style=Pack(flex=1)), pick, margin_bottom=M,
+                                       align_items="center"))
+            agg = await self.run("Loading", "aggregator", self.pid)
+            self.agg_url = toga.TextInput(value=((agg or {}).get("url") or "") if agg is not FAILED else "",
+                                          placeholder="Aggregator address", style=Pack(flex=1))
+            self.following_box.add(row(self.agg_url, button("Save", self.on_aggregator, "quiet"), margin_bottom=M,
                                        align_items="center"))
         for f in [] if fs is FAILED else fs:
             self.following_box.add(row(avatar(f["name"] or "?"), col(

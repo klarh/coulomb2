@@ -8,6 +8,7 @@ import base64
 import urllib.parse
 from typing import TYPE_CHECKING
 
+from coulomb.ids import parse_object
 from microblog import render
 from microblog.schema import REACTION_MAX
 from microblog.text import esc
@@ -20,6 +21,10 @@ PAGE = 50  # posts on a page of someone's
 
 if TYPE_CHECKING:
     from .hosted import Account, Session
+
+
+def _tree_ids(nodes: list) -> list[str]:
+    return [i for n in nodes for i in (n["card"]["id"], *_tree_ids(n["replies"]))]
 
 
 class Social(Part):
@@ -184,10 +189,16 @@ class Social(Part):
 
     def _thread(self, acct: Account, sess: Session, eid: str) -> str:
         v = acct.p.view(["post", eid])
+        app = acct.p.app
         if (v["focus"] or {}).get("state") != "ok":  # (someone not followed: the directory may hold it)
             other = self.directory.thread(eid, *self._viewer(acct))
             if (other["focus"] or {}).get("state") == "ok":
                 v = other
+                v["more"] = app.more_replies(parse_object(eid), _tree_ids(v["tree"]), app.muted())
+            elif app.aggregator:  # (or an aggregator points to it)
+                c = app.stranger_card(parse_object(eid))
+                if c is not None:
+                    v = {**v, "focus": c, "more": app.more_replies(parse_object(eid), (), app.muted())}
         here = "/app/post/" + urllib.parse.quote(eid)
         links = Links(self, sess, here, acct, thread=True)
         anc = "".join(render.card_html(c, links) for c in v["ancestors"])
@@ -198,7 +209,10 @@ class Social(Part):
                 + (self._compose(sess, here, reply_to=eid, placeholder="Write a reply")
                    if (v["focus"] or {}).get("state") == "ok" else "")
                 + (f"<section class=replies-section><h2 class=replies-head>{render.plural(n, 'reply', 'replies')}"
-                   f"</h2><div class=tree>{tree}</div></section>" if tree else ""))
+                   f"</h2><div class=tree>{tree}</div></section>" if tree else "")
+                + ("<section class='replies-section more'><h2 class=replies-head>From others</h2>"
+                   + "".join(render.card_html(c, links) for c in v.get("more") or []) + "</section>"
+                   if v.get("more") else ""))
 
     def _quote(self, acct: Account, sess: Session, eid: str) -> str:
         v = acct.p.view(["post", eid])
