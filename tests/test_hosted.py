@@ -292,7 +292,10 @@ def test_add_an_app_as_a_second_device(server):
     a = Browser(server)
     a.post("/app/signup", name="erin", password="12345678")
     _, page = a.post("/app/devices/code", back="/app/devices")
-    assert "data:image/png;base64," in page and "http-equiv=refresh" in page
+    assert "data:image/png;base64," in page and "<noscript><meta http-equiv=refresh" in page  # (the script: events)
+    assert "data-wait=device" in page
+    server.web.events_wait = 0.05
+    assert json.loads(a.get("/app/events?c=devices")[1])["devices"] == 0
     code = re.search(r"<textarea readonly rows=4>([^<]+)</textarea>", page).group(1)
 
     phone = Client(server.tmp / "phone", server.web.fetcher, master=None)
@@ -839,6 +842,7 @@ def test_events_say_what_changed(server):
     now = json.loads(body)
     server.web.events_wait = 0.05
     assert json.loads(alice.get(f"/app/events?chat={now['chat']}&posts={now['posts']}")[1]) == now  # (nothing new)
+    assert now["unseen"] == 0 and "devices" not in now
     bob.post("/app/send", identity=a_id, text="psst", back="/app/messages/" + a_id)
     server.web.accounts["alice"].pool.submit(lambda: None).result()
     got = json.loads(alice.get(f"/app/events?chat={now['chat']}&posts={now['posts']}")[1])
@@ -1071,3 +1075,24 @@ def test_circles(server):
     a.post("/app/circles/rotation", id=cid, ms="0", back=f"/app/circle/{cid}/members")
     _, page = a.post("/app/circles/remove", id=cid, identity=ids["bob"], back=f"/app/circle/{cid}/members")
     assert "1 members" in page
+
+
+def test_one_post_of_a_page(server):
+    """X-Part "#<id>": just that element of the page (a reaction asks for its post)."""
+    alice = Browser(server)
+    alice.post("/app/signup", name="alice", password="correct horse")
+    alice.post("/app/post", text="first", back="/app/")
+    alice.post("/app/post", text="second", back="/app/")
+    _, page = alice.get("/app/")
+    pid = first_id(page)
+    _, headers, body = server.web.handle("POST", "/app/react", urllib.parse.urlencode(
+        {"csrf": alice.csrf, "id": pid, "key": "🎉", "on": "1", "back": "/app/"}).encode(),
+        {"cookie": alice.cookie, "origin": BASE.rstrip("/"), "x-part": f"#p-{pid}",
+         "content-type": "application/x-www-form-urlencoded"})
+    loc = headers["Location"]
+    _, headers, body = server.web.handle("GET", loc, b"", {"cookie": alice.cookie, "x-part": f"#p-{pid}"})
+    body = body.decode()
+    assert headers.get("X-Fragment") == "1" and body.startswith(("<article", "<p class='flash"))
+    assert body.count("<article") == 1 and "second" in body and "first" not in body and "🎉 1" in body
+    _, headers, body = server.web.handle("GET", "/app/", b"", {"cookie": alice.cookie, "x-part": "#p-nope"})
+    assert "X-Fragment" not in headers and b"<header" in body  # (not on the page: the whole page)

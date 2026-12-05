@@ -10,9 +10,16 @@
 // - Reply and Edit fill the box without leaving the page; a message's "…"
 //   (a link to its actions' page) opens just the menu under it, and closes
 //   when you click elsewhere (or press Escape).
+// - Nothing is swapped wholesale on the same page: what's new is merged into
+//   what's there (morph), element by element, matched by id where there is
+//   one. What you're busy with is left alone: a field you've typed in (its
+//   whole form), the one you're in, an open menu or reply box.
 // - GET /app/events (a long poll) says when chats or posts changed: an open
-//   chat or the list of chats updates itself, the menu's count everywhere,
-//   and the feed offers the new posts.
+//   chat or the list of chats updates itself, the menu's counts everywhere, a
+//   thread or the notifications take in what's new, and a feed fetches its new
+//   posts and holds them behind "New posts" (so nothing moves while you read).
+//   A device code waiting for its device is checked the same way.
+// - A reaction or a bookmark asks for its post only (X-Part: "#p-<id>").
 // - On a chat page (and the list), these ask for pieces of the page only
 //   (X-Part: "<kind>/<id>|chat,aside,compose", "list|rows"); the server
 //   answers with just those (X-Fragment: 1), in the same wrappers, or with
@@ -168,14 +175,14 @@
   }
 
   // After a page is in: the chat layout (when there's a chat), and where to look.
-  function settle(hash) {
+  function settle(hash, stay = false) {
     document.body.classList.toggle("chat-app", !!$(".chat-split"));
     fit();
     const target = hash && hash.length > 1 && document.getElementById(hash.slice(1));
     if (target && target.closest(".thread")) {
       target.scrollIntoView({block: "center"});
       target.classList.add("flash-in");
-    } else {
+    } else if (!stay) {
       toEnd();
     }
     if (hash === "#compose") {
@@ -184,9 +191,98 @@
     }
   }
 
+  // --- merging in place ------------------------------------------------------------------------
+
+  // A field that's not as the page made it (typed in, ticked, images chosen).
+  function dirty(el) {
+    if (el.matches("input[type=file]")) return el.files && el.files.length > 0;
+    if (el.matches("input[type=checkbox], input[type=radio]")) return el.checked !== el.defaultChecked;
+    if (el.matches("textarea, input:not([type=hidden]):not([type=submit]):not([type=button])"))
+      return el.value !== el.defaultValue;
+    if (el.matches("select")) return [...el.options].some(o => o.selected !== o.defaultSelected);
+    return false;
+  }
+
+  const FIELD = "input, textarea, select";
+  // Someone's busy with it: leave it as it is (a form with anything typed, the field in focus, a menu).
+  function held(el) {
+    if (el.nodeType !== 1) return false;
+    if (el.matches(".msg-menu, .zoom")) return true;
+    if (el === document.activeElement && el.matches(FIELD)) return true;
+    if (el.matches("form")) return [...el.elements].some(dirty);
+    return el.matches(FIELD) && dirty(el);
+  }
+
+  // Something under it that's held (so it isn't removed with what's no longer there).
+  function holds(el) {
+    if (el.nodeType !== 1) return false;
+    if (held(el)) return true;
+    const f = document.activeElement;
+    if (f && f !== document.body && el.contains(f) && f.matches(FIELD)) return true;
+    return !!el.querySelector(".msg-menu") || [...el.querySelectorAll("form")].some(held);
+  }
+
+  function alike(a, b) {
+    return a.nodeType === b.nodeType && a.nodeName === b.nodeName && (a.id || "") === (b.id || "");
+  }
+
+  // Make `a` (on the page) like `b` (fetched), changing only what differs.
+  function morph(a, b) {
+    if (a.nodeType !== 1) {
+      if (a.nodeValue !== b.nodeValue) a.nodeValue = b.nodeValue;
+      return;
+    }
+    if (held(a)) return;
+    const keepOpen = a.matches("details") && a.open;  // (opened by you: stays open)
+    for (const {name} of [...a.attributes])
+      if (!b.hasAttribute(name) && !(keepOpen && name === "open") && name !== "style") a.removeAttribute(name);
+    for (const {name, value} of b.attributes) if (a.getAttribute(name) !== value) a.setAttribute(name, value);
+    if (a.matches("textarea")) { a.defaultValue = b.defaultValue; a.value = b.defaultValue; return; }
+    if (a.matches("input")) { a.value = b.value; a.checked = b.checked; }
+    const ids = new Map();
+    for (const n of a.children) if (n.id) ids.set(n.id, n);
+    let cur = a.firstChild;
+    for (const nb of [...b.childNodes]) {
+      let m = null;
+      if (nb.nodeType === 1 && nb.id) {
+        m = ids.get(nb.id) || null;
+        if (m && m.nodeName !== nb.nodeName) m = null;
+      } else if (cur && alike(cur, nb)) {
+        m = cur;
+      }
+      if (m) {
+        if (m === cur) cur = cur.nextSibling;
+        else a.insertBefore(m, cur);
+        ids.delete(m.id);
+        morph(m, nb);
+      } else {
+        a.insertBefore(nb, cur);
+      }
+    }
+    while (cur) {  // (what's no longer there, unless you're busy with it)
+      const next = cur.nextSibling;
+      if (!holds(cur)) cur.remove();
+      cur = next;
+    }
+    for (const [, n] of ids) if (n.parentNode === a && !holds(n)) n.remove();
+  }
+
+  // morph, then what the page's script does to what's new: local times, typing kept.
+  function merge(a, b) {
+    morph(a, b);
+    localize(a);
+    restore(a);
+  }
+
   function replace(sel, from, to) {
     const a = $(sel, from), b = $(sel, to);
     if (a && b) a.replaceWith(b);
+    return !!(a && b);
+  }
+
+  function mergeIn(sel, from, to) {
+    const a = $(sel, from), b = $(sel, to);
+    if (a && b) merge(a, b);
     return !!(a && b);
   }
 
@@ -197,14 +293,14 @@
     const ot = $(".chat-main .thread", oldMain);
     const end = !ot || atEnd(ot), top = ot ? ot.scrollTop : 0;
     const sending = compose ? [] : [...oldMain.querySelectorAll(".thread .msg.pending")];  // (not answered yet)
-    replace(".chat-main .thread", oldMain, newMain);
+    mergeIn(".chat-main .thread", oldMain, newMain);
     if (sending.length) {  // (unless the message is in already)
       const t = $(".chat-main .thread");
       const mine = [...t.querySelectorAll(".msg.mine")].slice(-5).map(m => m.textContent);
       t.append(...sending.filter(p => !mine.some(m => m.includes(p.firstChild.textContent))));
     }
-    replace(".chat-head", oldMain, newMain);
-    replace(".chat-aside .chat-rows", oldMain, newMain);
+    mergeIn(".chat-head", oldMain, newMain);
+    mergeIn(".chat-aside .chat-rows", oldMain, newMain);
     if (compose) {
       const typed = $(".chat-compose textarea", oldMain);
       const kept = carry && typed ? typed.value : "";
@@ -238,10 +334,15 @@
   // chat or the list of chats, and the header), "compose" (reply/edit: the box).
   function swapIn(doc, how, opts = {}) {
     const newMain = $("main", doc), oldMain = $("main");
-    if (!newMain || !oldMain || $("meta[http-equiv=refresh]", doc)) return false;
+    if (!newMain || !oldMain || $("head > meta[http-equiv=refresh]", doc)) return false;
     if (opts.fragment) {  // (pieces of this very page)
       const flash = takeFlash(newMain);
-      if (!$(".chat-main")) return replace(".chat-rows", oldMain, newMain);
+      if (opts.card) {  // (one post)
+        const b = newMain.querySelector("#" + CSS.escape(opts.card.id));
+        if (b) merge(opts.card, b);
+        return !!b;
+      }
+      if (!$(".chat-main")) return mergeIn(".chat-rows", oldMain, newMain);
       const composer = how === "compose" || !!opts.composer;
       swapChat(oldMain, newMain, composer, how === "compose" ? !opts.edit : false);
       const ta = $(".chat-compose textarea");
@@ -253,9 +354,9 @@
       return true;
     }
     const newHeader = $("header.site", doc), oldHeader = $("header.site");
-    if (newHeader && oldHeader) oldHeader.replaceWith(newHeader);
+    if (newHeader && oldHeader) merge(oldHeader, newHeader);
     const newRail = $("nav.rail", doc), oldRail = $("nav.rail");  // (the spaces: which one is on)
-    if (newRail && oldRail) oldRail.replaceWith(newRail);
+    if (newRail && oldRail) merge(oldRail, newRail);
     else if (newRail) document.body.prepend(newRail);
     else if (oldRail) oldRail.remove();
     document.body.classList.toggle("spaces", doc.body.classList.contains("spaces"));
@@ -263,7 +364,10 @@
     const flash = takeFlash(newMain);
     if (how === "live") {
       if (sameChat(doc)) swapChat(oldMain, newMain, false);
-      else if (!$(".chat-main") && replace(".chat-rows", oldMain, newMain)) { /* the list of chats */ }
+      else if ($(".chat-main")) { /* (another chat: not this one's) */ }
+      else if (mergeIn(".chat-rows", oldMain, newMain)) { /* the list of chats */ }
+      else if (isFeed(location.pathname)) feedIn(doc);
+      else merge(oldMain, newMain);
       return true;
     }
     if (how === "compose" && sameChat(doc)) {
@@ -282,10 +386,18 @@
       return true;
     }
     const y = scrollY;
+    if (how === "form") {  // (the same page: what's changed, in place)
+      merge(oldMain, newMain);
+      settle(opts.hash || "", true);
+      scrollTo(0, y);
+      return true;
+    }
     oldMain.replaceWith(newMain);
+    fresh = [];
+    const np = $(".new-posts");
+    if (np) np.remove();
     settle(opts.hash || "");
-    if (how === "form") scrollTo(0, y);
-    else if (!opts.hash) scrollTo(0, 0);
+    if (!opts.hash) scrollTo(0, 0);
     return true;
   }
 
@@ -385,6 +497,8 @@
     const body = form.enctype === "multipart/form-data" ? data : new URLSearchParams(data);
     const composer = form.classList.contains("chat-compose");
     const sent = composer ? (form.text && form.text.value) || "" : "";
+    // a reaction or a bookmark changes its post only: ask for that, and put it in
+    const card = !composer && /^\/app\/(react|bookmark)$/.test(url.pathname) && form.closest("article.card[id]");
     if (composer && !form.hasAttribute("data-edit") && sent.trim()) {
       pending(form, sent.trim());
       form.text.value = "";
@@ -393,6 +507,7 @@
     form.classList.add("busy");
     try {
       const {res, doc, text, fragment} = await fetchPage(url.href, {method: "POST", body},
+                                                         card ? "#" + card.id :
                                                          part(composer ? "chat,aside,compose" : "chat,aside"));
       if (!doc || $(".flash.err", doc)) keep(typed);
       if (!doc) {
@@ -403,6 +518,15 @@
       }
       const at = new URL(res.url);
       const moved = at.pathname !== location.pathname;
+      if (!$(".flash.err", doc) && !composer) {
+        form.reset();  // (it's gone through: what was typed isn't yours to keep any more)
+        const box = form.closest("details");  // (a reply box, the reactions: done with)
+        if (box) box.open = false;
+      }
+      if (card && !moved && fragment) {
+        if (!swapIn(doc, "form", {fragment, card})) go(new URL(location.href), false, "form");
+        return;
+      }
       if (!swapIn(doc, moved && !fragment ? "nav" : "form", {composer, sent, hash: at.hash, fragment})) {
         location.href = res.url;
         return;
@@ -508,33 +632,76 @@
   }
 
   function badge(n) {
-    const a = $("header.site a[href='/app/messages']");
-    if (!a) return;
-    let b = $("b.dot", a);
-    if (!n) { if (b) b.remove(); return; }
-    if (!b) { b = document.createElement("b"); b.className = "dot"; a.append(" ", b); }
-    b.textContent = n;
+    dot("/app/messages", n);
+  }
+
+  // Pages that take in what's new by themselves (a feed holds its new posts back).
+  const isFeed = p => FEEDS.has(p) || /^\/app\/circle\/[0-9a-f]{32}$/.test(p);
+  const LIVE = /^\/app\/(post\/|notifications|circle\/|people\/)/;
+  let fresh = [];  // a feed's new posts, fetched and not shown yet
+
+  // The posts of a page (not the ones quoted inside them).
+  const cardsOf = root => [...$("main", root).querySelectorAll("article.card[id]")]
+    .filter(c => !c.parentElement.closest("article.card"));
+
+  // A feed, fetched again: its posts here take in their changes (counts, edits),
+  // and the ones above them wait behind "New posts".
+  function feedIn(doc) {
+    const mine = cardsOf(document), theirs = cardsOf(doc);
+    if (!mine.length) { merge($("main"), $("main", doc)); return; }
+    const here = new Map(mine.map(c => [c.id, c]));
+    const first = theirs.findIndex(c => here.has(c.id));
+    const above = (first < 0 ? [] : theirs.slice(0, first)).filter(c => !here.has(c.id));
+    for (const c of theirs) if (here.has(c.id)) merge(here.get(c.id), c);
+    const known = new Set(fresh.map(c => c.id));
+    fresh = [...above.filter(c => !known.has(c.id)), ...fresh].filter(c => !here.has(c.id));
+    if (fresh.length) newPosts();
   }
 
   function newPosts() {
-    if ($(".new-posts")) return;
-    const b = document.createElement("button");
-    b.className = "new-posts";
-    b.textContent = "New posts";
-    b.addEventListener("click", () => { b.remove(); go(new URL(location.href), false); });
-    document.body.append(b);
+    let b = $(".new-posts");
+    if (!b) {
+      b = document.createElement("button");
+      b.className = "new-posts";
+      b.addEventListener("click", () => {
+        b.remove();
+        const at = cardsOf(document)[0];
+        if (!at || !fresh.length) { go(new URL(location.href), false); return; }
+        at.before(...fresh);
+        fresh.forEach(c => { localize(c); restore(c); });
+        fresh = [];
+        scrollTo({top: 0, behavior: "smooth"});
+      });
+      document.body.append(b);
+    }
+    b.textContent = fresh.length === 1 ? "1 new post" : `${fresh.length} new posts`;
+  }
+
+  // A count beside a menu link (the chats', the notifications').
+  function dot(href, n) {
+    for (const a of document.querySelectorAll(`header.site a[href='${href}']`)) {
+      let b = $("b.dot", a);
+      if (!n) { if (b) b.remove(); continue; }
+      if (!b) { b = document.createElement("b"); b.className = "dot"; a.append(" ", b); }
+      b.textContent = n;
+    }
   }
 
   const sleep = ms => new Promise(r => setTimeout(r, ms));
 
   const listen = (() => {
-    let seen = null, run = 0;
+    let seen = null, run = 0, watched = "";
+    // What the page wants news of: its chat, or a device code's device.
+    function watch() {
+      const chat = $(".chat-main");
+      return chat ? chat.dataset.chat : $("[data-wait=device]") ? "devices" : "";
+    }
     async function loop(me) {
       let fails = 0;
       while (me === run) {
         const q = new URLSearchParams();
-        const chat = $(".chat-main");
-        if (chat) q.set("c", chat.dataset.chat);
+        watched = watch();
+        if (watched) q.set("c", watched);
         if (seen) { q.set("chat", seen.chat); q.set("posts", seen.posts); }
         let got;
         try {
@@ -548,14 +715,18 @@
         }
         if (me !== run) return;
         badge(got.unread);
+        if ("unseen" in got) dot("/app/notifications", got.unseen);
         if (seen && got.chat !== seen.chat && ($(".chat-main") || $(".chat-rows"))) refresh();
-        if (seen && got.posts !== seen.posts && FEEDS.has(location.pathname)) newPosts();
+        else if (seen && got.posts !== seen.posts && (isFeed(location.pathname) || LIVE.test(location.pathname)))
+          refresh();
+        else if (got.devices && $("[data-wait=device]")) refresh();
         seen = {chat: got.chat, posts: got.posts};
       }
     }
     return {
       start() { loop(++run); },
       restart() { run++; seen = null; loop(run); },
+      check() { if (run && watch() !== watched) { run++; seen = null; loop(run); } },  // (the page changed what it shows)
     };
   })();
 
@@ -591,5 +762,6 @@
   restore(document);
   settle(location.hash);
   if ($("header.site nav")) listen.start();  // (signed in)
+  new MutationObserver(() => listen.check()).observe(document.body, {childList: true, subtree: true});
   if (!hadTz && $("main .day, main time") && ours(new URL(location.href))) go(new URL(location.href), false);
 })();

@@ -357,9 +357,14 @@ room is.
 
 On the web, `coulomb_app/app.js` makes it feel like an app (every page still
 works without it): links and forms swap in the next page instead of loading
-it, a chat updates live (`GET /app/events`, a long poll per open page, which
-also has the server fetch new messages sooner), sends on Enter, and shows what
-you send at once. What you type anywhere (a post, a reply, a message, an edit)
+it, and on the same page what's new is merged into what's there, element by
+element, leaving alone whatever you're busy with (a form you've typed in, the
+field you're in, an open menu). Pages update live (`GET /app/events`, a long
+poll per open page, which also has the server fetch new messages sooner): a
+chat, the list of chats, a thread, the notifications and the menu's counts; a
+feed fetches its new posts and holds them behind "New posts". A reaction or a
+bookmark asks for its post only. A chat sends on Enter and shows what you send
+at once. What you type anywhere (a post, a reply, a message, an edit)
 is kept in the tab until it's sent, so a page that changes under it, or a
 reload, puts it back. Times are the reader's: the browser names its zone in a
 cookie (where days begin, "Today"), and writes each time in its own format.

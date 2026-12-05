@@ -88,6 +88,7 @@ from .webpage import (  # noqa: F401 -- (_back, _same_origin: for tests)
 COOKIE = "coulomb_session"
 PARTS = {"social": Social, "chat": Chat}  # (in the order they show)
 SYNC_EVERY_S = 20
+DEVICES_EVERY_S = 5  # how often an open Devices page with a code out asks whether its device has come
 EVENTS_WAIT_S = 25  # how long GET /app/events waits for a change before answering "nothing new"
 MAX_FORM = 64 * 1024
 MAX_UPLOAD = 4 * 8 * 1024 * 1024 + 256 * 1024  # four images and the form
@@ -290,6 +291,7 @@ class Web:
         query.pop("_part", None)
         if headers.get("x-part"):  # (pieces of the page, for its script: see web_chat)
             query["_part"] = headers["x-part"]
+        current_part.set(query.get("_part") or "")
         if path in ("/", "/app"):
             return 303, {"Location": "/app/"}, b""
         if path in STATIC and method in ("GET", "HEAD"):
@@ -368,9 +370,14 @@ class Web:
             seen = {k: int(query[k]) for k in ("chat", "posts")}
         except (KeyError, ValueError):
             seen = None
-        got = dict(acct.versions) if seen is None else acct.wait_for_change(seen, self.events_wait)
+        devices = query.get("c") == "devices"  # (a code waiting for its device: asked again every few seconds)
+        wait = min(self.events_wait, DEVICES_EVERY_S) if devices else self.events_wait
+        got = dict(acct.versions) if seen is None else acct.wait_for_change(seen, wait)
+        out = {**got, "unread": acct.unread, "unseen": acct.unseen}
+        if devices:
+            out["devices"] = len(acct.run(acct.p.device_requests))
         return 200, {"Content-Type": "application/json", "Cache-Control": "no-store",
-                     "X-Content-Type-Options": "nosniff"}, json.dumps({**got, "unread": acct.unread}).encode()
+                     "X-Content-Type-Options": "nosniff"}, json.dumps(out).encode()
 
     def _post(self, route: str, form: dict, files: list, sess: Session | None):
         if route == "login":
@@ -748,7 +755,7 @@ class Web:
                 f"<details><summary>The code as text</summary><textarea readonly rows=4>{_e(code)}</textarea>"
                 "</details>")
         if not reqs:
-            out += "<p class=muted>Waiting for the new device… (this page checks by itself)</p>"
+            out += "<p class=muted data-wait=device>Waiting for the new device… (this page checks by itself)</p>"
         for r in reqs:
             approve = button(sess, "devices/approve", "They match: add it", "/app/devices", "primary",
                                    pair_id=r["id"], request=r["request"])
@@ -873,7 +880,12 @@ class Web:
                       f"<span class=end>{button(sess, 'logout', 'Sign out', '/app/')}</span></header>")
         else:
             header = "<header class='site app'><a class=me href=/app/><b>Coulomb</b></a></header>"
-        meta = f"<meta http-equiv=refresh content={refresh}>" if refresh else ""
+        if sess is not None and current_part.get().startswith("#"):  # (one element of the page: a post)
+            el = _element(body, current_part.get()[1:])
+            if el is not None:
+                return self._fragment(sess, el)
+        # (without the script: the page reloads itself; with it, /app/events says when)
+        meta = f"<noscript><meta http-equiv=refresh content={refresh}></noscript>" if refresh else ""
         page = (f"<!doctype html><html lang=en><head><meta charset=utf-8>{meta}"
                 f"<meta name=viewport content='width=device-width,initial-scale=1,interactive-widget=resizes-content'><title>{_e(title)} · Coulomb"
                 f"</title><link rel=stylesheet href={_v('/app/style.css')}><script src={_v('/app/emoji.js')} defer></script><script src={_v('/app/app.js')} defer></script></head><body{f" class='app{body_class}'" if acct is not None else ''}>{header}<main{' class=wide' if wide else ''}>{flash}{body}</main>"
@@ -914,6 +926,7 @@ class Web:
 
 
 current_path: contextvars.ContextVar[str] = contextvars.ContextVar("current_path", default="")
+current_part: contextvars.ContextVar[str] = contextvars.ContextVar("current_part", default="")  # (X-Part)
 
 
 def _hue(cid: str) -> int:
@@ -1040,6 +1053,20 @@ STATIC = {  # (public: needs no session)
     "/app/app.js": lambda: ("text/javascript; charset=utf-8", (Path(__file__).parent / "app.js").read_bytes()),
 }
 SCRIPT = (Path(__file__).parent / "emoji.js").read_bytes()
+
+
+def _element(html: str, eid: str) -> str | None:
+    """The element with id `eid` in a page's markup (as this server writes it), whole."""
+    q = re.escape(eid)
+    m = re.search(rf"""<([a-z][a-z0-9]*)\b[^>]*\sid=(?:"{q}"|'{q}'|{q}[\s>])""", html)
+    if m is None:
+        return None
+    tag, depth = m.group(1), 0
+    for t in re.finditer(rf"<(/?){tag}\b[^>]*>", html[m.start():]):
+        depth += -1 if t.group(1) else 1
+        if depth == 0:
+            return html[m.start():m.start() + t.end()]
+    return None
 
 
 def _v(path: str) -> str:
