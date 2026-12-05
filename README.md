@@ -316,7 +316,7 @@ the public API: `mb -C me init --name … --location …`, then `post`, `follow`
 
 ## Chat
 
-`chat/` is messages and groups (one-to-one, static-tier groups with no live
+`chat/` is messages and groups (one-to-one, groups on circles with no live
 service, and MLS groups with a sequencer), over the core's `coulomb.dm`, and
 public rooms (`chat/rooms.py`: messages are public records on their authors'
 sites; the room's sequencer keeps their order as signed pointers; design C.O). It
@@ -328,7 +328,7 @@ followed, plus group members, privately).
 The web front end (`coulomb-serve --web`) is a shell (accounts, sign-in,
 devices, follows; `coulomb_app/hosted.py`) with parts: `social`
 (`web_social.py`) and `chat` (`web_chat.py`: conversations and groups, MLS when the
-server runs a sequencer, else static-tier, and rooms), chosen with `--web-apps`.
+server runs a sequencer, else on circles, and rooms), chosen with `--web-apps`.
 
 People's sites are shown as the front end's own pages, built from their
 verified posts (`/app/people/<id>`: posts, tags, a tag's posts), never their
@@ -343,6 +343,9 @@ bottom, the rest in each message's "…", and an ⓘ screen for who's in it, its
 address, moderation and leaving. Rooms show a dot for anything new and a count
 of replies and mentions for you; a setting (`rooms_in_list`) keeps rooms out of
 the list unless something new is for you.
+
+Images in posts and messages open large with a tap (a tap or Escape closes
+them).
 
 Messages are written like posts: the same markdown subset (`microblog.text`:
 **bold**, *em*, `code`, code blocks, quotes, lists, links), images (stripped of
@@ -360,6 +363,25 @@ you send at once. What you type anywhere (a post, a reply, a message, an edit)
 is kept in the tab until it's sent, so a page that changes under it, or a
 reload, puts it back. Times are the reader's: the browser names its zone in a
 cookie (where days begin, "Today"), and writes each time in its own format.
+
+## Circles
+
+A circle (`coulomb.circle`, design C.C) is a sealed audience: a family, a
+club, a team. Its members and admins are listed only inside it; what's sealed
+to it is one encryption under the circle's current key, whatever its size (up
+to 500 members), and nothing needs a live service: changes are records in the
+admins' own repositories, keys are wrapped to each member's box key, and
+everyone resolves changes made at the same moment alike. Admins add (with or
+without the history), remove and promote; any member writes, reacts and
+leaves. The key changes with every membership change and on a schedule
+(weekly for posts, daily for chats; admins choose).
+
+In the microblog a post's audience is public or a circle (`App.post(...,
+circle=cid)`): replies, reactions and quotes stay in it, it can't be reposted,
+its images are sealed blobs, and it shows in Home marked 🔒 and on the circle's
+own page. In chat a new group is a circle when no sequencer is listed
+(`chat/circles.py`). The web front end has a Circles page; the app a Circles
+screen.
 
 ## Aggregation
 

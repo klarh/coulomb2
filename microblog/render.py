@@ -67,6 +67,10 @@ class Links:
         """Where the card's author's name links to (None: not linked)."""
         return None
 
+    def circle(self, c: dict) -> str | None:
+        """Where a circle post's circle links to (None: not linked)."""
+        return None
+
     def when(self, ms: int | None) -> str:
         return when(ms)
 
@@ -107,6 +111,8 @@ def card_html(c: dict, links: Links, nested: bool = False, tree: bool = False) -
     meta = [f'<b>{a(links.person(c), esc(c["name"]))}</b>', a(links.post(c["id"]), links.when(c.get("created")))]
     if c.get("edited"):
         meta.append("edited")
+    if c.get("circle"):
+        meta.append(a(links.circle(c), "🔒 " + esc(c["circle"]["name"])))
     parts = [f'<div class=meta>{" · ".join(meta)}</div>']
     if c.get("reply_to") and not tree:
         parts.append(f'<div class=meta>replying to '

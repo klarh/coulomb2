@@ -31,6 +31,8 @@ from coulomb.ids import owner_of, parse_object
 from coulomb.repo import Repo
 from coulomb.sync import Selection, fetch_object_any
 
+from .circles import circle_of
+
 # a message's inner record: {"text", ?"reply": ref, ?"embeds": [{"id", "key",
 # "mime", "alt"}]} (design C.V; embeds are sealed blobs, C.B.3: the ciphertext
 # is the sender's blob, the key is only here). (Its name is from when messages
@@ -55,6 +57,9 @@ class Chat:
         self.repo, self.people, self.me = repo, people, repo.iid
         self.fetcher = fetcher if fetcher is not None else getattr(people, "fetcher", None)
         self.rooms = Rooms(self)
+        from .circles import CircleChats
+
+        self.circle_chats = CircleChats(self)
 
     # --- as a projection (what the social side's sync asks) ---------------------------------
 
@@ -165,13 +170,13 @@ class Chat:
         out = {c for c, _ in dm.conversations() if isinstance(c, bytes)}
         for g in dm.all_groups():
             out |= {m for m in g["members"] if isinstance(m, bytes)}
-        return out - {self.repo.iid}
+        return (out | self.circle_chats.peers()) - {self.repo.iid}
 
     def mark(self) -> tuple:
         """Changes when anything arrives (a message, a reaction, an edit, a room's pointer)."""
         dm = self.repo.dm
         return (len(dm.st.get("seen", ())), len(dm.st.get("history", ())),
-                tuple(self.rooms._log(rid)["seq"] for rid in sorted(self.rooms.joined())))
+                tuple(self.rooms._log(rid)["seq"] for rid in sorted(self.rooms.joined())), self.circle_chats.mark())
 
     @staticmethod
     def _message(text: str, reply: bytes | None = None, embeds: list | None = None) -> dict:
@@ -211,6 +216,8 @@ class Chat:
 
     def react_message(self, conv, ref: bytes, key: str, on: bool = True) -> bytes:
         """React to a message (conv: a peer's identity or a group id)."""
+        if circle_of(conv):
+            return self.circle_chats.react(conv, ref, key.strip(), on)
         try:
             return self.repo.dm.react(conv, ref, key.strip(), on)
         except DMError as e:
@@ -220,12 +227,16 @@ class Chat:
         text = text.strip()
         if not text:
             raise ValueError("empty message (delete it instead)")
+        if circle_of(conv):
+            return self.circle_chats.edit(conv, ref, text[:4000])
         try:
             return self.repo.dm.edit(conv, ref, {"text": text[:4000]})
         except DMError as e:
             raise ValueError(str(e)) from None
 
     def delete_message(self, conv, ref: bytes) -> bytes:
+        if circle_of(conv):
+            return self.circle_chats.delete(conv, ref)
         x = self._find(conv, ref)
         try:
             out = self.repo.dm.retract(conv, ref)
@@ -237,6 +248,8 @@ class Chat:
         return out
 
     def _find(self, conv, ref: bytes) -> dict | None:
+        if circle_of(conv):
+            return self.circle_chats.find(conv, ref)
         return next((x for x in self.repo.dm.messages(conv) if x.get("ref") == ref), None)
 
     def image(self, conv, ref: bytes, i: int) -> tuple[bytes, str] | None:
@@ -280,6 +293,8 @@ class Chat:
         return c if c.get("state") == "ok" and c.get("kind") == "post" else None
 
     def mark_read(self, conv):
+        if circle_of(conv):
+            return self.circle_chats.mark_read(conv)
         self.repo.dm.mark_read(conv)
 
     def _shown(self, x: dict) -> dict:
@@ -357,8 +372,9 @@ class Chat:
         return True
 
     def group_kind(self) -> str:
-        """What a group I start now is: "mls" (I list a sequencer) or "static"."""
-        return "mls" if self.repo.authority.service("sequencer") is not None else "static"
+        """What a group I start now is: "mls" (I list a sequencer), else
+        "circle" (C.C: no live service, up to 500 members)."""
+        return "mls" if self.repo.authority.service("sequencer") is not None else "circle"
 
     def groups(self) -> list[dict]:
         """[{"id", "name", "members": [iid], "at", "last", "unread", "code"}], newest first."""
@@ -367,9 +383,12 @@ class Chat:
             items = self.repo.dm.messages(g["id"])
             out.append({**g, "at": max((x["at"] for x in items), default=0), "last": self._last(items),
                         "unread": self.repo.dm.unread(g["id"])})
+        out += self.circle_chats.groups()
         return sorted(out, key=lambda g: -g["at"])
 
     def group(self, gid: str) -> dict:
+        if circle_of(gid):
+            return self.circle_chats.group(gid)
         g = next((x for x in self.repo.dm.all_groups() if x["id"] == gid), None)
         if g is None:
             raise ValueError("no such group (or you're no longer in it)")
@@ -380,6 +399,8 @@ class Chat:
         iids = [i for i in dict.fromkeys(iids) if i != self.me]
         if not iids:
             raise ValueError("choose who's in the group")
+        if self.group_kind() == "circle":
+            return self.circle_chats.create(name.strip()[:80], iids)
         try:
             return self.repo.dm.new_group(iids, name.strip()[:80])
         except DMError as e:
@@ -388,25 +409,38 @@ class Chat:
     def send_group(self, gid: str, text: str, reply: bytes | None = None, images=()) -> bytes:
         self._message(text, reply, [{}] if images else None)
         self.group(gid)
+        if circle_of(gid):
+            if reply and self._find(gid, reply) is None:
+                raise ValueError("no such message here")
+            return self.circle_chats.send(gid, self._message(text, reply, self._sealed(images)))
         if reply:
             self.repo.dm._target(gid, reply)
         return self.repo.dm.send_to(gid, self._message(text, reply, self._sealed(images)))
 
     def group_add(self, gid: str, iid: bytes):
         self.group(gid)
+        if circle_of(gid):
+            return self.circle_chats.add(gid, iid)
         self.repo.dm.group_add(gid, iid)
 
     def group_remove(self, gid: str, iid: bytes):
         self.group(gid)
+        if circle_of(gid):
+            return self.circle_chats.remove(gid, iid)
         self.repo.dm.group_remove(gid, iid)
 
     def leave_group(self, gid: str):
         self.group(gid)
+        if circle_of(gid):
+            return self.circle_chats.leave(gid)
         self.repo.dm.group_leave(gid)
 
     def group_messages(self, gid: str) -> list[dict]:
         """[{"id", "ref", "mine", "at", "text", "from", "edited", "deleted",
         "reactions", "reply"} or {"id", "at", "notice"}], oldest first."""
+        if circle_of(gid):
+            got = [self._shown(x) for x in self.circle_chats.items(gid)] + self.circle_chats.notices(gid)
+            return sorted(got, key=lambda x: x["at"])
         out = []
         for x in self.repo.dm.messages(gid):
             t = x["inner"]["type"]

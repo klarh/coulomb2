@@ -554,6 +554,28 @@
     };
   })();
 
+  // an image in a post or a message, tapped: shown large over the page (a tap or Escape closes it)
+  document.addEventListener("click", e => {
+    const img = e.target.closest && e.target.closest("img.embed, .msg-images img");
+    if (!img) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const o = document.createElement("div");
+    o.className = "zoom";
+    Object.assign(o.style, {position: "fixed", inset: "0", zIndex: "1000", background: "rgba(0,0,0,.88)",
+                            display: "flex", alignItems: "center", justifyContent: "center", cursor: "zoom-out"});
+    const big = document.createElement("img");
+    big.src = img.currentSrc || img.src;
+    big.alt = img.alt;
+    Object.assign(big.style, {maxWidth: "96vw", maxHeight: "94vh", objectFit: "contain", borderRadius: "6px"});
+    o.appendChild(big);
+    const key = k => { if (k.key === "Escape") close(); };
+    const close = () => { o.remove(); document.removeEventListener("keydown", key); };
+    o.addEventListener("click", close);
+    document.addEventListener("keydown", key);
+    document.body.appendChild(o);
+  }, true);
+
   document.addEventListener("visibilitychange", () => { if (!document.hidden && stale) refresh(); });
   setInterval(() => { if (stale) refresh(); }, 3000);
 

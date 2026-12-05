@@ -309,8 +309,7 @@ class Chat(Part):
         text = "<i>deleted</i>" if m.get("deleted") else render_text(m.get("text") or "")
         if not m.get("deleted"):
             base = f"/app/chat-media/{urllib.parse.quote(d['cid'], safe='')}/{urllib.parse.quote(str(ref or ''))}/"
-            imgs = "".join(f"<a href='{base}{i}' target=_blank><img src='{base}{i}' alt='{_e(img.get('alt') or '')}' "
-                           "loading=lazy></a>" for i, img in enumerate(m.get("images") or []) if ref is not None)
+            imgs = "".join(f"<img src='{base}{i}' alt='{_e(img.get('alt') or '')}' loading=lazy>" for i, img in enumerate(m.get("images") or []) if ref is not None)
             text += f"<div class=msg-images>{imgs}</div>" if imgs else ""
             if m.get("link"):
                 c = m["link"]
@@ -765,6 +764,7 @@ CSS = (".msg-images{display:flex;flex-wrap:wrap;gap:.25rem;margin-top:.25rem}.ms
        "max-height:16rem;border-radius:.4rem;display:block}.msg-link{display:block;margin-top:.3rem;padding:.3rem .5rem;"
        "border:1px solid var(--line);border-radius:.4rem;color:inherit;text-decoration:none;font-size:.9rem}"
        ".chat-compose .attach{cursor:pointer;align-self:center;padding:0 .3rem;font-size:1.2rem}"
+       "img.embed,.msg-images img{cursor:zoom-in}"
        ".chat-compose .attach input{display:none}.chat-compose .attach[data-n]:not([data-n=''])::after{content:attr(data-n);"
        "font-size:.75rem;vertical-align:super}.chat-compose .alt{flex-basis:100%}"
        ".msg-reply{border-left:2px solid var(--accent);padding-left:.4rem;margin-bottom:.2rem;font-size:.85rem;"

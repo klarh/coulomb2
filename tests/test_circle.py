@@ -122,7 +122,7 @@ def test_a_member_cant_change_the_roster(world, fam):
     assert c.circles.list() == []
     # nor can he pass a change off as a key rotation
     b.circles._advance(cb, a.circles.st["circles"][cid.hex()]["head"], 1, a.circles._key(
-        a.circles.st["circles"][cid.hex()]), None, roster, 0)
+        a.circles.st["circles"][cid.hex()]), None, roster, 0, None)
     b.circles._step(cb, forged, False, [], {})
     sync(world, ["bob"], fam)
     assert a.circles.roster(cid)["members"] == sorted([a.iid, b.iid])
@@ -198,3 +198,31 @@ def test_a_new_box_key_brings_a_new_circle_key(world, fam):
     b.circles.seal(cid, note("new key"))
     sync(world, ["bob"], fam)
     assert texts(a, cid) == texts(c, cid) == ["new key"]
+
+
+def test_keys_change_on_schedule_and_tags_only_with_membership(world, fam):
+    a, b, c = fam["alice"], fam["bob"], fam["carol"]
+    cid = a.circles.create("chat", kind="chat")
+    assert a.circles.roster(cid)["rotate"] == circle.DAY_MS
+    a.circles.add(cid, [b.iid, c.iid])
+    a.circles.seal(cid, note("day one"))
+    sync(world, ["alice"], fam)
+    tags_before = {s.prefix for s in b.circles.selections(a.iid)}
+    world.clock.t += 2 * circle.DAY_MS  # due for everyone: whoever syncs first changes it
+    sync(world, [], fam)
+    sync(world, [], fam)
+    epochs = {r.circles.roster(cid)["epoch"] for r in (a, b, c)}
+    assert len(epochs) == 1 and epochs.pop() >= 2
+    b.circles.seal(cid, note("day three"))
+    sync(world, ["bob"], fam)
+    assert texts(a, cid) == texts(c, cid) == ["day one", "day three"]
+    assert tags_before <= {s.prefix for s in b.circles.selections(a.iid)}
+    content = lambda r: {s.prefix for s in r.circles.selections(a.iid)}
+    n = len(content(b))
+    a.circles.set_rotation(cid, 0)  # an admin turns it off (a change: new tags)
+    sync(world, ["alice"], fam)
+    assert b.circles.roster(cid)["rotate"] == 0 and len(content(b)) > n
+    world.clock.t += 30 * circle.DAY_MS
+    e = b.circles.roster(cid)["epoch"]
+    sync(world, [], fam)
+    assert b.circles.roster(cid)["epoch"] == e

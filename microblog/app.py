@@ -31,6 +31,7 @@ from coulomb.ids import (
     parse_identity,
     parse_object,
     prefix_range,
+    split_oid,
     unckey,
 )
 from coulomb.index import Entity, links_prefix, time_prefix
@@ -78,6 +79,9 @@ class App:
         self.lookups = LookupCache()  # (people not followed: in memory, never among my files)
         self.engine = make_engine(self.store, self.me)
         self.projections: list = [repo.circles]  # (circles, C.C; chat: see `add`)
+        from .circles import CirclePosts
+
+        self.circle_posts = CirclePosts(self)
         locs = repo.authority.locations
         self.store.set_config("microblog.base_url", locs[0] if locs else None)
 
@@ -117,34 +121,53 @@ class App:
         return cur.id
 
     def post(self, text: str, reply_to: bytes | None = None, quote: bytes | None = None,
-             images: list[tuple[bytes, str, str]] = ()) -> bytes:
+             images: list[tuple[bytes, str, str]] = (), circle: bytes | None = None) -> bytes:
         """Create a post. images: [(bytes, mime, alt)]: each is checked and
         stripped of metadata (`media.clean`; the type comes from the bytes,
         the given mime is ignored) and stored as a blob of this identity, so
         it's published with everything else. Replies inherit the parent's
         thread root when we hold the parent; @c1i… mentions become `mention`
-        links."""
+        links. `circle`: sealed to that circle instead of public (C.C.6);
+        replies to and quotes of a circle post are in its circle."""
         if len(images) > media.IMAGES_PER_POST:
             raise media.MediaError(f"at most {media.IMAGES_PER_POST} images per post")
         cleaned = [(*media.clean(data), media.check_alt(alt)) for data, _mime, alt in images]
         if not text.strip() and not cleaned and quote is None:
             raise ValueError("empty post")
+        mentions = self._mentions(text)
+        cp = self.circle_posts
+        inherited = cp.of(reply_to) or cp.of(quote)
+        if inherited is not None and circle not in (None, inherited):
+            raise ValueError("a reply or a quote stays in its post's circle")
+        circle = circle or inherited
+        if circle is not None:
+            root = None
+            if reply_to is not None:
+                got = self.repo.circles.find(reply_to)
+                root = first_oid(got[1]["inner"], "root") if got else None
+            return cp.post(circle, text, reply_to, root, quote, mentions, cleaned)
         root = None
         if reply_to is not None:
             parent = self.store.entity(reply_to)
             root = first_oid(parent.record, "root") if parent and parent.record else None
-        mentions = []
-        for m in MENTION_RE.findall(text):
-            try:
-                mentions.append(parse_identity(m))
-            except ValueError:
-                pass
         embeds = [{"id": self.repo.put_blob(data), "mime": mime, "alt": alt} for data, mime, alt in cleaned]
         return self.repo.create(schema.post(text, reply_to, root, quote, mentions, embeds))
+
+    def _mentions(self, text: str) -> list[bytes]:
+        out = []
+        for m in MENTION_RE.findall(text):
+            try:
+                out.append(parse_identity(m))
+            except ValueError:
+                pass
+        return out
 
     def edit_post(self, eid: bytes, text: str) -> bytes:
         """Change a post's text, keeping what it replies to, quotes and shows
         (tags and mentions follow the new text). Readers see "edited"."""
+        cid = self.circle_posts.of(eid)
+        if cid is not None:
+            return self.circle_posts.edit(cid, eid, text, self._mentions(text))
         e = self.store.entity(eid)
         if owner_of(eid) != self.me or e is None or not e.live or (e.record or {}).get("type") != POST:
             raise ValueError("can only edit your own posts")
@@ -162,6 +185,9 @@ class App:
 
     def react(self, target: bytes, key: str, on: bool = True) -> bytes | None:
         """Add (or, with on=False, take back) a reaction to a post."""
+        cid = self.circle_posts.of(target)
+        if cid is not None:
+            return self.circle_posts.react(cid, target, key, on)
         rec = schema.react(target, key)
         mine = [e for e in self._mine("links", links_prefix("react", target), REACT)
                 if (e.record or {}).get("key") == rec["key"]]
@@ -175,6 +201,10 @@ class App:
         return None
 
     def _toggle(self, rel: str, type_: str, target: bytes, on: bool) -> bytes | None:
+        if self.circle_posts.of(target) is not None:
+            if rel == "repost":
+                raise ValueError("a circle's posts stay in the circle")
+            return self.react(target, HEART, on)
         existing = self._mine("links", links_prefix(rel, target), type_)
         if on:
             if existing:
@@ -200,6 +230,9 @@ class App:
     def delete(self, eid: bytes):
         if owner_of(eid) != self.me:
             raise ValueError("can only delete your own posts")
+        cid = self.circle_posts.of(eid)
+        if cid is not None:
+            return self.circle_posts.delete(cid, eid)
         self.repo.delete(eid)
 
     # --- following ------------------------------------------------------------------------
@@ -474,11 +507,13 @@ class App:
         want.update({iid: (w, [Selection("time", time_prefix(PROFILE)), *self._more(iid),
                                *([Selection("links", links_prefix("label"))] if iid in labelers else [])], True)
                      for iid, w in contacts.items()})
+        self._resubscribed = set()
         for iid, (locs, sels, private) in want.items():
             cur = subs.get(iid)
             if locs and (cur is None or [s.to_cbor() for s in cur["selections"]] != [s.to_cbor() for s in sels]
                          or cur["private"] != private):
                 core_follow(self.store, iid, cur["locations"] if cur else locs, sels, private=private)
+                self._resubscribed.add(iid)
         for iid in set(subs) - set(want):
             core_unfollow(self.store, iid)
         return set(contacts)
@@ -500,8 +535,10 @@ class App:
         for p in self.projections:
             p.after_sync()
         new = self._subscribe() - contacts
-        if new:
-            reps.update(self.repo.sync(self._fetcher(fetcher), skip=quiet - new))
+        again = new | self._resubscribed  # (joined something: a circle's tags, a group's members)
+        if again:
+            everyone = {row[0] for row in self.store.q("SELECT id FROM subs")}
+            reps.update(self.repo.sync(self._fetcher(fetcher), skip=everyone - again))
             for p in self.projections:
                 p.after_sync()
         return reps
@@ -807,9 +844,27 @@ class App:
         kind = route[0] if route else "home"
         if kind == "home":  # private: the box's mutes apply (never part of a published page)
             muted = self.muted()
-            got, older = self.home_page(n, bytes.fromhex(route[1]) if len(route) > 1 else None)
-            out.update(title="Home", cards=[self.card(e) for e in got if owner_of(e) not in muted],
+            before = bytes.fromhex(route[1]) if len(route) > 1 else None
+            got, older = self.home_page(n, before)
+            idx = self.circle_posts.index()
+            rows = self.circle_posts.rows(idx, None, before, n)
+            if rows:  # (circle posts, merged in by time)
+                cut = older
+                mixed = [(k, e) for k, e in rows if cut is None or k >= cut] + \
+                    [(self._home_key(e), e) for e in got]
+                mixed.sort(reverse=True)
+                got = [e for _, e in mixed[:n]]
+                older = mixed[n - 1][0] if len(mixed) > n else older
+            cards = [self.circle_posts.card(e, idx) if e in idx["posts"] else self.card(e) for e in got]
+            out.update(title="Home", cards=[c for e, c in zip(got, cards) if owner_of(e) not in muted],
                        older=["home", older.hex()] if older is not None else None)
+        elif kind == "circle":  # private: one circle's posts
+            cid = bytes.fromhex(route[1])
+            idx = self.circle_posts.index()
+            rows = self.circle_posts.rows(idx, cid, bytes.fromhex(route[2]) if len(route) > 2 else None, n)
+            name = idx["names"].get(cid, "")
+            out.update(title=name, heading=name, cards=[self.circle_posts.card(e, idx) for _, e in rows[:n]],
+                       older=["circle", route[1], rows[n - 1][0].hex()] if len(rows) > n else None)
         elif kind == "notifications":  # private, like Home
             before = None
             if len(route) > 1:
@@ -836,6 +891,10 @@ class App:
                 out.update(cards=[self.card(e) for e in page["items"]],
                            newer=base + [page["newer"].hex()] if page["newer"] is not None else None,
                            older=base + [page["older"].hex()] if page["older"] is not None else None)
+        elif kind == "post" and self.circle_posts.of(parse_object(route[1])) is not None:
+            t = self.circle_posts.thread(parse_object(route[1]), self.circle_posts.index(), viewer,
+                                         self.muted() if muted is None else muted)
+            out.update(title="Post", **t)
         elif kind == "post":
             eid = parse_object(route[1])
             t = eng.get("microblog.thread@1", eid)
@@ -849,6 +908,10 @@ class App:
         else:
             raise ValueError(f"unknown view {kind!r}")
         return out
+
+    def _home_key(self, eid: bytes) -> bytes:
+        e = self.store.entity(eid)
+        return ckey((e.created or 0) if e else 0, *split_oid(eid))
 
     def _tree(self, ids: list[bytes], level: int, viewer: bytes | None = None, muted: set | None = None) -> list[dict]:
         """Replies nested under the replies they answer: [{"card", "replies",
@@ -984,7 +1047,17 @@ class App:
     def blob(self, oid: bytes, fetch: bool = False) -> bytes | None:
         """An image we hold (ours, or one synced from a followed account).
         `fetch`: one we don't hold is fetched from its owner's site (checked
-        against its id) and kept; sync doesn't fetch images by itself."""
+        against its id) and kept; sync doesn't fetch images by itself.
+        A circle post's sealed image comes opened."""
+        cp = self.circle_posts
+        if oid in cp._keys:
+            return cp.blob(oid, fetch)
+        data = self._public_blob(oid, fetch)
+        if data is not None and media.sniff(data) is None:  # (a sealed image: of a post we hadn't opened yet?)
+            return cp.blob(oid, fetch)
+        return data
+
+    def _public_blob(self, oid: bytes, fetch: bool) -> bytes | None:
         data = self.store.get_object(oid)
         if data is None and fetch:
             from coulomb.ids import split_oid

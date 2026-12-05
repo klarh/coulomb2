@@ -67,6 +67,10 @@ html.wa-dark .c-status.err { background: #7f1d1d; color: #fecaca !important; }
 html.wa-dark header.toga, html.wa-dark header.toga a, html.wa-dark header.toga .menu { color: #fff !important; }
 .c-sep { border-top: 1px solid var(--c-border); }
 .c-pic img { max-width: 100%; max-height: 520px; border-radius: 10px; display: block; margin-top: 6px; }
+.c-pic.zoom img { cursor: zoom-in; }
+.c-zoom { position: fixed; inset: 0; z-index: 1000; background: rgba(0,0,0,.88); display: flex;
+  align-items: center; justify-content: center; cursor: zoom-out; }
+.c-zoom img { max-width: 96vw; max-height: 94vh; object-fit: contain; border-radius: 6px; }
 .c-pic.avatar img { width: 40px; height: 40px; border-radius: 50%; object-fit: cover; margin: 0; }
 .c-pic.avatar.big img { width: 56px; height: 56px; }
 .c-quote { border: 1px solid var(--c-border); border-radius: 10px; padding: 8px 10px !important; margin-top: 6px; }
@@ -185,9 +189,21 @@ def avatar(name: str, big: bool = False):
     return a
 
 
-def picture(data: bytes, alt: str = "", avatar_size: int | None = None, max_width: int = 480):
+_ZOOM_JS = """window.coulombZoom = function (img) {
+  var o = document.createElement('div'); o.className = 'c-zoom';
+  var big = document.createElement('img'); big.src = img.src; big.alt = img.alt; o.appendChild(big);
+  function close() { o.remove(); document.removeEventListener('keydown', key); }
+  function key(e) { if (e.key === 'Escape') close(); }
+  o.addEventListener('click', close); document.addEventListener('keydown', key);
+  document.body.appendChild(o);
+};"""
+
+
+def picture(data: bytes, alt: str = "", avatar_size: int | None = None, max_width: int = 480, on_zoom=None):
     """An image from bytes (a post's image or an avatar). Its type comes from
-    the bytes: anything that isn't PNG, JPEG, GIF or WebP isn't shown."""
+    the bytes: anything that isn't PNG, JPEG, GIF or WebP isn't shown.
+    `on_zoom(data, alt)`: called when it's tapped (shown large); in a
+    browser it opens over the page by itself."""
     from microblog.media import sniff
 
     mime = sniff(data)
@@ -203,6 +219,11 @@ def picture(data: bytes, alt: str = "", avatar_size: int | None = None, max_widt
         img = js.document.createElement("img")
         img.src = f"data:{mime};base64,{base64.b64encode(data).decode()}"
         img.alt = alt  # a property: text, never markup
+        if on_zoom is not None:
+            if not getattr(js.window, "coulombZoom", None):
+                js.eval(_ZOOM_JS)
+            add_class(box, "zoom")
+            img.setAttribute("onclick", "coulombZoom(this)")
         box._impl.native.appendChild(img)
         return box
     try:
@@ -213,7 +234,24 @@ def picture(data: bytes, alt: str = "", avatar_size: int | None = None, max_widt
         return toga.ImageView(image, style=Pack(width=avatar_size, height=avatar_size, margin_right=10))
     w, h = image.size
     scale = min(1.0, max_width / w) if w else 1.0
-    return toga.ImageView(image, style=Pack(width=int(w * scale), height=int(h * scale), margin_top=6))
+    size = (int(w * scale), int(h * scale))
+    if on_zoom is not None:
+        tap = tappable(image, size, lambda: on_zoom(data, alt))
+        if tap is not None:
+            tap.style.margin_top = 6
+            return tap
+    return toga.ImageView(image, style=Pack(width=size[0], height=size[1], margin_top=6))
+
+
+def tappable(image, size: tuple[int, int], on_tap):
+    """The image drawn on a canvas that answers a tap (None: a backend
+    whose canvas can't draw images; an ImageView takes its place)."""
+    try:
+        canvas = toga.Canvas(style=Pack(width=size[0], height=size[1]), on_press=lambda w, x, y, **kw: on_tap())
+        canvas.draw_image(image, 0, 0, size[0], size[1])
+        return canvas
+    except Exception:  # noqa: BLE001 -- (no draw_image on this backend)
+        return None
 
 
 def pick_images(on_picked):

@@ -2550,11 +2550,12 @@ Further levers, not taken yet:
 The device folder is separate: the derivation engine's memo tables still dominate it (≈34 KB per post).
 
 
-## C.C — Circles: sealed audiences without a live service (designed)
+## C.C — Circles: sealed audiences without a live service (implemented)
 
-**Status:** core implemented (2026-12): `coulomb/circle.py` (`repo.circles`, a projection of every
-`microblog.App`), tests in `tests/test_circle.py`. Microblog audiences and circle-backed group chats
-(C.C.6) are next.
+**Status:** implemented (2026-12): the core in `coulomb/circle.py` (`repo.circles`, a projection of
+every `microblog.App`); posts to circles in `microblog/circles.py`; group chats on circles in
+`chat/circles.py` (a new group is one when no sequencer is listed); the web and app UIs. Tests in
+`tests/test_circle.py` and `tests/test_circle_posts.py`.
 
 **What it is for.** A family, a club or a team wants posts, photos and conversations that only its
 members can read, while everyone still publishes from their own site and no live service is
@@ -2602,14 +2603,16 @@ agreed order, a sender seals to the membership it knows. It ends at C's next syn
 
 - **Epoch key** `k_e`: 32 random bytes, new at every step of the roster chain (C.C.3).
 - **A record's content key** `K = HKDF(k_e, "coulomb-circle-key/v1" || nonce)`. The record is a
-  `coulomb.sealed@1` (C.B.3) with `"seal": {"circle": e}` in place of ratchet slots. Its AAD binds the
+  `coulomb.sealed@1` (C.B.3) with `"seal": {"circle": key_id}` in place of ratchet slots, where
+  `key_id = HKDF(k_e, "coulomb-circle-kid/v1")[:4]` says which epoch key opens it. Its AAD binds the
   author, nonce and tag, as for every sealed record. Images are sealed blobs (C.B.3), as in messages.
-- **Tags, one per author and epoch:** `tag(author) = HKDF(k_e, "coulomb-circle-tag/v1" ||
-  author_iid)[:16]`. One shared tag per circle would let anyone scanning sites see which identities
-  post under the same tag, and so learn the membership. Per-author tags differ for every author and
-  every epoch; members compute each other's from the roster. Weekly tags would only limit linking
-  records within one author's own repository (whose times are public anyway), at the cost of one
-  selection per member per week of history; periodic rotation bounds it instead.
+- **Tags, one per author, changing with membership:** `tag(author) = HKDF(tb, "coulomb-circle-tag/v1"
+  || author_iid)[:16]`, where the **tag base** `tb` is the epoch key of the last step that changed the
+  roster (scheduled key changes keep it). One shared tag per circle would let anyone scanning sites
+  see which identities post under the same tag, and so learn the membership; per-author tags differ
+  for every author. A reader selects one tag per member per membership epoch: a daily key would
+  otherwise cost one selection per member per day of history. Removal changes the tags, so removed
+  members can't even find new records.
 - **Records under a replaced key** are read only if created up to a day after the step that replaced
   it, so a removed member can't keep writing under the old key.
 - **Where keys live:** in the personal box (C.B.6), so every device of a member has them and the
@@ -2666,8 +2669,10 @@ circle lists one, could later make the order authoritative.
 
 - **Device revocation** rotates the member's box key (C.R). Their devices then rotate the circle key
   on their own, so the revoked device stops reading.
-- **Optional periodic rotation** (a circle setting, e.g. monthly; any member may do it when due)
-  bounds how long a stolen key reads new posts. Not implemented yet; `rotate` is.
+- **Scheduled key changes** (the roster's `rotate`, in ms; set by an admin; by default weekly for a
+  circle of posts and daily for a chat) bound how long a stolen key reads new records. When the key is
+  due, members take turns: each waits `period × (its place / members) / 2` longer, its place in an
+  order derived from the epoch key, so usually one member changes it and a race is settled as any fork.
 - **A member left out of a rotation's wraps** (a member can't be checked to have wrapped to everyone)
   is shown the circle as locked rather than treated as removed. Members are trusted not to do this.
 - **Batches:** several adds or removes go in one step.
@@ -2705,15 +2710,16 @@ the current epoch; a delete erases the ciphertext and its sealed blobs.
 - **Microblog:** an audience on a post, either public or a circle. Replies, reactions and quotes of a
   circle post stay in its circle, and it can't be reposted publicly. Circle posts show in Home
   marked 🔒, with their own timeline per circle.
-- **Chat (an option):** a group chat over a circle. Messages cost one AEAD, groups reach 500, no
-  per-device sessions are needed, and slot counts no longer show. It gives up per-message forward
+- **Chat:** a group chat over a circle (a new group's kind when no sequencer is listed; every member
+  is an admin, as in other groups). Messages cost one AEAD, groups reach 500, no per-device sessions
+  are needed, and slot counts no longer show. Reactions are records of their own; read marks are the
+  device's. It gives up per-message forward
   secrecy and automatic healing, the trade in C.C.1. Conversations between two people stay on the
   Double Ratchet. MLS groups remain the choice when a sequencer is available.
 
 ### C.C.7 What observers see
 
-- Sealed records and blobs, their size buckets and times, per-author tags that change weekly and with
-  every new key.
+- Sealed records and blobs, their size buckets and times, per-author tags that change with membership.
 - That an identity has circle activity at all, but not with whom, how many, or what.
 - Wrap counts padded to steps: a circle's size is known only to within a bucket.
 - A host that gates reads to members' devices (a later option for one's own server) would hide even

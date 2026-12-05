@@ -9,6 +9,7 @@ import re
 import urllib.parse
 from typing import TYPE_CHECKING
 
+from coulomb.circle import DAY_MS
 from coulomb.ids import parse_object
 from coulomb.sync import subscriptions
 from microblog import render
@@ -70,7 +71,7 @@ class Social(Part):
     def nav(self, acct, sess) -> list[str]:
         dot = f" <b class=dot>{acct.unseen}</b>" if acct.unseen else ""
         return ["<a href=/app/>Home</a>", f"<a href=/app/notifications>Notifications{dot}</a>",
-                "<a href=/app/everyone>Everyone</a>"]
+                "<a href=/app/everyone>Everyone</a>", "<a href=/app/circles>Circles</a>"]
 
     def synced(self, acct):
         acct.unseen = acct.p.unseen()
@@ -95,6 +96,10 @@ class Social(Part):
             return page(sess, "Report", acct.run(self._report_form, acct, sess, arg, query))
         if parts[0] == "media" and arg:
             return acct.run(self._media, acct, arg)
+        if route == "circles":
+            return page(sess, "Circles", acct.run(self._circles, acct, sess))
+        if parts[0] == "circle" and arg:
+            return page(sess, "Circle", acct.run(self._circle, acct, sess, arg, query))
         if route == "everyone":
             return page(sess, "Everyone", acct.run(self._everyone, acct, sess, query))
         if parts[0] == "people" and arg:
@@ -116,6 +121,14 @@ class Social(Part):
                                         form.get("note") or None), None),
             "report": (lambda: p().report(form["subject"], form.get("reason", ""), form.get("note") or None),
                        "Reported."),
+            "circles/create": (lambda: {"go": "/app/circle/" + p().circle_create(form.get("name", "")),
+                                        "flash": None}, None),
+            "circles/add": (lambda: p().circle_add(form["id"], [form.get("identity") or form.get("pick") or ""],
+                                                   form.get("admin") == "1", form.get("history") == "1"), "Added."),
+            "circles/remove": (lambda: p().circle_remove(form["id"], form["identity"]), "Removed."),
+            "circles/admin": (lambda: p().circle_admin(form["id"], form["identity"], form.get("on") == "1"), None),
+            "circles/rotation": (lambda: p().circle_rotation(form["id"], int(form.get("ms") or 0)), "Saved."),
+            "circles/leave": (lambda: {"go": "/app/circles", "flash": p().circle_leave(form["id"]) or "Left."}, None),
         }
 
     def acted(self, route, form, acct):
@@ -142,7 +155,8 @@ class Social(Part):
                                  f"{IMAGE_MAX // (1024 * 1024)} MB")
         alt = form.get("alt", "").strip()
         acct.p.post(text, form.get("reply_to") or None, form.get("quote") or None,
-                    [{"data": base64.b64encode(d).decode(), "alt": alt} for _, _, d in images])
+                    [{"data": base64.b64encode(d).decode(), "alt": alt} for _, _, d in images],
+                    circle=form.get("circle") or None)
 
     def _react(self, acct: Account, form: dict):
         key, on = _reaction(form), form.get("on") == "1"
@@ -220,7 +234,7 @@ class Social(Part):
         if st.get("pending") and any(r.get("error") for r in st.get("destinations", [])):
             status += f"<p class=err>{_e(st['summary'])} (tried again in the background)</p>"
         return (f"<p class=muted>Your site: {_e(me['location'])}</p>{status}"
-                + self._compose(sess, "/app/")
+                + self._compose(sess, "/app/", circles=p.circles())
                 + f"<div class=bar>{button(sess, 'refresh', 'Refresh', '/app/')}"
                 f"<span class=muted>{_ago(acct.synced)}</span></div>"
                 + (cards or "<p class=muted>Nothing yet: post something, or follow people (People).</p>") + pager)
@@ -260,16 +274,22 @@ class Social(Part):
                 f"<button>Save</button> <a href='{_e(back)}'>Cancel</a></form>")
 
     def _compose(self, sess: Session, back: str, reply_to: str = "", quote: str = "",
-                 placeholder: str = "What's happening?") -> str:
+                 placeholder: str = "What's happening?", circle: str = "", circles: list | None = None) -> str:
+        """`circle`: posts go to that circle; `circles`: a choice of audience."""
         hidden = "".join(f"<input type=hidden name={k} value='{_e(v)}'>"
-                         for k, v in (("reply_to", reply_to), ("quote", quote), ("back", back)) if v)
+                         for k, v in (("reply_to", reply_to), ("quote", quote), ("back", back), ("circle", circle))
+                         if v)
+        joined = [c for c in circles or [] if c["status"] == "in"]
+        audience = ("<select name=circle aria-label=Audience><option value=''>Public</option>"
+                    + "".join(f"<option value='{_e(c['id'])}'>🔒 {_e(c['name'])}</option>" for c in joined)
+                    + "</select> ") if joined and not circle else ""
         return (f"<form method=post action=/app/post enctype=multipart/form-data class=compose id=compose>"
                 f"{csrf(sess)}{hidden}"
                 f"<textarea name=text rows=3 maxlength=5000 placeholder=\"{_e(placeholder)}\"></textarea>"
                 f"<details><summary>Images</summary><input type=file name=images multiple "
                 f"accept='image/png,image/jpeg,image/gif,image/webp'>"
                 f"<input name=alt maxlength=1000 placeholder='Describe them (alt text)'></details>"
-                f"<button>{'Reply' if reply_to else 'Post'}</button></form>")
+                f"{audience}<button>{'Reply' if reply_to else 'Post'}</button></form>")
 
     def _card(self, c: dict, sess: Session, back: str, nested: bool = False, acct: Account | None = None) -> str:
         return render.card_html(c, Links(self, sess, back, acct), nested)
@@ -358,6 +378,65 @@ class Social(Part):
         elif acct.p.app.aggregator:
             return acct.p.app.stranger_card(parse_object(eid)) or focus
         return focus
+
+    def _circles(self, acct: Account, sess: Session) -> str:
+        rows = "".join(f"<li><a href='/app/circle/{_e(c['id'])}'>🔒 {_e(c['name'])}</a> "
+                       f"<span class=muted>{c['members']}</span></li>" for c in acct.p.circles())
+        return ((f"<ul class=circles>{rows}</ul>" if rows else "")
+                + f"<form method=post action=/app/circles/create class=row>{csrf(sess)}"
+                f"<input type=hidden name=back value='/app/circles'>"
+                f"<input name=name maxlength=100 required placeholder='New circle'><button>Create</button></form>")
+
+    def _circle(self, acct: Account, sess: Session, cid: str, query: dict) -> str:
+        p = acct.p
+        if not re.fullmatch(r"[0-9a-f]{32}", cid) or cid not in {c["id"] for c in p.circles()}:
+            return "<p class=err>Not a circle of yours.</p>"
+        info = p.circle(cid)
+        before = query.get("before", "")
+        if before and not re.fullmatch(r"[0-9a-f]+", before):
+            before = ""
+        here = f"/app/circle/{cid}"
+        v = p.view(["circle", cid, before] if before else ["circle", cid])
+        cards = "".join(self._card(c, sess, here, acct=acct) for c in v["cards"])
+        pager = (f"<nav class=pager><span></span><span><a href='{here}?before={v['older'][2]}'>older →</a></span></nav>"
+                 if v["older"] else "")
+        admin = info["me_admin"]
+        people = []
+        for m in info["members"]:
+            who = f"<a href='/app/people/{urllib.parse.quote(m['identity'])}'>{_e(m['name'] or m['identity'][:12])}</a>"
+            tools = ""
+            if admin and not m["me"]:
+                tools = (button(sess, "circles/admin", "Remove admin" if m["admin"] else "Make admin", here,
+                                id=cid, identity=m["identity"], on="" if m["admin"] else "1")
+                         + button(sess, "circles/remove", "Remove", here, "danger", id=cid, identity=m["identity"]))
+            people.append(f"<li>{who}{' <span class=muted>admin</span>' if m['admin'] else ''} {tools}</li>")
+        manage = ""
+        if admin:
+            inside = {m["identity"] for m in info["members"]}
+            picks = "".join(f"<option value='{_e(f['identity'])}'>{_e(f['name'] or f['identity'][:12])}</option>"
+                            for f in p.following() if f["identity"] not in inside)
+            every = [("0", "Only when members change"), (str(DAY_MS), "Daily"), (str(7 * DAY_MS), "Weekly"),
+                     (str(30 * DAY_MS), "Monthly")]
+            opts = "".join(f"<option value={v}{' selected' if int(v) == info['rotate'] else ''}>{t}</option>"
+                           for v, t in every)
+            manage = (f"<form method=post action=/app/circles/add class=row>{csrf(sess)}"
+                      f"<input type=hidden name=id value='{cid}'><input type=hidden name=back value='{here}'>"
+                      + (f"<select name=pick><option value=''>Someone you follow…</option>{picks}</select>" if picks
+                         else "")
+                      + "<input name=identity placeholder='or an identity (c1i…)'>"
+                      "<label><input type=checkbox name=history value=1 checked> sees earlier posts</label>"
+                      "<label><input type=checkbox name=admin value=1> admin</label><button>Add</button></form>"
+                      f"<form method=post action=/app/circles/rotation class=row>{csrf(sess)}"
+                      f"<input type=hidden name=id value='{cid}'><input type=hidden name=back value='{here}'>"
+                      f"<label>New key <select name=ms>{opts}</select></label><button>Save</button></form>")
+        members = (f"<details class=members><summary>{len(info['members'])} members</summary>"
+                   f"<ul>{''.join(people)}</ul>{manage}"
+                   f"{button(sess, 'circles/leave', 'Leave this circle', '/app/circles', 'danger', id=cid)}"
+                   "</details>")
+        if before:
+            return (cards or "<p class=muted>No older posts.</p>") + pager
+        return (f"<h2>🔒 {_e(info['name'])}</h2>{members}" + self._compose(sess, here, circle=cid)
+                + (cards or "<p class=muted>Nothing here yet.</p>") + pager)
 
     def _media(self, acct: Account, oid: str):
         from microblog.media import sniff
@@ -507,6 +586,9 @@ class Links(render.Links):
     def person(self, c):
         return "/app/people/" + urllib.parse.quote(c["owner"])
 
+    def circle(self, c):
+        return "/app/circle/" + urllib.parse.quote(c["circle"]["id"])
+
     def tag_href(self, c):
         base = "/app/people/" + urllib.parse.quote(c["owner"]) + "/tags/"
         return lambda t: base + urllib.parse.quote(t, safe="")
@@ -552,11 +634,12 @@ class Links(render.Links):
             k = render.replies(c)
             label = render.plural(k, "reply", "replies") if k else "Reply"
             acts = [f"<a href='{self.post(cid)}'>{label}</a>"]
-        acts.append(button(sess, "unrepost" if c.get("reposted") else "repost",
-                                     ("Reposted" if c.get("reposted") else "Repost") + _n(n.get("repost")), here,
-                                     id=cid))
+        sealed = bool(c.get("circle"))  # (a circle's: no reposts, bookmarks or labels; it stays in the circle)
+        if not sealed:
+            acts.append(button(sess, "unrepost" if c.get("reposted") else "repost",
+                               ("Reposted" if c.get("reposted") else "Repost") + _n(n.get("repost")), here, id=cid))
         acts.append(f"<a href='/app/quote/{urllib.parse.quote(cid)}'>Quote</a>")
-        if self.acct is not None:
+        if self.acct is not None and not sealed:
             on = bool(c.get("bookmarked"))
             acts.append(button(sess, "bookmark", "Bookmarked" if on else "Bookmark", here, id=cid,
                                on="0" if on else "1"))
@@ -565,7 +648,7 @@ class Links(render.Links):
                 q = f"{urllib.parse.quote(cid)}?back={urllib.parse.quote(here)}"
                 acts.append(f"<a href='/app/edit/{q}'>Edit</a>")
             acts.append(button(sess, "delete", "Delete", self.back, id=cid))
-        else:
+        elif not sealed:
             q = f"{urllib.parse.quote(cid)}?back={urllib.parse.quote(here)}"
             can = self._can()
             if c.get("reportable") or can["report"]:

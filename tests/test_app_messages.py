@@ -132,7 +132,7 @@ def test_inbox_service_and_witnesses_from_the_app(tmp_path):
     assert alice.conversation(a, bob_id)[0]["via"] == "inbox" and inbox.items(parse_identity(bob_id)) == {}
 
 
-@pytest.mark.parametrize("kind", ["mls", "static"])
+@pytest.mark.parametrize("kind", ["mls", "circle"])
 def test_groups_from_the_app(tmp_path, kind):
     """Alice starts a group with Bob and Carol, who don't follow each other:
     each still reads the other's messages (the group says where they are).
@@ -166,7 +166,7 @@ def test_groups_from_the_app(tmp_path, kind):
         cl[a].follow(ids[a], me[b], loc)
     sync("alice", "bob", "carol")
     A, a = cl["alice"], ids["alice"]
-    assert A.groups(a)["can_create"] and A.groups(a)["kind"] == "static"  # no sequencer: still groups
+    assert A.groups(a)["can_create"] and A.groups(a)["kind"] == "circle"  # no sequencer: still groups
     if kind == "mls":
         A.set_services(a, [{"kind": "sequencer", "url": "https://seq.example/", "key": b32(seq.key.public)}])
         assert A.groups(a)["kind"] == "mls"
@@ -174,7 +174,7 @@ def test_groups_from_the_app(tmp_path, kind):
     A.flush()
     sync("bob", "carol", "bob")
     assert [(g["name"], g["kind"]) for g in cl["bob"].groups(ids["bob"])["groups"]] == [("Trio", kind)]
-    assert (A.group(a, gid)["code"] is None) == (kind == "static")
+    assert (A.group(a, gid)["code"] is None) == (kind == "circle")
 
     cl["carol"].send_group(ids["carol"], gid, "hi from carol")
     sync("carol", "bob")

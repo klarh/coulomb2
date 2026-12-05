@@ -832,6 +832,7 @@ class CoulombApp(toga.App):
         asyncio.ensure_future(self._drafts_loaded())
         return col(self.composer(), self.drafts_box, self.sync_detail,
                    row(h2("Timeline"), spacer(), self.notes_button,
+                       button("Circles", lambda w: self.open_route(["circles"]), "quiet"),
                        button("Bookmarks", lambda w: self.open_route(["bookmarks"]), "quiet"),
                        button("Refresh", self.on_sync, "quiet"), align_items="center", margin_top=4, margin_bottom=4),
                    self.page_box)
@@ -876,6 +877,8 @@ class CoulombApp(toga.App):
 
     async def refresh_page(self):
         route = self.route
+        if route[0] == "circles":
+            return await self._circles_page()
         same = bool(getattr(self, "page", None)) and self.page.get("route") == route
         v = await self.run("Loading", "view", self.pid, route)
         if v is FAILED or route is not self.route:
@@ -889,7 +892,13 @@ class CoulombApp(toga.App):
         kind = route[0]
         if kind == "feed":
             box.add(self.site_header(v["profile"]))
-        if v["heading"]:
+        if kind == "circle":
+            info = await self.run("Loading", "circle", self.pid, route[1])
+            if info is FAILED or route is not self.route:
+                return
+            box.add(self._circle_header(info))
+            box.add(self.composer(circle=route[1]))
+        elif v["heading"]:
             box.add(title(v["heading"]))
         if kind == "post":
             for c in v["ancestors"]:
@@ -930,6 +939,78 @@ class CoulombApp(toga.App):
                         spacer(),
                         button("Older →", lambda w: self.open_route(v["older"]), "quiet") if v["older"] else None,
                         margin_top=M))
+
+    # --- circles (C.C) ---------------------------------------------------------------------
+
+    async def _circles_page(self):
+        got = await self.run("Loading", "circles", self.pid)
+        if got is FAILED or self.route[0] != "circles":
+            return
+        box = self.page_box
+        box.clear()
+        box.add(title("Circles"))
+        for c in got:
+            box.add(row(button(f"🔒 {c['name']}", lambda w, c=c: self.open_route(["circle", c["id"]]), "quiet"),
+                        muted(str(c["members"])), align_items="center"))
+        name = toga.TextInput(placeholder="New circle", style=Pack(flex=1))
+
+        async def create(w):
+            if name.value.strip():
+                cid = await self.run("Creating", "circle_create", self.pid, name.value.strip())
+                if cid is not FAILED:
+                    self.publish_soon(reset=True)
+                    self.open_route(["circle", cid])
+        box.add(row(name, button("Create", lambda w: asyncio.ensure_future(create(w)), "primary"),
+                    margin_top=M, align_items="center"))
+
+    def _circle_header(self, info: dict):
+        cid = info["id"]
+        members = col()
+
+        async def act(label, method, *args, then=None):
+            if await self.run(label, method, self.pid, cid, *args) is not FAILED:
+                self.publish_soon(reset=True)
+                if then:
+                    return then()
+                await self.refresh_page()
+        for m in info["members"]:
+            tools = []
+            if info["me_admin"] and not m["me"]:
+                tools = [button("Remove admin" if m["admin"] else "Make admin",
+                                lambda w, m=m: asyncio.ensure_future(act("Saving", "circle_admin", m["identity"],
+                                                                         not m["admin"])), "quiet"),
+                         button("Remove", lambda w, m=m: asyncio.ensure_future(
+                             act("Removing", "circle_remove", m["identity"])), "quiet")]
+            members.add(row(Text(m["name"] or m["identity"][:12], flex=1), muted("admin") if m["admin"] else None,
+                            *tools, align_items="center"))
+        if info["me_admin"]:
+            who = toga.TextInput(placeholder="Identity (c1i…)", style=Pack(flex=1))
+            history = toga.Switch("Sees earlier posts", value=True)
+            asyncio.ensure_future(self._circle_picks(who, members, {m["identity"] for m in info["members"]}))
+            members.add(row(who, history, button("Add", lambda w: asyncio.ensure_future(
+                act("Adding", "circle_add", [who.value.strip()], False, history.value)), "primary"),
+                margin_top=6, align_items="center"))
+            every = {"Only when members change": 0, "Daily": 86400000, "Weekly": 7 * 86400000,
+                     "Monthly": 30 * 86400000}
+            pick = theme.selection(list(every))
+            pick.value = next((k for k, v in every.items() if v == info["rotate"]), "Weekly")
+            members.add(row(muted("New key"), pick, button("Save", lambda w: asyncio.ensure_future(
+                act("Saving", "circle_rotation", every[str(pick.value)])), "quiet"), align_items="center"))
+        members.add(button("Leave this circle", lambda w: asyncio.ensure_future(
+            act("Leaving", "circle_leave", then=self.go_back)), "quiet", margin_top=6))
+        shown = col()
+        toggle = button(f"🔒 {info['name']} · {len(info['members'])} members",
+                        lambda w: (shown.clear(), shown.add(members)) if not shown.children else shown.clear(),
+                        "quiet")
+        return col(toggle, shown, margin_bottom=M)
+
+    async def _circle_picks(self, who, box, inside: set):
+        """People I follow, to add with a tap."""
+        got = await self.run("Loading", "following", self.pid)
+        picks = [f for f in ([] if got is FAILED else got) if f["identity"] not in inside]
+        if picks:
+            box.add(row(*[button(f["name"] or f["identity"][:12],
+                                 lambda w, f=f: setattr(who, "value", f["identity"]), "quiet") for f in picks[:12]]))
 
     def add_tree(self, box, nodes: list, level: int):
         """Replies nested under the ones they answer (as on the site), indented by level."""
@@ -976,6 +1057,8 @@ class CoulombApp(toga.App):
             pic.add(avatar(c["name"]))
         meta = row(Text(c["name"], style=Pack(font_weight="bold")),
                    muted(f"· {ago(c['created'])}" + (" · edited" if c.get("edited") else ""), margin_left=5),
+                   button(f"🔒 {c['circle']['name']}", lambda w: self.open_route(["circle", c["circle"]["id"]]),
+                          "quiet") if c.get("circle") else None,
                    margin_bottom=2)
         body = col(meta, flex=1)
         outer = body
@@ -1027,16 +1110,18 @@ class CoulombApp(toga.App):
         n = c.get("counts") or {}
         acts = row(margin_top=4)
         theme.add_class(acts, "c-actions")
-        acts.add(
+        sealed = bool(c.get("circle"))  # (a circle's post stays in the circle: no reposts or bookmarks)
+        acts.add(*filter(None, (
             button(f"Reply {n.get('reply') or ''}".strip(), lambda w: self.open_route(["post", c["id"]]), "quiet"),
-            button(("Reposted " if c.get("reposted") else "Repost ") + str(n.get("repost") or ""),
-                   self._toggle("repost", c["id"], not c.get("reposted")), "quiet"),
+            None if sealed else button(("Reposted " if c.get("reposted") else "Repost ") + str(n.get("repost") or ""),
+                                       self._toggle("repost", c["id"], not c.get("reposted")), "quiet"),
             button("React", lambda w: self.editing.add(c["id"]) or self._pick_reaction(
                 acts, lambda k: self._post_react(c["id"], k, True), self.refresh_page), "quiet"),
             button("Quote", lambda w: self.quote_post(c), "quiet"),
-            button("Bookmarked" if c.get("bookmarked") else "Bookmark",
-                   self._toggle("bookmark", c["id"], not c.get("bookmarked"), publish=False), "quiet"),
-        )
+            None if sealed else button("Bookmarked" if c.get("bookmarked") else "Bookmark",
+                                       self._toggle("bookmark", c["id"], not c.get("bookmarked"), publish=False),
+                                       "quiet"),
+        )))
         if c["mine"]:
             acts.add(spacer(), button("Edit", lambda w: self._edit_post(acts, c), "quiet"),
                      button("Delete", lambda w: self._delete_confirm(acts, c), "quiet"))
@@ -1188,15 +1273,34 @@ class CoulombApp(toga.App):
             import base64
 
             data = self.blobs[oid] = base64.b64decode(b64)
-        w = theme.picture(data, alt, avatar_size=avatar_size)
+        w = theme.picture(data, alt, avatar_size=avatar_size, on_zoom=None if avatar_size else self.zoom)
         if w is not None:
             holder.add(w)
 
+    def zoom(self, data: bytes, alt: str):
+        """An image filling the window; a tap (or Close) goes back."""
+        try:
+            image = toga.Image(src=data)
+        except Exception:  # noqa: BLE001
+            return
+        ww, wh = self.main_window.size
+        w, h = image.size
+        scale = min((ww - 24) / w, (wh - 90) / h) if w and h else 1.0
+        size = (max(1, int(w * scale)), max(1, int(h * scale)))
+        back = lambda *a: setattr(self.main_window, "content", self.scroller)
+        pic = theme.tappable(image, size, back) or toga.ImageView(image, style=Pack(width=size[0], height=size[1]))
+        view = col(row(button("Close", back, "quiet")), pic, margin=12)
+        if alt:
+            view.add(muted(alt))
+        self.main_window.content = view
+
     # --- writing ----------------------------------------------------------------------------
 
-    def composer(self, reply_to: dict | None = None):
-        """Write a post (or a reply to `reply_to`), with images and a quote."""
-        ctx = {"reply_to": reply_to, "quote": self.pending_quote if reply_to is None else None, "images": []}
+    def composer(self, reply_to: dict | None = None, circle: str | None = None):
+        """Write a post (or a reply to `reply_to`), with images and a quote.
+        `circle`: posts go to that circle; else a new post's audience is chosen."""
+        ctx = {"reply_to": reply_to, "quote": self.pending_quote if reply_to is None else None, "images": [],
+               "circle": circle, "audience": None}
         self.compose_ctx = ctx
         self.compose = theme.text_area(3, placeholder="Write a reply" if reply_to else "What's happening?")
         self.attach_box = col()
@@ -1210,10 +1314,25 @@ class CoulombApp(toga.App):
             self.quote_box = quote_box
         ctx["draft"] = None
         self.attach_to = (ctx["images"], self.attach_box)
+        audience = row()
+        if reply_to is None and circle is None and ctx["quote"] is None:
+            asyncio.ensure_future(self._audiences(ctx, audience))
         return card(self.compose, quote_box, self.attach_box,
                     row(button("Add images", lambda w: self._attach(w, ctx["images"], self.attach_box), "quiet"), spacer(),
-                        button("Save draft", self.on_save_draft, "quiet"), self.post_btn,
+                        audience, button("Save draft", self.on_save_draft, "quiet"), self.post_btn,
                         margin_top=M, align_items="center"))
+
+    async def _audiences(self, ctx: dict, box):
+        """Public, or one of my circles (when I'm in any)."""
+        got = await self.run("Loading", "circles", self.pid)
+        joined = [c for c in ([] if got is FAILED else got) if c["status"] == "in"]
+        if not joined:
+            return
+        names = ["Public"] + [f"🔒 {c['name']}" for c in joined]
+        ids = {f"🔒 {c['name']}": c["id"] for c in joined}
+        pick = theme.selection(names)
+        ctx["audience"] = lambda: ids.get(str(pick.value))
+        box.add(pick)
 
     async def on_save_draft(self, widget):
         ctx = self.compose_ctx
@@ -1320,7 +1439,8 @@ class CoulombApp(toga.App):
         reply = ctx["reply_to"]["id"] if ctx["reply_to"] else None
         quote = ctx["quote"]["id"] if ctx["quote"] else None
         widget.enabled = False
-        if await self.run("Posting", "post", self.pid, text, reply, quote, images) is not FAILED:
+        circle = ctx.get("circle") or (ctx["audience"]() if ctx.get("audience") else None)
+        if await self.run("Posting", "post", self.pid, text, reply, quote, images, circle) is not FAILED:
             if ctx.get("draft"):
                 await self.run("Saving", "delete_draft", self.pid, ctx["draft"])
                 ctx["draft"] = None
@@ -1826,7 +1946,7 @@ class CoulombApp(toga.App):
             if got is FAILED or not got:
                 return
             data = self.blobs[key] = base64.b64decode(got["data"])
-        w = theme.picture(data, alt, max_width=280)
+        w = theme.picture(data, alt, max_width=280, on_zoom=self.zoom)
         if w is not None:
             holder.add(w)
 

@@ -54,9 +54,12 @@ WELCOME = "coulomb.circle-welcome@1"
 MAX_MEMBERS = 500
 WRAPS_PER_RECORD = 160  # (a wrap is ~1.2 KB: a step and its parts stay within a record's size)
 PAD_STEPS = (8, 32, 128, 512)
-LATE_MS = 86400 * 1000  # records under a replaced key are read up to a day after the step replacing it
+DAY_MS = 86400 * 1000
+WEEK_MS = 7 * DAY_MS
+LATE_MS = DAY_MS  # records under a replaced key are read up to a day after the step replacing it
 WATCH = 3  # how far back up the chain a later-seen competing step can still win
 WRAP_CT_LEN = 32 + 16
+ROTATE = {"posts": WEEK_MS, "chat": DAY_MS}  # default key change period by kind (0: only on changes)
 
 
 class CircleError(ValueError):
@@ -68,6 +71,16 @@ class CircleError(ValueError):
 
 def content_tag(k: bytes, author: bytes) -> bytes:
     return hpke.hkdf(k, b"coulomb-circle-tag/v1" + author, 16)
+
+
+def key_id(k: bytes) -> bytes:
+    """Which epoch key opens a record (the tags change only with membership)."""
+    return hpke.hkdf(k, b"coulomb-circle-kid/v1", 4)
+
+
+def _tb(kd: dict) -> bytes:
+    """An epoch's tag base: its own key at a membership change, else inherited."""
+    return kd.get("tb") or kd["k"]
 
 
 def control_tag(k: bytes, author: bytes) -> bytes:
@@ -83,7 +96,7 @@ def seal(k: bytes, author: bytes, tag: bytes, inner: dict) -> dict:
         raise CircleError("record too large to seal")
     nonce = os.urandom(16)
     body = chacha.seal(hpke.hkdf(k, b"coulomb-circle-key/v1" + nonce), bytes(12), _pad(data), _aad(author, nonce, tag))
-    return {"type": SEALED, "suite": SUITE, "tag": tag, "seal": {"circle": 1}, "body": body, "nonce": nonce}
+    return {"type": SEALED, "suite": SUITE, "tag": tag, "seal": {"circle": key_id(k)}, "body": body, "nonce": nonce}
 
 
 def open_sealed(k: bytes, author: bytes, record: dict) -> dict | None:
@@ -124,7 +137,7 @@ def _admins(roster: dict) -> set[bytes]:
 
 def _same_but_box(a: dict, b: dict, author: bytes) -> bool:
     """`b` is `a`, but for the author's own box key number (a rotation)."""
-    if a.get("name") != b.get("name") or len(a["members"]) != len(b["members"]):
+    if any(a.get(f) != b.get(f) for f in ("name", "kind", "rotate")) or len(a["members"]) != len(b["members"]):
         return False
     for x, y in zip(a["members"], b["members"]):
         if x["iid"] != y["iid"] or bool(x.get("admin")) != bool(y.get("admin")):
@@ -265,13 +278,17 @@ class Circles:
 
     # --- creating and changing -----------------------------------------------------------
 
-    def create(self, name: str) -> bytes:
+    def create(self, name: str, kind: str = "posts", rotate: int | None = None) -> bytes:
+        """A circle with us as its admin. kind: what it's for ("posts", "chat");
+        rotate: how often its key changes by itself, in ms (default by kind; 0: never)."""
         repo, cid, k = self.repo, os.urandom(16), os.urandom(32)
         h0 = hpke.hkdf(k, b"coulomb-circle-genesis/v1" + cid)
-        roster = {"name": str(name)[:100], "members": [self._entry(repo.iid, True)]}
+        rotate = ROTATE.get(kind, WEEK_MS) if rotate is None else max(0, int(rotate))
+        roster = {"name": str(name)[:100], "kind": str(kind), "rotate": rotate,
+                  "members": [self._entry(repo.iid, True)]}
         now = repo.clock()
         c = {"cid": cid, "head": h0, "e": 0, "status": "in", "mine": {},
-             "keys": {h0.hex(): {"e": 0, "k": k, "prev": None, "roster": roster, "from": now, "until": None}}}
+             "keys": {h0.hex(): {"e": 0, "k": k, "tb": k, "prev": None, "roster": roster, "from": now, "until": None}}}
         self.st["circles"][cid.hex()] = c
         self._welcome(c, repo.iid, history=True)
         self.save()
@@ -313,6 +330,17 @@ class Circles:
         if not any(m["admin"] for m in members):
             raise CircleError("a circle needs an admin")
         h = self._step(c, {**roster, "members": members}, True, [], {"admin_of": iid, "on": bool(on)})
+        self.save()
+        return h
+
+    def set_rotation(self, cid: bytes, ms: int) -> bytes:
+        """How often the key changes by itself (0: only with membership)."""
+        c = self._c(cid)
+        roster = self._mine_admin(c)
+        ms = max(0, int(ms))
+        if roster.get("rotate") == ms:
+            return c["head"]
+        h = self._step(c, {**roster, "rotate": ms}, True, [], {"rotation": ms})
         self.save()
         return h
 
@@ -375,16 +403,17 @@ class Circles:
         repo.create(seal(pk, me, tag, inner))
         for i, chunk in enumerate(chunks[1:]):
             repo.create(seal(pk, me, tag, {"type": WRAPS, "step": h, "i": i, "wraps": chunk}))
-        self._advance(c, h, e, kn, prev, roster, now)
+        self._advance(c, h, e, kn, prev, roster, now, kn if change else _tb(c["keys"][prev.hex()]))
         c["mine"][h.hex()] = op
         return h
 
-    def _advance(self, c, h: bytes, e: int, k: bytes, prev: bytes, roster: dict, at: int):
+    def _advance(self, c, h: bytes, e: int, k: bytes, prev: bytes, roster: dict, at: int, tb: bytes):
         keys = c["keys"]
         old = keys.get(c["head"].hex())
         if old is not None and old.get("until") is None:
             old["until"] = at
-        keys.setdefault(h.hex(), {"e": e, "k": k, "prev": prev, "roster": roster, "from": at, "until": None})
+        keys.setdefault(h.hex(), {"e": e, "k": k, "tb": tb, "prev": prev, "roster": roster, "from": at,
+                                  "until": None})
         keys[h.hex()]["until"] = None
         c["head"], c["e"] = h, e
         c.pop("locked", None)
@@ -413,44 +442,86 @@ class Circles:
         out = []
         for c in self.st["circles"].values():
             r = self._roster(c)
-            out.append({"cid": c["cid"], "name": r.get("name", ""), "status": c["status"], "members": len(r["members"]),
+            out.append({"cid": c["cid"], "name": r.get("name", ""), "kind": r.get("kind", "posts"), "status": c["status"], "members": len(r["members"]),
                         "admin": self.repo.iid in _admins(r), "locked": bool(c.get("locked"))})
         return sorted(out, key=lambda x: x["name"].lower())
 
     def roster(self, cid: bytes) -> dict:
         c = self._c(cid, need="")
         r = self._roster(c)
-        return {"name": r.get("name", ""), "members": _iids(r), "admins": sorted(_admins(r)),
+        return {"name": r.get("name", ""), "kind": r.get("kind", "posts"), "rotate": r.get("rotate", 0),
+                "members": _iids(r), "admins": sorted(_admins(r)),
                 "me_admin": self.repo.iid in _admins(r), "status": c["status"], "epoch": c["e"]}
+
+    def changes(self, cid: bytes) -> list[dict]:
+        """Who joined and left, oldest first, along the epochs held:
+        [{"at", "added": [iid], "removed": [iid]}] (the first epoch held: all
+        its members, added)."""
+        c = self._c(cid, need="")
+        chain, h = [], c["head"]
+        while h is not None and h.hex() in c["keys"]:
+            chain.append(c["keys"][h.hex()])
+            h = c["keys"][h.hex()]["prev"]
+        out, before = [], None
+        for kd in reversed(chain):
+            now = _iids(kd["roster"])
+            added = [i for i in now if before is None or i not in before]
+            removed = [i for i in before or [] if i not in now]
+            if added or removed:
+                out.append({"at": kd["from"], "added": added, "removed": removed})
+            before = now
+        return out
 
     def seal(self, cid: bytes, inner: dict) -> bytes:
         """A record of mine, sealed to the circle; its entity id."""
-        c = self._c(cid)
-        k = self._key(c)
-        return self.repo.create(seal(k, self.repo.iid, content_tag(k, self.repo.iid), inner))
+        k, tag = self._sealing(cid)
+        return self.repo.create(seal(k, self.repo.iid, tag, inner))
 
     def edit(self, cid: bytes, eid: bytes, inner: dict) -> bytes:
+        k, tag = self._sealing(cid)
+        return self.repo.edit(eid, seal(k, self.repo.iid, tag, inner))
+
+    def _sealing(self, cid: bytes) -> tuple[bytes, bytes]:
         c = self._c(cid)
-        k = self._key(c)
-        return self.repo.edit(eid, seal(k, self.repo.iid, content_tag(k, self.repo.iid), inner))
+        kd = c["keys"][c["head"].hex()]
+        return kd["k"], content_tag(_tb(kd), self.repo.iid)
+
+    def _groups(self, c) -> dict:
+        """{tag base: ({key id: [epoch]}, every member of those epochs)}."""
+        out = {}
+        for kd in c["keys"].values():
+            g = out.setdefault(_tb(kd), ({}, set()))
+            g[0].setdefault(key_id(kd["k"]), []).append(kd)
+            g[1].update(_iids(kd["roster"]))
+        return out
+
+    def _open_member(self, e, kids: dict) -> tuple[dict, dict] | None:
+        """(epoch, inner) of a member's record in a tag group, if it opens and
+        was made while its key was current (give or take a day)."""
+        kid = (e.record.get("seal") or {}).get("circle")
+        for kd in kids.get(kid, []) if isinstance(kid, bytes) else []:
+            until = kd.get("until")
+            if e.owner not in _iids(kd["roster"]) or (until is not None and e.created > until + LATE_MS):
+                continue
+            inner = self._open(e, kd["k"])
+            if inner is not None:
+                return kd, inner
+        return None
 
     def records(self, cid: bytes, type_: str | None = None) -> list[dict]:
         """Live records of every member, opened and checked, oldest first:
         {"id", "author", "created", "edited", "inner", "epoch"}."""
         c = self._c(cid, need="")
         out, seen = [], set()
-        for kd in c["keys"].values():
-            k, until = kd["k"], kd.get("until")
-            for author in _iids(kd["roster"]):
-                for e in self._records(author, content_tag(k, author)):
-                    if e.id in seen or (until is not None and e.created > until + LATE_MS):
-                        continue
-                    inner = self._open(e, k)
-                    if inner is None or (type_ is not None and inner["type"] != type_):
+        for tb, (kids, members) in self._groups(c).items():
+            for author in members:
+                for e in self._records(author, content_tag(tb, author)):
+                    got = None if e.id in seen else self._open_member(e, kids)
+                    if got is None or (type_ is not None and got[1]["type"] != type_):
                         continue
                     seen.add(e.id)
                     out.append({"id": e.id, "author": author, "created": e.created, "edited": e.entry.get("m"),
-                                "inner": inner, "epoch": kd["e"]})
+                                "inner": got[1], "epoch": got[0]["e"]})
         return sorted(out, key=lambda x: (x["created"], x["id"]))
 
     def find(self, eid: bytes) -> tuple[bytes, dict] | None:
@@ -460,11 +531,11 @@ class Circles:
             return None
         tag = e.record.get("tag")
         for c in self.st["circles"].values():
-            for kd in c["keys"].values():
-                if e.owner in _iids(kd["roster"]) and content_tag(kd["k"], e.owner) == tag:
-                    inner = self._open(e, kd["k"])
-                    if inner is not None:
-                        return c["cid"], {"id": e.id, "author": e.owner, "created": e.created, "inner": inner}
+            for tb, (kids, members) in self._groups(c).items():
+                if e.owner in members and content_tag(tb, e.owner) == tag:
+                    got = self._open_member(e, kids)
+                    if got is not None:
+                        return c["cid"], {"id": e.id, "author": e.owner, "created": e.created, "inner": got[1]}
         return None
 
     # --- as a projection ---------------------------------------------------------------
@@ -484,9 +555,9 @@ class Circles:
                 kd = c["keys"][hh.hex()]
                 if iid in _iids(kd["roster"]):
                     tags.append(control_tag(kd["k"], iid))
-            for kd in c["keys"].values():
-                if iid in _iids(kd["roster"]):
-                    tags.append(content_tag(kd["k"], iid))
+            for tb, (_kids, members) in self._groups(c).items():
+                if iid in members:
+                    tags.append(content_tag(tb, iid))
         return [Selection("time", tag_prefix(t)) for t in sorted(set(tags))]
 
     def people_to_read(self) -> dict[bytes, list[str]]:
@@ -619,10 +690,11 @@ class Circles:
         """'ok', 'out' (removed) or 'locked' (a step without a key for us)."""
         known = c["keys"].get(s.h.hex())
         if known is not None:
-            self._advance(c, s.h, known["e"], known["k"], s.inner["prev"], known["roster"], s.created)
+            self._advance(c, s.h, known["e"], known["k"], s.inner["prev"], known["roster"], s.created, _tb(known))
             return "ok"
         got = self._unwrap(c, s)
-        prev = c["keys"][s.inner["prev"].hex()]["roster"]
+        pkd = c["keys"][s.inner["prev"].hex()]
+        prev = pkd["roster"]
         if got is not None:
             k, roster = got
             valid = isinstance(roster, dict) and isinstance(roster.get("members"), list) and (
@@ -631,7 +703,7 @@ class Circles:
                 if self.repo.iid not in _iids(roster):
                     c["status"] = "removed"
                     return "out"
-                self._advance(c, s.h, s.inner["e"], k, s.inner["prev"], roster, s.created)
+                self._advance(c, s.h, s.inner["e"], k, s.inner["prev"], roster, s.created, k if s.change else _tb(pkd))
                 return "ok"
         if self.repo.iid in s.removes:
             c["status"] = "removed"
@@ -664,6 +736,17 @@ class Circles:
             changed = True
         return changed
 
+    def _due(self, c) -> bool:
+        """The key is older than the circle's period. Members take turns (an
+        order of their own for each epoch), so usually just one changes it."""
+        roster, kd = self._roster(c), c["keys"][c["head"].hex()]
+        period = roster.get("rotate") or 0
+        if not period:
+            return False
+        order = sorted(_iids(roster), key=lambda i: hpke.hkdf(kd["k"], b"coulomb-circle-turn/v1" + i, 8))
+        turn = order.index(self.repo.iid) * period // (2 * len(order))
+        return self.repo.clock() - kd["from"] >= period + turn
+
     def _upkeep(self, c) -> bool:
         me, roster = self.repo.iid, self._roster(c)
         changed = False
@@ -681,15 +764,15 @@ class Circles:
                 continue
             del c["mine"][hh]
             changed = True
-            try:
+            try:  # (a lost rotation needs no redo: the step that won changed the key too)
                 if "add" in op:
                     self.add(c["cid"], op["add"], op.get("admin", False), op.get("history", True))
                 elif "remove" in op:
                     self.remove(c["cid"], op["remove"])
                 elif "admin_of" in op:
                     self.set_admin(c["cid"], op["admin_of"], op["on"])
-                elif op.get("rotate"):
-                    self.rotate(c["cid"])
+                elif "rotation" in op:
+                    self.set_rotation(c["cid"], op["rotation"])
             except CircleError:
                 pass
             roster = self._roster(c)
@@ -701,10 +784,10 @@ class Circles:
                 self.remove(c["cid"], gone)
                 changed = True
                 roster = self._roster(c)
-        # our box key changed (a device revoked): a new circle key
+        # our box key changed (a device revoked), or the key is due: a new circle key
         mine = next((m for m in roster["members"] if m["iid"] == me), None)
         box = self.repo.authority.box
-        if mine is not None and box is not None and mine.get("box") != box["n"]:
+        if mine is not None and box is not None and (mine.get("box") != box["n"] or self._due(c)):
             try:
                 self.rotate(c["cid"])
                 changed = True

@@ -179,7 +179,12 @@ def test_app_flow(tmp_path, monkeypatch):
                                         "images": [{"mime": "image/png", "alt": "a dot"}]})
     run(app._chat_loaded())
     settle(run)
-    assert any(isinstance(w, toga.ImageView) for w in widgets(app.msg_list))
+    pic = next(w for w in widgets(app.msg_list) if isinstance(w, toga.Canvas))
+    pic.on_press(10, 10)  # tapped: shown large, filling the window; a tap goes back
+    assert app.main_window.content is not app.scroller
+    big = next(w for w in widgets(app.main_window.content) if isinstance(w, toga.Canvas))
+    big.on_press(5, 5)
+    assert app.main_window.content is app.scroller
     sent = {}
 
     async def capture(label, method, *args):
@@ -560,3 +565,35 @@ def test_add_a_device_with_a_code(tmp_path, monkeypatch):
     app.check_emoji = False
     app.go("home")
     settle(run)
+
+
+def test_circles_in_the_app(tmp_path, monkeypatch):
+    """Create a circle, post to it from its page and from Home, see its members."""
+    app, run, _gh = make_app(tmp_path, monkeypatch)
+    app.go("home")
+    run(app._home_loaded())
+    settle(run)
+    press(run, app.root, "Circles")
+    name = next(w for w in walk(app.page_box) if isinstance(w, toga.TextInput) and w.placeholder == "New circle")
+    name.value = "Family"
+    press(run, app.page_box, "Create")
+    assert app.route[0] == "circle" and len(app.route[1]) == 32
+    app.compose.value = "just us"
+    run(app.on_post(toga.Button("x")))
+    settle(run)
+    card = app.page["cards"][0]
+    assert card["text"] == "just us" and card["circle"]["name"] == "Family"
+    labels = [w.text for w in walk(app.page_box) if isinstance(w, toga.Button)]
+    assert "🔒 Family" in labels and not any(t.startswith("Repost") for t in labels)
+    press(run, app.page_box, "🔒 Family · 1 members")
+    assert "Leave this circle" in [w.text for w in walk(app.page_box) if isinstance(w, toga.Button)]
+    app.go("home")
+    run(app._home_loaded())
+    settle(run)
+    pick = next(w for w in walk(app.root) if isinstance(w, toga.Selection))
+    pick.value = "🔒 Family"  # (an audience: Public, or a circle I'm in)
+    app.compose.value = "from home"
+    run(app.on_post(toga.Button("x")))
+    settle(run)
+    got = next(c for c in app.page["cards"] if c.get("text") == "from home")
+    assert got["circle"]["name"] == "Family"

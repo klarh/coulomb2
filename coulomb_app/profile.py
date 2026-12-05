@@ -866,14 +866,54 @@ class Profile:
     # --- everyday ----------------------------------------------------------------------------
 
     def post(self, text: str, reply_to: str | None = None, quote: str | None = None,
-             images: list[dict] = ()) -> str:
+             images: list[dict] = (), circle: str | None = None) -> str:
         """Commit a post on this device (instant, offline-safe); `flush`
         publishes it. images: [{"data": base64, "alt"}] -- checked and
         stripped of metadata, stored in this identity's repo (published to
         its own destinations like everything else)."""
         imgs = [(_unb64(i.get("data")), "", i.get("alt") or "") for i in images]
         return object_text(self.app.post(text, parse_object(reply_to) if reply_to else None,
-                                         parse_object(quote) if quote else None, imgs))
+                                         parse_object(quote) if quote else None, imgs,
+                                         circle=_cid(circle) if circle else None))
+
+    # --- circles (C.C) -------------------------------------------------------------------
+
+    def circles(self, kind: str | None = "posts") -> list[dict]:
+        """[{"id", "name", "kind", "status", "members", "admin", "locked"}]."""
+        return [{**{k: v for k, v in c.items() if k != "cid"}, "id": c["cid"].hex()}
+                for c in self.repo.circles.list() if kind is None or c["kind"] == kind]
+
+    def circle(self, cid: str) -> dict:
+        """{"id", "name", "kind", "status", "rotate", "me_admin", "members": [{"identity", "name", "admin", "me"}]}."""
+        r = self.repo.circles.roster(_cid(cid))
+        admins, app = set(r["admins"]), self.app
+        members = [{"identity": identity_text(i), "name": app.name(i) or "", "admin": i in admins, "me": i == app.me}
+                   for i in r["members"]]
+        members.sort(key=lambda m: (not m["admin"], m["name"].lower(), m["identity"]))
+        return {"id": cid, "name": r["name"], "kind": r["kind"], "status": r["status"], "rotate": r["rotate"],
+                "me_admin": r["me_admin"], "members": members}
+
+    def circle_create(self, name: str, kind: str = "posts") -> str:
+        if not name.strip():
+            raise ValueError("give it a name")
+        return self.repo.circles.create(name.strip(), kind).hex()
+
+    def circle_add(self, cid: str, identities: list[str], admin: bool = False, history: bool = True):
+        iids = [parse_identity(i.strip()) for i in identities if i.strip()]
+        self.repo.circles.add(_cid(cid), iids, admin, history)
+
+    def circle_remove(self, cid: str, identity: str):
+        self.repo.circles.remove(_cid(cid), [parse_identity(identity)])
+
+    def circle_admin(self, cid: str, identity: str, on: bool):
+        self.repo.circles.set_admin(_cid(cid), parse_identity(identity), on)
+
+    def circle_rotation(self, cid: str, ms: int):
+        self.repo.circles.set_rotation(_cid(cid), int(ms))
+
+    def circle_leave(self, cid: str):
+        self.repo.circles.leave(_cid(cid))
+        self.repo.circles.forget(_cid(cid))
 
     # --- the site's views (the same data the static pages are rendered from) --------------
 
@@ -1411,6 +1451,16 @@ class Profile:
 def _images(images) -> list[tuple[bytes, str]]:
     """[(bytes, alt)] from the UI's [{"data": base64, "alt"}]."""
     return [(_unb64(i.get("data")), i.get("alt") or "") for i in images or ()]
+
+
+def _cid(text: str) -> bytes:
+    try:
+        cid = bytes.fromhex(text)
+    except (TypeError, ValueError):
+        cid = b""
+    if len(cid) != 16:
+        raise ValueError("not a circle")
+    return cid
 
 
 def _unb64(data) -> bytes:
