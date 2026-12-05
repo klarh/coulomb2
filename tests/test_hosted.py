@@ -843,7 +843,7 @@ def test_events_say_what_changed(server):
     server.web.accounts["alice"].pool.submit(lambda: None).result()
     got = json.loads(alice.get(f"/app/events?chat={now['chat']}&posts={now['posts']}")[1])
     assert got["chat"] > now["chat"] and got["unread"] == 1
-    assert "<script src=/app/app.js defer>" in alice.get("/app/")[1]
+    assert re.search(r"<script src=/app/app.js\?v=[0-9a-f]{10} defer>", alice.get("/app/")[1])
     _, page = alice.get("/app/messages/" + b_id)
     assert f"data-chat='person/{b_id}'" in page and "<div class=compose-wrap>" in page
 
@@ -1023,29 +1023,51 @@ def test_images_markdown_and_times_in_chats(server):
 def test_circles(server):
     bs, ids = _three(server)
     a, b, c = bs["alice"], bs["bob"], bs["carol"]
-    _, page = a.post("/app/circles/create", name="Family", back="/app/circles")
-    assert "🔒 Family" in page and "1 members" in page
-    cid = re.search(r"name=id value='([0-9a-f]{32})'", page).group(1)
-    a.post("/app/circles/add", id=cid, pick=ids["bob"], history="1", back=f"/app/circle/{cid}")
+    _, page = a.get("/app/")
+    assert "nav class=rail" not in page and "<a href=/app/circles>Circles</a>" in page  # (no circles yet)
+    _, page = a.post("/app/circles/create", name="Family Trip", back="/app/circles")
+    cid = re.search(r"/app/circle/([0-9a-f]{32})", page).group(1)
+    # spaces: public and each circle in a rail; the sidebar is the space's
+    assert "<nav class=rail" in page and ">FT</a>" in page and "class='space pub" in page
+    assert "<span class=space-title>🔒 Family Trip</span>" in page
+    side = re.search(r"<header class='site app'>.*?</header>", page, re.DOTALL).group(0)
+    assert f"/app/circle/{cid}/members" in side and f"/app/groups/circle-{cid}" in side
+    assert "Everyone" not in side and "Notifications" not in side and "People" not in side
+    _, page = a.get("/app/")
+    side = re.search(r"<header class='site app'>.*?</header>", page, re.DOTALL).group(0)
+    assert "Everyone" in side and "Members" not in side and "class='space pub on'" in page
+    assert "title=Settings" in page and "/app/devices" not in side  # (the account's own: ⚙ in the rail)
+
+    a.post("/app/circles/add", id=cid, pick=ids["bob"], history="1", back=f"/app/circle/{cid}/members")
     a.post("/app/post", files=[("dot.png", PNG)], text="family only", circle=cid, alt="a dot",
            back=f"/app/circle/{cid}")
     server.web.sync_all(wait=True)
     _, page = b.get("/app/")
-    assert "family only" in page and f'href="/app/circle/{cid}">🔒 Family' in page
-    assert "Repost" not in card_of(page, first_id(page))
-    src = re.search(r'<img class=embed src="(/app/media/[^"]+)"', card_of(page, first_id(page))).group(1)
+    assert "family only" not in page and ">FT</a>" in page  # (Home is public: the circle's are in its space)
+    _, page = b.get(f"/app/circle/{cid}")
+    assert "family only" in page and re.search(r"class='space c\d on'", page)
+    card = card_of(page, first_id(page))
+    assert "Repost" not in card and f'href="/app/circle/{cid}">🔒 Family Trip' in card
+    src = re.search(r'<img class=embed src="(/app/media/[^"]+)"', card).group(1)
     assert b.get(src)[1] == PNG
-    assert "<option value='" + cid in b.get("/app/")[1]  # (an audience to post to)
     pid = first_id(page)
     b.post("/app/post", reply_to=pid, text="see you there", back=f"/app/post/{pid}")
     server.web.sync_all(wait=True)
     _, page = a.get(f"/app/post/{pid}")
-    assert "see you there" in page
+    assert "see you there" in page and "<span class=space-title>🔒 Family Trip</span>" in page  # (in its space)
     _, page = c.get("/app/")
-    assert "family only" not in page and "see you there" not in page
+    assert "family only" not in page and "nav class=rail" not in page
     assert "Not a circle of yours" in c.get(f"/app/circle/{cid}")[1]
-    _, page = b.get(f"/app/circle/{cid}")
-    assert "family only" in page and "Make admin" not in page  # (bob isn't an admin)
-    a.post("/app/circles/rotation", id=cid, ms="0", back=f"/app/circle/{cid}")
-    _, page = a.post("/app/circles/remove", id=cid, identity=ids["bob"], back=f"/app/circle/{cid}")
+    _, page = b.get(f"/app/circle/{cid}/members")
+    assert "2 members" in page and "Make admin" not in page  # (bob isn't an admin)
+
+    # the circle's own chat, in its space (not among the account's chats)
+    b.post("/app/groups/send", group=f"circle-{cid}", text="hi family", back=f"/app/groups/circle-{cid}")
+    server.web.sync_all(wait=True)
+    assert "FT<b class=dot>1</b>" in a.get("/app/")[1]  # (new in its chat: on its square)
+    _, page = a.get(f"/app/groups/circle-{cid}")
+    assert "hi family" in page and "chat-split alone" in page and f"href=/app/circle/{cid} title='Back'" in page
+    assert "Family Trip" not in a.get("/app/messages")[1].split("<main")[1]
+    a.post("/app/circles/rotation", id=cid, ms="0", back=f"/app/circle/{cid}/members")
+    _, page = a.post("/app/circles/remove", id=cid, identity=ids["bob"], back=f"/app/circle/{cid}/members")
     assert "1 members" in page

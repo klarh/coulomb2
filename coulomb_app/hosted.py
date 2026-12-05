@@ -300,6 +300,7 @@ class Web:
             return self._join(path[len("/app/join/"):].strip("/"))
         sess = self._session(headers)
         reader_zone.set(zone(_cookie(headers, TZ_COOKIE)))
+        current_path.set(path)
         form: dict = {}
         files: list = []
         if method == "POST" and not _same_origin(headers, self.public):
@@ -834,23 +835,73 @@ class Web:
             sess.flash = None
             flash = f"<p class='flash {kind}'>{_e(msg)}</p>"
         acct = self.accounts.get(sess.name) if sess is not None else None
+        body_class = ""
         if acct is not None:
-            navs = [x for part in self.parts for x in part.nav(acct, sess)]
-            navs += ["<a href=/app/people>People</a>", "<a href=/app/devices>Devices</a>"]
             name = acct.about.get("name") or sess.name
             mine = f"/app/people/{urllib.parse.quote(acct.identity)}" if acct.identity else "/app/"
-            header = (f"<header class='site app'><a class=me href='{mine}' title='{_e(sess.name)}'>"
-                      f"{_avatar(acct.about, acct.identity, 32)}<b>{_e(name)}</b></a>"
-                      f"<nav class=site>{''.join(navs)}</nav>"
+            me = (f"<a class=me href='{mine}' title='{_e(sess.name)}'>"
+                  f"{_avatar(acct.about, acct.identity, 32)}<b>{_e(name)}</b></a>")
+            spaces, here = self._spaces(acct)
+            space = next((x for x in spaces if x["id"] == here), None)
+            if space is not None:  # (a circle: its feed, its chat, its members; nothing of the account's)
+                q = space["id"]
+                dot = f" <b class=dot>{space['unread']}</b>" if space["unread"] else ""
+                navs = [f"<a href=/app/circle/{q}>Feed</a>"] if self._part("social") else []
+                navs += [f"<a href=/app/groups/circle-{q}>Chat{dot}</a>"] if self._part("chat") else []
+                navs += [f"<a href=/app/circle/{q}/members>Members</a>"]
+                top = f"<span class=space-title>🔒 {_e(space['name'])}</span>"
+            else:
+                navs = [x for part in self.parts for x in part.nav(acct, sess)]
+                navs += ["<a href=/app/people>People</a>"]
+                if not spaces:  # (no circles yet: where to start one, and the account's settings)
+                    navs += ["<a href=/app/circles>Circles</a>"] if self._part("social") else []
+                    navs += ["<a href=/app/devices>Devices</a>"]
+                top = f"<span class=space-title>{ICON['pub']} Public</span>" if spaces else me
+            rail = ""
+            if spaces:  # (spaces: public and each circle; the account's own things at the bottom)
+                body_class = " spaces"
+                icons = "".join(
+                    f"<a class='space c{_hue(x['id'])}{' on' if x is space else ''}' href=/app/circle/{x['id']} "
+                    f"title='{_e(x['name'])}'>{_e(_initials(x['name']))}"
+                    + (f"<b class=dot>{x['unread']}</b>" if x["unread"] else "") + "</a>" for x in spaces)
+                rail = (f"<nav class=rail aria-label=Spaces><a class='space pub{' on' if space is None else ''}' "
+                        f"href=/app/ title=Public aria-label=Public>{ICON['pub']}</a>{icons}<span class=rail-end>"
+                        f"<a class='space add' href=/app/circles title=Circles aria-label=Circles>{ICON['add']}</a>"
+                        f"<a class='space gear' href=/app/devices title=Settings aria-label=Settings>{ICON['gear']}</a>"
+                        f"{me}</span></nav>")
+            header = (f"{rail}<header class='site app'>{top}<nav class=site>{''.join(navs)}</nav>"
                       f"<span class=end>{button(sess, 'logout', 'Sign out', '/app/')}</span></header>")
         else:
             header = "<header class='site app'><a class=me href=/app/><b>Coulomb</b></a></header>"
         meta = f"<meta http-equiv=refresh content={refresh}>" if refresh else ""
         page = (f"<!doctype html><html lang=en><head><meta charset=utf-8>{meta}"
                 f"<meta name=viewport content='width=device-width,initial-scale=1,interactive-widget=resizes-content'><title>{_e(title)} · Coulomb"
-                f"</title><link rel=stylesheet href=/app/style.css><script src=/app/emoji.js defer></script><script src=/app/app.js defer></script></head><body{' class=app' if acct is not None else ''}>{header}<main{' class=wide' if wide else ''}>{flash}{body}</main>"
+                f"</title><link rel=stylesheet href={_v('/app/style.css')}><script src={_v('/app/emoji.js')} defer></script><script src={_v('/app/app.js')} defer></script></head><body{f" class='app{body_class}'" if acct is not None else ''}>{header}<main{' class=wide' if wide else ''}>{flash}{body}</main>"
                 f"</body></html>")
         return 200, dict(HTML_HEADERS), page.encode()
+
+    def _part(self, name: str):
+        return next((p for p in self.parts if p.name == name), None)
+
+    def _spaces(self, acct: Account) -> tuple[list[dict], str | None]:
+        """(the account's circles shown as spaces, the one this page is in)."""
+        if self._part("social") is None:
+            return [], None
+        path = current_path.get()
+
+        def look():
+            spaces = acct.p.spaces()
+            here = None
+            m = re.match(r"/app/(?:circle/|groups/circle-)([0-9a-f]{32})", path)
+            if m:
+                here = m.group(1)
+            else:
+                m = re.match(r"/app/(?:post|edit|quote)/([^/?#]+)", path)
+                here = acct.p.circle_of(urllib.parse.unquote(m.group(1))) if m else None
+            return spaces, here
+        if threading.current_thread().name.startswith(f"web-{acct.name}_"):
+            return look()  # (already on the account's thread)
+        return acct.run(look)
 
     def _fragment(self, sess: Session | None, body: str, extra: dict | None = None):
         """Pieces of a page (X-Fragment: 1), with the flash if there's one."""
@@ -860,6 +911,23 @@ class Web:
             sess.flash = None
             flash = f"<p class='flash {kind}'>{_e(msg)}</p>"
         return 200, {**HTML_HEADERS, "X-Fragment": "1", "Vary": "X-Part", **(extra or {})}, (flash + body).encode()
+
+
+current_path: contextvars.ContextVar[str] = contextvars.ContextVar("current_path", default="")
+
+
+def _hue(cid: str) -> int:
+    return int(cid[:2], 16) % 8
+
+
+def _initials(name: str) -> str:
+    """A circle's square: the first letters of its first two words (an emoji as it is)."""
+    words = name.split()
+    if not words:
+        return "?"
+    if not words[0][0].isalnum():
+        return words[0][0]
+    return "".join(w[0] for w in words[:2] if w[0].isalnum()).upper()
 
 
 def default_dir(dev: str | None) -> str:
@@ -894,6 +962,45 @@ NAV_CSS = (  # (the account and where to go: a bar on top; on a wide screen, a s
     "font-size:1rem}body.app>header.app nav.site a{padding:.35rem .5rem;border-radius:.4rem}"
     "body.app>header.app nav.site a:hover{background:var(--card);text-decoration:none}"
     ".sign-out{display:none}body.app>header.app .end{display:block;margin-top:auto;padding:0 .5rem}body.app>main{width:100%;padding-top:.6rem}}"
+)
+
+_SVG = ("<svg class=icon viewBox='0 0 24 24' fill=none stroke=currentColor stroke-width=2 stroke-linecap=round "
+        "stroke-linejoin=round aria-hidden=true>{}</svg>")
+ICON = {  # (drawn, not emoji: the same everywhere)
+    "pub": _SVG.format("<circle cx=12 cy=12 r=9 /><path d='M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18'/>"),
+    "add": _SVG.format("<path d='M12 5v14M5 12h14'/>"),
+    "gear": _SVG.format("<circle cx=12 cy=12 r=3 /><path d='M12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9l2.1 2.1"
+                        "M17 17l2.1 2.1M4.9 19.1 7 17M17 7l2.1-2.1'/>"),
+}
+
+RAIL_CSS = (  # (spaces: public and each circle, as squares; the account's own at the bottom)
+    "nav.rail{display:flex;gap:.45rem;align-items:center;padding:.4rem .6rem;overflow-x:auto;"
+    "border-bottom:1px solid var(--line);background:var(--card)}"
+    "nav.rail .rail-end{display:flex;gap:.45rem;align-items:center;margin-left:auto}"
+    "nav.rail .space{flex:none;width:2.2rem;height:2.2rem;border-radius:.7rem;display:flex;align-items:center;"
+    "justify-content:center;font-weight:700;font-size:.85rem;color:#fff;text-decoration:none;position:relative;"
+    "transition:border-radius .15s}nav.rail .space:hover{border-radius:.5rem;text-decoration:none}"
+    "nav.rail .space.on{box-shadow:0 0 0 2px var(--bg),0 0 0 4px var(--accent);border-radius:.5rem}"
+    "nav.rail .space.pub,nav.rail .space.add,nav.rail .space.gear{background:var(--bg);color:var(--fg);"
+    "font-size:1.1rem;border:1px solid var(--line)}"
+    "nav.rail .space .icon{width:1.2rem;height:1.2rem}"
+    ".space-title .icon{width:1em;height:1em;vertical-align:-.12em}"
+    "nav.rail .space .dot{position:absolute;top:-.35rem;right:-.35rem;font-size:.7rem}"
+    "nav.rail .me .avatar~b{display:none}nav.rail .me{display:flex}"
+    ".space.c0{background:#2563eb}.space.c1{background:#16a34a}.space.c2{background:#d97706}"
+    ".space.c3{background:#dc2626}.space.c4{background:#7c3aed}.space.c5{background:#0891b2}"
+    ".space.c6{background:#db2777}.space.c7{background:#4b5563}"
+    "header.app .space-title{font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;flex:none;"
+    "max-width:40%}"
+    "body.spaces .sign-out{display:block}body.spaces>header.app .end{display:none!important}"
+    "body.chat-app.squeezed>nav.rail{display:none}body.chat-app>nav.rail{flex:0 0 auto}"
+    "@media(min-width:56rem){body.app.spaces{grid-template-columns:3.8rem 12.5rem minmax(0,1fr)}"
+    "body.app.spaces>nav.rail{position:sticky;top:0;height:100vh;height:100dvh;box-sizing:border-box;"
+    "flex-direction:column;padding:1rem 0;gap:.6rem;border-bottom:0;border-right:1px solid var(--line);"
+    "overflow-y:auto;overflow-x:hidden}"
+    "body.app.spaces>nav.rail .rail-end{flex-direction:column;margin:auto 0 0}"
+    "body.app.spaces>nav.rail .space{width:2.6rem;height:2.6rem;font-size:.95rem}"
+    "body.app.spaces>header.app .space-title{padding:0 .5rem .9rem;max-width:none;font-size:1.05rem}}"
 )
 
 LIVE_CSS = (  # (app.js's: a toast for what happened, "New posts", a message on its way)
@@ -931,6 +1038,11 @@ STATIC = {  # (public: needs no session)
     "/app/app.js": lambda: ("text/javascript; charset=utf-8", (Path(__file__).parent / "app.js").read_bytes()),
 }
 SCRIPT = (Path(__file__).parent / "emoji.js").read_bytes()
+
+
+def _v(path: str) -> str:
+    """A static file's URL with its content's hash: a changed file is fetched anew, not taken from a cache."""
+    return f"{path}?v={hashlib.sha256(STATIC[path]()[1]).hexdigest()[:10]}"
 STYLE = (render.CSS + render.APP_CSS + "main h2{font-size:1.05rem;margin:1.2rem 0 .4rem}"
          "main>h2:first-child{margin-top:.8rem}" ".person-tabs{display:flex;gap:.9rem;margin:.2rem 0 .6rem}.person-tabs a{text-decoration:none}"
-         ".person-tabs a.on{font-weight:600}" + render.PICKER_CSS + CHAT_CSS + NAV_CSS + LIVE_CSS).encode()
+         ".person-tabs a.on{font-weight:600}" + render.PICKER_CSS + CHAT_CSS + NAV_CSS + RAIL_CSS + LIVE_CSS).encode()

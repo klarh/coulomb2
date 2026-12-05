@@ -568,32 +568,39 @@ def test_add_a_device_with_a_code(tmp_path, monkeypatch):
 
 
 def test_circles_in_the_app(tmp_path, monkeypatch):
-    """Create a circle, post to it from its page and from Home, see its members."""
+    """With a circle, a row of spaces: public and each circle; a circle's own
+    feed, chat and members; the account's own views behind ⚙."""
     app, run, _gh = make_app(tmp_path, monkeypatch)
     app.go("home")
     run(app._home_loaded())
     settle(run)
-    press(run, app.root, "Circles")
+    labels = lambda: [w.text for w in walk(app.root) if isinstance(w, toga.Button)]
+    assert "🌐" not in labels() and "Devices" in labels()  # (no circles: as before)
+    app.to_circles()
+    settle(run)
     name = next(w for w in walk(app.page_box) if isinstance(w, toga.TextInput) and w.placeholder == "New circle")
-    name.value = "Family"
+    name.value = "Family Trip"
     press(run, app.page_box, "Create")
-    assert app.route[0] == "circle" and len(app.route[1]) == 32
+    assert app.route[0] == "circle" and app.space == app.route[1]
+    shown = labels()
+    assert {"🌐", "FT", "＋", "⚙", "Feed", "Chat", "Members"} <= set(shown)
+    assert "Home" not in shown and "Devices" not in shown and "🔒 Family Trip" in texts(app.root)
     app.compose.value = "just us"
     run(app.on_post(toga.Button("x")))
     settle(run)
     card = app.page["cards"][0]
-    assert card["text"] == "just us" and card["circle"]["name"] == "Family"
-    labels = [w.text for w in walk(app.page_box) if isinstance(w, toga.Button)]
-    assert "🔒 Family" in labels and not any(t.startswith("Repost") for t in labels)
-    press(run, app.page_box, "🔒 Family · 1 members")
-    assert "Leave this circle" in [w.text for w in walk(app.page_box) if isinstance(w, toga.Button)]
-    app.go("home")
-    run(app._home_loaded())
+    assert card["text"] == "just us" and card["circle"]["name"] == "Family Trip"
+    assert not any(t.startswith("Repost") for t in labels())
+    press(run, app.root, "Members")
+    assert app.route[0] == "circle-members" and "1 members" in texts(app.page_box)
+    assert "Leave this circle" in labels()
+    press(run, app.root, "Chat")
+    assert app.chat["id"] == "circle-" + app.space and "Feed" in labels()
+    press(run, app.root, "🌐")
+    assert app.space is None and "Home" in labels() and "Feed" not in labels() and "Devices" not in labels()
+    assert "just us" not in texts(app.page_box)  # (Home is public)
+    press(run, app.root, "⚙")
+    assert {"Devices", "Publish", "You"} <= set(labels()) and "Home" not in labels()
+    press(run, app.root, "FT")
     settle(run)
-    pick = next(w for w in walk(app.root) if isinstance(w, toga.Selection))
-    pick.value = "🔒 Family"  # (an audience: Public, or a circle I'm in)
-    app.compose.value = "from home"
-    run(app.on_post(toga.Button("x")))
-    settle(run)
-    got = next(c for c in app.page["cards"] if c.get("text") == "from home")
-    assert got["circle"]["name"] == "Family"
+    assert app.space == app.route[1] and "just us" in texts(app.page_box)

@@ -883,6 +883,21 @@ class Profile:
         return [{**{k: v for k, v in c.items() if k != "cid"}, "id": c["cid"].hex()}
                 for c in self.repo.circles.list() if kind is None or c["kind"] == kind]
 
+    def spaces(self) -> list[dict]:
+        """The circles shown as spaces (circles of posts I'm in), each with
+        its own chat: [{"id", "name", "unread" (in its chat)}]."""
+        cc = self.chat.circle_chats
+        return [{"id": c["id"], "name": c["name"], "unread": cc.unread("circle-" + c["id"])}
+                for c in self.circles() if c["status"] == "in"]
+
+    def circle_of(self, eid: str) -> str | None:
+        """The circle a post is sealed to (None: public)."""
+        try:
+            cid = self.app.circle_posts.of(parse_object(eid))
+        except ValueError:
+            return None
+        return cid.hex() if cid else None
+
     def circle(self, cid: str) -> dict:
         """{"id", "name", "kind", "status", "rotate", "me_admin", "members": [{"identity", "name", "admin", "me"}]}."""
         r = self.repo.circles.roster(_cid(cid))
@@ -1188,7 +1203,7 @@ class Profile:
             if name is not None:
                 m["name"] = name
             msgs.append(m)
-        return {"id": g["id"], "name": g["name"], "code": g["code"], "members": sorted(
+        return {"id": g["id"], "name": g["name"], "code": g["code"], "space": bool(g.get("space")), "members": sorted(
             members, key=lambda x: (not x["me"], x["name"].lower() or x["identity"])), "messages": msgs}
 
     def create_group(self, name: str, identities: list[str]) -> dict:

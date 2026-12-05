@@ -2708,8 +2708,9 @@ Edits and deletes are ordinary entity edits and deletes of the sealed record. An
 the current epoch; a delete erases the ciphertext and its sealed blobs.
 
 - **Microblog:** an audience on a post, either public or a circle. Replies, reactions and quotes of a
-  circle post stay in its circle, and it can't be reposted publicly. Circle posts show in Home
-  marked 🔒, with their own timeline per circle.
+  circle post stay in its circle, and it can't be reposted publicly. A circle of posts is a **space**
+  in the apps, with its own feed, its own chat (chat records sealed to the same circle) and its
+  members; Home stays public, so it's always clear what's inside a circle and what isn't.
 - **Chat:** a group chat over a circle (a new group's kind when no sequencer is listed; every member
   is an admin, as in other groups). Messages cost one AEAD, groups reach 500, no per-device sessions
   are needed, and slot counts no longer show. Reactions are records of their own; read marks are the

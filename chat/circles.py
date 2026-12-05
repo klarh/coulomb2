@@ -48,7 +48,8 @@ class CircleChats:
     def group(self, gid: str) -> dict:
         r = self.circles.roster(self._c(gid))
         return {"id": gid, "name": r["name"], "members": r["members"], "kind": "circle", "code": None,
-                "admins": r["admins"], "rotate": r["rotate"]}
+                "admins": r["admins"], "rotate": r["rotate"],
+                "space": r["kind"] == "posts"}  # (a circle's own chat, shown in its space)
 
     def groups(self) -> list[dict]:
         out = []

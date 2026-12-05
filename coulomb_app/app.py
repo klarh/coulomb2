@@ -18,6 +18,7 @@ they're unreachable, and at once when the browser says it's back online."""
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import os
 import sys
 import time
@@ -59,6 +60,8 @@ RUN_MS = 5 * 60_000  # a sender's messages closer together than this show their 
 
 VIEWS = (("home", "Home"), ("site", "Site"), ("people", "People"), ("messages", "Chat"), ("devices", "Devices"),
          ("publish", "Publish"), ("you", "You"))
+ACCOUNT = ("devices", "publish", "you")  # (with circles, these are the account's own, behind ⚙)
+SPACE = (("circle-feed", "Feed"), ("circle-chat", "Chat"), ("circle-members", "Members"))
 
 # destination forms: (field, label, input: text | secret | switch | folder, hint) per kind, in the order shown
 FORMS = {
@@ -163,6 +166,8 @@ class CoulombApp(toga.App):
         self.main_window.content = self.scroller
         self.root.add(muted("Loading…"))
         self.pid: str | None = None
+        self.spaces: list[dict] = []  # (circles shown as spaces: [{"id", "name", "unread"}])
+        self.space: str | None = None  # (the circle whose space is open; None: public)
         self.ov: dict = {}
         self.screen = ""
         self.last_status: dict | None = None
@@ -406,6 +411,8 @@ class CoulombApp(toga.App):
         except Exception:  # noqa: BLE001 -- offline, or a site out of reach: try again later
             return False
         self.publish_soon()  # (a sync may write: this device's message keys, group upkeep)
+        with contextlib.suppress(Exception):  # (best effort: the next sync tries again)
+            await self._refresh_spaces()  # (joined or left a circle; something new in one)
         if pid != self.pid or screen != self.screen:
             return True  # the user moved on meanwhile
         if screen == "messages":
@@ -465,14 +472,84 @@ class CoulombApp(toga.App):
         self.sync_pill = pill()
         if self.last_status:
             theme.set_pill(self.sync_pill, *pill_for(self.last_status))
+        self.rail_box = row(margin_bottom=8)
+        theme.add_class(self.rail_box, "c-rail")
+        self._fill_rail()
+        space = self._space()
+        if space is not None:  # (in a circle: its name, not the account's)
+            who = col(Text(f"🔒 {space['name']}", style=Pack(font_weight="bold", font_size=15)), flex=1)
+            return col(self.rail_box, row(who, self.sync_pill, margin_bottom=12, align_items="center"))
         who = col(Text(me["name"] or "Unnamed", style=Pack(font_weight="bold", font_size=15)),
                   muted(short_id(me["identity"])), flex=1)
-        return row(avatar(me["name"]), who, self.sync_pill, margin_bottom=12, align_items="center")
+        return col(self.rail_box, row(avatar(me["name"]), who, self.sync_pill, margin_bottom=12, align_items="center"))
+
+    # --- spaces: public, and each circle (C.C) ------------------------------------------------
+
+    def _space(self) -> dict | None:
+        return next((x for x in self.spaces if x["id"] == self.space), None) if self.space else None
+
+    def _fill_rail(self):
+        """🌐 and a square per circle; ＋ (circles) and ⚙ (the account's own) at the end. Only with circles."""
+        box = getattr(self, "rail_box", None)
+        if box is None:
+            return
+        box.clear()
+        if not self.spaces:
+            return
+        def square(label, on, act, cls):
+            b = button(label, act, "primary" if on else "quiet", margin_right=4)
+            theme.add_class(b, "c-space", *cls)
+            return b
+        box.add(square("🌐", self.space is None and self.screen not in ACCOUNT, lambda w: self.to_space(None), ["pub"]))
+        for x in self.spaces:
+            label = theme.initials(x["name"]) + (f" {x['unread']}" if x["unread"] else "")
+            box.add(square(label, x["id"] == self.space, lambda w, x=x: self.to_space(x["id"]),
+                           [f"c{int(x['id'][:2], 16) % 8}"]))
+        box.add(spacer())
+        box.add(square("＋", False, lambda w: self.to_circles(), ["add"]))
+        box.add(square("⚙", self.screen in ACCOUNT, lambda w: self.go("you"), ["gear"]))
+
+    async def _refresh_spaces(self):
+        got = await self.call("spaces", self.pid) if self.pid else []
+        got = got or []
+        if got != self.spaces:
+            self.spaces = got
+            if self.space and not self._space():
+                self.space = None
+            self._fill_rail()
+
+    def to_space(self, cid: str | None):
+        if cid is None:
+            return self.go("home")
+        self.space = cid
+        self.history = []
+        self.open_route(["circle", cid], push=False)
+
+    def to_circles(self):
+        self.space = None
+        self.open_route(["circles"])
 
     def nav(self, current: str):
+        if self.space is not None:  # (a circle's own: its feed, chat and members)
+            cid = self.space
+            acts = {"circle-feed": lambda w: self.to_space(cid),
+                    "circle-chat": lambda w: self.open_group("circle-" + cid),
+                    "circle-members": lambda w: self.open_route(["circle-members", cid], push=False)}
+            if current == "messages":
+                current = "circle-chat"
+            unread = (self._space() or {}).get("unread")
+            buttons = [button(f"{label} {unread}" if v == "circle-chat" and unread else label, acts[v],
+                              "primary" if v == current else "quiet", flex=1, margin_right=2) for v, label in SPACE]
+            self.nav_chat = None
+            bar = row(*buttons, margin_bottom=12)
+            theme.add_class(bar, "c-nav")
+            return bar
+        views = VIEWS
+        if self.spaces:  # (the account's own views, behind ⚙; the public space's otherwise)
+            views = [v for v in VIEWS if (v[0] in ACCOUNT) == (current in ACCOUNT)]
         buttons = {v: button(self._label(v, label), lambda w, v=v: self.go(v), "primary" if v == current else "quiet",
-                             flex=1, margin_right=2) for v, label in VIEWS}
-        self.nav_chat = buttons["messages"]
+                             flex=1, margin_right=2) for v, label in views}
+        self.nav_chat = buttons.get("messages")
         bar = row(*buttons.values(), margin_bottom=12)
         theme.add_class(bar, "c-nav")
         return bar
@@ -487,6 +564,8 @@ class CoulombApp(toga.App):
 
     def go(self, view: str):
         self.set_status("")
+        self.space = None  # (the public space, or the account's own views)
+        self.screen = view
         if view in ("home", "site"):
             self.history = []
         content = getattr(self, f"view_{view}")()
@@ -850,6 +929,10 @@ class CoulombApp(toga.App):
         self.route = list(route)
         self.page_box = col()
         tab = "home" if route[0] == "post" and self.history and self.history[-1][0] == "home" else "site"
+        if route[0] in ("circle", "circle-members"):
+            self.space = route[1]
+        if self.space is not None:
+            tab = "circle-members" if route[0] == "circle-members" else "circle-feed"
         back = row(button("← Back", lambda w: self.go_back(), "quiet"), margin_bottom=6)
         self.show(col(self.header(), self.nav(tab), back, self.page_box), "page")
         asyncio.ensure_future(self.refresh_page())
@@ -864,6 +947,7 @@ class CoulombApp(toga.App):
             self.open_route(prev, push=False)
 
     async def _home_loaded(self):
+        await self._refresh_spaces()
         st = await self.run("Loading", "status", self.pid)
         if st is not FAILED:
             self.show_sync(st)
@@ -879,6 +963,8 @@ class CoulombApp(toga.App):
         route = self.route
         if route[0] == "circles":
             return await self._circles_page()
+        if route[0] == "circle-members":
+            return await self._members_page(route[1])
         same = bool(getattr(self, "page", None)) and self.page.get("route") == route
         v = await self.run("Loading", "view", self.pid, route)
         if v is FAILED or route is not self.route:
@@ -893,10 +979,6 @@ class CoulombApp(toga.App):
         if kind == "feed":
             box.add(self.site_header(v["profile"]))
         if kind == "circle":
-            info = await self.run("Loading", "circle", self.pid, route[1])
-            if info is FAILED or route is not self.route:
-                return
-            box.add(self._circle_header(info))
             box.add(self.composer(circle=route[1]))
         elif v["heading"]:
             box.add(title(v["heading"]))
@@ -959,13 +1041,22 @@ class CoulombApp(toga.App):
                 cid = await self.run("Creating", "circle_create", self.pid, name.value.strip())
                 if cid is not FAILED:
                     self.publish_soon(reset=True)
-                    self.open_route(["circle", cid])
+                    await self._refresh_spaces()
+                    self.to_space(cid)
         box.add(row(name, button("Create", lambda w: asyncio.ensure_future(create(w)), "primary"),
                     margin_top=M, align_items="center"))
 
-    def _circle_header(self, info: dict):
+    async def _members_page(self, cid: str):
+        info = await self.run("Loading", "circle", self.pid, cid)
+        if info is FAILED or self.route[0] != "circle-members":
+            return
+        self.page_box.clear()
+        self.page_box.add(self._members(info))
+
+    def _members(self, info: dict):
         cid = info["id"]
         members = col()
+        members.add(h2(f"{len(info['members'])} members"))
 
         async def act(label, method, *args, then=None):
             if await self.run(label, method, self.pid, cid, *args) is not FAILED:
@@ -996,13 +1087,12 @@ class CoulombApp(toga.App):
             pick.value = next((k for k, v in every.items() if v == info["rotate"]), "Weekly")
             members.add(row(muted("New key"), pick, button("Save", lambda w: asyncio.ensure_future(
                 act("Saving", "circle_rotation", every[str(pick.value)])), "quiet"), align_items="center"))
+        async def left():
+            await self._refresh_spaces()
+            self.go("home")
         members.add(button("Leave this circle", lambda w: asyncio.ensure_future(
-            act("Leaving", "circle_leave", then=self.go_back)), "quiet", margin_top=6))
-        shown = col()
-        toggle = button(f"🔒 {info['name']} · {len(info['members'])} members",
-                        lambda w: (shown.clear(), shown.add(members)) if not shown.children else shown.clear(),
-                        "quiet")
-        return col(toggle, shown, margin_bottom=M)
+            act("Leaving", "circle_leave", then=lambda: asyncio.ensure_future(left()))), "quiet", margin_top=M))
+        return members
 
     async def _circle_picks(self, who, box, inside: set):
         """People I follow, to add with a tap."""
@@ -1300,7 +1390,7 @@ class CoulombApp(toga.App):
         """Write a post (or a reply to `reply_to`), with images and a quote.
         `circle`: posts go to that circle; else a new post's audience is chosen."""
         ctx = {"reply_to": reply_to, "quote": self.pending_quote if reply_to is None else None, "images": [],
-               "circle": circle, "audience": None}
+               "circle": circle}
         self.compose_ctx = ctx
         self.compose = theme.text_area(3, placeholder="Write a reply" if reply_to else "What's happening?")
         self.attach_box = col()
@@ -1314,25 +1404,10 @@ class CoulombApp(toga.App):
             self.quote_box = quote_box
         ctx["draft"] = None
         self.attach_to = (ctx["images"], self.attach_box)
-        audience = row()
-        if reply_to is None and circle is None and ctx["quote"] is None:
-            asyncio.ensure_future(self._audiences(ctx, audience))
         return card(self.compose, quote_box, self.attach_box,
                     row(button("Add images", lambda w: self._attach(w, ctx["images"], self.attach_box), "quiet"), spacer(),
-                        audience, button("Save draft", self.on_save_draft, "quiet"), self.post_btn,
+                        None if circle else button("Save draft", self.on_save_draft, "quiet"), self.post_btn,
                         margin_top=M, align_items="center"))
-
-    async def _audiences(self, ctx: dict, box):
-        """Public, or one of my circles (when I'm in any)."""
-        got = await self.run("Loading", "circles", self.pid)
-        joined = [c for c in ([] if got is FAILED else got) if c["status"] == "in"]
-        if not joined:
-            return
-        names = ["Public"] + [f"🔒 {c['name']}" for c in joined]
-        ids = {f"🔒 {c['name']}": c["id"] for c in joined}
-        pick = theme.selection(names)
-        ctx["audience"] = lambda: ids.get(str(pick.value))
-        box.add(pick)
 
     async def on_save_draft(self, widget):
         ctx = self.compose_ctx
@@ -1439,7 +1514,7 @@ class CoulombApp(toga.App):
         reply = ctx["reply_to"]["id"] if ctx["reply_to"] else None
         quote = ctx["quote"]["id"] if ctx["quote"] else None
         widget.enabled = False
-        circle = ctx.get("circle") or (ctx["audience"]() if ctx.get("audience") else None)
+        circle = ctx.get("circle")
         if await self.run("Posting", "post", self.pid, text, reply, quote, images, circle) is not FAILED:
             if ctx.get("draft"):
                 await self.run("Saving", "delete_draft", self.pid, ctx["draft"])
@@ -1777,7 +1852,12 @@ class CoulombApp(toga.App):
         banner, attach = col(), col()
         self._compose_state(cid, self.msg_in, banner, self._chat_loaded)
         self.msg_ctx["attach"] = attach
-        head = row(button("←", lambda w: self.go("messages"), "quiet"), self.chat_title,
+        space = cid[len("circle-"):] if kind == "group" and cid.startswith("circle-") and \
+            any(x["id"] == cid[len("circle-"):] for x in self.spaces) else None
+        if space is not None:
+            self.space = space
+        back = (lambda w: self.to_space(space)) if space else (lambda w: self.go("messages"))
+        head = row(button("←", back, "quiet"), self.chat_title,
                    button("ⓘ", lambda w: asyncio.ensure_future(self.open_info()), "quiet"),
                    margin_bottom=6, align_items="center")
         self.show(col(self.header(), self.nav("messages"),

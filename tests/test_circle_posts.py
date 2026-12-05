@@ -50,10 +50,8 @@ def test_circle_posts_end_to_end(four):
     pid = a.post("family dinner sunday", images=[(png(), "", "the table")], circle=cid)
     round_(world, apps)
 
-    home = b.view(["home"])
-    texts = [x.get("text") for x in home["cards"]]
-    assert "family dinner sunday" in texts and "public hello" in texts
-    card = next(x for x in home["cards"] if x.get("text") == "family dinner sunday")
+    assert [x.get("text") for x in b.view(["home"])["cards"]] == ["public hello"]  # (Home is public)
+    card = b.view(["circle", cid.hex()])["cards"][0]
     assert card["circle"] == {"id": cid.hex(), "name": "Family"} and card["url"] is None
     img = parse_object(card["embeds"][0]["id"])
     assert b.blob(img, fetch=True) == a.blob(img) and b.blob(img) is not None

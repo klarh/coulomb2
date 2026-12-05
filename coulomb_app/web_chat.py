@@ -237,7 +237,7 @@ class Chat(Part):
     # --- one conversation screen --------------------------------------------------------------
 
     def _split(self, acct: Account, query: dict, kind: str, current: str, head: str, thread, compose,
-               extra: str = "") -> str:
+               extra: str = "", alone: bool = False) -> str:
         """The conversation, with the list beside it on a wide screen (`kind`
         and `current`: what's open, for the page's script). `thread` and
         `compose` are made only if wanted: a fragment (X-Part: "<kind>/<id>|
@@ -246,6 +246,8 @@ class Chat(Part):
         want = _wanted(query, f"{kind}/{current}")
 
         def rows():
+            if alone:  # (a circle's chat: the list of the account's chats isn't part of its space)
+                return ""
             return (f"<div class=chat-rows>{self._rows(self._count(acct, but=current), self.web.local_names(), current)}"
                     "</div>")
 
@@ -256,13 +258,14 @@ class Chat(Part):
             return Fragment(f"<aside class=chat-aside>{rows() if 'aside' in want else ''}</aside>"
                             f"<section class=chat-main>{chat() if 'chat' in want else ''}"
                             f"{compose() if 'compose' in want else ''}</section>")
-        return (f"<div class=chat-split><aside class=chat-aside><div class=chat-top><b>Chat</b>"
-                f"<a class=new-chat href=/app/new-chat>+ New</a></div>{rows()}</aside>"
+        aside = "" if alone else (f"<aside class=chat-aside><div class=chat-top><b>Chat</b>"
+                                  f"<a class=new-chat href=/app/new-chat>+ New</a></div>{rows()}</aside>")
+        return (f"<div class='chat-split{' alone' if alone else ''}'>{aside}"
                 f"<section class=chat-main data-chat='{_e(kind)}/{_e(current)}'>{chat()}{compose()}</section></div>")
 
     @staticmethod
-    def _head(title: str, private: bool, sub: str, info: str) -> str:
-        return (f"<div class=chat-head><a class=back href=/app/messages title='All chats'>←</a>"
+    def _head(title: str, private: bool, sub: str, info: str, back: str = "/app/messages") -> str:
+        return (f"<div class=chat-head><a class=back href={back} title='Back'>←</a>"
                 f"<div><h2>{_e(title)} <span title='{'end-to-end encrypted' if private else 'anyone can read it'}'>"
                 f"{LOCK if private else GLOBE}</span></h2><p class=muted>{sub}</p></div>"
                 f"<a class=info href='{info}' title='About'>ⓘ</a></div>")
@@ -406,10 +409,12 @@ class Chat(Part):
             msgs = g["messages"]
             for m in msgs:
                 m["who"] = "You" if m.get("mine") else _who(m.get("name") or "", m.get("from") or "", local)
-            return {"kind": kind, "cid": cid, "msgs": msgs, "here": here, "names": True, "extra": "",
+            space = cid[len("circle-"):] if g.get("space") else None  # (a circle's own chat, in its space)
+            return {"kind": kind, "cid": cid, "msgs": msgs, "here": here, "names": True, "extra": "", "space": space,
                     "head": self._head(g["name"] or "Unnamed group", True,
                                        f"{len(g['members'])} in the group · end-to-end encrypted",
-                                       "/app/info/group/" + q),
+                                       f"/app/circle/{space}/members" if space else "/app/info/group/" + q,
+                                       f"/app/circle/{space}" if space else "/app/messages"),
                     "how": lambda m: {"ref": m.get("ref"), "react": "messages/react", "delete": "messages/delete",
                                       "fields": {"conv": cid, "ref": m.get("ref")}},
                     "compose": lambda query: self._composer(
@@ -461,7 +466,7 @@ class Chat(Part):
             return self._split(acct, query, kind, cid, "", lambda: "<p class=muted>Reading the room…</p>",
                                lambda: d["compose"](query))
         return self._split(acct, query, kind, cid, d["head"], lambda: self._thread(d, acct, sess, query),
-                           lambda: d["compose"](query), d["extra"])
+                           lambda: d["compose"](query), d["extra"], alone=bool(d.get("space")))
 
     @staticmethod
     def _composer(sess: Session, here: str, msgs: list[dict], query: dict, send: str, to: dict, edit: str,
@@ -793,6 +798,7 @@ CSS = (".msg-images{display:flex;flex-wrap:wrap;gap:.25rem;margin-top:.25rem}.ms
        "font-size:.75rem}"
        ".chat-split{display:grid;grid-template-columns:1fr;gap:1.5rem}.chat-aside{display:none}"
        "@media(min-width:64rem){.chat-split{grid-template-columns:18rem 1fr}.chat-aside{display:block}"
+       ".chat-split.alone{grid-template-columns:minmax(0,1fr)}"
        ".chat-aside .chat-row .when{display:none}.chat-head .back{visibility:hidden}}"
        ".chat-head{display:flex;align-items:center;gap:.8rem;border-bottom:1px solid var(--line);margin-bottom:.6rem}"
        ".chat-head h2{margin:.4rem 0 0}.chat-head p{margin:0 0 .4rem}.chat-head .info{margin-left:auto;"

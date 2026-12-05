@@ -254,6 +254,11 @@
     }
     const newHeader = $("header.site", doc), oldHeader = $("header.site");
     if (newHeader && oldHeader) oldHeader.replaceWith(newHeader);
+    const newRail = $("nav.rail", doc), oldRail = $("nav.rail");  // (the spaces: which one is on)
+    if (newRail && oldRail) oldRail.replaceWith(newRail);
+    else if (newRail) document.body.prepend(newRail);
+    else if (oldRail) oldRail.remove();
+    document.body.classList.toggle("spaces", doc.body.classList.contains("spaces"));
     document.title = doc.title;
     const flash = takeFlash(newMain);
     if (how === "live") {

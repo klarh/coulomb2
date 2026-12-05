@@ -31,7 +31,6 @@ from coulomb.ids import (
     parse_identity,
     parse_object,
     prefix_range,
-    split_oid,
     unckey,
 )
 from coulomb.index import Entity, links_prefix, time_prefix
@@ -845,18 +844,8 @@ class App:
         if kind == "home":  # private: the box's mutes apply (never part of a published page)
             muted = self.muted()
             before = bytes.fromhex(route[1]) if len(route) > 1 else None
-            got, older = self.home_page(n, before)
-            idx = self.circle_posts.index()
-            rows = self.circle_posts.rows(idx, None, before, n)
-            if rows:  # (circle posts, merged in by time)
-                cut = older
-                mixed = [(k, e) for k, e in rows if cut is None or k >= cut] + \
-                    [(self._home_key(e), e) for e in got]
-                mixed.sort(reverse=True)
-                got = [e for _, e in mixed[:n]]
-                older = mixed[n - 1][0] if len(mixed) > n else older
-            cards = [self.circle_posts.card(e, idx) if e in idx["posts"] else self.card(e) for e in got]
-            out.update(title="Home", cards=[c for e, c in zip(got, cards) if owner_of(e) not in muted],
+            got, older = self.home_page(n, before)  # (public: each circle's posts are on its own page)
+            out.update(title="Home", cards=[self.card(e) for e in got if owner_of(e) not in muted],
                        older=["home", older.hex()] if older is not None else None)
         elif kind == "circle":  # private: one circle's posts
             cid = bytes.fromhex(route[1])
@@ -908,10 +897,6 @@ class App:
         else:
             raise ValueError(f"unknown view {kind!r}")
         return out
-
-    def _home_key(self, eid: bytes) -> bytes:
-        e = self.store.entity(eid)
-        return ckey((e.created or 0) if e else 0, *split_oid(eid))
 
     def _tree(self, ids: list[bytes], level: int, viewer: bytes | None = None, muted: set | None = None) -> list[dict]:
         """Replies nested under the replies they answer: [{"card", "replies",

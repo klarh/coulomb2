@@ -67,6 +67,19 @@ html.wa-dark .c-status.err { background: #7f1d1d; color: #fecaca !important; }
 html.wa-dark header.toga, html.wa-dark header.toga a, html.wa-dark header.toga .menu { color: #fff !important; }
 .c-sep { border-top: 1px solid var(--c-border); }
 .c-pic img { max-width: 100%; max-height: 520px; border-radius: 10px; display: block; margin-top: 6px; }
+.c-rail { gap: 4px; overflow-x: auto; }
+.c-space wa-button::part(base), wa-button.c-space::part(base) { width: 40px; min-width: 40px; height: 40px;
+  border-radius: 12px; padding: 0; font-weight: 700; }
+wa-button.c-space.c0::part(base) { background: #2563eb; color: #fff; }
+wa-button.c-space.c1::part(base) { background: #16a34a; color: #fff; }
+wa-button.c-space.c2::part(base) { background: #d97706; color: #fff; }
+wa-button.c-space.c3::part(base) { background: #dc2626; color: #fff; }
+wa-button.c-space.c4::part(base) { background: #7c3aed; color: #fff; }
+wa-button.c-space.c5::part(base) { background: #0891b2; color: #fff; }
+wa-button.c-space.c6::part(base) { background: #db2777; color: #fff; }
+wa-button.c-space.c7::part(base) { background: #4b5563; color: #fff; }
+wa-button.c-space[variant=brand]::part(base) { box-shadow: 0 0 0 2px var(--c-bg, #fff), 0 0 0 4px #2563eb;
+  border-radius: 9px; }
 .c-pic.zoom img { cursor: zoom-in; }
 .c-zoom { position: fixed; inset: 0; z-index: 1000; background: rgba(0,0,0,.88); display: flex;
   align-items: center; justify-content: center; cursor: zoom-out; }
@@ -294,6 +307,16 @@ def set_pill(p, text, kind):
     p.text = text
     p.style.color = ACCENTS.get(kind, MUTED)
     set_class(p, kind)
+
+
+def initials(name: str) -> str:
+    """A circle's square: the first letters of its first two words (an emoji as it is)."""
+    words = name.split()
+    if not words:
+        return "?"
+    if not words[0][0].isalnum():
+        return words[0][0]
+    return "".join(w[0] for w in words[:2] if w[0].isalnum()).upper()
 
 
 def selection(items: list[str], on_change=None):

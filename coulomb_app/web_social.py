@@ -71,7 +71,7 @@ class Social(Part):
     def nav(self, acct, sess) -> list[str]:
         dot = f" <b class=dot>{acct.unseen}</b>" if acct.unseen else ""
         return ["<a href=/app/>Home</a>", f"<a href=/app/notifications>Notifications{dot}</a>",
-                "<a href=/app/everyone>Everyone</a>", "<a href=/app/circles>Circles</a>"]
+                "<a href=/app/everyone>Everyone</a>"]
 
     def synced(self, acct):
         acct.unseen = acct.p.unseen()
@@ -98,6 +98,8 @@ class Social(Part):
             return acct.run(self._media, acct, arg)
         if route == "circles":
             return page(sess, "Circles", acct.run(self._circles, acct, sess))
+        if parts[0] == "circle" and arg.endswith("/members"):
+            return page(sess, "Members", acct.run(self._members, acct, sess, arg[:-len("/members")]))
         if parts[0] == "circle" and arg:
             return page(sess, "Circle", acct.run(self._circle, acct, sess, arg, query))
         if route == "everyone":
@@ -234,7 +236,7 @@ class Social(Part):
         if st.get("pending") and any(r.get("error") for r in st.get("destinations", [])):
             status += f"<p class=err>{_e(st['summary'])} (tried again in the background)</p>"
         return (f"<p class=muted>Your site: {_e(me['location'])}</p>{status}"
-                + self._compose(sess, "/app/", circles=p.circles())
+                + self._compose(sess, "/app/")
                 + f"<div class=bar>{button(sess, 'refresh', 'Refresh', '/app/')}"
                 f"<span class=muted>{_ago(acct.synced)}</span></div>"
                 + (cards or "<p class=muted>Nothing yet: post something, or follow people (People).</p>") + pager)
@@ -274,22 +276,18 @@ class Social(Part):
                 f"<button>Save</button> <a href='{_e(back)}'>Cancel</a></form>")
 
     def _compose(self, sess: Session, back: str, reply_to: str = "", quote: str = "",
-                 placeholder: str = "What's happening?", circle: str = "", circles: list | None = None) -> str:
-        """`circle`: posts go to that circle; `circles`: a choice of audience."""
+                 placeholder: str = "What's happening?", circle: str = "") -> str:
+        """`circle`: posts go to that circle."""
         hidden = "".join(f"<input type=hidden name={k} value='{_e(v)}'>"
                          for k, v in (("reply_to", reply_to), ("quote", quote), ("back", back), ("circle", circle))
                          if v)
-        joined = [c for c in circles or [] if c["status"] == "in"]
-        audience = ("<select name=circle aria-label=Audience><option value=''>Public</option>"
-                    + "".join(f"<option value='{_e(c['id'])}'>🔒 {_e(c['name'])}</option>" for c in joined)
-                    + "</select> ") if joined and not circle else ""
         return (f"<form method=post action=/app/post enctype=multipart/form-data class=compose id=compose>"
                 f"{csrf(sess)}{hidden}"
                 f"<textarea name=text rows=3 maxlength=5000 placeholder=\"{_e(placeholder)}\"></textarea>"
                 f"<details><summary>Images</summary><input type=file name=images multiple "
                 f"accept='image/png,image/jpeg,image/gif,image/webp'>"
                 f"<input name=alt maxlength=1000 placeholder='Describe them (alt text)'></details>"
-                f"{audience}<button>{'Reply' if reply_to else 'Post'}</button></form>")
+                f"<button>{'Reply' if reply_to else 'Post'}</button></form>")
 
     def _card(self, c: dict, sess: Session, back: str, nested: bool = False, acct: Account | None = None) -> str:
         return render.card_html(c, Links(self, sess, back, acct), nested)
@@ -387,11 +385,14 @@ class Social(Part):
                 f"<input type=hidden name=back value='/app/circles'>"
                 f"<input name=name maxlength=100 required placeholder='New circle'><button>Create</button></form>")
 
+    def _mine(self, acct: Account, cid: str) -> bool:
+        return bool(re.fullmatch(r"[0-9a-f]{32}", cid)) and cid in {c["id"] for c in acct.p.circles()}
+
     def _circle(self, acct: Account, sess: Session, cid: str, query: dict) -> str:
+        """A circle's feed (its members and settings: `_members`)."""
         p = acct.p
-        if not re.fullmatch(r"[0-9a-f]{32}", cid) or cid not in {c["id"] for c in p.circles()}:
+        if not self._mine(acct, cid):
             return "<p class=err>Not a circle of yours.</p>"
-        info = p.circle(cid)
         before = query.get("before", "")
         if before and not re.fullmatch(r"[0-9a-f]+", before):
             before = ""
@@ -400,6 +401,18 @@ class Social(Part):
         cards = "".join(self._card(c, sess, here, acct=acct) for c in v["cards"])
         pager = (f"<nav class=pager><span></span><span><a href='{here}?before={v['older'][2]}'>older →</a></span></nav>"
                  if v["older"] else "")
+        if before:
+            return (cards or "<p class=muted>No older posts.</p>") + pager
+        return (self._compose(sess, here, circle=cid, placeholder=f"Share with {v['title']}")
+                + (cards or "<p class=muted>Nothing here yet.</p>") + pager)
+
+    def _members(self, acct: Account, sess: Session, cid: str) -> str:
+        """Who's in a circle; for admins, adding, removing, admins and the key's schedule; leaving."""
+        p = acct.p
+        if not self._mine(acct, cid):
+            return "<p class=err>Not a circle of yours.</p>"
+        info = p.circle(cid)
+        here = f"/app/circle/{cid}/members"
         admin = info["me_admin"]
         people = []
         for m in info["members"]:
@@ -419,24 +432,18 @@ class Social(Part):
                      (str(30 * DAY_MS), "Monthly")]
             opts = "".join(f"<option value={v}{' selected' if int(v) == info['rotate'] else ''}>{t}</option>"
                            for v, t in every)
-            manage = (f"<form method=post action=/app/circles/add class=row>{csrf(sess)}"
+            manage = (f"<h2>Add</h2><form method=post action=/app/circles/add class=row>{csrf(sess)}"
                       f"<input type=hidden name=id value='{cid}'><input type=hidden name=back value='{here}'>"
                       + (f"<select name=pick><option value=''>Someone you follow…</option>{picks}</select>" if picks
                          else "")
                       + "<input name=identity placeholder='or an identity (c1i…)'>"
                       "<label><input type=checkbox name=history value=1 checked> sees earlier posts</label>"
                       "<label><input type=checkbox name=admin value=1> admin</label><button>Add</button></form>"
-                      f"<form method=post action=/app/circles/rotation class=row>{csrf(sess)}"
+                      f"<h2>Key</h2><form method=post action=/app/circles/rotation class=row>{csrf(sess)}"
                       f"<input type=hidden name=id value='{cid}'><input type=hidden name=back value='{here}'>"
-                      f"<label>New key <select name=ms>{opts}</select></label><button>Save</button></form>")
-        members = (f"<details class=members><summary>{len(info['members'])} members</summary>"
-                   f"<ul>{''.join(people)}</ul>{manage}"
-                   f"{button(sess, 'circles/leave', 'Leave this circle', '/app/circles', 'danger', id=cid)}"
-                   "</details>")
-        if before:
-            return (cards or "<p class=muted>No older posts.</p>") + pager
-        return (f"<h2>🔒 {_e(info['name'])}</h2>{members}" + self._compose(sess, here, circle=cid)
-                + (cards or "<p class=muted>Nothing here yet.</p>") + pager)
+                      f"<label>A new key <select name=ms>{opts}</select></label><button>Save</button></form>")
+        return (f"<h2>{len(info['members'])} members</h2><ul class=members>{''.join(people)}</ul>{manage}"
+                f"<p>{button(sess, 'circles/leave', 'Leave this circle', '/app/circles', 'danger', id=cid)}</p>")
 
     def _media(self, acct: Account, oid: str):
         from microblog.media import sniff

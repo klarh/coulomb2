@@ -378,10 +378,16 @@ leaves. The key changes with every membership change and on a schedule
 
 In the microblog a post's audience is public or a circle (`App.post(...,
 circle=cid)`): replies, reactions and quotes stay in it, it can't be reposted,
-its images are sealed blobs, and it shows in Home marked 🔒 and on the circle's
-own page. In chat a new group is a circle when no sequencer is listed
-(`chat/circles.py`). The web front end has a Circles page; the app a Circles
-screen.
+and its images are sealed blobs. In chat a new group is a circle when no
+sequencer is listed (`chat/circles.py`).
+
+Once you're in a circle, the web and the app show **spaces**: 🌐 (public) and
+a square per circle, in a rail on the left of a wide screen (a row on top of a
+narrow one), with ＋ (circles) and ⚙ (your account: devices, publishing,
+profile) at the end. A space's menu is its own: public has Home, Notifications,
+Everyone, Chat and People; a circle has its Feed, its Chat (sealed to the same
+circle) and its Members. Home is public; a circle's posts and chat are only in
+its space, and a square shows a count of what's new in its chat.
 
 ## Aggregation
 
