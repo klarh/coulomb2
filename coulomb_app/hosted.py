@@ -1027,6 +1027,8 @@ LIVE_CSS = (  # (app.js's: a toast for what happened, "New posts", a message on 
     ".chat-compose textarea{resize:none;max-height:220px}"
     "form.chat-compose{display:flex;gap:.5rem;align-items:flex-end}form.chat-compose textarea{flex:1;margin:0}"
     "form.chat-compose button{margin:0}"
+    "body.chat-app>main.wide{max-width:none;padding-left:1.5rem;padding-right:1.5rem}"  # (a chat: the whole column)
+    "body.chat-app .msg{max-width:min(80%,44rem)}"
     "@media(min-width:56rem){body.app.chat-app{display:grid;grid-template-rows:minmax(0,1fr)}"
     "body.app.chat-app>main{height:100%}}"
 )
