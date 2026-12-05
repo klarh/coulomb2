@@ -77,7 +77,7 @@ class App:
 
         self.lookups = LookupCache()  # (people not followed: in memory, never among my files)
         self.engine = make_engine(self.store, self.me)
-        self.projections: list = []  # (chat: see `add`)
+        self.projections: list = [repo.circles]  # (circles, C.C; chat: see `add`)
         locs = repo.authority.locations
         self.store.set_config("microblog.base_url", locs[0] if locs else None)
 

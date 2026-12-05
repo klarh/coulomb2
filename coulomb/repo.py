@@ -684,6 +684,15 @@ class Repo:
         return self._dm
 
     @property
+    def circles(self):
+        """This identity's circles (`coulomb.circle.Circles`, C.C)."""
+        if getattr(self, "_circles", None) is None:
+            from .circle import Circles
+
+            self._circles = Circles(self)
+        return self._circles
+
+    @property
     def box(self):
         """This identity's personal box (`coulomb.box.Box`)."""
         if self._box is None:

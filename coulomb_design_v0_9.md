@@ -2552,8 +2552,9 @@ The device folder is separate: the derivation engine's memo tables still dominat
 
 ## C.C — Circles: sealed audiences without a live service (designed)
 
-**Status:** designed (2026-12), not implemented. Core module `coulomb/circle.py`, beside `box.py` and
-`dm.py`; any projection can use it.
+**Status:** core implemented (2026-12): `coulomb/circle.py` (`repo.circles`, a projection of every
+`microblog.App`), tests in `tests/test_circle.py`. Microblog audiences and circle-backed group chats
+(C.C.6) are next.
 
 **What it is for.** A family, a club or a team wants posts, photos and conversations that only its
 members can read, while everyone still publishes from their own site and no live service is
@@ -2603,10 +2604,14 @@ agreed order, a sender seals to the membership it knows. It ends at C's next syn
 - **A record's content key** `K = HKDF(k_e, "coulomb-circle-key/v1" || nonce)`. The record is a
   `coulomb.sealed@1` (C.B.3) with `"seal": {"circle": e}` in place of ratchet slots. Its AAD binds the
   author, nonce and tag, as for every sealed record. Images are sealed blobs (C.B.3), as in messages.
-- **Tags, one per author:** `tag(author, week) = HKDF(k_e, "coulomb-circle-tag/v1" || author_iid ||
-  week)[:16]`. One shared tag per circle would let anyone scanning sites see which identities post
-  under the same tag, and so learn the membership. Per-author tags differ for every author and every
-  week; members compute each other's from the roster.
+- **Tags, one per author and epoch:** `tag(author) = HKDF(k_e, "coulomb-circle-tag/v1" ||
+  author_iid)[:16]`. One shared tag per circle would let anyone scanning sites see which identities
+  post under the same tag, and so learn the membership. Per-author tags differ for every author and
+  every epoch; members compute each other's from the roster. Weekly tags would only limit linking
+  records within one author's own repository (whose times are public anyway), at the cost of one
+  selection per member per week of history; periodic rotation bounds it instead.
+- **Records under a replaced key** are read only if created up to a day after the step that replaced
+  it, so a removed member can't keep writing under the old key.
 - **Where keys live:** in the personal box (C.B.6), so every device of a member has them and the
   box backup covers them. Old epoch keys are kept while history is wanted.
 
@@ -2617,20 +2622,24 @@ for the previous epoch (`HKDF(k_{e-1}, "coulomb-circle-control/v1" || author_iid
 find it by selections like any sealed record.
 
 ```text
-step = {"circle": id, "e": n, "prev": H(step n-1),
-        "roster": AEAD(k_n, {"name", "members": [{iid, locations, admin}], "history": bool}),
-        "wraps": blob id}            # the wraps blob: HPKE(box_pub(member), k_n || id || n) per member,
-                                     # recipients unnamed, padded to the next step of 8, 32, 128, 512
+step = {"circle": id, "e": n, "prev": H(step n-1), "at",
+        "change": bool, "removes": [iid],    # readable by the previous epoch's members
+        "roster": AEAD(k_n, {"name", "members": [{iid, locations, admin, box key n}]}),
+        "wraps": [HPKE(box_pub(member), k_n, info = id || prev || n)], "parts": count}
+        # recipients unnamed, padded to the next of 8, 32, 128, 512; beyond 160 wraps the rest go
+        # in `coulomb.circle-wraps@1` parts under the same tag (a record stays within its size limit)
 ```
 
 - **Valid** if `prev` is the step a member holds, its author was in the previous roster, and:
   - a step that changes the roster (add, remove, promote, demote) is by an admin of the previous roster;
   - a step that only rotates the key may be by any member (C.C.4).
-- **The first step** is the creator's, with `prev = H(id)` and the creator as the only admin.
+- **The first epoch** has no step: its head is `HKDF(k_0, "coulomb-circle-genesis/v1" || id)`, and the
+  creator welcomes themself (so their other devices join).
 - **Newcomers** get a welcome, HPKE-sealed to their box key under the pair tag (C.B.4) between the
   admin and them: the circle id, the current step's location, `k_n`, and the earlier epoch keys
   when history is on for that add.
-- **Members find their wrap** by trial decryption: one X-Wing decapsulation per wrap, fine at 500.
+- **Members find their wrap** by trial decryption: one X-Wing decapsulation per wrap (≈0.3 ms here),
+  so ≈150 ms for a 512-wrap step.
   A member who finds none was removed.
 
 **Concurrent steps, with no sequencer.** Two valid steps on the same `prev` fork the chain. Every
@@ -2658,15 +2667,18 @@ circle lists one, could later make the order authoritative.
 - **Device revocation** rotates the member's box key (C.R). Their devices then rotate the circle key
   on their own, so the revoked device stops reading.
 - **Optional periodic rotation** (a circle setting, e.g. monthly; any member may do it when due)
-  bounds how long a stolen key reads new posts.
+  bounds how long a stolen key reads new posts. Not implemented yet; `rotate` is.
+- **A member left out of a rotation's wraps** (a member can't be checked to have wrapped to everyone)
+  is shown the circle as locked rather than treated as removed. Members are trusted not to do this.
 - **Batches:** several adds or removes go in one step.
 - **A 500-member step** is about 560 KB of wraps. That's fine for occasional changes. Beyond 500, a
   tree scheme (TreeKEM-like, about log n wraps per change) would be the next step; it's out of scope.
 
 ### C.C.5 Reading
 
-- Members sync each member's tags for the epochs and weeks in their window, through `Selection`s,
-  as for DMs and groups. Locations come from the roster, so members needn't follow each other.
+- Members sync each member's content tag for every epoch key they hold, and control tags for the
+  head and the last few epochs (a competing step seen late can still win), through `Selection`s, as
+  for DMs and groups. Locations come from the roster, so members needn't follow each other.
 - **Cost** is like following everyone in the circle: one head check per member per round (head-only
   checks apply). Asking a public head relay (C.A) for exactly a circle's members would tell it who's
   in the circle, so readers that use one mix those heads in with their follows.
@@ -2682,7 +2694,9 @@ repo.circles.remove(cid, [iids]); .set_admin(cid, iid, on); .leave(cid); .rotate
 repo.circles.roster(cid) -> {"name", "members": [...], "admins": [...], "me_admin": bool}
 repo.circles.seal(cid, inner) -> entity id      # a record of mine, sealed to the circle
 repo.circles.records(cid, type=None)            # opened, verified records of every member
+repo.circles.edit(cid, eid, inner); .find(eid) -> (cid, record); .list(); .forget(cid)
 repo.circles.selections(iid)                    # what sync reads, per member
+repo.circles.refresh()                          # welcomes, steps, leaves (after every sync)
 ```
 
 Edits and deletes are ordinary entity edits and deletes of the sealed record. An edit re-seals under
