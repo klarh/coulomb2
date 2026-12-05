@@ -203,8 +203,9 @@ class Host(Service):
 
     def claim(self, req):
         """{"device": the signing device's key, "code" (an invite), "name"
-        (if the invite doesn't fix one)} -> {"location"}. Claiming again,
-        by the same identity, is fine."""
+        (the one asked for; else the invite's)} -> {"location"}. An invite's
+        name is a suggestion: whoever takes it may choose another free one.
+        Claiming again, by the same identity, is fine."""
         a, iid, wid = req["args"], req.get("iid"), req.get("wid")
         dev = a.get("device")
         if not (isinstance(iid, bytes) and isinstance(wid, bytes) and isinstance(dev, bytes)):
@@ -223,7 +224,7 @@ class Host(Service):
         inv = self.kv.getc(self.NS, "inv/" + _h(code)) if isinstance(code, bytes) else None
         if inv is None and not self.open_signup:
             raise ServiceError("this invite isn't valid (used, expired, or for another host)")
-        name = (inv or {}).get("name") or a.get("name")
+        name = a.get("name") or (inv or {}).get("name")
         if not (isinstance(name, str) and NAME.match(name)):
             raise ServiceError("a site name is 1-32 of a-z, 0-9 and -")
         if inv is not None and not self.kv.delete(self.NS, "inv/" + _h(code)):

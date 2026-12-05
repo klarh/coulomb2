@@ -6,7 +6,7 @@ to the room, so it is published, verified, edited and deleted like any
 record:
 
     chat.room@1   {"name", "about", "sequencer": {"url", "key"}, "listed"}   (the owner's)
-    chat.say@1    {"text", "links": [["room", room], ?["chat-reply", say]]}
+    chat.say@1    {"text", ?"embeds": [{"id", "mime", "alt"}], "links": [["room", room], ?["chat-reply", say]]}
     chat.react@1  {"key", "links": [["room", room], ["chat-react", say]]}
 
 Moderation is records too, read and verified like the rest:
@@ -47,7 +47,7 @@ from coulomb.ids import (
 )
 from coulomb.index import links_prefix, time_prefix
 from coulomb.services import ServiceError, call, check_room_entry
-from coulomb.sync import Selection, subscriptions, sync_source
+from coulomb.sync import Selection, fetch_object_any, subscriptions, sync_source
 from coulomb.transport import FetchError
 
 if TYPE_CHECKING:
@@ -271,13 +271,17 @@ class Rooms:
 
     # --- writing (pointers go out after the record is published: `announce`) ------------------
 
-    def say(self, rid: bytes, text: str, reply: bytes | None = None) -> bytes:
+    def say(self, rid: bytes, text: str, reply: bytes | None = None, images=()) -> bytes:
+        """`images`: [(bytes, alt)], public like the room (blobs of mine, as a post's)."""
         text = text.strip()
-        if not text:
+        if not text and not images:
             raise RoomError("empty message")
         self._member(rid)
         links = [["room", rid]] + ([["chat-reply", reply]] if reply else [])
-        eid = self.repo.create({"type": SAY, "text": text[:TEXT_MAX], "links": links})
+        embeds = [{"id": self.repo.put_blob(data), "mime": mime, "alt": alt}
+                  for data, mime, alt in self.chat.cleaned(images)]
+        eid = self.repo.create({"type": SAY, "text": text[:TEXT_MAX], "links": links}
+                               | ({"embeds": embeds} if embeds else {}))
         self._queue(rid, eid)
         return eid
 
@@ -285,7 +289,7 @@ class Rooms:
         """(Pointed at again, so readers know to read it again.)"""
         e = self._own(eid)
         text = text.strip()
-        if not text:
+        if not text and not e.record.get("embeds"):
             raise RoomError("empty message (delete it instead)")
         out = self.repo.edit(eid, {**e.record, "text": text[:TEXT_MAX]})
         self._queue(_room_of(e.record), eid)
@@ -505,12 +509,29 @@ class Rooms:
             text = str(e.record.get("text", ""))
             seq = order.get(e.id)
             new = e.owner != self.me and e.id not in seen and (seq is None or seq > mark["seq"])
+            embeds = [m for m in e.record.get("embeds") or [] if isinstance(m, dict) and isinstance(m.get("id"), bytes)]
             out.append({"id": e.id, "from": e.owner, "at": e.created or 0, "text": text,
+                        "images": [{"id": m["id"], "mime": str(m.get("mime") or ""), "alt": str(m.get("alt") or "")}
+                                   for m in embeds], "link": self.chat.link_card(text),
                         "edited": e.entry.get("m") != e.entry.get("c"), "reply": reply,
                         "reactions": reacts.get(e.id, {}), "mine": e.owner == self.me, "hidden": e.id in gone,
                         "new": new, "to_me": me_text in MENTION_RE.findall(text) or (
                             reply is not None and owner_of(reply) == self.me)})
         return out
+
+    def image(self, rid: bytes, msg: bytes, oid: bytes) -> tuple[bytes, str] | None:
+        """(data, mime) of an image said in the room: from its author's site
+        (checked against its id), as they told the room."""
+        from microblog.media import IMAGE_MAX
+
+        m = next((m for m in self.messages(rid, hidden=self.is_mod(rid)) if m["id"] == msg), None)
+        img = next((i for i in (m or {}).get("images", []) if i["id"] == oid), None)
+        if img is None or owner_of(oid) != m["from"]:
+            return None
+        data = self.store.get_object(oid)
+        if data is None and self.chat.fetcher is not None:
+            data = fetch_object_any(self.chat.fetcher, self.people(rid).get(m["from"], []), oid, "blob", IMAGE_MAX)
+        return (data, img["mime"]) if data is not None else None
 
     # --- what's new -------------------------------------------------------------------------------
 

@@ -17,6 +17,11 @@
 //   (X-Part: "<kind>/<id>|chat,aside,compose", "list|rows"); the server
 //   answers with just those (X-Fragment: 1), in the same wrappers, or with
 //   the whole page when the request landed elsewhere.
+// - Times are the reader's: the browser's zone goes to the server in a cookie
+//   (for "Today" and where days begin), and each <time> is written in the
+//   browser's own format.
+// - What you type in a form is kept (in this tab) until it's sent: a page
+//   that changes under it, or a reload, puts it back.
 "use strict";
 (() => {
   const H = {"X-Requested-With": "fetch"};
@@ -28,6 +33,83 @@
   let inflight = 0, stale = false;
 
   const ours = u => u.origin === location.origin && u.pathname.startsWith("/app/") && !FULL.test(u.pathname);
+
+  // --- times ----------------------------------------------------------------------------------
+
+  const TZ = "coulomb_tz";
+  const tz = (() => { try { return Intl.DateTimeFormat().resolvedOptions().timeZone || ""; } catch { return ""; } })();
+  const hadTz = !tz || document.cookie.split("; ").includes(`${TZ}=${encodeURIComponent(tz)}`);
+  if (!hadTz) document.cookie = `${TZ}=${encodeURIComponent(tz)}; path=/; max-age=31536000; SameSite=Lax`;
+  const FMT = {full: {dateStyle: "medium", timeStyle: "short"}, hm: {timeStyle: "short"}, date: {dateStyle: "medium"}};
+
+  function localize(root) {
+    const all = root.matches && root.matches("time[data-f]") ? [root] : [];
+    for (const t of [...all, ...root.querySelectorAll("time[data-f]")]) {
+      if (t.dataset.done) continue;
+      const d = new Date(t.getAttribute("datetime"));
+      if (isNaN(d)) continue;
+      try {
+        t.textContent = d.toLocaleString(undefined, FMT[t.dataset.f] || FMT.full);
+        t.title = d.toLocaleString(undefined, FMT.full);
+      } catch { /* (an old browser: the server's text stays) */ }
+      t.dataset.done = "1";
+    }
+  }
+
+  // --- what's typed ----------------------------------------------------------------------------
+  //
+  // Kept per field (its form's action and hidden context: which post it replies to,
+  // which message it edits), in this tab only, until the form is sent.
+
+  const DRAFTS = "coulomb-drafts";
+  function drafts() { try { return JSON.parse(sessionStorage.getItem(DRAFTS) || "{}"); } catch { return {}; } }
+  function saveDrafts(d) { try { sessionStorage.setItem(DRAFTS, JSON.stringify(d)); } catch { /* (full, or off) */ } }
+
+  function draftKey(el) {
+    const f = el.form, action = f && f.getAttribute("action") || "";
+    if (!f || (f.method || "").toLowerCase() !== "post" || !el.name) return null;
+    if (!el.matches("textarea, input[type=text], input:not([type])") || el.matches("[data-emoji-search]")) return null;
+    if (/^\/app\/(login|signup|password|devices)/.test(action)) return null;
+    const ctx = [...f.querySelectorAll("input[type=hidden]")]
+      .filter(h => h.name !== "csrf" && h.name !== "back").map(h => `${h.name}=${h.value}`).join("&");
+    return `${action}?${ctx}#${el.name}`;
+  }
+
+  document.addEventListener("input", ev => {
+    const k = draftKey(ev.target);
+    if (!k) return;
+    const d = drafts(), v = ev.target.value;
+    if (v.trim() && v !== ev.target.defaultValue) d[k] = v; else delete d[k];
+    saveDrafts(d);
+  });
+
+  // Put what was typed back into the fields under `root` that are as the page made them.
+  function restore(root) {
+    const d = drafts();
+    if (!Object.keys(d).length) return;
+    const all = root.matches && root.matches("textarea, input") ? [root] : [];
+    for (const el of [...all, ...root.querySelectorAll("textarea, input")]) {
+      const k = draftKey(el);
+      if (!k || !(k in d) || el.value !== el.defaultValue) continue;
+      el.value = d[k];
+      const box = el.closest("details");
+      if (box) box.open = true;  // (a reply box: it's open again, with your words)
+    }
+  }
+
+  function forget(form) {
+    const d = drafts(), out = {};
+    for (const el of form.elements) {
+      const k = draftKey(el);
+      if (k && k in d) { out[k] = d[k]; delete d[k]; }
+    }
+    saveDrafts(d);
+    return out;
+  }
+
+  function keep(saved) {
+    if (Object.keys(saved).length) saveDrafts({...drafts(), ...saved});
+  }
 
   // --- swapping pages -----------------------------------------------------------------------
 
@@ -288,11 +370,13 @@
     const form = ev.target;
     if (ev.defaultPrevented || (form.method || "").toLowerCase() !== "post") return;
     const url = new URL(form.action, location.href);
+    if (url.pathname === "/app/logout") try { sessionStorage.removeItem(DRAFTS); } catch { /* (off) */ }
     if (!ours(url)) return;
     ev.preventDefault();
     if (busy.has(form)) return;
     busy.add(form);
     const data = new FormData(form, ev.submitter || undefined);
+    const typed = forget(form);  // (back if it doesn't go through)
     const body = form.enctype === "multipart/form-data" ? data : new URLSearchParams(data);
     const composer = form.classList.contains("chat-compose");
     const sent = composer ? (form.text && form.text.value) || "" : "";
@@ -305,6 +389,7 @@
     try {
       const {res, doc, text, fragment} = await fetchPage(url.href, {method: "POST", body},
                                                          part(composer ? "chat,aside,compose" : "chat,aside"));
+      if (!doc || $(".flash.err", doc)) keep(typed);
       if (!doc) {
         if (res.status === 403) location.reload();  // (a stale form: the page is old)
         else toast(text || "Something went wrong.", true);
@@ -321,6 +406,7 @@
       else if (at.search !== location.search) history.replaceState(null, "", at.href);
       if (moved) listen.restart();
     } catch {
+      keep(typed);
       toast("Couldn't reach the server.", true);
       if (sent) form.text.value = sent;
       const p = $(".msg.pending");
@@ -338,7 +424,17 @@
     if (ev.key !== "Enter" || ev.shiftKey || ev.isComposing || touch) return;
     if (!ta.matches || !ta.matches(".chat-compose textarea")) return;
     ev.preventDefault();
-    if (ta.value.trim()) ta.form.requestSubmit();
+    const pics = ta.form.querySelector("input[type=file]");
+    if (ta.value.trim() || (pics && pics.files.length)) ta.form.requestSubmit();
+  });
+
+  // Images chosen for a message: say how many, and ask what they show.
+  document.addEventListener("change", ev => {
+    const f = ev.target;
+    if (!f.matches || !f.matches(".chat-compose input[type=file]")) return;
+    const alt = f.form.querySelector("input.alt"), label = f.closest(".attach");
+    if (alt) alt.hidden = !f.files.length;
+    if (label) label.dataset.n = f.files.length || "";
   });
 
   // The box grows with what's typed (up to a point).
@@ -461,6 +557,12 @@
   document.addEventListener("visibilitychange", () => { if (!document.hidden && stale) refresh(); });
   setInterval(() => { if (stale) refresh(); }, 3000);
 
+  localize(document);
+  new MutationObserver(ms => {
+    for (const m of ms) for (const n of m.addedNodes) if (n.nodeType === 1) { localize(n); restore(n); }
+  }).observe(document.body, {childList: true, subtree: true});
+  restore(document);
   settle(location.hash);
   if ($("header.site nav")) listen.start();  // (signed in)
+  if (!hadTz && $("main .day, main time") && ours(new URL(location.href))) go(new URL(location.href), false);
 })();

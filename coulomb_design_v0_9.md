@@ -1526,8 +1526,10 @@ hpke: enc, ct = HPKE.SealBase(pkR, info = "coulomb-box/v1" || owner_iid || entit
 - **Limits.**
   - Inner records are at most 256 KiB.
   - A message reaches at most 16 devices per identity and 32 slots in total.
-  - Images are **sealed blobs**: the same AEAD under their own K, which is carried in the
-    inner record. Before sealing they pass through `media.clean`.
+  - Images are **sealed blobs** (implemented: `box.seal_blob`, `Repo.put_sealed_blob`): the
+    same AEAD under their own K, which is carried in the inner record (`embeds: [{"id", "key",
+    "mime", "alt"}]`). Before sealing they pass through `media.clean`; the plaintext is padded
+    to coarse steps (at most ~1/16 more) so a blob's size says little.
 - **Editing and deleting.** An edit seals a new version under a new K. A delete is an
   ordinary tombstone that erases the ciphertext.
 

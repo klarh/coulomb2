@@ -107,6 +107,41 @@ def _unpad(data: bytes) -> bytes:
     return data[4:4 + n]
 
 
+# --- sealed blobs (C.B.3): an image in a message, under its own key ------------------------------
+#
+# The ciphertext is an ordinary blob of the sender's (content-addressed, published
+# with their files, erased when the message is deleted); the key travels only in
+# the sealed message. Sizes are padded to coarse steps (at most ~1/16 more), so a
+# blob's size says little about what's in it.
+
+BLOB_AAD = b"coulomb-sealed-blob/v1"
+
+
+def _blob_padded(n: int) -> int:
+    step = max(4096, 1 << max(0, n.bit_length() - 5))
+    return -(-(n + 4) // step) * step
+
+
+def seal_blob(data: bytes) -> tuple[bytes, bytes]:
+    """(ciphertext, key): `data` padded and sealed under a fresh key."""
+    key = os.urandom(chacha.KEY)
+    body = struct.pack(">I", len(data)) + bytes(data)
+    body += bytes(_blob_padded(len(data)) - len(body))
+    return chacha.seal(key, bytes(chacha.NONCE), body, BLOB_AAD), key
+
+
+def open_blob(ct: bytes, key: bytes) -> bytes:
+    """The data a sealed blob holds; raises BoxError if it was altered or the key is wrong."""
+    try:
+        body = chacha.open(key, bytes(chacha.NONCE), ct, BLOB_AAD)
+    except CryptoError:
+        raise BoxError("this sealed blob doesn't open with that key") from None
+    (n,) = struct.unpack(">I", body[:4])
+    if n > len(body) - 4:
+        raise BoxError("bad sealed blob")
+    return body[4:4 + n]
+
+
 def _aad(iid: bytes, nonce: bytes, tag: bytes) -> bytes:
     return b"coulomb-sealed/v1" + bytes([SUITE]) + iid + nonce + tag
 

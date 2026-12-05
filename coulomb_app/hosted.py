@@ -41,6 +41,7 @@ web_chat.py (messages).
 from __future__ import annotations
 
 import base64
+import contextvars
 import functools
 import hashlib
 import json
@@ -66,9 +67,11 @@ from .web_chat import CSS as CHAT_CSS
 from .web_chat import Chat
 from .web_social import Social
 from .webpage import (  # noqa: F401 -- (_back, _same_origin: for tests)
+    TZ_COOKIE,
     Part,
     _avatar,
     _back,
+    _cookie,
     _e,
     _iid,
     _multipart,
@@ -78,6 +81,8 @@ from .webpage import (  # noqa: F401 -- (_back, _same_origin: for tests)
     _when,
     button,
     csrf,
+    reader_zone,
+    zone,
 )
 
 COOKIE = "coulomb_session"
@@ -133,7 +138,8 @@ class Account:
             return dict(self.versions)
 
     def run(self, fn, *args):
-        return self.pool.submit(fn, *args).result(timeout=300)
+        # (in the request's context: the reader's zone, for the times on the page)
+        return self.pool.submit(contextvars.copy_context().run, fn, *args).result(timeout=300)
 
     @property
     def p(self):
@@ -293,6 +299,7 @@ class Web:
         if path.startswith("/app/join/") and method in ("GET", "HEAD"):
             return self._join(path[len("/app/join/"):].strip("/"))
         sess = self._session(headers)
+        reader_zone.set(zone(_cookie(headers, TZ_COOKIE)))
         form: dict = {}
         files: list = []
         if method == "POST" and not _same_origin(headers, self.public):
@@ -567,20 +574,18 @@ class Web:
         if inv is None:
             return self._page(None, "Coulomb", "<p class=err>This invite has been used or has expired.</p>"
                               + self._welcome(signup_form=False))
-        return self._page(None, "Coulomb", self._welcome(signup={"code": code, "name": inv.get("name") or ""},
-                                                         fixed=bool(inv.get("name"))))
+        return self._page(None, "Coulomb", self._welcome(signup={"code": code, "name": inv.get("name") or ""}))
 
     def _signup(self, form: dict):
         name, password = form.get("name", "").strip().lower(), form.get("password", "")
         display, code = form.get("display", "").strip(), form.get("code", "").strip()
         raw = _unb32(code) if code else None
         pending = self.host.pending(raw) if raw else None
-        if pending and pending.get("name"):
+        if not name and pending and pending.get("name"):  # (the invite's suggestion)
             name = pending["name"]
 
         def again(msg):
-            fixed = bool(pending and pending.get("name"))
-            return self._page(None, "Coulomb", self._welcome(error=msg, signup=form, fixed=fixed))
+            return self._page(None, "Coulomb", self._welcome(error=msg, signup=form))
 
         if code and pending is None:
             return again("This invite has been used or has expired.")
@@ -796,15 +801,13 @@ class Web:
             raise ValueError("That address can't be followed from here.")
         return loc
 
-    def _welcome(self, error: str = "", signup: dict | None = None, fixed: bool = False,
-                 signup_form: bool | None = None) -> str:
+    def _welcome(self, error: str = "", signup: dict | None = None, signup_form: bool | None = None) -> str:
         """Sign in, and sign up: open, or with an invite link's code."""
         f = signup or {}
         code = f.get("code", "")
         if signup_form is None:
             signup_form = bool(code) or self.host.open_signup
-        name_in = (f"<label>Site name <input name=name value='{_e(f.get('name', ''))}' readonly></label>" if fixed
-                   else f"<label>Site name <input name=name value='{_e(f.get('name', ''))}' "
+        name_in = (f"<label>Site name <input name=name value='{_e(f.get('name', ''))}' "
                    "pattern='[a-z0-9\\-]{1,32}' autocapitalize=none placeholder='a-z, 0-9 and -' required></label>")
         signup_html = (
             "<form method=post action=/app/signup><h2>Sign up</h2>"

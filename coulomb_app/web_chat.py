@@ -17,6 +17,7 @@ the shell."""
 
 from __future__ import annotations
 
+import base64
 import sys
 import time
 import urllib.parse
@@ -24,9 +25,22 @@ from typing import TYPE_CHECKING
 
 from microblog import render
 from microblog.schema import REACTION_MAX
-from microblog.text import esc
+from microblog.text import esc, render_text
 
-from .webpage import Fragment, Part, _body, _e, _short, _text, _who, button, csrf
+from .webpage import (
+    Fragment,
+    Part,
+    _e,
+    _short,
+    _text,
+    _who,
+    at_label,
+    button,
+    csrf,
+    day_label,
+    day_of,
+    stamp,
+)
 
 if TYPE_CHECKING:
     from .hosted import Account, Session
@@ -74,6 +88,9 @@ class Chat(Part):
             kind, cid = arg.split("/", 1)
             if kind in ("person", "group", "room"):
                 return page("Message", acct.run(self._menu_page, acct, sess, kind, cid, query))
+        if parts[0] == "chat-media" and arg.count("/") >= 2:
+            conv, ref, i = arg.rsplit("/", 2)
+            return acct.run(self._image, acct, conv, ref, i)
         if parts[0] == "info" and "/" in arg:
             kind, cid = arg.split("/", 1)
             if kind in ("person", "group", "room"):
@@ -83,14 +100,16 @@ class Chat(Part):
     def actions(self, acct, sess, form, files):
         p, gid, conv, ref = acct.p, form.get("group", ""), form.get("conv", ""), form.get("ref", "")
         reply = form.get("reply") or None
+        alt = form.get("alt", "").strip()
+        imgs = [{"data": base64.b64encode(d).decode(), "alt": alt} for f, _, d in files if f == "images" and d]
         return {
-            "send": (lambda: _quietly(p.send_message(form["identity"], _text(form, "text"), reply)), None),
+            "send": (lambda: _quietly(p.send_message(form["identity"], _text(form, "text"), reply, imgs)), None),
             "messages/react": (lambda: self._react(acct, form), None),
             "messages/edit": (lambda: p.edit_message(conv, ref, _text(form, "text")), "Edited."),
             "messages/delete": (lambda: p.delete_message(conv, ref), "Deleted."),
             "chat/rooms-in-list": (lambda: p.set_rooms_in_list(form.get("mode", "all")) and None, "Saved."),
             "groups/new": (lambda: self._create(acct, form), None),
-            "groups/send": (lambda: _quietly(p.send_group(gid, _text(form, "text"), reply)), None),
+            "groups/send": (lambda: _quietly(p.send_group(gid, _text(form, "text"), reply, imgs)), None),
             "groups/add": (lambda: p.group_add(gid, form["identity"]), "Added."),
             "groups/remove": (lambda: p.group_remove(gid, form["identity"]), "Removed."),
             "groups/leave": (lambda: self._leave(acct, gid), None),
@@ -101,7 +120,7 @@ class Chat(Part):
                           "Banned." if form.get("on") == "1" else "Unbanned."),
             "rooms/mod": (lambda: p.room_mod(form["room"], form["identity"], form.get("on") == "1"), None),
             "rooms/join": (lambda: self._join(acct, form.get("code", "")), None),
-            "rooms/say": (lambda: _quietly(p.say(form["room"], _text(form, "text"), reply)), None),
+            "rooms/say": (lambda: _quietly(p.say(form["room"], _text(form, "text"), reply, imgs)), None),
             "rooms/react": (lambda: self._room_react(acct, form), None),
             "rooms/edit": (lambda: p.room_edit(form["msg"], _text(form, "text")), "Edited."),
             "rooms/delete": (lambda: p.room_delete(form["msg"]), "Deleted."),
@@ -177,7 +196,7 @@ class Chat(Part):
                         f"<span class=kind title='{'end-to-end encrypted' if c['private'] else 'anyone can read it'}'>"
                         f"{LOCK if c['private'] else GLOBE}</span><span class=chat-name>{name}{request}{badge}"
                         f"<span class=last>{_e(_short(c['last'], 70))}</span></span>"
-                        f"<span class=when>{_at(c['at']) if c['at'] else ''}</span></a>")
+                        f"<span class=when>{at_label(c['at']) if c['at'] else ''}</span></a>")
         return "".join(rows)
 
     def _list(self, acct: Account, sess: Session, f: str, want: set) -> str:
@@ -260,10 +279,10 @@ class Chat(Part):
         if len(msgs) > n:
             out.append(f"<a class=earlier href='{d['here']}?n={n + WINDOW}'>Earlier messages</a>")
         for m in msgs[-n:]:
-            dd = time.strftime("%Y-%m-%d", time.localtime((m.get("at") or 0) / 1000))
+            dd = day_of(m.get("at") or 0)
             if dd != day:
                 day, prev = dd, None
-                out.append(f"<div class=day>{_day(m.get('at') or 0)}</div>")
+                out.append(f"<div class=day>{day_label(m.get('at') or 0)}</div>")
             if "notice" in m:
                 out.append(f"<div class='msg notice'>{_e(m['notice'])}</div>")
                 prev = None
@@ -287,8 +306,18 @@ class Chat(Part):
             r = m["reply"]
             quote = (f"<div class=msg-reply>{_e(r.get('name') or '')}{': ' if r.get('name') else ''}"
                      f"{_e(_short(r.get('text') or '', 80))}</div>")
-        text = "<i>deleted</i>" if m.get("deleted") else _body(m.get("text") or "")
-        meta = (f"<div class=meta>{time.strftime('%H:%M', time.localtime((m.get('at') or 0) / 1000))}"
+        text = "<i>deleted</i>" if m.get("deleted") else render_text(m.get("text") or "")
+        if not m.get("deleted"):
+            base = f"/app/chat-media/{urllib.parse.quote(d['cid'], safe='')}/{urllib.parse.quote(str(ref or ''))}/"
+            imgs = "".join(f"<a href='{base}{i}' target=_blank><img src='{base}{i}' alt='{_e(img.get('alt') or '')}' "
+                           "loading=lazy></a>" for i, img in enumerate(m.get("images") or []) if ref is not None)
+            text += f"<div class=msg-images>{imgs}</div>" if imgs else ""
+            if m.get("link"):
+                c = m["link"]
+                inner = f"<b>{_e(c.get('name') or '')}</b> {_e(_short(c.get('text') or '', 140))}"
+                text += (f"<a class=msg-link href='/app/post/{urllib.parse.quote(c['id'])}'>{inner}</a>"
+                         if self.web.has("social") else f"<div class=msg-link>{inner}</div>")
+        meta = (f"<div class=meta>{stamp(m.get('at') or 0, 'hm')}"
                 f"{' · edited' if m.get('edited') else ''}{' · hidden by a moderator' if m.get('hidden') else ''}"
                 "</div>")
         cls = "msg" + (" mine" if mine else "") + (" hidden" if m.get("hidden") else "") + (" new" if m.get("new") else "")
@@ -456,11 +485,30 @@ class Chat(Part):
         return ("<div class=compose-wrap>"
                 + (f"<div class=compose-banner>{_e(banner)} <a href='{here}#compose' title=Cancel>✕</a></div>"
                    if banner else "")
-                + f"<form method=post action=/app/{action} class='compose chat-compose' id=compose"
+                + f"<form method=post action=/app/{action} class='compose chat-compose' id=compose "
+                "enctype=multipart/form-data"
                 f"{' data-edit' if editing is not None else ''}>{csrf(sess)}"
-                f"{hidden}<textarea name=text rows=2 required placeholder='{_e(placeholder)}'"
+                f"{hidden}<textarea name=text rows=2 placeholder='{_e(placeholder)}'"
                 f"{' autofocus' if banner else ''}>{_e(text)}</textarea>"
-                f"<button>{'Save' if editing is not None else 'Send'}</button></form></div>")
+                + ("" if editing is not None else
+                   "<label class=attach title='Add images'>🖼<input type=file name=images multiple "
+                   "accept='image/png,image/jpeg,image/gif,image/webp'></label>"
+                   "<input name=alt class=alt maxlength=1000 placeholder='Describe them' hidden>")
+                + f"<button>{'Save' if editing is not None else 'Send'}</button></form></div>")
+
+    @staticmethod
+    def _image(acct: Account, conv: str, ref: str, i: str):
+        from microblog.media import sniff
+
+        try:
+            got = acct.p.message_image(conv, ref, int(i))
+        except ValueError:
+            got = None
+        raw = base64.b64decode(got["data"]) if got else None
+        if raw is None or sniff(raw) is None:
+            return 404, {"Content-Type": "text/plain"}, b"not here"
+        return 200, {"Content-Type": sniff(raw), "Cache-Control": "private, max-age=31536000, immutable",
+                     "X-Content-Type-Options": "nosniff"}, raw
 
     def _conversation(self, acct: Account, sess: Session, who: str, query: dict) -> str:
         self._receive(acct, 3)
@@ -713,23 +761,13 @@ def _quietly(_out) -> None:
     """(What sending returns isn't for the page: a returned string is shown.)"""
 
 
-def _at(ms: int) -> str:
-    """When, in the list: the time today, else the day."""
-    t = time.localtime(ms / 1000)
-    return time.strftime("%H:%M" if t[:3] == time.localtime()[:3] else "%Y-%m-%d", t)
-
-
-def _day(ms: int) -> str:
-    t = time.localtime(ms / 1000)
-    today = time.localtime()
-    if t[:3] == today[:3]:
-        return "Today"
-    if t[:3] == time.localtime(time.time() - 86400)[:3]:
-        return "Yesterday"
-    return time.strftime("%Y-%m-%d", t)
-
-
-CSS = (".msg-reply{border-left:2px solid var(--accent);padding-left:.4rem;margin-bottom:.2rem;font-size:.85rem;"
+CSS = (".msg-images{display:flex;flex-wrap:wrap;gap:.25rem;margin-top:.25rem}.msg-images img{max-width:min(16rem,100%);"
+       "max-height:16rem;border-radius:.4rem;display:block}.msg-link{display:block;margin-top:.3rem;padding:.3rem .5rem;"
+       "border:1px solid var(--line);border-radius:.4rem;color:inherit;text-decoration:none;font-size:.9rem}"
+       ".chat-compose .attach{cursor:pointer;align-self:center;padding:0 .3rem;font-size:1.2rem}"
+       ".chat-compose .attach input{display:none}.chat-compose .attach[data-n]:not([data-n=''])::after{content:attr(data-n);"
+       "font-size:.75rem;vertical-align:super}.chat-compose .alt{flex-basis:100%}"
+       ".msg-reply{border-left:2px solid var(--accent);padding-left:.4rem;margin-bottom:.2rem;font-size:.85rem;"
        "color:var(--muted)}.msg .chips{display:flex;flex-wrap:wrap;gap:.25rem;margin-top:.25rem}"
        ".msg-menu{margin-top:.4rem;border-top:1px solid var(--line);padding-top:.3rem}"
        ".msg-menu form{margin:.3rem 0}.msg-menu .picks{display:flex;flex-wrap:wrap;gap:.15rem}"

@@ -4,12 +4,14 @@ web_chat.py for the parts)."""
 
 from __future__ import annotations
 
+import contextvars
+import functools
 import html
 import re
 import time
 import urllib.parse
+from datetime import UTC, datetime, timedelta, tzinfo
 
-from microblog import render
 from microblog.text import identicon
 
 
@@ -153,8 +155,69 @@ def _short(text: str, n: int = 60) -> str:
     return text if len(text) <= n else text[:n - 1] + "…"
 
 
+# --- times, in the reader's zone ----------------------------------------------------------------
+#
+# The page's script names the browser's zone in a cookie (TZ_COOKIE); the server
+# groups by day and says "Today" in that zone, and every <time> carries the
+# moment (datetime=, UTC) for the script to write in the reader's own format.
+
+TZ_COOKIE = "coulomb_tz"
+_TZ_NAME = re.compile(r"^[A-Za-z0-9_+\-]{1,32}(/[A-Za-z0-9_+\-]{1,32}){0,3}$")
+reader_zone: contextvars.ContextVar[tzinfo] = contextvars.ContextVar("reader_zone", default=UTC)
+
+
+@functools.lru_cache(maxsize=128)
+def zone(name: str | None) -> tzinfo:
+    """The zone of that name (a browser's: "Europe/Paris"), or UTC."""
+    if not name or not _TZ_NAME.match(name):
+        return UTC
+    try:
+        from zoneinfo import ZoneInfo
+
+        return ZoneInfo(name)
+    except Exception:  # noqa: BLE001 -- unknown, or no zone data here
+        return UTC
+
+
+def _cookie(headers: dict, name: str) -> str | None:
+    for part in headers.get("cookie", "").split(";"):
+        k, _, v = part.strip().partition("=")
+        if k == name:
+            return urllib.parse.unquote(v)
+    return None
+
+
+def _local(ms: int) -> datetime:
+    return datetime.fromtimestamp((ms or 0) / 1000, UTC).astimezone(reader_zone.get())
+
+
+FORMATS = {"full": "%Y-%m-%d %H:%M", "hm": "%H:%M", "date": "%Y-%m-%d"}
+
+
+def stamp(ms: int, f: str = "full") -> str:
+    """A <time>: in the reader's zone, and rewritten in their format by the script."""
+    d = _local(ms)
+    return (f'<time datetime="{datetime.fromtimestamp((ms or 0) / 1000, UTC).isoformat()}" data-f={f}>'
+            f"{d.strftime(FORMATS[f])}</time>")
+
+
+def day_of(ms: int) -> str:
+    return _local(ms).strftime("%Y-%m-%d")
+
+
+def day_label(ms: int) -> str:
+    """Today, Yesterday, or the day."""
+    d, now = _local(ms).date(), datetime.now(reader_zone.get()).date()
+    return "Today" if d == now else "Yesterday" if d == now - timedelta(days=1) else stamp(ms, "date")
+
+
+def at_label(ms: int) -> str:
+    """The time today, else the day."""
+    return stamp(ms, "hm" if _local(ms).date() == datetime.now(reader_zone.get()).date() else "date")
+
+
 def _when(ms) -> str:
-    return render.when(ms or 0)
+    return stamp(ms or 0)
 
 
 def _ago(t: float) -> str:

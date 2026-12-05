@@ -168,6 +168,33 @@ def test_app_flow(tmp_path, monkeypatch):
     app.msg_in.value = "hi all"
     run(app.on_send_message(None))
     app.run, app.call = fake_run, real_call
+    # images: a message's are fetched and shown; the box sends them
+    import base64
+
+    from tests.test_media import png
+    canned["message_image"] = {"data": base64.b64encode(png()).decode(), "mime": "image/png"}
+    canned["group"]["messages"].append({"id": "07", "ref": "ff" * 32, "at": 8, "mine": False, "text": "",
+                                        "from": "c1ibob", "name": "Bob", "edited": None, "deleted": False,
+                                        "reactions": {}, "reply": None, "link": None,
+                                        "images": [{"mime": "image/png", "alt": "a dot"}]})
+    run(app._chat_loaded())
+    settle(run)
+    assert any(isinstance(w, toga.ImageView) for w in widgets(app.msg_list))
+    sent = {}
+
+    async def capture(label, method, *args):
+        if method == "send_group":
+            sent["args"] = args
+            return None
+        return await fake_run(label, method, *args)
+
+    app.run = capture
+    app._set_compose()  # (not editing any more)
+    app.attach_to = (app.msg_ctx["images"], app.msg_ctx["attach"])
+    app._add_images([("p.png", png())])
+    run(app.on_send_message(None))
+    assert sent["args"][-1][0]["data"] and app.msg_ctx["images"] == []
+    app.run = fake_run
     # with a push service, the waker's long poll returns at a wake-up, and polling slows down
     from coulomb.crypto import SigningKey
     from coulomb.services import LocalNet, Push, call
@@ -394,6 +421,17 @@ def test_social_views(tmp_path, monkeypatch):
     press(run, app.page_box, "❤️")
     press(run, app.page_box, "Reply")  # the post's page, with a reply box
     assert app.route == ["post", first["id"]]
+    app.compose.value = "half a thought"  # (what's being written survives what comes in meanwhile)
+    real_call = app.call
+
+    async def one_new(method, *args):
+        return 1 if method == "sync" else await real_call(method, *args)
+
+    app.call = one_new
+    assert run(app.background_sync()) and app.compose.value == "half a thought" and app.page_stale
+    app.call = real_call
+    run(app.refresh_page())  # (and a redraw keeps it)
+    assert app.compose.value == "half a thought"
     app.compose.value = "a reply"
     run(app.on_post(toga.Button("x")))
     assert [r["text"] for r in app.page["replies"]] == ["a reply"] and "Replies (1)" in texts(app.page_box)

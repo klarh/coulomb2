@@ -16,7 +16,19 @@ from microblog.schema import REACTION_MAX
 from microblog.text import esc
 
 from .directory import Directory
-from .webpage import Part, _ago, _avatar, _back, _e, _iid, _n, _text, button, csrf
+from .webpage import (
+    Part,
+    _ago,
+    _avatar,
+    _back,
+    _e,
+    _iid,
+    _n,
+    _text,
+    button,
+    csrf,
+    stamp,
+)
 
 RECENT = 12  # reactions used lately, first in the picker
 PAGE = 50  # posts on a page of someone's
@@ -231,7 +243,7 @@ class Social(Part):
                 card = self._card(x["card"], sess, here, nested=nested, acct=acct)
                 if nested:
                     card = f"<div class=quote>{card}</div>"
-            out.append(f"<section class=note><p>{who} {what} <span class=muted>{_ago(x['created'] / 1000)}</span></p>"
+            out.append(f"<section class=note><p>{who} {what} <span class=muted>{stamp(x['created'])}</span></p>"
                        f"{card}</section>")
         pager = (f"<nav class=pager><span></span><span><a href='/app/notifications?before={v['older'][1]}'>"
                  "older →</a></span></nav>" if v["older"] else "")
@@ -485,6 +497,9 @@ class Links(render.Links):
             self._can_cache = {"report": bool(app and app.labelers()),
                                "label": bool(app and app.settings()["labeling"])}
         return self._can_cache
+
+    def when(self, ms):
+        return stamp(ms) if ms is not None else ""
 
     def post(self, cid):
         return "/app/post/" + urllib.parse.quote(cid)

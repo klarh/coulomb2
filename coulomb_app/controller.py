@@ -58,10 +58,10 @@ PROFILE_METHODS = {"whoami", "check_grant", "grant", "install_admin", "add_devic
                    "set_push", "push_info",
                    "rooms", "room", "create_room", "join_room", "leave_room", "say", "room_react", "room_edit",
                    "room_delete", "listed_rooms", "room_hide", "room_ban", "room_mod",
-                   "chats", "set_rooms_in_list", "mark_room_read", "receive", "unread", "unseen"}
+                   "chats", "set_rooms_in_list", "mark_room_read", "receive", "unread", "unseen", "message_image"}
 READ_ONLY = {"overview", "security", "whoami", "timeline", "status", "destinations", "following", "locations",
              "view", "blob", "about", "devices", "preferences", "conversations", "conversation", "drafts", "services", "delivery",
-             "box_backup", "groups", "group", "rooms", "room", "listed_rooms", "chats", "unread", "unseen"}
+             "box_backup", "groups", "group", "rooms", "room", "listed_rooms", "chats", "unread", "unseen", "message_image"}
 
 
 class Locked(RuntimeError):
@@ -164,7 +164,7 @@ class Client:
         """A new identity on a content host, from an invite link
         (`coulomb-serve invite` printed it): its site, and the server's inbox,
         prekeys, sequencer and push service, set up in one go. `site`: the
-        name, if the invite doesn't fix one. Returns {"id", "recovery",
+        name (empty: the one the invite suggests). Returns {"id", "recovery",
         "location"}."""
         from coulomb.host import parse_invite, resolve_invite
 
@@ -175,7 +175,7 @@ class Client:
                       passphrase: str | None = None) -> dict:
         """The same, from what `coulomb.host.resolve_invite` gives (or the
         server, in-process: `coulomb.serve.hosted_invite`)."""
-        site = (inv["name"] or site).strip().lower()
+        site = (site or inv["name"] or "").strip().lower()
         if not site:
             raise ValueError("choose a name for your site (letters, digits and -)")
         name = name.strip() or "anonymous"

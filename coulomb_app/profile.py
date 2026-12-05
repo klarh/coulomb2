@@ -1155,8 +1155,8 @@ class Profile:
         """An end-to-end encrypted group (MLS, C.B.9) with you and people you follow."""
         return {"id": self.chat.create_group(name, [parse_identity(i.strip()) for i in identities])}
 
-    def send_group(self, gid: str, text: str, reply: str | None = None):
-        self.chat.send_group(gid, text, bytes.fromhex(reply) if reply else None)
+    def send_group(self, gid: str, text: str, reply: str | None = None, images: list[dict] = ()):
+        self.chat.send_group(gid, text, bytes.fromhex(reply) if reply else None, _images(images))
 
     def group_add(self, gid: str, identity: str):
         self.chat.group_add(gid, parse_identity(identity.strip()))
@@ -1241,7 +1241,8 @@ class Profile:
                         "text": "a message not here" if rep is None else rep["text"]},
                     "reactions": {k: {"n": len(v), "mine": me in v, "names": [name(i) or "someone" for i in v]}
                                   for k, v in m["reactions"].items()},
-                    "hidden": m["hidden"], "new": m["new"], "to_me": m["to_me"]}
+                    "hidden": m["hidden"], "new": m["new"], "to_me": m["to_me"],
+                    "images": [{**i, "id": object_text(i["id"])} for i in m.get("images", [])], "link": m.get("link")}
 
         def who(iids):
             return sorted(({"identity": identity_text(i), "name": name(i) or ""} for i in iids),
@@ -1285,9 +1286,23 @@ class Profile:
     def leave_room(self, rid: str):
         self.chat.rooms.leave(parse_object(rid.strip()))
 
-    def say(self, rid: str, text: str, reply: str | None = None) -> str:
+    def say(self, rid: str, text: str, reply: str | None = None, images: list[dict] = ()) -> str:
         return object_text(self.chat.rooms.say(parse_object(rid.strip()), text,
-                                               parse_object(reply.strip()) if reply else None))
+                                               parse_object(reply.strip()) if reply else None, _images(images)))
+
+    def message_image(self, conv: str, ref: str, i: int) -> dict | None:
+        """{"data": base64, "mime"} of a message's `i`th image (a conversation
+        or group: sealed, opened here; a room: `ref` is the message's id)."""
+        conv = conv.strip()
+        if conv.startswith("c1o"):  # a room
+            m = next((m for m in self.room(conv)["messages"] if m["id"] == ref), None)
+            img = m["images"][i] if m and 0 <= i < len(m["images"]) else None
+            got = img and self.chat.rooms.image(parse_object(conv), parse_object(ref), parse_object(img["id"]))
+        else:
+            got = self.chat.image(self._conv(conv), bytes.fromhex(ref), int(i))
+        if not got:
+            return None
+        return {"data": base64.b64encode(got[0]).decode(), "mime": got[1]}
 
     def room_react(self, rid: str, msg: str, key: str, on: bool = True):
         self.chat.rooms.react(parse_object(rid.strip()), parse_object(msg.strip()), key, bool(on))
@@ -1303,10 +1318,12 @@ class Profile:
         auth = self.repo.dm.authority(iid)
         return {"mode": self.repo.dm.delivery(iid), "inbox": bool(auth and auth.service("inbox"))}
 
-    def send_message(self, identity: str, text: str, reply: str | None = None):
+    def send_message(self, identity: str, text: str, reply: str | None = None, images: list[dict] = ()):
         """End-to-end encrypted to every device of theirs and yours (C.B.7).
-        `reply`: the ref of the message this answers."""
-        self.chat.send_message(parse_identity(identity.strip()), text, bytes.fromhex(reply) if reply else None)
+        `reply`: the ref of the message this answers; `images`: [{"data":
+        base64, "alt"}], sealed (C.B.3)."""
+        self.chat.send_message(parse_identity(identity.strip()), text, bytes.fromhex(reply) if reply else None,
+                               _images(images))
 
     def labelers(self) -> list[dict]:
         """[{"identity", "name", "location", "actions"}]: whose labels I apply."""
@@ -1389,6 +1406,11 @@ class Profile:
             out.append(Post(object_text(e.id), app.name(e.owner), e.created or 0,
                             str(rec.get("text", "↻ repost")), e.owner == app.me))
         return out
+
+
+def _images(images) -> list[tuple[bytes, str]]:
+    """[(bytes, alt)] from the UI's [{"data": base64, "alt"}]."""
+    return [(_unb64(i.get("data")), i.get("alt") or "") for i in images or ()]
 
 
 def _unb64(data) -> bytes:

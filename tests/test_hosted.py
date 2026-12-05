@@ -9,6 +9,7 @@ import html
 import json
 import re
 import urllib.parse
+from datetime import UTC
 
 import pytest
 
@@ -321,10 +322,10 @@ def test_invite_needed_without_open_signup(tmp_path):
     link = invite_for(srv.roles, BASE, "erin")
     path = "/" + link[len(BASE):].split("#")[0]
     _, page = b.get(path)
-    assert "value='erin' readonly" in page and "name=code" in page
+    assert "value='erin' pattern" in page and "readonly" not in page and "name=code" in page  # (suggested)
     code = re.search(r"name=code value='([^']+)'", page).group(1)
-    _, page = b.post("/app/signup", code=code, name="mallory", password="12345678")  # (the invite's name wins)
-    assert BASE + "s/erin/" in page
+    _, page = b.post("/app/signup", code=code, name="erin-b", password="12345678")  # (another name of theirs)
+    assert BASE + "s/erin-b/" in page
     b2 = Browser(srv)
     assert "used or has expired" in b2.get(path)[1]
     assert "used or has expired" in b2.post("/app/signup", code=code, name="x", password="12345678")[1]
@@ -682,7 +683,7 @@ def test_groups(tmp_path, sequencer):
         assert "3 in the group" in page and "Message the group" in page
         _, page = alice.get("/app/groups/" + gid)
         assert "sure" in page and "3 in the group" in page
-        assert "🎉 1" in page and "<div class=msg-reply>You: first chapter?</div>sure" in page
+        assert "🎉 1" in page and "<div class=msg-reply>You: first chapter?</div><p>sure" in page
         _, page = carol.post("/app/groups/leave", group=gid, back="/app/messages")
         assert "You left the group." in page and "Book club" not in page
         for _ in range(2):
@@ -706,7 +707,7 @@ def test_message_reply_react_edit_delete(server):
     alice.post("/app/messages/react", conv=b_id, ref=ref, key="👍", on="1", back="/app/messages/" + b_id)
     server.web.accounts["bob"].pool.submit(lambda: None).result()
     _, page = bob.get("/app/messages/" + a_id)
-    assert "<div class=msg-reply>You: lunch?</div>yes, noon" in page
+    assert "<div class=msg-reply>You: lunch?</div><p>yes, noon" in page
     assert "👍 1" in page
     mine = re.search(r"<div class='msg mine[^']*' id=m-\S+ data-ref='([^']+)'", page, re.DOTALL).group(1)
     bob.post("/app/messages/edit", conv=a_id, ref=mine, text="lunch at noon?", back="/app/messages/" + a_id)
@@ -738,7 +739,7 @@ def test_public_rooms(server):
     bob.post("/app/rooms/react", room=rid, msg=ref, key="👋", on="1", back="/app/rooms/" + rid)
     server.web.accounts["alice"].pool.submit(lambda: None).result()  # (the nudge bob's message gave alice)
     _, page = alice.get("/app/rooms/" + rid)
-    assert "<div class=msg-reply>You: welcome, everyone</div>hi alice" in page and "👋 1" in page
+    assert "<div class=msg-reply>You: welcome, everyone</div><p>hi alice" in page and "👋 1" in page
     _, page = alice.get("/app/messages")
     assert "<span class=chat-name>Lobby" in page and "🌐" in page
     bob_msg = re.findall(r"data-ref='([^']+)'", bob.get("/app/rooms/" + rid)[1])
@@ -976,3 +977,44 @@ def _small_pages(view):
     def small(self, route, n=50, **kw):
         return view(self, route, 1, **kw)
     return small
+
+
+def test_images_markdown_and_times_in_chats(server):
+    alice, bob = Browser(server), Browser(server)
+    alice.post("/app/signup", name="alice", password="correct horse")
+    bob.post("/app/signup", name="bob", password="battery staple")
+    a_id, b_id = follow_by_name(bob, "alice"), follow_by_name(alice, "bob")
+    server.web.sync_all(wait=True)
+    alice.post("/app/post", text="worth a look")
+    pid = first_id(alice.get("/app/")[1])
+    server.web.sync_all(wait=True)
+
+    # an image (sealed), **markdown**, and a post named in the message
+    bob.go("POST", "/app/send", {"identity": a_id, "text": f"**see** this {pid}", "alt": "a dot",
+                                  "back": "/app/messages/" + a_id}, files=[("x.png", PNG)])
+    server.web.accounts["alice"].pool.submit(lambda: None).result()
+    _, page = alice.get("/app/messages/" + b_id)
+    assert "<p><strong>see</strong> this" in page and "class=msg-link" in page and "worth a look" in page
+    src = re.search(r"<img src='(/app/chat-media/[^']+)' alt='a dot'", page).group(1)
+    status, data = alice.get(src)
+    assert status == 200 and data.startswith(b"\x89PNG")
+    assert src.endswith("/0") and alice.get(src[:-1] + "7")[0] == 404  # (no such image)
+    mine = re.search(r"<img src='(/app/chat-media/[^']+)'", bob.get("/app/messages/" + a_id)[1]).group(1)
+    assert bob.get(mine)[1] == data  # (the sender's own, from its device)
+
+    # in a room: public, from the author's site
+    _, page = alice.post("/app/rooms/new", name="Pics", back="/app/rooms/new")
+    rid = re.search(r"name=room value='([^']+)'", page).group(1)
+    alice.go("POST", "/app/rooms/say", {"room": rid, "text": "", "back": "/app/rooms/" + rid}, files=[("y.png", PNG)])
+    _, page = alice.get("/app/rooms/" + rid)
+    src = re.search(r"<img src='(/app/chat-media/[^']+)'", page).group(1)
+    assert alice.get(src)[1].startswith(b"\x89PNG")
+
+    # times in the reader's zone (the page's script names it in a cookie)
+    alice.cookie += "; coulomb_tz=Asia%2FKolkata"  # (+05:30: never the same minutes as UTC)
+    _, page = alice.get("/app/messages/" + b_id)
+    t = re.search(r'<time datetime="([^"]+)" data-f=hm>([^<]+)</time>', page)
+    from datetime import datetime, timedelta
+
+    utc = datetime.fromisoformat(t.group(1))
+    assert t.group(2) == (utc + timedelta(hours=5, minutes=30)).astimezone(UTC).strftime("%H:%M")

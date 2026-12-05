@@ -22,15 +22,22 @@ sequencer among my services, as MLS groups.
 
 from __future__ import annotations
 
+import re
 from typing import Protocol
 
+from coulomb.box import BoxError, open_blob
 from coulomb.dm import GROUP, MLS_MEMBERS, MLS_WELCOME, RESET, DMError
+from coulomb.ids import owner_of, parse_object
 from coulomb.repo import Repo
-from coulomb.sync import Selection
+from coulomb.sync import Selection, fetch_object_any
 
-# a message's inner record: {"text", ?"reply": ref} (design C.V). (Its name is
-# from when messages were part of microblog: it's on the wire, so it stays.)
+# a message's inner record: {"text", ?"reply": ref, ?"embeds": [{"id", "key",
+# "mime", "alt"}]} (design C.V; embeds are sealed blobs, C.B.3: the ciphertext
+# is the sender's blob, the key is only here). (Its name is from when messages
+# were part of microblog: it's on the wire, so it stays.)
 MESSAGE = "microblog.message@1"
+POST_REF = re.compile(r"c1o[a-z2-7]{20,}\.[a-z2-7]{20,}")  # a post named in a message: shown with it
+BLOB_SLACK = 1 << 20  # (a sealed image is a little larger than the image: padding and the tag)
 SETTINGS = "chat.settings@1"  # {"message_backup"} in the box
 OLD_SETTINGS = "microblog.settings@1"  # (where message_backup was kept before)
 
@@ -167,20 +174,40 @@ class Chat:
                 tuple(self.rooms._log(rid)["seq"] for rid in sorted(self.rooms.joined())))
 
     @staticmethod
-    def _message(text: str, reply: bytes | None = None) -> dict:
+    def _message(text: str, reply: bytes | None = None, embeds: list | None = None) -> dict:
         text = text.strip()
-        if not text:
+        if not text and not embeds:
             raise ValueError("empty message")
-        return {"type": MESSAGE, "text": text[:4000]} | ({"reply": reply} if reply else {})
+        return {"type": MESSAGE, "text": text[:4000]} | ({"reply": reply} if reply else {}) | \
+            ({"embeds": embeds} if embeds else {})
 
-    def send_message(self, iid: bytes, text: str, reply: bytes | None = None) -> bytes:
-        """Message someone (`reply`: the ref of a message in the conversation)."""
-        msg = self._message(text, reply)
+    @staticmethod
+    def cleaned(images) -> list[tuple[bytes, str, str]]:
+        """[(data, mime, alt)]: images checked and stripped of their metadata,
+        as for posts (`microblog.media`)."""
+        from microblog import media
+
+        images = list(images or ())
+        if len(images) > media.IMAGES_PER_POST:
+            raise ValueError(f"at most {media.IMAGES_PER_POST} images per message")
+        return [(*media.clean(data), media.check_alt(alt)) for data, alt in images]
+
+    def _sealed(self, images) -> list[dict]:
+        out = []
+        for data, mime, alt in self.cleaned(images):
+            oid, key = self.repo.put_sealed_blob(data)
+            out.append({"id": oid, "key": key, "mime": mime, "alt": alt})
+        return out
+
+    def send_message(self, iid: bytes, text: str, reply: bytes | None = None, images=()) -> bytes:
+        """Message someone (`reply`: the ref of a message in the conversation;
+        `images`: [(bytes, alt)], sealed: only the conversation can see them)."""
+        self._message(text, reply, [{}] if images else None)  # (checked before anything is stored)
         if iid not in self.people.following():
             raise ValueError("follow them first: that's how messages from them reach you")
         if reply:
             self.repo.dm._target(iid, reply)
-        return self.repo.dm.send(iid, msg)
+        return self.repo.dm.send(iid, self._message(text, reply, self._sealed(images)))
 
     def react_message(self, conv, ref: bytes, key: str, on: bool = True) -> bytes:
         """React to a message (conv: a peer's identity or a group id)."""
@@ -199,10 +226,58 @@ class Chat:
             raise ValueError(str(e)) from None
 
     def delete_message(self, conv, ref: bytes) -> bytes:
+        x = self._find(conv, ref)
         try:
-            return self.repo.dm.retract(conv, ref)
+            out = self.repo.dm.retract(conv, ref)
         except DMError as e:
             raise ValueError(str(e)) from None
+        for emb in (x or {}).get("inner", {}).get("embeds") or []:  # (its images go from my site too)
+            if isinstance(emb, dict) and isinstance(emb.get("id"), bytes):
+                self.repo.erase_blob(emb["id"])
+        return out
+
+    def _find(self, conv, ref: bytes) -> dict | None:
+        return next((x for x in self.repo.dm.messages(conv) if x.get("ref") == ref), None)
+
+    def image(self, conv, ref: bytes, i: int) -> tuple[bytes, str] | None:
+        """(data, mime) of a message's `i`th image: its sealed blob from the
+        sender's site (kept here, still sealed), opened with the message's key."""
+        from microblog.media import IMAGE_MAX
+
+        x = self._find(conv, ref)
+        embeds = (x or {}).get("inner", {}).get("embeds") or []
+        if x is None or x.get("deleted") or not 0 <= i < len(embeds):
+            return None
+        emb = embeds[i]
+        oid, key = emb.get("id"), emb.get("key")
+        if not (isinstance(oid, bytes) and isinstance(key, bytes)) or owner_of(oid) != x["from"]:
+            return None
+        ct = self.repo.store.get_object(oid)
+        if ct is None and self.fetcher is not None:
+            auth = self.repo.dm.authority(x["from"])
+            ct = fetch_object_any(self.fetcher, list(auth.locations) if auth else [], oid, "blob",
+                                  IMAGE_MAX + BLOB_SLACK)
+            if ct is not None:
+                self.repo.store.put_object(oid, "blob", ct)
+        if ct is None:
+            return None
+        try:
+            return open_blob(ct, key), str(emb.get("mime") or "")
+        except BoxError:
+            return None
+
+    def link_card(self, text: str) -> dict | None:
+        """The first post a message names (its id, as in a post's link), as a
+        small card, when this device holds it."""
+        card = getattr(self.people, "card", None)
+        m = POST_REF.search(text or "") if card else None
+        if m is None:
+            return None
+        try:
+            c = card(parse_object(m.group(0)), True)
+        except Exception:  # noqa: BLE001 -- not a post id after all
+            return None
+        return c if c.get("state") == "ok" and c.get("kind") == "post" else None
 
     def mark_read(self, conv):
         self.repo.dm.mark_read(conv)
@@ -212,9 +287,12 @@ class Chat:
         def preview(y):
             return "message deleted" if y.get("deleted") else str(y["inner"].get("text", ""))[:200]
 
+        embeds = [] if x.get("deleted") else [e for e in x["inner"].get("embeds") or [] if isinstance(e, dict)]
+        text = preview(x) if x.get("deleted") else str(x["inner"].get("text", ""))
         out = {"id": x["id"], "ref": x.get("ref"), "mine": x["from"] == self.me, "at": x["at"], "from": x["from"],
-               "text": preview(x) if x.get("deleted") else str(x["inner"].get("text", "")),
-               "edited": x.get("edited"), "deleted": bool(x.get("deleted")),
+               "text": text, "edited": x.get("edited"), "deleted": bool(x.get("deleted")),
+               "images": [{"mime": str(e.get("mime") or ""), "alt": str(e.get("alt") or "")} for e in embeds],
+               "link": None if x.get("deleted") else self.link_card(text),
                "reactions": {k: {"n": len(v), "mine": self.me in v, "names": [self.people.name(i) or "someone" for i in v]}
                              for k, v in x["reactions"].items()},
                "reply": None}
@@ -228,7 +306,11 @@ class Chat:
 
     def _last(self, items: list[dict]) -> str:
         msgs = [x for x in items if x["inner"]["type"] == MESSAGE]
-        return ("message deleted" if msgs[-1].get("deleted") else msgs[-1]["inner"].get("text", "")) if msgs else ""
+        if not msgs:
+            return ""
+        if msgs[-1].get("deleted"):
+            return "message deleted"
+        return msgs[-1]["inner"].get("text", "") or ("an image" if msgs[-1]["inner"].get("embeds") else "")
 
     def conversations(self) -> list[dict]:
         """[{"peer", "name", "at", "last", "unread"}], newest first (1:1 conversations)."""
@@ -303,12 +385,12 @@ class Chat:
         except DMError as e:
             raise ValueError(str(e)) from None
 
-    def send_group(self, gid: str, text: str, reply: bytes | None = None) -> bytes:
-        msg = self._message(text, reply)
+    def send_group(self, gid: str, text: str, reply: bytes | None = None, images=()) -> bytes:
+        self._message(text, reply, [{}] if images else None)
         self.group(gid)
         if reply:
             self.repo.dm._target(gid, reply)
-        return self.repo.dm.send_to(gid, msg)
+        return self.repo.dm.send_to(gid, self._message(text, reply, self._sealed(images)))
 
     def group_add(self, gid: str, iid: bytes):
         self.group(gid)

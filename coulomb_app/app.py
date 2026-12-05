@@ -183,6 +183,8 @@ class CoulombApp(toga.App):
         self.msg_view = None  # which chat screen is open: "list", "chat", "info", "new"
         self._live_task = None
         self.unread = 0  # chats with something new for me (the count on Chat)
+        self.editing: set[str] = set()  # posts with their Edit box open (a background refresh waits)
+        self.page_stale = False  # something new arrived while you were writing: shown after
         self.nav_chat = None  # (its button)
         self.menu_open = None  # a message's actions, while they're open (live updates wait)
         self.live_stale = False  # something arrived while they were
@@ -411,9 +413,17 @@ class CoulombApp(toga.App):
                 await self._chat_loaded()
             elif self.msg_view == "list":
                 await self._chats_loaded()
-        elif n and screen in ("home", "site") and not (getattr(self, "compose", None) and self.compose.value):
-            await self.refresh_page()
+        elif (n or self.page_stale) and screen in ("home", "site", "page"):
+            if self._typing():
+                self.page_stale = True
+            else:
+                await self.refresh_page()
         return True
+
+    def _typing(self) -> bool:
+        """Something's being written on the page (a post, a reply, an edit)."""
+        compose = getattr(self, "compose", None)
+        return bool(self.editing) or bool(compose is not None and compose.value.strip())
 
     async def _flusher(self):
         delay = None
@@ -504,11 +514,11 @@ class CoulombApp(toga.App):
         self.ident_in = toga.TextInput(placeholder="c1i…")
         self.loc_in = toga.TextInput(placeholder="https://you.github.io/site/")
         self.dest_mode = theme.selection(["GitHub Pages", INVITE, FOLDER, LATER], self._dest_mode_changed)
-        self.invite_in = toga.TextInput(placeholder="https://…/app/join/…")
+        self.invite_in = toga.TextInput(placeholder="https://…/app/join/…", on_change=self._invite_changed)
         self.site_in = toga.TextInput(placeholder="alice")
         self.invite_box = col(
             field("Invite link", self.invite_in),
-            field("Site name", self.site_in, "Only if the invite doesn't name one."))
+            field("Site name", self.site_in, "Empty: the one the invite suggests."))
         self.repo_in = toga.TextInput(placeholder="you/site")
         self.branch_in = toga.TextInput(value="gh-pages")
         self.token_in = toga.PasswordInput(placeholder="github_pat_…")
@@ -645,6 +655,16 @@ class CoulombApp(toga.App):
         d = {"kind": "github", "repo": self.repo_in.value, "branch": self.branch_in.value,
              "token": self.token_in.value, "api": self.api_in.value}
         return [{k: v.strip() if isinstance(v, str) else v for k, v in d.items()}]
+
+    def _invite_changed(self, widget):
+        """The name the invite suggests, shown in the (empty) site name."""
+        from coulomb.host import parse_invite
+
+        try:
+            name = parse_invite(widget.value.strip())["name"]
+        except Exception:  # noqa: BLE001 -- not a whole link yet
+            name = None
+        self.site_in.placeholder = name or "alice"
 
     async def on_setup(self, widget):
         loc = self.loc_in.value.strip()
@@ -856,10 +876,14 @@ class CoulombApp(toga.App):
 
     async def refresh_page(self):
         route = self.route
+        same = bool(getattr(self, "page", None)) and self.page.get("route") == route
         v = await self.run("Loading", "view", self.pid, route)
         if v is FAILED or route is not self.route:
             return
-        self.page = v
+        compose = getattr(self, "compose", None)
+        carry = compose.value if same and route[0] == "post" and compose is not None else ""
+        self.page, self.page_stale = v, False
+        self.editing.clear()
         box = self.page_box
         box.clear()
         kind = route[0]
@@ -873,6 +897,7 @@ class CoulombApp(toga.App):
             box.add(self.card_widget(v["focus"], focus=True))
             if v["focus"].get("state") == "ok":
                 box.add(self.composer(reply_to=v["focus"]))
+                self.compose.value = carry  # (what you were writing stays through a redraw)
             if v["tree"]:
                 box.add(h2(f"Replies ({render.tree_size(v['tree'])})"))
             self.add_tree(box, v["tree"], 0)
@@ -1006,8 +1031,8 @@ class CoulombApp(toga.App):
             button(f"Reply {n.get('reply') or ''}".strip(), lambda w: self.open_route(["post", c["id"]]), "quiet"),
             button(("Reposted " if c.get("reposted") else "Repost ") + str(n.get("repost") or ""),
                    self._toggle("repost", c["id"], not c.get("reposted")), "quiet"),
-            button("React", lambda w: self._pick_reaction(acts, lambda k: self._post_react(c["id"], k, True),
-                                                          self.refresh_page), "quiet"),
+            button("React", lambda w: self.editing.add(c["id"]) or self._pick_reaction(
+                acts, lambda k: self._post_react(c["id"], k, True), self.refresh_page), "quiet"),
             button("Quote", lambda w: self.quote_post(c), "quiet"),
             button("Bookmarked" if c.get("bookmarked") else "Bookmark",
                    self._toggle("bookmark", c["id"], not c.get("bookmarked"), publish=False), "quiet"),
@@ -1030,6 +1055,7 @@ class CoulombApp(toga.App):
 
     async def _label_post(self, box, c: dict):
         """Swap the card's actions for my labels on it: withdraw one, add one."""
+        self.editing.add(c["id"])
         mine = await self.run("Loading", "my_labels", self.pid, c["id"])
         value = toga.TextInput(placeholder="Label (spam, !warn, …)", style=Pack(flex=1))
 
@@ -1046,6 +1072,7 @@ class CoulombApp(toga.App):
 
     def _report(self, box, c: dict):
         """Swap the card's actions for a report form (sent to my labelers)."""
+        self.editing.add(c["id"])
         reasons = ["spam", "abuse", "sexual", "violence", "illegal", "other"]  # (coulomb.aggregate.REASONS)
         pick = theme.selection(reasons)
         note = toga.TextInput(placeholder="Note", style=Pack(flex=1))
@@ -1114,6 +1141,7 @@ class CoulombApp(toga.App):
 
     def _edit_post(self, acts, c):
         acts.clear()
+        self.editing.add(c["id"])
         area = theme.text_area(3)
         area.value = c.get("text") or ""
 
@@ -1181,8 +1209,9 @@ class CoulombApp(toga.App):
                                 align_items="center"), q)
             self.quote_box = quote_box
         ctx["draft"] = None
+        self.attach_to = (ctx["images"], self.attach_box)
         return card(self.compose, quote_box, self.attach_box,
-                    row(button("Add images", self.on_add_images, "quiet"), spacer(),
+                    row(button("Add images", lambda w: self._attach(w, ctx["images"], self.attach_box), "quiet"), spacer(),
                         button("Save draft", self.on_save_draft, "quiet"), self.post_btn,
                         margin_top=M, align_items="center"))
 
@@ -1228,6 +1257,11 @@ class CoulombApp(toga.App):
         self.pending_quote = c
         self.go("home")
 
+    def _attach(self, widget, images: list, box):
+        """Add images to a post's or a message's (`images`, shown in `box`)."""
+        self.attach_to = (images, box)
+        self.on_add_images(widget)
+
     def on_add_images(self, widget):  # not async: a browser's file input needs the click's gesture
         if WEB:
             theme.pick_images(self._add_images)
@@ -1250,10 +1284,10 @@ class CoulombApp(toga.App):
     def _add_images(self, files):
         from microblog.media import IMAGE_MAX, IMAGES_PER_POST, sniff
 
-        imgs = self.compose_ctx["images"]
+        imgs = self.attach_to[0]
         for name, data in files:
             if len(imgs) >= IMAGES_PER_POST:
-                self.set_status(f"At most {IMAGES_PER_POST} images per post.", "err")
+                self.set_status(f"At most {IMAGES_PER_POST} images at a time.", "err")
                 break
             if sniff(data) is None or len(data) > IMAGE_MAX:
                 self.set_status(f"{name}: only PNG, JPEG, GIF and WebP images up to "
@@ -1263,14 +1297,16 @@ class CoulombApp(toga.App):
         self._show_attachments()
 
     def _show_attachments(self):
-        self.attach_box.clear()
-        for img in self.compose_ctx["images"]:
-            def remove(w, img=img):
-                self.compose_ctx["images"].remove(img)
+        imgs, box = self.attach_to
+        box.clear()
+        for img in imgs:
+            def remove(w, img=img, imgs=imgs, box=box):
+                imgs.remove(img)
+                self.attach_to = (imgs, box)
                 self._show_attachments()
             pic = theme.picture(img["data"], "", max_width=160)
-            self.attach_box.add(col(pic, row(img["alt"], button("Remove", remove, "quiet", margin_left=M),
-                                             align_items="center", margin_top=4), margin_top=M))
+            box.add(col(pic, row(img["alt"], button("Remove", remove, "quiet", margin_left=M),
+                                 align_items="center", margin_top=4), margin_top=M))
 
     async def on_post(self, widget):
         import base64
@@ -1618,14 +1654,16 @@ class CoulombApp(toga.App):
         self.msg_in = theme.text_area(2, placeholder={"person": "Message (end-to-end encrypted)",
                                                       "group": "Message the group",
                                                       "room": "Say something (anyone can read it)"}[kind])
-        banner = col()
+        banner, attach = col(), col()
         self._compose_state(cid, self.msg_in, banner, self._chat_loaded)
+        self.msg_ctx["attach"] = attach
         head = row(button("←", lambda w: self.go("messages"), "quiet"), self.chat_title,
                    button("ⓘ", lambda w: asyncio.ensure_future(self.open_info()), "quiet"),
                    margin_bottom=6, align_items="center")
         self.show(col(self.header(), self.nav("messages"),
-                      card(head, self.msg_list, banner, self.msg_in,
-                           row(spacer(), button("Refresh", self.on_chat_refresh, "quiet"),
+                      card(head, self.msg_list, banner, self.msg_in, attach,
+                           row(button("Add images", lambda w: self._attach(w, self.msg_ctx["images"], attach), "quiet"),
+                               spacer(), button("Refresh", self.on_chat_refresh, "quiet"),
                                button("Send", self.on_send_message, "primary"), margin_top=M))),
                   "messages")
         asyncio.ensure_future(self._chat_loaded())
@@ -1717,7 +1755,7 @@ class CoulombApp(toga.App):
 
     def _compose_state(self, conv: str, entry, banner, reload):
         self.msg_ctx = {"conv": conv, "entry": entry, "banner": banner, "reload": reload, "reply": None,
-                        "edit": None}
+                        "edit": None, "images": []}
 
     def _set_compose(self, reply=None, edit=None):
         ctx = self.msg_ctx
@@ -1756,18 +1794,41 @@ class CoulombApp(toga.App):
             if await self._op("Saving", "edit", ctx["edit"]["ref"], text) is not FAILED:
                 self._set_compose()
             return
+        import base64
+
         reply = ctx["reply"]["ref"] if ctx["reply"] else None
-        pending = None
-        if text.strip():
-            pending = col(Text(text.strip()), muted("sending…"), margin_bottom=8)
-            theme.add_class(pending, "c-msg-mine")
-            self.msg_list.add(pending)
-            self._set_compose()
-            asyncio.ensure_future(self._to_end())
-        if await self._op("Sending", "send", text, reply) is FAILED:
+        imgs = list(ctx["images"])
+        if not text.strip() and not imgs:
+            return
+        images = [{"data": base64.b64encode(i["data"]).decode(), "alt": i["alt"].value.strip()} for i in imgs]
+        pending = col(Text(text.strip() or "🖼"), muted("sending…"), margin_bottom=8)
+        theme.add_class(pending, "c-msg-mine")
+        self.msg_list.add(pending)
+        self._set_compose()
+        ctx["images"].clear()
+        ctx["attach"].clear()
+        asyncio.ensure_future(self._to_end())
+        if await self._op("Sending", "send", text, reply, images) is FAILED:
             ctx["entry"].value = text
-            if pending is not None and pending in self.msg_list.children:
+            ctx["images"].extend(imgs)
+            self.attach_to = (ctx["images"], ctx["attach"])
+            self._show_attachments()
+            if pending in self.msg_list.children:
                 self.msg_list.remove(pending)
+
+    async def _message_image(self, holder, conv: str, ref: str, i: int, alt: str):
+        import base64
+
+        key = f"msg:{conv}:{ref}:{i}"
+        data = self.blobs.get(key)
+        if data is None:
+            got = await self.run("Loading", "message_image", self.pid, conv, ref, i)
+            if got is FAILED or not got:
+                return
+            data = self.blobs[key] = base64.b64decode(got["data"])
+        w = theme.picture(data, alt, max_width=280)
+        if w is not None:
+            holder.add(w)
 
     async def _msg_react(self, ref, key, on):
         await self._op("Saving", "react", ref, key, on)
@@ -1780,7 +1841,15 @@ class CoulombApp(toga.App):
         if m["deleted"]:
             body.add(muted("Message deleted"))
         else:
-            body.add(Text(m["text"]))
+            if m["text"]:
+                body.add(Text(m["text"]))
+            ref = m.get("ref") or m.get("id")
+            for i, img in enumerate(m.get("images") or []):
+                holder = col(margin_top=4)
+                body.add(holder)
+                asyncio.ensure_future(self._message_image(holder, self.chat["id"], ref, i, img.get("alt") or ""))
+            if m.get("link"):
+                body.add(self.card_widget(m["link"], nested=True))
         mine = {k for k, r in m["reactions"].items() if r["mine"]}
         if m["reactions"]:
             body.add(row(*[button(f"{k} {r['n']}" + (" ✓" if r["mine"] else ""), lambda w, k=k: asyncio.ensure_future(

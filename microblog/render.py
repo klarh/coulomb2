@@ -186,6 +186,11 @@ nav.site .end{margin-left:auto}.avatar{border-radius:50%;flex:none;object-fit:co
 article.card{display:flex;gap:.7rem;padding:.9rem 0;border-bottom:1px solid var(--line)}
 article.card .body{min-width:0;flex:1}.meta{color:var(--muted);font-size:.85rem}.meta b{color:var(--fg)}
 .text p{margin:.3rem 0;overflow-wrap:anywhere}
+.text blockquote,.msg blockquote{margin:.3rem 0;padding-left:.6rem;border-left:3px solid var(--line);color:var(--muted)}
+.text pre,.msg pre{margin:.3rem 0;padding:.4rem .5rem;background:var(--card);border-radius:.3rem;overflow-x:auto;font-size:.85rem}
+.text pre code,.msg pre code{background:none;padding:0;word-break:normal}
+.text ul,.text ol,.msg ul,.msg ol{margin:.3rem 0;padding-left:1.3rem}
+.msg p{margin:0 0 .2rem;overflow-wrap:anywhere}.msg p:last-of-type{margin-bottom:0}
 .acts{color:var(--muted);font-size:.85rem;display:flex;flex-wrap:wrap;gap:.2rem 1rem;align-items:center;margin-top:.2rem}
 .quote{border:1px solid var(--line);border-radius:.6rem;padding:.2rem .7rem;margin:.4rem 0;background:var(--card)}
 .quote article.card{border:0;padding:.4rem 0}.repost-note{color:var(--muted);font-size:.85rem;padding-top:.6rem}

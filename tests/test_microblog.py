@@ -181,3 +181,20 @@ def test_text_rendering_is_escaped():
     assert 'href="https://x.example/a?b=1&amp;c=' in out and 'href="tag/tag.html"' in out
     # only http(s) URLs ever become links; anything else stays inert text
     assert "<a" not in render_text("[x](javascript:alert(1)) javascript:alert(1) data:text/html,<b>")
+
+
+def test_a_markdown_subset_built_from_escaped_text():
+    from microblog.text import render_text
+
+    out = render_text("> said **this**\n> and more\n\n- one\n- *two*\n1. first\n\n```\n<b>raw</b> **not bold**\n```\n"
+                      "[a link](https://example.org/x) ~~gone~~ #tag", lambda t: "/tag/" + t)
+    assert "<blockquote><p>said <strong>this</strong><br>and more</p></blockquote>" in out
+    assert "<ul><li>one</li><li><em>two</em></li></ul><ol><li>first</li></ol>" in out
+    assert "<pre><code>&lt;b&gt;raw&lt;/b&gt; **not bold**</code></pre>" in out
+    assert '<a href="https://example.org/x" rel="nofollow noopener noreferrer">a link</a>' in out
+    assert "<del>gone</del>" in out and '<a class=tag href="/tag/tag">#tag</a>' in out
+    for evil in ("[x](javascript:alert(1))", "[<img src=x onerror=1>](https://e.org/)", '[x](https://e.org/"onclick=1)',
+                 "> " * 50 + "deep", "<script>alert(1)</script>"):
+        html = render_text(evil)
+        assert "<script" not in html and "<img" not in html and "javascript:" not in html.split('href="')[-1][:12]
+        assert 'onclick=1"' not in html and html.count("<blockquote>") <= 3

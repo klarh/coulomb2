@@ -904,6 +904,20 @@ class Repo:
         self.store.db.execute("INSERT OR IGNORE INTO authored VALUES(?)", (layout.obj(oid),))
         return oid
 
+    def put_sealed_blob(self, data: bytes) -> tuple[bytes, bytes]:
+        """(blob id, key): `data` sealed under a fresh key and stored as one of
+        my blobs (published like any, readable only with the key)."""
+        from .box import seal_blob
+
+        ct, key = seal_blob(data)
+        return self.put_blob(ct), key
+
+    def erase_blob(self, oid: bytes):
+        """Erase one of my blobs that no record references (a sealed blob whose
+        message was deleted): at the next build, and from hosts at the next publish."""
+        if owner_of(oid) == self.iid:
+            self.store.db.execute("INSERT OR IGNORE INTO erase_queue VALUES(?)", (oid,))
+
     def _put_record(self, record: dict) -> bytes:
         if not isinstance(record, dict) or not isinstance(record.get("type"), str):
             raise RepoError("a record is a map with a text 'type'")

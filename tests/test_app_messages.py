@@ -200,3 +200,55 @@ def test_groups_from_the_app(tmp_path, kind):
     assert any(m.get("notice") == "Carol left" for m in g["messages"])
     A.group_remove(a, gid, me["bob"])
     assert A.group(a, gid)["members"] == [{"identity": me["alice"], "name": "Alice", "me": True}]
+
+
+def test_images_and_posts_in_messages(tmp_path):
+    """Images in a conversation are sealed blobs (C.B.3): the ciphertext is
+    on the sender's site, the key only in the message; deleting the message
+    erases it. A post named in a message comes with it."""
+    import base64
+
+    from tests.test_media import png
+
+    gha, ghb = FakeGitHub(repo="alice/site"), FakeGitHub(repo="bob/site")
+    web = Web({A_LOC: gha, B_LOC: ghb})
+    alice = Client(tmp_path / "alice", web, Net(gha))
+    bob = Client(tmp_path / "bob", web, Net(ghb))
+    a = alice.create("Alice", A_LOC, [github(gha)])["id"]
+    b = bob.create("Bob", B_LOC, [github(ghb)])["id"]
+    for c, p in ((alice, a), (bob, b)):
+        c.sync(p)
+        c.flush()
+    ai, bi = alice.whoami(a)["identity"], bob.whoami(b)["identity"]
+    alice.follow(a, bi, B_LOC)
+    bob.follow(b, ai, A_LOC)
+    post = alice.post(a, "a post worth sharing")
+    for c, p in ((alice, a), (bob, b)):
+        c.sync(p)
+        c.flush()
+    bob.sync(b)
+
+    pic = png([(b"tEXt", b"where\0home")])
+    alice.send_message(a, bi, "look **here** " + post, None, [{"data": base64.b64encode(pic).decode(), "alt": "a dot"}])
+    alice.flush()
+    bob.receive(b, True)
+    m = bob.conversation(b, ai)[-1]
+    assert m["images"] == [{"mime": "image/png", "alt": "a dot"}] and m["link"]["text"] == "a post worth sharing"
+    got = bob.message_image(b, ai, m["ref"], 0)
+    data = base64.b64decode(got["data"])
+    assert got["mime"] == "image/png" and data.startswith(b"\x89PNG") and b"where" not in data  # (cleaned)
+    site = b"".join(gha.files().values())
+    assert data not in site and b"a dot" not in site  # (only the sealed blob is there)
+    from coulomb import layout
+    from coulomb.ids import parse_identity
+
+    x = alice.profile(a).chat._find(parse_identity(bi), bytes.fromhex(m["ref"]))
+    path = layout.obj(x["inner"]["embeds"][0]["id"])
+    assert path in gha.files() and len(gha.files()[path]) % 4096 == 16  # (padded, then the tag)
+
+    alice.delete_message(a, bi, m["ref"])
+    alice.flush()
+    assert path not in gha.files()  # (erased from her site)
+    bob.receive(b, True)
+    assert bob.message_image(b, ai, m["ref"], 0) is None
+    assert alice.conversation(a, bi)[-1]["images"] == []

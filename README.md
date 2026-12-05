@@ -344,11 +344,22 @@ address, moderation and leaving. Rooms show a dot for anything new and a count
 of replies and mentions for you; a setting (`rooms_in_list`) keeps rooms out of
 the list unless something new is for you.
 
+Messages are written like posts: the same markdown subset (`microblog.text`:
+**bold**, *em*, `code`, code blocks, quotes, lists, links), images (stripped of
+metadata like a post's), and a post named in a message (its `c1o…` id) shown with
+it. In conversations and groups an image is a sealed blob (design C.B.3): its
+ciphertext is the sender's blob, published like any, and its key travels only in
+the message; deleting the message erases it. In rooms images are public, as the
+room is.
+
 On the web, `coulomb_app/app.js` makes it feel like an app (every page still
 works without it): links and forms swap in the next page instead of loading
 it, a chat updates live (`GET /app/events`, a long poll per open page, which
-also has the server fetch new messages sooner), keeps what you're typing,
-sends on Enter, and shows what you send at once.
+also has the server fetch new messages sooner), sends on Enter, and shows what
+you send at once. What you type anywhere (a post, a reply, a message, an edit)
+is kept in the tab until it's sent, so a page that changes under it, or a
+reload, puts it back. Times are the reader's: the browser names its zone in a
+cookie (where days begin, "Today"), and writes each time in its own format.
 
 ## Aggregation
 
