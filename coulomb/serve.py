@@ -254,6 +254,9 @@ def _respond(roles, method, path, body, headers, web, info):
     return 200, {"Content-Type": "application/cbor", **CORS}, svc.handle(body)
 
 
+REQUEST_TIMEOUT_S = 60  # a socket idle this long is closed (waits inside the server, as long polls do, don't count)
+
+
 def max_request(roles: dict[str, Service]) -> int:
     return max(s.max_request for s in roles.values())
 
@@ -306,6 +309,8 @@ def serve(roles: dict[str, Service], host: str = "127.0.0.1", port: int = 8080,
             super().handle_error(request, client_address)
 
     class S(BaseHTTPRequestHandler):
+        timeout = REQUEST_TIMEOUT_S  # (on the socket: a client that stops sending is let go)
+
         def _go(self, method):
             status, headers, out = respond_sites(roles, method, self.path,
                                                  {k.lower(): v for k, v in self.headers.items()}, web)
@@ -336,6 +341,8 @@ def serve(roles: dict[str, Service], host: str = "127.0.0.1", port: int = 8080,
         threading.Thread(target=Server(sites, S).serve_forever, daemon=True).start()
 
     class H(BaseHTTPRequestHandler):
+        timeout = REQUEST_TIMEOUT_S
+
         def _go(self, method):
             n = int(self.headers.get("Content-Length") or 0)
             if n > limit:
@@ -583,7 +590,7 @@ def public_url(a) -> str:
 
 def build(a) -> dict[str, Service]:
     from .ids import parse_identity
-    from .transport import HttpFetcher
+    from .loopback import LoopFetcher
 
     names = [r.strip() for r in a.roles.split(",") if r.strip()]
     roles = tuple(dict.fromkeys(x for r in names for x in (ROLES if r == "all" else (r,))))
@@ -598,7 +605,9 @@ def build(a) -> dict[str, Service]:
     kv = open_kv(a.store, now_ms)
     kv.put("server", "public_url", a.public_url.encode())  # (for `coulomb-serve invite` later)
     kv.put("server", "sites_url", (a.sites_url or "").encode())
-    fetcher, agg = HttpFetcher(), None
+    # (its own roles in-process, filled in below: reading this server's sites
+    # never goes out through a proxy, and others only where `reachable` allows)
+    fetcher, agg = LoopFetcher({}, a.public_url), None
     if any(r in AGG_ROLES for r in roles):
         from .aggregate import Aggregator, TrustedSet
         from .ids import unb32
@@ -621,6 +630,7 @@ def build(a) -> dict[str, Service]:
                          blocked_hashes=[unb32(h) for h in a.block_hash], search=search)
     out = make_roles(load_key(a.key), kv, fetcher, roles, tenants, a.open, public_url=a.public_url, agg=agg,
                      quota=a.quota_mb * 1024 * 1024, open_signup=a.open_signup, sites_url=a.sites_url or None)
+    fetcher.roles = out
     if agg is not None and a.trust_local and "/host" in out:
         host = out["/host"]
         agg.trusted.local = lambda: [(s["iid"], [host.site_url(s["name"])]) for s in host.sites() if s["published"]]

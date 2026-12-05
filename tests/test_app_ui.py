@@ -400,6 +400,10 @@ def test_social_views(tmp_path, monkeypatch):
     app.go_back()
     settle(run)
     assert app.route == ["home"]
+    press(run, app.root, "Notifications")  # (only my own doings so far: none)
+    assert app.route == ["notifications"] and "Nothing yet." in texts(app.page_box)
+    app.go_back()
+    settle(run)
 
     app.quote_post(next(c for c in app.page["cards"] if c["id"] == first["id"]))
     assert "Quoting" in texts(app.root)

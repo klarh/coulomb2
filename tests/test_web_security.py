@@ -252,3 +252,21 @@ def test_invite_links(tmp_path):
         assert status == 200 and b"Coulomb app" in page
     finally:
         s.web.stop()
+
+
+def test_guessing_across_names_is_capped_too(server, monkeypatch):
+    from coulomb_app import hosted
+
+    monkeypatch.setattr(hosted, "ALL_TOO_MANY", 3)
+    b = Browser(server)
+    b.post("/app/signup", name="alice", password="correct horse")
+    b.post("/app/logout")
+    for _ in range(3):  # (each a different account in practice: one name stays under its own cap)
+        server.web.failures.clear()
+        _, page = b.post("/app/login", name="alice", password="wrong")
+        assert "wrong password" in page
+    _, page = b.post("/app/login", name="alice", password="correct horse")
+    assert "Too many tries" in page  # (refused before the passphrase is even tried)
+    server.web.all_failures.clear()
+    _, page = b.post("/app/login", name="alice", password="correct horse")
+    assert "Too many tries" not in page

@@ -25,6 +25,10 @@ HEART = "❤️"
 REACTIONS = ("👍", "❤️", "😂", "🎉", "😮", "😢", "🙏", "🔥", "👀", "🤔", "💯", "👎")
 
 
+NOTE = {"reply": "replied", "quote": "quoted you", "mention": "mentioned you", "like": "liked",
+        "repost": "reposted", "react": "reacted", "follow": "followed you"}  # (a notification: "<name> <this>")
+
+
 def when(ms: int | None) -> str:
     """UTC, the same wherever it's shown (a page can't know its reader's zone)."""
     if ms is None:

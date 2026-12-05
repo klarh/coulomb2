@@ -880,6 +880,10 @@ class Profile:
     def view(self, route: list) -> dict:
         return self.app.view(list(route))
 
+    def unseen(self) -> int:
+        """Notifications that arrived since they were last looked at."""
+        return self.app.unseen()
+
     def blob(self, oid: str, fetch: bool = False) -> str | None:
         """An image this device holds, base64 (ours, or a followed account's).
         `fetch`: if it isn't held, from its owner's site."""

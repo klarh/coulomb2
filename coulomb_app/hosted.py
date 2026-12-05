@@ -55,9 +55,8 @@ import urllib.parse
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from coulomb.serve import hosted_invite, respond, respond_sites, server_info
-from coulomb.services import HttpNet
-from coulomb.transport import FetchError, HttpFetcher
+from coulomb.loopback import LoopFetcher, LoopNet, reachable
+from coulomb.serve import hosted_invite, server_info
 from coulomb.vault import Vault, VaultError, write_atomic
 from microblog import render
 
@@ -90,93 +89,8 @@ MAX_UPLOAD = 4 * 8 * 1024 * 1024 + 256 * 1024  # four images and the form
 NAME = re.compile(r"^[a-z0-9-]{1,32}$")
 TOO_MANY = 5  # failed sign-ins for one name, then a pause
 PAUSE_S = 60
-
-
-def reachable(public: str):
-    """Which addresses the server may reach for its web accounts (`allow` for
-    the HTTP client): what anyone signed up can make it fetch. https; plain
-    http only on a private network; private networks (a LAN, Tailscale)
-    only from a server on one; this machine and link-local addresses (cloud
-    metadata) only from a server on this machine. Never file:."""
-    here = _where(urllib.parse.urlsplit(public).hostname or "")
-
-    def allow(url: str) -> bool:
-        u = urllib.parse.urlsplit(url)
-        if u.scheme not in ("https", "http") or not u.hostname:
-            return False
-        there = _where(u.hostname)
-        if u.scheme == "http" and there == "public":
-            return False
-        return there == "public" or there == "private" and here != "public" or here == "local"
-
-    return allow
-
-
-@functools.lru_cache(maxsize=512)
-def _where_cached(host: str, minute: int) -> str:
-    import ipaddress
-    import socket
-
-    if host == "localhost" or host.endswith(".localhost"):
-        return "local"
-    if host.endswith(".ts.net"):
-        return "private"
-    try:
-        ips = [ipaddress.ip_address(host.strip("[]"))]
-    except ValueError:
-        try:
-            ips = [ipaddress.ip_address(a[4][0].split("%")[0]) for a in socket.getaddrinfo(host, None)]
-        except (OSError, UnicodeError, ValueError):
-            return "public"  # (it won't connect either)
-    ranks = {"local": 2, "private": 1, "public": 0}
-    worst = "public"
-    for ip in ips:
-        ip = getattr(ip, "ipv4_mapped", None) or ip
-        kind = "local" if ip.is_loopback or ip.is_link_local or ip.is_unspecified else \
-            "private" if ip.is_private or ip in ipaddress.ip_network("100.64.0.0/10") else "public"
-        worst = max(worst, kind, key=ranks.__getitem__)
-    return worst
-
-
-def _where(host: str) -> str:
-    """"local" (this machine, link-local), "private" (a LAN, Tailscale) or
-    "public"; for a name, the most inward address it resolves to."""
-    return _where_cached(host.lower(), int(time.time() // 60))
-
-
-class LoopNet:
-    """Service calls: this server's own roles in-process, others over HTTP."""
-
-    def __init__(self, roles, public: str):
-        self.roles, self.public, self.http = roles, public, HttpNet(allow=reachable(public))
-
-    def __call__(self, url: str, body: bytes) -> bytes:
-        if url.startswith(self.public):
-            status, _, out = respond(self.roles, "POST", "/" + url[len(self.public):], body)
-            if status != 200:
-                raise FetchError(f"{url}: HTTP {status}")
-            return out
-        return self.http(url, body)
-
-
-class LoopFetcher:
-    """Reading sites: this server's own in-process, others over HTTP."""
-
-    def __init__(self, roles, public: str):
-        self.roles, self.public, self.http = roles, public, HttpFetcher(allow=reachable(public))
-        self.log: list[str] = []  # (kept empty: a long-running server)
-
-    def get(self, url: str, mutable: bool = False) -> bytes | None:
-        host = self.roles.get("/host")
-        if host is not None and host.separate and url.startswith(host.sites_url):
-            status, _, out = respond_sites(self.roles, "GET", "/" + url[len(host.sites_url):].split("?")[0])
-            return out if status == 200 else None
-        if url.startswith(self.public):
-            status, _, out = respond(self.roles, "GET", "/" + url[len(self.public):].split("?")[0])
-            return out if status == 200 else None
-        out = self.http.get(url, mutable)
-        self.http.log.clear()
-        return out
+ALL_TOO_MANY = 10  # failed sign-ins for any names within ALL_PAUSE_S, then a pause for everyone
+ALL_PAUSE_S = 10  # (each try costs a passphrase derivation: guessing across names is capped too)
 
 
 class Account:
@@ -197,6 +111,7 @@ class Account:
         self.site = ""
         # (the parts': chat's unread count and last receive, social's recent reactions; in memory)
         self.unread = 0
+        self.unseen = 0  # (the social part's: notifications since they were last looked at)
         self.received = 0.0
         self.recent: list[str] = []
         self.last_group: str | None = None
@@ -271,6 +186,7 @@ class Web:
         self.sessions: dict[str, Session] = {}
         self.accounts: dict[str, Account] = {}
         self.failures: dict[str, list[float]] = {}
+        self.all_failures: list[float] = []
         self.lock = threading.Lock()
         self.base.mkdir(parents=True, exist_ok=True)
         unknown = set(apps) - set(PARTS)
@@ -625,6 +541,11 @@ class Web:
             return self._page(None, "Coulomb", self._welcome(error=wrong))
         now = time.monotonic()
         recent = [t for t in self.failures.get(name, []) if now - t < PAUSE_S]
+        with self.lock:
+            self.all_failures = [t for t in self.all_failures if now - t < ALL_PAUSE_S]
+            busy = len(self.all_failures) >= ALL_TOO_MANY
+        if busy:
+            return self._page(None, "Coulomb", self._welcome(error="Too many tries: wait a moment."))
         if len(recent) >= TOO_MANY:
             return self._page(None, "Coulomb", self._welcome(error="Too many tries: wait a minute."))
         try:
@@ -634,6 +555,8 @@ class Web:
             self._load(name, lambda c: c.unlock_key(key))
         except (ValueError, SecretsError):
             self.failures[name] = [*recent, now]
+            with self.lock:
+                self.all_failures.append(now)
             return self._page(None, "Coulomb", self._welcome(error=wrong))
         self.failures.pop(name, None)
         return self._start(name, key)
@@ -976,6 +899,7 @@ LIVE_CSS = (  # (app.js's: a toast for what happened, "New posts", a message on 
     "max-width:90vw;transition:opacity .2s,transform .2s}.toast.on{opacity:1;transform:translate(-50%,0)}"
     ".toast.err{background:var(--err);color:#fff}"
     "form.search{display:flex;gap:.5rem;margin:1rem 0}form.search input{flex:1}"
+    "section.note{margin:0 0 1rem}section.note>p{margin:.2rem 0 .4rem}"
     ".new-posts{position:fixed;top:.8rem;left:50%;transform:translateX(-50%);z-index:10;border-radius:1rem;"
     "box-shadow:0 2px 10px rgba(0,0,0,.25)}"
     "form.busy button{opacity:.6;pointer-events:none}.msg.pending{opacity:.6}"

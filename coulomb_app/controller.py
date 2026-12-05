@@ -58,10 +58,10 @@ PROFILE_METHODS = {"whoami", "check_grant", "grant", "install_admin", "add_devic
                    "set_push", "push_info",
                    "rooms", "room", "create_room", "join_room", "leave_room", "say", "room_react", "room_edit",
                    "room_delete", "listed_rooms", "room_hide", "room_ban", "room_mod",
-                   "chats", "set_rooms_in_list", "mark_room_read", "receive", "unread"}
+                   "chats", "set_rooms_in_list", "mark_room_read", "receive", "unread", "unseen"}
 READ_ONLY = {"overview", "security", "whoami", "timeline", "status", "destinations", "following", "locations",
              "view", "blob", "about", "devices", "preferences", "conversations", "conversation", "drafts", "services", "delivery",
-             "box_backup", "groups", "group", "rooms", "room", "listed_rooms", "chats", "unread"}
+             "box_backup", "groups", "group", "rooms", "room", "listed_rooms", "chats", "unread", "unseen"}
 
 
 class Locked(RuntimeError):

@@ -5,6 +5,7 @@ directory) and people's pages. See hosted.py for the shell."""
 from __future__ import annotations
 
 import base64
+import re
 import urllib.parse
 from typing import TYPE_CHECKING
 
@@ -55,12 +56,21 @@ class Social(Part):
             self.directory.sync_soon()
 
     def nav(self, acct, sess) -> list[str]:
-        return ["<a href=/app/>Home</a>", "<a href=/app/everyone>Everyone</a>"]
+        dot = f" <b class=dot>{acct.unseen}</b>" if acct.unseen else ""
+        return ["<a href=/app/>Home</a>", f"<a href=/app/notifications>Notifications{dot}</a>",
+                "<a href=/app/everyone>Everyone</a>"]
+
+    def synced(self, acct):
+        acct.unseen = acct.p.unseen()
 
     def page(self, parts, arg, acct, sess, query):
         route, page = "/".join(parts), self.web._page
         if route == "":
-            return page(sess, "Home", acct.run(self._home, acct, sess))
+            return page(sess, "Home", acct.run(self._home, acct, sess, query))
+        if route == "notifications":
+            return page(sess, "Notifications", acct.run(self._notifications, acct, sess, query))
+        if parts[0] == "edit" and arg:
+            return page(sess, "Edit", acct.run(self._edit_form, acct, sess, arg, query))
         if parts[0] == "post" and arg:
             return page(sess, "Post", acct.run(self._thread, acct, sess, arg))
         if parts[0] == "emoji" and arg:
@@ -87,6 +97,9 @@ class Social(Part):
             "repost": (lambda: p().repost(form["id"], True), None),
             "unrepost": (lambda: p().repost(form["id"], False), None),
             "delete": (lambda: p().delete(form["id"]), "Deleted."),
+            "edit": (lambda: p().edit_post(form["id"], _text(form, "text")), "Saved."),
+            "bookmark": (lambda: p().bookmark(form["id"], form.get("on") != "0"), None),
+            "mute": (lambda: p().mute(form["identity"], form.get("on") != "0"), None),
             "label": (lambda: p().label(form["subject"], form.get("value", ""), form.get("on") != "0",
                                         form.get("note") or None), None),
             "report": (lambda: p().report(form["subject"], form.get("reason", ""), form.get("note") or None),
@@ -175,10 +188,19 @@ class Social(Part):
 
     # --- pages (each runs on the account's thread) ------------------------------------------
 
-    def _home(self, acct: Account, sess: Session) -> str:
+    def _home(self, acct: Account, sess: Session, query: dict) -> str:
         p = acct.p
         me = p.whoami()
-        cards = "".join(self._card(c, sess, "/app/", acct=acct) for c in p.view(["home"])["cards"])
+        before = query.get("before", "")
+        if before and not re.fullmatch(r"[0-9a-f]+", before):
+            before = ""
+        v = p.view(["home", before] if before else ["home"])
+        here = f"/app/?before={before}" if before else "/app/"
+        cards = "".join(self._card(c, sess, here, acct=acct) for c in v["cards"])
+        pager = (f"<nav class=pager><span></span><span><a href='/app/?before={v['older'][1]}'>older →</a></span></nav>"
+                 if v["older"] else "")
+        if before:  # (an older page: just the posts)
+            return (cards or "<p class=muted>No older posts.</p>") + pager
         status = ""
         if acct.sync_error:
             status = f"<p class=err>Last refresh: {_e(acct.sync_error)}</p>"
@@ -189,7 +211,41 @@ class Social(Part):
                 + self._compose(sess, "/app/")
                 + f"<div class=bar>{button(sess, 'refresh', 'Refresh', '/app/')}"
                 f"<span class=muted>{_ago(acct.synced)}</span></div>"
-                + (cards or "<p class=muted>Nothing yet: post something, or follow people (People).</p>"))
+                + (cards or "<p class=muted>Nothing yet: post something, or follow people (People).</p>") + pager)
+
+    def _notifications(self, acct: Account, sess: Session, query: dict) -> str:
+        before = query.get("before", "")
+        if before and not re.fullmatch(r"\d+-[0-9a-f]+", before):
+            before = ""
+        v = acct.p.view(["notifications", before] if before else ["notifications"])
+        if not before:
+            acct.unseen = 0
+        here = "/app/notifications" + (f"?before={before}" if before else "")
+        out = []
+        for x in v["notes"]:
+            who = f"<a href='/app/people/{urllib.parse.quote(x['identity'])}'>{_e(x['name'])}</a>"
+            what = render.NOTE[x["kind"]] + (f" {_e(x['key'])}" if x["key"] else "")
+            card = ""
+            if x["card"] is not None:
+                nested = x["kind"] not in ("reply", "quote", "mention")
+                card = self._card(x["card"], sess, here, nested=nested, acct=acct)
+                if nested:
+                    card = f"<div class=quote>{card}</div>"
+            out.append(f"<section class=note><p>{who} {what} <span class=muted>{_ago(x['created'] / 1000)}</span></p>"
+                       f"{card}</section>")
+        pager = (f"<nav class=pager><span></span><span><a href='/app/notifications?before={v['older'][1]}'>"
+                 "older →</a></span></nav>" if v["older"] else "")
+        return "".join(out) + pager or "<p class=muted>Nothing yet.</p>"
+
+    def _edit_form(self, acct: Account, sess: Session, eid: str, query: dict) -> str:
+        c = acct.p.view(["post", eid])["focus"]
+        if not c or c.get("state") != "ok" or not c.get("mine") or c.get("kind") == "repost":
+            return "<p class=err>Not a post of yours.</p>"
+        back = _back(query) if query.get("back") else "/app/post/" + urllib.parse.quote(eid)
+        return (f"<form method=post action=/app/edit class=compose>{csrf(sess)}"
+                f"<input type=hidden name=id value='{_e(eid)}'><input type=hidden name=back value='{_e(back)}'>"
+                f"<textarea name=text rows=5 maxlength=5000 required autofocus>{_e(c.get('text') or '')}</textarea>"
+                f"<button>Save</button> <a href='{_e(back)}'>Cancel</a></form>")
 
     def _compose(self, sess: Session, back: str, reply_to: str = "", quote: str = "",
                  placeholder: str = "What's happening?") -> str:
@@ -391,7 +447,10 @@ class Social(Part):
         if iid == me:
             acts = ""
         elif ident in following:
-            acts = button(sess, "unfollow", "Unfollow", base, identity=ident)
+            f = following[ident]
+            acts = (button(sess, "unfollow", "Unfollow", base, identity=ident) + " "
+                    + button(sess, "mute", "Unmute" if f.get("muted") else "Mute", base, identity=ident,
+                             on="0" if f.get("muted") else "1"))
         elif site:
             acts = button(sess, "follow", "Follow", base, "primary", identity=ident, location=site)
         else:
@@ -482,7 +541,14 @@ class Links(render.Links):
                                      ("Reposted" if c.get("reposted") else "Repost") + _n(n.get("repost")), here,
                                      id=cid))
         acts.append(f"<a href='/app/quote/{urllib.parse.quote(cid)}'>Quote</a>")
+        if self.acct is not None:
+            on = bool(c.get("bookmarked"))
+            acts.append(button(sess, "bookmark", "Bookmarked" if on else "Bookmark", here, id=cid,
+                               on="0" if on else "1"))
         if c.get("mine"):
+            if c.get("kind") != "repost":
+                q = f"{urllib.parse.quote(cid)}?back={urllib.parse.quote(here)}"
+                acts.append(f"<a href='/app/edit/{q}'>Edit</a>")
             acts.append(button(sess, "delete", "Delete", self.back, id=cid))
         else:
             q = f"{urllib.parse.quote(cid)}?back={urllib.parse.quote(here)}"

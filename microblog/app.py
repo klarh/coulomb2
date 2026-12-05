@@ -712,9 +712,23 @@ class App:
                 out.append(e)
         return out
 
-    def notifications(self, n: int = 50) -> list[Notification]:
+    def home_page(self, n: int = 50, before: bytes | None = None) -> tuple[list[bytes], bytes | None]:
+        """A page of Home (posts and reposts from me and everyone synced),
+        newest first, older than `before`; and where the next older page
+        starts (None: no more). Cut at a (created, owner, digest) key."""
+        rows = []
+        for t in (POST, REPOST):
+            lo, hi = prefix_range(time_prefix(t))
+            rows += [(k[len(time_prefix(t)):], entity_of_key(k)) for k, _ in
+                     self.store.range("time", lo, time_prefix(t) + before if before is not None else hi,
+                                      reverse=True, limit=n + 1)]
+        rows.sort(reverse=True)
+        return [eid for _, eid in rows[:n]], rows[n - 1][0] if len(rows) > n else None
+
+    def notifications(self, n: int | None = 50, before: tuple[int, bytes] | None = None) -> list[Notification]:
         """Others' replies, quotes, mentions, likes, reposts and follows that
-        target me or my posts, newest first."""
+        target me or my posts, newest first; older than `before` ((created,
+        entity id): where the previous page ended)."""
         out, muted = [], self.muted()
         for rel in NOTIFY_RELS:
             for k, _ in self.store.range("links", *prefix_range(links_prefix(rel, self.me))):
@@ -722,12 +736,38 @@ class App:
                 if owner_of(eid) == self.me or owner_of(eid) in muted:
                     continue
                 e = self.store.entity(eid)
-                if e and e.live:
+                if e and e.live and (before is None or (e.created or 0, eid) < before):
                     tgt = next((t for t in link_targets(e.record, rel)
                                 if isinstance(t, bytes) and t[:len(self.me)] == self.me), self.me)
                     out.append(Notification(rel, e, tgt))
         out.sort(key=lambda x: (x.entity.created or 0, x.entity.id), reverse=True)
-        return out[:n]
+        return out if n is None else out[:n]
+
+    SEEN = "microblog.notifications_seen"  # (this device's: when its notifications were last looked at)
+
+    def unseen(self) -> int:
+        """How many notifications arrived since they were last looked at
+        (`mark_seen`), by when they were made."""
+        seen = self.store.get_meta(self.SEEN, 0)
+        return sum(1 for x in self.notifications(None) if (x.entity.created or 0) > seen)
+
+    def mark_seen(self):
+        self.store.set_meta(self.SEEN, self.repo.clock())
+
+    def _note(self, x: Notification) -> dict:
+        """A notification for an app: who did what, with the post it's
+        about (theirs for replies, quotes and mentions; mine otherwise)."""
+        owner = owner_of(x.entity.id)
+        prof = self.engine.get("microblog.profile@1", owner)
+        out = {"kind": x.kind, "name": prof["name"], "identity": identity_text(owner),
+               "created": x.entity.created or 0, "key": None, "card": None}
+        if x.kind == "react":
+            out["key"] = (x.entity.record or {}).get("key")
+        if x.kind in ("reply", "quote", "mention"):
+            out["card"] = self.card(x.entity.id)
+        elif x.kind in ("like", "react", "repost") and x.target != self.me:
+            out["card"] = self.card(x.target, nested=True)
+        return out
 
     def thread(self, eid: bytes) -> tuple[list[bytes], Entity | None, list[Entity]]:
         """(ancestor ids oldest first, the post, direct replies oldest first)."""
@@ -763,12 +803,25 @@ class App:
         eng.refresh()
         prof = eng.get("microblog.profile@1", self.me)
         out = {"route": route, "more": [], "title": prof["name"], "heading": None, "profile": self._profile_view(),
-               "cards": [], "focus": None, "ancestors": [], "replies": [], "tree": [], "tags": [], "newer": None, "older": None}
+               "cards": [], "focus": None, "ancestors": [], "replies": [], "tree": [], "tags": [], "notes": [], "newer": None, "older": None}
         kind = route[0] if route else "home"
         if kind == "home":  # private: the box's mutes apply (never part of a published page)
             muted = self.muted()
-            out.update(title="Home", cards=[self.card(e) for e in eng.get("microblog.home@1", n)
-                                            if owner_of(e) not in muted])
+            got, older = self.home_page(n, bytes.fromhex(route[1]) if len(route) > 1 else None)
+            out.update(title="Home", cards=[self.card(e) for e in got if owner_of(e) not in muted],
+                       older=["home", older.hex()] if older is not None else None)
+        elif kind == "notifications":  # private, like Home
+            before = None
+            if len(route) > 1:
+                c, _, eid = str(route[1]).partition("-")
+                before = (int(c), bytes.fromhex(eid))
+            got = self.notifications(n + 1, before)
+            out.update(title="Notifications", heading="Notifications", notes=[self._note(x) for x in got[:n]])
+            if len(got) > n:
+                last = got[n - 1].entity
+                out["older"] = ["notifications", f"{last.created or 0}-{last.id.hex()}"]
+            if before is None:
+                self.mark_seen()
         elif kind == "bookmarks":
             out.update(title="Bookmarks", heading="Bookmarks", cards=[self.card(e) for e in self.bookmarks()[:n]])
         elif kind in ("feed", "tag"):

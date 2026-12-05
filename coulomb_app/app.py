@@ -807,10 +807,12 @@ class CoulombApp(toga.App):
                                  else self.last_status["summary"], margin_bottom=4)
         self.route = ["home"]
         self.drafts_box = col()
+        self.notes_button = button("Notifications", lambda w: self.open_route(["notifications"]), "quiet")
         asyncio.ensure_future(self._home_loaded())
         asyncio.ensure_future(self._drafts_loaded())
         return col(self.composer(), self.drafts_box, self.sync_detail,
-                   row(h2("Timeline"), spacer(), button("Bookmarks", lambda w: self.open_route(["bookmarks"]), "quiet"),
+                   row(h2("Timeline"), spacer(), self.notes_button,
+                       button("Bookmarks", lambda w: self.open_route(["bookmarks"]), "quiet"),
                        button("Refresh", self.on_sync, "quiet"), align_items="center", margin_top=4, margin_bottom=4),
                    self.page_box)
 
@@ -844,6 +846,9 @@ class CoulombApp(toga.App):
         st = await self.run("Loading", "status", self.pid)
         if st is not FAILED:
             self.show_sync(st)
+        n = await self.run("Loading", "unseen", self.pid)
+        if n is not FAILED and n:
+            self.notes_button.text = f"Notifications {n}"
         await self.refresh_page()
 
     async def refresh_timeline(self):  # (older name)
@@ -875,6 +880,14 @@ class CoulombApp(toga.App):
                 box.add(h2("From others"))
                 for c in v["more"]:
                     box.add(self.card_widget(c))
+        elif kind == "notifications":
+            for x in v["notes"]:
+                what = render.NOTE[x["kind"]] + (f" {x['key']}" if x["key"] else "")
+                box.add(muted(f"{x['name']} {what} · {ago(x['created'])}", margin_top=6))
+                if x["card"] is not None:
+                    box.add(self.card_widget(x["card"], nested=x["kind"] not in ("reply", "quote", "mention")))
+            if not v["notes"]:
+                box.add(muted("Nothing yet.", margin_top=M))
         elif kind == "tags":
             for t, n in v["tags"]:
                 box.add(row(button(f"#{t}", lambda w, t=t: self.open_route(["tag", t]), "quiet"),

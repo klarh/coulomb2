@@ -241,3 +241,18 @@ def test_well_known(world):
     out = b"".join(wsgi_app(only, info=small)({"REQUEST_METHOD": "GET", "PATH_INFO": WELL_KNOWN},
                                                lambda s, h: status.append(s)))
     assert status == ["200 OK"] and json.loads(out)["roles"] == {"push": SVC + "push/"}
+
+
+def test_built_servers_read_their_own_sites_in_process(tmp_path):
+    """Behind a proxy that gates the public address (Cloudflare Access), the
+    aggregator reaching its own sites by that address would fail: it reads
+    them in-process, and elsewhere only where web accounts could."""
+    from coulomb.serve import WELL_KNOWN, build, parse_args
+    from coulomb.transport import FetchError
+
+    roles = build(parse_args(["--dev", str(tmp_path / "d"), "--public-url", "https://box.example/",
+                              "--roles", "host,heads,query", "--trust-local"]))
+    agg = roles["/query"].agg
+    assert agg.fetcher.get("https://box.example" + WELL_KNOWN) is not None  # (no network here)
+    with pytest.raises(FetchError, match="not allowed"):
+        agg.fetcher.get("http://127.0.0.1:1/coulomb/identity.cbor")

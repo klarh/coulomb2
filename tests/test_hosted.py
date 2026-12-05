@@ -913,3 +913,66 @@ def test_a_message_menu_and_the_newest_messages(server, monkeypatch):
     assert "message 4" not in body.decode()
     _, page = alice.get(f"/app/menu/person/{urllib.parse.quote(b_id)}?m=nope")
     assert "That message isn't here." in page
+
+
+def test_notifications_home_pages_edit_bookmark_mute(server, monkeypatch):
+    from microblog import app as mb
+
+    alice, bob = Browser(server), Browser(server)
+    alice.post("/app/signup", name="alice", display="Alice", password="correct horse")
+    alice.post("/app/post", text="first of alice")
+    bob.post("/app/signup", name="bob", display="Bob", password="battery staple")
+    alice_ident = follow_by_name(bob, "alice")
+    follow_by_name(alice, "bob")
+    server.web.sync_all(wait=True)
+    _, page = bob.get("/app/")
+    pid = first_id(page)
+    bob.post("/app/post", text="a reply from bob", reply_to=pid, back="/app/")
+    bob.post("/app/react", id=pid, key="🎉", on="1", back="/app/")
+    server.web.sync_all(wait=True)
+
+    _, page = alice.get("/app/")
+    assert "Notifications <b class=dot>2</b>" in page  # (counted at the sync)
+    _, page = alice.get("/app/notifications")
+    assert "Bob</a> replied" in page and "a reply from bob" in page
+    assert "Bob</a> reacted 🎉" in page and "first of alice" in page
+    _, page = alice.get("/app/")
+    assert "<b class=dot>" not in page.split("Notifications")[1][:20]  # (seen)
+
+    # editing a post of one's own
+    _, page = alice.get("/app/edit/" + pid)
+    assert "first of alice</textarea>" in page
+    alice.post("/app/edit", id=pid, text="first of alice, edited", back="/app/")
+    _, page = alice.get("/app/")
+    assert "first of alice, edited" in page
+    _, page = bob.get("/app/edit/" + pid)  # (not someone else's)
+    assert "textarea" not in page and "Not a post of yours" in page
+
+    # bookmarks
+    bob.post("/app/bookmark", id=pid, on="1", back="/app/")
+    assert "Bookmarked" in card_of(bob.get("/app/")[1], pid)
+
+    # muting hides them from Home
+    _, page = bob.get("/app/people/" + alice_ident)
+    assert ">Mute</button>" in page
+    bob.post("/app/mute", identity=alice_ident, on="1", back="/app/people")
+    assert "first of alice" not in bob.get("/app/")[1]
+    bob.post("/app/mute", identity=alice_ident, on="0", back="/app/people")
+
+    # older pages of Home
+    monkeypatch.setattr(mb.App, "view", _small_pages(mb.App.view))
+    _, page = alice.get("/app/")
+    older = re.search(r"href='/app/\?before=([0-9a-f]+)'>older", page).group(1)
+    _, page = alice.get(f"/app/?before={older}")
+    assert "What's happening" not in page and 'class="card' in page
+    _, page = alice.get("/app/notifications")
+    first = "replied" if "replied" in page else "reacted"
+    older = re.search(r"href='/app/notifications\?before=([0-9a-f-]+)'>older", page).group(1)
+    _, page = alice.get(f"/app/notifications?before={older}")
+    assert first not in page and ("replied" in page or "reacted" in page)
+
+
+def _small_pages(view):
+    def small(self, route, n=50, **kw):
+        return view(self, route, 1, **kw)
+    return small
