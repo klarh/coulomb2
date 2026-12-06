@@ -44,7 +44,7 @@ from .box import (
 from .codec import decode, encode
 from .crypto import CryptoError
 from .dm import DMError
-from .ids import entity_of_key, prefix_range
+from .ids import ckey, entity_of_key, prefix_range
 from .index import tag_prefix
 
 STEP = "coulomb.circle-step@1"
@@ -524,6 +524,45 @@ class Circles:
                                 "inner": got[1], "epoch": got[0]["e"]})
         return sorted(out, key=lambda x: (x["created"], x["id"]))
 
+    def newest(self, cid: bytes, before: tuple[int, bytes] | None = None):
+        """Live records of every member, opened and checked, newest first
+        (older than `before`: (created, id)), read lazily: a page costs what
+        it holds (and the records it passes), however long the circle's history."""
+        import heapq
+
+        c = self._c(cid, need="")
+        store, streams = self.repo.store, []
+
+        def member(author, tag, kids):
+            lo, hi = prefix_range(tag_prefix(tag))
+            if before is not None:
+                hi = min(hi, ckey(SEALED, tag, before[0] + 1))
+            while True:
+                got = store.range("time", lo, hi, owner=author, limit=64, reverse=True)
+                for k, _ in got:
+                    e = store.entity(entity_of_key(k))
+                    if not (e and e.live and e.type == SEALED) or (
+                            before is not None and (e.created, e.id) >= before):
+                        continue
+                    yield (-e.created, _neg(e.id), e, kids, author)
+                if len(got) < 64:
+                    return
+                hi = got[-1][0]
+
+        for tb, (kids, members) in self._groups(c).items():
+            for author in members:
+                streams.append(member(author, content_tag(tb, author), kids))
+        seen = set()
+        for _, _, e, kids, author in heapq.merge(*streams):
+            if e.id in seen:
+                continue
+            got = self._open_member(e, kids)
+            if got is None:
+                continue
+            seen.add(e.id)
+            yield {"id": e.id, "author": author, "created": e.created, "edited": e.entry.get("m"),
+                   "inner": got[1], "epoch": got[0]["e"]}
+
     def find(self, eid: bytes) -> tuple[bytes, dict] | None:
         """(circle id, record) of a sealed circle record we can open."""
         e = self.repo.store.entity(eid)
@@ -794,3 +833,8 @@ class Circles:
             except CircleError:
                 pass
         return changed
+
+
+def _neg(b: bytes) -> bytes:
+    """Bytes that sort the other way round (for merging newest first)."""
+    return bytes(255 - x for x in b)

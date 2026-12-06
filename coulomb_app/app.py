@@ -56,6 +56,8 @@ BACKOFF = (5, 300)  # seconds: first retry, longest wait
 POLL = (20, 120, 600)
 LIVE = (4, 30)  # seconds between light chat checks (`receive`): a chat (or the list) open, otherwise
 LOCK, GLOBE = "🔒", "🌐"  # end-to-end encrypted; anyone can read it
+CHAT_PAGE = 50  # messages a chat shows at first, and each time "Earlier messages" adds
+SHOWN_MAX = 2000  # messages a chat holds when scrolled back that far
 RUN_MS = 5 * 60_000  # a sender's messages closer together than this show their name once  # seconds between background syncs: a conversation open, otherwise, longest after failures
 
 VIEWS = (("home", "Home"), ("site", "Site"), ("people", "People"), ("messages", "Chat"), ("devices", "Devices"),
@@ -1842,7 +1844,9 @@ class CoulombApp(toga.App):
     def open_chat(self, kind: str, cid: str, name: str = ""):
         self.msg_view = "chat"
         self.chat_sig, self.menu_open = None, None
-        self.chat = {"kind": kind, "id": cid, "name": name, "mod": False, "mods": set()}
+        # ("from": the oldest page shown, its place: None, the newest page only; "older": the page before it)
+        self.chat = {"kind": kind, "id": cid, "name": name, "mod": False, "mods": set(), "from": None,
+                     "older": None}
         self.chat_title = col(flex=1)
         self.chat_title.add(h2(name or ""))
         self.msg_list = col()
@@ -1868,6 +1872,18 @@ class CoulombApp(toga.App):
                   "messages")
         asyncio.ensure_future(self._chat_loaded())
 
+    async def _earlier(self):
+        """The page before the oldest shown, above it (and kept as new messages come)."""
+        kind, cid, before = self.chat["kind"], self.chat["id"], self.chat.get("older")
+        if not before:
+            return
+        method = {"person": "conversation_page", "group": "group", "room": "room"}[kind]
+        got = await self.run("Loading", method, self.pid, cid, CHAT_PAGE, before)
+        if got is FAILED or got.get("from") is None:
+            return
+        self.chat["from"] = got["from"]
+        await self._chat_loaded()
+
     def _title(self, name: str, private: bool, sub: str):
         self.chat["name"] = name
         self.chat_title.clear()
@@ -1875,10 +1891,12 @@ class CoulombApp(toga.App):
 
     async def _chat_loaded(self):
         kind, cid = self.chat["kind"], self.chat["id"]
+        page = (SHOWN_MAX, None, self.chat["from"]) if self.chat["from"] else (CHAT_PAGE,)
         if kind == "person":
-            ms = await self.run("Loading", "conversation", self.pid, cid)
-            if ms is FAILED:
+            got = await self.run("Loading", "conversation_page", self.pid, cid, *page)
+            if got is FAILED:
                 return
+            ms, self.chat["older"] = got["messages"], got.get("older")
             self._title(self.chat["name"] or short_id(cid), True, "end-to-end encrypted")
             for m in ms:
                 via = m.get("via", "")
@@ -1890,17 +1908,19 @@ class CoulombApp(toga.App):
             if ms:
                 await self.run("Saving", "mark_read", self.pid, cid)
         elif kind == "group":
-            g = await self.run("Loading", "group", self.pid, cid)
+            g = await self.run("Loading", "group", self.pid, cid, *page)
             if g is FAILED:
                 return self.go("messages")
+            self.chat["older"] = g.get("older")
             self._title(g["name"] or "Unnamed group", True, f"{len(g['members'])} in the group · " + ", ".join(
                 "You" if m["me"] else (m["name"] or short_id(m["identity"])) for m in g["members"]))
             self._thread(g["messages"], names=True)
             await self.run("Saving", "mark_read", self.pid, cid)
         else:
-            r = await self.run("Loading", "room", self.pid, cid)
+            r = await self.run("Loading", "room", self.pid, cid, *page)
             if r is FAILED:
                 return self.go("messages")
+            self.chat["older"] = r.get("older")
             if not r["ready"]:
                 self._title(self.chat["name"] or "A room", False, "reading…")
                 self.msg_list.clear()
@@ -1917,13 +1937,16 @@ class CoulombApp(toga.App):
         """Day separators; in groups and rooms, a sender's name once per run of
         their messages. Redrawn only when something changed; follows the
         newest message if you were there (or it's the first look)."""
-        sig = repr((msgs, self.chat.get("mod")))
+        sig = repr((msgs, self.chat.get("mod"), self.chat.get("older")))
         if sig == self.chat_sig:
             return
         end = self.chat_sig is None or self._near_end()
         self.chat_sig, self.menu_open = sig, None
         box = self.msg_list
         box.clear()
+        if self.chat.get("older"):
+            box.add(row(spacer(), button("Earlier messages", lambda w: asyncio.ensure_future(self._earlier()),
+                                         "quiet"), spacer(), margin_bottom=4))
         day, prev = None, None
         for m in msgs:
             d = time.strftime("%Y-%m-%d", time.localtime((m.get("at") or 0) / 1000))

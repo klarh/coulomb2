@@ -440,6 +440,27 @@ front end's Everyone and stranger pages come from its query service.
 It keeps a token index only, never post text. The oldest posts leave first, and edits and
 deletions are followed. Design: C.A.
 
+## Deploying in pieces
+
+One `coulomb-serve` runs everything. To run each part where it's cheapest:
+
+* **Sites in object storage** (S3, R2, B2, MinIO), read from the bucket or a CDN in front of it:
+
+      COULOMB_S3_KEY=… COULOMB_S3_SECRET=… coulomb-serve --roles all \
+          --sites-s3 https://ENDPOINT/BUCKET --sites-url https://sites.example/
+
+  Heads and identity files stay in the store too (the authority); everything else is only in
+  the bucket.
+* **The stateless roles as a function**: `coulomb.serverless.handler` (AWS Lambda, payload 2.0),
+  configured from `COULOMB_*` environment variables (see its docstring), on a shared Postgres
+  store. Mailbox waits are capped short there.
+* **A server** for the web front end, the aggregation roles and long-polling mailboxes.
+
+Phones and browsers can be woken by their platform instead of a mailbox: Web Push is always on
+(the VAPID key is in `/.well-known/coulomb.json`), APNs with `--apns-key KEY.p8 --apns-key-id …
+--apns-team … --apns-topic BUNDLE_ID`, FCM with `--fcm-account service-account.json`. A device
+switches with `Profile.set_push_channel`. Signed-in web accounts are woken in-process.
+
 ## Status
 
 Milestones M0–M5 of the design are implemented and tested (`tests/test_m*.py`).

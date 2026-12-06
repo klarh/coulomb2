@@ -101,7 +101,8 @@ def follow_by_name(b, name):
     _, page = b.get("/app/people")
     row = re.search(rf"<tr><td><a href='/app/people/[^']+'>{name}</a>.*?</tr>", page).group(0)
     ident = re.search(r"name=identity value='([^']+)'", row).group(1)
-    b.post("/app/follow", identity=ident, location=BASE + f"s/{name}/", back="/app/people")
+    loc = re.search(r"name=location value='([^']+)'", row)
+    b.post("/app/follow", identity=ident, location=loc.group(1) if loc else BASE + f"s/{name}/", back="/app/people")
     return ident
 
 
@@ -906,8 +907,14 @@ def test_a_message_menu_and_the_newest_messages(server, monkeypatch):
     shown = re.findall(r"message (\d)", page)
     assert shown[-3:] == ["2", "3", "4"] and "0" not in shown[:-1] and "Earlier messages" in page
     assert "<form method=post action=/app/messages/react class=picks>" not in page  # (no menus in the page)
-    _, page = alice.get(here + "?n=6")
-    assert "message 0" in page and "Earlier messages" not in page
+    earlier = re.search(r"class=earlier href='([^']+)' data-before='([^']+)'", page)
+    _, older = alice.get(earlier.group(1))  # (a page of older ones; the script puts them above)
+    def thread(page):
+        return re.findall(r"message (\d)", page.split("<div class=thread>", 1)[1].split("<form", 1)[0])
+
+    assert thread(older) == ["0", "1"] and "Earlier messages" not in older and "Latest messages" in older
+    _, page = alice.get(here + "?from=" + urllib.parse.quote(earlier.group(2)))  # (what's shown, refreshed)
+    assert thread(page) == ["2", "3", "4"] and "Earlier messages" in page
     ref = re.findall(r"data-ref='([^']+)'", page)[-1]
     link = f"/app/menu/person/{urllib.parse.quote(b_id)}?m={urllib.parse.quote(ref)}"
     assert f"<a class=more href='{link}'" in page
@@ -1096,3 +1103,118 @@ def test_one_post_of_a_page(server):
     assert body.count("<article") == 1 and "second" in body and "first" not in body and "🎉 1" in body
     _, headers, body = server.web.handle("GET", "/app/", b"", {"cookie": alice.cookie, "x-part": "#p-nope"})
     assert "X-Fragment" not in headers and b"<header" in body  # (not on the page: the whole page)
+
+
+def test_sync_when_due_or_woken(server):
+    """Accounts sync often only with a page open, else rarely; a wake-up syncs
+    at once: a site they follow here changed, or their push mailbox was woken."""
+    import time
+
+    alice, bob = Browser(server), Browser(server)
+    alice.post("/app/signup", name="alice", password="correct horse")
+    bob.post("/app/signup", name="bob", password="battery staple")
+    a_id = follow_by_name(bob, "alice")
+    server.web.sync_all(wait=True)
+    web, now = server.web, time.time()
+    accts = web.accounts
+    assert web.sync_due(now) == []  # (just synced)
+    accts["alice"].seen, accts["bob"].seen = 0, now  # (alice: no page open; bob: one open)
+    for a in accts.values():
+        a.synced = now - 100
+    assert web.sync_due(now, wait=True) == ["bob"]  # (100 s: past the open page's 20, short of the idle 600)
+    accts["alice"].synced = now - web.idle_every - 1
+    assert web.sync_due(now, wait=True) == ["alice"]
+
+    # a followed site here changes: its followers are woken (not by the clock)
+    accts["bob"].seen = 0
+    alice.post("/app/post", text="fresh news", back="/app/")
+    assert accts["bob"].woken
+    assert "bob" in web.sync_due(time.time(), wait=True)
+    assert "fresh news" in bob.get("/app/")[1]
+
+    # a message: the sender wakes the recipient's push mailbox (alice doesn't follow bob)
+    accts["alice"].woken = False
+    bob.post("/app/send", identity=a_id, text="psst", back="/app/messages")
+    assert accts["alice"].woken and accts["alice"].mailbox is not None
+    web.sync_due(time.time(), wait=True)
+    assert "psst" in alice.get("/app/messages")[1]
+
+
+class FakeS3:
+    """Just enough S3 to keep objects: PUT, GET, DELETE (path style)."""
+
+    def __init__(self):
+        import threading
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        objects = self.objects = {}
+
+        class H(BaseHTTPRequestHandler):
+            def _body(self):
+                return self.rfile.read(int(self.headers.get("Content-Length") or 0))
+
+            def do_PUT(self):
+                assert self.headers["Authorization"].startswith("AWS4-HMAC-SHA256 ")
+                objects[self.path] = (self._body(), self.headers.get("Cache-Control"))
+                self.send_response(200)
+                self.end_headers()
+
+            def do_GET(self):
+                got = objects.get(self.path)
+                self.send_response(200 if got else 404)
+                self.end_headers()
+                self.wfile.write(got[0] if got else b"")
+
+            def do_DELETE(self):
+                objects.pop(self.path, None)
+                self.send_response(204)
+                self.end_headers()
+
+            def log_message(self, *a):
+                pass
+
+        self.srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
+        self.url = f"http://127.0.0.1:{self.srv.server_address[1]}"
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+
+
+def test_sites_in_object_storage(tmp_path):
+    """--sites-s3: a site's files in a bucket, read from its own address (a CDN's);
+    heads and identities in the store too, everything else only in the bucket."""
+    from coulomb.transport import S3Target
+
+    s3 = FakeS3()
+    server = Server(tmp_path, sites_url="https://sites.test/", bucket=S3Target(s3.url, "b", "AK", "SK", prefix="p/"))
+    try:
+        alice, bob = Browser(server), Browser(server)
+        alice.post("/app/signup", name="alice", password="correct horse")
+        bob.post("/app/signup", name="bob", password="battery staple")
+        follow_by_name(bob, "alice")
+        alice.post("/app/post", files=[("dot.png", PNG)], text="from the bucket", alt="a dot", back="/app/")
+        server.web.sync_all(wait=True)
+        page = bob.get("/app/")[1]
+        assert "from the bucket" in page  # (read back through the bucket)
+        host, kv = server.roles["/host"], server.roles["/host"].kv
+        keys = [k for k in s3.objects if k.startswith("/b/p/alice/")]
+        assert "/b/p/alice/coulomb/views/mine/head.cbor" in keys and "/b/p/alice/coulomb/identity.cbor" in keys
+        objs = [k for k in keys if "/coulomb/o/" in k]
+        assert objs and all(kv.get("site/alice", k[len("/b/p/alice/"):]) is None for k in objs)  # (bucket only)
+        assert kv.get("site/alice", "coulomb/views/mine/head.cbor") is not None  # (heads: the store too)
+        assert s3.objects["/b/p/alice/coulomb/views/mine/head.cbor"][1] == "no-cache"
+        assert any(s3.objects[k][0] == PNG for k in keys)  # (the image, as the site's blob)
+        site = next(x for x in host.sites() if x["name"] == "alice")
+        assert site["bytes"] >= sum(len(s3.objects[k][0]) for k in objs)  # (the quota counts the bucket's)
+        pid = first_id(page)
+        alice.post("/app/delete", id=pid, back="/app/")
+        assert not any(k in s3.objects for k in [f"/b/p/alice/{layout_obj(pid)}"])
+        assert host.drop("bob") and not any(k.startswith("/b/p/bob/") for k in s3.objects)
+    finally:
+        server.web.stop()
+        s3.srv.shutdown()
+
+
+def layout_obj(pid: str) -> str:
+    from coulomb import layout
+    from coulomb.ids import parse_object
+
+    return layout.obj(parse_object(pid))

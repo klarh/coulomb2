@@ -72,7 +72,7 @@ def test_contacts_wake_each_other_on_static_hosting(world):
     world.build_publish(b, "bob")
     a.sync(world.fetcher)
     a.dm.receive([b.iid])
-    assert b.iid.hex() in a.dm.st["wakes"] and "_wake" not in repr(a.dm.st["history"])
+    assert b.iid.hex() in a.dm.st["wakes"] and "_wake" not in repr(a.dm.log.newest(10_000))
     a.dm.send(b.iid, note("answered"))
     assert not b.dm.wait(0)  # not yet: alice hasn't published
     world.build_publish(a, "alice")
@@ -111,3 +111,32 @@ def test_inbox_and_sequencer_wake_their_devices(world):
     c.dm.wake_pending()
     d.sync(world.fetcher)
     assert "group news" in [x["inner"].get("text") for x in d.dm.receive([c.iid])]
+
+
+def test_a_device_on_a_platform_channel(world):
+    """dm.set_channel: woken through APNs, FCM or Web Push instead of a mailbox;
+    the inbox (and contacts) get the new token."""
+    r, net, inbox, _ = inbox_setup(world, "alice", "bob")
+    a, b = r["alice"], r["bob"]
+    inbox.net = net
+    p = push_service(world, net)
+    sent = []
+
+    class Fake:
+        kind = "fcm"
+        valid = staticmethod(lambda ch: isinstance(ch.get("token"), str))
+        send = staticmethod(sent.append)
+
+    p.add(Fake())
+    use_push(p, b)
+    with pytest.raises(ServiceError, match="bad channel"):
+        b.dm.set_channel({"kind": "apns", "token": "ab" * 32})  # (not configured on this push service)
+    b.dm.set_channel({"kind": "fcm", "token": "phone-1"})
+    assert b.dm.watch() == 1  # (the new token, to the inbox)
+    a.dm.send(b.iid, note("to the phone"))
+    assert sent == [{"kind": "fcm", "token": "phone-1"}] and not b.dm.wait(0)
+    b.dm.set_channel(None)  # (the mailbox again)
+    assert b.dm.watch() == 1
+    world.clock.t += WAKE_EVERY_MS
+    a.dm.send(b.iid, note("to the mailbox"))
+    assert b.dm.wait(0) and len(sent) == 1

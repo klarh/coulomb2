@@ -48,7 +48,8 @@ if TYPE_CHECKING:
 KINDS = {"people": "person", "groups": "group", "rooms": "room"}
 LOCK, GLOBE = "🔒", "🌐"
 RUN_MS = 5 * 60_000  # a sender's messages closer together than this show their name once
-WINDOW = 50  # messages a chat shows (?n= for more)
+WINDOW = 50  # messages a page of a chat holds (older ones: ?before=, a page at a time)
+SHOWN_MAX = 2000  # messages one refresh of what's shown (?from=) brings at most
 WATCH_EVERY_S = 8  # an open page fetches new messages at most this often
 
 
@@ -138,7 +139,7 @@ class Chat(Part):
         elif route.startswith(("groups/", "messages/")):
             gid = form.get("group") or (conv if route.startswith("messages/") else acct.last_group)
             try:
-                members = acct.run(lambda: acct.p.group(gid)["members"]) if gid else []
+                members = acct.run(lambda: acct.p.group(gid, limit=1)["members"]) if gid else []
             except ValueError:  # (left it)
                 members = []
             for m in members + [{"identity": form.get("identity", "").strip()}]:
@@ -254,6 +255,8 @@ class Chat(Part):
         def chat():
             return f"{head}{extra}<div class=thread>{thread()}</div>"
 
+        if "older" in want:  # (a page of older messages, for the script to put above the ones shown)
+            return Fragment(f"<div class=thread>{thread()}</div>")
         if want:
             return Fragment(f"<aside class=chat-aside>{rows() if 'aside' in want else ''}</aside>"
                             f"<section class=chat-main>{chat() if 'chat' in want else ''}"
@@ -271,17 +274,20 @@ class Chat(Part):
                 f"<a class=info href='{info}' title='About'>ⓘ</a></div>")
 
     def _thread(self, d: dict, acct: Account, sess: Session, query: dict) -> str:
-        """The newest messages (?n= widens the window), with day separators;
-        in groups and rooms each run of one sender's messages is named once."""
+        """A page of messages (the newest; ?before=: an older page; ?from=:
+        everything since a place, to refresh what the script shows), with
+        day separators; in groups and rooms each run of one sender's
+        messages is named once. The script loads older pages as the thread
+        is scrolled back, and puts them above."""
         msgs = d["msgs"]
-        try:
-            n = max(WINDOW, min(int(query.get("n") or WINDOW), 100_000))
-        except ValueError:
-            n = WINDOW
         out, day, prev = [], None, None
-        if len(msgs) > n:
-            out.append(f"<a class=earlier href='{d['here']}?n={n + WINDOW}'>Earlier messages</a>")
-        for m in msgs[-n:]:
+        if d.get("from"):  # (the place of the oldest shown: the script refreshes from there)
+            out.append(f"<i class=page-from hidden data-from='{_e(d['from'])}'></i>")
+        if d.get("older"):
+            older = urllib.parse.quote(d["older"])
+            out.append(f"<a class=earlier href='{d['here']}?before={older}' data-before='{_e(d['older'])}'>"
+                       "Earlier messages</a>")
+        for m in msgs:
             dd = day_of(m.get("at") or 0)
             if dd != day:
                 day, prev = dd, None
@@ -296,6 +302,8 @@ class Chat(Part):
                 out.append(f"<div class=sender>{_e(m.get('who') or '')}</div>")
             out.append(self._bubble(m, d, sess))
             prev = m
+        if query.get("before"):
+            out.append(f"<a class=latest href='{d['here']}'>Latest messages</a>")
         return "".join(out) or "<p class=muted>No messages yet.</p>"
 
     def _bubble(self, m: dict, d: dict, sess: Session, more: bool = True) -> str:
@@ -362,11 +370,10 @@ class Chat(Part):
     def _menu_page(self, acct: Account, sess: Session, kind: str, cid: str, query: dict) -> str:
         """GET /app/menu/<kind>/<id>?m=<ref>: one message's actions (a page;
         the script asks for the menu alone: X-Part "<kind>/<id>|menu")."""
-        d = self._load(acct, sess, kind, cid)
+        d = self._load(acct, sess, kind, cid, {})
         if isinstance(d, str):
             return f"<p class=err>{_e(d)}</p>"
-        m = next((m for m in d["msgs"] if str(d["how"](m).get("ref")) == query.get("m", "")
-                  and "notice" not in m and not m.get("deleted")), None)
+        m = d["find"](query.get("m", ""))
         if m is None:
             return f"<p class=muted>That message isn't here.</p><p><a href='{d['here']}'>← Back</a></p>"
         if "menu" in _wanted(query, f"{kind}/{cid}"):
@@ -374,15 +381,19 @@ class Chat(Part):
         return (f"<p><a href='{d['here']}#m-{m['id']}'>← Back</a></p><div class=thread>{self._bubble(m, d, sess, False)}"
                 f"</div>{self._menu(m, d, acct, sess)}")
 
-    def _load(self, acct: Account, sess: Session, kind: str, cid: str) -> dict | str:
-        """What a chat shows: {"kind", "cid", "msgs", "how" (a message's
-        actions), "here", "names" (senders named), "head", "extra",
-        "compose" (query → the box), "mark" (it's read)}; or why not (str)."""
+    def _load(self, acct: Account, sess: Session, kind: str, cid: str, query: dict) -> dict | str:
+        """What a chat shows: {"kind", "cid", "msgs" (a page: `_page_of`),
+        "older" (the cursor of the page before, or None), "find" (ref → a
+        message, shown or not), "how" (a message's actions), "here", "names"
+        (senders named), "head", "extra", "compose" (query → the box), "mark"
+        (it's read)}; or why not (str)."""
         p = acct.p
+        page = _page_of(query, f"{kind}/{cid}")
         local = self.web.local_names()
         q = urllib.parse.quote(cid)
         if kind == "person":
-            msgs = p.conversation(cid)
+            got = p.conversation_page(cid, **page)
+            msgs = got["messages"]
             name = _who(next((c["name"] for c in p.conversations() if c["identity"] == cid), ""), cid, local)
             here = "/app/messages/" + q
             extra = ""
@@ -392,17 +403,28 @@ class Chat(Part):
             for m in msgs:
                 m["who"] = "You" if m.get("mine") else name
                 m["from"] = acct.identity if m.get("mine") else cid
-            return {"kind": kind, "cid": cid, "msgs": msgs, "here": here, "names": False, "extra": extra,
+            def find_person(ref):
+                m = next((m for m in msgs if str(m.get("ref") or "") == ref and "notice" not in m), None) \
+                    or (p.find_message(cid, ref) if ref else None)
+                if m is not None and not m.get("deleted"):
+                    m.setdefault("who", "You" if m.get("mine") else name)
+                    m.setdefault("from", acct.identity if m.get("mine") else cid)
+                    return m
+                return None
+
+            return {"kind": kind, "cid": cid, "msgs": msgs, "older": got["older"], "from": got["from"],
+                    "find": find_person,
+                    "here": here, "names": False, "extra": extra,
                     "head": self._head(name, True, "end-to-end encrypted", "/app/info/person/" + q),
                     "how": lambda m: {"ref": m.get("ref"), "react": "messages/react", "delete": "messages/delete",
                                       "fields": {"conv": cid, "ref": m.get("ref")}},
                     "compose": lambda query: self._composer(
-                        sess, here, msgs, query, "send", {"identity": cid}, "messages/edit",
+                        sess, here, find_person, query, "send", {"identity": cid}, "messages/edit",
                         lambda m: {"conv": cid, "ref": m["ref"]}, "Message (end-to-end encrypted)"),
                     "mark": lambda: msgs and p.mark_read(cid)}
         if kind == "group":
             try:
-                g = p.group(cid)
+                g = p.group(cid, **page)
             except ValueError as e:
                 return str(e)
             here = "/app/groups/" + q
@@ -410,7 +432,18 @@ class Chat(Part):
             for m in msgs:
                 m["who"] = "You" if m.get("mine") else _who(m.get("name") or "", m.get("from") or "", local)
             space = cid[len("circle-"):] if g.get("space") else None  # (a circle's own chat, in its space)
-            return {"kind": kind, "cid": cid, "msgs": msgs, "here": here, "names": True, "extra": "", "space": space,
+            def find_group(ref):
+                m = next((m for m in msgs if str(m.get("ref") or "") == ref and "notice" not in m), None) \
+                    or (p.find_message(cid, ref) if ref else None)
+                if m is not None and not m.get("deleted"):
+                    m.setdefault("who", "You" if m.get("mine") else _who(
+                        m.get("name") or "", m.get("from") or "", local))
+                    return m
+                return None
+
+            return {"kind": kind, "cid": cid, "msgs": msgs, "older": g["older"], "from": g["from"],
+                    "find": find_group,
+                    "here": here, "names": True, "extra": "", "space": space,
                     "head": self._head(g["name"] or "Unnamed group", True,
                                        f"{len(g['members'])} in the group · end-to-end encrypted",
                                        f"/app/circle/{space}/members" if space else "/app/info/group/" + q,
@@ -418,17 +451,17 @@ class Chat(Part):
                     "how": lambda m: {"ref": m.get("ref"), "react": "messages/react", "delete": "messages/delete",
                                       "fields": {"conv": cid, "ref": m.get("ref")}},
                     "compose": lambda query: self._composer(
-                        sess, here, msgs, query, "groups/send", {"group": cid}, "messages/edit",
+                        sess, here, find_group, query, "groups/send", {"group": cid}, "messages/edit",
                         lambda m: {"conv": cid, "ref": m["ref"]}, "Message the group"),
                     "mark": lambda: any("notice" not in m for m in msgs) and p.mark_read(cid)}
         try:
-            r = p.room(cid)
+            r = p.room(cid, **page)
         except ValueError as e:
             return str(e)
         here = "/app/rooms/" + q
         if not r["ready"]:
-            return {"kind": kind, "cid": cid, "msgs": [], "here": here, "names": True, "extra": "", "head": "",
-                    "waiting": True, "how": lambda m: {},
+            return {"kind": kind, "cid": cid, "msgs": [], "older": None, "find": lambda ref: None, "here": here,
+                    "names": True, "extra": "", "head": "", "waiting": True, "how": lambda m: {},
                     "compose": lambda query: button(sess, "rooms/leave", "Leave", here, room=cid),
                     "mark": lambda: None}
         mods = {x["identity"] for x in r["mods"]} | {r["owner"]}
@@ -447,21 +480,31 @@ class Chat(Part):
             return {"ref": m["id"], "react": "rooms/react", "delete": "rooms/delete",
                     "fields": {"room": cid, "msg": m["id"]}, "more": f"<div class=mod-acts>{more}</div>" if more else ""}
 
-        return {"kind": kind, "cid": cid, "msgs": r["messages"], "here": here, "names": True, "extra": "",
+        def find_room(mid):
+            m = next((m for m in r["messages"] if m["id"] == mid), None) or (p.room_message(cid, mid) if mid else None)
+            if m is not None:
+                m["ref"] = m["id"]
+                m.setdefault("who", "You" if m["mine"] else (m["name"] or m["from"][:16] + "…"))
+            return m
+
+        return {"kind": kind, "cid": cid, "msgs": r["messages"], "older": r["older"], "from": r["from"],
+                "find": find_room,
+                "here": here, "names": True, "extra": "",
                 "head": self._head(r["name"], False, _e(r["about"]) if r["about"] else "anyone can read it",
                                    "/app/info/room/" + q),
                 "how": how,
                 "compose": lambda query: self._composer(
-                    sess, here, r["messages"], query, "rooms/say", {"room": cid}, "rooms/edit",
+                    sess, here, find_room, query, "rooms/say", {"room": cid}, "rooms/edit",
                     lambda m: {"room": cid, "msg": m["id"]}, "Say something (anyone can read it)"),
                 "mark": lambda: p.mark_room_read(cid)}
 
     def _chat_page(self, acct: Account, sess: Session, kind: str, cid: str, query: dict) -> str:
         """A conversation, a group or a room (`_split`: with the list beside it)."""
-        d = self._load(acct, sess, kind, cid)
+        d = self._load(acct, sess, kind, cid, query)
         if isinstance(d, str):
             return f"<p class=err>{_e(d)}</p>"
-        d["mark"]()
+        if not query.get("before"):  # (an older page isn't reading what's new)
+            d["mark"]()
         if d.get("waiting"):
             return self._split(acct, query, kind, cid, "", lambda: "<p class=muted>Reading the room…</p>",
                                lambda: d["compose"](query))
@@ -469,11 +512,12 @@ class Chat(Part):
                            lambda: d["compose"](query), d["extra"], alone=bool(d.get("space")))
 
     @staticmethod
-    def _composer(sess: Session, here: str, msgs: list[dict], query: dict, send: str, to: dict, edit: str,
+    def _composer(sess: Session, here: str, find, query: dict, send: str, to: dict, edit: str,
                   ref_fields, placeholder: str) -> str:
-        """The box at the bottom: a new message, or (?reply=) a reply, or (?edit=) an edit of mine."""
-        by_ref = {str(m.get("ref") or ""): m for m in msgs if m.get("ref") is not None}
-        reply, editing = by_ref.get(query.get("reply", "")), by_ref.get(query.get("edit", ""))
+        """The box at the bottom: a new message, or (?reply=) a reply, or (?edit=) an edit of mine
+        (`find`: ref → the message, wherever it is in the chat)."""
+        reply = find(query["reply"]) if query.get("reply") else None
+        editing = find(query["edit"]) if query.get("edit") else None
         if editing is not None and not editing.get("mine"):
             editing = None
         fields = {**to, "back": here}
@@ -653,7 +697,7 @@ class Chat(Part):
             return (top + f"<h2>{_e(name)} {LOCK}</h2><p>{profile}{acts}</p><p class=muted><code>{_e(cid)}</code></p>")
         if kind == "group":
             try:
-                g = p.group(cid)
+                g = p.group(cid, limit=1)  # (its members: no need for its messages)
             except ValueError as e:
                 return top + f"<p class=err>{_e(e)}</p>"
             rows = "".join(
@@ -673,7 +717,7 @@ class Chat(Part):
                     f"<h3>{len(g['members'])} in the group</h3><table>{rows}</table>{add}{code}"
                     + button(sess, "groups/leave", "Leave the group", "/app/messages", group=cid))
         try:
-            r = p.room(cid)
+            r = p.room(cid, limit=1)  # (what it is: no need for its messages)
         except ValueError as e:
             return top + f"<p class=err>{_e(e)}</p>"
         join = f"{self.web.public}app/rooms/join?" + urllib.parse.urlencode({"code": r["code"]})
@@ -752,6 +796,18 @@ class Chat(Part):
         acct.p.react_message(form["conv"], form["ref"], key, on)
         if on:
             acct.recent = [key, *(k for k in acct.recent if k != key)][:12]
+
+
+def _page_of(query: dict, target: str) -> dict:
+    """Which page of a chat a request is for: an older one (?before=), what
+    the script shows (?from=, or X-From when its X-Part names this chat:
+    since its oldest, to refresh it), or the newest."""
+    if query.get("before"):
+        return {"limit": WINDOW, "before": query["before"]}
+    since = query.get("from") or (query.get("_from") if _wanted(query, target) else None)
+    if since:
+        return {"limit": SHOWN_MAX, "after": since}
+    return {"limit": WINDOW}
 
 
 def _wanted(query: dict, target: str) -> set[str]:

@@ -17,6 +17,7 @@ against the home, then the mirrors (see `destinations`).
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import os
 import shutil
@@ -127,6 +128,7 @@ class Profile:
         self.base = client.base / "profiles" / pid
         self.dir = self.base / "device"
         self._app: App | None = None
+        self._scanned: dict = {}  # destination -> (what it depends on, journal seq scanned to, publishable paths)
 
     # --- files -------------------------------------------------------------------------------
 
@@ -768,10 +770,22 @@ class Profile:
         """How many publishable paths haven't reached destination `d` (None:
         it has never been published to, so everything)."""
         store, repo = self.repo.store, self.repo
-        cursor = store.target_cursor(dst.build(d).name)
+        name = dst.build(d).name
+        cursor = store.target_cursor(name)
         if cursor is None:
             return None
-        n = sum(1 for p in store.journal_paths(cursor) if repo.publishable(p))
+        # Only what's new in the journal is looked at: what was looked at before (since the
+        # cursor) is remembered, unless what decides publishability changed meanwhile.
+        subs = hashlib.sha256(b"".join(i + b for i, b in store.q("SELECT id, body FROM subs ORDER BY id"))).digest()
+        key = (cursor, repo.is_publisher(), repo.is_admin, subs)
+        was = self._scanned.get(name)
+        upto, found = (was[1], set(was[2])) if was and was[0] == key else (cursor, set())
+        top = store.q1("SELECT MAX(seq) FROM journal")[0] or 0
+        check = repo.publishable_check()
+        found |= {p for (p,) in store.q("SELECT DISTINCT path FROM journal WHERE seq>? AND seq<=?", upto, top)
+                  if p not in found and check(p)}
+        self._scanned[name] = (key, top, frozenset(found))
+        n = len(found)
         if d["kind"] == "webdir":  # in the shadow copy, not yet in the folder itself
             from .webfolder import queued
 
@@ -1056,7 +1070,9 @@ class Profile:
         return {"services": [{"kind": s["kind"], "url": s["url"], "key": b32(s["key"])}
                              for s in self.repo.authority.services],
                 "witnesses": self.settings.get("witnesses") or {"list": [], "k": 1},
-                "push": {"url": p["url"], "key": b32(p["key"])} if p else None,
+                "push": {"url": p["url"], "key": b32(p["key"]),
+                         "channel": (self.repo.dm.st["push"].get("channel") or {}).get("kind", "mailbox")}
+                if p else None,
                 "admin": self.repo.is_admin}
 
     def set_push(self, url: str | None = None, key: str | None = None) -> dict:
@@ -1067,6 +1083,14 @@ class Profile:
             self.repo.dm.wake_ref()  # register now, so a wrong address shows at once
         else:
             self.repo.dm.set_push(None)
+        return self.services()
+
+    def set_push_channel(self, channel: dict | None) -> dict:
+        """Be woken through the phone's or browser's platform (the token or
+        subscription it handed the app: {"kind": "apns"|"fcm", "token"} or
+        {"kind": "webpush", "endpoint"}), or None: the mailbox again."""
+        self.repo.dm.set_channel(channel)
+        self.repo.dm.watch()
         return self.services()
 
     def push_info(self) -> dict | None:
@@ -1161,12 +1185,34 @@ class Profile:
         conv = conv.strip()
         return parse_identity(conv) if conv.startswith("c1i") else conv
 
-    def conversation(self, identity: str) -> list[dict]:
+    def conversation(self, identity: str, limit: int | None = None, before: str | None = None,
+                     after: str | None = None) -> list[dict]:
         """[{"id", "ref", "at", "mine", "text", "edited", "deleted", "reactions":
         {emoji: {"n", "mine", "names"}}, "reply": {"ref", "name", "text"}} or
-        {"id", "at", "notice"}], oldest first."""
+        {"id", "at", "notice"}], oldest first: all of it, or a page (see
+        `conversation_page`)."""
+        return self.conversation_page(identity, limit, before, after)["messages"]
+
+    def conversation_page(self, identity: str, limit: int | None = 50, before: str | None = None,
+                          after: str | None = None) -> dict:
+        """{"messages": the newest `limit` older than `before` (a cursor) and
+        none older than `after` (one: to refresh what's shown), oldest first;
+        "older": the cursor for the page before it, or None}."""
         iid = parse_identity(identity.strip())
-        return [self._msg(m) for m in self.chat.conversation(iid)]
+        got, more = self.chat.conversation_page(iid, limit, _cursor(before), _cursor(after))
+        return {"messages": [self._msg(m) for m in got], "older": _cursor_of(got) if more else None,
+                "from": _cursor_of(got)}
+
+    def find_message(self, conv: str, ref: str) -> dict | None:
+        """One message of a conversation or group, by its ref (for a reply or an edit of one not shown)."""
+        c = self._conv(conv)
+        try:
+            x = self.chat._find(c, bytes.fromhex(ref))
+        except ValueError:
+            return None
+        if x is None or x.get("deleted") or "notice" in x:
+            return None
+        return self._msg(self.chat._shown(x))
 
     def mark_read(self, conv: str):
         self.chat.mark_read(self._conv(conv))
@@ -1189,22 +1235,26 @@ class Profile:
                 "groups": [{"id": g["id"], "name": g["name"], "members": len(g["members"]), "at": g["at"],
                             "last": g["last"], "unread": g["unread"], "kind": g["kind"]} for g in self.chat.groups()]}
 
-    def group(self, gid: str) -> dict:
+    def group(self, gid: str, limit: int | None = None, before: str | None = None, after: str | None = None) -> dict:
         """{"id", "name", "code", "members": [{"identity", "name", "me"}],
-        "messages": [{"id", "at", "mine", "text", "from", "name"} or {"id", "at", "notice"}]}."""
+        "messages": [{"id", "at", "mine", "text", "from", "name"} or {"id",
+        "at", "notice"}] (all, or a page: as `conversation_page`), "older"}."""
         g = self.chat.group(gid)
         me = self.repo.iid
         members = [{"identity": identity_text(i), "name": self.app.name(i) or "", "me": i == me}
                    for i in g["members"]]
         msgs = []
-        for m in self.chat.group_messages(gid):
+        got, more = self.chat.group_page(gid, limit, _cursor(before), _cursor(after))
+        older, first = _cursor_of(got) if more else None, _cursor_of(got)
+        for m in got:
             name = self.app.name(m["from"]) or "" if "from" in m else None
             m = self._msg(m)
             if name is not None:
                 m["name"] = name
             msgs.append(m)
         return {"id": g["id"], "name": g["name"], "code": g["code"], "space": bool(g.get("space")), "members": sorted(
-            members, key=lambda x: (not x["me"], x["name"].lower() or x["identity"])), "messages": msgs}
+            members, key=lambda x: (not x["me"], x["name"].lower() or x["identity"])), "messages": msgs,
+            "older": older, "from": first}
 
     def create_group(self, name: str, identities: list[str]) -> dict:
         """An end-to-end encrypted group (MLS, C.B.9) with you and people you follow."""
@@ -1273,21 +1323,28 @@ class Profile:
         return {"can_create": self.repo.authority.service("sequencer") is not None,
                 "rooms": sorted(out, key=lambda x: (x["name"].lower(), x["id"]))}
 
-    def room(self, rid: str) -> dict:
+    def room(self, rid: str, limit: int | None = None, before: str | None = None, after: str | None = None) -> dict:
         """{"id", "name", "about", "code", "owner", "ready", "messages": [{"id",
         "from", "name", "at", "text", "edited", "mine", "reply": {"id",
-        "name", "text"}, "reactions": {key: {"n", "mine", "names"}}}]}."""
+        "name", "text"}, "reactions": {key: {"n", "mine", "names"}}}] (all, or
+        a page: as `conversation_page`), "older"}."""
         r, room = self.chat.rooms, parse_object(rid.strip())
         if room not in r.joined():
             raise ValueError("you're not in that room")
         rec = r.room(room) or {}
         mod = bool(rec) and r.is_mod(room)
-        msgs = r.messages(room, hidden=mod)
+        msgs, more = r.page(room, limit, _cursor(before), hidden=mod, after=_cursor(after))
+        older, first = _cursor_of(msgs) if more else None, _cursor_of(msgs)
         by_id = {m["id"]: m for m in msgs}
+
+        def reply_of(mid):
+            if mid not in by_id:  # (on an older page)
+                by_id[mid] = r.message(room, mid, hidden=mod)
+            return by_id[mid]
         me, name = self.repo.iid, self.app.name
 
         def shown(m):
-            rep = by_id.get(m["reply"]) if m["reply"] else None
+            rep = reply_of(m["reply"]) if m["reply"] else None
             return {"id": object_text(m["id"]), "from": identity_text(m["from"]), "name": name(m["from"]) or "",
                     "at": m["at"], "text": m["text"], "edited": m["edited"], "mine": m["mine"],
                     "reply": None if m["reply"] is None else {
@@ -1311,7 +1368,18 @@ class Profile:
                 "mine": owner_of(room) == me, "mod": mod, "mods": who(set(mods) - {owner_of(room)}),
                 "banned": who(banned) if mod else [],
                 "people": who(set(r.people(room)) - set(mods) - banned - {me}) if mod else [],
-                "messages": [shown(m) for m in msgs]}
+                "messages": [shown(m) for m in msgs], "older": older, "from": first}
+
+    def room_message(self, rid: str, mid: str) -> dict | None:
+        """One message of a room, by its id (for a reply to one not shown)."""
+        r, room = self.chat.rooms, parse_object(rid.strip())
+        m = r.message(room, parse_object(mid.strip()), hidden=bool(r.room(room)) and r.is_mod(room))
+        if m is None:
+            return None
+        name = self.app.name
+        return {"id": object_text(m["id"]), "from": identity_text(m["from"]), "name": name(m["from"]) or "",
+                "at": m["at"], "text": m["text"], "mine": m["mine"], "edited": m["edited"], "reactions": {},
+                "reply": None, "hidden": m["hidden"], "images": [], "link": None}
 
     def create_room(self, name: str, about: str = "", listed: bool = True) -> dict:
         """A public room (anyone can read it), ordered by your sequencer;
@@ -1350,9 +1418,10 @@ class Profile:
         or group: sealed, opened here; a room: `ref` is the message's id)."""
         conv = conv.strip()
         if conv.startswith("c1o"):  # a room
-            m = next((m for m in self.room(conv)["messages"] if m["id"] == ref), None)
+            room = parse_object(conv)
+            m = self.chat.rooms.message(room, parse_object(ref), hidden=self.chat.rooms.is_mod(room))
             img = m["images"][i] if m and 0 <= i < len(m["images"]) else None
-            got = img and self.chat.rooms.image(parse_object(conv), parse_object(ref), parse_object(img["id"]))
+            got = img and self.chat.rooms.image(room, parse_object(ref), img["id"])
         else:
             got = self.chat.image(self._conv(conv), bytes.fromhex(ref), int(i))
         if not got:
@@ -1515,3 +1584,20 @@ def parse_iid(identity: str) -> bytes:
 
 
 __all__ = ["Profile", "classify", "normalize_location", "parse_iid"]
+
+
+def _cursor(text: str | None) -> tuple[int, bytes] | None:
+    """A page's place, from its text ("<at>.<id hex>"); None for none (or a bad one)."""
+    if not text:
+        return None
+    at, _, h = str(text).partition(".")
+    try:
+        return int(at), bytes.fromhex(h)
+    except ValueError:
+        return None
+
+
+def _cursor_of(items: list[dict]) -> str | None:
+    """The place of the oldest item shown (a notice has none)."""
+    x = next((x for x in items if "notice" not in x and isinstance(x.get("id"), bytes)), None)
+    return f"{x['at']}.{x['id'].hex()}" if x else None

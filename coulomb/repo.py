@@ -1615,7 +1615,7 @@ class Repo:
         changed_head = not (new is None or new == prep["expect"])
         try:
             # a target whose put_if commits staged files (GitHub) gets one commit per round
-            written = publish_journal(self.store, target, self.publishable, deletes=False, advance=False,
+            written = publish_journal(self.store, target, self.publishable_check(), deletes=False, advance=False,
                                       skip=(head_path,), finish=not (changed_head and put_if is not None))
         except PushRejected:
             return {"head_written": False, "written": [], "reason": "push rejected"}
@@ -1659,7 +1659,7 @@ class Repo:
                 limit = min(limit, end[0])
             if limit > fr.get(w, (0, None))[0]:
                 return {"confirmed": False, "reason": f"writer {b32(w)[:8]} ahead"}
-        done = publish_journal(self.store, target, self.publishable, puts=False)
+        done = publish_journal(self.store, target, self.publishable_check(), puts=False)
         return {"confirmed": True, "deleted": done["deleted"]}
 
     # --- writers and their builder ---------------------------------------------------------
@@ -2185,33 +2185,50 @@ class Repo:
         signed immutable files are safe from anyone; mutable files only from
         the role that produces them (a stale copy would otherwise roll a
         location back). Every device with a publisher grant builds: views,
-        nodes, checkpoints and rendered pages."""
-        if not path.startswith(layout.ROOT):
-            return True  # rendered site files written on this device
-        if path == layout.IDENTITY:
-            return self.is_admin
-        publisher = self.is_publisher()
-        if path.startswith(layout.ROOT + "w/"):
-            wid = self.keys.get("wid")
-            own = wid is not None and path.startswith(layout.writer_head(wid)[: -len(layout.MUTABLE_SUFFIX)])
-            if path.endswith(layout.MUTABLE_SUFFIX):
-                return own
-            return own or publisher  # signed commits: builders republish inbox writers'
-        if path.startswith(layout.ROOT + "o/"):
-            # puts: what our own ops introduced, and what we pulled from inbox
-            # writers (republished to the location); never another fetched copy
-            # -- it could resurrect a payload another device erased. Deletions
-            # (erasure, after a confirmed round) from any publisher.
-            if self.store.q1("SELECT 1 FROM authored WHERE path=?", path) is not None:
-                return True
-            return publisher and not self.store.files.exists(path)
-        if path.startswith(layout.ROOT + "retired/"):
-            return True  # content-addressed, referenced by the signed authority
-        if path.startswith(layout.ROOT + "src/"):
-            # evidence for sources we follow (a lookup's leftovers are not served)
-            public = {b32(s) for s, sub in subscriptions(self.store).items() if not sub["private"]}
-            return publisher and (path.split("/", 3)[2] in public or self.store.files.get(path) is None)
-        return publisher  # views, checkpoints, nodes, packs, catalog
+        nodes, checkpoints and rendered pages. (For many paths at once,
+        `publishable_check`: what it depends on is looked up once.)"""
+        return self.publishable_check()(path)
+
+    def publishable_check(self):
+        """`publishable` as a function of the path, with the authority's grants
+        and the public sources looked up once (and only when needed)."""
+        memo: dict = {}
+
+        def get(k, f):
+            if k not in memo:
+                memo[k] = f()
+            return memo[k]
+
+        publisher = lambda: get("publisher", self.is_publisher)
+        public = lambda: get("public", lambda: {b32(s) for s, sub in subscriptions(self.store).items()
+                                                 if not sub["private"]})
+
+        def check(path: str) -> bool:
+            if not path.startswith(layout.ROOT):
+                return True  # rendered site files written on this device
+            if path == layout.IDENTITY:
+                return get("admin", lambda: self.is_admin)
+            if path.startswith(layout.ROOT + "w/"):
+                wid = get("wid", lambda: self.keys.get("wid"))
+                own = wid is not None and path.startswith(layout.writer_head(wid)[: -len(layout.MUTABLE_SUFFIX)])
+                if path.endswith(layout.MUTABLE_SUFFIX):
+                    return own
+                return own or publisher()  # signed commits: builders republish inbox writers'
+            if path.startswith(layout.ROOT + "o/"):
+                # puts: what our own ops introduced, and what we pulled from inbox
+                # writers (republished to the location); never another fetched copy
+                # -- it could resurrect a payload another device erased. Deletions
+                # (erasure, after a confirmed round) from any publisher.
+                if self.store.q1("SELECT 1 FROM authored WHERE path=?", path) is not None:
+                    return True
+                return publisher() and not self.store.files.exists(path)
+            if path.startswith(layout.ROOT + "retired/"):
+                return True  # content-addressed, referenced by the signed authority
+            if path.startswith(layout.ROOT + "src/"):
+                # evidence for sources we follow (a lookup's leftovers are not served)
+                return publisher() and (path.split("/", 3)[2] in public() or self.store.files.get(path) is None)
+            return publisher()  # views, checkpoints, nodes, packs, catalog
+        return check
 
     def write_site(self, files: dict[str, bytes]):
         """Replace the set of rendered site files with `files` (only changed
@@ -2246,7 +2263,7 @@ class Repo:
         if extra is not None:
             self.write_site(extra)
         self._seal()
-        return publish_journal(self.store, target, self.publishable)
+        return publish_journal(self.store, target, self.publishable_check())
 
 
 class LocalEvidence:

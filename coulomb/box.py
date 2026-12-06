@@ -188,6 +188,8 @@ class Box:
     def __init__(self, repo):
         self.repo = repo
         self._cache: dict[bytes, dict] = {}
+        self._listed: tuple | None = None  # (its keys, the change log rev it reflects, {eid: (created, inner)})
+        self._tags: dict = {}  # box key -> its self tag
 
     @property
     def keyring(self) -> dict:
@@ -218,25 +220,72 @@ class Box:
     def items(self, type_: str | None = None) -> list[tuple[bytes, dict]]:
         """Live box records we can open, oldest first (by creation time):
         those under the self tag of each box key we hold."""
-        repo, out = self.repo, []
+        repo = self.repo
         ring = self.keyring
         box = repo.authority.box
         if box is None:
             return []
+        # Kept up to date from the store's change log (only the entities that
+        # changed since: a box record of ours is an entity of ours under a self
+        # tag); listed again in full when the keys change or the log was pruned.
+        store, key = repo.store, (tuple(sorted(ring)), box["n"])
+        rev = store.change_seq()
+        if self._listed is None or self._listed[0] != key or not self._caught_up(self._listed[1], rev, ring):
+            self._listed = (key, rev, {eid: (created, inner) for created, eid, inner in self._list(ring)})
+        got = sorted(self._listed[2].items(), key=lambda kv: (kv[1][0], kv[0]))
+        return [(eid, inner) for eid, (_, inner) in got if type_ is None or inner.get("type") == type_]
+
+    def _caught_up(self, since: int, rev: int, ring: dict) -> bool:
+        """Apply the entities changed since `since` to the list; False if
+        the log doesn't reach back that far (then it's listed again)."""
+        if rev == since:
+            return True
+        store = self.repo.store
+        low = store.q1("SELECT MIN(rev) FROM changes")[0]
+        if low is None or low > since + 1:
+            return False
+        tags = {self._tag(n, tsk) for n, (_xsk, tsk) in ring.items()}
+        items = self._listed[2]
+        for _, kind, _, eid in store.changes_since(since):
+            if kind != "entity" or not isinstance(eid, bytes):
+                continue
+            e = store.entity(eid)
+            if e is None or e.owner != self.repo.iid:
+                continue
+            got = self._open(e, ring) if e.live and e.type == SEALED and e.record.get("tag") in tags else None
+            if got is None:
+                items.pop(eid, None)
+            else:
+                items[eid] = (e.created, got)
+        self._listed = (self._listed[0], rev, items)
+        return True
+
+    def _tag(self, n, tsk) -> bytes:
+        tag = self._tags.get((n, tsk))
+        if tag is None:
+            tag = self._tags[(n, tsk)] = pair_tag(tsk, x25519.public(tsk), n, n)
+        return tag
+
+    def _open(self, e, ring: dict) -> dict | None:
+        oid = e.entry["v"]
+        inner = self._cache.get(oid)
+        if inner is None:
+            try:
+                inner = open_record(self.repo.iid, e.record, ring)
+            except BoxError:
+                return None  # altered, or a key this device lacks
+            self._cache[oid] = inner
+        return inner
+
+    def _list(self, ring: dict) -> list[tuple[int, bytes, dict]]:
+        repo, out = self.repo, []
         for n, (_xsk, tsk) in ring.items():
-            tag = pair_tag(tsk, x25519.public(tsk), n, n)
-            for k, _ in repo.store.range("time", *prefix_range(tag_prefix(tag)), owner=repo.iid):
+            for k, _ in repo.store.range("time", *prefix_range(tag_prefix(self._tag(n, tsk))), owner=repo.iid):
                 e = repo.store.entity(entity_of_key(k))
                 if not (e and e.live and e.type == SEALED):
                     continue
-                oid = e.entry["v"]
-                inner = self._cache.get(oid)
-                if inner is None:
-                    try:
-                        inner = open_record(repo.iid, e.record, ring)
-                    except BoxError:
-                        continue  # altered, or a key this device lacks
-                    self._cache[oid] = inner
-                if type_ is None or inner.get("type") == type_:
+                inner = self._open(e, ring)
+                if inner is not None:
                     out.append((e.created, e.id, inner))
-        return [(eid, inner) for _, eid, inner in sorted(out, key=lambda x: (x[0], x[1]))]
+        return out
+

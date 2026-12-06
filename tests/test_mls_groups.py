@@ -78,7 +78,7 @@ def test_mls_group_messages_and_removal(world):
     groups = [x.dm.mls_groups() for x in (a, b, c)]
     assert all(len(g) == 1 and g[0]["id"] == gid and g[0]["name"] == "trio" for g in groups)
     assert len({(g[0]["code"], g[0]["epoch"]) for g in groups}) == 1 and groups[0][0]["epoch"] == 3
-    assert not any(x["inner"].get("welcome") for x in b.dm.st["history"])  # no group secrets kept in history
+    assert not any(x["inner"].get("welcome") for x in b.dm.log.newest(10_000))  # no group secrets kept in history
 
     a.dm.send_mls(gid, note("hello, trio"))
     deliver(world, a, "alice", b, c)

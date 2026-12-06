@@ -36,6 +36,7 @@
   const FEEDS = new Set(["/app/", "/app/everyone"]);
   const touch = matchMedia("(pointer: coarse)").matches;
   const $ = (s, r = document) => r.querySelector(s);
+  const $$ = (s, r = document) => [...r.querySelectorAll(s)];
   const busy = new WeakSet();
   let inflight = 0, stale = false;
 
@@ -401,10 +402,19 @@
     return true;
   }
 
+  // Where the thread's oldest shown message is: a chat's parts are asked for
+  // from there (X-From), so what was scrolled back to stays.
+  function shownFrom() {
+    const m = $(".chat-main .thread .page-from");
+    return m ? m.dataset.from : "";
+  }
+
   async function fetchPage(url, init, pieces) {
     inflight++;
     try {
-      const headers = pieces ? {...H, "X-Part": pieces} : H;
+      const headers = pieces ? {...H, "X-Part": pieces} : {...H};
+      const from = pieces && /\|(.*,)?chat(,|$)/.test(pieces) ? shownFrom() : "";
+      if (from) headers["X-From"] = from;
       const res = await fetch(url, {...init, headers, credentials: "same-origin"});
       const type = res.headers.get("content-type") || "";
       if (!type.startsWith("text/html")) return {res, doc: null, text: await res.text()};
@@ -449,6 +459,11 @@
       openMenu(a);
       return;
     }
+    if (a.matches(".chat-main .thread a.earlier")) {
+      ev.preventDefault();
+      earlier();
+      return;
+    }
     const u = new URL(a.href, location.href);
     if (!ours(u)) return;
     const here = u.pathname === location.pathname;
@@ -464,6 +479,42 @@
   });
 
   addEventListener("popstate", () => go(new URL(location.href), false));
+
+  // --- older messages -------------------------------------------------------------------------
+
+  // A chat shows a page of its newest messages; scrolled back to the top, the
+  // page before it comes in above (where the "Earlier messages" link was),
+  // keeping what's in view where it is.
+  let loadingOlder = false;
+  async function earlier() {
+    const t = $(".chat-main .thread"), a = t && $("a.earlier", t);
+    if (!a || loadingOlder) return;
+    loadingOlder = true;
+    try {
+      const {res, doc} = await fetchPage(a.href, {}, part("older"));
+      const nt = doc && $(".thread", doc);
+      if (!res.ok || !nt) { location.href = a.href; return; }
+      $$("a.latest", nt).forEach(x => x.remove());
+      const old = $(".page-from", t);
+      const h = t.scrollHeight, top = t.scrollTop;
+      a.replaceWith(...nt.childNodes);
+      if (old) old.remove();  // (the oldest shown is the new page's now)
+      let prev = null;
+      for (const d of $$(".day", t)) {  // (a day the two pages share is labeled once)
+        if (prev && prev.textContent === d.textContent) d.remove();
+        else prev = d;
+      }
+      t.scrollTop = top + (t.scrollHeight - h);
+    } catch {
+      location.href = a.href;
+    } finally {
+      loadingOlder = false;
+    }
+  }
+  document.addEventListener("scroll", ev => {
+    const t = ev.target;
+    if (t instanceof Element && t.matches(".chat-main .thread") && t.scrollTop < 300) earlier();
+  }, true);
 
   // --- forms --------------------------------------------------------------------------------
 

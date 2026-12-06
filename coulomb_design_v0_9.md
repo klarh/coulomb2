@@ -1623,8 +1623,22 @@ pair(A, B, nA, nB, epoch) = HKDF-SHA256(X25519(A.tag_priv_nA, B.tag_pub_nB),
   latest `dbox` from its device keys (the keyring records' copy is the fallback).
 - **The ratchet** is pure functions over a cbor-able state; a failed decrypt changes nothing.
   KDF choices are listed in the module. The device's messaging state (identity and prekeys,
-  sessions, history) is device-local: `dm.sealed` under the device vault (`dm.cbor` without one),
+  sessions) is device-local: `dm.sealed` under the device vault (`dm.cbor` without one),
   never in the store.
+- **History** is kept beside it in `dm.sqlite` (`dmlog`), one row per item, each sealed by the
+  vault. What queries need sits next to each row as keyed hashes under a key from the sealed state:
+  the conversation, the id and ref, a control's target, and the sender. Times and two flags are in
+  the clear. Everything is read and written a page or an item at a time: a conversation newest
+  first by `(at, id)` cursors, the chat list from a per-conversation latest time, unread counts by
+  query, backup in batches of what's not yet backed up. Nothing about messaging costs in proportion
+  to how much was ever said. Older state, with the history in the sealed blob, moves out on
+  first read.
+- **Chats show pages.** A chat opens on its newest 50 messages. On the web, scrolling to the top
+  loads the page before (`?before=<at>.<id>`, as a fragment). A live refresh asks for everything
+  from the oldest message shown (`X-From`), so what was scrolled back to stays. The apps have an
+  "Earlier messages" button. Without the script, the links work as plain page navigation. Circle
+  chats and public rooms read the same way, newest first from the store's indexes: a reaction is
+  newer than its target, so a page's reactions are among the records read down to it.
 - **Message records.** `coulomb.sealed@1` with `"from": wid` and `"seal": {"ratchet": [slots]}`;
   a slot is `{"h": encrypted header, "k": ratchet ciphertext of K, "i"?: init}`. Differences
   from the plan above:
@@ -2003,9 +2017,28 @@ group when we list a sequencer, else a static-tier one; `all_groups`, `group_add
 
 **Wake-ups (layer 1).** **Implemented** (`services.Push`, `Messenger.set_push`, `watch`,
 `wake_pending`, `wait`; the app's waker; tests in `tests/test_push.py`). As built:
-- **Channels:** a mailbox the device long-polls (`wait`, up to 30 s), and a webhook (an empty
-  POST, for servers). Web Push, APNs and FCM plug in as more channel kinds (`Push.dispatch`);
-  they need platform credentials and aren't built yet.
+- **Channels:** a mailbox the device long-polls (`wait`, up to 30 s), a webhook (an empty
+  POST, for servers), and platform push (`coulomb/platform_push.py`, `Push.add`; tests in
+  `tests/test_push_crypto.py`), so phones and browsers are woken without holding a connection:
+  - **Web Push** (`{"kind": "webpush", "endpoint"}`): an empty POST with a VAPID token (ES256).
+    It's always on: the VAPID key is derived from the service's key, and published in
+    `/.well-known/coulomb.json` (`push.vapid`) for browsers to subscribe with. No payload, so
+    nothing to encrypt.
+  - **APNs** (`{"kind": "apns", "token"[, "sandbox"]}`): a background notification over HTTP/2
+    with a provider token (ES256), from the operator's .p8 key (`--apns-key`, `--apns-key-id`,
+    `--apns-team`, `--apns-topic`). The standard library has no HTTP/2, so a minimal client for
+    one request per connection is included.
+  - **FCM** (`{"kind": "fcm", "token"}`): a high-priority data message through the HTTP v1 API,
+    with an OAuth token from the operator's service account (`--fcm-account`, RS256).
+  - The signatures are pure Python (`p256.py`, RFC 6979 nonces; `rsa.py`; `der.py` reads PKCS #8
+    keys), checked against RFC 6979's vectors and OpenSSL. A token or subscription the platform
+    says is gone is dropped silently: the device registers again when it next runs.
+  - **Devices** switch with `Messenger.set_channel` (the app: `Profile.set_push_channel`). The
+    new token goes to the inbox and the sequencers (`watch` with `replaces`, dropping the old
+    token) and to contacts with the next message. Getting the token from the platform (iOS's
+    `registerForRemoteNotifications`, Firebase on Android, a service worker's
+    `PushManager.subscribe` in the browser build) is the app's part, not built yet; nor is
+    showing a notification, which browsers require for each Web Push message.
 - **Merging:** a mailbox flag is set again at no cost, so every wake-up counts (merging could drop
   one that came just after the device took the last). Channels that cost something per delivery
   merge wake-ups closer together than 2 s.
@@ -2017,6 +2050,11 @@ group when we list a sequencer, else a static-tier one; `all_groups`, `group_add
   - **Our inbox** wakes our devices at each delivery.
   - **A group's sequencer** wakes members at each entry.
   - Registrations (`watch`) last 30 days and are renewed daily by `Messenger.sync`.
+  - **Signed-in web accounts** (the hosted front end, `coulomb_app/hosted.py`) run on the same
+    server as their push service, so they're woken in-process: the push service tells the front
+    end each mailbox it flags (`Push.on_mailbox`), and the content host each site that changes
+    (`Host.on_change`), which wakes the accounts that follow it. They sync every 20 s only while
+    a page of theirs is open, every 10 minutes otherwise, and at once when woken.
 - **The app** long-polls on a thread of its own, syncs at each wake-up, and polls only every
   2 minutes while the push service answers. The browser build keeps polling: a blocking wait
   in its worker would hold up everything else.
@@ -2145,6 +2183,22 @@ service's own key. On top of that:
 
   The push service, the relay (part of the sequencer) and the content host (`--roles host`) are
   in the same program.
+
+  **Deploying in pieces**, so each runs where it's cheapest:
+  - **Sites in object storage** (`--sites-s3 https://ENDPOINT/BUCKET[/PREFIX]` with
+    `--sites-url`; keys in `COULOMB_S3_KEY`, `COULOMB_S3_SECRET`): S3, R2, B2 or MinIO, read by
+    everyone from the bucket's address or a CDN's in front of it. Heads and identity files stay
+    in the store too, which remains the authority (compare-and-swap); everything else is only in
+    the bucket, the store keeping its size for the quota. A copy that doesn't reach the bucket
+    undoes the write, so the device tries again. The server then never serves site files itself.
+  - **Stateless roles as a function** (`coulomb/serverless.py`: AWS Lambda behind a function URL
+    or an API Gateway HTTP API, configured from the environment; tests in
+    `tests/test_serverless.py`): inbox, prekeys, sequencer, witness, push and host, on a shared
+    Postgres store. Instances share nothing else, so any number answer side by side. A mailbox
+    `wait` is capped at 5 s there (a function is billed while a request is open): devices on it
+    use a platform channel instead.
+  - **A server for the rest:** the web front end (signed-in accounts sync in memory) and the
+    aggregation roles (their read state), and long-polling mailboxes.
 
   **A throwaway server for trying things out with friends:** `coulomb-serve --dev DIR` runs every
   role with open enrollment. Its key and its SQLite store live in DIR, so deleting DIR starts over,

@@ -181,13 +181,16 @@ class Service:
             except (ServiceError, FetchError, OSError, ValueError, KeyError, TypeError):
                 pass
 
-    def _watch(self, ns: str, prefix: str, wake) -> bool:
-        """Register a wake token ({"url", "key", "token"} of a push service)."""
+    def _watch(self, ns: str, prefix: str, wake, replaces=None) -> bool:
+        """Register a wake token ({"url", "key", "token"} of a push service);
+        `replaces`: the device's earlier token, dropped (it changed channel)."""
         if not (isinstance(wake, dict) and set(wake) == {"url", "key", "token"} and isinstance(wake["url"], str)
                 and len(wake["url"]) < 400 and isinstance(wake["key"], bytes) and isinstance(wake["token"], bytes)
                 and len(wake["token"]) < 512):
             raise ServiceError("bad wake token")
         key = prefix + _h(wake["token"]).hex()
+        if isinstance(replaces, bytes) and replaces != wake["token"]:
+            self.kv.delete(ns, prefix + _h(replaces).hex())
         if self.kv.get(ns, key) is None and self.kv.count(ns, prefix) >= WATCHERS_MAX:
             raise ServiceError("too many wake tokens")
         self.kv.putc(ns, key, wake, WATCH_TTL_MS)
@@ -333,7 +336,7 @@ class Inbox(IdentityService):
     def watch(self, req):
         """A device registers its wake token: woken at each new item."""
         iid, wid = self.device_of(req)
-        return self._watch(self.ns(iid), f"w/{wid.hex()}/", req["args"].get("wake"))
+        return self._watch(self.ns(iid), f"w/{wid.hex()}/", req["args"].get("wake"), req["args"].get("replaces"))
 
     def items(self, iid: bytes) -> dict[str, dict]:
         """{id hex: item} waiting for `iid`'s devices (for operators and tests)."""
@@ -495,8 +498,9 @@ class Push(Service):
       * `register(channel)` returns a wake token, the channel sealed under a
         key only this service has. Channels: {"kind": "mailbox", "id": 16
         random bytes} (the device long-polls `wait`), {"kind": "webhook",
-        "url"} (a server gets an empty POST). Platform push (Web Push, APNs,
-        FCM) plugs in as more channel kinds (`dispatch`).
+        "url"} (a server gets an empty POST), and platform push (`add`: Web
+        Push, APNs, FCM; see platform_push), so a phone or a browser is
+        woken without holding a connection.
       * `wake(token)` opens the token and pokes the channel; for channels
         that cost something per delivery, wake-ups closer together than
         WAKE_EVERY_MS are merged (a mailbox just stays flagged).
@@ -516,8 +520,24 @@ class Push(Service):
                  sleep: Callable[[float], None] = time.sleep):
         super().__init__(key, kv, clock, net)
         self.sleep = sleep
+        self.wait_max_ms = WAIT_MAX_MS  # (the longest `wait` holds a request: shorter where waiting is billed)
         self._k = hkdf(key.seed, b"coulomb-push-token/v1")
         self.dispatch: dict[str, Callable[[dict], None]] = {"mailbox": self._mailbox, "webhook": self._webhook}
+        # (in the same process: told each mailbox woken, e.g. the web front end's signed-in accounts)
+        self.on_mailbox: list[Callable[[bytes], None]] = []
+        self.platforms: dict = {}  # kind -> sender (platform_push)
+
+    def add(self, sender):
+        """Wake devices through a platform: a sender has `kind`, `valid(channel)`, `send(channel)`."""
+        self.platforms[sender.kind] = sender
+
+        def send(ch, sender=sender):
+            try:
+                sender.send(ch)
+            except Exception:  # noqa: BLE001,S110 -- gone or unreachable: the device syncs when it next runs
+                pass
+
+        self.dispatch[sender.kind] = send
 
     def register(self, req):
         ch = req["args"].get("channel")
@@ -526,7 +546,8 @@ class Push(Service):
              and len(ch["id"]) == 16)
             or (ch["kind"] == "webhook" and set(ch) == {"kind", "url"} and isinstance(ch["url"], str)
                 and ch["url"].startswith("https://") and len(ch["url"]) < 400)
-            or ch["kind"] not in ("mailbox", "webhook"))
+            or (ch["kind"] in self.platforms and self.platforms[ch["kind"]].valid(ch))
+            or ch["kind"] not in ("mailbox", "webhook", *self.platforms))
         if not ok or len(encode(ch)) > 400:
             raise ServiceError("bad channel")
         nonce = os.urandom(12)
@@ -550,6 +571,11 @@ class Push(Service):
 
     def _mailbox(self, ch: dict):
         self.kv.put(self.NS, "m/" + ch["id"].hex(), b"", 2 * WAIT_MAX_MS)
+        for f in list(self.on_mailbox):
+            try:
+                f(ch["id"])
+            except Exception:  # noqa: BLE001,S110 -- a listener's trouble isn't the waker's
+                pass
 
     def _webhook(self, ch: dict):
         try:
@@ -562,7 +588,7 @@ class Push(Service):
         mid, timeout = a.get("id"), a.get("timeout", 0)
         if not (isinstance(mid, bytes) and len(mid) == 16 and isinstance(timeout, int)):
             raise ServiceError("bad request")
-        end = self.clock() + max(0, min(timeout, WAIT_MAX_MS))
+        end = self.clock() + max(0, min(timeout, self.wait_max_ms))
         while True:
             if self.kv.delete(self.NS, "m/" + mid.hex()):
                 return True
@@ -704,7 +730,8 @@ class Sequencer(Service):
         """A member device registers its wake token (signed with any key the
         group had, like a fetch): woken at each new entry."""
         self._group(req, any_key=True)
-        return self._watch(self.NS, f"w/{req['args']['group'].hex()}/", req["args"].get("wake"))
+        return self._watch(self.NS, f"w/{req['args']['group'].hex()}/", req["args"].get("wake"),
+                           req["args"].get("replaces"))
 
     def entries(self, gid: bytes) -> list[tuple[str, dict]]:
         return self.kv.scanc(self.NS, f"e/{gid.hex()}/")

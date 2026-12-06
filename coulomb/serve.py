@@ -107,10 +107,11 @@ STATUS = {200: "200 OK", 204: "204 No Content", 303: "303 See Other", 403: "403 
 
 
 def make_roles(key: SigningKey, kv: KV, fetcher, roles=ROLES, tenants=(), open: bool = False,
-               clock=now_ms, net=None, public_url: str = "http://localhost:8080/", agg=None,
+               clock=now_ms, net=None, public_url: str = "http://localhost:8080/", agg=None, platforms=(),
                **host) -> dict[str, Service]:
     """{path: service} for the chosen roles, sharing one store and key.
     `agg`: the aggregate.Aggregator the aggregation roles share.
+    `platforms`: platform push senders besides Web Push (APNs, FCM).
     `host`: Host options (quota, open_signup)."""
     out: dict[str, Service] = {}
     if agg is None and any(r in AGG_ROLES for r in roles):
@@ -125,7 +126,11 @@ def make_roles(key: SigningKey, kv: KV, fetcher, roles=ROLES, tenants=(), open: 
         elif r == "witness":
             out["/witness"] = Witness(key, fetcher, kv, clock)
         elif r == "push":
-            out["/push"] = Push(key, kv, clock, net)
+            from .platform_push import WebPush
+
+            out["/push"] = push = Push(key, kv, clock, net)
+            for sender in (WebPush(key.seed, public_url), *platforms):
+                push.add(sender)
         elif r == "host":
             out["/host"] = Host(key, kv, clock, net, base_url=public_url, fetcher=fetcher, **host)
         elif r in AGG_ROLES:
@@ -135,6 +140,13 @@ def make_roles(key: SigningKey, kv: KV, fetcher, roles=ROLES, tenants=(), open: 
             out["/" + r] = cls(key, agg, kv, clock, net)
         else:
             raise ValueError(f"unknown role {r!r} (roles: {', '.join(ROLES + AGG_ROLES)})")
+    if net is None:  # (calls between this server's own roles stay in-process; others go over HTTP)
+        from .loopback import LoopNet
+
+        loop = LoopNet(out, public_url)
+        for svc in out.values():
+            if getattr(svc, "net", "absent") is None:
+                svc.net = loop
     return out
 
 
@@ -155,6 +167,13 @@ def server_info(roles: dict[str, Service], public_url: str, open: bool = False, 
     if isinstance(host, Host):
         info["sites"] = host.sites_url + "{name}/"
         info["signup"] = "open" if host.open_signup else "invite"
+    push = roles.get("/push")
+    if isinstance(push, Push) and push.platforms:
+        from .platform_push import b64url
+
+        info["push"] = {"platforms": sorted(push.platforms)}
+        if "webpush" in push.platforms:  # (the applicationServerKey browsers subscribe with)
+            info["push"]["vapid"] = b64url(push.platforms["webpush"].public)
     info["web"] = public_url + "app/" if web else None
     agg = next((s.agg for s in roles.values() if s.kind in AGG_ROLES), None)
     if agg is not None:
@@ -405,9 +424,47 @@ CONFIG = {
     "web": {"enabled": ("web", bool), "dir": ("web_dir", str), "remember_days": ("web_remember_days", int),
             "apps": ("web_apps", list)},
     "tls": {"cert": ("tls_cert", str), "key": ("tls_key", str)},
-    "sites": {"url": ("sites_url", str), "listen": ("sites_listen", str)},
+    "apns": {"key": ("apns_key", str), "key_id": ("apns_key_id", str), "team": ("apns_team", str),
+             "topic": ("apns_topic", str)},
+    "fcm": {"account": ("fcm_account", str)},
+    "sites": {"url": ("sites_url", str), "listen": ("sites_listen", str), "s3": ("sites_s3", str),
+              "s3_region": ("sites_s3_region", str)},
 }
-PATHS = {"key", "web_dir", "tls_cert", "tls_key"}  # (relative to the config file's folder)
+PATHS = {"key", "web_dir", "tls_cert", "tls_key", "apns_key", "fcm_account"}  # (relative to the config file's folder)
+
+
+def platform_senders(apns_key: str | None = None, apns_key_id: str | None = None, apns_team: str | None = None,
+                     apns_topic: str | None = None, fcm_account: str | None = None) -> list:
+    """The APNs and FCM senders configured (`apns_key`: the .p8's text;
+    `fcm_account`: the service account's JSON)."""
+    import json
+
+    from .platform_push import FCM, APNs
+
+    out = []
+    if apns_key:
+        if not (apns_key_id and apns_team and apns_topic):
+            raise SystemExit("coulomb-serve: an APNs key needs its key id, team id and topic (the app's bundle id)")
+        out.append(APNs(apns_key, apns_key_id, apns_team, apns_topic))
+    if fcm_account:
+        out.append(FCM(json.loads(fcm_account)))
+    return out
+
+
+def sites_bucket(url: str, region: str = "auto"):
+    """The sites' object storage, from https://ENDPOINT/BUCKET[/PREFIX] and the
+    COULOMB_S3_KEY and COULOMB_S3_SECRET environment variables."""
+    from .transport import S3Target
+
+    scheme, _, rest = url.partition("://")
+    host, _, path = rest.partition("/")
+    bucket, _, prefix = path.strip("/").partition("/")
+    key, secret = os.environ.get("COULOMB_S3_KEY"), os.environ.get("COULOMB_S3_SECRET")
+    if scheme not in ("http", "https") or not host or not bucket:
+        raise SystemExit(f"coulomb-serve: --sites-s3 is https://ENDPOINT/BUCKET[/PREFIX] (not {url})")
+    if not (key and secret):
+        raise SystemExit("coulomb-serve: --sites-s3 needs COULOMB_S3_KEY and COULOMB_S3_SECRET in the environment")
+    return S3Target(f"{scheme}://{host}", bucket, key, secret, region, prefix + "/" if prefix else "")
 
 
 def load_config(path: str) -> dict:
@@ -528,6 +585,18 @@ def parse_args(argv=None):
     p.add_argument("--tls-key", help="... and this key")
     p.add_argument("--sites-url", help="serve sites from this address of their own (with --sites-listen)")
     p.add_argument("--sites-listen", metavar="HOST:PORT", help="... listening here for it")
+    p.add_argument("--sites-s3", metavar="URL", help="keep the sites in object storage (S3, R2, B2, MinIO: "
+                   "https://ENDPOINT/BUCKET[/PREFIX], keys in COULOMB_S3_KEY and COULOMB_S3_SECRET), read by "
+                   "everyone from --sites-url (the bucket's public address, or a CDN's in front of it)")
+    p.add_argument("--sites-s3-region", default="auto", help="the bucket's region (default: auto, as R2 wants)")
+    g = p.add_argument_group("platform push (the push role wakes phones through Apple's and Google's services; "
+                             "browsers through Web Push, always on)")
+    g.add_argument("--apns-key", metavar="FILE", help="an APNs auth key (.p8), with --apns-key-id, --apns-team "
+                                                    "and --apns-topic")
+    g.add_argument("--apns-key-id", help="... its key id")
+    g.add_argument("--apns-team", help="... the developer team id")
+    g.add_argument("--apns-topic", help="... the app's bundle id")
+    g.add_argument("--fcm-account", metavar="FILE", help="a Firebase service account's key (JSON)")
     g = p.add_argument_group("aggregation (the heads, query and cache roles: identities that consented, of these)")
     g.add_argument("--trust", action="append", default=[], metavar="ID=URL", help="cover this identity; repeatable")
     g.add_argument("--trust-seed", action="append", default=[], metavar="ID=URL",
@@ -559,7 +628,11 @@ def parse_args(argv=None):
                                                     "DIR/aggregate with --dev)")
     _with_config(p, argv)
     a = p.parse_args(argv)
-    if bool(a.sites_url) != bool(a.sites_listen):
+    if a.sites_s3 and not a.sites_url:
+        p.error("--sites-s3 needs --sites-url: where readers reach the bucket")
+    if a.sites_s3 and a.sites_listen:
+        p.error("--sites-s3 serves the sites from the bucket: no --sites-listen")
+    if not a.sites_s3 and bool(a.sites_url) != bool(a.sites_listen):
         p.error("--sites-url and --sites-listen go together")
     if a.sites_listen:
         try:
@@ -628,8 +701,12 @@ def build(a) -> dict[str, Service]:
                                  a.search_max_posts, a.search_max_mb, a.search_fetch, a.search_qps)
         agg = Aggregator(trusted, fetcher, a.agg_dir, cache_media=a.cache_media,
                          blocked_hashes=[unb32(h) for h in a.block_hash], search=search)
+    bucket = sites_bucket(a.sites_s3, a.sites_s3_region) if a.sites_s3 else None
+    platforms = platform_senders(a.apns_key and Path(a.apns_key).read_text(), a.apns_key_id, a.apns_team,
+                                 a.apns_topic, a.fcm_account and Path(a.fcm_account).read_text())
     out = make_roles(load_key(a.key), kv, fetcher, roles, tenants, a.open, public_url=a.public_url, agg=agg,
-                     quota=a.quota_mb * 1024 * 1024, open_signup=a.open_signup, sites_url=a.sites_url or None)
+                     quota=a.quota_mb * 1024 * 1024, open_signup=a.open_signup, sites_url=a.sites_url or None,
+                     bucket=bucket, platforms=platforms)
     fetcher.roles = out
     if agg is not None and a.trust_local and "/host" in out:
         host = out["/host"]

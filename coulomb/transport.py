@@ -469,6 +469,24 @@ class S3Target:
         self._request("PUT", path, data, {"content-type": layout.content_type(path)})
         self.writes.append(path)
 
+    def get(self, path: str) -> bytes | None:
+        """The object's bytes, or None when there's none."""
+        url = f"{self.endpoint}/{self.bucket}/{self.prefix}{urllib.parse.quote(path, safe='/')}"
+        headers = sigv4_headers("GET", url, {}, hashlib.sha256(b"").hexdigest(), self.region, "s3", self.ak, self.sk,
+                                self.clock().strftime("%Y%m%dT%H%M%SZ"))
+        headers.pop("host")
+        status, out = http_request("GET", url, headers, None, self.timeout)
+        if status == 404:
+            return None
+        if status >= 300:
+            raise HttpError(f"GET {url}: HTTP {status} {out[:200]!r}", status)
+        return out
+
+    def under(self, sub: str) -> S3Target:
+        """The same bucket, below `sub` (e.g. one site's folder)."""
+        return S3Target(self.endpoint, self.bucket, self.ak, self.sk, self.region, self.prefix + sub,
+                        timeout=self.timeout, clock=self.clock)
+
     def delete(self, path: str) -> None:
         self._request("DELETE", path)
         self.deletes.append(path)

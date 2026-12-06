@@ -50,7 +50,8 @@ PROFILE_METHODS = {"whoami", "check_grant", "grant", "install_admin", "add_devic
                    "locations", "add_location", "remove_location", "set_primary_location",
                    "view", "blob", "like", "repost", "delete", "about", "set_profile", "devices", "revoke_device",
                    "replace_controller", "unfollow", "preferences", "set_public_follows", "set_aggregate", "aggregator", "set_aggregator", "labelers", "set_labeler", "report", "label", "reports", "my_labels", "set_labeling", "mute", "bookmark",
-                   "conversations", "conversation", "send_message", "set_message_backup",
+                   "conversations", "conversation", "conversation_page", "find_message", "room_message",
+                   "send_message", "set_message_backup", "set_push_channel",
                    "save_draft", "drafts", "delete_draft", "set_witnesses", "services", "set_services",
                    "set_delivery", "delivery", "box_backup", "set_box_backup", "restore_box",
                    "groups", "group", "create_group", "send_group", "group_add", "group_remove", "leave_group",
@@ -62,7 +63,8 @@ PROFILE_METHODS = {"whoami", "check_grant", "grant", "install_admin", "add_devic
                    "circles", "circle", "circle_create", "circle_add", "circle_remove", "circle_admin",
                    "circle_rotation", "circle_leave", "spaces", "circle_of"}
 READ_ONLY = {"overview", "security", "whoami", "timeline", "status", "destinations", "following", "locations",
-             "view", "blob", "about", "devices", "preferences", "conversations", "conversation", "drafts", "services", "delivery",
+             "view", "blob", "about", "devices", "preferences", "conversations", "conversation", "conversation_page",
+             "find_message", "room_message", "drafts", "services", "delivery",
              "box_backup", "groups", "group", "rooms", "room", "listed_rooms", "chats", "unread", "unseen", "message_image",
              "circles", "circle", "spaces", "circle_of"}
 

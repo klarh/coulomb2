@@ -58,6 +58,7 @@ from pathlib import Path
 
 from coulomb.loopback import LoopFetcher, LoopNet, reachable
 from coulomb.serve import hosted_invite, server_info
+from coulomb.services import Push
 from coulomb.vault import Vault, VaultError, write_atomic
 from microblog import render
 
@@ -87,7 +88,10 @@ from .webpage import (  # noqa: F401 -- (_back, _same_origin: for tests)
 
 COOKIE = "coulomb_session"
 PARTS = {"social": Social, "chat": Chat}  # (in the order they show)
-SYNC_EVERY_S = 20
+SYNC_EVERY_S = 20  # an account with a page open fetches this often (what's not woken: other servers' sites)
+IDLE_SYNC_S = 600  # with no page open: this often; a wake-up (push, a followed site here) syncs at once
+ACTIVE_S = 60  # a page counts as open this long after its last request (its long poll asks every ≤25 s)
+TICK_S = 1.0  # how often the background looks for an account that's due
 DEVICES_EVERY_S = 5  # how often an open Devices page with a code out asks whether its device has come
 EVENTS_WAIT_S = 25  # how long GET /app/events waits for a change before answering "nothing new"
 MAX_FORM = 64 * 1024
@@ -111,6 +115,10 @@ class Account:
         self.pid: str | None = None
         self.syncing = False
         self.synced = 0.0
+        self.seen = 0.0  # last request from one of its pages
+        self.woken = False  # something new (its push mailbox, a site it follows here): sync at once
+        self.mailbox: bytes | None = None  # its push mailbox (on this server's push service)
+        self.local: frozenset[str] = frozenset()  # sites on this host it follows (and its own)
         self.sync_error: str | None = None
         self.identity = ""
         self.about: dict = {}  # name, avatar (for the page header)
@@ -203,7 +211,18 @@ class Web:
         self._prune_sessions()
         self._stop = threading.Event()
         self.sync_every = sync_every
+        self.idle_every = IDLE_SYNC_S
         self.events_wait = EVENTS_WAIT_S
+        # wake-ups: this server's push service and content host tell us, in-process
+        self._kick = threading.Event()
+        self._index = threading.Lock()
+        self._by_mailbox: dict[bytes, Account] = {}
+        self._by_site: dict[str, set[Account]] = {}
+        self._parts_at = 0.0
+        if isinstance(self.roles.get("/push"), Push):
+            self.roles["/push"].on_mailbox.append(self._mailbox_woken)
+        if self.host is not None:
+            self.host.on_change.append(self._site_changed)
         if background:
             threading.Thread(target=self._background, name="web-sync", daemon=True).start()
 
@@ -244,21 +263,95 @@ class Web:
 
     # --- background sync --------------------------------------------------------------------
 
-    def _background(self):  # pragma: no cover -- a thread (tests call sync_all)
-        while not self._stop.wait(self.sync_every):
-            self.sync_all()
+    def _background(self):  # pragma: no cover -- a thread (tests call sync_due and sync_all)
+        while not self._stop.is_set():
+            self._kick.wait(TICK_S)
+            self._kick.clear()
+            if not self._stop.is_set():
+                self.sync_due()
+
+    def sync_due(self, now: float | None = None, wait: bool = False) -> list[str]:
+        """Sync the accounts that are due: woken, or (with a page open) every
+        `sync_every`, else every `idle_every`. Returns their names."""
+        now = time.time() if now is None else now
+        due = []
+        for acct in list(self.accounts.values()):
+            if acct.syncing or acct.client is None:
+                continue
+            every = self.sync_every if now - acct.seen < ACTIVE_S else self.idle_every
+            if acct.woken or now - acct.synced >= every:
+                due.append(acct)
+        futs = [f for f in (self._start_sync(a) for a in due) if f is not None]
+        if wait:
+            for f in futs:
+                f.result()
+        if now - self._parts_at >= self.sync_every:
+            self._parts_at = now
+            for part in self.parts:
+                part.background(wait)
+        return [a.name for a in due]
+
+    def _start_sync(self, acct: Account):
+        acct.syncing, acct.woken = True, False
+        try:
+            return acct.pool.submit(self._sync, acct)
+        except RuntimeError:  # closed meanwhile
+            acct.syncing = False
+            return None
+
+    def _wake(self, acct: Account):
+        acct.woken = True
+        self._kick.set()
+
+    def _mailbox_woken(self, mid: bytes):
+        """This server's push service woke a mailbox: if it's an account's, sync it now."""
+        with self._index:
+            acct = self._by_mailbox.get(mid)
+        if acct is not None:
+            push = self.roles["/push"]
+            push.kv.delete(push.NS, "m/" + mid.hex())  # (taken: nobody else waits on it)
+            self._wake(acct)
+
+    def _site_changed(self, name: str):
+        """A site on this host changed: the accounts following it sync now (and
+        the account itself, when another of its devices published)."""
+        with self._index:
+            accts = list(self._by_site.get(name, ()))
+        for acct in accts:
+            if acct.name == name and acct.syncing:
+                continue  # (its own publish, from this very sync)
+            self._wake(acct)
+
+    def _reindex(self, acct: Account):
+        """(On the account's thread, after a sync.) Its push mailbox and the sites here it follows."""
+        from coulomb.sync import subscriptions
+
+        info = acct.p.push_info()
+        mailbox = info["mailbox"] if info and info["url"].startswith(self.public) else None
+        prefix = self.host.sites_url if self.host is not None else None
+        local = {acct.name} | {loc[len(prefix):].split("/")[0]
+                               for sub in subscriptions(acct.p.repo.store).values() for loc in sub["locations"]
+                               if prefix and loc.startswith(prefix)}
+        with self._index:
+            if acct.mailbox != mailbox:
+                self._by_mailbox.pop(acct.mailbox, None)
+                if mailbox is not None:
+                    self._by_mailbox[mailbox] = acct
+            for n in acct.local - local:
+                self._by_site.get(n, set()).discard(acct)
+            for n in local - acct.local:
+                self._by_site.setdefault(n, set()).add(acct)
+            acct.mailbox, acct.local = mailbox, frozenset(local)
 
     def sync_all(self, wait: bool = False):
-        """Fetch and publish for every signed-in account (on its thread)."""
+        """Fetch and publish for every signed-in account (on its thread), due or not."""
         futs = []
         for acct in list(self.accounts.values()):
             if acct.syncing or acct.client is None:
                 continue
-            acct.syncing = True
-            try:
-                futs.append(acct.pool.submit(self._sync, acct))
-            except RuntimeError:  # closed meanwhile
-                acct.syncing = False
+            f = self._start_sync(acct)
+            if f is not None:
+                futs.append(f)
         if wait:
             for f in futs:
                 f.result()
@@ -273,6 +366,7 @@ class Web:
                 acct.changed("posts")
             for part in self.parts:
                 part.synced(acct)
+            self._reindex(acct)
             acct.sync_error = None
             self._about(acct)
             return n
@@ -289,8 +383,11 @@ class Web:
         path, _, qs = path.partition("?")
         query = {k: v[0] for k, v in urllib.parse.parse_qs(qs).items()}
         query.pop("_part", None)
+        query.pop("_from", None)
         if headers.get("x-part"):  # (pieces of the page, for its script: see web_chat)
             query["_part"] = headers["x-part"]
+            if headers.get("x-from"):  # (a chat's script: what it shows, from its oldest; see web_chat)
+                query["_from"] = headers["x-from"]
         current_part.set(query.get("_part") or "")
         if path in ("/", "/app"):
             return 303, {"Location": "/app/"}, b""
@@ -334,6 +431,7 @@ class Web:
             acct = self.accounts.get(sess.name)
             if acct is None:
                 return self._signed_out(sess)
+            acct.seen = time.time()  # (a page is open: it syncs often)
             return self._get(route, acct, sess, query)
         except Exception as e:  # noqa: BLE001 -- shown, not a server error
             if method == "POST" and sess is not None:
@@ -373,6 +471,7 @@ class Web:
         devices = query.get("c") == "devices"  # (a code waiting for its device: asked again every few seconds)
         wait = min(self.events_wait, DEVICES_EVERY_S) if devices else self.events_wait
         got = dict(acct.versions) if seen is None else acct.wait_for_change(seen, wait)
+        acct.seen = time.time()
         out = {**got, "unread": acct.unread, "unseen": acct.unseen}
         if devices:
             out["devices"] = len(acct.run(acct.p.device_requests))
@@ -387,6 +486,7 @@ class Web:
         acct = self.accounts.get(sess.name)
         if acct is None:
             return self._signed_out(sess)
+        acct.seen = time.time()
         if route == "logout":
             return self._logout(sess, acct)
         p = lambda: acct.p

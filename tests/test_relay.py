@@ -41,7 +41,7 @@ def test_relayed_without_publishing(world):
     assert [(x["inner"]["text"], x["via"], x["from"]) for x in got] == [("straight through", "relay", a.iid)]
     raw = repr(seq.kv.data).encode()
     assert a.iid not in raw and b.iid not in raw and b"straight through" not in raw  # never who, never what
-    assert a.dm.st["history"][-1]["via"] == "relay"
+    assert a.dm.log.last()["via"] == "relay"
 
 
 def test_relayed_and_archived_read_once(world):
@@ -59,7 +59,7 @@ def test_without_a_relay_it_publishes(world, monkeypatch):
     a, b = r["alice"], r["bob"]
     a.dm.set_group_archive(False)  # (no relay: it's published anyway)
     a.dm.send_mls(gid, note("the old way"))
-    assert a.dm.st["mls"][gid]["relay"] is False and a.dm.st["history"][-1]["via"] == "published"
+    assert a.dm.st["mls"][gid]["relay"] is False and a.dm.log.last()["via"] == "published"
     deliver(world, a, "alice", b)
     assert [x["inner"]["text"] for x in b.dm.sync([a.iid])] == ["the old way"]
 

@@ -38,6 +38,7 @@ from typing import TYPE_CHECKING
 
 from coulomb.dm import REACTION_MAX
 from coulomb.ids import (
+    ckey,
     entity_of_key,
     identity_text,
     object_text,
@@ -45,7 +46,7 @@ from coulomb.ids import (
     parse_object,
     prefix_range,
 )
-from coulomb.index import links_prefix, time_prefix
+from coulomb.index import link_target_elems, links_prefix, time_prefix
 from coulomb.services import ServiceError, call, check_room_entry
 from coulomb.sync import Selection, fetch_object_any, subscriptions, sync_source
 from coulomb.transport import FetchError
@@ -477,54 +478,104 @@ class Rooms:
         return added
 
     def messages(self, rid: bytes, hidden: bool = False) -> list[dict]:
-        """[{"id", "from", "at", "text", "edited", "reply", "reactions":
-        {key: [iid]}, "mine", "hidden"}] in the room's order: as the
-        sequencer ordered them, then any it didn't list (newest last). Only
-        records held and verified (from their authors' sites); none of the
-        banned, and no hidden ones (`hidden`: those too, marked -- for
-        moderators)."""
+        """Every message (what a view shows comes from `page`)."""
+        return self.page(rid, None, None, hidden)[0]
+
+    def _newest(self, rid: bytes, before: tuple[int, bytes] | None = None):
+        """The room's records held here, newest first (older than `before`:
+        (created, id)), read lazily from the links index."""
+        prefix = links_prefix("room", rid)
+        lo, hi = prefix_range(prefix)
+        if before is not None:
+            hi = min(hi, ckey("room", *link_target_elems(rid), before[0] + 1))
+        while True:
+            got = self.store.range("links", lo, hi, limit=64, reverse=True)
+            for k, _ in got:
+                e = self.store.entity(entity_of_key(k))
+                if e is not None and e.live and e.record and (before is None or (e.created or 0, e.id) < before):
+                    yield e
+            if len(got) < 64:
+                return
+            hi = got[-1][0]
+
+    def page(self, rid: bytes, limit: int | None = 50, before: tuple | None = None,
+             hidden: bool = False, after: tuple | None = None) -> tuple[list[dict], bool]:
+        """([{"id", "from", "at", "text", "edited", "reply", "reactions": {key:
+        [iid]}, "mine", "hidden", "new", "to_me"}]: the newest `limit` messages
+        older than `before` ((at, id)), in the room's order (as the sequencer
+        ordered them, then any it didn't list); whether older ones exist).
+        Only records held and verified (from their authors' sites); none of
+        the banned, and no hidden ones (`hidden`: those too, marked -- for
+        moderators). Read from the newest record down: a reaction is newer
+        than what it's aimed at."""
         gone, banned = self.moderation(rid)
+        says, reacts, older = [], {}, False
+        for e in self._newest(rid):
+            if after is not None and (e.created or 0, e.id) < tuple(after):
+                older = e.type == SAY or any(x.type == SAY for x in self._newest(rid, (e.created or 0, e.id)))
+                break
+            if e.owner in banned:
+                continue
+            if e.type == REACT:
+                for rel, t in e.record.get("links") or []:
+                    if rel == "chat-react" and isinstance(t, bytes):
+                        who = reacts.setdefault(t, {}).setdefault(str(e.record.get("key")), [])
+                        if e.owner not in who:
+                            who.insert(0, e.owner)
+            elif e.type == SAY and (hidden or e.id not in gone) and (
+                    before is None or (e.created or 0, e.id) < tuple(before)):
+                says.append(e)
+                if limit is not None and len(says) > limit:
+                    break
+        more = older or (limit is not None and len(says) > limit)
+        says = says[:limit] if limit is not None else says
+        order = self._order(rid)
+        big = 1 << 62
+        says.sort(key=lambda e: (order.get(e.id, big), e.created or 0))
+        mark = self._mark(rid)
+        return [self._said(e, order, mark, reacts.get(e.id, {}), gone) for e in says], more
+
+    def _order(self, rid: bytes) -> dict[bytes, int]:
+        """{item: its place in the room's order} (its first: an edit is pointed at again)."""
         order: dict[bytes, int] = {}
         for seq, item, _ in self._log(rid)["items"]:
             order.setdefault(item, seq)
-        says, reacts = [], {}
-        for k, _ in self.store.range("links", *prefix_range(links_prefix("room", rid))):
-            e = self.store.entity(entity_of_key(k))
-            if e is None or not e.live or not e.record or e.owner in banned:
-                continue
-            if e.type == SAY and (hidden or e.id not in gone):
-                says.append(e)
-            elif e.type == REACT:
-                for rel, t in e.record.get("links") or []:
-                    if rel == "chat-react" and isinstance(t, bytes):
-                        reacts.setdefault(t, {}).setdefault(str(e.record.get("key")), []).append(e.owner)
-        big = 1 << 62
-        says.sort(key=lambda e: (order.get(e.id, big), e.created or 0))
-        mark = self.store.get_meta(_read_key(rid)) or {"seq": 0, "seen": []}
-        seen = set(mark["seen"])
-        me_text = identity_text(self.me)
-        out = []
-        for e in says:
-            reply = next((t for rel, t in e.record.get("links") or [] if rel == "chat-reply"), None)
-            text = str(e.record.get("text", ""))
-            seq = order.get(e.id)
-            new = e.owner != self.me and e.id not in seen and (seq is None or seq > mark["seq"])
-            embeds = [m for m in e.record.get("embeds") or [] if isinstance(m, dict) and isinstance(m.get("id"), bytes)]
-            out.append({"id": e.id, "from": e.owner, "at": e.created or 0, "text": text,
-                        "images": [{"id": m["id"], "mime": str(m.get("mime") or ""), "alt": str(m.get("alt") or "")}
-                                   for m in embeds], "link": self.chat.link_card(text),
-                        "edited": e.entry.get("m") != e.entry.get("c"), "reply": reply,
-                        "reactions": reacts.get(e.id, {}), "mine": e.owner == self.me, "hidden": e.id in gone,
-                        "new": new, "to_me": me_text in MENTION_RE.findall(text) or (
-                            reply is not None and owner_of(reply) == self.me)})
-        return out
+        return order
+
+    def _mark(self, rid: bytes) -> dict:
+        m = self.store.get_meta(_read_key(rid)) or {"seq": 0, "seen": [], "at": 0}
+        return {**m, "seen": set(m["seen"])}
+
+    def _said(self, e, order: dict, mark: dict, reactions: dict, gone) -> dict:
+        reply = next((t for rel, t in e.record.get("links") or [] if rel == "chat-reply"), None)
+        text = str(e.record.get("text", ""))
+        seq = order.get(e.id)
+        new = e.owner != self.me and e.id not in mark["seen"] and (seq is None or seq > mark["seq"])
+        embeds = [m for m in e.record.get("embeds") or [] if isinstance(m, dict) and isinstance(m.get("id"), bytes)]
+        return {"id": e.id, "from": e.owner, "at": e.created or 0, "text": text,
+                "images": [{"id": m["id"], "mime": str(m.get("mime") or ""), "alt": str(m.get("alt") or "")}
+                           for m in embeds], "link": self.chat.link_card(text),
+                "edited": e.entry.get("m") != e.entry.get("c"), "reply": reply,
+                "reactions": reactions, "mine": e.owner == self.me, "hidden": e.id in gone,
+                "new": new, "to_me": identity_text(self.me) in MENTION_RE.findall(text) or (
+                    reply is not None and owner_of(reply) == self.me)}
+
+    def message(self, rid: bytes, mid: bytes, hidden: bool = False) -> dict | None:
+        """One message of the room by its id (without its reactions), or None."""
+        e = self.store.entity(mid)
+        gone, banned = self.moderation(rid)
+        if not (e and e.live and e.record and e.type == SAY and _room_of(e.record) == rid) or e.owner in banned \
+                or (e.id in gone and not hidden):
+            return None
+        order = self._order(rid)
+        return self._said(e, order, self._mark(rid), {}, gone)
 
     def image(self, rid: bytes, msg: bytes, oid: bytes) -> tuple[bytes, str] | None:
         """(data, mime) of an image said in the room: from its author's site
         (checked against its id), as they told the room."""
         from microblog.media import IMAGE_MAX
 
-        m = next((m for m in self.messages(rid, hidden=self.is_mod(rid)) if m["id"] == msg), None)
+        m = self.message(rid, msg, hidden=self.is_mod(rid))
         img = next((i for i in (m or {}).get("images", []) if i["id"] == oid), None)
         if img is None or owner_of(oid) != m["from"]:
             return None
@@ -535,19 +586,36 @@ class Rooms:
 
     # --- what's new -------------------------------------------------------------------------------
 
+    def _since_read(self, rid: bytes):
+        """The messages since the room was last read here (newest first), and
+        the newest one; read down to the last read mark's time only."""
+        gone, banned = self.moderation(rid)
+        mark, order = self._mark(rid), self._order(rid)
+        newest, out = None, []
+        for e in self._newest(rid):
+            if e.type != SAY or e.owner in banned or e.id in gone:
+                continue
+            m = self._said(e, order, mark, {}, gone)
+            newest = newest or m
+            if m["at"] < mark.get("at", 0):
+                break
+            out.append(m)
+        return out, newest
+
     def mark_read(self, rid: bytes):
         """Everything in the room so far is read (on this device)."""
-        msgs = self.messages(rid)
-        self.store.set_meta(_read_key(rid), {"seq": self._log(rid)["seq"],
-                                             "seen": [m["id"] for m in msgs if m["new"]][-KEEP:]})
+        new, newest = self._since_read(rid)
+        old = self.store.get_meta(_read_key(rid)) or {"seen": []}
+        seen = [*old["seen"], *(m["id"] for m in new if m["new"])][-KEEP:]
+        self.store.set_meta(_read_key(rid), {"seq": self._log(rid)["seq"], "seen": seen,
+                                             "at": newest["at"] if newest else 0})
 
     def summary(self, rid: bytes) -> dict:
         """{"at", "last", "new", "to_me"}: the latest message, and how many are
         new since I last read the room (of them, replies to me and mentions)."""
-        msgs = self.messages(rid)
-        last = msgs[-1] if msgs else None
-        return {"at": max((m["at"] for m in msgs), default=0), "last": last["text"] if last else "",
-                "new": sum(1 for m in msgs if m["new"]), "to_me": sum(1 for m in msgs if m["new"] and m["to_me"])}
+        new, newest = self._since_read(rid)
+        return {"at": newest["at"] if newest else 0, "last": newest["text"] if newest else "",
+                "new": sum(1 for m in new if m["new"]), "to_me": sum(1 for m in new if m["new"] and m["to_me"])}
 
     def _problem(self, text: str):
         self.problems = [*self.problems[-9:], text]

@@ -898,6 +898,11 @@ class Store:
     def change_rev(self) -> int:
         return self.q1("SELECT MAX(rev) FROM changes")[0] or 0
 
+    def change_seq(self) -> int:
+        """The last change ever logged (pruning the log doesn't lower it)."""
+        r = self.q1("SELECT seq FROM sqlite_sequence WHERE name='changes'")
+        return r[0] if r else 0
+
     def consumer_rev(self, name: str) -> int | None:
         r = self.q1("SELECT rev FROM consumers WHERE name=?", name)
         return r[0] if r else None

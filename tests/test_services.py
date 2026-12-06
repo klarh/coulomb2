@@ -68,7 +68,7 @@ def test_inbox_delivery_without_publishing(world):
     before = sealed_count(a)
     mid = a.dm.send(b.iid, note("off the record"))
     assert sealed_count(a) == before  # nothing published: no archive, no public tag
-    assert a.dm.st["history"][-1]["via"] == "inbox"
+    assert a.dm.log.last()["via"] == "inbox"
     item = next(iter(inbox.items(b.iid).values()))
     assert a.iid not in item["data"] and b"off the record" not in item["data"]  # sealed sender
     assert item["request"]  # no token yet: alice is a stranger to bob's inbox
@@ -121,7 +121,7 @@ def test_fallback_required_and_unsend(world):
     a.dm.retry_outbox()  # (it waits for their inbox first: see tests/test_retry.py)
     world.clock.t += 10 * 60 * 1000
     assert a.dm.retry_outbox() == {"sent": 0, "published": 1, "waiting": 0}
-    assert "unreachable" in a.dm.st["history"][-1]["via"]
+    assert "unreachable" in a.dm.log.last()["via"]
     world.build_publish(a, "alice")
     b.sync(world.fetcher)
     a.dm.set_delivery(b.iid, "required")

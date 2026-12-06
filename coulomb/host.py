@@ -42,6 +42,7 @@ FILE_MAX = 72 * 1024 * 1024  # one file (a pack can be 64 MB)
 REQUEST_MAX = FILE_MAX + 1024 * 1024
 BATCH_BYTES = 4 * 1024 * 1024  # what the client sends per request (more, if one file is bigger)
 QUOTA = 1024 * 1024 * 1024  # bytes per site, by default
+RECENT_MAX = 256  # bulk files kept in memory after reading them back from a bucket
 INVITE_TTL_MS = 30 * 86400 * 1000
 
 
@@ -147,13 +148,28 @@ class Host(Service):
 
     def __init__(self, key: SigningKey, kv: KV | None = None, clock: Callable[[], int] = now_ms, net=None,
                  base_url: str = "http://localhost:8080/", fetcher=None, quota: int = QUOTA,
-                 open_signup: bool = False, sites_url: str | None = None):
+                 open_signup: bool = False, sites_url: str | None = None, bucket=None):
         super().__init__(key, kv, clock, net)
+        # Object storage for the sites (an S3Target: S3, R2, B2, MinIO...), served from its own
+        # address (sites_url: the bucket's, or a CDN's in front of it). Heads and identity files
+        # stay in the store too (compare-and-swap, the authority); everything else is only in the
+        # bucket, the store keeping its size (the quota). None: every file in the store.
+        self.bucket = bucket
+        self._recent: dict[tuple[str, str], bytes] = {}  # (a few bulk files read back from the bucket)
         self.base_url = base_url if base_url.endswith("/") else base_url + "/"
         self.sites_url = (sites_url.rstrip("/") + "/") if sites_url else self.base_url + "s/"
         self.quota, self.open_signup = quota, open_signup
         self.fetcher = fetcher  # (for other locations of an identity's recovery events)
         self._auth: dict[str, tuple] = {}  # name -> (identity.cbor bytes, store, VerifiedAuthority)
+        # (in the same process: told the name of a site whose heads changed, as readers see it)
+        self.on_change: list[Callable[[str], None]] = []
+
+    def _changed(self, name: str):
+        for f in list(self.on_change):
+            try:
+                f(name)
+            except Exception:  # noqa: BLE001,S110 -- a listener's trouble isn't the writer's
+                pass
 
     def site_url(self, name: str) -> str:
         return f"{self.sites_url}{name}/"
@@ -194,6 +210,11 @@ class Host(Service):
             return False
         for k, _ in self.kv.scan("site/" + name):
             self.kv.delete("site/" + name, k)
+            if self.bucket is not None:
+                self.bucket.under(name + "/").delete(k)
+        for k, _ in self.kv.scan("size/" + name):
+            self.kv.delete("size/" + name, k)
+            self.bucket.under(name + "/").delete(k)
         self.kv.delete(self.NS, "iid/" + s["iid"].hex())
         self.kv.delete(self.NS, "site/" + name)
         self._auth.pop(name, None)
@@ -311,8 +332,42 @@ class Host(Service):
         except (IdentityError, ValueError) as e:
             raise ServiceError(f"that identity doesn't verify: {e}") from None
 
+    def _bulk(self, path: str) -> bool:
+        """Only in the bucket (with one): not a head or an identity file."""
+        return self.bucket is not None and not layout.is_mutable(path)
+
+    def _file(self, name: str, path: str) -> bytes | None:
+        """A site's file, from the store or the bucket."""
+        if not self._bulk(path):
+            return self.kv.get("site/" + name, path)
+        if self.kv.get("size/" + name, path) is None:
+            return None
+        hit = self._recent.get((name, path))
+        if hit is None:
+            hit = self.bucket.under(name + "/").get(path)
+            if hit is not None:
+                if len(self._recent) >= RECENT_MAX:
+                    self._recent.pop(next(iter(self._recent)))
+                self._recent[(name, path)] = hit
+        return hit
+
     def _write(self, name: str, site: dict, path: str, data: bytes | None, expect=False) -> bool:
         ns = "site/" + name
+        if self._bulk(path):  # (never compared-and-swapped: heads aren't bulk)
+            raw = self.kv.get("size/" + name, path)
+            old_n = int(raw) if raw is not None else 0
+            delta = (0 if data is None else len(data)) - old_n
+            if delta > 0 and site.get("bytes", 0) + delta > self.quota:
+                raise ServiceError("this site is full (its quota on this host)")
+            self._recent.pop((name, path), None)
+            if data is None:
+                self.bucket.under(name + "/").delete(path)
+                self.kv.delete("size/" + name, path)
+            else:
+                self.bucket.under(name + "/").put(path, data)
+                self.kv.put("size/" + name, path, str(len(data)).encode())
+            site["bytes"] = max(0, site.get("bytes", 0) + delta)
+            return True
         old = self.kv.get(ns, path)
         delta = (0 if data is None else len(data)) - (0 if old is None else len(old))
         if delta > 0 and site.get("bytes", 0) + delta > self.quota:
@@ -324,6 +379,18 @@ class Host(Service):
             self.kv.delete(ns, path)
         else:
             self.kv.put(ns, path, data)
+        if self.bucket is not None:  # (a copy where readers read; the store stays the authority)
+            try:
+                b = self.bucket.under(name + "/")
+                b.delete(path) if data is None else b.put(path, data)
+            except Exception:
+                if expect is not False:  # (the swap didn't reach readers: undone, so the device tries again)
+                    self.kv.cas(ns, path, old, data)
+                elif old is None:
+                    self.kv.delete(ns, path)
+                else:
+                    self.kv.put(ns, path, old)
+                raise
         site["bytes"] = max(0, site.get("bytes", 0) + delta)
         return True
 
@@ -349,6 +416,8 @@ class Host(Service):
         for o in ops:
             self._write(name, site, o[1], o[2] if o[0] == "put" else None)
         self._done(name, site)
+        if any(layout.is_mutable(o[1]) for o in ops):
+            self._changed(name)
         return len(ops)
 
     def put_if(self, req):
@@ -362,6 +431,7 @@ class Host(Service):
         ok = self._write(name, site, path, data, expect)
         if ok:
             self._done(name, site)
+            self._changed(name)
         return ok
 
     def get(self, req):
@@ -370,7 +440,7 @@ class Host(Service):
         name, path = a.get("name"), a.get("path")
         if not (isinstance(name, str) and NAME.match(name) and valid_path(path)):
             raise ServiceError("bad request")
-        return self.kv.get("site/" + name, path)
+        return self._file(name, path)
 
     # -- serving sites (GET /s/<name>/<path>) --
 
@@ -380,7 +450,7 @@ class Host(Service):
             return 404, dict(SITE_HEADERS), b""
         if path == "" or path.endswith("/"):
             path += "index.html"
-        data = self.kv.get("site/" + name, path) if valid_path(path) else None
+        data = self._file(name, path) if valid_path(path) else None
         if data is None:
             return 404, {"Cache-Control": "no-cache", **SITE_HEADERS}, b""
         return 200, {"Content-Type": layout.content_type(path), "Cache-Control": layout.cache_control(path),

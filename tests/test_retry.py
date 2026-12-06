@@ -15,12 +15,12 @@ def test_delivered_when_the_inbox_is_back(world):
     net.services[INBOX] = None
     before = sealed_count(a)
     mid = a.dm.send(b.iid, note("hold on"))
-    assert a.dm.st["history"][-1]["via"] == WAITING and [w["id"] for w in a.dm.waiting()] == [mid]
+    assert a.dm.log.last()["via"] == WAITING and [w["id"] for w in a.dm.waiting()] == [mid]
     assert a.dm.retry_outbox() == {"sent": 0, "published": 0, "waiting": 1}  # (too soon to try again)
     net.services[INBOX] = inbox
     world.clock.t += RETRY_EVERY_MS
     a.dm.sync([b.iid])  # the sync's upkeep tries again
-    assert a.dm.waiting() == [] and a.dm.st["history"][-1]["via"] == "inbox"
+    assert a.dm.waiting() == [] and a.dm.log.last()["via"] == "inbox"
     assert sealed_count(a) == before  # never published
     assert [x["inner"]["text"] for x in b.dm.receive([a.iid])] == ["hold on"]
     assert a.dm.unsend(mid) is False  # (already fetched)
@@ -35,7 +35,7 @@ def test_published_after_ten_minutes(world):
     assert a.dm.retry_outbox()["waiting"] == 1
     world.clock.t += 1000
     assert a.dm.retry_outbox()["published"] == 1
-    x = a.dm.st["history"][-1]
+    x = a.dm.log.last()
     assert x["id"] == mid and "unreachable" in x["via"]
     world.build_publish(a, "alice")
     b.sync(world.fetcher)

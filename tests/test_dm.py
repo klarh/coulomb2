@@ -144,7 +144,7 @@ def test_conversation_between_two_identities(world):
     b.dm.receive([a.iid])
     assert texts(a, b.iid) == texts(b, a.iid) == ["hi bob", "hi alice", "how are you?"]
     # the init stops once the reply arrived; the tag is the pair's, nothing names bob or says a word
-    last = a.get(a.dm.st["history"][-1]["id"]).record
+    last = a.get(a.dm.log.last()["id"]).record
     assert "i" not in last["seal"]["ratchet"][0]
     assert last["tag"] == b.dm.tag(a.iid, a.clock() // WEEK_MS) and last["tag"] != a.box.self_tag()
     blob = published(world, "alice")
@@ -152,6 +152,47 @@ def test_conversation_between_two_identities(world):
     # a third identity sees the records but can't tell whom they're for, or open them
     with pytest.raises(DMError):
         a.dm.send(a.iid, note("me"))
+
+
+def test_history_reads_by_the_page(world):
+    """A conversation is read a page at a time, newest first, by (at, id)
+    cursors; history kept in the sealed state before `dmlog` moves into it."""
+    from coulomb.codec import encode
+
+    r = friends(world, "alice", "bob")
+    a, b = r["alice"], r["bob"]
+    for i in range(7):
+        a.dm.send(b.iid, note(f"m{i}"))
+    deliver(world, a, "alice", b)
+    b.dm.receive([a.iid])
+
+    def words(items):
+        return [x["inner"]["text"] for x in items if x["inner"]["type"] == "note"]
+
+    got, more = b.dm.page(a.iid, 3)
+    assert words(got) == ["m4", "m5", "m6"] and more
+    first = (got[0]["at"], got[0]["id"])
+    older, more = b.dm.page(a.iid, 3, before=first)
+    assert words(older) == ["m1", "m2", "m3"] and more
+    oldest, more = b.dm.page(a.iid, 3, before=(older[0]["at"], older[0]["id"]))
+    assert words(oldest) == ["m0"] and not more
+    # what's shown, refreshed: from the oldest shown up, and whether there's more before it
+    shown, more = b.dm.page(a.iid, 100, after=(older[0]["at"], older[0]["id"]))
+    assert words(shown) == [f"m{i}" for i in range(1, 7)] and more
+    # the history as it was kept before: in the sealed state, moved out on first read
+    items = list(reversed(b.dm.log.newest(10_000)))
+    old = {**b.dm.st, "history": items, "seen": {}, "refs": {x["ref"].hex(): 1 for x in items if x.get("ref")}}
+    b.dm.log.close()
+    path = b.path / "dm.sqlite"
+    for f in b.path.glob("dm.sqlite*"):
+        f.unlink()
+    if (b.path / "dm.sealed").exists():
+        (b.path / "dm.sealed").write_bytes(b.vault.seal(encode(old), b"coulomb/dm"))
+    else:
+        (b.path / "dm.cbor").write_bytes(encode(old))
+    m = Messenger(b)
+    assert words(m.page(a.iid, 3)[0]) == ["m4", "m5", "m6"] and "history" not in m.st and path.exists()
+    assert words(m.messages(a.iid)) == [f"m{i}" for i in range(7)]
 
 
 def test_every_device_of_both_identities(world):
@@ -207,7 +248,7 @@ def test_a_device_that_lost_its_sessions_resets(world):
     a.dm.send(b.iid, note("lost"))
     deliver(world, a, "alice", b)
     assert b.dm.receive([a.iid]) == []  # unreadable: bob starts a new session with a reset
-    assert [x["inner"]["type"] for x in b.dm.st["history"]][-1] == RESET
+    assert b.dm.log.last()["inner"]["type"] == RESET
     deliver(world, b, "bob", a)
     got = a.dm.receive([b.iid])
     assert [x["inner"]["type"] for x in got] == [RESET]

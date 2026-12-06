@@ -124,6 +124,23 @@ def test_group_chats_on_circles(four):
     cb.send_group(gid, "I can")
     round_(world, apps)
     assert [m["text"] for m in cc.group_messages(gid) if "text" in m][-1] == "I can"
+    # read by the page, newest first: an old message keeps its reactions
+    for i in range(3):
+        cb.send_group(gid, f"later {i}")
+    round_(world, apps)
+
+    def said(items):
+        return [m["text"] for m in items if "text" in m]
+
+    page, more = ca.group_page(gid, 2)
+    assert said(page) == ["later 1", "later 2"] and more
+    seen = page
+    while more:
+        x = next(m for m in seen if "notice" not in m)
+        seen, more = ca.group_page(gid, 2, before=(x["at"], x["id"]))
+        page = seen + page
+    assert said(page) == said(ca.group_messages(gid))
+    assert next(m for m in page if m.get("text") == "who's driving saturday?")["reactions"]["👍"]["n"] == 1
     assert a.repo.circles.roster(bytes.fromhex(gid[7:]))["epoch"] >= 2
     cc.leave_group(gid)
     round_(world, apps)

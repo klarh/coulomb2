@@ -98,6 +98,13 @@ def test_a_room_in_one_order_from_its_authors_sites(lobby):
     world.fetcher.log.clear()
     carol.sync()
     assert texts(cc, rid)[-1] == "one more" and alice_says == cc.rooms.messages(rid)[-1]["id"]
+
+    # read by the page, newest first, in the room's order
+    page, more = cc.rooms.page(rid, 2)
+    assert [m["text"] for m in page] == ["hello bob", "one more"] and more
+    older, more = cc.rooms.page(rid, 2, before=(page[0]["at"], page[0]["id"]))
+    assert [m["text"] for m in older] == ["welcome"] and not more
+    assert older[0]["reactions"] == {"🎉": [carol.me]}
     assert not any(u.startswith(world.url("bob")) for u in world.fetcher.log)
 
     # leaving: no longer read
