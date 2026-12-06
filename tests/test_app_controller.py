@@ -196,7 +196,7 @@ def test_several_identities_on_one_client(tmp_path):
     assert out[a]["published"] and out[b]["published"]
     assert "alice speaking" in gh.files()["index.html"].decode()
     assert "bob speaking" in gh2.files()["index.html"].decode()
-    assert "bob" not in gh.files()["index.html"].decode()
+    assert "bob speaking" not in gh.files()["index.html"].decode()  # ("bob" alone can turn up in an id)
     assert [x.text for x in lap.timeline(b)] == ["bob speaking"]
     assert lap.whoami(a)["identity"] != lap.whoami(b)["identity"]
     # secrets are per identity and bound to it

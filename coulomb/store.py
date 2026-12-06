@@ -109,6 +109,12 @@ class Store:
         self.materializer = None  # a shallow Repo's on-demand reader (ensure_range / ensure_entity)
         self._rejects = self.q1("SELECT 1 FROM scoped WHERE ok=0 LIMIT 1") is not None
         self._opened: dict[bytes, dict] = {}  # a few unpacked packs (history read back from them)
+        # identities as last saved (`last_seen`, and the authority verified from the bytes we hold):
+        # read often, changed rarely. Dropped when another connection commits (`data_version`)
+        # or a transaction rolls back.
+        self._seen: dict[bytes, tuple | None] = {}
+        self._verified: dict[bytes, tuple[bytes, object]] = {}
+        self._version = None
         self.rules: dict[str, IndexRule] = {r.name: r for r in CORE_RULES}
         for r in rules:
             self.add_rule(r)
@@ -130,6 +136,8 @@ class Store:
             self._depth -= 1
             if self._depth == 0:
                 self.db.execute("ROLLBACK")
+                self._seen.clear()
+                self._verified.clear()
             raise
         self._depth -= 1
         if self._depth == 0:
@@ -242,23 +250,52 @@ class Store:
 
     # --- identities -----------------------------------------------------------
 
+    def _identities_fresh(self):
+        """Drop what's remembered about identities if another connection has committed since."""
+        v = self.db.execute("PRAGMA data_version").fetchone()[0]
+        if v != self._version:
+            self._seen.clear()
+            self._verified.clear()
+            self._version = v
+
     def last_seen(self, iid):
         """(gen, rev, digest, revoked admin keys of that generation, digest of
-        the latest recovery event) or None."""
+        the latest recovery event) or None. (Shared: don't change it.)"""
+        self._identities_fresh()
+        if iid in self._seen:
+            return self._seen[iid]
         r = self.q1("SELECT gen, rev, digest, revoked FROM identities WHERE id=?", iid)
-        if not r:
-            return None
-        extra = decode(r[3]) if r[3] else []
-        if isinstance(extra, list):  # before recovery chains: just the revoked keys
-            extra = {"revoked": extra, "chain": None}
-        return (r[0], r[1], r[2], extra["revoked"], extra["chain"])
+        out = None
+        if r:
+            extra = decode(r[3]) if r[3] else []
+            if isinstance(extra, list):  # before recovery chains: just the revoked keys
+                extra = {"revoked": extra, "chain": None}
+            out = (r[0], r[1], r[2], extra["revoked"], extra["chain"])
+        self._seen[iid] = out
+        return out
 
     def save_identity(self, auth, keep_file: bool = True):
         self.db.execute("INSERT OR REPLACE INTO identities VALUES(?,?,?,?,?)",
                         (auth.id, auth.gen, auth.rev, auth.digest,
                          encode({"revoked": sorted(auth.revoked), "chain": auth.chain})))
+        self._seen.pop(auth.id, None)
+        self._verified.pop(auth.id, None)
         if keep_file:
-            self.write_file(self.prefix(auth.id) + layout.IDENTITY, encode(auth.envelope))
+            data = encode(auth.envelope)
+            self.write_file(self.prefix(auth.id) + layout.IDENTITY, data)
+            self.remember_authority(auth.id, data, auth)
+
+    def remember_authority(self, iid: bytes, data: bytes, auth) -> None:
+        """`auth` was verified from `data`, the identity file this store holds for `iid`."""
+        self._identities_fresh()
+        self._verified[iid] = (data, auth)
+
+    def verified_authority(self, iid: bytes, data: bytes | None = None):
+        """The authority verified from the identity file held for `iid`, if remembered
+        (`data`: only if that's what's held: a fetched copy that hasn't changed)."""
+        self._identities_fresh()
+        hit = self._verified.get(iid)
+        return hit[1] if hit is not None and (data is None or hit[0] == data) else None
 
     def envelope(self, iid):
         data = self.read_file(self.prefix(iid) + layout.IDENTITY)

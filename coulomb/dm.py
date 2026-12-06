@@ -786,7 +786,8 @@ class Messenger:
                 continue
             self._seq_call(g, "watch", {"group": g["state"]["gid"], **self._watching(ref)})
             watched[gid], n = now, n + 1
-        self.save()
+        if n:  # (nothing registered: nothing changed)
+            self.save()
         return n
 
     def _watching(self, ref: dict) -> dict:
@@ -1976,13 +1977,14 @@ class Messenger:
     def import_transfer(self) -> int:
         """(New device.) Read a history transfer sealed to us, delete it, and
         rotate our delivery key (so the transfer can't be opened again)."""
-        repo, wid, got = self.repo, self.repo.keys.get("wid"), 0
+        repo, wid, got, opened = self.repo, self.repo.keys.get("wid"), 0, False
         if wid is None:
             return 0
         for k, _ in repo.store.range("time", *prefix_range(time_prefix(TRANSFER)), owner=repo.iid):
             e = repo.store.entity(entity_of_key(k))
             if not (e and e.live and e.record.get("wid") == wid):
                 continue
+            opened = True
             r = e.record
             try:
                 items = decode(hpke.open(repo.keys["dbox"], r["enc"], r["ct"],
@@ -1997,7 +1999,8 @@ class Messenger:
             repo.keys["dbox"] = hpke.xwing_generate()
             repo._save_keys()
             self.ensure_devkeys(force=True)
-        self.save()
+        if opened:
+            self.save()
         return got
 
     def backup(self) -> int:

@@ -7,7 +7,7 @@ import re
 
 import pytest
 
-from coulomb.ids import parse_object
+from coulomb.ids import b32, parse_object, split_oid
 from coulomb.moderation import ModerationError
 
 from .test_hosted import PNG, Browser, Server
@@ -60,10 +60,16 @@ def test_withholding_a_post(hosted):
     assert any(p.startswith("coulomb/p/") and host.withheld("alice", p) for p in site_files(s))
     kept = {k["path"] for k in mod.preserved(None, did)}
     assert "alice/" + bad in kept and "alice/" + image in kept
-    # alice publishes again: a page made again with it in is withheld too
+    # alice publishes again: a page made again with it in is withheld too (which pages list it
+    # depends on where the feed's page breaks fall: content-defined, so it varies)
     a.post("/app/post", text="a new one", back="/app/")
     s.web.sync_all(wait=True)
-    assert status(a, "index.html") == 451 and status(a, post_page(s, "a new one")) == 200
+    mark = b32(split_oid(oid)[1]).encode()
+    listing = [p for p in site_files(s) if not p.startswith("coulomb/") and p != bad
+               and mark in (host._file("alice", p) or b"")]
+    assert listing and all(status(a, p) == 451 for p in listing)
+    assert status(a, post_page(s, "a new one")) == 200
+    assert all(status(a, p) == 200 for p in ("index.html", "feed.xml") if p not in listing)
     # she's told, and why
     alice = host.kv.getc("host", "site/alice")["iid"]
     note = mod.notices(alice)[0]

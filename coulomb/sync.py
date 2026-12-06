@@ -96,6 +96,9 @@ def fetch_identity(store: Store, iid: bytes, locations, fetcher: Fetcher,
             if data is None:
                 errors.append(f"{base}: not found")
                 continue
+            held = store.verified_authority(iid, data) if keep_file else None
+            if held is not None:  # (what we hold and verified already: nothing new)
+                return held, base
             seen = store.last_seen(iid)
             auth = verify_identity(data, iid, seen, served=served_by(data, base, seen, fetcher))
         except (FetchError, ValueError) as e:
@@ -530,13 +533,21 @@ def _drop(store: Store, eid: bytes):
 
 def _held_identity(store: Store, iid: bytes) -> VerifiedAuthority | None:
     """The authority we hold for `iid`, if it was read within IDENTITY_EVERY_MS."""
-    at, env = store.get_meta("sub_auth_at:" + iid.hex()), store.envelope(iid)
-    if at is None or env is None or not 0 <= now_ms() - at < IDENTITY_EVERY_MS:
+    at = store.get_meta("sub_auth_at:" + iid.hex())
+    if at is None or not 0 <= now_ms() - at < IDENTITY_EVERY_MS:
+        return None
+    held = store.verified_authority(iid)
+    if held is not None:
+        return held
+    data = store.read_file(store.prefix(iid) + layout.IDENTITY)
+    if data is None:
         return None
     try:
-        return verify_identity(env, iid, store.last_seen(iid))
+        auth = verify_identity(data, iid, store.last_seen(iid))
     except ValueError:
         return None
+    store.remember_authority(iid, data, auth)
+    return auth
 
 
 def check_head(store: Store, iid: bytes, fetcher: Fetcher, locations=(), head: bytes | None = None):

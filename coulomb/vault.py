@@ -40,19 +40,27 @@ class Vault:
         self._mac = hmac.new(master, b"coulomb-vault/v1/mac", hashlib.sha256).digest()
 
     def _stream(self, nonce: bytes, n: int) -> bytes:
+        base = hmac.new(self._enc, digestmod=hashlib.sha256)  # (keyed once; copied per block)
         out = bytearray()
-        i = 0
-        while len(out) < n:
-            out += hmac.new(self._enc, nonce + i.to_bytes(8, "big"), hashlib.sha256).digest()
-            i += 1
+        for i in range((n + 31) // 32):
+            h = base.copy()
+            h.update(nonce + i.to_bytes(8, "big"))
+            out += h.digest()
         return bytes(out[:n])
+
+    def _xor(self, data: bytes, nonce: bytes) -> bytes:
+        """data XOR the keystream: as whole integers (a byte at a time is ~15x slower)."""
+        if not data:
+            return b""
+        ks = self._stream(nonce, len(data))
+        return (int.from_bytes(data, "big") ^ int.from_bytes(ks, "big")).to_bytes(len(data), "big")
 
     def _tag(self, aad: bytes, nonce: bytes, ct: bytes) -> bytes:
         return hmac.new(self._mac, MAGIC + len(aad).to_bytes(4, "big") + aad + nonce + ct, hashlib.sha256).digest()
 
     def seal(self, data: bytes, aad: bytes = b"") -> bytes:
         nonce = os.urandom(NONCE)
-        ct = bytes(a ^ b for a, b in zip(data, self._stream(nonce, len(data))))
+        ct = self._xor(data, nonce)
         return MAGIC + nonce + ct + self._tag(aad, nonce, ct)
 
     def unseal(self, blob: bytes, aad: bytes = b"") -> bytes:
@@ -61,7 +69,7 @@ class Vault:
         nonce, ct, tag = blob[3:3 + NONCE], blob[3 + NONCE:-TAG], blob[-TAG:]
         if not hmac.compare_digest(tag, self._tag(aad, nonce, ct)):
             raise VaultError("wrong key, or the data was altered")
-        return bytes(a ^ b for a, b in zip(ct, self._stream(nonce, len(ct))))
+        return self._xor(ct, nonce)
 
 
 def write_atomic(path, data: bytes, mode: int = 0o600):
