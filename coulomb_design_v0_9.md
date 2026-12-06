@@ -2236,6 +2236,22 @@ service's own key. On top of that:
 4. The content host. **Done.**
 5. Public rooms (C.O). **Done**, as pointers on the sequencer.
 6. The query layer: designed in C.A, with its own order of work (C.A.8).
+7. A purging CDN in front of the content host (not started). Nearly everything a site serves can
+   stay at the edge until it changes, and each publish already knows exactly which paths changed.
+   - Separate edge and browser lifetimes: `CDN-Cache-Control` (or `s-maxage`) keeps objects,
+     pages, the feed and heads at the edge indefinitely; `Cache-Control` has browsers revalidate
+     against the edge. Content-addressed files stay `immutable` everywhere, as now.
+   - After each write batch, the host purges the changed paths through a pluggable purger
+     (Cloudflare first: URL, prefix and tag purges on every plan, and R2 as the origin without
+     egress fees; Bunny as the cheaper-bandwidth option, by `CDN-Tag`). Each response carries a
+     site tag (`site:<name>`), so one call clears a whole site.
+   - Moderation must purge too: withholding (an object's files, a hash's copies, a room) and
+     suspension clear the CDN's copies, or the edge keeps serving what the host answers 451 for.
+   - Heads drop the `?_=` cache-busting suffix for hosts that purge. A site busier than the
+     purge rate limits allow caches its heads for a few seconds instead (the head relays, C.A.3,
+     already say what's new sooner).
+   - Static hosts without purging (GitHub Pages) keep today's short lifetimes; the signed-in web
+     app (`/app/`) stays uncached.
 
 ---
 
