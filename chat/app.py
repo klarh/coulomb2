@@ -26,7 +26,7 @@ import re
 from typing import Protocol
 
 from coulomb.box import BoxError, open_blob
-from coulomb.dm import GROUP, MLS_MEMBERS, MLS_WELCOME, RESET, DMError
+from coulomb.dm import GROUP, MLS_MEMBERS, MLS_WELCOME, RESET, UNOPENED, DMError
 from coulomb.ids import owner_of, parse_object
 from coulomb.repo import Repo
 from coulomb.sync import Selection, fetch_object_any
@@ -297,6 +297,36 @@ class Chat:
             return self.circle_chats.mark_read(conv)
         self.repo.dm.mark_read(conv)
 
+    # --- encryption health (messages not opened, groups this device can't follow) ----------
+
+    def health(self, conv) -> dict:
+        """{"state": "ok" | "catching-up" | "waiting" | "stuck", "unopened": n}."""
+        if circle_of(conv):
+            return {"state": "ok", "unopened": 0}
+        return self.repo.dm.health(conv)
+
+    def fix(self, conv) -> str:
+        """Ask now for what couldn't be opened (or to be added back to the group)."""
+        if circle_of(conv):
+            return "nothing"
+        return self.repo.dm.fix(conv)
+
+    def dismiss_unopened(self, mid: bytes) -> bool:
+        return self.repo.dm.dismiss_unopened(mid)
+
+    def away(self) -> dict | None:
+        """{"from", "to"}: this device was away long enough that some messages may be gone."""
+        return self.repo.dm.st.get("away")
+
+    def dismiss_away(self):
+        self.repo.dm.st.pop("away", None)
+        self.repo.dm.save()
+
+    def _unopened(self, x: dict) -> dict:
+        who = "you" if x["from"] == self.me else (self.people.name(x["from"]) or "someone")
+        why = "couldn't be opened" if x["inner"].get("why") == "expired" else "couldn't be opened yet"
+        return {"id": x["id"], "at": x["at"], "notice": f"A message from {who} {why}", "unopened": True}
+
     def _shown(self, x: dict) -> dict:
         """A message (folded by `Messenger.messages`) as the app shows it."""
         def preview(y):
@@ -360,9 +390,10 @@ class Chat:
             if t == MESSAGE:
                 out.append({**self._shown(x), "via": x.get("via", "published"), "request": bool(x.get("request"))})
             elif t == RESET:
-                who = "you" if x["from"] == self.me else (self.people.name(iid) or "they")
-                out.append({"id": x["id"], "at": x["at"], "notice": f"a device of {who} started a new session; "
-                            "messages sent just before may not have reached it"})
+                name = self.people.name(iid)
+                who = ("This device" if x.get("wid") == self.repo.keys.get("wid") else "Your other device") \
+                    if x["from"] == self.me else (f"{name}'s device" if name else "Their device")
+                out.append({"id": x["id"], "at": x["at"], "notice": f"{who} started a new session"})
             elif t == "coulomb.report@1":  # (C.A.6: to a labeler or moderator)
                 who = "You" if x["from"] == self.me else (self.people.name(iid) or "They")
                 what = "an account" if len(x["inner"].get("subject") or b"") <= 33 else "a post"
@@ -372,6 +403,8 @@ class Chat:
             elif t == "coulomb.dm-device@1":
                 out.append({"id": x["id"], "at": x["at"],
                             "notice": f"{self.people.name(iid) or 'they'} added a device ({x['inner'].get('label', '')})"})
+            elif t == UNOPENED:
+                out.append(self._unopened(x))
             elif t in (GROUP, MLS_WELCOME):
                 continue
         return out, more
@@ -470,6 +503,8 @@ class Chat:
                 out.append(self._shown(x))
             elif t == MLS_MEMBERS:
                 out.append({"id": x["id"], "at": x["at"], "notice": self._members_notice(x["inner"])})
+            elif t == UNOPENED:
+                out.append(self._unopened(x))
         return out, more
 
     def _members_notice(self, inner: dict) -> str:

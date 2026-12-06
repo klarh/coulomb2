@@ -103,8 +103,10 @@ def test_app_flow(tmp_path, monkeypatch):
                                       "reply": {"ref": "aa" * 32, "name": "Bob", "text": "page 40?"}},
                                      {"id": "04", "ref": "cc" * 32, "at": 5, "mine": False, "text": "message deleted",
                                       "from": "c1ibob", "name": "Bob", "edited": None, "deleted": True,
-                                      "reactions": {}, "reply": None}]},
-              "mark_read": None,
+                                      "reactions": {}, "reply": None},
+                                     {"id": "0f", "at": 5, "notice": "A message from Bob couldn't be opened yet",
+                                      "unopened": True}]},
+              "mark_read": None, "chat_health": {"state": "waiting", "unopened": 1},
               "following": [bob, {"identity": "c1icarol", "name": "Carol"}]}
 
     async def fake_run(label, method, *args):
@@ -118,6 +120,9 @@ def test_app_flow(tmp_path, monkeypatch):
     assert "↪ Bob: page 40?" in shown and "Message deleted" in shown and shown.count("Bob") == 2  # (once per run)
     assert "👍 1 ✓" in [getattr(w, "text", None) for w in widgets(app.msg_list) if isinstance(w, toga.Button)]
     assert any(t.endswith("· edited") for t in shown)
+    assert "1 message not opened yet" in texts(app.chat_title)
+    buttons = [getattr(w, "text", None) for w in widgets(app.root) if isinstance(w, toga.Button)]
+    assert "Ask again" in buttons and "Dismiss" in buttons
 
     def press(box, label, nth=0):
         [w for w in widgets(box) if getattr(w, "text", None) == label][nth].on_press()

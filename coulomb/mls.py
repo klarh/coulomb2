@@ -43,7 +43,8 @@ from . import chacha, hpke
 from .codec import decode, encode
 from .crypto import CryptoError, SigningKey, verify, verify_struct
 
-KEEP_EPOCHS = 3  # epochs whose application messages still open
+KEEP_EPOCHS = 3  # epochs whose application messages still open, once read through (`prune_epochs`)
+MAX_EPOCHS = 64  # held at most, however far behind a member is (catching up reads each one first)
 MAX_SKIP = 1000  # per sender and epoch
 MAX_SKIPPED = 2000
 MAX_LEAVES = 64
@@ -207,9 +208,19 @@ def _install(st: dict, secrets: dict, epoch: int):
         "senders": {str(i): [0, _x(secrets["encryption"], b"app", _u32(i))] for i in leaves},
         "sigs": {str(i): nodes[2 * i]["sig"] for i in leaves},
         "who": {str(i): [nodes[2 * i]["iid"], nodes[2 * i]["wid"]] for i in leaves}}
-    for e in sorted(st["epochs"], key=int)[:-KEEP_EPOCHS]:
-        del st["epochs"][e]
+    prune_epochs(st, MAX_EPOCHS)
     _prune(st)
+
+
+def prune_epochs(st: dict, keep: int = KEEP_EPOCHS, unless=()) -> list[int]:
+    """Forget all but the newest `keep` epochs' secrets (except those in
+    `unless`: a caller still reading them); returns the epochs dropped. A
+    member catching up holds the epochs it passes through until it has read
+    their messages, then prunes."""
+    old = [e for e in sorted(st["epochs"], key=int)[:-keep] if int(e) not in unless] if keep else []
+    for e in old:
+        del st["epochs"][e]
+    return [int(e) for e in old]
 
 
 def _prune(st: dict):

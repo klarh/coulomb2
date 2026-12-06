@@ -1648,7 +1648,9 @@ pair(A, B, nA, nB, epoch) = HKDF-SHA256(X25519(A.tag_priv_nA, B.tag_pub_nB),
   - **Tags** are the pair tag of the week (pair secret from both box tag keys, box key numbers
     ordered by identity id). `time` indexes sealed records as `(type, tag, created, entity)`,
     so a reader selects one pair; the box now reads its own items by its self tag per box key.
-    Readers look at the last 4 weeks and the next one.
+    Readers look back to their last sync (at least 4 weeks, at most 26) and at the next week,
+    so a device that was away reads what it missed. After more than a week away the app says
+    once that some messages from then may be missing (a relay keeps a week, an inbox 30 days).
   - **Box key rotation** changes the pair's tags. Senders switch to the new tag; readers keep
     looking under the old pairs' tags for the window, so unread messages aren't missed. The
     authority's `box` lists the previous tag key (`"prev": [n, tag]`), and each device
@@ -1659,9 +1661,23 @@ pair(A, B, nA, nB, epoch) = HKDF-SHA256(X25519(A.tag_priv_nA, B.tag_pub_nB),
   no sender keys yet. The group state (`coulomb.dm-group@1`: id, members, secret, version) goes to
   each member over the pairwise sessions. Any current member may change it (a stranger may
   not); removing a member gives everyone else a new secret.
-- **Session reset:** a message under our pair's tag, newer than our device keys, with no slot
-  we can open starts a new session to that device with a `coulomb.dm-reset@1`, at most once a
-  day per device. The conversation shows it.
+- **Nothing is dropped silently.** A message newer than our device keys that we can't open
+  stays in the history as a placeholder ("a message from Bob couldn't be opened yet",
+  `coulomb.dm-unopened@1`, never backed up or transferred). It's tried again at every read
+  and asked for again; opening it by any path (resent, a backup, a transfer) replaces the
+  placeholder, and giving up on it (Dismiss) stops the tries.
+- **Session reset:** such a message starts a new session to its sender's device with a
+  `coulomb.dm-reset@1`, at most once a day per device, delivered like a message (by inbox
+  when there is one). The reset names the messages from that device we couldn't open
+  (`"want"`: ids, at most 100). The device that sent them seals them again over the new
+  session, marked `"resent": {"id", "at"}` and with the original nonce, so the ref is the
+  same and edits, reactions and deletions still find it. The receiver keeps a resent message
+  only if the id is the sender's own (an entity of theirs, or the inbox id the nonce gives).
+  A group message we can't open gets the same reset, over the pair with its sender; a
+  `coulomb.dm-resend@1` asks again without a new session. The conversation shows the reset.
+- **Encryption health** per conversation: ok, catching up, waiting (messages not opened yet),
+  or stuck (an MLS group this device can't follow, C.B.9). The app shows anything but ok under
+  the conversation's title, with "Ask again", which does the reset or re-add request now.
 - **History on new devices:** the transfer at grant time (`coulomb.dm-transfer@1`, sealed to the
   new device's `dbox`; it deletes the record and rotates its `dbox`) and the box backup
   (`coulomb.dm-history@1` items) are both implemented. "Bob added a device" notices come from
@@ -1729,7 +1745,8 @@ sender's location. Its tag is the A↔B pair tag of its week.
 
 **Repairing sessions.** A device that can't open a message, for example after losing its
 state, starts a new session to the sender device and sends a control message
-`{"type": "coulomb.dm-reset@1"}`. The sender then uses the new session and offers to resend.
+`{"type": "coulomb.dm-reset@1", "want": [ids]}`. The sender then uses the new session and
+sends the named messages again (see "Nothing is dropped silently" above).
 
 **History on new devices.** Off by default; two opt-in ways:
 - **Transfer at grant time.** The granting device seals its message history to the new
@@ -1797,7 +1814,9 @@ The authority lists `services`
     deleted.
 - **Groups.** `Messenger.create_mls_group` adds every device of each member (and our other
   devices); `mls_add`, `mls_remove`, `mls_leave`, `mls_update`; `send_mls` publishes under the
-  epoch's exporter tag (weekly, for the last three epochs). Welcomes go over the pairwise
+  epoch's exporter tag (weekly). A member keeps the last three epochs' secrets, and while
+  catching up across more commits it keeps each epoch it passes through until two read passes
+  have read its messages (at most 64). Welcomes go over the pairwise
   sessions (`coulomb.mls-welcome@1`; the history keeps it without its secrets), or through the
   box when only our own devices were added. Pairwise groups (C.B.7) stay for when there is no
   sequencer.
@@ -1814,6 +1833,17 @@ The authority lists `services`
   upkeep don't repeat it. Our identity's first device in the group acts at once for our own
   devices, and the group's first device for anything; everyone else waits a day first, in
   case those are offline.
+- **A device that can't follow its group re-joins.** Members skip invalid entries alike, so
+  one failure means nothing; but a failure at our epoch followed by entries for a later one
+  (or relayed messages beyond our epoch at two reads running) means the others applied what
+  we couldn't, e.g. after restoring an old state. The device marks the group stuck (it stops
+  sending and committing) and asks its members over the pairwise sessions
+  (`coulomb.mls-rejoin@1`: the group, the time of the last message it read; every 6 hours at
+  most). Members' upkeep removes its leaf and adds it again from its key package (the first
+  device at once, others after 10 minutes), the stuck device takes the new Welcome, and each
+  member's device sends again, as resent, what it sent since that time. A Welcome that
+  couldn't be opened is handled the same way: the reset naming it makes the device that sent
+  it add that device again.
 - **Reading members you don't follow.** On the static tier a message is in its sender's
   repository, so every member must read every other. The group carries a directory of members'
   locations: an Add names them, the Welcome copies the whole directory. It's a hint, since an

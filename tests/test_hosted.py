@@ -724,6 +724,44 @@ def test_message_reply_react_edit_delete(server):
     assert "lunch at noon?" not in page and "<i>deleted</i>" in page
 
 
+def test_a_message_that_couldnt_be_opened(server):
+    alice, bob = Browser(server), Browser(server)
+    alice.post("/app/signup", name="alice", password="correct horse")
+    bob.post("/app/signup", name="bob", password="battery staple")
+    a_id, b_id = follow_by_name(bob, "alice"), follow_by_name(alice, "bob")
+    server.web.sync_all(wait=True)
+    bob.post("/app/send", identity=a_id, text="one", back="/app/messages/" + a_id)
+    server.web.accounts["alice"].pool.submit(lambda: None).result()
+    alice.post("/app/send", identity=b_id, text="two", back="/app/messages/" + b_id)
+    server.web.accounts["bob"].pool.submit(lambda: None).result()
+    bob.get("/app/messages/" + a_id)
+
+    dm = server.web.accounts["alice"].p.repo.dm
+    dm.st["sessions"] = {}  # alice's account loses its sessions
+    dm.st["resets"] = {}
+    bob.post("/app/send", identity=a_id, text="lost", back="/app/messages/" + a_id)
+    server.web.accounts["alice"].pool.submit(lambda: None).result()
+    _, page = alice.get("/app/messages/" + b_id)
+    assert "A message from bob couldn&#x27;t be opened yet" in page or "A message from bob couldn't be opened yet" in page
+    assert "1 message not opened yet" in page and "Ask again" in page and "Dismiss" in page
+    # alice's reset named it: bob's account sends it again, and it takes the placeholder's place
+    server.web.sync_all(wait=True)
+    server.web.accounts["bob"].pool.submit(lambda: None).result()
+    server.web.sync_all(wait=True)
+    _, page = alice.get("/app/messages/" + b_id)
+    assert "lost" in page and "not opened yet" not in page and "Dismiss" not in page
+
+    # given up on: gone, and not tried again
+    dm.st["sessions"], dm.st["resets"] = {}, {}
+    bob.post("/app/send", identity=a_id, text="lost again", back="/app/messages/" + a_id)
+    server.web.accounts["alice"].pool.submit(lambda: None).result()
+    _, page = alice.get("/app/messages/" + b_id)
+    mid = re.search(r"name=id value='([0-9a-f]+)'", page).group(1)
+    alice.post("/app/messages/fix", conv=b_id, back="/app/messages/" + b_id)
+    _, page = alice.post("/app/messages/dismiss", id=mid, back="/app/messages/" + b_id)
+    assert "not opened yet" not in page and "Dismiss" not in page
+
+
 def test_public_rooms(server):
     alice, bob = Browser(server), Browser(server)
     alice.post("/app/signup", name="alice", password="correct horse")

@@ -44,8 +44,12 @@ MLS_MEMBERS = "coulomb.mls-members@1"  # (history only) who joined or left a gro
 REACT = "coulomb.msg-react@1"  # {"to": ref, "key": emoji, "on": bool}  (design C.V)
 EDIT = "coulomb.msg-edit@1"  # {"to": ref, "set": {field: value}}: only from the target's sender
 RETRACT = "coulomb.msg-delete@1"  # {"to": ref}: only from the target's sender
+RESEND = "coulomb.dm-resend@1"  # {"want": [message ids]}: send these again (they couldn't be opened here)
+MLS_REJOIN = "coulomb.mls-rejoin@1"  # {"group", "since"}: this device can't follow the group; re-add it
+UNOPENED = "coulomb.dm-unopened@1"  # (history only) a message that couldn't be opened (yet): {"why"}
 CONTROL = (REACT, EDIT, RETRACT)
-NOT_CONTENT = (*CONTROL, RESET, GROUP, MLS_WELCOME, MLS_MEMBERS, "coulomb.dm-device@1")
+NOT_CONTENT = (*CONTROL, RESET, RESEND, MLS_REJOIN, UNOPENED, GROUP, MLS_WELCOME, MLS_MEMBERS, "coulomb.dm-device@1")
+NOT_RESENT = (RESET, RESEND, MLS_REJOIN, UNOPENED, MLS_WELCOME, MLS_MEMBERS)  # (history items never sent again)
 REACTION_MAX = 32  # characters in a reaction key
 WEEK_MS = 7 * 86400 * 1000
 PREKEY_MS = WEEK_MS
@@ -56,7 +60,13 @@ RESET_EVERY_MS = 86400 * 1000
 RETRY_MS = 10 * 60 * 1000  # how long a message waits for an unreachable inbox before it's published
 RETRY_EVERY_MS = 30 * 1000  # tries of a waiting message (at syncs) at most this often
 WAITING = "waiting for their inbox"
-WINDOW_WEEKS = 4  # how far back a device looks for messages it hasn't read
+WINDOW_WEEKS = 4  # how far back a device looks for messages it hasn't read (at least; see `_weeks`)
+MAX_LOOKBACK_WEEKS = 26  # ... and at most, after a long time away
+RESEND_MAX = 100  # messages sent again for one request
+UNOPENED_MAX = 500  # placeholders tracked for resend requests
+REJOIN_EVERY_MS = 6 * 3600 * 1000  # how often a stuck device asks to be re-added
+REJOIN_GRACE_MS = 10 * 60 * 1000  # how long other members wait before re-adding a device themselves
+AWAY_MS = 7 * 86400 * 1000  # away longer than this: some live-only messages may be gone (a relay keeps 7 days)
 GROUP_GRACE_MS = 86400 * 1000  # how long other members wait before doing a group's upkeep themselves
 TRANSFER_MAX = 200 * 1024
 
@@ -94,12 +104,12 @@ def _kind(x: dict) -> int:
     t = x["inner"]["type"]
     if t in CONTROL:
         return CONTROL_ROW if isinstance(x["inner"].get("to"), bytes) else SILENT
-    return SILENT if t in (GROUP, MLS_WELCOME) else SHOWN
+    return SILENT if t in (GROUP, MLS_WELCOME, RESEND, MLS_REJOIN) else SHOWN
 
 
 def _kept(x: dict) -> dict:
     """What a history item carries beyond its base fields, through a backup or transfer."""
-    return {k: x[k] for k in ("ref", "deleted", "via") if k in x}
+    return {k: x[k] for k in ("ref", "deleted", "via", "nonce") if k in x}
 
 
 def epoch(at_ms: int) -> int:
@@ -156,7 +166,8 @@ class Messenger:
             f = self._files()
             self._log = DmLog(f[0].parent / "dm.sqlite" if f else None, self.st["hk"], self.repo.vault,
                               kind=_kind, content=lambda x: x["inner"]["type"] not in NOT_CONTENT,
-                              listed=lambda x: x["inner"]["type"] not in (RESET, GROUP, MLS_WELCOME, *CONTROL),
+                              listed=lambda x: x["inner"]["type"] not in (RESET, RESEND, MLS_REJOIN, GROUP,
+                                                                          MLS_WELCOME, *CONTROL),
                               me=self.repo.iid)
         return self._log
 
@@ -310,7 +321,7 @@ class Messenger:
         for n, v in list(known.items()):
             if int(n) != box["n"] and v[1] is None:
                 v[1] = now  # replaced: noticed now
-            if v[1] is not None and now - v[1] > (WINDOW_WEEKS + 1) * WEEK_MS and int(n) != box.get("prev", [0])[0]:
+            if v[1] is not None and now - v[1] > (self._weeks() + 1) * WEEK_MS and int(n) != box.get("prev", [0])[0]:
                 del known[n]
         return sorted(((int(n), v[0]) for n, v in known.items()), reverse=True)
 
@@ -327,7 +338,7 @@ class Messenger:
             for tn, tpub in theirs:
                 shared = x25519.shared(ring[mn][1], tpub)
                 ns = (mn, tn) if self.repo.iid < peer else (tn, mn)
-                out += [(tag_from_shared(shared, ns, e), shared) for e in range(ep - WINDOW_WEEKS, ep + 2)]
+                out += [(tag_from_shared(shared, ns, e), shared) for e in range(ep - self._weeks(), ep + 2)]
         return out
 
     def tags(self, peer: bytes, now: int | None = None) -> list[bytes]:
@@ -504,6 +515,13 @@ class Messenger:
             raise DMError("a message is a record (a map with a 'type')")
         if peer == self.repo.iid:
             raise DMError("that's you")
+        return self._deliver(peer, self._with_wake(peer, self._with_token(peer, inner)), inner)
+
+    def _deliver(self, peer: bytes, sent: dict, inner: dict, nonce: bytes | None = None,
+                 remember: bool = True) -> bytes:
+        """`send`'s delivery: by their inbox if they list one, else published. `remember`:
+        False for a message sent again (it's in the history already: a try that fails is
+        published instead of waiting)."""
         from .services import ServiceError
         from .transport import FetchError
 
@@ -512,18 +530,20 @@ class Messenger:
         tag = self.tag(peer, epoch(now))
         mode, auth = self.delivery(peer), self.authority(peer)
         inbox = auth.service("inbox") if auth and mode != "static" else None
-        sent = self._with_wake(peer, self._with_token(peer, inner))
         if inbox is None and mode == "required":
             raise DMError("they have no inbox, and this conversation requires one")
+        nonce = nonce or os.urandom(16)
         if inbox is not None:
-            nonce = os.urandom(16)
             try:
                 mid, extra = self._send_live(peer, inbox, tag, secret, sent, now, nonce)
-                self._remember(mid, peer, self.repo.iid, self.repo.keys["wid"], now, inner, via="inbox", ref=mid,
-                               **extra)
+                if remember:
+                    self._remember(mid, peer, self.repo.iid, self.repo.keys["wid"], now, inner, via="inbox", ref=mid,
+                                   nonce=nonce, **extra)
                 self.save()
                 return mid
             except (ServiceError, FetchError, OSError) as e:
+                if not remember:
+                    return self._seal([peer], tag, secret, sent, nonce)[0]
                 # Their inbox is listed but out of reach: wait and retry (`retry_outbox`,
                 # at each sync). "Live preferred" publishes after RETRY_MS; "live
                 # required" keeps waiting. The nonce, and so the ref, stays the same,
@@ -531,11 +551,14 @@ class Messenger:
                 mid = message_id(self.repo.iid, nonce)
                 self.st.setdefault("outbox", {})[mid.hex()] = {
                     "peer": peer, "inner": sent, "nonce": nonce, "since": now, "tried": now, "error": str(e)}
-                self._remember(mid, peer, self.repo.iid, self.repo.keys["wid"], now, inner, via=WAITING, ref=mid)
+                self._remember(mid, peer, self.repo.iid, self.repo.keys["wid"], now, inner, via=WAITING, ref=mid,
+                               nonce=nonce)
                 self.save()
                 return mid
-        eid, ref = self._seal([peer], tag, secret, sent)
-        self._remember(eid, peer, self.repo.iid, self.repo.keys["wid"], now, inner, via="published", ref=ref)
+        eid, ref = self._seal([peer], tag, secret, sent, nonce)
+        if remember:
+            self._remember(eid, peer, self.repo.iid, self.repo.keys["wid"], now, inner, via="published", ref=ref,
+                           nonce=nonce)
         self._to_wake([peer])
         self.save()
         return eid
@@ -683,6 +706,9 @@ class Messenger:
         deletion by its sender scrubs the target, whichever arrives first."""
         log = self.log
         ref = extra.get("ref")
+        if self.st.get("unopened", {}).pop(eid.hex(), None) is not None or \
+                (inner["type"] != UNOPENED and (old := log.get(eid)) is not None and old["inner"]["type"] == UNOPENED):
+            log.remove(eid)  # (it was shown as not opened: now it is)
         if (ref is not None and log.marked("refs", ref)) or log.get(eid) is not None:
             self._see(eid)
             return False
@@ -1039,8 +1065,13 @@ class Messenger:
             return None
         k = self._open_slots(owner, rec, ikey)
         if k is None:
-            self._maybe_reset(e, owner, rec.get("from"), conv)
-            self._see(e.id)
+            if self.st.get("since") is not None and e.created > self.st["since"] and isinstance(rec.get("from"), bytes):
+                # sent after this device could read: shown as not opened yet, tried again at every
+                # read, and asked for again (a reset to the sender's device carries its id)
+                self._unopened(e.id, conv, owner, rec["from"], e.created)
+                self._maybe_reset(e, owner, rec["from"], conv)
+                return None
+            self._see(e.id)  # (from before this device: the transfer or the backup has it, or nothing does)
             return None
         try:
             inner = decode(_unpad(chacha.open(k, bytes(12), rec["body"], _aad(owner, rec["nonce"], rec["tag"]))))
@@ -1050,6 +1081,17 @@ class Messenger:
         if not (isinstance(inner, dict) and isinstance(inner.get("type"), str)):
             self._see(e.id)
             return None
+        eid, at = e.id, e.created
+        if "resent" in inner:  # sent again, after we couldn't open it: kept as the original
+            rs = inner.pop("resent")
+            self._see(e.id)
+            if not self._resent_ok(rs, owner, rec["nonce"]):
+                return None
+            eid, at = rs["id"], rs["at"]
+        if inner["type"] in (RESET, RESEND):  # (from our own other devices too)
+            self._resend_wanted(inner.get("want"), owner, conv, rec["from"])
+        if inner["type"] == MLS_REJOIN and isinstance(conv, bytes):
+            self._rejoin_asked(inner, owner, rec["from"])
         if "_inbox_token" in inner:  # their inbox's token for us
             tok = inner.pop("_inbox_token")
             if isinstance(tok, bytes) and owner != self.repo.iid:
@@ -1060,33 +1102,208 @@ class Messenger:
         if inner["type"] == MLS_WELCOME and isinstance(conv, bytes):
             self._absorb_welcome(inner, owner)
             inner = {"type": MLS_WELCOME, "group": inner.get("group"), "name": inner.get("name")}  # no secrets kept
-        if self._remember(e.id, conv, owner, rec["from"], e.created, inner, ref=message_id(owner, rec["nonce"]),
+        if self._remember(eid, conv, owner, rec["from"], at, inner, ref=message_id(owner, rec["nonce"]),
                           **extra):
             return self._last_kept
         return None
+
+    # --- messages that couldn't be opened ----------------------------------------------------
+    #
+    # Nothing is dropped silently. A message this device can't open is kept in the history as
+    # a placeholder (UNOPENED), tried again at every read while it's within the look-back, and
+    # asked for again: a reset to the sender's device (or a RESEND request) names it, and the
+    # device that sent it seals it again, marked "resent" with its original id and time and the
+    # same nonce (so the same ref: edits, reactions and deletions still find it). Opening it,
+    # by any path (resent, a backup, a transfer), replaces the placeholder.
+
+    def _weeks(self) -> int:
+        """How many weeks back to look for messages: from this device's last sync (at least
+        WINDOW_WEEKS, at most MAX_LOOKBACK_WEEKS), so a device that was away reads what it missed."""
+        last = self.st.get("synced_at")
+        if not last:
+            return WINDOW_WEEKS
+        return min(MAX_LOOKBACK_WEEKS, max(WINDOW_WEEKS, (self.repo.clock() - last) // WEEK_MS + 1))
+
+    def _unopened(self, eid: bytes, conv, owner: bytes, wid: bytes, at: int, why: str = "keys"):
+        old = self.log.get(eid)
+        if (old is not None and old["inner"]["type"] != UNOPENED) or self.log.marked("gave-up", eid):
+            self._see(eid)  # (opened another way since: resent, a backup; or given up on)
+            return
+        if old is None:
+            self.log.add({"id": eid, "conv": conv, "from": owner, "wid": wid, "at": at,
+                          "inner": {"type": UNOPENED, "why": why}})
+        idx = self.st.setdefault("unopened", {})
+        idx[eid.hex()] = {"conv": conv, "from": owner, "wid": wid, "at": at}
+        if len(idx) > UNOPENED_MAX:
+            for k in sorted(idx, key=lambda k: idx[k]["at"])[:len(idx) - UNOPENED_MAX]:
+                del idx[k]
+
+    def unopened(self, conv=None) -> list[dict]:
+        """[{"id", "conv", "from", "wid", "at"}] of messages not opened (yet), oldest first."""
+        return sorted(({"id": bytes.fromhex(k), **v} for k, v in self.st.get("unopened", {}).items()
+                       if conv is None or v["conv"] == conv), key=lambda x: x["at"])
+
+    def health(self, conv) -> dict:
+        """{"state", "unopened": n} of a conversation's encryption on this device. "stuck":
+        it can't follow the group (it has asked to be added again); "catching-up": the group
+        moved on and this device is reading its way there; "waiting": messages not opened yet
+        (asked for again); "ok"."""
+        n = len(self.unopened(conv))
+        g = self._groups().get(conv) if isinstance(conv, str) else None
+        if g is not None and not g["state"].get("removed"):
+            if g.get("stuck"):
+                return {"state": "stuck", "unopened": n}
+            if g.get("ahead"):
+                return {"state": "catching-up", "unopened": n}
+        return {"state": "waiting" if n else "ok", "unopened": n}
+
+    def fix(self, conv) -> str:
+        """Do now what recovery does on its own schedule: for a group this device can't
+        follow, ask to be added again; otherwise reset the sessions with the senders of what
+        couldn't be opened (the resets name it) and ask for it again. Returns what was done."""
+        g = self._groups().get(conv) if isinstance(conv, str) else None
+        if g is not None and not g["state"].get("removed") and g.get("stuck"):
+            self.ask_rejoin(conv, force=True)
+            return "rejoin"
+        done = 0
+        for x in self.unopened(conv):
+            if x["wid"] and x["from"] != self.repo.iid:
+                done += self.reset(x["from"], x["wid"], x["conv"], force=True)
+        if not done:
+            done = self.ask_resend(conv, force=True)
+        self.save()
+        return "reset" if done else "nothing"
+
+    def dismiss_unopened(self, eid: bytes) -> bool:
+        """Give up on a message that couldn't be opened: it's no longer tried or shown."""
+        x = self.log.get(eid)
+        if x is None or x["inner"]["type"] != UNOPENED:
+            return False
+        self.log.remove(eid)
+        self.st.get("unopened", {}).pop(eid.hex(), None)
+        self._see(eid)
+        self.log.mark("gave-up", eid)
+        self.save()
+        return True
+
+    def _resent_ok(self, rs, owner: bytes, nonce: bytes) -> bool:
+        """A "resent" marker names a message of the sender's own: by entity id, or by the
+        id an inbox gave it (which the reused nonce reproduces)."""
+        if not (isinstance(rs, dict) and isinstance(rs.get("id"), bytes) and isinstance(rs.get("at"), int)
+                and 0 < rs["at"] <= self.repo.clock() + 3600_000):
+            return False
+        if rs["id"] == message_id(owner, nonce):
+            return True
+        try:
+            return owner_of(rs["id"]) == owner
+        except (ValueError, TypeError, IndexError):
+            return False
+
+    def _want(self, conv, wid: bytes | None = None) -> list[bytes]:
+        """Ids of messages in `conv` (from device `wid`) not opened here, newest last."""
+        return [x["id"] for x in self.unopened(conv) if wid is None or x["wid"] == wid][-RESEND_MAX:]
+
+    def _resend_wanted(self, want, requester: bytes, conv, device=None):
+        """Seal again the messages asked for that this device sent, to the conversation each
+        was in, when the one asking was in it. A Welcome that couldn't be opened isn't sent
+        again (its epoch is past): the device it was for is added again."""
+        if not isinstance(want, list):
+            return
+        me, wid = self.repo.iid, self.repo.keys["wid"]
+        for mid in want[:RESEND_MAX]:
+            x = self.log.get(mid) if isinstance(mid, bytes) else None
+            if x is None or x["from"] != me or x.get("wid") != wid:
+                continue
+            if x["inner"]["type"] == MLS_WELCOME and isinstance(device, bytes):
+                if not x.get("readded"):  # (once: asked again, it only gets the stand-in)
+                    self._rejoin_asked({"group": x["inner"].get("group"), "since": x["at"]}, requester, device)
+                    self.log.update({**x, "readded": True})
+                # a stand-in without the secrets takes the placeholder's place; the new Welcome follows
+                self._resend({**x, "inner": {"type": MLS_WELCOME, "group": x["inner"].get("group"),
+                                             "name": x["inner"].get("name")}})
+                continue
+            if x["inner"]["type"] in NOT_RESENT:
+                continue
+            if x["conv"] != conv and requester not in self._members_of(x["conv"]):
+                continue
+            self._resend(x)
+
+    def _members_of(self, conv) -> set[bytes]:
+        if isinstance(conv, bytes):
+            return {conv}
+        g = self.st["groups"].get(conv)
+        if g is not None:
+            return set(g["members"])
+        m = self._groups().get(conv)
+        return {x["iid"] for x in mls.members(m["state"])} if m and not m["state"].get("removed") else set()
+
+    def _resend(self, x: dict):
+        """Seal history item `x` (sent by this device) again, marked as resent."""
+        inner = {**x["inner"], "resent": {"id": x["id"], "at": x["at"]}}
+        conv, now, nonce = x["conv"], self.repo.clock(), x.get("nonce")
+        if isinstance(conv, bytes):
+            try:
+                self._deliver(conv, inner, inner, nonce, remember=False)
+            except DMError:
+                pass
+        elif conv in self.st["groups"]:
+            g = self.st["groups"][conv]
+            others = [m for m in g["members"] if m != self.repo.iid]
+            self._seal(others, self.group_tag(g, epoch(now)), g["secret"], inner, nonce)
+            self._to_wake(others)
+        elif conv in self._groups() and not self._groups()[conv].get("stuck"):
+            self.send_mls(conv, inner, nonce=nonce, remember=False)
+
+    def ask_resend(self, conv, force: bool = False) -> int:
+        """Ask the senders of messages in `conv` not opened here to send them again (each
+        sender's devices at most once a day unless `force`); returns how many were asked for."""
+        now, asked, n = self.repo.clock(), self.st.setdefault("asked", {}), 0
+        by: dict[bytes, list[bytes]] = {}
+        for x in self.unopened(conv):
+            by.setdefault(x["from"], []).append(x["id"])
+        for owner, ids in by.items():
+            if owner == self.repo.iid or (not force and now - asked.get(owner.hex(), 0) < RESET_EVERY_MS):
+                continue
+            asked[owner.hex()] = now
+            try:
+                self.send(owner, {"type": RESEND, "want": ids[-RESEND_MAX:]})
+            except DMError:
+                continue
+            n += len(ids[-RESEND_MAX:])
+        self.save()
+        return n
 
     def _maybe_reset(self, e, owner: bytes, sender, conv):
         """A message under our pair's tag with no slot we can open: the sender
         doesn't know this device yet, or one of us lost the session. If the
         message is newer than our device keys, start a fresh session to that
         device with a reset (at most once a day per device)."""
+        if not isinstance(sender, bytes) or self.st.get("since") is None or e.created <= self.st["since"]:
+            return
+        self.reset(owner, sender, conv)
+
+    def reset(self, owner: bytes, sender: bytes, conv=None, force: bool = False) -> bool:
+        """Start a fresh session to `owner`'s device `sender` with a reset naming the messages
+        from it not opened here (at most once a day per device, unless `force`). The reset goes
+        over the pair with `owner` (for a group message too)."""
         st, now = self.st, self.repo.clock()
-        if not isinstance(sender, bytes) or st.get("since") is None or e.created <= st["since"]:
-            return
         sk = _key(owner, sender)
-        if now - st["resets"].get(sk, 0) < RESET_EVERY_MS:
-            return
+        if not force and now - st["resets"].get(sk, 0) < RESET_EVERY_MS:
+            return False
         dk = self.devkeys(owner).get(sender)
-        if dk is None or isinstance(conv, str):
-            return
+        peer = conv if isinstance(conv, bytes) else owner
+        if dk is None or peer == self.repo.iid:
+            return False
         st["resets"][sk] = now
         s = ratchet.initiate(st["ik"], self.repo.keys["wid"], sender, dk)
         self.st["sessions"].setdefault(sk, []).insert(0, s)
-        peer = conv
-        if peer == self.repo.iid:
-            return
-        eid, _ = self._seal([peer], self.tag(peer, epoch(now)), self._pair(peer)[0], {"type": RESET})
-        self._remember(eid, peer, self.repo.iid, self.repo.keys["wid"], now, {"type": RESET})
+        want = [x["id"] for x in self.unopened() if x["wid"] == sender][-RESEND_MAX:]
+        inner = {"type": RESET, **({"want": want} if want else {})}
+        try:
+            self._deliver(peer, inner, {"type": RESET})
+        except DMError:
+            return False
+        return True
 
     def receive(self, peers) -> list[dict]:
         """Read new messages from `peers` (and our other devices' messages to
@@ -1341,8 +1558,9 @@ class Messenger:
         now = self.repo.clock()
         inner = {**inner, "group": gid}
         others = [m for m in g["members"] if m != self.repo.iid]
-        eid, ref = self._seal(others, self.group_tag(g, epoch(now)), g["secret"], self._with_wake(gid, inner))
-        self._remember(eid, gid, self.repo.iid, self.repo.keys["wid"], now, inner, ref=ref)
+        nonce = os.urandom(16)
+        eid, ref = self._seal(others, self.group_tag(g, epoch(now)), g["secret"], self._with_wake(gid, inner), nonce)
+        self._remember(eid, gid, self.repo.iid, self.repo.keys["wid"], now, inner, ref=ref, nonce=nonce)
         self._to_wake(others)
         self.save()
         return eid
@@ -1354,7 +1572,7 @@ class Messenger:
         for g in self.st["groups"].values():
             if self.repo.iid not in g["members"] or g.get("removed"):
                 continue
-            tags = [self.group_tag(g, e) for e in range(ep - WINDOW_WEEKS, ep + 2)]
+            tags = [self.group_tag(g, e) for e in range(ep - self._weeks(), ep + 2)]
             for m in g["members"]:
                 out.setdefault(m, []).extend(tags)
         for g in self._groups().values():
@@ -1371,7 +1589,7 @@ class Messenger:
         for gid, g in list(st["groups"].items()):
             if self.repo.iid not in g["members"] or g.get("removed"):
                 continue
-            for e_ in range(ep - WINDOW_WEEKS, ep + 2):
+            for e_ in range(ep - self._weeks(), ep + 2):
                 tag = self.group_tag(g, e_)
                 ikey = self._init_key(g["secret"], tag)
                 for owner in g["members"]:
@@ -1601,10 +1819,12 @@ class Messenger:
             self.repo.box.put(inner)
 
     def _absorb_welcome(self, inner: dict, sender: bytes):
+        if "welcome" not in inner:
+            return  # (a stand-in for one that couldn't be opened)
         gid = inner.get("group")
         cur = self._groups().get(gid)
-        if not isinstance(gid, str) or (cur is not None and not cur["state"].get("removed")):
-            return
+        if not isinstance(gid, str) or (cur is not None and not cur["state"].get("removed") and not cur.get("stuck")):
+            return  # (a device stuck on an old epoch takes the Welcome that adds it again)
         try:
             st = mls.join(inner["welcome"], self._kps())
         except (mls.MLSError, KeyError, TypeError):
@@ -1612,9 +1832,12 @@ class Messenger:
             return
         if st is None or st["gid"].hex() != gid or sender not in {x["iid"] for x in mls.members(st)}:
             return
+        if cur is not None and cur.get("stuck") and st["epoch"] <= cur["state"]["epoch"]:
+            return
         self._groups()[gid] = {
             "state": st, "name": str(inner.get("name", "")), "seq": inner["sequencer"], "head": inner["head"],
             "chain": inner["chain"], "at": self.repo.clock(),
+            **({"last_at": cur["last_at"]} if cur is not None and "last_at" in cur else {}),
             "fresh": True}  # our leaf key is our key package: the first upkeep replaces it
         if not self.log.has_conv(gid):
             self._note_members(gid, set(), st, self.repo.clock())
@@ -1644,9 +1867,12 @@ class Messenger:
                     self._note_members(gid, before, g["state"], e["at"])
                     continue
                 try:
-                    g["state"] = mls.process(g["state"], decode(e["data"]))
+                    msg = decode(e["data"])
+                    g["state"] = mls.process(g["state"], msg)
                 except (mls.MLSError, ValueError):
+                    self._left_behind(gid, g, e)
                     continue
+                g.pop("failed", None)
                 st = g["state"]
                 self._note_members(gid, before, st, e["at"])
                 if st.get("removed") or st["me"] in mls.leaving(st):
@@ -1657,6 +1883,62 @@ class Messenger:
                 break
         self.save()
         return got
+
+    def _left_behind(self, gid: str, g: dict, e: dict):
+        """An entry we couldn't apply. Members skip invalid entries alike, so one failure says
+        nothing; but a failure at our epoch followed by entries for a later one means the
+        others applied what we couldn't: this device is stuck on an old epoch."""
+        try:
+            ep = decode(e["data"]).get("epoch")
+        except (ValueError, AttributeError):
+            return
+        if not isinstance(ep, int):
+            return
+        if ep == g["state"]["epoch"]:
+            g.setdefault("failed", e["seq"])
+        elif ep > g["state"]["epoch"] and g.get("failed") is not None:
+            self._stuck(gid, g)
+
+    def _stuck(self, gid: str, g: dict):
+        if not g.get("stuck"):
+            g["stuck"] = {"at": self.repo.clock(), "epoch": g["state"]["epoch"]}
+        self.ask_rejoin(gid)
+
+    def ask_rejoin(self, gid: str, force: bool = False) -> bool:
+        """(A device stuck on an old epoch.) Ask the group's members, over the pairwise
+        sessions, to add this device again; they do it in their upkeep and then send again
+        what they sent since our last message. At most every REJOIN_EVERY_MS unless `force`."""
+        g = self._groups().get(gid)
+        if g is None or g["state"].get("removed"):
+            return False
+        now = self.repo.clock()
+        if not force and now - g.get("asked", 0) < REJOIN_EVERY_MS:
+            return False
+        g["asked"] = now
+        inner = {"type": MLS_REJOIN, "group": gid, "since": g.get("last_at", 0)}
+        others = sorted({x["iid"] for x in mls.members(g["state"])} - {self.repo.iid})
+        for iid in others:
+            try:
+                self.send(iid, inner)
+            except DMError:
+                continue
+        if not others:  # (only our own devices: they get the copy every message to a peer gets)
+            self.repo.box.put({**inner, "wid": self.repo.keys["wid"], "at": now})
+        self.save()
+        return True
+
+    def _rejoin_asked(self, inner: dict, owner: bytes, wid: bytes):
+        """A member's device asks to be added again: noted for our upkeep."""
+        gid = inner.get("group")
+        g = self._groups().get(gid) if isinstance(gid, str) else None
+        if g is None or g["state"].get("removed") or g.get("stuck"):
+            return
+        x = next((m for m in mls.members(g["state"]) if m["wid"] == wid and m["iid"] == owner), None)
+        if x is None:
+            return
+        since = inner.get("since") if isinstance(inner.get("since"), int) else 0
+        g.setdefault("rejoins", {})[wid.hex()] = {"iid": owner, "since": since, "at": self.repo.clock(),
+                                                  "pub": g["state"]["nodes"][2 * x["leaf"]]["pub"]}
 
     def _note_members(self, gid: str, before: set, st: dict, at: int):
         """A history notice when identities joined or left (not for devices)."""
@@ -1701,58 +1983,121 @@ class Messenger:
                 self.problems.append(f"group {g['name'] or gid[:8]}: {e}")
         cutoff = self.repo.clock() - (WINDOW_WEEKS + 1) * WEEK_MS
         try:
-            for eid, inner in self.repo.box.items(MLS_WELCOME):
-                if inner.get("at", 0) < cutoff:
-                    self.repo.box.delete(eid)  # long since read by the devices it was for
+            for kind in (MLS_WELCOME, MLS_REJOIN):
+                for eid, inner in self.repo.box.items(kind):
+                    if inner.get("at", 0) < cutoff:
+                        self.repo.box.delete(eid)  # long since read by the devices it was for
         except BoxError:
             pass
         return made
 
     def _maintain(self, gid: str) -> int:
         g, now, me = self._mls(gid), self.repo.clock(), self.repo.iid
+        if g.get("stuck"):
+            self.ask_rejoin(gid)  # (our commits would be refused: we wait to be added again)
+            return 0
         noticed = g.setdefault("noticed", {})
-        seen = set()
+        seen, readding = set(), set()
 
-        def due(key: str, ours: bool, st: dict) -> bool:
+        def due(key: str, ours: bool, st: dict, grace: int = GROUP_GRACE_MS) -> bool:
             seen.add(key)
             first = noticed.setdefault(key, now)
             leaves = mls.members(st)
             first_ours = min(x["leaf"] for x in leaves if x["iid"] == me) == st["me"]
             first_all = min(x["leaf"] for x in leaves) == st["me"]
-            return (ours and first_ours) or first_all or now - first >= GROUP_GRACE_MS
+            return (ours and first_ours) or first_all or now - first >= grace
 
         def plan(st):
             seen.clear()
+            readding.clear()
             idents = {x["iid"] for x in mls.members(st)}
             adds = [a for a in self._missing(st, idents) if due("+" + a["devkeys"]["wid"].hex(), a["iid"] == me, st)]
             removes = [x["leaf"] for x in self._revoked(st) if due("-" + x["wid"].hex(), x["iid"] == me, st)]
             removes += [i for i in mls.leaving(st) if due(f"leave {i}", False, st)]
+            for x in self._rejoining(gid, st):  # a member's device stuck on an old epoch: added again
+                if x["leaf"] not in removes and due("r" + x["wid"].hex(), x["iid"] == me, st, REJOIN_GRACE_MS):
+                    have = {m["wid"] for m in mls.members(st) if m["iid"] == x["iid"] and m["wid"] != x["wid"]}
+                    pk = [a for a in self._packages(x["iid"], have) if a["devkeys"]["wid"] == x["wid"]]
+                    if pk:
+                        removes.append(x["leaf"])
+                        adds += pk
+                        readding.add(x["wid"].hex())
             return adds, sorted(set(removes))
 
         made = self._mls_commit(gid, plan, force=bool(g.get("fresh")))
         if not self._groups()[gid]["state"].get("removed"):
             g = self._groups()[gid]
             g["noticed"] = {k: v for k, v in noticed.items() if k in seen}
+            self._rejoined(gid, g, readding if made else set())
         self.save()
         return int(made)
 
+    def _rejoining(self, gid: str, st: dict) -> list[dict]:
+        """Members' devices that asked to be added again, not yet by this device, and not by
+        anyone else either as far as we can tell (their leaf is the one they had when they
+        asked: a re-add, or their own update, changes it)."""
+        asks = self._groups()[gid].get("rejoins") or {}
+        out = []
+        for x in mls.members(st):
+            r = asks.get(x["wid"].hex())
+            if r is not None and not r.get("done") and st["nodes"][2 * x["leaf"]]["pub"] == r["pub"]:
+                out.append(x)
+        return out
+
+    def _rejoined(self, gid: str, g: dict, readded: set):
+        """Requests settled: those this device's commit carried out (it sends them what it
+        sent since their last message: they couldn't read it; kept, marked done, until the
+        device could ask again, so it isn't re-added twice for one request), those someone
+        else's did (the leaf changed), and those of devices no longer in the group."""
+        asks = g.get("rejoins") or {}
+        if not asks:
+            return
+        st, me, wid, now = g["state"], self.repo.iid, self.repo.keys["wid"], self.repo.clock()
+        now_in = {x["wid"].hex(): st["nodes"][2 * x["leaf"]]["pub"] for x in mls.members(st)}
+        for k in [k for k, r in asks.items() if k not in readded and (
+                k not in now_in or (not r.get("done") and now_in[k] != r["pub"])
+                or (r.get("done") and now - r["at"] > REJOIN_EVERY_MS))]:
+            del asks[k]
+        for k in readded & set(asks):
+            asks[k]["done"] = True
+        since = min((asks[k]["since"] for k in readded if k in asks), default=None)
+        if since is None:
+            return
+        mine, before = [], None
+        while len(mine) < RESEND_MAX:
+            page, more = self.log.page(gid, 100, before)
+            for x in reversed(page):
+                if x["at"] <= since:
+                    more = False
+                    break
+                if x["from"] == me and x.get("wid") == wid and x["inner"]["type"] not in NOT_RESENT:
+                    mine.append(x)
+            if not more or not page:
+                break
+            before = (page[0]["at"], page[0]["id"])
+        for x in reversed(mine[:RESEND_MAX]):
+            self._resend(x)
+
     def _mls_tags(self, state: dict) -> list[bytes]:
         ep = epoch(self.repo.clock())
-        return [mls.tag(state, int(e), w) for e in state["epochs"] for w in range(ep - WINDOW_WEEKS, ep + 2)]
+        return [mls.tag(state, int(e), w) for e in state["epochs"] for w in range(ep - self._weeks(), ep + 2)]
 
-    def send_mls(self, gid: str, inner: dict) -> bytes:
+    def send_mls(self, gid: str, inner: dict, nonce: bytes | None = None, remember: bool = True) -> bytes:
         """Publish `inner` to the group under this epoch's tag (after reading
-        the sequencer, so it's the latest epoch we can know)."""
+        the sequencer, so it's the latest epoch we can know). `nonce`: a
+        resent message's own; `remember`: False for one already in the history."""
         self._mls(gid)
         try:
             self.sync_mls(gid)
         except DMError:
             pass  # unreachable: send in the epoch we have
         g = self._mls(gid)
+        if g.get("stuck"):
+            raise DMError("this device can't follow the group right now; it has asked to be added again")
         now, me = self.repo.clock(), self.repo.iid
         inner = {**inner, "group": gid}
         st = g["state"]
-        tag, nonce = mls.tag(st, st["epoch"], epoch(now)), os.urandom(16)
+        tag, nonce = mls.tag(st, st["epoch"], epoch(now)), nonce or os.urandom(16)
         # bound to the group, not the sender: the same record is relayed (the
         # sequencer mustn't learn who sent it) and published; who sent it comes
         # from the MLS leaf, checked against the publishing identity on reading
@@ -1765,8 +2110,9 @@ class Messenger:
         eid = None
         if not relayed or self.st.get("group_archive", True):
             eid = self.repo.create({"type": SEALED, "suite": SUITE, **item})
-        self._remember(eid or ref, gid, me, self.repo.keys["wid"], now, inner, ref=ref,
-                       via="relay" if relayed else "published")
+        if remember:
+            self._remember(eid or ref, gid, me, self.repo.keys["wid"], now, inner, ref=ref, nonce=nonce,
+                           via="relay" if relayed else "published")
         if not relayed:  # (the sequencer wakes members at a relayed message)
             self._to_wake({x["iid"] for x in mls.members(st)} - {me})
         self.save()
@@ -1778,6 +2124,9 @@ class Messenger:
         try:
             for _, inner in self.repo.box.items(MLS_WELCOME):
                 self._absorb_welcome(inner, self.repo.iid)
+            for _, inner in self.repo.box.items(MLS_REJOIN):  # (a group of only our own devices)
+                if isinstance(inner.get("wid"), bytes) and inner["wid"] != self.repo.keys["wid"]:
+                    self._rejoin_asked(inner, self.repo.iid, inner["wid"])
         except BoxError:
             pass
         store, new = self.repo.store, []
@@ -1802,8 +2151,24 @@ class Messenger:
                         item = self._open_mls(g, gid, e.record, e.created, owner, e.id)
                         if item:
                             new.append(item)
+            self._read_through(g)
+            if not g.get("stuck") and self.unopened(gid):
+                self.ask_resend(gid)  # (each sender at most once a day)
         self.save()
         return new
+
+    def _read_through(self, g: dict):
+        """Epochs passed through while catching up are kept until their messages were read:
+        two read passes after we moved on (the first pass's selections may not have asked
+        for their tags yet), then pruned down to the last KEEP_EPOCHS."""
+        st = g["state"]
+        passes = g["passes"] = g.get("passes", 0) + 1
+        held = g.setdefault("held", {})
+        for e in st["epochs"]:
+            held.setdefault(e, passes)
+        reading = {int(e) for e, p in held.items() if passes - p < 2}
+        mls.prune_epochs(st, mls.KEEP_EPOCHS, unless=reading)
+        g["held"] = {e: p for e, p in held.items() if e in st["epochs"]}
 
     # --- the relay (C.L.1, layer 3): group messages through the sequencer ---------------
 
@@ -1847,12 +2212,20 @@ class Messenger:
                     g["relay_after"] = it["cursor"]
                     continue
                 if isinstance(ep, int) and ep > g["state"]["epoch"]:
-                    return new  # a commit we haven't applied yet: read on from here next time
+                    # a commit we haven't applied yet: read on from here next time. Seen at two
+                    # reads running, right after reading the sequencer to its end, the group
+                    # has moved on without us
+                    g["ahead"] = g.get("ahead", 0) + 1
+                    if g["ahead"] >= 2 or g.get("failed") is not None:
+                        self._stuck(gid, g)
+                    return new
+                g.pop("ahead", None)
                 x = self._open_mls(g, gid, rec, it["at"])
                 g["relay_after"] = it["cursor"]
                 if x:
                     new.append(x)
             if len(items) < 100:
+                g.pop("ahead", None)  # (read to the end, nothing beyond our epoch)
                 return new
         return new
 
@@ -1877,7 +2250,11 @@ class Messenger:
             bad = False
             break
         if bad or r is None:
-            if bad and eid is not None:
+            if eid is not None and owner is not None and (bad or self._too_old(g, msg)):
+                # a message for an epoch we hold that won't open, or for one we no longer
+                # hold: shown as not opened; its sender sends it again when asked (or once
+                # this device is added back to the group)
+                self._unopened(eid, gid, owner, b"", at, "keys" if bad else "expired")
                 self._see(eid)
             return None
         st, leaf, pt = r
@@ -1894,10 +2271,22 @@ class Messenger:
                                                            and isinstance(inner.get("type"), str)):
             return None  # republished by someone else, or not a record
         self._take_wake(inner, who[0])
-        if self._remember(eid or ref, gid, who[0], who[1], at, inner, ref=ref,
+        mid = eid or ref
+        if "resent" in inner:  # sent again for a device that couldn't read it: kept as the original
+            rs = inner.pop("resent")
+            if not self._resent_ok(rs, who[0], nonce):
+                return None
+            mid, at = rs["id"], rs["at"]
+        g["last_at"] = max(g.get("last_at", 0), at)
+        if self._remember(mid, gid, who[0], who[1], at, inner, ref=ref,
                           via="published" if eid is not None else "relay"):
             return self._last_kept
         return None
+
+    @staticmethod
+    def _too_old(g: dict, msg: dict) -> bool:
+        held = [int(e) for e in g["state"]["epochs"]]
+        return isinstance(msg.get("epoch"), int) and bool(held) and msg["epoch"] < min(held)
 
     def mls_groups(self) -> list[dict]:
         """[{"id", "name", "members": [iid], "epoch", "code"}]: "code" is the
@@ -1936,11 +2325,19 @@ class Messenger:
                 self.problems.append(f"{name}: {e}")
                 return default
 
+        now, last = repo.clock(), self.st.get("synced_at")
+        if last and now - last > AWAY_MS:
+            # away a long time: the look-back reaches back to then (`_weeks`), but what was
+            # only relayed (kept a week) or only in an inbox (30 days) may be gone. Said once.
+            self.st["away"] = {"from": last, "to": now}
         step("device keys", self.ensure_devkeys)
         step("history transfer", self.import_transfer)
         step("history backup", self.restore)
         step("prekeys", self.replenish_prekeys)
-        new = step("messages", lambda: self.receive(list(peers)), [])
+        read = []
+        new = step("messages", lambda: read.append(1) or self.receive(list(peers)), [])
+        if read and not any(p.startswith("messages:") for p in self.problems):
+            self.st["synced_at"] = now  # (what was missed up to now has been looked for)
         step("waiting messages", self.retry_outbox)
         step("groups", self.maintain_groups)
         step("wake-ups", self.watch)
@@ -1963,6 +2360,8 @@ class Messenger:
         key, newest first up to a size limit."""
         items, size = [], 0
         for x in self.log.newest(5000):
+            if x["inner"]["type"] in (RESEND, MLS_REJOIN, UNOPENED):
+                continue
             n = len(encode(x))
             if size + n > TRANSFER_MAX:
                 break
@@ -2011,7 +2410,7 @@ class Messenger:
             batch = self.log.unbacked(100)
             if not batch:
                 return n
-            todo = [x for x in batch if x["inner"]["type"] != RESET]
+            todo = [x for x in batch if x["inner"]["type"] not in (RESET, RESEND, MLS_REJOIN, UNOPENED)]
             if todo:
                 eid = self.repo.box.put({"type": HISTORY, "items": todo})
                 self.log.mark("merged", eid)  # (ours: nothing to merge back)

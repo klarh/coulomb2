@@ -109,6 +109,9 @@ class Chat(Part):
             "messages/react": (lambda: self._react(acct, form), None),
             "messages/edit": (lambda: p.edit_message(conv, ref, _text(form, "text")), "Edited."),
             "messages/delete": (lambda: p.delete_message(conv, ref), "Deleted."),
+            "messages/fix": (lambda: p.fix_chat(conv) and None, "Asked again."),
+            "messages/dismiss": (lambda: p.dismiss_unopened(form["id"]) and None, None),
+            "chat/away-seen": (lambda: p.dismiss_away(), None),
             "chat/rooms-in-list": (lambda: p.set_rooms_in_list(form.get("mode", "all")) and None, "Saved."),
             "groups/new": (lambda: self._create(acct, form), None),
             "groups/send": (lambda: _quietly(p.send_group(gid, _text(form, "text"), reply, imgs)), None),
@@ -219,8 +222,13 @@ class Chat(Part):
                    f"<option value=all{' selected' if mode == 'all' else ''}>All of them</option>"
                    f"<option value=to_me{' selected' if mode == 'to_me' else ''}>Only with replies to me</option>"
                    "</select><button class=quiet>Save</button></form>") if not kind else ""
+        away = p.chat_away()
+        if away:
+            away = (f"<div class=chat-health>This device was away from {stamp(away['from'], 'date')} to "
+                    f"{stamp(away['to'], 'date')}; some messages from then may be missing."
+                    f"{button(sess, 'chat/away-seen', 'OK', '/app/messages')}</div>")
         return (f"<div class=chat-top><nav class=chat-tabs>{tabs}</nav><a class=new-chat href=/app/new-chat>+ New</a></div>"
-                + (f"<div class=chat-rows>{self._rows(chats, self.web.local_names())}</div>" if chats else
+                + (away or "") + (f"<div class=chat-rows>{self._rows(chats, self.web.local_names())}</div>" if chats else
                    f"<p class=muted>{empty}</p>") + setting)
 
     def _new_chat(self, acct: Account, sess: Session) -> str:
@@ -294,7 +302,8 @@ class Chat(Part):
                 day, prev = dd, None
                 out.append(f"<div class=day>{day_label(m.get('at') or 0)}</div>")
             if "notice" in m:
-                out.append(f"<div class='msg notice'>{_e(m['notice'])}</div>")
+                gone = button(sess, "messages/dismiss", "Dismiss", d["here"], id=m["id"]) if m.get("unopened") else ""
+                out.append(f"<div class='msg notice'>{_e(m['notice'])}{gone}</div>")
                 prev = None
                 continue
             run = prev is not None and prev.get("from") == m.get("from") and \
@@ -417,7 +426,7 @@ class Chat(Part):
 
             return {"kind": kind, "cid": cid, "msgs": msgs, "older": got["older"], "from": got["from"],
                     "find": find_person,
-                    "here": here, "names": False, "extra": extra,
+                    "here": here, "names": False, "extra": self._health(acct, sess, cid, here) + extra,
                     "head": self._head(name, True, "end-to-end encrypted", "/app/info/person/" + q),
                     "how": lambda m: {"ref": m.get("ref"), "react": "messages/react", "delete": "messages/delete",
                                       "fields": {"conv": cid, "ref": m.get("ref")}},
@@ -446,7 +455,8 @@ class Chat(Part):
 
             return {"kind": kind, "cid": cid, "msgs": msgs, "older": g["older"], "from": g["from"],
                     "find": find_group,
-                    "here": here, "names": True, "extra": "", "space": space,
+                    "here": here, "names": True, "extra": "" if space else self._health(acct, sess, cid, here),
+                    "space": space,
                     "head": self._head(g["name"] or "Unnamed group", True,
                                        f"{len(g['members'])} in the group · end-to-end encrypted",
                                        f"/app/circle/{space}/members" if space else "/app/info/group/" + q,
@@ -501,6 +511,20 @@ class Chat(Part):
                     sess, here, find_room, query, "rooms/say", {"room": cid}, "rooms/edit",
                     lambda m: {"room": cid, "msg": m["id"]}, "Say something (anyone can read it)"),
                 "mark": lambda: p.mark_room_read(cid)}
+
+    @staticmethod
+    def _health(acct: Account, sess: Session, cid: str, here: str) -> str:
+        """A line under the head when this device can't read everything here, with a button
+        that asks again now."""
+        h = acct.p.chat_health(cid)
+        n = h["unopened"]
+        text = {"stuck": "This device can't read new messages here yet",
+                "catching-up": "Catching up",
+                "waiting": f"{n} message{'s' if n != 1 else ''} not opened yet"}.get(h["state"])
+        if text is None:
+            return ""
+        fix = "" if h["state"] == "catching-up" else button(sess, "messages/fix", "Ask again", here, conv=cid)
+        return f"<div class=chat-health>{text}{fix}</div>"
 
     def _chat_page(self, acct: Account, sess: Session, kind: str, cid: str, query: dict) -> str:
         """A conversation, a group or a room (`_split`: with the list beside it)."""
@@ -825,7 +849,9 @@ def _quietly(_out) -> None:
     """(What sending returns isn't for the page: a returned string is shown.)"""
 
 
-CSS = (".msg-images{display:flex;flex-wrap:wrap;gap:.25rem;margin-top:.25rem}.msg-images img{max-width:min(16rem,100%);"
+CSS = (".chat-health{margin:.2rem 0 .6rem;font-size:.9rem;color:var(--muted)}.chat-health form{margin-left:.5rem}"
+       ".msg.notice form{margin-left:.5rem}"
+       ".msg-images{display:flex;flex-wrap:wrap;gap:.25rem;margin-top:.25rem}.msg-images img{max-width:min(16rem,100%);"
        "max-height:16rem;border-radius:.4rem;display:block}.msg-link{display:block;margin-top:.3rem;padding:.3rem .5rem;"
        "border:1px solid var(--line);border-radius:.4rem;color:inherit;text-decoration:none;font-size:.9rem}"
        ".chat-compose .attach{cursor:pointer;align-self:center;padding:0 .3rem;font-size:1.2rem}"

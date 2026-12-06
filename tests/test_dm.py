@@ -8,7 +8,7 @@ import random
 import pytest
 
 from coulomb import hpke, mlkem, ratchet, x25519
-from coulomb.dm import DEVKEYS, RESET, WEEK_MS, DMError, Messenger
+from coulomb.dm import DEVKEYS, RESET, UNOPENED, WEEK_MS, DMError, Messenger
 from coulomb.sync import ALL
 
 from .test_multidevice import join
@@ -249,12 +249,21 @@ def test_a_device_that_lost_its_sessions_resets(world):
     deliver(world, a, "alice", b)
     assert b.dm.receive([a.iid]) == []  # unreadable: bob starts a new session with a reset
     assert b.dm.log.last()["inner"]["type"] == RESET
+    lost = b.dm.unopened(a.iid)
+    assert len(lost) == 1  # shown as not opened, not dropped
+    assert UNOPENED in [x["inner"]["type"] for x in b.dm.messages(a.iid)]
     deliver(world, b, "bob", a)
     got = a.dm.receive([b.iid])
-    assert [x["inner"]["type"] for x in got] == [RESET]
+    assert [x["inner"]["type"] for x in got] == [RESET]  # it names "lost": alice's device sends it again
     a.dm.send(b.iid, note("again"))  # on the new session
     deliver(world, a, "alice", b)
-    assert [x["inner"]["text"] for x in b.dm.receive([a.iid])] == ["again"]
+    got = b.dm.receive([a.iid])
+    assert [x["inner"]["text"] for x in got] == ["lost", "again"]
+    assert got[0]["id"] == lost[0]["id"]  # kept as the original, in its place
+    assert b.dm.unopened() == []
+    assert UNOPENED not in [x["inner"]["type"] for x in b.dm.messages(a.iid)]
+    b.dm.receive([a.iid])  # (the first copy still doesn't open: it's passed over, not shown again)
+    assert b.dm.unopened() == [] and b.dm.health(a.iid)["state"] == "ok"
 
 
 def test_prekeys_rotate_weekly_and_old_ones_still_answer(world):

@@ -1228,6 +1228,26 @@ class Profile:
     def mark_read(self, conv: str):
         self.chat.mark_read(self._conv(conv))
 
+    def chat_health(self, conv: str) -> dict:
+        """{"state": "ok" | "catching-up" | "waiting" | "stuck", "unopened": n}: whether this
+        device can read the conversation (see `Messenger.health`)."""
+        return self.chat.health(self._conv(conv))
+
+    def fix_chat(self, conv: str) -> str:
+        """Ask again now for messages that couldn't be opened, or to be added back to a group."""
+        return self.chat.fix(self._conv(conv))
+
+    def dismiss_unopened(self, mid: str) -> bool:
+        """Stop trying a message that couldn't be opened."""
+        return self.chat.dismiss_unopened(bytes.fromhex(mid))
+
+    def chat_away(self) -> dict | None:
+        """{"from", "to"} (ms) if this device was away long enough that some messages may be gone."""
+        return self.chat.away()
+
+    def dismiss_away(self):
+        self.chat.dismiss_away()
+
     def react_message(self, conv: str, ref: str, key: str, on: bool = True):
         self.chat.react_message(self._conv(conv), bytes.fromhex(ref), key, bool(on))
 

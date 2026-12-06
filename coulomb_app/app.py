@@ -124,6 +124,10 @@ def _at(ms: int) -> str:
     return time.strftime("%H:%M" if t[:3] == time.localtime()[:3] else "%Y-%m-%d", t)
 
 
+def _date(ms: int) -> str:
+    return time.strftime("%Y-%m-%d", time.localtime(ms / 1000))
+
+
 def _day(ms: int) -> str:
     t = time.localtime(ms / 1000)
     if t[:3] == time.localtime()[:3]:
@@ -1691,6 +1695,17 @@ class CoulombApp(toga.App):
             self._set_unread(sum(1 for c in chats if (c["to_me"] if c["kind"] == "room" else c["new"])))
         box = self.chats_box
         box.clear()
+        away = await self.run("Loading", "chat_away", self.pid)
+        if away and away is not FAILED:
+            async def seen():
+                await self.run("Saving", "dismiss_away", self.pid)
+                self.list_sig = None
+                await self._chats_loaded()
+
+            box.add(row(muted(f"This device was away from {_date(away['from'])} to {_date(away['to'])}; some "
+                              "messages from then may be missing.", flex=1),
+                        button("OK", lambda w: asyncio.ensure_future(seen()), "quiet"),
+                        align_items="center", margin_bottom=8))
         for c in [] if chats is FAILED else chats:
             name = c["name"] or {"person": short_id(c["id"]), "group": "Unnamed group",
                                  "room": "A room (reading…)"}[c["kind"]]
@@ -1905,6 +1920,7 @@ class CoulombApp(toga.App):
                     " · waiting for their inbox" if via.startswith("waiting") else "")
                 m["from"] = "me" if m.get("mine") else cid
             self._thread(ms, names=False)
+            await self._health(cid)
             if ms:
                 await self.run("Saving", "mark_read", self.pid, cid)
         elif kind == "group":
@@ -1915,6 +1931,8 @@ class CoulombApp(toga.App):
             self._title(g["name"] or "Unnamed group", True, f"{len(g['members'])} in the group · " + ", ".join(
                 "You" if m["me"] else (m["name"] or short_id(m["identity"])) for m in g["members"]))
             self._thread(g["messages"], names=True)
+            if not g.get("space"):
+                await self._health(cid)
             await self.run("Saving", "mark_read", self.pid, cid)
         else:
             r = await self.run("Loading", "room", self.pid, cid, *page)
@@ -1932,6 +1950,31 @@ class CoulombApp(toga.App):
                 m.update(ref=m["id"], deleted=False)
             self._thread(r["messages"], names=True)
             await self.run("Saving", "mark_room_read", self.pid, cid)
+
+    async def _health(self, cid: str):
+        """Under the title, when this device can't read everything here: what, and a button
+        that asks again now."""
+        h = await self.run("Loading", "chat_health", self.pid, cid)
+        if h is FAILED or h["state"] == "ok":
+            return
+        n = h["unopened"]
+        text = {"stuck": "This device can't read new messages here yet", "catching-up": "Catching up",
+                "waiting": f"{n} message{'s' if n != 1 else ''} not opened yet"}[h["state"]]
+
+        async def fix():
+            if await self.run("Asking", "fix_chat", self.pid, cid) is not FAILED:
+                self.set_status("Asked again.")
+                self.publish_soon()
+
+        parts = [muted(text, flex=1)]
+        if h["state"] != "catching-up":
+            parts.append(button("Ask again", lambda w: asyncio.ensure_future(fix()), "quiet"))
+        self.chat_title.add(row(*parts, align_items="center"))
+
+    async def _dismiss(self, mid: str):
+        if await self.run("Saving", "dismiss_unopened", self.pid, mid) is not FAILED:
+            self.chat_sig = None
+            await self._chat_loaded()
 
     def _thread(self, msgs: list[dict], names: bool):
         """Day separators; in groups and rooms, a sender's name once per run of
@@ -1954,7 +1997,11 @@ class CoulombApp(toga.App):
                 day, prev = d, None
                 box.add(row(spacer(), muted(_day(m.get("at") or 0)), spacer(), margin_top=6, margin_bottom=4))
             if "notice" in m:
-                box.add(muted(f"{m['notice']} · {when(m['at'])}", margin_bottom=6))
+                note = muted(f"{m['notice']} · {when(m['at'])}", margin_bottom=6)
+                if m.get("unopened"):
+                    note = row(muted(f"{m['notice']} · {when(m['at'])}", flex=1), button("Dismiss", lambda w, i=m["id"]: asyncio.ensure_future(self._dismiss(i)),
+                                            "quiet"), align_items="center")
+                box.add(note)
                 prev = None
                 continue
             who = "You" if m["mine"] else (m.get("name") or short_id(m.get("from") or "") or "")
