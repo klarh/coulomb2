@@ -2,6 +2,7 @@
 enforced by the roles that carry content -- never by touching anyone's
 repository -- and every one is in a signed, chained log."""
 
+import html
 import re
 
 import pytest
@@ -175,10 +176,14 @@ def test_moderating_from_the_web(hosted):
     # nobody here sees it, whoever holds a copy; its author is told why, and can appeal
     assert "something awful" not in carol.get("/app/")[1]
     assert "something awful" not in carol.get(f"/app/post/{post}")[1]
+    # bob still sees his own post, marked, and a Notices entry with what's new
     _, page = bob.get("/app/")
-    assert "isn't shown on this server" in page
+    assert "something awful" in page and "Not shown on this server: Rule 4: harassment" in page
+    assert "<a href=/app/notices>Notices <b class=dot>1</b></a>" in page and "flash err" not in page
+    assert "Not shown on this server" in bob.get(f"/app/post/{post}")[1]
+    assert "/app/notices" not in carol.get("/app/")[1]  # (nothing about hers)
     _, notes = bob.get("/app/notices")
-    assert "Rule 4: harassment" in notes and "isn't shown" not in bob.get("/app/")[1]
+    assert "Rule 4: harassment" in notes and "<b class=dot>" not in bob.get("/app/")[1]
     did = mod.decisions()[0]["id"]
     bob.post("/app/notices/appeal", id=did, text="it was a joke", back="/app/notices")
     assert mod.reports()[0]["kind"] == "appeal" and mod.reports()[0]["subject"]["decision"] == did
@@ -223,3 +228,95 @@ def test_a_room_and_its_messages_in_the_app(hosted):
     mod.act(None, "withhold", "room", parse_object(rid), "Rule 6")
     _, page = alice.get("/app/rooms/" + rid)
     assert "welcome" not in page
+
+
+def test_reports_by_source(hosted):
+    """Reports without an account are kept with a keyed hash of where they
+    came from (never the address): one source is limited on its own, and
+    staff can delete its reports at once and stop taking more from it."""
+    s, alice = hosted
+    from coulomb.codec import encode
+    from coulomb.moderation import SOURCE_REPORTS_PER_HOUR
+    from coulomb.serve import PEER, peer_headers
+
+    mod = s.roles["/host"].mod
+    mod.grant(None, s.roles["/host"].kv.getc("host", "site/alice")["iid"], "moderator")
+
+    def report(address, text="bad", **extra):
+        b = Browser(s)
+        return html.unescape(b.go("POST", "/app/reports/new", {"about": "https://x.example/", "kind": "spam",
+                                                                "text": text, **extra}, headers={PEER: address})[1])
+
+    for i in range(3):
+        assert "Reported." in report("203.0.113.5", f"flood {i}")
+    report("2001:db8::1", "v6 one")
+    report("2001:db8::2", "v6 two")  # (the same /64: the same source)
+    report("198.51.100.7", "a real one")
+    by = {r["text"]: r["source"] for r in mod.reports()}
+    assert len(set(by.values())) == 3 and by["v6 one"] == by["v6 two"] and by["flood 0"] == by["flood 2"]
+    assert b"203.0.113.5" not in encode(mod.reports())
+    # one source alone is limited
+    for i in range(SOURCE_REPORTS_PER_HOUR - 3):
+        report("203.0.113.5", f"more {i}")
+    assert "too many" in report("203.0.113.5", "one too many") and "Reported." in report("198.51.100.8")
+
+    # staff see where they came from, delete them all, and block it
+    _, queue = alice.get("/app/admin")
+    flood = by["flood 0"]
+    assert f"from <code>{flood[:8]}</code> ({SOURCE_REPORTS_PER_HOUR} open)" in queue
+    alice.post("/app/admin/purge-source", source=flood, block="1", back="/app/admin")
+    left = {r["text"] for r in mod.reports()}
+    assert not any(t.startswith(("flood", "more")) for t in left) and "a real one" in left
+    assert "aren't taken" in report("203.0.113.5") and "Blocked sources" in alice.get("/app/admin")[1]
+    assert [e["what"] for e in mod.log()][-2:] == ["purge-source", "block-source"]
+    assert mod.log()[-2]["n"] == SOURCE_REPORTS_PER_HOUR
+    alice.post("/app/admin/unblock-source", source=flood, back="/app/admin")
+    assert mod.blocked_sources() == [] and mod.verify_log()[0]
+
+    # the address is the connection's (or a trusted proxy's word), never the client's
+    h = peer_headers({"X-Coulomb-Peer": "1.2.3.4", "X-Forwarded-For": "5.6.7.8, 9.9.9.9"}, "10.0.0.1")
+    assert h[PEER] == "10.0.0.1"
+    assert peer_headers({"X-Forwarded-For": "5.6.7.8, 9.9.9.9"}, "10.0.0.1", trust_proxy=True)[PEER] == "9.9.9.9"
+
+
+def test_deciding_on_a_reported_post_or_its_author(hosted):
+    """A post reported from the web: withhold it, or suspend the account that posted it."""
+    s, alice = hosted
+    host, mod = s.roles["/host"], s.roles["/host"].mod
+    mod.grant(None, host.kv.getc("host", "site/alice")["iid"], "admin")
+    bob = Browser(s)
+    bob.post("/app/signup", name="bob", password="correct horse")
+    bob.post("/app/post", text="spam spam", back="/app/")
+    s.web.sync_all(wait=True)
+    pid = re.search(r"/app/post/([^'\"?]+)", bob.get("/app/")[1]).group(1)
+    page = alice.get("/app/report/" + pid)[1]
+    subject = html.unescape(re.search(r"reports/server>.*?name=subject value='([^']+)'", page).group(1))
+    alice.post("/app/reports/server", subject=subject, kind="spam", text="all of it", back="/app/")
+
+    queue = alice.get("/app/admin")[1]
+    form = re.search(r"<form method=post action=/app/admin/act>.*?</form>", queue, re.DOTALL).group(0)
+    assert "<option value=withhold>" in form and "<option value=suspend-author>Suspend its author</option>" in form
+    fields = {k: html.unescape(v) for k, v in re.findall(r"name=(\w+) value='([^']*)'", form)}
+    alice.post("/app/admin/act", **{**fields, "action": "suspend-author", "reason": "a spam account"})
+    bobs = host.kv.getc("host", "site/bob")["iid"]
+    assert mod.suspended(bobs) and mod.reports() == []
+    assert "suspended" in html.unescape(Browser(s).post("/app/login", name="bob", password="correct horse")[1])
+
+
+def test_the_log_about_one_post(hosted):
+    """The log's and the decisions' links go to what's been done about that post."""
+    s, alice = hosted
+    host, mod = s.roles["/host"], s.roles["/host"].mod
+    mod.grant(None, host.kv.getc("host", "site/alice")["iid"], "admin")
+    bad, good = (parse_object(post_page(s, t)[5:-5]) for t in ("the bad post", "hello world"))
+    did = mod.act(None, "withhold", "object", bad, "rule 1", preserve=True)
+    mod.act(None, "withhold", "object", good, "rule 2")
+    mod.preserved(None, did)
+    mod.lift(None, did, "on appeal")
+    about = f"/app/admin/log?about={bad.hex()}"
+    assert about in alice.get("/app/admin/log")[1]
+    assert f"/app/admin/log?about={good.hex()}" in alice.get("/app/admin/decisions")[1]  # (the lifted one isn't there)
+    page = alice.get(about)[1]
+    assert re.findall(r"<td>(withhold|open-preserved|lift)</td>", page) == ["lift", "open-preserved", "withhold"]
+    assert "rule 2" not in page and "/app/post/" in page  # (and a link to the post itself)
+    assert [e["what"] for e in mod.log_about(good)] == ["withhold"]

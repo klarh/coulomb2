@@ -44,6 +44,7 @@ from .loopback import LoopFetcher
 from .serve import (
     ROLES,
     make_roles,
+    peer_headers,
     platform_senders,
     respond,
     server_info,
@@ -103,7 +104,7 @@ def handler(event: dict, context=None) -> dict:
     body = event.get("body") or b""
     if isinstance(body, str):
         body = base64.b64decode(body) if event.get("isBase64Encoded") else body.encode()
-    headers = {k.lower(): v for k, v in (event.get("headers") or {}).items()}
+    headers = peer_headers(event.get("headers") or {}, http.get("sourceIp"))  # (the API gateway's)
     status, out_headers, out = respond(_roles, method, path + ("?" + query if query else ""), body, headers,
                                        info=_info)
     return {"statusCode": status, "headers": out_headers, "isBase64Encoded": True,

@@ -205,6 +205,22 @@ def server_info(roles: dict[str, Service], public_url: str, open: bool = False, 
     return info
 
 
+PEER = "x-coulomb-peer"  # (set by the handler from the connection, never taken from the client)
+
+
+def peer_headers(headers, address: str | None, trust_proxy: bool = False) -> dict:
+    """A request's headers, lower-cased, with PEER set to the client's address:
+    the connection's, or (behind a proxy this server trusts) the last address
+    in X-Forwarded-For, which that proxy wrote. Whatever the client sent as
+    PEER is dropped."""
+    h = {k.lower(): v for k, v in headers.items() if k.lower() != PEER}
+    if trust_proxy and h.get("x-forwarded-for"):
+        address = h["x-forwarded-for"].split(",")[-1].strip() or address
+    if address:
+        h[PEER] = address
+    return h
+
+
 def respond(roles: dict[str, Service], method: str, path: str, body: bytes = b"", headers: dict | None = None,
             web=None, info: dict | None = None) -> tuple[int, dict, bytes]:
     """(status, headers, body) for one HTTP request. `headers`: the
@@ -331,9 +347,10 @@ def wsgi_app(roles: dict[str, Service], web=None, info: dict | None = None, site
 
 def serve(roles: dict[str, Service], host: str = "127.0.0.1", port: int = 8080,
           tls: tuple[str, str] | None = None, web=None, info: dict | None = None,
-          sites: tuple[str, int] | None = None):  # pragma: no cover -- a socket
+          sites: tuple[str, int] | None = None, trust_proxy: bool = False):  # pragma: no cover -- a socket
     """Serve until stopped; `sites`: (host, port) to serve the sites on as
-    well, for their own address."""
+    well, for their own address. `trust_proxy`: a proxy in front says who
+    the client is (X-Forwarded-For)."""
     import threading
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -389,7 +406,8 @@ def serve(roles: dict[str, Service], host: str = "127.0.0.1", port: int = 8080,
                 self.end_headers()
                 return
             status, headers, out = respond(roles, method, self.path, self.rfile.read(n) if n else b"",
-                                           {k.lower(): v for k, v in self.headers.items()}, web, info)
+                                           peer_headers(self.headers, self.client_address[0], trust_proxy),
+                                           web, info)
             self.send_response(status)
             for k, v in headers.items():
                 self.send_header(k, v)
@@ -602,6 +620,8 @@ def parse_args(argv=None):
                    help="serve this identity (found at URL); repeatable")
     p.add_argument("--host", default="127.0.0.1", help="the address to listen on (0.0.0.0: every interface)")
     p.add_argument("--port", type=int, default=8080)
+    p.add_argument("--trust-proxy", action="store_true",
+                   help="a reverse proxy in front says who each client is (X-Forwarded-For)")
     p.add_argument("--public-url", help="where others reach this server (default http://HOST:PORT/)")
     p.add_argument("--tls-cert", help="serve https with this certificate (PEM) ...")
     p.add_argument("--tls-key", help="... and this key")
@@ -771,8 +791,11 @@ def admin(argv) -> int:
         p.add_argument("name", nargs="?" if argv[0] == "invite" else None)
     if argv[0] == "mod":
         p.add_argument("what", choices=["staff", "grant", "revoke", "act", "lift", "decisions", "reports", "log",
-                                         "verify", "reindex"])
-        p.add_argument("args", nargs="*", help="grant ID ROLE | revoke ID | act ACTION SUBJECT | lift DECISION")
+                                         "verify", "reindex", "purge-source", "unblock-source", "sources"])
+        p.add_argument("args", nargs="*", help="grant ID ROLE | revoke ID | act ACTION SUBJECT | lift DECISION | "
+                                               "purge-source SOURCE | unblock-source SOURCE")
+        p.add_argument("--block", action="store_true", help="purge-source: and take no reports from it")
+        p.add_argument("--days", type=int, default=30, help="purge-source --block: for this long")
         p.add_argument("--reason", default="")
         p.add_argument("--preserve", action="store_true", help="act: keep sealed copies of what's withheld")
     p.add_argument("--dev", metavar="DIR")
@@ -834,7 +857,14 @@ def _mod(host: Host, a) -> int:
                 print(f"{d['id']}  {d['action']:9} {d['kind']:8} {d['subject'].hex()[:24]}…  {d['reason'][:60]}")
         elif a.what == "reports":
             for r in mod.reports():
-                print(f"{r['id']}  {r['kind']:16} {r['text'][:60]}")
+                print(f"{r['id']}  {r['kind']:16} {r.get('source') or '-':32}  {r['text'][:60]}")
+        elif a.what == "purge-source":
+            print(f"{mod.purge_source(None, a.args[0], a.reason, block=a.block, days=a.days)} reports deleted")
+        elif a.what == "unblock-source":
+            mod.unblock_source(None, a.args[0], a.reason)
+        elif a.what == "sources":
+            for b in mod.blocked_sources():
+                print(f"{b['source']}  blocked until {b['until']}  {b['reason'][:60]}")
         elif a.what == "log":
             for e in mod.log(newest=True, limit=50):
                 who = identity_text(e["by"]) if e["by"] else "operator"
@@ -844,7 +874,7 @@ def _mod(host: Host, a) -> int:
             print(f"{n} entries: " + ("intact" if ok else "BROKEN (altered, or out of order)"))
             return 0 if ok else 1
         elif a.what == "reindex":
-            print(f"{host.reindex()} files indexed")
+            print(f"{host.reindex()} files indexed, {mod.index_log()} log entries")
     except (ModerationError, IndexError, ValueError) as e:
         print(f"coulomb-serve mod: {e or 'missing arguments'}")
         return 2
@@ -893,7 +923,7 @@ def main(argv=None):  # pragma: no cover -- a server entry point
         print(f"\ndev server: everything is in {a.dev} (delete it to start over). More invites:\n"
               f"  coulomb-serve invite NAME --dev {a.dev}", flush=True)
     serve(roles, a.host, a.port, (a.tls_cert, a.tls_key) if a.tls_cert else None, web, info,
-          _listen(a.sites_listen) if a.sites_listen else None)
+          _listen(a.sites_listen) if a.sites_listen else None, a.trust_proxy)
 
 
 if __name__ == "__main__":  # pragma: no cover

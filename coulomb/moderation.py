@@ -29,6 +29,10 @@ everything a moderator does; "moderator": reports and decisions.
 Reports come from anyone (a signed-in account, or a form that needs none):
 a kind, a subject, what's wrong, and a contact if they want an answer. A
 kind may have a deadline (`kinds`), so the queue can show what's due first.
+A report without an account carries its source: a keyed hash of the
+address it came from (an IPv6 address by its /64), never the address. A
+source is rate limited on its own; staff can delete its open reports at
+once and block it from reporting for a while (`purge_source`).
 
 Authors hosted here are told: `notices(iid)`, each decision about their
 content, its reason, and whether it's lifted.
@@ -62,6 +66,8 @@ KINDS = {"illegal": None, "child-safety": 24, "intimate-imagery": 48, "copyright
          "spam": None, "impersonation": None, "other": None, "appeal": None}
 REASON_MAX = 2000
 REPORTS_PER_HOUR = 60  # from anyone without an account, together
+SOURCE_REPORTS_PER_HOUR = 10  # from one address without an account
+SOURCE_BLOCK_DAYS = 30  # (addresses change hands: a block lapses)
 KEEP_DAYS = 365
 
 
@@ -88,6 +94,7 @@ class Moderation:
         self.on_decision: list[Callable[[dict, bool], None]] = []
         # (preserved copies: sealed under a key of their own, derived from the server's)
         self._vault = Vault(hmac.new(key.seed, b"coulomb/moderation/keep", hashlib.sha256).digest())
+        self._source_key = hmac.new(key.seed, b"coulomb/moderation/source", hashlib.sha256).digest()
 
     # --- staff ------------------------------------------------------------------------------
 
@@ -271,10 +278,29 @@ class Moderation:
 
     # --- reports ----------------------------------------------------------------------------
 
+    def source_of(self, address: str | None) -> str | None:
+        """The keyed hash a report's address is kept as (an IPv6 address by its /64)."""
+        import ipaddress
+
+        if not address:
+            return None
+        try:
+            ip = ipaddress.ip_address(address.strip())
+        except ValueError:
+            return None
+        if ip.version == 6 and ip.ipv4_mapped is not None:
+            ip = ip.ipv4_mapped  # (an IPv4 client on an IPv6 socket)
+        if ip.version == 6:
+            net = ipaddress.ip_network(f"{ip}/64", strict=False).network_address.packed
+        else:
+            net = ip.packed
+        return hmac.new(self._source_key, net, hashlib.sha256).hexdigest()[:32]
+
     def report(self, kind: str, subject: dict, text: str, reporter: bytes | None = None,
-               contact: str | None = None) -> str:
+               contact: str | None = None, address: str | None = None) -> str:
         """A report: `subject` {"kind": "object"|"identity"|"room"|"url", "id"
-        (bytes) or "url" (str)}. Rate limited for those without an account."""
+        (bytes) or "url" (str)}. Rate limited for those without an account,
+        together and by `address` (where it came from: see `source_of`)."""
         if kind not in self.kinds:
             raise ModerationError("unknown kind of report")
         if not (isinstance(text, str) and text.strip()) or len(text) > REASON_MAX:
@@ -284,15 +310,22 @@ class Moderation:
         if contact is not None and (not isinstance(contact, str) or len(contact) > 200):
             raise ModerationError("bad contact")
         now = self.clock()
+        source = self.source_of(address) if reporter is None else None
         if reporter is None:
+            if source is not None and self.kv.get(NS, "srcblock/" + source) is not None:
+                raise ModerationError("reports from here aren't taken")
             recent = [t for t in self.kv.getc(NS, "anon", []) if now - t < 3600_000]
-            if len(recent) >= REPORTS_PER_HOUR:
+            mine = [t for t in self.kv.getc(NS, "src/" + source, []) if now - t < 3600_000] if source else []
+            if len(recent) >= REPORTS_PER_HOUR or len(mine) >= SOURCE_REPORTS_PER_HOUR:
                 raise ModerationError("too many reports just now; try again later")
             self.kv.putc(NS, "anon", [*recent, now])
+            if source is not None:
+                self.kv.putc(NS, "src/" + source, [*mine, now], 3600_000)
         rid = f"{now:015d}" + os.urandom(4).hex()
         due = self.kinds[kind]
         self.kv.putc(NS, "rep/" + rid, {"id": rid, "kind": kind, "subject": subject, "text": text.strip(),
-                                        "reporter": reporter, "contact": contact or None, "at": now,
+                                        "reporter": reporter, "source": source, "contact": contact or None,
+                                        "at": now,
                                         "due": now + due * 3600_000 if due else None,
                                         "status": "open", "outcome": None})
         return rid
@@ -302,6 +335,38 @@ class Moderation:
         out = [r for _, r in self.kv.scanc(NS, "rep/") if status is None or r["status"] == status]
         out.sort(key=lambda r: (r["due"] is None, r["due"] or 0, r["at"]))
         return out[:limit]
+
+    def from_source(self, source: str) -> int:
+        """Open reports from a source."""
+        return sum(1 for r in self.reports(limit=1_000_000) if r.get("source") == source)
+
+    def purge_source(self, actor: bytes | None, source: str, reason: str = "", block: bool = False,
+                     days: int = SOURCE_BLOCK_DAYS) -> int:
+        """Delete a source's open reports (how many); `block`: and take none from it for `days`."""
+        if actor is not None and not self.can(actor, "moderate"):
+            raise ModerationError("only moderators handle reports")
+        if not (isinstance(source, str) and len(source) == 32):
+            raise ModerationError("no such source")
+        gone = [r["id"] for r in self.reports(limit=1_000_000) if r.get("source") == source]
+        for rid in gone:
+            self.kv.delete(NS, "rep/" + rid)
+        self._log(actor, "purge-source", {"kind": "source", "id": bytes.fromhex(source)}, reason, n=len(gone))
+        if block:
+            until = self.clock() + days * 86400_000
+            self.kv.putc(NS, "srcblock/" + source, {"source": source, "at": self.clock(), "by": actor,
+                                                    "reason": reason, "until": until}, days * 86400_000)
+            self._log(actor, "block-source", {"kind": "source", "id": bytes.fromhex(source)}, reason, days=days)
+        return len(gone)
+
+    def unblock_source(self, actor: bytes | None, source: str, reason: str = "") -> None:
+        if actor is not None and not self.can(actor, "moderate"):
+            raise ModerationError("only moderators handle reports")
+        if not (isinstance(source, str) and self.kv.delete(NS, "srcblock/" + source)):
+            raise ModerationError("that source isn't blocked")
+        self._log(actor, "unblock-source", {"kind": "source", "id": bytes.fromhex(source)}, reason)
+
+    def blocked_sources(self) -> list[dict]:
+        return sorted((b for _, b in self.kv.scanc(NS, "srcblock/")), key=lambda b: -b["at"])
 
     def get_report(self, rid: str) -> dict | None:
         return self.kv.getc(NS, "rep/" + rid) if isinstance(rid, str) else None
@@ -333,8 +398,42 @@ class Moderation:
             entry = self.key.sign_struct("moderation-log", body)
             if self.kv.addc(NS, f"log/{body['seq']:012d}", entry):
                 self.kv.putc(NS, "loghead", {"seq": body["seq"], "hash": hashlib.sha256(encode(entry)).digest()})
+                self._index_entry(entry)
                 return
         raise ModerationError("the log is busy; try again")
+
+    def _about(self, e: dict) -> set[str]:
+        """What a log entry is about (hex ids): its subject, and for an entry
+        on a decision or a report, what that decision or report is about."""
+        out = set()
+        s = e.get("subject") or {}
+        if s.get("kind") in ("object", "room", "identity", "hash") and isinstance(s.get("id"), bytes):
+            out.add(s["id"].hex())
+        d = self.decision(e["decision"]) if e.get("decision") else None
+        if d is not None and isinstance(d.get("subject"), bytes):
+            out.add(d["subject"].hex())
+        r = self.get_report(e["report"]) if e.get("what") == "dismiss" and e.get("report") else None
+        if r is not None and isinstance(r["subject"].get("id"), bytes):
+            out.add(r["subject"]["id"].hex())
+        return out
+
+    def _index_entry(self, e: dict) -> None:
+        for a in self._about(e):
+            self.kv.putc(NS, f"about/{a}/{e['seq']:012d}", 1)
+
+    def index_log(self) -> int:
+        """Index every entry by what it's about (entries written before there was an index)."""
+        n = 0
+        for _, e in self.kv.scanc(NS, "log/"):
+            self._index_entry(e)
+            n += 1
+        return n
+
+    def log_about(self, subject: bytes, limit: int = 200) -> list[dict]:
+        """The entries about a post, a room, an account or a file, newest first."""
+        keys = [k for k, _ in self.kv.scanc(NS, f"about/{subject.hex()}/")]
+        out = [self.kv.getc(NS, "log/" + k.rsplit("/", 1)[1]) for k in keys[-limit:]]
+        return list(reversed([e for e in out if e is not None]))
 
     def log(self, after: int = 0, limit: int = 100, newest: bool = False) -> list[dict]:
         """Entries after seq `after`, oldest first (`newest`: the last `limit`, newest first)."""

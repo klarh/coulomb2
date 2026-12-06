@@ -58,7 +58,7 @@ from pathlib import Path
 
 from coulomb.loopback import LoopFetcher, LoopNet, reachable
 from coulomb.moderation import ModerationError
-from coulomb.serve import hosted_invite, server_info
+from coulomb.serve import PEER, hosted_invite, server_info
 from coulomb.services import Push
 from coulomb.vault import Vault, VaultError, write_atomic
 from microblog import render
@@ -431,7 +431,7 @@ class Web:
             if sess is not None and (gone := self.admin.suspension(sess.name)) is not None:
                 return self._suspended(sess, gone)
             if route == "reports/new":
-                return self._report(method, form, sess, query)
+                return self._report(method, form, sess, query, headers.get(PEER))
             if method == "POST":
                 return self._post(route, form, files, sess)
             if sess is None:
@@ -550,7 +550,8 @@ class Web:
     # --- moderation ---------------------------------------------------------------------------
 
     def _moderated(self, acct: Account):
-        """What this server doesn't carry isn't shown to the account, whoever holds a copy."""
+        """What this server doesn't carry isn't shown to the account, whoever holds a copy
+        (its own posts excepted, marked: profile._unhidden, web_social.Links.note)."""
         mod = self.host.mod
         if mod is not None:
             acct.p.hidden = lambda oid: (mod.withheld_object(oid) or mod.withheld_room(oid)) is not None
@@ -570,8 +571,8 @@ class Web:
         return 200, {"Content-Type": "text/html; charset=utf-8", "Set-Cookie": self._cookie("", 0)}, \
             self._page(None, "Coulomb", self._suspension_note(d))[2]
 
-    def _report(self, method: str, form: dict, sess: Session | None, query: dict):
-        """Anyone's report (signed in or not)."""
+    def _report(self, method: str, form: dict, sess: Session | None, query: dict, address: str | None = None):
+        """Anyone's report (signed in or not; `address`: where it came from, see serve.PEER)."""
         if self.host.mod is None:
             return 404, {"Content-Type": "text/plain"}, b"not found"
         a = self.admin
@@ -582,7 +583,8 @@ class Web:
         acct = self.accounts.get(sess.name) if sess is not None else None
         try:
             self.host.mod.report(form.get("kind", ""), a.subject_of(form.get("about", "")), form.get("text", ""),
-                                 reporter=a.me(acct) if acct else None, contact=form.get("contact") or None)
+                                 reporter=a.me(acct) if acct else None, contact=form.get("contact") or None,
+                                 address=address)
         except ModerationError as e:
             return self._page(sess, "Report", a.report_form(sess, form.get("about", ""), str(e)))
         return self._page(sess, "Report", a.report_form(sess, done=True))
@@ -1004,8 +1006,6 @@ class Web:
             sess.flash = None
             flash = f"<p class='flash {kind}'>{_e(msg)}</p>"
         acct = self.accounts.get(sess.name) if sess is not None else None
-        if acct is not None and self.admin.unseen(acct):
-            flash += "<p class='flash err'><a href=/app/notices>Some of your content isn't shown on this server.</a></p>"
         body_class = ""
         if acct is not None:
             name = acct.about.get("name") or sess.name
@@ -1024,6 +1024,10 @@ class Web:
             else:
                 navs = [x for part in self.parts for x in part.nav(acct, sess)]
                 navs += ["<a href=/app/people>People</a>"]
+                notices = self.admin.notices(acct)
+                if notices:  # (decisions about their content: coulomb.moderation)
+                    n = self.admin.unseen(acct)
+                    navs += [f"<a href=/app/notices>Notices{f' <b class=dot>{n}</b>' if n else ''}</a>"]
                 if self.admin.staff(acct):
                     n = len(self.host.mod.reports())
                     navs += [f"<a href=/app/admin>Moderation{f' <b class=dot>{n}</b>' if n else ''}</a>"]
@@ -1244,6 +1248,7 @@ MOD_CSS = (  # (web_admin's: a report, a decision, a notice; their forms in a ro
     ".mod-item form{display:flex;flex-wrap:wrap;gap:.4rem;align-items:center;margin:.4rem 0 0}"
     ".mod-item form input:not([type=checkbox]),.mod-item form textarea{flex:1 1 14rem;min-width:0}"
     ".mod-item form label.check{display:flex;gap:.3rem;align-items:center}"
+    ".meta.withheld{color:var(--err)}"
 )
 
 STYLE = (render.CSS + render.APP_CSS + "main h2{font-size:1.05rem;margin:1.2rem 0 .4rem}"

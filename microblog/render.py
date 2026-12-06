@@ -80,6 +80,10 @@ class Links:
     def add_reaction(self, c: dict) -> str:
         return ""
 
+    def note(self, c: dict) -> str:
+        """Anything the viewer should know about this post (a server's decision on it)."""
+        return ""
+
     def actions(self, c: dict, tree: bool) -> str:
         n = c.get("counts") or {}
         spans = [] if tree else [plural(replies(c), "reply", "replies")]  # (in a tree, they're right below)
@@ -113,7 +117,7 @@ def card_html(c: dict, links: Links, nested: bool = False, tree: bool = False) -
         meta.append("edited")
     if c.get("circle"):
         meta.append(a(links.circle(c), "🔒 " + esc(c["circle"]["name"])))
-    parts = [f'<div class=meta>{" · ".join(meta)}</div>']
+    parts = [f'<div class=meta>{" · ".join(meta)}</div>', links.note(c)]
     if c.get("reply_to") and not tree:
         parts.append(f'<div class=meta>replying to '
                      f'{a(links.post(c["reply_to"]), esc(c.get("reply_name") or "a post"))}</div>')

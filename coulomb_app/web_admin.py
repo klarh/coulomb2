@@ -11,7 +11,13 @@ from __future__ import annotations
 import urllib.parse
 from typing import TYPE_CHECKING
 
-from coulomb.ids import identity_text, object_text, parse_identity, parse_object
+from coulomb.ids import (
+    identity_text,
+    object_text,
+    owner_of,
+    parse_identity,
+    parse_object,
+)
 from coulomb.moderation import ModerationError, parse_subject
 
 from .webpage import _e, button, csrf, stamp
@@ -50,13 +56,18 @@ class Admin:
         did = site and self.mod.suspended(site["iid"])
         return self.mod.decision(did) if did else None
 
+    def notices(self, acct: Account) -> list[dict]:
+        """Decisions about this account's content (lifted or not)."""
+        me = self.me(acct)
+        return self.mod.notices(me) if self.mod is not None and me is not None else []
+
     def unseen(self, acct: Account) -> int:
         """Decisions in force about this account's content it hasn't looked at."""
-        me = self.me(acct)
-        if self.mod is None or me is None:
+        notes = self.notices(acct)
+        if not notes:
             return 0
-        seen = self.mod.kv.getc("mod", "seen/" + me.hex(), 0)
-        return sum(1 for n in self.mod.notices(me) if n["lifted"] is None and n["at"] > seen)
+        seen = self.mod.kv.getc("mod", "seen/" + self.me(acct).hex(), 0)
+        return sum(1 for n in notes if n["lifted"] is None and n["at"] > seen)
 
     # --- pages -------------------------------------------------------------------------------
 
@@ -80,7 +91,7 @@ class Admin:
         elif route == "admin/staff":
             body = self._staff(sess, me)
         elif route == "admin/log":
-            body = self._log()
+            body = self._log(query.get("about", ""))
         elif route.startswith("admin/kept/"):
             return self._kept(me, route[len("admin/kept/"):])
         else:
@@ -88,27 +99,27 @@ class Admin:
         tabs = "".join(f"<a href=/app/{r}{' class=on' if r == route else ''}>{label}</a>" for r, label in TABS)
         return page(sess, "Moderation", f"<nav class=tabs>{tabs}</nav>{body}", wide=True)
 
-    def _link(self, s: dict) -> str:
-        """A subject (of a report or a decision), as a link where there's a page for it."""
-        kind = s.get("kind")
+    def _link(self, s: dict, history: bool = False) -> str:
+        """A subject (of a report or a decision), as a link where there's a page for it
+        (`history`: to what's been done about it instead, in the log)."""
+        kind, sid = s.get("kind"), s.get("id")
         try:
-            if kind == "object":
-                t = object_text(s["id"])
-                return f"<a href='/app/post/{urllib.parse.quote(t)}'>a post</a> <code>{_e(t[:24])}…</code>"
-            if kind == "room":
-                t = object_text(s["id"])
-                return f"<a href='/app/rooms/{urllib.parse.quote(t)}'>a room</a> <code>{_e(t[:24])}…</code>"
-            if kind == "identity":
-                t = identity_text(s["id"])
-                return f"<a href='/app/people/{urllib.parse.quote(t)}'>someone</a> <code>{_e(t[:24])}…</code>"
-            if kind == "hash":
-                return f"a file <code>{s['id'].hex()[:16]}…</code>"
+            if kind in ("object", "room", "identity", "hash"):
+                text = sid.hex() if kind == "hash" else identity_text(sid) if kind == "identity" else object_text(sid)
+                label, page = {"object": ("a post", "post"), "room": ("a room", "rooms"),
+                               "identity": ("someone", "people"), "hash": ("a file", None)}[kind]
+                href = f"/app/admin/log?about={sid.hex()}" if history else \
+                    f"/app/{page}/{urllib.parse.quote(text)}" if page else None
+                shown = f"<a href='{href}'>{label}</a>" if href else label
+                return f"{shown} <code>{_e(text[:24])}…</code>"
             if kind == "decision":
-                did = s.get("decision") or s.get("id", b"").decode()
+                did = s.get("decision") or sid.decode()
                 return f"decision <code>{_e(did)}</code>"
+            if kind == "source":
+                return f"a source <code>{sid.hex()[:8]}</code>"
             if kind == "report":
-                return f"report <code>{_e(s.get('id', b'').decode())}</code>"
-        except (KeyError, ValueError):
+                return f"report <code>{_e(sid.decode())}</code>"
+        except (AttributeError, KeyError, ValueError):
             pass
         return f"<code>{_e(s.get('url', '?'))}</code>"
 
@@ -117,6 +128,9 @@ class Admin:
         if not acts:
             return ""
         opts = "".join(f"<option value={a}>{a.title()}</option>" for a in acts)
+        if kind == "object":  # (or the whole account that posted it)
+            whole = self._author_action(owner_of(sid))
+            opts += f"<option value={whole}-author>{whole.title()} its author</option>"
         subject = object_text(sid) if kind in ("object", "room") else identity_text(sid)
         keep = "<label class=check><input type=checkbox name=preserve value=1> Keep sealed copies</label>" \
             if kind == "object" else ""
@@ -128,21 +142,45 @@ class Admin:
                 "<input name=reason maxlength=2000 required placeholder='Reason (the author is told)'>"
                 f"{keep}<button>Decide</button></form>")
 
+    def _author_action(self, iid: bytes) -> str:
+        """Suspend an account on this server; block one elsewhere."""
+        host = self.web.host
+        return "suspend" if host is not None and host._site_of(iid) is not None else "block"
+
     def _reports(self, sess: Session) -> str:
         rows = []
-        for r in self.mod.reports():
+        reports = self.mod.reports()
+        counts: dict[str, int] = {}
+        for r in reports:
+            if r.get("source"):
+                counts[r["source"]] = counts.get(r["source"], 0) + 1
+        for r in reports:
             s = r["subject"]
             due = f" · due {stamp(r['due'])}" if r["due"] else ""
-            who = identity_text(r["reporter"])[:16] + "…" if r["reporter"] else "no account"
+            who = _e(identity_text(r["reporter"])[:16] + "…" if r["reporter"] else "no account")
+            src = r.get("source")
+            if src:
+                n = counts[src]
+                who += f" · from <code>{src[:8]}</code>" + (f" ({n} open)" if n > 1 else "")
+                who += (f"<form method=post action=/app/admin/purge-source class=inline>{csrf(sess)}"
+                        f"<input type=hidden name=source value='{src}'><input type=hidden name=back value=/app/admin>"
+                        f"<button class=quiet>Delete {'all ' if n > 1 else ''}from it</button>"
+                        "<button class=quiet name=block value=1>… and block it</button></form>")
             contact = f" · {_e(r['contact'])}" if r.get("contact") else ""
             decide = self._decide_form(sess, s["kind"], s["id"], r["id"]) if "id" in s else ""
             rows.append(
                 f"<section class=mod-item><p><b>{_e(r['kind'])}</b> · {self._link(s)} · {stamp(r['at'])}{due}</p>"
-                f"<p>{_e(r['text'])}</p><p class=muted>{_e(who)}{contact}</p>{decide}"
+                f"<p>{_e(r['text'])}</p><div class=muted>{who}{contact}</div>{decide}"
                 f"<form method=post action=/app/admin/dismiss class=inline>{csrf(sess)}"
                 f"<input type=hidden name=id value='{_e(r['id'])}'><input type=hidden name=back value='/app/admin'>"
                 "<input name=note maxlength=500 placeholder=Note><button class=quiet>Dismiss</button></form></section>")
-        return "".join(rows) or "<p class=muted>No open reports.</p>"
+        blocked = "".join(
+            f"<tr><td><code>{b['source'][:8]}</code></td><td>{stamp(b['at'])}</td><td>until {stamp(b['until'])}</td>"
+            f"<td>{_e(b['reason'])}</td><td>"
+            + button(sess, "admin/unblock-source", "Unblock", "/app/admin", source=b["source"]) + "</td></tr>"
+            for b in self.mod.blocked_sources())
+        return ("".join(rows) or "<p class=muted>No open reports.</p>") + \
+            (f"<h2>Blocked sources</h2><table>{blocked}</table>" if blocked else "")
 
     def _decisions(self, sess: Session, me: bytes | None) -> str:
         rows = []
@@ -152,7 +190,7 @@ class Admin:
                 if d.get("preserve") and self.mod.can(me, "keep") else ""
             rows.append(
                 f"<section class=mod-item><p><b>{VERBS.get(d['action'], d['action'])}</b> · "
-                f"{self._link({'kind': d['kind'], 'id': d['subject']})} · {stamp(d['at'])} · {_e(by)}{kept}</p>"
+                f"{self._link({'kind': d['kind'], 'id': d['subject']}, True)} · {stamp(d['at'])} · {_e(by)}{kept}</p>"
                 f"<p>{_e(d['reason'])}</p>"
                 f"<form method=post action=/app/admin/lift class=inline>{csrf(sess)}"
                 f"<input type=hidden name=id value='{d['id']}'>"
@@ -186,13 +224,23 @@ class Admin:
                      "<button>Add</button></form>")
         return f"<table>{rows}</table>{grant}"
 
-    def _log(self) -> str:
-        ok, n = self.mod.verify_log()
+    def _log(self, about: str = "") -> str:
+        try:
+            subject = bytes.fromhex(about) if about else None
+        except ValueError:
+            subject = None
+        entries = self.mod.log_about(subject) if subject else self.mod.log(newest=True, limit=200)
         rows = "".join(
             f"<tr><td>{e['seq']}</td><td>{stamp(e['at'])}</td><td>{_e(e['what'])}</td>"
             f"<td>{_e(identity_text(e['by'])[:16] + '…' if e['by'] else 'operator')}</td>"
-            f"<td>{self._link(e['subject'])}</td><td>{_e(e['reason'])}</td></tr>"
-            for e in self.mod.log(newest=True, limit=200))
+            f"<td>{self._link(e['subject'], subject is None)}</td><td>{_e(e['reason'])}</td></tr>"
+            for e in entries)
+        if subject is not None:
+            same = next((e["subject"] for e in entries if e["subject"].get("id") == subject), None)
+            what = self._link(same) if same else f"<code>{about[:24]}…</code>"
+            return (f"<p>{what} · <a href=/app/admin/log>All</a></p>"
+                    + (f"<table>{rows}</table>" if rows else "<p class=muted>Nothing yet.</p>"))
+        ok, n = self.mod.verify_log()
         state = "Intact" if ok else "<b class=err>Broken</b>"
         return f"<p>{n} entries · {state}</p><table>{rows}</table>"
 
@@ -270,7 +318,9 @@ class Admin:
             if kind == "object" and form.get("report"):
                 r = mod.get_report(form["report"])
                 kind = (r or {}).get("subject", {}).get("kind", kind)
-            if kind == "object" and self._is_room(sid):
+            if kind == "object" and action.endswith("-author"):  # (the account that posted it)
+                kind, sid, action = "identity", owner_of(sid), action[:-len("-author")]
+            elif kind == "object" and self._is_room(sid):
                 kind = "room"
             mod.act(me, action, kind, sid, form.get("reason", ""), report=form.get("report") or None,
                     preserve=form.get("preserve") == "1")
@@ -279,6 +329,9 @@ class Admin:
             "admin/act": (act, "Decided."),
             "admin/lift": (lambda: mod.lift(me, form.get("id", ""), form.get("reason", "")), "Lifted."),
             "admin/dismiss": (lambda: mod.dismiss(me, form.get("id", ""), form.get("note", "")), "Dismissed."),
+            "admin/purge-source": (lambda: mod.purge_source(me, form.get("source", ""), form.get("reason", ""),
+                                                            block=form.get("block") == "1"), "Deleted."),
+            "admin/unblock-source": (lambda: mod.unblock_source(me, form.get("source", "")), "Unblocked."),
             "admin/grant": (lambda: mod.grant(me, parse_identity(form.get("identity", "").strip()),
                                               form.get("role")), "Added."),
             "admin/revoke": (lambda: mod.grant(me, parse_identity(form.get("identity", "")), None), "Removed."),

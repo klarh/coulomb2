@@ -75,7 +75,7 @@
 
   function draftKey(el) {
     const f = el.form, action = f && f.getAttribute("action") || "";
-    if (!f || (f.method || "").toLowerCase() !== "post" || !el.name) return null;
+    if (!f || (f.getAttribute("method") || "").toLowerCase() !== "post" || !el.name) return null;
     if (!el.matches("textarea, input[type=text], input:not([type])") || el.matches("[data-emoji-search]")) return null;
     if (/^\/app\/(login|signup|password|devices)/.test(action)) return null;
     const ctx = [...f.querySelectorAll("input[type=hidden]")]
@@ -536,8 +536,9 @@
 
   document.addEventListener("submit", async ev => {
     const form = ev.target;
-    if (ev.defaultPrevented || (form.method || "").toLowerCase() !== "post") return;
-    const url = new URL(form.action, location.href);
+    // (the attributes: a field named "action" or "method" would shadow form.action and form.method)
+    if (ev.defaultPrevented || (form.getAttribute("method") || "").toLowerCase() !== "post") return;
+    const url = new URL(form.getAttribute("action") || location.href, location.href);
     if (url.pathname === "/app/logout") try { sessionStorage.removeItem(DRAFTS); } catch { /* (off) */ }
     if (!ours(url)) return;
     ev.preventDefault();

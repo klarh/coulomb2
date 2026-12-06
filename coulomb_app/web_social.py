@@ -601,6 +601,19 @@ class Links(render.Links):
     def _here(self, c: dict) -> str:
         return f"{self.back}#p-{c['id']}"
 
+    def note(self, c: dict) -> str:
+        """On the author's own post that this server withholds (others aren't shown it at all)."""
+        mod = self.web.web.host.mod if self.acct is not None and c.get("mine") else None
+        try:
+            did = mod.withheld_object(parse_object(c["id"])) if mod is not None else None
+        except ValueError:
+            return ""
+        d = mod.decision(did) if did else None
+        if d is None:
+            return ""
+        return (f"<div class='meta withheld'>Not shown on this server: {esc(d['reason'])} · "
+                "<a href=/app/notices>Details</a></div>")
+
     def _can(self) -> dict:
         """What the viewer can do with others' cards (the directory's cards don't say)."""
         if not hasattr(self, "_can_cache"):

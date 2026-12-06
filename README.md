@@ -481,10 +481,15 @@ Each decision has a reason, which its author is shown, and can be appealed and l
 decision, lift, staff change and look at kept copies is a signed, hash-chained log entry
 (`coulomb-serve mod verify`). Anyone can report something, signed in or not
 (`/app/reports/new`); report kinds can carry deadlines, and the queue shows what's due first.
+A report without an account is kept with a keyed hash of the address it came from (an IPv6
+address by its /64), never the address itself. Each source is rate limited, and staff can delete
+all of a source's open reports at once and block it from reporting for a while. Behind a reverse
+proxy, pass `--trust-proxy` so the address is the proxy's `X-Forwarded-For`.
 
 Staff: owners (`--owner ID`), and admins and moderators they appoint, work at `/app/admin`. The
 operator's commands: `coulomb-serve mod staff | grant ID ROLE | revoke ID | act ACTION SUBJECT
---reason … [--preserve] | lift DECISION --reason … | decisions | reports | log | verify | reindex`.
+--reason … [--preserve] | lift DECISION --reason … | decisions | reports | log | verify | reindex |
+purge-source SOURCE [--block --days N] | unblock-source SOURCE | sources`.
 
 ## Status
 

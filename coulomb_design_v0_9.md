@@ -2827,6 +2827,15 @@ kind, what's wrong and an optional contact, and is rate limited when there's no 
 configurable, each with an optional deadline in hours. The queue shows due reports first, and a
 decision made from a report resolves it.
 
+A report without an account carries its *source*: an HMAC, under a key derived from the server's,
+of the client's address (IPv4, or an IPv6 /64, since one host often holds a whole /64). The
+address itself is never stored. The address comes from the connection, or from the last
+`X-Forwarded-For` hop behind a proxy the operator trusts (`--trust-proxy`; on Lambda, the API
+gateway's `sourceIp`). A client can't supply it: the handler drops any such header it sends. Each
+source is limited per hour on its own, under the overall limit. Staff can delete all of a source's
+open reports at once, and block it from reporting for a time (30 days by default, since addresses
+change hands; the block lapses by TTL). Both are logged, with the count deleted.
+
 **The log.** Every grant, revoke, decision, lift, dismissal and look at kept copies is an entry
 signed by the server key (domain `moderation-log`). Each entry is chained to the hash of the one
 before, and claimed with an atomic add so concurrent processes can't fork it. `verify_log` checks

@@ -1612,11 +1612,14 @@ def _cursor(text: str | None) -> tuple[int, bytes] | None:
 
 def _unhidden(v: dict, hidden) -> dict:
     """A view without the cards the server doesn't carry (a reply tree loses
-    the branch; a page about one shows nothing)."""
+    the branch; a page about one shows nothing). The viewer's own posts stay:
+    the author is shown them, marked (web_social.Links.note)."""
     def gone(c) -> bool:
         if not isinstance(c, dict):
             return False
         for x in (c, *(y for y in c.values() if isinstance(y, dict))):
+            if x.get("mine"):
+                continue
             t = x.get("id")
             if isinstance(t, str) and t.startswith("c1o"):
                 try:
