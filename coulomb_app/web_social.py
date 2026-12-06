@@ -17,6 +17,7 @@ from microblog.schema import REACTION_MAX
 from microblog.text import esc
 
 from .directory import Directory
+from .profile import _unhidden
 from .webpage import (
     Part,
     _ago,
@@ -290,6 +291,8 @@ class Social(Part):
                 f"<button>{'Reply' if reply_to else 'Post'}</button></form>")
 
     def _card(self, c: dict, sess: Session, back: str, nested: bool = False, acct: Account | None = None) -> str:
+        if acct is not None and acct.p.hidden is not None and _unhidden({"cards": [c]}, acct.p.hidden)["cards"] == []:
+            return ""  # (this server doesn't carry it: coulomb.moderation)
         return render.card_html(c, Links(self, sess, back, acct), nested)
 
     def _viewer(self, acct: Account) -> tuple[bytes, set]:
@@ -307,6 +310,8 @@ class Social(Part):
                 c = app.stranger_card(parse_object(eid))
                 if c is not None:
                     v = {**v, "focus": c, "more": app.more_replies(parse_object(eid), (), app.muted())}
+        if acct.p.hidden is not None:  # (whichever reader it came from)
+            v = _unhidden(v, acct.p.hidden)
         here = "/app/post/" + urllib.parse.quote(eid)
         links = Links(self, sess, here, acct, thread=True)
         anc = "".join(render.card_html(c, links) for c in v["ancestors"])
@@ -351,12 +356,25 @@ class Social(Part):
 
         focus = self._focus(acct, eid)
         card = self._card(focus, sess, "/app/", nested=True, acct=acct) if focus else ""
-        opts = "".join(f"<option>{r}</option>" for r in REASONS)
-        return (f"<div class=quote>{card}</div><form method=post action=/app/report>{csrf(sess)}"
-                f"<input type=hidden name=subject value='{_e(eid)}'>"
-                f"<input type=hidden name=back value='{_e(_back(query))}'>"
-                f"<label>Reason <select name=reason>{opts}</select></label>"
-                "<label>Note <input name=note maxlength=1000></label><button>Report</button></form>")
+        out = f"<div class=quote>{card}</div>"
+        mod = self.web.host.mod
+        if mod is not None:  # (this server's moderators: coulomb.moderation)
+            kinds = "".join(f"<option>{k}</option>" for k in mod.kinds if k != "appeal")
+            out += (f"<h2>To this server</h2><form method=post action=/app/reports/server>{csrf(sess)}"
+                    f"<input type=hidden name=subject value='{_e(eid)}'>"
+                    f"<input type=hidden name=back value='{_e(_back(query))}'>"
+                    f"<label>Kind <select name=kind>{kinds}</select></label>"
+                    "<label>What's wrong <textarea name=text rows=3 maxlength=2000 required></textarea></label>"
+                    "<button>Report</button></form>")
+        if acct.p.app.labelers():
+            opts = "".join(f"<option>{r}</option>" for r in REASONS)
+            out += (("<h2>To your labelers</h2>" if mod is not None else "")
+                    + f"<form method=post action=/app/report>{csrf(sess)}"
+                    f"<input type=hidden name=subject value='{_e(eid)}'>"
+                    f"<input type=hidden name=back value='{_e(_back(query))}'>"
+                    f"<label>Reason <select name=reason>{opts}</select></label>"
+                    "<label>Note <input name=note maxlength=1000></label><button>Report</button></form>")
+        return out
 
     def _quote(self, acct: Account, sess: Session, eid: str) -> str:
         focus = self._focus(acct, eid)
@@ -366,6 +384,8 @@ class Social(Part):
 
     def _focus(self, acct: Account, eid: str) -> dict | None:
         """A post's card: the account's own, the directory's, or looked up through the aggregator."""
+        if acct.p.hidden is not None and acct.p.hidden(parse_object(eid)):
+            return None
         focus = acct.p.view(["post", eid])["focus"]
         if (focus or {}).get("state") == "ok":
             return focus
@@ -448,6 +468,8 @@ class Social(Part):
     def _media(self, acct: Account, oid: str):
         from microblog.media import sniff
 
+        if acct.p.hidden is not None and acct.p.hidden(parse_object(oid)):
+            return 451, {"Content-Type": "text/plain"}, b"not available on this server"
         data = acct.p.blob(oid, fetch=True)  # (someone else's: fetched from their site the first time)
         raw = base64.b64decode(data) if data is not None else self.directory.blob(oid) if self.directory else None
         if raw is None:
@@ -509,6 +531,9 @@ class Social(Part):
             return "<p class=err>That isn't an identity.</p>"
         if view not in ("", "tags"):
             return "<p class=err>No such page.</p>"
+        mod = self.web.host.mod
+        if mod is not None and mod.not_carried(iid):
+            return "<p class=muted>Not available on this server.</p>"
         me = _iid(acct.identity)
         try:
             before = bytes.fromhex(query.get("before", "")) or None
@@ -580,7 +605,7 @@ class Links(render.Links):
         """What the viewer can do with others' cards (the directory's cards don't say)."""
         if not hasattr(self, "_can_cache"):
             app = self.acct.p.app if self.acct else None
-            self._can_cache = {"report": bool(app and app.labelers()),
+            self._can_cache = {"report": bool(app and app.labelers()) or self.web.web.host.mod is not None,
                                "label": bool(app and app.settings()["labeling"])}
         return self._can_cache
 

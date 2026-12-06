@@ -57,6 +57,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from coulomb.loopback import LoopFetcher, LoopNet, reachable
+from coulomb.moderation import ModerationError
 from coulomb.serve import hosted_invite, server_info
 from coulomb.services import Push
 from coulomb.vault import Vault, VaultError, write_atomic
@@ -208,6 +209,9 @@ class Web:
         if unknown or not apps:
             raise ValueError(f"web apps are some of {', '.join(PARTS)} (not {', '.join(sorted(unknown)) or 'none'})")
         self.parts: list[Part] = [cls(self) for name, cls in PARTS.items() if name in apps]
+        from .web_admin import Admin
+
+        self.admin = Admin(self)  # (this server's moderation: coulomb.moderation)
         self._prune_sessions()
         self._stop = threading.Event()
         self.sync_every = sync_every
@@ -415,7 +419,7 @@ class Web:
             else:
                 form = {k: v[0] for k, v in urllib.parse.parse_qs(body.decode("utf-8", "replace"),
                                                                    keep_blank_values=True).items()}
-            if path not in ("/app/login", "/app/signup"):
+            if path not in ("/app/login", "/app/signup", "/app/reports/new"):
                 if sess is None:
                     return 303, {"Location": "/app/"}, b""
                 if not secrets.compare_digest(form.get("csrf", ""), sess.csrf):
@@ -424,6 +428,10 @@ class Web:
             return 405, {"Allow": "GET, POST"}, b""
         route = path[len("/app/"):].strip("/")
         try:
+            if sess is not None and (gone := self.admin.suspension(sess.name)) is not None:
+                return self._suspended(sess, gone)
+            if route == "reports/new":
+                return self._report(method, form, sess, query)
             if method == "POST":
                 return self._post(route, form, files, sess)
             if sess is None:
@@ -450,6 +458,9 @@ class Web:
         if route == "devices":
             body, waiting = acct.run(self._devices, acct, sess)
             return self._page(sess, "Devices", body, refresh=5 if waiting else None)
+        out = self.admin.page(route, acct, sess, query or {})
+        if out is not None:
+            return out
         for part in self.parts:
             out = part.page(parts, arg, acct, sess, query or {})
             if out is not None:
@@ -489,6 +500,12 @@ class Web:
         acct.seen = time.time()
         if route == "logout":
             return self._logout(sess, acct)
+        staff = self.admin.actions(acct, form)
+        if route in staff:  # (moderation: the server's own records, not the account's)
+            do, msg = staff[route]
+            do()
+            sess.flash = ("ok", msg)
+            return 303, {"Location": _back(form)}, b""
         p = lambda: acct.p
         own = {  # (the shell's; none of them publishes anything but follows)
             "refresh": (lambda: self._refresh(acct), None),
@@ -529,6 +546,46 @@ class Web:
         if text:
             sess.flash = ("ok", text)
         return 303, {"Location": go}, b""
+
+    # --- moderation ---------------------------------------------------------------------------
+
+    def _moderated(self, acct: Account):
+        """What this server doesn't carry isn't shown to the account, whoever holds a copy."""
+        mod = self.host.mod
+        if mod is not None:
+            acct.p.hidden = lambda oid: (mod.withheld_object(oid) or mod.withheld_room(oid)) is not None
+
+    def _suspension_note(self, d: dict) -> str:
+        return (f"<p class='flash err'>This account is suspended on this server.</p><p>{_e(d['reason'])}</p>"
+                f"<p class=muted>Decision <code>{d['id']}</code> · "
+                f"<a href='/app/reports/new?about={d['id']}'>Appeal</a></p>")
+
+    def _suspended(self, sess: Session, d: dict):
+        """A suspended account's session ends; it's told why."""
+        self.sessions.pop(sess.token, None)
+        self._session_file(sess.token).unlink(missing_ok=True)
+        acct = self.accounts.pop(sess.name, None)
+        if acct is not None:
+            acct.close()
+        return 200, {"Content-Type": "text/html; charset=utf-8", "Set-Cookie": self._cookie("", 0)}, \
+            self._page(None, "Coulomb", self._suspension_note(d))[2]
+
+    def _report(self, method: str, form: dict, sess: Session | None, query: dict):
+        """Anyone's report (signed in or not)."""
+        if self.host.mod is None:
+            return 404, {"Content-Type": "text/plain"}, b"not found"
+        a = self.admin
+        if method != "POST":
+            return self._page(sess, "Report", a.report_form(sess, query.get("about", "")))
+        if sess is not None and not secrets.compare_digest(form.get("csrf", ""), sess.csrf):
+            return 403, {"Content-Type": "text/plain"}, b"stale form: go back and reload the page"
+        acct = self.accounts.get(sess.name) if sess is not None else None
+        try:
+            self.host.mod.report(form.get("kind", ""), a.subject_of(form.get("about", "")), form.get("text", ""),
+                                 reporter=a.me(acct) if acct else None, contact=form.get("contact") or None)
+        except ModerationError as e:
+            return self._page(sess, "Report", a.report_form(sess, form.get("about", ""), str(e)))
+        return self._page(sess, "Report", a.report_form(sess, done=True))
 
     # --- sessions ---------------------------------------------------------------------------
 
@@ -638,6 +695,7 @@ class Web:
             client = acct.client or self._client(name)
             unlock(client)
             acct.client, acct.pid = client, client.ids()[0]
+            self._moderated(acct)
             self._about(acct)
 
         try:
@@ -667,6 +725,9 @@ class Web:
             key = PassphraseMaster(self.base / name, password).load()
             if key is None:
                 raise ValueError("no key")
+            gone = self.admin.suspension(name)
+            if gone is not None:  # (the passphrase was right: they're told why, and nothing is loaded)
+                return self._page(None, "Coulomb", self._suspension_note(gone))
             self._load(name, lambda c: c.unlock_key(key))
         except (ValueError, SecretsError):
             self.failures[name] = [*recent, now]
@@ -717,6 +778,7 @@ class Web:
         def create():
             acct.client = self._client(name)
             acct.pid = acct.client.create_hosted(display or name, invite, name, passphrase=password)["id"]
+            self._moderated(acct)
             self._about(acct)
             acct.p.flush()
             return acct.client.master_key()
@@ -942,6 +1004,8 @@ class Web:
             sess.flash = None
             flash = f"<p class='flash {kind}'>{_e(msg)}</p>"
         acct = self.accounts.get(sess.name) if sess is not None else None
+        if acct is not None and self.admin.unseen(acct):
+            flash += "<p class='flash err'><a href=/app/notices>Some of your content isn't shown on this server.</a></p>"
         body_class = ""
         if acct is not None:
             name = acct.about.get("name") or sess.name
@@ -960,6 +1024,9 @@ class Web:
             else:
                 navs = [x for part in self.parts for x in part.nav(acct, sess)]
                 navs += ["<a href=/app/people>People</a>"]
+                if self.admin.staff(acct):
+                    n = len(self.host.mod.reports())
+                    navs += [f"<a href=/app/admin>Moderation{f' <b class=dot>{n}</b>' if n else ''}</a>"]
                 if not spaces:  # (no circles yet: where to start one, and the account's settings)
                     navs += ["<a href=/app/circles>Circles</a>"] if self._part("social") else []
                     navs += ["<a href=/app/devices>Devices</a>"]
@@ -1172,6 +1239,13 @@ def _element(html: str, eid: str) -> str | None:
 def _v(path: str) -> str:
     """A static file's URL with its content's hash: a changed file is fetched anew, not taken from a cache."""
     return f"{path}?v={hashlib.sha256(STATIC[path]()[1]).hexdigest()[:10]}"
+MOD_CSS = (  # (web_admin's: a report, a decision, a notice; their forms in a row that wraps)
+    ".mod-item{padding:.8rem 0;border-bottom:1px solid var(--line)}.mod-item p{margin:.2rem 0}"
+    ".mod-item form{display:flex;flex-wrap:wrap;gap:.4rem;align-items:center;margin:.4rem 0 0}"
+    ".mod-item form input:not([type=checkbox]),.mod-item form textarea{flex:1 1 14rem;min-width:0}"
+    ".mod-item form label.check{display:flex;gap:.3rem;align-items:center}"
+)
+
 STYLE = (render.CSS + render.APP_CSS + "main h2{font-size:1.05rem;margin:1.2rem 0 .4rem}"
          "main>h2:first-child{margin-top:.8rem}" ".person-tabs{display:flex;gap:.9rem;margin:.2rem 0 .6rem}.person-tabs a{text-decoration:none}"
-         ".person-tabs a.on{font-weight:600}" + render.PICKER_CSS + CHAT_CSS + NAV_CSS + RAIL_CSS + LIVE_CSS).encode()
+         ".person-tabs a.on{font-weight:600}" + render.PICKER_CSS + CHAT_CSS + NAV_CSS + RAIL_CSS + LIVE_CSS + MOD_CSS).encode()

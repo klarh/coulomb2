@@ -456,8 +456,8 @@ def test_labelers_and_reports(server):
     pid = first_id(carol.get("/app/")[1])
     follow_by_name(alice, "carol")
     server.web.sync_all(wait=True)
-    _, page = alice.get("/app/post/" + pid)
-    assert ">Report</a>" not in page  # (nobody to report to yet)
+    _, page = alice.get(f"/app/report/{urllib.parse.quote(pid)}")
+    assert "To this server" in page and "<select name=reason>" not in page  # (no labelers of her own yet)
     m = server.web.accounts["mod"]
     alice.post("/app/labeler", identity=m.identity, location=m.site, back="/app/people")
     assert "Labelers" in alice.get("/app/people")[1]

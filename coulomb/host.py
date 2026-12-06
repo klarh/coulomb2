@@ -161,6 +161,7 @@ class Host(Service):
         self.quota, self.open_signup = quota, open_signup
         self.fetcher = fetcher  # (for other locations of an identity's recovery events)
         self._auth: dict[str, tuple] = {}  # name -> (identity.cbor bytes, store, VerifiedAuthority)
+        self.mod = None  # this server's moderation (coulomb.moderation): what isn't served; see `moderate`
         # (in the same process: told the name of a site whose heads changed, as readers see it)
         self.on_change: list[Callable[[str], None]] = []
 
@@ -413,8 +414,10 @@ class Host(Service):
         if any(o[0] == "delete" and o[1] == layout.IDENTITY for o in ops):
             raise ServiceError("the identity file can't be deleted")
         name, site = self._writer(req, ident)
+        self._writable(site)
         for o in ops:
             self._write(name, site, o[1], o[2] if o[0] == "put" else None)
+            self._screen(name, site, o[1], o[2] if o[0] == "put" else None)
         self._done(name, site)
         if any(layout.is_mutable(o[1]) for o in ops):
             self._changed(name)
@@ -428,8 +431,10 @@ class Host(Service):
                 and (expect is None or isinstance(expect, bytes))):
             raise ServiceError("bad request")
         name, site = self._writer(req, data if path == layout.IDENTITY else None)
+        self._writable(site)
         ok = self._write(name, site, path, data, expect)
         if ok:
+            self._screen(name, site, path, data)
             self._done(name, site)
             self._changed(name)
         return ok
@@ -440,7 +445,163 @@ class Host(Service):
         name, path = a.get("name"), a.get("path")
         if not (isinstance(name, str) and NAME.match(name) and valid_path(path)):
             raise ServiceError("bad request")
+        if self.withheld(name, path):
+            return None
         return self._file(name, path)
+
+    # -- moderation (coulomb.moderation) --
+    #
+    # A decision about an object (a post, an image, a room) withholds every file of its owner's
+    # site here that carries it: the object's own file, the packs holding it, and the published
+    # pages that show it (they name it by its digest). Those paths are kept in "modsite/<name>"
+    # (path -> decision), so serving costs one lookup; the site's markers ("modmark/<name>/")
+    # screen what it publishes next, so a page made again with the object in it is withheld too.
+    # Files are indexed by hash as they're written ("modhash"), so a decision about a hash
+    # finds every identical copy at once. Nothing is deleted: the author's next publish, or
+    # the decision being lifted, decides what's served.
+
+    def moderate(self, mod) -> None:
+        self.mod = mod
+        mod.on_decision.append(self._decided)
+
+    def withheld(self, name: str, path: str) -> bool:
+        if self.mod is None:
+            return False
+        if self.kv.get("modsite/" + name, path) is not None:
+            return True
+        s = self.kv.getc(self.NS, "site/" + name)
+        return bool(s and self.mod.not_carried(s["iid"]))
+
+    def _writable(self, site: dict):
+        if self.mod is not None and self.mod.suspended(site["iid"]):
+            raise ServiceError("this site is suspended on this server")
+
+    def _markers(self, name: str) -> dict[bytes, str]:
+        """{object id: decision} withheld on this site."""
+        return {bytes.fromhex(k): v.decode() for k, v in self.kv.scan("modmark/" + name)}
+
+    def _screen(self, name: str, site: dict, path: str, data: bytes | None):
+        """A file just written (None: deleted): indexed by hash; withheld if it
+        carries something withheld here."""
+        if self.mod is None:
+            return
+        old = self.kv.get("modsite/" + name, path)
+        if data is None:
+            self.kv.delete("modsite/" + name, path)
+            for k, _ in self.kv.scan("modpath/" + name, path + "\n"):
+                self.kv.delete("modhash", k.split("\n", 1)[1] + "/" + name + "/" + path)
+                self.kv.delete("modpath/" + name, k)
+            return
+        h = hashlib.sha256(data).hexdigest()
+        self.kv.put("modhash", f"{h}/{name}/{path}", b"")
+        self.kv.put("modpath/" + name, f"{path}\n{h}", b"")
+        did = self.mod.withheld_hash(bytes.fromhex(h))
+        if did is None:
+            marks = self._markers(name)
+            if marks:
+                did = next((marks[o] for o in _carried(site["iid"], path, data, marks)), None)
+        if did is not None:
+            self.kv.put("modsite/" + name, path, did.encode())
+            self.mod.keep(did, f"{name}/{path}", data)
+        elif old is not None:
+            self.kv.delete("modsite/" + name, path)
+
+    def _site_of(self, iid: bytes) -> tuple[str, dict] | None:
+        mine = self.kv.get(self.NS, "iid/" + iid.hex())
+        if mine is None:
+            return None
+        name = mine.decode()
+        site = self.kv.getc(self.NS, "site/" + name)
+        return (name, site) if site else None
+
+    def _paths(self, name: str) -> list[str]:
+        return [k for k, _ in self.kv.scan("site/" + name)] + [k for k, _ in self.kv.scan("size/" + name)]
+
+    def _decided(self, d: dict, on: bool):
+        kind, did = d["kind"], d["id"]
+        if kind in ("object", "room"):
+            got = self._site_of(d["owner"])
+            if got is None:
+                return  # (not on this host: the other roles don't carry it)
+            name, site = got
+            if on:
+                oids = [d["subject"], *self._embeds(name, d["subject"])]
+                for o in oids[1:]:
+                    self.mod.include(did, o)
+                for o in oids:
+                    self.kv.put("modmark/" + name, o.hex(), did.encode())
+                marks = {o: did for o in oids}
+                for path in self._paths(name):
+                    if not _candidate(path, marks):
+                        continue
+                    data = self._file(name, path)
+                    if data is not None and any(True for _ in _carried(site["iid"], path, data, marks)):
+                        self.kv.put("modsite/" + name, path, did.encode())
+                        self.mod.keep(did, f"{name}/{path}", data)
+            else:
+                for k, v in self.kv.scan("modmark/" + name):
+                    if v.decode() == did:
+                        self.kv.delete("modmark/" + name, k)
+                self._release(name, site, did)
+        elif kind == "hash":
+            prefix = d["subject"].hex() + "/"
+            names = set()
+            for k, _ in self.kv.scan("modhash", prefix):
+                name, _, path = k[len(prefix):].partition("/")
+                names.add(name)
+                if on:
+                    self.kv.put("modsite/" + name, path, did.encode())
+                    data = self._file(name, path)
+                    if data is not None:
+                        self.mod.keep(did, f"{name}/{path}", data)
+            if not on:
+                for name in names:
+                    got = self.kv.getc(self.NS, "site/" + name)
+                    if got:
+                        self._release(name, got, did)
+        self._changed_all(d)
+
+    def _release(self, name: str, site: dict, did: str):
+        """Paths a lifted decision withheld: served again, unless something else still holds them."""
+        for path, v in list(self.kv.scan("modsite/" + name)):
+            if v.decode() == did:
+                self.kv.delete("modsite/" + name, path)
+                data = self._file(name, path)
+                if data is not None:
+                    self._screen(name, site, path, data)
+
+    def _embeds(self, name: str, oid: bytes) -> list[bytes]:
+        """The objects a record embeds (a post's images): withheld with it."""
+        from .codec import decode
+        from .ids import is_oid
+
+        data = self._file(name, layout.obj(oid))
+        try:
+            rec = decode(data) if data else None
+        except ValueError:
+            return []
+        out = []
+        for e in (rec or {}).get("embeds") or [] if isinstance(rec, dict) else []:
+            if isinstance(e, dict) and is_oid(e.get("id")):
+                out.append(e["id"])
+        return out
+
+    def _changed_all(self, d: dict):
+        got = self._site_of(d["owner"]) if d.get("owner") else None
+        if got is not None:
+            self._changed(got[0])
+
+    def reindex(self) -> int:
+        """Index every file by hash (for sites written before moderation was on)."""
+        n = 0
+        for s in self.sites():
+            site = self.kv.getc(self.NS, "site/" + s["name"])
+            for path in self._paths(s["name"]):
+                data = self._file(s["name"], path)
+                if data is not None:
+                    self._screen(s["name"], site, path, data)
+                    n += 1
+        return n
 
     # -- serving sites (GET /s/<name>/<path>) --
 
@@ -450,11 +611,49 @@ class Host(Service):
             return 404, dict(SITE_HEADERS), b""
         if path == "" or path.endswith("/"):
             path += "index.html"
+        if valid_path(path) and self.withheld(name, path):
+            return 451, {"Cache-Control": "no-cache", "Content-Type": "text/plain; charset=utf-8", **SITE_HEADERS}, \
+                b"Not available on this server."
         data = self._file(name, path) if valid_path(path) else None
         if data is None:
             return 404, {"Cache-Control": "no-cache", **SITE_HEADERS}, b""
         return 200, {"Content-Type": layout.content_type(path), "Cache-Control": layout.cache_control(path),
                      **SITE_HEADERS}, data
+
+
+def _candidate(path: str, marks: dict) -> bool:
+    """Whether a file may carry a marked object: the object's own file, a
+    pack, or a published page (not the repository's other files: commits
+    and tree nodes name objects but hold none of their content)."""
+    if path.startswith(layout.ROOT + "p/"):
+        return not path.endswith("catalog.cbor")
+    if path.startswith(layout.ROOT):
+        return any(path == layout.obj(o) for o in marks)
+    return True
+
+
+def _carried(owner: bytes, path: str, data: bytes, marks: dict):
+    """The marked objects this file carries."""
+    from .ids import b32, object_id, split_oid
+    from .pack import PackError, open_pack
+
+    if not _candidate(path, marks):
+        return
+    if path.startswith(layout.ROOT + "p/"):
+        try:
+            items = open_pack(data)
+        except PackError:
+            return
+        ids = set()
+        for kind, b in items:
+            if kind in ("record", "blob"):
+                ids.add(object_id(owner, kind, b))
+        yield from (o for o in marks if o in ids)
+        return
+    for o in marks:
+        digest = split_oid(o)[1]
+        if path == layout.obj(o) or b32(digest) in path or digest in data or b32(digest).encode() in data:
+            yield o
 
 
 def _active(auth) -> dict[bytes, bytes]:

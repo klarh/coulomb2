@@ -461,6 +461,31 @@ Phones and browsers can be woken by their platform instead of a mailbox: Web Pus
 --apns-team … --apns-topic BUNDLE_ID`, FCM with `--fcm-account service-account.json`. A device
 switches with `Profile.set_push_channel`. Signed-in web accounts are woken in-process.
 
+## Moderation
+
+A server decides what it carries; it never changes anyone's repository (that would take their
+keys, which moderation never uses). Decisions (`coulomb/moderation.py`) are enforced by every role:
+
+* **withhold** a post, an image or a room: the host stops serving every file that carries it (its
+  record, the packs holding it, the published pages showing it), and keeps withholding pages
+  published again with it in. The aggregator stops indexing, searching and caching it; the
+  sequencer stops listing, reading and taking pointers to a room; the web app hides it from every
+  account here, whoever holds a copy. Optionally, sealed copies are kept for a set time
+  (evidence), and opening them is logged;
+* **withhold a hash**: every identical file, on any site here, at once (files are indexed by
+  hash as they're written; `coulomb-serve mod reindex` covers older ones);
+* **suspend** an account (its site isn't served or written, it can't sign in) or **block**
+  someone elsewhere (nothing of theirs is carried).
+
+Each decision has a reason, which its author is shown, and can be appealed and lifted. Every
+decision, lift, staff change and look at kept copies is a signed, hash-chained log entry
+(`coulomb-serve mod verify`). Anyone can report something, signed in or not
+(`/app/reports/new`); report kinds can carry deadlines, and the queue shows what's due first.
+
+Staff: owners (`--owner ID`), and admins and moderators they appoint, work at `/app/admin`. The
+operator's commands: `coulomb-serve mod staff | grant ID ROLE | revoke ID | act ACTION SUBJECT
+--reason … [--preserve] | lift DECISION --reason … | decisions | reports | log | verify | reindex`.
+
 ## Status
 
 Milestones M0–M5 of the design are implemented and tested (`tests/test_m*.py`).

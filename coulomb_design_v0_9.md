@@ -2779,3 +2779,67 @@ the current epoch; a delete erases the ciphertext and its sealed blobs.
 - Wrap counts padded to steps: a circle's size is known only to within a bucket.
 - A host that gates reads to members' devices (a later option for one's own server) would hide even
   that.
+
+
+## C.M — Moderation: what a server carries (implemented)
+
+**Status:** implemented (2026-12): `coulomb/moderation.py` (decisions, staff, reports, notices,
+kept copies, the log); enforcement in the host, the sequencer, the aggregator and the web front end
+(`coulomb_app/web_admin.py`); `coulomb-serve mod`. Tests in `tests/test_moderation.py`. The legal
+processes that use these tools (notice forms per law, deadlines, reporting to authorities) are for
+a server's operator to set up; the tools are meant to be enough for them.
+
+**Principle.** Everything in a repository is signed by its owner's devices, and a server never
+uses an account's keys to moderate it (a hosted web account's keys are unlocked on the server while
+it's signed in; moderation doesn't touch them). What a server decides is what *its* roles carry.
+Its decisions are records of its own, not labels in anyone's repository.
+
+**Decisions** are by subject:
+- *object* (a post, a room message, an image), *withhold*. The host works out which files of the
+  owner's site carry it: its record, packs holding it (opened, item ids compared), and published
+  pages naming its digest. The record's embeds (images) are withheld with it. Those paths answer
+  451; the site's markers screen each later write, so a page published again with it in is
+  withheld too. Nothing is deleted. A pack that can't be read is skipped by readers, who fall
+  back to single files, so withholding never breaks a reader's sync of everything else.
+- *hash* (sha256 of a file), *withhold*: every identical copy on any site. Files are indexed
+  by hash as they're written (`modhash`), so this is one lookup, not a scan.
+- *room*, *withhold*: not listed, read or posted to on this sequencer; hidden in the web app.
+- *identity*, *suspend* (its site isn't served or written, its account can't sign in, open
+  sessions end and say why) or *block* (someone elsewhere: not aggregated, cached or shown).
+
+The aggregator treats withheld objects like a `!takedown` label and suspended or blocked identities
+like a block; a decision brings its next refresh forward. The web front end filters what every
+account is shown: cards, threads, the directory's and the aggregator's lookups, media, person
+pages, rooms and the chat list's previews.
+
+**Preservation.** A decision may keep sealed copies of what it withholds, under a key derived from
+the server's, until `keep_days` pass (the store's TTL drops them). Only owners and admins open
+them, and each look is logged.
+
+**Due process.** Every decision has a reason, and its author sees it (`/app/notices`, with a
+banner until seen). They can appeal from there; an appeal is a report of kind "appeal" naming the
+decision. A suspended account is shown the reason and the decision's id at sign-in, and can appeal
+through the public form. Lifting a decision takes a reason, which the author also sees.
+
+**Reports** come from signed-in accounts (Report on a post: to this server, and to the account's
+own labelers if it has any) or from anyone through `/app/reports/new`. That form takes a link, a
+kind, what's wrong and an optional contact, and is rate limited when there's no account. Kinds are
+configurable, each with an optional deadline in hours. The queue shows due reports first, and a
+decision made from a report resolves it.
+
+**The log.** Every grant, revoke, decision, lift, dismissal and look at kept copies is an entry
+signed by the server key (domain `moderation-log`). Each entry is chained to the hash of the one
+before, and claimed with an atomic add so concurrent processes can't fork it. `verify_log` checks
+the signatures and the chain from the first entry. A server could publish its log, or a digest of
+its head, so others can check it isn't rewritten later (not done yet).
+
+**Staff.** Owners come from configuration (`--owner`). Admins appoint and remove staff and open
+kept copies; moderators handle reports and decide. The operator's command line acts as nobody,
+and its entries say "operator".
+
+**Not done yet:** publishing the log or transparency reports; a hash list from outside (e.g.
+industry hash-matching); reporting to an authority from the queue; per-kind intake forms with
+legally required fields; blocking a sender at the inbox (an inbox can't tell who sent a sealed
+item: tokens and per-recipient limits are its levers); moderation inside circles (sealed: the
+server can't see it, so it acts on reports with the content attached by the reporter).
+

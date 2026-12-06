@@ -630,6 +630,13 @@ class Sequencer(Service):
             raise ServiceError("bad room id")
         return room, _h(room)[:16].hex()
 
+    mod = None  # this server's moderation (coulomb.moderation): rooms and items it doesn't carry
+
+    def _carried(self, room: bytes, item: bytes | None = None):
+        if self.mod is not None and (self.mod.withheld_room(room) or
+                                     (item is not None and self.mod.withheld_object(item))):
+            raise ServiceError("not available on this server")
+
     def room_post(self, req):
         a = req["args"]
         room, rh = self._room(a)
@@ -637,6 +644,7 @@ class Sequencer(Service):
         if not is_oid(item) or not (isinstance(loc, str) and loc.startswith(("https://", "http://"))
                                     and len(loc) < 400):
             raise ServiceError("bad pointer")
+        self._carried(room, item)
         now = self.clock()
         r = self.kv.getc(self.NS, "RH/" + rh)
         if r is None:
@@ -668,7 +676,8 @@ class Sequencer(Service):
     def room_read(self, req):
         """Entries after `after` (0: from the oldest kept): {"base", "head", "entries"}."""
         a = req["args"]
-        _, rh = self._room(a)
+        room, rh = self._room(a)
+        self._carried(room)
         after = a.get("after", 0)
         if not isinstance(after, int) or after < 0:
             raise ServiceError("bad cursor")
@@ -685,7 +694,8 @@ class Sequencer(Service):
         n = req["args"].get("limit", ROOM_LIST_MAX)
         if not isinstance(n, int) or n < 1:
             raise ServiceError("bad limit")
-        rooms = [r for _, r in self.kv.scanc(self.NS, "RH/") if r.get("locs")]
+        rooms = [r for _, r in self.kv.scanc(self.NS, "RH/") if r.get("locs")
+                 and not (self.mod is not None and self.mod.withheld_room(r["room"]))]
         rooms.sort(key=lambda r: -r["at"])
         return [{"room": r["room"], "locs": r["locs"], "head": r["head"], "at": r["at"]}
                 for r in rooms[:min(n, ROOM_LIST_MAX)]]

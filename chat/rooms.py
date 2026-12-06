@@ -611,10 +611,11 @@ class Rooms:
                                              "at": newest["at"] if newest else 0})
 
     def summary(self, rid: bytes) -> dict:
-        """{"at", "last", "new", "to_me"}: the latest message, and how many are
-        new since I last read the room (of them, replies to me and mentions)."""
+        """{"at", "last", "last_id", "new", "to_me"}: the latest message, and how
+        many are new since I last read the room (of them, replies to me and mentions)."""
         new, newest = self._since_read(rid)
         return {"at": newest["at"] if newest else 0, "last": newest["text"] if newest else "",
+                "last_id": newest["id"] if newest else None,
                 "new": sum(1 for m in new if m["new"]), "to_me": sum(1 for m in new if m["new"] and m["to_me"])}
 
     def _problem(self, text: str):

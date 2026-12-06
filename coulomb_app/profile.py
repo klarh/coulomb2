@@ -946,8 +946,13 @@ class Profile:
 
     # --- the site's views (the same data the static pages are rendered from) --------------
 
+    # (a server's moderation, set by the web front end: callable(object id) -> whether the
+    # server doesn't carry it, so it isn't shown, whoever holds a copy; coulomb.moderation)
+    hidden = None
+
     def view(self, route: list) -> dict:
-        return self.app.view(list(route))
+        v = self.app.view(list(route))
+        return _unhidden(v, self.hidden) if self.hidden is not None else v
 
     def unseen(self) -> int:
         """Notifications that arrived since they were last looked at."""
@@ -1283,9 +1288,14 @@ class Profile:
         "rooms_in_list" ("all", or "to_me": only with something new for me)."""
         out = []
         for c in self.chat.chats(kind or None):
+            if c["kind"] == "room" and self.hidden is not None:  # (what this server doesn't carry)
+                if self.hidden(c["id"]):
+                    continue
+                if c.get("last_id") and self.hidden(c["last_id"]):
+                    c = {**c, "last": ""}
             cid = identity_text(c["id"]) if c["kind"] == "person" else \
                 object_text(c["id"]) if c["kind"] == "room" else c["id"]
-            out.append({**c, "id": cid})
+            out.append({**{k: v for k, v in c.items() if k != "last_id"}, "id": cid})
         return out
 
     def receive(self, everyone: bool = False) -> dict:
@@ -1331,6 +1341,8 @@ class Profile:
         r, room = self.chat.rooms, parse_object(rid.strip())
         if room not in r.joined():
             raise ValueError("you're not in that room")
+        if self.hidden is not None and self.hidden(room):
+            raise ValueError("this room isn't available on this server")
         rec = r.room(room) or {}
         mod = bool(rec) and r.is_mod(room)
         msgs, more = r.page(room, limit, _cursor(before), hidden=mod, after=_cursor(after))
@@ -1368,7 +1380,8 @@ class Profile:
                 "mine": owner_of(room) == me, "mod": mod, "mods": who(set(mods) - {owner_of(room)}),
                 "banned": who(banned) if mod else [],
                 "people": who(set(r.people(room)) - set(mods) - banned - {me}) if mod else [],
-                "messages": [shown(m) for m in msgs], "older": older, "from": first}
+                "messages": [shown(m) for m in msgs if self.hidden is None or not self.hidden(m["id"])],
+                "older": older, "from": first}
 
     def room_message(self, rid: str, mid: str) -> dict | None:
         """One message of a room, by its id (for a reply to one not shown)."""
@@ -1595,6 +1608,38 @@ def _cursor(text: str | None) -> tuple[int, bytes] | None:
         return int(at), bytes.fromhex(h)
     except ValueError:
         return None
+
+
+def _unhidden(v: dict, hidden) -> dict:
+    """A view without the cards the server doesn't carry (a reply tree loses
+    the branch; a page about one shows nothing)."""
+    def gone(c) -> bool:
+        if not isinstance(c, dict):
+            return False
+        for x in (c, *(y for y in c.values() if isinstance(y, dict))):
+            t = x.get("id")
+            if isinstance(t, str) and t.startswith("c1o"):
+                try:
+                    if hidden(parse_object(t)):
+                        return True
+                except ValueError:
+                    pass
+        return False
+
+    def tree(nodes):
+        return [{**n, "replies": tree(n.get("replies") or [])} for n in nodes if not gone(n.get("card"))]
+
+    out = dict(v)
+    for k in ("cards", "replies", "ancestors", "more"):
+        if isinstance(out.get(k), list):
+            out[k] = [c for c in out[k] if not gone(c)]
+    if isinstance(out.get("tree"), list):
+        out["tree"] = tree(out["tree"])
+    if isinstance(out.get("notes"), list):
+        out["notes"] = [n for n in out["notes"] if not any(gone(x) for x in (n, *n.values()) if isinstance(x, dict))]
+    if gone(out.get("focus")):
+        out.update(focus=None, ancestors=[], replies=[], tree=[], more=[])
+    return out
 
 
 def _cursor_of(items: list[dict]) -> str | None:

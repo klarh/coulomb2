@@ -274,6 +274,7 @@ class Aggregator:
         self._pruned_at = None
         self.label_blocked: set[bytes] = set()  # subjects labeled with a drop value (C.A.6)
         self.blocked_members: set[bytes] = set()
+        self.mod = None  # this server's moderation (see `moderate`)
         self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="aggregate")
         self._stores: tuple[Store, Store] | None = None
         self.members: dict[bytes, list[str]] = {}
@@ -284,6 +285,18 @@ class Aggregator:
         self.query = False  # (whether a query service needs members' index entries)
         self.errors: dict[bytes, str] = {}
         self._stop = threading.Event()
+
+    def moderate(self, mod) -> None:
+        """Follow this server's decisions: what's withheld isn't indexed,
+        searched, cached or served; suspended and blocked identities aren't
+        members (from the next refresh, which a decision brings forward)."""
+        self.mod = mod
+
+        def decided(d, on):
+            if d["kind"] == "object":
+                (self.label_blocked.add if on else self.label_blocked.discard)(d["subject"])
+            self._members_at = None
+        mod.on_decision.append(decided)
 
     # (the stores belong to the pool's one thread)
     def run(self, fn, *a):
@@ -332,12 +345,16 @@ class Aggregator:
         blocks = set(t.blocks)
         for lid, locs in t.block_lists:
             blocks |= set(self._list_items(lid, locs))
+        dropped: set[bytes] = set()
         if t.labelers:
             for iid, locs in t.labelers:
                 self._read_graph(iid, locs, links_prefix("label"))
             dropped = labeled(self.graph, [i for i, _ in t.labelers], set(t.drop))
-            blocks |= dropped
-            self.label_blocked = dropped
+        if self.mod is not None:  # (this server's own decisions: coulomb.moderation)
+            blocks |= self.mod.identities_not_carried()
+            dropped |= self.mod.objects_withheld()
+        blocks |= dropped
+        self.label_blocked = dropped
         self.blocked_members = blocks
 
         def add(iid: bytes, locs) -> bool:

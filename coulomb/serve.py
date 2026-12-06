@@ -108,12 +108,18 @@ STATUS = {200: "200 OK", 204: "204 No Content", 303: "303 See Other", 403: "403 
 
 def make_roles(key: SigningKey, kv: KV, fetcher, roles=ROLES, tenants=(), open: bool = False,
                clock=now_ms, net=None, public_url: str = "http://localhost:8080/", agg=None, platforms=(),
-               **host) -> dict[str, Service]:
+               owners=(), **host) -> dict[str, Service]:
     """{path: service} for the chosen roles, sharing one store and key.
     `agg`: the aggregate.Aggregator the aggregation roles share.
     `platforms`: platform push senders besides Web Push (APNs, FCM).
+    `owners`: identities with every moderation power (`moderation_of`).
     `host`: Host options (quota, open_signup)."""
+    from .kv import MemoryKV
+    from .moderation import Moderation
+
     out: dict[str, Service] = {}
+    kv = kv if kv is not None else MemoryKV(clock)  # (one store the roles share, in memory by default)
+    mod = Moderation(key, kv, clock, owners)
     if agg is None and any(r in AGG_ROLES for r in roles):
         raise ValueError("the aggregation roles need a trusted set (--trust, --trust-seed or --trust-list)")
     for r in roles:
@@ -140,6 +146,15 @@ def make_roles(key: SigningKey, kv: KV, fetcher, roles=ROLES, tenants=(), open: 
             out["/" + r] = cls(key, agg, kv, clock, net)
         else:
             raise ValueError(f"unknown role {r!r} (roles: {', '.join(ROLES + AGG_ROLES)})")
+    # this server's decisions, enforced by each role that carries content (coulomb.moderation)
+    for svc in out.values():
+        if isinstance(svc, Host):
+            svc.moderate(mod)
+        elif isinstance(svc, Sequencer):
+            svc.mod = mod
+        svc.moderation = mod
+    if agg is not None and agg.mod is None:
+        agg.moderate(mod)
     if net is None:  # (calls between this server's own roles stay in-process; others go over HTTP)
         from .loopback import LoopNet
 
@@ -148,6 +163,11 @@ def make_roles(key: SigningKey, kv: KV, fetcher, roles=ROLES, tenants=(), open: 
             if getattr(svc, "net", "absent") is None:
                 svc.net = loop
     return out
+
+
+def moderation_of(roles: dict[str, Service]):
+    """The moderation the roles share (coulomb.moderation.Moderation), or None."""
+    return next((getattr(s, "moderation", None) for s in roles.values()), None)
 
 
 WELL_KNOWN = "/.well-known/coulomb.json"
@@ -567,6 +587,8 @@ def parse_args(argv=None):
     p.add_argument("--store", default="memory:", help='"memory:", "sqlite:///path" or "postgres://…"')
     p.add_argument("--open", action="store_true", help="any identity listing this server may enroll")
     p.add_argument("--open-signup", action="store_true", help="the content host takes anyone, no invite needed")
+    p.add_argument("--owner", action="append", default=[], metavar="ID",
+                   help="an identity with every moderation power here (its staff page: /app/admin); repeatable")
     p.add_argument("--web", action="store_true", help="a browser front end at /app/: sign up, post, read, follow "
                                                       "and message with no app (for testing; --dev includes it)")
     p.add_argument("--web-dir", metavar="DIR", help="where --web keeps its accounts (default: DIR/web with --dev, "
@@ -706,12 +728,21 @@ def build(a) -> dict[str, Service]:
                                  a.apns_topic, a.fcm_account and Path(a.fcm_account).read_text())
     out = make_roles(load_key(a.key), kv, fetcher, roles, tenants, a.open, public_url=a.public_url, agg=agg,
                      quota=a.quota_mb * 1024 * 1024, open_signup=a.open_signup, sites_url=a.sites_url or None,
-                     bucket=bucket, platforms=platforms)
+                     bucket=bucket, platforms=platforms, owners=_owners(a.owner))
     fetcher.roles = out
     if agg is not None and a.trust_local and "/host" in out:
         host = out["/host"]
         agg.trusted.local = lambda: [(s["iid"], [host.site_url(s["name"])]) for s in host.sites() if s["published"]]
     return out
+
+
+def _owners(texts) -> list[bytes]:
+    from .ids import IdError, parse_identity
+
+    try:
+        return [parse_identity(t.strip()) for t in texts or []]
+    except (IdError, ValueError) as e:
+        raise SystemExit(f"coulomb-serve: --owner: {e}") from None
 
 
 def invite_for(roles: dict[str, Service], public: str, name: str | None) -> str:
@@ -732,12 +763,18 @@ def hosted_invite(roles: dict[str, Service], public: str, code: bytes, name: str
 
 
 def admin(argv) -> int:
-    """`coulomb-serve invite NAME`, `sites`, `drop NAME` (on the server's store)."""
+    """`coulomb-serve invite NAME`, `sites`, `drop NAME`, `mod ...` (on the server's store)."""
     import argparse
 
     p = argparse.ArgumentParser(prog="coulomb-serve " + argv[0])
     if argv[0] in ("invite", "drop"):
         p.add_argument("name", nargs="?" if argv[0] == "invite" else None)
+    if argv[0] == "mod":
+        p.add_argument("what", choices=["staff", "grant", "revoke", "act", "lift", "decisions", "reports", "log",
+                                         "verify", "reindex"])
+        p.add_argument("args", nargs="*", help="grant ID ROLE | revoke ID | act ACTION SUBJECT | lift DECISION")
+        p.add_argument("--reason", default="")
+        p.add_argument("--preserve", action="store_true", help="act: keep sealed copies of what's withheld")
     p.add_argument("--dev", metavar="DIR")
     p.add_argument("--key", default="service.key")
     p.add_argument("--store", default="memory:")
@@ -768,6 +805,49 @@ def admin(argv) -> int:
                   f"{'' if s['published'] else '  (nothing published yet)'}  {b32(s['iid'])[:16]}…")
     elif argv[0] == "drop":
         print("dropped" if host.drop(a.name) else "no such site")
+    elif argv[0] == "mod":
+        return _mod(host, a)
+    return 0
+
+
+def _mod(host: Host, a) -> int:
+    """The operator's moderation commands (acting as nobody: the log says "operator")."""
+    from .ids import identity_text, parse_identity
+    from .moderation import ModerationError, parse_subject
+
+    mod = host.mod
+    try:
+        if a.what == "staff":
+            for s in mod.staff():
+                print(f"{s['role']:10} {identity_text(s['iid'])}")
+        elif a.what == "grant":
+            mod.grant(None, parse_identity(a.args[0]), a.args[1], a.reason)
+        elif a.what == "revoke":
+            mod.grant(None, parse_identity(a.args[0]), None, a.reason)
+        elif a.what == "act":
+            kind, subject = parse_subject(a.args[1], host)
+            print(mod.act(None, a.args[0], kind, subject, a.reason, preserve=a.preserve))
+        elif a.what == "lift":
+            mod.lift(None, a.args[0], a.reason)
+        elif a.what == "decisions":
+            for d in mod.decisions():
+                print(f"{d['id']}  {d['action']:9} {d['kind']:8} {d['subject'].hex()[:24]}…  {d['reason'][:60]}")
+        elif a.what == "reports":
+            for r in mod.reports():
+                print(f"{r['id']}  {r['kind']:16} {r['text'][:60]}")
+        elif a.what == "log":
+            for e in mod.log(newest=True, limit=50):
+                who = identity_text(e["by"]) if e["by"] else "operator"
+                print(f"{e['seq']:6}  {e['what']:14} {who[:20]}  {e['reason'][:60]}")
+        elif a.what == "verify":
+            ok, n = mod.verify_log()
+            print(f"{n} entries: " + ("intact" if ok else "BROKEN (altered, or out of order)"))
+            return 0 if ok else 1
+        elif a.what == "reindex":
+            print(f"{host.reindex()} files indexed")
+    except (ModerationError, IndexError, ValueError) as e:
+        print(f"coulomb-serve mod: {e or 'missing arguments'}")
+        return 2
     return 0
 
 
@@ -777,7 +857,7 @@ def main(argv=None):  # pragma: no cover -- a server entry point
     from .ids import b32
 
     argv = sys.argv[1:] if argv is None else argv
-    if argv and argv[0] in ("invite", "sites", "drop"):
+    if argv and argv[0] in ("invite", "sites", "drop", "mod"):
         raise SystemExit(admin(argv))
     a = parse_args(argv)
     roles = build(a)

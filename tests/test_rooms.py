@@ -239,7 +239,8 @@ def test_whats_new_and_one_list(lobby):
     publish(world, people, "alice")
     bc.rooms.join(ac.rooms.code(rid))
     bob.sync()
-    assert bc.rooms.summary(rid) == {"at": bc.rooms.messages(rid)[0]["at"], "last": "hello", "new": 1, "to_me": 0}
+    assert bc.rooms.summary(rid) == {"at": bc.rooms.messages(rid)[0]["at"], "last": "hello", "new": 1, "to_me": 0,
+                                     "last_id": bc.rooms.messages(rid)[0]["id"]}
     bc.rooms.mark_read(rid)
     assert bc.rooms.summary(rid)["new"] == 0
     mine = bc.rooms.say(rid, "hi")
