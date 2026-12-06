@@ -947,8 +947,14 @@ class Profile:
     # --- the site's views (the same data the static pages are rendered from) --------------
 
     # (a server's moderation, set by the web front end: callable(object id) -> whether the
-    # server doesn't carry it, so it isn't shown, whoever holds a copy; coulomb.moderation)
+    # server doesn't carry it, so it isn't shown, whoever holds a copy; coulomb.moderation.
+    # `withheld`: callable(object id) -> the decision's reason, or None. Authors are still
+    # shown their own, with the reason)
     hidden = None
+    withheld = None
+
+    def _withheld(self, oid: bytes) -> str | None:
+        return self.withheld(oid) if self.withheld is not None else None
 
     def view(self, route: list) -> dict:
         v = self.app.view(list(route))
@@ -1288,10 +1294,11 @@ class Profile:
         "rooms_in_list" ("all", or "to_me": only with something new for me)."""
         out = []
         for c in self.chat.chats(kind or None):
-            if c["kind"] == "room" and self.hidden is not None:  # (what this server doesn't carry)
-                if self.hidden(c["id"]):
+            if c["kind"] == "room" and self.withheld is not None:  # (what this server doesn't carry)
+                if owner_of(c["id"]) != self.repo.iid and self._withheld(c["id"]) is not None:
                     continue
-                if c.get("last_id") and self.hidden(c["last_id"]):
+                last = c.get("last_id")
+                if last and owner_of(last) != self.repo.iid and self._withheld(last) is not None:
                     c = {**c, "last": ""}
             cid = identity_text(c["id"]) if c["kind"] == "person" else \
                 object_text(c["id"]) if c["kind"] == "room" else c["id"]
@@ -1341,19 +1348,24 @@ class Profile:
         r, room = self.chat.rooms, parse_object(rid.strip())
         if room not in r.joined():
             raise ValueError("you're not in that room")
-        if self.hidden is not None and self.hidden(room):
-            raise ValueError("this room isn't available on this server")
+        me, name = self.repo.iid, self.app.name
+        withheld = self._withheld(room)
+        if withheld is not None and owner_of(room) != me:  # (its owner is shown it, and why)
+            raise ValueError("Not available on this server.")
         rec = r.room(room) or {}
         mod = bool(rec) and r.is_mod(room)
         msgs, more = r.page(room, limit, _cursor(before), hidden=mod, after=_cursor(after))
         older, first = _cursor_of(msgs) if more else None, _cursor_of(msgs)
         by_id = {m["id"]: m for m in msgs}
 
+        def gone(m) -> bool:  # (someone else's, that this server doesn't carry)
+            return not m["mine"] and self._withheld(m["id"]) is not None
+
         def reply_of(mid):
             if mid not in by_id:  # (on an older page)
                 by_id[mid] = r.message(room, mid, hidden=mod)
-            return by_id[mid]
-        me, name = self.repo.iid, self.app.name
+            rep = by_id[mid]
+            return None if rep is None or gone(rep) else rep
 
         def shown(m):
             rep = reply_of(m["reply"]) if m["reply"] else None
@@ -1366,7 +1378,8 @@ class Profile:
                     "reactions": {k: {"n": len(v), "mine": me in v, "names": [name(i) or "someone" for i in v]}
                                   for k, v in m["reactions"].items()},
                     "hidden": m["hidden"], "new": m["new"], "to_me": m["to_me"],
-                    "images": [{**i, "id": object_text(i["id"])} for i in m.get("images", [])], "link": m.get("link")}
+                    "images": [{**i, "id": object_text(i["id"])} for i in m.get("images", [])], "link": m.get("link"),
+                    "withheld": self._withheld(m["id"]) if m["mine"] else None}
 
         def who(iids):
             return sorted(({"identity": identity_text(i), "name": name(i) or ""} for i in iids),
@@ -1380,19 +1393,20 @@ class Profile:
                 "mine": owner_of(room) == me, "mod": mod, "mods": who(set(mods) - {owner_of(room)}),
                 "banned": who(banned) if mod else [],
                 "people": who(set(r.people(room)) - set(mods) - banned - {me}) if mod else [],
-                "messages": [shown(m) for m in msgs if self.hidden is None or not self.hidden(m["id"])],
-                "older": older, "from": first}
+                "messages": [shown(m) for m in msgs if not gone(m)],
+                "older": older, "from": first, "withheld": withheld}
 
     def room_message(self, rid: str, mid: str) -> dict | None:
         """One message of a room, by its id (for a reply to one not shown)."""
         r, room = self.chat.rooms, parse_object(rid.strip())
         m = r.message(room, parse_object(mid.strip()), hidden=bool(r.room(room)) and r.is_mod(room))
-        if m is None:
+        if m is None or not m["mine"] and self._withheld(m["id"]) is not None:
             return None
         name = self.app.name
         return {"id": object_text(m["id"]), "from": identity_text(m["from"]), "name": name(m["from"]) or "",
                 "at": m["at"], "text": m["text"], "mine": m["mine"], "edited": m["edited"], "reactions": {},
-                "reply": None, "hidden": m["hidden"], "images": [], "link": None}
+                "reply": None, "hidden": m["hidden"], "images": [], "link": None,
+                "withheld": self._withheld(m["id"]) if m["mine"] else None}
 
     def create_room(self, name: str, about: str = "", listed: bool = True) -> dict:
         """A public room (anyone can read it), ordered by your sequencer;

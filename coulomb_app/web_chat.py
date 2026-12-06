@@ -40,6 +40,7 @@ from .webpage import (
     day_label,
     day_of,
     stamp,
+    withheld_note,
 )
 
 if TYPE_CHECKING:
@@ -327,6 +328,8 @@ class Chat(Part):
                 inner = f"<b>{_e(c.get('name') or '')}</b> {_e(_short(c.get('text') or '', 140))}"
                 text += (f"<a class=msg-link href='/app/post/{urllib.parse.quote(c['id'])}'>{inner}</a>"
                          if self.web.has("social") else f"<div class=msg-link>{inner}</div>")
+        if m.get("withheld") is not None:  # (your own, that this server doesn't carry)
+            text += withheld_note(m["withheld"])
         meta = (f"<div class=meta>{stamp(m.get('at') or 0, 'hm')}"
                 f"{' · edited' if m.get('edited') else ''}{' · hidden by a moderator' if m.get('hidden') else ''}"
                 "</div>")
@@ -493,7 +496,8 @@ class Chat(Part):
                 "head": self._head(r["name"], False, _e(r["about"]) if r["about"] else "anyone can read it",
                                    "/app/info/room/" + q),
                 "how": how,
-                "compose": lambda query: self._composer(
+                "compose": (lambda query: withheld_note(r["withheld"], "This room isn't shown on this server"))
+                if r.get("withheld") is not None else lambda query: self._composer(
                     sess, here, find_room, query, "rooms/say", {"room": cid}, "rooms/edit",
                     lambda m: {"room": cid, "msg": m["id"]}, "Say something (anyone can read it)"),
                 "mark": lambda: p.mark_room_read(cid)}

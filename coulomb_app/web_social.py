@@ -30,6 +30,7 @@ from .webpage import (
     button,
     csrf,
     stamp,
+    withheld_note,
 )
 
 RECENT = 12  # reactions used lately, first in the picker
@@ -603,16 +604,13 @@ class Links(render.Links):
 
     def note(self, c: dict) -> str:
         """On the author's own post that this server withholds (others aren't shown it at all)."""
-        mod = self.web.web.host.mod if self.acct is not None and c.get("mine") else None
+        if self.acct is None or not c.get("mine") or self.acct.p.withheld is None:
+            return ""
         try:
-            did = mod.withheld_object(parse_object(c["id"])) if mod is not None else None
+            why = self.acct.p.withheld(parse_object(c["id"]))
         except ValueError:
             return ""
-        d = mod.decision(did) if did else None
-        if d is None:
-            return ""
-        return (f"<div class='meta withheld'>Not shown on this server: {esc(d['reason'])} · "
-                "<a href=/app/notices>Details</a></div>")
+        return withheld_note(why) if why is not None else ""
 
     def _can(self) -> dict:
         """What the viewer can do with others' cards (the directory's cards don't say)."""

@@ -194,6 +194,12 @@ def _local(ms: int) -> datetime:
 FORMATS = {"full": "%Y-%m-%d %H:%M", "hm": "%H:%M", "date": "%Y-%m-%d"}
 
 
+def withheld_note(reason: str, what: str = "Not shown on this server") -> str:
+    """On the author's own post, message or room that this server doesn't carry (coulomb.moderation)."""
+    return (f"<div class='meta withheld'>{_e(what)}{': ' + _e(reason) if reason else ''} · "
+            "<a href=/app/notices>Details</a></div>")
+
+
 def stamp(ms: int, f: str = "full") -> str:
     """A <time>: in the reader's zone, and rewritten in their format by the script."""
     d = _local(ms)

@@ -551,10 +551,20 @@ class Web:
 
     def _moderated(self, acct: Account):
         """What this server doesn't carry isn't shown to the account, whoever holds a copy
-        (its own posts excepted, marked: profile._unhidden, web_social.Links.note)."""
+        (its own posts and messages excepted, marked with the reason: profile._unhidden,
+        web_social.Links.note, web_chat)."""
         mod = self.host.mod
-        if mod is not None:
-            acct.p.hidden = lambda oid: (mod.withheld_object(oid) or mod.withheld_room(oid)) is not None
+        if mod is None:
+            return
+
+        def withheld(oid: bytes) -> str | None:
+            did = mod.withheld_object(oid) or mod.withheld_room(oid)
+            if did is None:
+                return None
+            return (mod.decision(did) or {}).get("reason", "")
+
+        acct.p.withheld = withheld
+        acct.p.hidden = lambda oid: withheld(oid) is not None
 
     def _suspension_note(self, d: dict) -> str:
         return (f"<p class='flash err'>This account is suspended on this server.</p><p>{_e(d['reason'])}</p>"

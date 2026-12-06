@@ -2810,7 +2810,10 @@ Its decisions are records of its own, not labels in anyone's repository.
 The aggregator treats withheld objects like a `!takedown` label and suspended or blocked identities
 like a block; a decision brings its next refresh forward. The web front end filters what every
 account is shown: cards, threads, the directory's and the aggregator's lookups, media, person
-pages, rooms and the chat list's previews.
+pages, rooms and the chat list's previews. Authors are still shown their own withheld posts and room
+messages, and owners their own withheld rooms, each marked with the decision's reason and a link to
+their notices (a withheld room has no message box). Everyone else isn't shown them at all: a reply
+quoting one shows "a message not here", the same as a message that's missing.
 
 **Preservation.** A decision may keep sealed copies of what it withholds, under a key derived from
 the server's, until `keep_days` pass (the store's TTL drops them). Only owners and admins open

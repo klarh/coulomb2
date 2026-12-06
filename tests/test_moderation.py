@@ -210,24 +210,39 @@ def test_moderating_from_the_web(hosted):
 
 
 def test_a_room_and_its_messages_in_the_app(hosted):
+    """Like posts: nobody else is shown what's withheld; its author is, with the reason."""
     s, alice = hosted
     mod = s.roles["/host"].mod
     _, page = alice.post("/app/rooms/new", name="Lobby", about="say hi", listed="1", back="/app/rooms/new")
     rid = re.search(r"name=room value='([^']+)'", page).group(1)
     alice.post("/app/rooms/say", room=rid, text="welcome", back="/app/rooms/" + rid)
     alice.post("/app/rooms/say", room=rid, text="not this one", back="/app/rooms/" + rid)
-    s.web.sync_all(wait=True)
-    _, page = alice.get("/app/rooms/" + rid)
-    assert "not this one" in page
+    code = html.unescape(re.search(r"<p><code>([^<]+)</code>", alice.get("/app/info/room/" + rid)[1]).group(1))
+    bob = Browser(s)
+    bob.post("/app/signup", name="bob", password="battery staple")
+    bob.post("/app/rooms/join", code=code, back="/app/rooms/join")
     acct = s.web.accounts["alice"]
     msgs = acct.run(lambda: acct.p.room(rid))["messages"]
-    bad = parse_object(next(m["id"] for m in msgs if m["text"] == "not this one"))
-    mod.act(None, "withhold", "object", bad, "Rule 5")
+    bad = next(m["id"] for m in msgs if m["text"] == "not this one")
+    bob.post("/app/rooms/say", room=rid, text="ha, agreed", reply=bad, back="/app/rooms/" + rid)
+    s.web.sync_all(wait=True)
+    assert "not this one" in bob.get("/app/rooms/" + rid)[1]
+
+    mod.act(None, "withhold", "object", parse_object(bad), "Rule 5")
+    _, page = bob.get("/app/rooms/" + rid)
+    assert "welcome" in page and "ha, agreed" in page and "not this one" not in page  # (nor quoted)
+    assert "a message not here" in page
     _, page = alice.get("/app/rooms/" + rid)
-    assert "welcome" in page and "not this one" not in page
+    assert "not this one" in page and "Not shown on this server: Rule 5" in page
+    assert "not this one" not in bob.get("/app/messages")[1]
+
     mod.act(None, "withhold", "room", parse_object(rid), "Rule 6")
-    _, page = alice.get("/app/rooms/" + rid)
-    assert "welcome" not in page
+    _, page = bob.get("/app/rooms/" + rid)
+    assert "welcome" not in page and "Not available on this server." in page
+    assert "Lobby" not in bob.get("/app/messages")[1]
+    _, page = alice.get("/app/rooms/" + rid)  # (its owner: still there, and why, with nowhere to post)
+    assert "welcome" in page and "This room isn&#x27;t shown on this server: Rule 6" in page
+    assert "chat-compose" not in page and "Lobby" in alice.get("/app/messages")[1]
 
 
 def test_reports_by_source(hosted):
