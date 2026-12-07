@@ -8,7 +8,7 @@ requires-python = ">=3.12"
 dependencies = []
 
 [project.optional-dependencies]
-fast = ["pynacl>=1.5"]
+fast = ["pynacl>=1.5", "cryptography>=47"]  # (47: ML-KEM)
 dev = ["pynacl>=1.5", "pytest", "hypothesis"]
 
 [project.scripts]

@@ -5,6 +5,8 @@
     scripts/build.py pyz      one small file; needs Python 3.12+ on the machine
     scripts/build.py nuitka   one compiled executable for this OS and CPU
     scripts/build.py          all three
+    scripts/build.py nuitka-portable   the executable, built in a podman container against
+                              an old C library (glibc 2.28: RHEL 8, Debian 11, Ubuntu 20.04 on)
 
 Needs uv. Nuitka also needs a C compiler; it doesn't cross-compile.
 """
@@ -47,7 +49,7 @@ def nuitka():
     entry = WORK / "coulomb_main.py"
     entry.write_text("import sys\n\nfrom coulomb.launch import main\n\nsys.exit(main())\n")
     name = "coulomb.exe" if os.name == "nt" else "coulomb"
-    run("uv", "run", "--no-project", "--python", "3.13", "--with", "nuitka", "--with", "pynacl",
+    run("uv", "run", "--no-project", "--python", "3.13", "--with", "nuitka[onefile]", "--with", "pynacl",
         "--with", "cryptography", *(["--with", "patchelf"] if sys.platform == "linux" else []),
         "python", "-m", "nuitka", "--onefile", "--assume-yes-for-downloads",
         *(f"--include-package={p}" for p in ("coulomb", "microblog", "chat")),
@@ -58,7 +60,30 @@ def nuitka():
     shutil.copy2(WORK / "nuitka" / name, DIST / name)
 
 
+BASE_IMAGE, BUILD_IMAGE = "docker.io/library/almalinux:8", "localhost/coulomb-builder"
+CONTAINERFILE = f"""FROM {BASE_IMAGE}
+RUN dnf install -y -q gcc gcc-c++ make && dnf clean all
+COPY --from=ghcr.io/astral-sh/uv:latest /uv /usr/local/bin/uv
+"""
+
+
+def nuitka_portable():
+    """Only the sources go into the container (not keys or environments); uv's
+    downloads are kept in a volume between builds."""
+    subprocess.run(["podman", "build", "-q", "-t", BUILD_IMAGE, "-f", "-"], input=CONTAINERFILE, text=True,
+                   check=True)
+    DIST.mkdir(exist_ok=True)
+    sources = " ".join((*PACKAGES, "scripts", "pyproject.toml", "README.md"))
+    run("podman", "run", "--rm", "-v", f"{ROOT}:/src:ro", "-v", f"{DIST}:/out", "-v", "coulomb-uv:/root/.cache",
+        "--security-opt", "label=disable", BUILD_IMAGE, "sh", "-ec",
+        f"mkdir /work && cd /src && cp -r {sources} /work && cd /work && "
+        "uv run --no-project --python 3.13 scripts/build.py nuitka && "
+        'cp dist/coulomb "/out/coulomb-linux-$(uname -m)"')
+
+
 if __name__ == "__main__":
     targets = {"wheel": wheel, "pyz": pyz, "nuitka": nuitka}
-    for t in sys.argv[1:] or targets:
+    chosen = sys.argv[1:] or list(targets)
+    targets["nuitka-portable"] = nuitka_portable
+    for t in chosen:
         targets[t]()
