@@ -47,8 +47,9 @@ RETRACT = "coulomb.msg-delete@1"  # {"to": ref}: only from the target's sender
 RESEND = "coulomb.dm-resend@1"  # {"want": [message ids]}: send these again (they couldn't be opened here)
 MLS_REJOIN = "coulomb.mls-rejoin@1"  # {"group", "since"}: this device can't follow the group; re-add it
 UNOPENED = "coulomb.dm-unopened@1"  # (history only) a message that couldn't be opened (yet): {"why"}
+CIRCLE_INVITE = "coulomb.circle-invite@1"  # {"circle", "name", "loc"}: you were added to my circle
 CONTROL = (REACT, EDIT, RETRACT)
-NOT_CONTENT = (*CONTROL, RESET, RESEND, MLS_REJOIN, UNOPENED, GROUP, MLS_WELCOME, MLS_MEMBERS, "coulomb.dm-device@1")
+NOT_CONTENT = (*CONTROL, CIRCLE_INVITE, RESET, RESEND, MLS_REJOIN, UNOPENED, GROUP, MLS_WELCOME, MLS_MEMBERS, "coulomb.dm-device@1")
 NOT_RESENT = (RESET, RESEND, MLS_REJOIN, UNOPENED, MLS_WELCOME, MLS_MEMBERS)  # (history items never sent again)
 REACTION_MAX = 32  # characters in a reaction key
 WEEK_MS = 7 * 86400 * 1000
@@ -104,7 +105,7 @@ def _kind(x: dict) -> int:
     t = x["inner"]["type"]
     if t in CONTROL:
         return CONTROL_ROW if isinstance(x["inner"].get("to"), bytes) else SILENT
-    return SILENT if t in (GROUP, MLS_WELCOME, RESEND, MLS_REJOIN) else SHOWN
+    return SILENT if t in (GROUP, MLS_WELCOME, RESEND, MLS_REJOIN, CIRCLE_INVITE) else SHOWN
 
 
 def _kept(x: dict) -> dict:
@@ -167,7 +168,7 @@ class Messenger:
             self._log = DmLog(f[0].parent / "dm.sqlite" if f else None, self.st["hk"], self.repo.vault,
                               kind=_kind, content=lambda x: x["inner"]["type"] not in NOT_CONTENT,
                               listed=lambda x: x["inner"]["type"] not in (RESET, RESEND, MLS_REJOIN, GROUP,
-                                                                          MLS_WELCOME, *CONTROL),
+                                                                          MLS_WELCOME, CIRCLE_INVITE, *CONTROL),
                               me=self.repo.iid)
         return self._log
 
@@ -1090,6 +1091,8 @@ class Messenger:
             eid, at = rs["id"], rs["at"]
         if inner["type"] in (RESET, RESEND):  # (from our own other devices too)
             self._resend_wanted(inner.get("want"), owner, conv, rec["from"])
+        if inner["type"] == CIRCLE_INVITE and owner != self.repo.iid:
+            self._invited(inner, owner)
         if inner["type"] == MLS_REJOIN and isinstance(conv, bytes):
             self._rejoin_asked(inner, owner, rec["from"])
         if "_inbox_token" in inner:  # their inbox's token for us
@@ -1106,6 +1109,17 @@ class Messenger:
                           **extra):
             return self._last_kept
         return None
+
+    def _invited(self, inner: dict, owner: bytes):
+        """Someone added us to their circle. Its welcome is in their repository, which we
+        only read if we follow them: keep who and where, for the person to accept."""
+        cid, loc = inner.get("circle"), inner.get("loc")
+        if not (isinstance(cid, str) and len(cid) == 32 and isinstance(loc, str)):
+            return
+        inv = self.st.setdefault("circle_invites", {})
+        inv[cid] = {"from": owner, "name": str(inner.get("name", ""))[:100], "loc": loc, "at": self.repo.clock()}
+        for k in sorted(inv, key=lambda k: inv[k]["at"])[:-50]:
+            del inv[k]
 
     # --- messages that couldn't be opened ----------------------------------------------------
     #

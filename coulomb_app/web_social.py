@@ -130,6 +130,7 @@ class Social(Part):
             "circles/add": (lambda: p().circle_add(form["id"], [form.get("identity") or form.get("pick") or ""],
                                                    form.get("admin") == "1", form.get("history") == "1"), "Added."),
             "circles/remove": (lambda: p().circle_remove(form["id"], form["identity"]), "Removed."),
+            "circles/join": (lambda: p().circle_join(form["id"]), "Joined."),
             "circles/admin": (lambda: p().circle_admin(form["id"], form["identity"], form.get("on") == "1"), None),
             "circles/rotation": (lambda: p().circle_rotation(form["id"], int(form.get("ms") or 0)), "Saved."),
             "circles/leave": (lambda: {"go": "/app/circles", "flash": p().circle_leave(form["id"]) or "Left."}, None),
@@ -401,7 +402,12 @@ class Social(Part):
     def _circles(self, acct: Account, sess: Session) -> str:
         rows = "".join(f"<li><a href='/app/circle/{_e(c['id'])}'>🔒 {_e(c['name'])}</a> "
                        f"<span class=muted>{c['members']}</span></li>" for c in acct.p.circles())
-        return ((f"<ul class=circles>{rows}</ul>" if rows else "")
+        invites = "".join(
+            f"<li>{esc(v['name'])} <span class=muted>from {esc(self.web.local_names().get(v['identity']) or v['by'])}"
+            f"</span> {button(sess, 'circles/join', 'Join', '/app/circles', id=v['id'])}</li>"
+            for v in acct.p.circle_invites())
+        return ((f"<ul class=circles>{invites}</ul>" if invites else "")
+                + (f"<ul class=circles>{rows}</ul>" if rows else "")
                 + f"<form method=post action=/app/circles/create class=row>{csrf(sess)}"
                 f"<input type=hidden name=back value='/app/circles'>"
                 f"<input name=name maxlength=100 required placeholder='New circle'><button>Create</button></form>")

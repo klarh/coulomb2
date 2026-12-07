@@ -1256,3 +1256,26 @@ def layout_obj(pid: str) -> str:
     from coulomb.ids import parse_object
 
     return layout.obj(parse_object(pid))
+
+
+def test_added_to_a_circle_by_someone_not_followed(server):
+    alice, bob = Browser(server), Browser(server)
+    alice.post("/app/signup", name="alice", password="correct horse")
+    bob.post("/app/signup", name="bob", password="battery staple")
+    b_id = follow_by_name(alice, "bob")  # (bob doesn't follow alice)
+    server.web.sync_all(wait=True)
+    _, page = alice.post("/app/circles/create", name="Family Trip", back="/app/circles")
+    cid = re.search(r"/app/circle/([0-9a-f]{32})", page).group(1)
+    alice.post("/app/circles/add", id=cid, pick=b_id, history="1", back=f"/app/circle/{cid}/members")
+    alice.post("/app/post", text="family only", circle=cid, back=f"/app/circle/{cid}")
+    server.web.sync_all(wait=True)
+    _, page = bob.get("/app/circles")
+    assert "Family Trip" in page and "Join" in page and "alice" in page
+    assert "Circles <b class=dot>1</b>" in bob.get("/app/")[1]
+    who = re.search(r"action=/app/circles/join.*?name=id value='([0-9a-f]{32})'", page, re.DOTALL).group(1)
+    bob.post("/app/circles/join", id=who, back="/app/circles")
+    server.web.sync_all(wait=True)
+    _, page = bob.get(f"/app/circle/{cid}")
+    assert "family only" in page
+    _, page = bob.get("/app/circles")
+    assert "action=/app/circles/join" not in page

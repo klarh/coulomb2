@@ -62,12 +62,12 @@ PROFILE_METHODS = {"whoami", "check_grant", "grant", "install_admin", "add_devic
                    "chats", "set_rooms_in_list", "mark_room_read", "receive", "unread", "unseen", "message_image",
                    "circles", "circle", "circle_create", "circle_add", "circle_remove", "circle_admin",
                    "circle_rotation", "circle_leave", "spaces", "circle_of",
-                   "chat_health", "fix_chat", "dismiss_unopened", "chat_away", "dismiss_away"}
+                   "circle_invites", "circle_join", "chat_health", "fix_chat", "dismiss_unopened", "chat_away", "dismiss_away"}
 READ_ONLY = {"overview", "security", "whoami", "timeline", "status", "destinations", "following", "locations",
              "view", "blob", "about", "devices", "preferences", "conversations", "conversation", "conversation_page",
              "find_message", "room_message", "drafts", "services", "delivery",
              "box_backup", "groups", "group", "rooms", "room", "listed_rooms", "chats", "unread", "unseen", "message_image",
-             "circles", "circle", "spaces", "circle_of", "chat_health", "chat_away"}
+             "circles", "circle", "spaces", "circle_of", "chat_health", "chat_away", "circle_invites"}
 
 
 class Locked(RuntimeError):

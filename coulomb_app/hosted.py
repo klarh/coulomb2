@@ -1021,7 +1021,7 @@ class Web:
             mine = f"/app/people/{urllib.parse.quote(acct.identity)}" if acct.identity else "/app/"
             me = (f"<a class=me href='{mine}' title='{_e(sess.name)}'>"
                   f"{_avatar(acct.about, acct.identity, 32)}<b>{_e(name)}</b></a>")
-            spaces, here = self._spaces(acct)
+            spaces, here, invited = self._spaces(acct)
             space = next((x for x in spaces if x["id"] == here), None)
             if space is not None:  # (a circle: its feed, its chat, its members; nothing of the account's)
                 q = space["id"]
@@ -1040,8 +1040,11 @@ class Web:
                 if self.admin.staff(acct):
                     n = len(self.host.mod.reports())
                     navs += [f"<a href=/app/admin>Moderation{f' <b class=dot>{n}</b>' if n else ''}</a>"]
-                if not spaces:  # (no circles yet: where to start one, and the account's settings)
-                    navs += ["<a href=/app/circles>Circles</a>"] if self._part("social") else []
+                if self._part("social"):  # (no circles yet: where to start one; or one to join)
+                    n = invited
+                    if n or not spaces:
+                        navs += [f"<a href=/app/circles>Circles{f' <b class=dot>{n}</b>' if n else ''}</a>"]
+                if not spaces:  # (and the account's settings)
                     navs += ["<a href=/app/devices>Devices</a>"]
                 top = f"<span class=space-title>{ICON['pub']} Public</span>" if spaces else me
             rail = ""
@@ -1075,10 +1078,11 @@ class Web:
     def _part(self, name: str):
         return next((p for p in self.parts if p.name == name), None)
 
-    def _spaces(self, acct: Account) -> tuple[list[dict], str | None]:
-        """(the account's circles shown as spaces, the one this page is in)."""
+    def _spaces(self, acct: Account) -> tuple[list[dict], str | None, int]:
+        """(the account's circles shown as spaces, the one this page is in, how
+        many circles there are to join)."""
         if self._part("social") is None:
-            return [], None
+            return [], None, 0
         path = current_path.get()
 
         def look():
@@ -1090,7 +1094,7 @@ class Web:
             else:
                 m = re.match(r"/app/(?:post|edit|quote)/([^/?#]+)", path)
                 here = acct.p.circle_of(urllib.parse.unquote(m.group(1))) if m else None
-            return spaces, here
+            return spaces, here, len(acct.p.circle_invites())
         if threading.current_thread().name.startswith(f"web-{acct.name}_"):
             return look()  # (already on the account's thread)
         return acct.run(look)

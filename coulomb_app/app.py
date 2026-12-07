@@ -1037,6 +1037,16 @@ class CoulombApp(toga.App):
         box = self.page_box
         box.clear()
         box.add(title("Circles"))
+        invites = await self.run("Loading", "circle_invites", self.pid)
+        for v in [] if invites is FAILED else invites:
+            async def join(w, cid=v["id"]):
+                if await self.run("Joining", "circle_join", self.pid, cid) is not FAILED:
+                    self.publish_soon(reset=True)
+                    await self._refresh_spaces()
+                    self.open_route(["circle", cid])
+
+            box.add(row(muted(f"{v['name']} · from {v['by']}", flex=1), button("Join", join, "quiet"),
+                        align_items="center"))
         for c in got:
             box.add(row(button(f"🔒 {c['name']}", lambda w, c=c: self.open_route(["circle", c["id"]]), "quiet"),
                         muted(str(c["members"])), align_items="center"))

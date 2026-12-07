@@ -930,6 +930,34 @@ class Profile:
     def circle_add(self, cid: str, identities: list[str], admin: bool = False, history: bool = True):
         iids = [parse_identity(i.strip()) for i in identities if i.strip()]
         self.repo.circles.add(_cid(cid), iids, admin, history)
+        self._invite(cid, iids)
+
+    def _invite(self, cid: str, iids):
+        """Tell those added, by their inbox: if they don't follow me they'd never see it."""
+        from coulomb.dm import CIRCLE_INVITE, DMError
+
+        name = self.repo.circles.roster(_cid(cid))["name"]
+        for iid in iids:
+            try:
+                self.repo.dm.send(iid, {"type": CIRCLE_INVITE, "circle": cid, "name": name,
+                                        "loc": self.repo.authority.locations[0]})
+            except (DMError, IndexError):
+                pass  # (added all the same: it shows once they follow me)
+
+    def circle_invites(self) -> list[dict]:
+        """[{"id", "name", "identity", "by"}]: circles I was added to and can't see yet."""
+        have = {c["id"] for c in self.circles(None)}
+        return [{"id": cid, "name": v["name"], "identity": identity_text(v["from"]),
+                 "by": self.app.name(v["from"]) or ""}
+                for cid, v in self.repo.dm.st.get("circle_invites", {}).items() if cid not in have]
+
+    def circle_join(self, cid: str):
+        """Accept: follow who added me (privately) and take the circle's welcome."""
+        v = self.repo.dm.st.get("circle_invites", {}).get(cid)
+        if v is None:
+            raise ValueError("no such invite")
+        self.app.follow(v["from"], v["loc"], public=False)
+        self.sync()
 
     def circle_remove(self, cid: str, identity: str):
         self.repo.circles.remove(_cid(cid), [parse_identity(identity)])
