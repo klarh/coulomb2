@@ -2334,6 +2334,30 @@ addresses must be https. Everything is best effort: failures are logged and neve
 Mention discovery runs in the publish round, so a slow linked page delays that account's next
 round by at most its timeout.
 
+### C.L.5 A static site with JS: search, endless lists, in-place browsing (implemented)
+
+Every page stays complete static HTML. With scripts on, `site.js` (`microblog/site_js.py`, one
+same-origin file; the page CSP allows `script-src 'self'; connect-src 'self'` and nothing inline)
+adds:
+- **Search.** `search.json` names the newest *search shard*. There is one shard per feed page
+  (`search/<page>.json`: each post's path, time, text and tags), and each names the next older
+  one. Shards are listed with their feed page's files, so a new or edited post rewrites its own
+  page's shard, plus `search.json` when it starts a page. That is O(change), and a shallow device
+  routes them like pages. The reader fetches shards newest first, a step ahead, and shows matches
+  as they arrive, up to 100. `#tag` terms match tags; other words are substrings. That's a scan,
+  not an inverted index: fine for one person's site, which has at most tens of thousands of posts
+  and a few MB of shards. A term-sharded index would read less but would rewrite many shards per
+  post.
+- **Endless lists.** Near the end of a list, the page behind `rel=next` is fetched and its cards
+  are appended. Links are made absolute, because pages sit at different depths.
+- **In-place browsing.** Site links are fetched on hover and, on click, swap in the header and
+  `<main>` with `pushState`. Back and forward work, and the page doesn't reload.
+
+Scripts don't run on pages that `coulomb-serve` serves. `/s/<name>/` shares the app's origin, and
+the sites address (`--sites-url`) is shared by every site on it, so both are served with
+`sandbox`, and readers get the plain pages there. A static host such as GitHub Pages, a bucket
+served directly, or the user's own domain runs the script.
+
 ---
 
 ## C.A — Aggregation: head relays, queries, caches, lists and labels (implemented)

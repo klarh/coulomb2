@@ -59,7 +59,8 @@ def test_post_reply_like_notifications_and_site(ab):
     pp = page(world, "alice", post_path(p))
     assert "hi alice!" in pp and "❤️ 1<" in pp and "1 reply<" in pp
     assert 'href="../style.css"' in pp  # relative links: works under any path prefix
-    assert "Content-Security-Policy" in pp and "<script" not in pp
+    assert "Content-Security-Policy" in pp and pp.count("<script") == 1  # (site.js alone: no inline script)
+    assert '<script defer src="../site.js"></script>' in pp
     assert "hello" in page(world, "alice", f"tag/{tag_slug('coulomb')}.html")
     assert object_text(p) in page(world, "alice", "feed.xml")
     # Bob's reply card links back to Bob's site (location from Alice's follow record)
@@ -198,3 +199,21 @@ def test_a_markdown_subset_built_from_escaped_text():
         html = render_text(evil)
         assert "<script" not in html and "<img" not in html and "javascript:" not in html.split('href="')[-1][:12]
         assert 'onclick=1"' not in html and html.count("<blockquote>") <= 3
+
+
+def test_search_shards_chain_and_change_one_at_a_time(ab):
+    import json
+
+    world, alice, _ = ab
+    posts = [alice.post(f"note {i} #t{i % 3}") for i in range(70)]
+    publish(world, alice, "alice")
+    shard, found = json.loads(page(world, "alice", "search.json"))["newest"], []
+    while shard:
+        got = json.loads(page(world, "alice", shard))
+        found += [p[0] for p in got["posts"]]
+        shard = got["older"]
+    assert found == [post_path(p) for p in reversed(posts)]  # (every post once, newest first)
+    alice.post("one more")
+    changed = alice.render()
+    shards = [p for p in changed if p.startswith("search/")]
+    assert 1 <= len(shards) <= 2  # (its page's; and the one before, when the post starts a page)

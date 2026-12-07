@@ -517,7 +517,8 @@ Every site has Atom and JSON feeds and microformats (h-card, h-entry), so feed r
 IndieWeb tools read it as posts. Under **Open web** in the app's settings (People in the web app),
 each of these is off until turned on: a WebSub hub to ping after publishing, a webmention receiver
 to name, webmentions to the pages a post links to, and Bridgy Fed (the site as a fediverse and
-Bluesky account).
+Bluesky account). On a static host with scripts allowed, `site.js` adds search, endless lists and
+in-place browsing; the pages work the same without it.
 
 ## A CDN in front of the sites
 

@@ -23,7 +23,9 @@ Published site (all links relative, so it works under any path prefix):
     post/<id>.html          a post with its thread context and replies
     tags.html, tag/<slug>.html, tag/<slug>/<name>.html
     feed.xml, feed.json     Atom and JSON Feed of recent posts
-    style.css, .nojekyll
+    search.json             where search starts: the newest search shard
+    search/<name>.json      one feed page's posts as search data, and the next older shard
+    style.css, site.js, .nojekyll   (site.js: progressive enhancement, see site_js.py)
 """
 
 from __future__ import annotations
@@ -52,6 +54,7 @@ from coulomb.store import Store
 from . import render
 from .render import HEART, TREE_DEPTH
 from .schema import FOLLOW, POST, PROFILE, REPOST, first_oid, link_targets, reaction_key
+from .site_js import SITE_JS
 from .text import esc, identicon, render_text
 
 PAGE_TARGET = 16  # power of two: pages are runs between keys with mark_level >= log2(target)
@@ -61,8 +64,8 @@ THREAD_DEPTH = 12
 
 CSS = render.CSS
 
-CSP = ("default-src 'none'; img-src 'self' data:; style-src 'self'; base-uri 'none'; "
-       "form-action 'none'")
+CSP = ("default-src 'none'; img-src 'self' data:; style-src 'self'; script-src 'self'; connect-src 'self'; "
+       "base-uri 'none'; form-action 'none'")
 
 
 def post_path(eid: bytes) -> str:
@@ -292,6 +295,7 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
             f'<meta http-equiv="Content-Security-Policy" content="{CSP}">'
             f'<meta name=coulomb-identity content="{identity_text(me)}">'
             f'<title>{esc(title)}</title><link rel=stylesheet href="{rel}style.css">'
+            f'<script defer src="{rel}site.js"></script>'
             f'<link rel=alternate type="application/atom+xml" href="{rel}feed.xml">'
             f'<link rel=alternate type="application/feed+json" href="{rel}feed.json">{extra}'
             f'<header class="site h-card"><div class=who>{avatar}<div><h1>'
@@ -385,8 +389,10 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
         newer, older = d["newer"], d["older"]
         items = [ctx.get("microblog.card@1", [eid, depth, False]) for eid in d["items"]]
         rel = _rel(depth)
-        newer_a = _a(rel + _list_path(spec, page_name(newer)), "← newer") if newer is not None else ""
-        older_a = _a(rel + _list_path(spec, page_name(older)), "older →") if older is not None else ""
+        newer_a = f'<a rel=prev href="{esc(rel + _list_path(spec, page_name(newer)))}">← newer</a>' \
+            if newer is not None else ""
+        older_a = f'<a rel=next href="{esc(rel + _list_path(spec, page_name(older)))}">older →</a>' \
+            if older is not None else ""
         nav = f"<nav class=pager><span>{newer_a}</span><span>{older_a}</span></nav>"
         return "".join(items) + nav
 
@@ -555,16 +561,39 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
 
     # --- the site manifest --------------------------------------------------------------
 
-    @eng.rule("microblog.static@1", revision=1)
+    @eng.rule("microblog.static@1", revision=2)
     def static(ctx: Ctx, name: str):
-        return {"style.css": CSS, ".nojekyll": ""}[name]
+        return {"style.css": CSS, "site.js": SITE_JS, ".nojekyll": ""}[name]
+
+    # --- search data (site.js reads it; the pages work without) ---------------------------
+
+    @eng.rule("microblog.search-list@1", revision=1)
+    def search_list(ctx: Ctx, _):
+        """The newest shard (one per feed page, each naming the next older one, so a
+        new post rewrites its page's shard, and this only when a page starts: a seek)."""
+        start = ctx.get("microblog.list-start@1", ["feed"])
+        return json.dumps({"newest": f"search/{page_name(start)}.json" if start is not None else None})
+
+    @eng.rule("microblog.search-shard@1")
+    def search_shard(ctx: Ctx, start: bytes):
+        """One feed page's posts, {"posts": [[path, ms, text, tags]] newest first, "older": shard}."""
+        b = ctx.get("microblog.bounds@1", [["feed"], start])
+        out = []
+        for _, eid in reversed(_list_range(ctx, ["feed"], me, b[0], b[1], only=POST) if b else []):
+            e = ctx.entity(eid)
+            if e and e.live and e.record:
+                out.append([post_path(eid), e.entry["m"], str(e.record.get("text", "")),
+                            [t for t in link_targets(e.record, "tag") if isinstance(t, str)]])
+        older = f"search/{page_name(b[2])}.json" if b and b[2] is not None else None
+        return json.dumps({"posts": out, "older": older}, ensure_ascii=False, separators=(",", ":"))
 
     @eng.rule("microblog.site@1", revision=1)
     def site(ctx: Ctx, _):
         """Root manifest: fixed files plus one sub-manifest per feed page and per tag."""
         files = {"index.html": ["microblog.list-head@1", ["feed"]], "tags.html": ["microblog.tags-page@1", None],
                  "feed.xml": ["microblog.atom@1", None], "feed.json": ["microblog.jsonfeed@1", None],
-                 "style.css": ["microblog.static@1", "style.css"],
+                 "search.json": ["microblog.search-list@1", None],
+                 "style.css": ["microblog.static@1", "style.css"], "site.js": ["microblog.static@1", "site.js"],
                  ".nojekyll": ["microblog.static@1", ".nojekyll"]}
         subs = [["microblog.feed-files@1", start] for _n, start in ctx.get("microblog.pages@1", ["feed"])]
         subs += [["microblog.tag-files@1", t] for t in ctx.get("microblog.tags@1")]
@@ -572,8 +601,9 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
 
     @eng.rule("microblog.feed-files@1")
     def feed_files(ctx: Ctx, start: bytes):
-        """One feed page and the post pages of the posts on it."""
-        files = {_list_path(["feed"], page_name(start)): ["microblog.page@1", [["feed"], start]]}
+        """One feed page, its search shard, and the post pages of the posts on it."""
+        files = {_list_path(["feed"], page_name(start)): ["microblog.page@1", [["feed"], start]],
+                 f"search/{page_name(start)}.json": ["microblog.search-shard@1", start]}
         b = ctx.get("microblog.bounds@1", [["feed"], start])
         if b is not None:
             for _, eid in _list_range(ctx, ["feed"], me, b[0], b[1], only=POST):
@@ -616,6 +646,8 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
         def head(spec):
             path = "index.html" if spec[0] == "feed" else f"tag/{tag_slug(spec[1])}.html"
             add_file(path, "microblog.list-head@1", spec)
+            if spec[0] == "feed":
+                add_file("search.json", "microblog.search-list@1", None)  # (memoized: unchanged unless a page starts)
 
         def exists(spec, start) -> bool:
             """Whether the page starting at `start` exists now; if not, its
@@ -623,6 +655,8 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
             first boundary)."""
             if eng.get("microblog.bounds@1", [spec, start]) is None:
                 dels.add(_list_path(spec, page_name(start)))
+                if spec[0] == "feed":
+                    dels.add(f"search/{page_name(start)}.json")
                 return False
             return True
 

@@ -199,7 +199,9 @@ a:hover{text-decoration:underline}header.site{padding-top:1.5rem;padding-bottom:
 .who{display:flex;gap:.75rem;align-items:center}.who h1{font-size:1.3rem;margin:0}.bio{color:var(--muted);margin:.4rem 0}
 .who .bio{margin:0;font-size:.9rem}
 nav.site{display:flex;gap:1rem;font-size:.9rem;margin-top:.5rem;flex-wrap:wrap;align-items:center}
-nav.site .end{margin-left:auto}.avatar{border-radius:50%;flex:none;object-fit:cover}
+nav.site .end{margin-left:auto}nav.site input[type=search]{margin-left:auto;font:inherit;padding:.2rem .5rem;
+border:1px solid var(--line);border-radius:1rem;background:transparent;color:inherit;width:10rem}
+mark{background:color-mix(in srgb,var(--accent) 25%,transparent);color:inherit}.avatar{border-radius:50%;flex:none;object-fit:cover}
 article.card{display:flex;gap:.7rem;padding:.9rem 0;border-bottom:1px solid var(--line)}
 article.card .body{min-width:0;flex:1}.meta{color:var(--muted);font-size:.85rem}.meta b{color:var(--fg)}
 .text p{margin:.3rem 0;overflow-wrap:anywhere}
