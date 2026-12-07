@@ -148,8 +148,14 @@ class Host(Service):
 
     def __init__(self, key: SigningKey, kv: KV | None = None, clock: Callable[[], int] = now_ms, net=None,
                  base_url: str = "http://localhost:8080/", fetcher=None, quota: int = QUOTA,
-                 open_signup: bool = False, sites_url: str | None = None, bucket=None):
+                 open_signup: bool = False, sites_url: str | None = None, bucket=None, cdn=None):
         super().__init__(key, kv, clock, net)
+        # A purging CDN in front (`coulomb.cdn.Purges`): what's served stays at the edge until
+        # it changes, and the host purges what each write batch and each moderation decision
+        # changed. None: today's short lifetimes.
+        self.cdn = cdn
+        if bucket is not None and cdn is not None:
+            bucket.edge = True
         # Object storage for the sites (an S3Target: S3, R2, B2, MinIO...), served from its own
         # address (sites_url: the bucket's, or a CDN's in front of it). Heads and identity files
         # stay in the store too (compare-and-swap, the authority); everything else is only in the
@@ -174,6 +180,25 @@ class Host(Service):
 
     def site_url(self, name: str) -> str:
         return f"{self.sites_url}{name}/"
+
+    def _purge(self, name: str, paths) -> None:
+        """Tell the CDN these paths of a site changed. Not heads (kept at the edge a few
+        seconds only) nor new content-addressed files (never cached before)."""
+        if self.cdn is None:
+            return
+        base, urls = self.site_url(name), []
+        for path in paths:
+            if layout.is_mutable(path):
+                continue
+            urls.append(base + path)
+            if path == "index.html" or path.endswith("/index.html"):
+                urls.append(base + path[:-len("index.html")])
+        if urls:
+            self.cdn.urls(urls)
+
+    def _purge_site(self, name: str) -> None:
+        if self.cdn is not None:
+            self.cdn.prefix(self.site_url(name))
 
     @property
     def separate(self) -> bool:
@@ -219,6 +244,7 @@ class Host(Service):
         self.kv.delete(self.NS, "iid/" + s["iid"].hex())
         self.kv.delete(self.NS, "site/" + name)
         self._auth.pop(name, None)
+        self._purge_site(name)
         return True
 
     # -- device side --
@@ -419,6 +445,7 @@ class Host(Service):
             self._write(name, site, o[1], o[2] if o[0] == "put" else None)
             self._screen(name, site, o[1], o[2] if o[0] == "put" else None)
         self._done(name, site)
+        self._purge(name, [o[1] for o in ops if o[0] == "delete" or not o[1].startswith(layout.ROOT)])
         if any(layout.is_mutable(o[1]) for o in ops):
             self._changed(name)
         return len(ops)
@@ -436,6 +463,8 @@ class Host(Service):
         if ok:
             self._screen(name, site, path, data)
             self._done(name, site)
+            if not path.startswith(layout.ROOT):
+                self._purge(name, [path])
             self._changed(name)
         return ok
 
@@ -538,6 +567,7 @@ class Host(Service):
                     if data is not None and any(True for _ in _carried(site["iid"], path, data, marks)):
                         self.kv.put("modsite/" + name, path, did.encode())
                         self.mod.keep(did, f"{name}/{path}", data)
+                        self._purge_root(name, path)  # (or the edge keeps serving it)
             else:
                 for k, v in self.kv.scan("modmark/" + name):
                     if v.decode() == did:
@@ -554,12 +584,22 @@ class Host(Service):
                     data = self._file(name, path)
                     if data is not None:
                         self.mod.keep(did, f"{name}/{path}", data)
+                    self._purge_root(name, path)
             if not on:
                 for name in names:
                     got = self.kv.getc(self.NS, "site/" + name)
                     if got:
                         self._release(name, got, did)
+        elif kind == "identity" and on:  # (suspended or blocked: none of its site is served)
+            got = self._site_of(d["subject"])
+            if got is not None:
+                self._purge_site(got[0])
         self._changed_all(d)
+
+    def _purge_root(self, name: str, path: str) -> None:
+        """A withheld file, content-addressed ones included (they were cached)."""
+        if self.cdn is not None:
+            self.cdn.urls([self.site_url(name) + path])
 
     def _release(self, name: str, site: dict, did: str):
         """Paths a lifted decision withheld: served again, unless something else still holds them."""
@@ -617,7 +657,8 @@ class Host(Service):
         data = self._file(name, path) if valid_path(path) else None
         if data is None:
             return 404, {"Cache-Control": "no-cache", **SITE_HEADERS}, b""
-        return 200, {"Content-Type": layout.content_type(path), "Cache-Control": layout.cache_control(path),
+        return 200, {"Content-Type": layout.content_type(path),
+                     "Cache-Control": layout.cache_control(path, self.cdn is not None),
                      **SITE_HEADERS}, data
 
 

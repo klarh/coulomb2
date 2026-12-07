@@ -2266,22 +2266,27 @@ service's own key. On top of that:
 4. The content host. **Done.**
 5. Public rooms (C.O). **Done**, as pointers on the sequencer.
 6. The query layer: designed in C.A, with its own order of work (C.A.8).
-7. A purging CDN in front of the content host (not started). Nearly everything a site serves can
-   stay at the edge until it changes, and each publish already knows exactly which paths changed.
-   - Separate edge and browser lifetimes: `CDN-Cache-Control` (or `s-maxage`) keeps objects,
-     pages, the feed and heads at the edge indefinitely; `Cache-Control` has browsers revalidate
-     against the edge. Content-addressed files stay `immutable` everywhere, as now.
-   - After each write batch, the host purges the changed paths through a pluggable purger
-     (Cloudflare first: URL, prefix and tag purges on every plan, and R2 as the origin without
-     egress fees; Bunny as the cheaper-bandwidth option, by `CDN-Tag`). Each response carries a
-     site tag (`site:<name>`), so one call clears a whole site.
-   - Moderation must purge too: withholding (an object's files, a hash's copies, a room) and
-     suspension clear the CDN's copies, or the edge keeps serving what the host answers 451 for.
-   - Heads drop the `?_=` cache-busting suffix for hosts that purge. A site busier than the
-     purge rate limits allow caches its heads for a few seconds instead (the head relays, C.A.3,
-     already say what's new sooner).
-   - Static hosts without purging (GitHub Pages) keep today's short lifetimes; the signed-in web
-     app (`/app/`) stays uncached.
+7. A purging CDN in front of the content host. **Done** (`coulomb/cdn.py`, `--cdn` or
+   `COULOMB_CDN`, the API token in `COULOMB_CDN_TOKEN`). Nearly everything a site serves can stay
+   at the edge until it changes, and each publish already knows exactly which paths changed.
+   - **Lifetimes.** With a purger, `Cache-Control` adds `s-maxage` (shared caches only), so the
+     edge keeps pages, the feed and objects for a year while browsers keep today's short
+     lifetimes. Content-addressed files stay `immutable` everywhere. The bucket's objects get the
+     same header, so R2 or S3 behind the CDN works alike. Without a purger nothing changes.
+   - **Purges.** After each write batch the host purges the changed paths that aren't heads or
+     new content-addressed files (a page's folder URL with its `index.html`). Moderation purges
+     what it withholds (content-addressed files too), and a suspension, a block or dropping a
+     site purges the whole site by prefix. Cloudflare (URL purges 30 a call, prefix purges) and
+     Bunny (URL and wildcard purges) are supported.
+   - **Off the request path.** A thread sends the purges; repeats coalesce, more than 10,000
+     waiting become one prefix purge per site, and a failed purge is logged and dropped (the
+     write stands; the edge serves the old copy until it expires or the path is purged again).
+     A function instance purges before it answers.
+   - **Heads** aren't purged: they're kept at the edge for 5 s (`EDGE_HEAD_S`), and readers'
+     cache-busting suffix (`?_=`) is now rounded to 5-second windows. Readers polling one site
+     share a cached copy, from a CDN or a static host such as GitHub Pages, at most 5 s behind;
+     the head relays (C.A.3) still say what's new sooner.
+   - The signed-in web app (`/app/`) stays uncached.
 
 ---
 

@@ -55,17 +55,23 @@ def is_mutable(path: str) -> bool:
     return path.endswith((MUTABLE_SUFFIX, "identity.cbor", "/catalog.cbor"))
 
 
-def cache_control(path: str) -> str:
+EDGE_HEAD_S = 5  # (a purging CDN: heads at the edge; readers' fetches share windows this long)
+
+
+def cache_control(path: str, edge: bool = False) -> str:
     """Caching policy per path class (design §10): mutable pointers must be
     revalidated; content-addressed artifacts are immutable; objects are
-    immutable in content but removable on erasure, so cache them briefly."""
+    immutable in content but removable on erasure, so cache them briefly.
+    `edge`: a CDN in front purges what changes (`coulomb.cdn`), so shared
+    caches keep everything until then (`s-maxage`; browsers as before), and
+    heads for a few seconds."""
     if is_mutable(path):
-        return "no-cache"
+        return f"public, max-age=0, s-maxage={EDGE_HEAD_S}" if edge else "no-cache"
     if path.startswith(ROOT + "o/") or "/o/" in path:
-        return "public, max-age=300"
+        return "public, max-age=300" + (", s-maxage=31536000" if edge else "")
     if path.startswith(ROOT):
         return "public, max-age=31536000, immutable"
-    return "public, max-age=60"
+    return "public, max-age=60" + (", s-maxage=31536000" if edge else "")
 
 
 def content_type(path: str) -> str:

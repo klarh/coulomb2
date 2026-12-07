@@ -511,6 +511,14 @@ routes name the affected pages. Posting to a 600–1500-post site, a phone holds
 and writes 7 site files, byte-identical to a full render
 (`tests/test_multidevice.py`, `tests/test_scaling.py`).
 
+## A CDN in front of the sites
+
+    COULOMB_CDN_TOKEN=… coulomb-serve --cdn cloudflare:ZONE_ID …    # or --cdn bunny
+
+The CDN then keeps the sites until they change, and the server purges exactly what each
+publish and each moderation decision changed. Point the CDN at the sites' address
+(`--sites-url`, or the bucket with `--sites-s3`).
+
 ## Installing and packaging
 
     uv tool install .            # coulomb, coulomb-serve, mb  (add [fast] for PyNaCl)

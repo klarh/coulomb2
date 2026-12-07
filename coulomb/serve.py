@@ -490,7 +490,7 @@ class ConfigError(ValueError):
 CONFIG = {
     "": {"public_url": ("public_url", str), "listen": ("listen", str), "store": ("store", str),
          "key": ("key", str), "open": ("open", bool), "tenants": ("tenant", list)},
-    "host": {"open_signup": ("open_signup", bool), "quota_mb": ("quota_mb", int)},
+    "host": {"open_signup": ("open_signup", bool), "quota_mb": ("quota_mb", int), "cdn": ("cdn", str)},
     "web": {"enabled": ("web", bool), "dir": ("web_dir", str), "remember_days": ("web_remember_days", int),
             "apps": ("web_apps", list)},
     "tls": {"cert": ("tls_cert", str), "key": ("tls_key", str)},
@@ -664,6 +664,9 @@ def parse_args(argv=None):
                    "https://ENDPOINT/BUCKET[/PREFIX], keys in COULOMB_S3_KEY and COULOMB_S3_SECRET), read by "
                    "everyone from --sites-url (the bucket's public address, or a CDN's in front of it)")
     p.add_argument("--sites-s3-region", default="auto", help="the bucket's region (default: auto, as R2 wants)")
+    p.add_argument("--cdn", metavar="SPEC", help="a CDN in front of the sites that this server purges as they "
+                   "change, so it keeps them until then: cloudflare:ZONE_ID or bunny (its API token in "
+                   "COULOMB_CDN_TOKEN)")
     g = p.add_argument_group("platform push (the push role wakes phones through Apple's and Google's services; "
                              "browsers through Web Push, always on)")
     g.add_argument("--apns-key", metavar="FILE", help="an APNs auth key (.p8), with --apns-key-id, --apns-team "
@@ -726,6 +729,17 @@ def parse_args(argv=None):
     return a
 
 
+def _cdn(spec: str | None, background: bool = True):
+    if not spec:
+        return None
+    from .cdn import Purges, from_spec
+
+    try:
+        return Purges(from_spec(spec), background)
+    except ValueError as e:
+        raise SystemExit(f"coulomb-serve: --cdn: {e}") from None
+
+
 def public_url(a) -> str:
     if a.public_url:
         u = a.public_url
@@ -781,7 +795,7 @@ def build(a) -> dict[str, Service]:
                                  a.apns_topic, a.fcm_account and Path(a.fcm_account).read_text())
     out = make_roles(server_key(a), kv, fetcher, roles, tenants, a.open, public_url=a.public_url, agg=agg,
                      quota=a.quota_mb * 1024 * 1024, open_signup=a.open_signup, sites_url=a.sites_url or None,
-                     bucket=bucket, platforms=platforms, owners=_owners(a.owner))
+                     bucket=bucket, platforms=platforms, owners=_owners(a.owner), cdn=_cdn(a.cdn))
     fetcher.roles = out
     if agg is not None and a.trust_local and "/host" in out:
         host = out["/host"]

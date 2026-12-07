@@ -43,6 +43,7 @@ from .kv import open_kv
 from .loopback import LoopFetcher
 from .serve import (
     ROLES,
+    _cdn,
     make_roles,
     peer_headers,
     platform_senders,
@@ -82,6 +83,7 @@ def roles_from_env(env=os.environ) -> tuple[dict, dict]:
                        quota=int(env.get("COULOMB_QUOTA_MB", "1024")) * 1024 * 1024,
                        open_signup=env.get("COULOMB_OPEN_SIGNUP") == "1",
                        sites_url=env.get("COULOMB_SITES_URL") or None, bucket=bucket,
+                       cdn=_cdn(env.get("COULOMB_CDN"), background=False),  # (a function's threads stop with it)
                        platforms=platform_senders(env.get("COULOMB_APNS_KEY"), env.get("COULOMB_APNS_KEY_ID"),
                                                   env.get("COULOMB_APNS_TEAM"), env.get("COULOMB_APNS_TOPIC"),
                                                   env.get("COULOMB_FCM_ACCOUNT")))

@@ -129,8 +129,13 @@ class HttpFetcher:
                 return Path(url[7:]).read_bytes()
             except FileNotFoundError:
                 return None
-        if mutable:  # defeat caches that ignore Cache-Control on mutable heads
-            url += ("&" if "?" in url else "?") + f"_={int(time.time() * 1000)}"
+        if mutable:  # defeat caches that ignore Cache-Control on mutable heads. In windows of a
+            # few seconds, so readers of one site share a cached copy (a CDN's, or a static
+            # host's) instead of each asking the origin: at most that much behind
+            from .layout import EDGE_HEAD_S
+
+            window = EDGE_HEAD_S * 1000
+            url += ("&" if "?" in url else "?") + f"_={int(time.time() * 1000) // window * window}"
         status, data = http_request("GET", url, {"User-Agent": self.user_agent}, timeout=self.timeout,
                                     allow=self.allow)
         if status in (404, 410):
@@ -442,6 +447,7 @@ class S3Target:
         self.name = name or f"s3:{self.endpoint}/{bucket}/{prefix}"
         self.clock = clock or (lambda: datetime.datetime.now(datetime.timezone.utc))
         self.writes: list[str] = []
+        self.edge = False  # (a purging CDN reads it: see layout.cache_control)
         self.deletes: list[str] = []
 
     def _request(self, method: str, path: str, data: bytes = b"", extra: dict | None = None,
@@ -454,7 +460,7 @@ class S3Target:
                                 self.ak, self.sk, amz_date)
         headers.pop("host")
         if method == "PUT":
-            headers["cache-control"] = layout.cache_control(path)  # unsigned: proxies may rewrite
+            headers["cache-control"] = layout.cache_control(path, self.edge)  # unsigned: proxies may rewrite
         headers.update(conditional or {})
         status, out = http_request(method, url, headers, data if method == "PUT" else None, self.timeout)
         if status < 300 or (method == "DELETE" and status == 404):
@@ -484,8 +490,10 @@ class S3Target:
 
     def under(self, sub: str) -> S3Target:
         """The same bucket, below `sub` (e.g. one site's folder)."""
-        return S3Target(self.endpoint, self.bucket, self.ak, self.sk, self.region, self.prefix + sub,
-                        timeout=self.timeout, clock=self.clock)
+        t = S3Target(self.endpoint, self.bucket, self.ak, self.sk, self.region, self.prefix + sub,
+                     timeout=self.timeout, clock=self.clock)
+        t.edge = self.edge
+        return t
 
     def delete(self, path: str) -> None:
         self._request("DELETE", path)
