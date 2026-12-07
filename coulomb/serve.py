@@ -83,6 +83,7 @@ the web front end's address.
 from __future__ import annotations
 
 import os
+import tempfile
 from pathlib import Path
 
 from .crypto import SigningKey
@@ -450,6 +451,37 @@ def load_key(path: str) -> SigningKey:
     return SigningKey(kp.read_bytes())
 
 
+# --- where the server's files go (the only place defaults for them are chosen) ----------
+
+
+def default_path(store: str, name: str) -> str | None:
+    """Where `name` goes when no path was given: where it already is in the current
+    folder (servers set up before keep their identity), else beside a SQLite store;
+    None for an in-memory store (nothing to keep, nothing written)."""
+    if Path(name).exists():
+        return name
+    if store.startswith("memory"):
+        return None
+    if store.startswith("sqlite:///"):
+        return str(Path(store[len("sqlite:///"):]).parent / name)
+    return name
+
+
+def web_dir(a) -> str:
+    """Where --web keeps its accounts."""
+    if a.web_dir:
+        return a.web_dir
+    if a.dev:
+        return str(Path(a.dev) / "web")
+    path = default_path(a.store, "web-accounts")
+    return os.path.abspath(path) if path else tempfile.mkdtemp(prefix="coulomb-web-")
+
+
+def server_key(a) -> SigningKey:
+    path = a.key or default_path(a.store, "service.key")
+    return load_key(path) if path else SigningKey.generate()
+
+
 class ConfigError(ValueError):
     pass
 
@@ -601,7 +633,8 @@ def parse_args(argv=None):
                    help="print an invite for a site called NAME (repeatable; with the host role)")
     p.add_argument("--roles", default="all", help="comma-separated: " + ", ".join(ROLES) + ", or all; and "
                    "the aggregation roles " + ", ".join(AGG_ROLES) + " (only when named, e.g. all,heads)")
-    p.add_argument("--key", default="service.key", help="the server's signing key (created if missing)")
+    p.add_argument("--key", help="the server's signing key, created if missing (default: service.key beside "
+                                 "a sqlite store; none is kept with memory:)")
     p.add_argument("--store", default="memory:", help='"memory:", "sqlite:///path" or "postgres://…"')
     p.add_argument("--open", action="store_true", help="any identity listing this server may enroll")
     p.add_argument("--open-signup", action="store_true", help="the content host takes anyone, no invite needed")
@@ -610,7 +643,7 @@ def parse_args(argv=None):
     p.add_argument("--web", action="store_true", help="a browser front end at /app/: sign up, post, read, follow "
                                                       "and message with no app (for testing; --dev includes it)")
     p.add_argument("--web-dir", metavar="DIR", help="where --web keeps its accounts (default: DIR/web with --dev, "
-                                                     "else ./web-accounts)")
+                                                     "else web-accounts beside a sqlite store, or a temporary folder with memory:)")
     p.add_argument("--web-remember-days", type=int, default=30, metavar="N",
                    help="--web keeps browsers signed in for N days, across restarts (0: until a restart)")
     p.add_argument("--web-apps", default="social,chat", metavar="A,B",
@@ -746,7 +779,7 @@ def build(a) -> dict[str, Service]:
     bucket = sites_bucket(a.sites_s3, a.sites_s3_region) if a.sites_s3 else None
     platforms = platform_senders(a.apns_key and Path(a.apns_key).read_text(), a.apns_key_id, a.apns_team,
                                  a.apns_topic, a.fcm_account and Path(a.fcm_account).read_text())
-    out = make_roles(load_key(a.key), kv, fetcher, roles, tenants, a.open, public_url=a.public_url, agg=agg,
+    out = make_roles(server_key(a), kv, fetcher, roles, tenants, a.open, public_url=a.public_url, agg=agg,
                      quota=a.quota_mb * 1024 * 1024, open_signup=a.open_signup, sites_url=a.sites_url or None,
                      bucket=bucket, platforms=platforms, owners=_owners(a.owner))
     fetcher.roles = out
@@ -799,7 +832,7 @@ def admin(argv) -> int:
         p.add_argument("--reason", default="")
         p.add_argument("--preserve", action="store_true", help="act: keep sealed copies of what's withheld")
     p.add_argument("--dev", metavar="DIR")
-    p.add_argument("--key", default="service.key")
+    p.add_argument("--key")
     p.add_argument("--store", default="memory:")
     p.add_argument("--roles", default="all")
     p.add_argument("--config", metavar="FILE")
@@ -812,7 +845,7 @@ def admin(argv) -> int:
         return 2
     kv = open_kv(a.store, now_ms)
     public = (kv.get("server", "public_url") or b"http://localhost:8080/").decode()
-    roles = make_roles(load_key(a.key), kv, None, [r for r in (ROLES if a.roles == "all" else a.roles.split(",")) if r not in AGG_ROLES],
+    roles = make_roles(server_key(a), kv, None, [r for r in (ROLES if a.roles == "all" else a.roles.split(",")) if r not in AGG_ROLES],
                        public_url=public, sites_url=(kv.get("server", "sites_url") or b"").decode() or None)
     host = roles.get("/host")
     if not isinstance(host, Host):
@@ -903,11 +936,11 @@ def main(argv=None):  # pragma: no cover -- a server entry point
                   flush=True)
     web = None
     if a.web:
-        from coulomb_app.hosted import Web, default_dir
+        from coulomb_app.hosted import Web
 
         apps = a.web_apps if isinstance(a.web_apps, list) else [x.strip() for x in a.web_apps.split(",") if x.strip()]
         try:
-            web = Web(roles, a.public_url, a.web_dir or default_dir(a.dev), a.web_remember_days, apps=apps)
+            web = Web(roles, a.public_url, web_dir(a), a.web_remember_days, apps=apps)
         except ValueError as e:
             raise SystemExit(f"coulomb-serve: --web-apps: {e}") from None
         print(f"\nin a browser (no app needed): {a.public_url}app/", flush=True)

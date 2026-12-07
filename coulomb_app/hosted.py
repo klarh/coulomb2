@@ -45,7 +45,6 @@ import contextvars
 import functools
 import hashlib
 import json
-import os
 import re
 import secrets
 import shutil
@@ -1122,10 +1121,6 @@ def _initials(name: str) -> str:
     if not words[0][0].isalnum():
         return words[0][0]
     return "".join(w[0] for w in words[:2] if w[0].isalnum()).upper()
-
-
-def default_dir(dev: str | None) -> str:
-    return str(Path(dev) / "web") if dev else os.path.abspath("web-accounts")
 
 
 @functools.cache

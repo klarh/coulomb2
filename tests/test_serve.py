@@ -256,3 +256,27 @@ def test_built_servers_read_their_own_sites_in_process(tmp_path):
     assert agg.fetcher.get("https://box.example" + WELL_KNOWN) is not None  # (no network here)
     with pytest.raises(FetchError, match="not allowed"):
         agg.fetcher.get("http://127.0.0.1:1/coulomb/identity.cbor")
+
+
+def test_what_a_server_writes_and_where(tmp_path, monkeypatch):
+    from coulomb.serve import build, parse_args, web_dir
+
+    cwd = tmp_path / "cwd"
+    cwd.mkdir()
+    monkeypatch.chdir(cwd)
+
+    build(parse_args([]))  # in memory: nothing is written
+    build(parse_args(["--dev", str(tmp_path / "dev")]))
+    assert list(cwd.iterdir()) == []
+    assert (tmp_path / "dev" / "service.key").exists()
+
+    db = tmp_path / "data" / "state.db"
+    a = parse_args(["--store", f"sqlite:///{db}"])
+    build(a)  # the key and accounts go beside the store
+    assert (db.parent / "service.key").exists() and web_dir(a) == str(db.parent / "web-accounts")
+    assert list(cwd.iterdir()) == []
+
+    (cwd / "service.key").write_bytes(bytes(range(32)))  # a server set up before keeps its key
+    (db.parent / "service.key").unlink()
+    build(a)
+    assert not (db.parent / "service.key").exists()
