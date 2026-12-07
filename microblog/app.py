@@ -19,6 +19,7 @@ everything of theirs that targets you (replies, mentions, likes, ...).
 
 from __future__ import annotations
 
+import hashlib
 import re
 from dataclasses import dataclass
 
@@ -38,16 +39,17 @@ from coulomb.repo import Repo
 from coulomb.sync import ALL, Selection, subscriptions
 from coulomb.sync import follow as core_follow
 from coulomb.sync import unfollow as core_unfollow
-from coulomb.transport import Fetcher, HttpFetcher
+from coulomb.transport import Fetcher, FetchError, HttpFetcher
 
-from . import media, schema
+from . import media, schema, syndication
 from .schema import FOLLOW, LIKE, POST, PROFILE, REACT, REPOST, first_oid, link_targets
 
+PAGE_CONFIG = {"microblog.webmention", "microblog.bridgy"}  # (in every page: a change re-renders all, as a profile change does)
 SETTINGS, MUTE, BOOKMARK = "microblog.settings@1", "microblog.mute@1", "microblog.bookmark@1"
 DRAFT = "microblog.draft@1"  # {"text", "reply_to"?, "quote"?} in the box
 LABELER = "microblog.labeler@1"  # {"who", "locations", "actions": {value: action}} in the box (C.A.5)
 from .render import HEART, TREE_DEPTH
-from .views import make_engine, post_path
+from .views import ATOM_ENTRIES, make_engine, post_path
 
 DAY_MS = 86_400_000
 MORE_TTL_S = 300  # replies from people not followed (an aggregator's): kept this long
@@ -83,6 +85,7 @@ class App:
         self.circle_posts = CirclePosts(self)
         locs = repo.authority.locations
         self.store.set_config("microblog.base_url", locs[0] if locs else None)
+        self._syndication_config(self.settings()["syndication"])
 
     # --- profile and posting --------------------------------------------------------------
 
@@ -248,7 +251,90 @@ class App:
         """Identity-wide settings, in the box (every device sees them)."""
         items = self._box(SETTINGS)
         got = items[-1][1] if items else {}
-        return {"public_follows": bool(got.get("public_follows")), "labeling": bool(got.get("labeling"))}
+        try:
+            synd = syndication.clean(got.get("syndication"))
+        except ValueError:  # (a device that set it in a newer way: off here)
+            synd = {}
+        return {"public_follows": bool(got.get("public_follows")), "labeling": bool(got.get("labeling")),
+                "syndication": synd}
+
+    # --- open-web syndication (optional, see `syndication`) ----------------------------------
+
+    def set_syndication(self, websub: str | None = None, webmention: str | None = None,
+                        bridgy: bool = False, mentions: bool = False):
+        """Turn the open-web pieces on or off (all off by default): a WebSub hub
+        to ping, a webmention receiver to name, sending new posts to Bridgy Fed,
+        and webmentions to the pages posts link to (`mentions`)."""
+        new = syndication.clean({"websub": websub, "webmention": webmention, "bridgy": bridgy, "mentions": mentions})
+        was = self.settings()["syndication"]
+        if (new.get("bridgy") or new.get("mentions")) and not (was.get("bridgy") or was.get("mentions")):
+            self.store.set_meta("syndication.sent_upto", self._newest_post_ms())  # (from now on, not the past)
+        self._set_setting(syndication=new)
+        self._syndication_config(new)
+
+    def _syndication_config(self, s: dict):
+        self.store.set_config("microblog.websub_hub", s.get("websub"))
+        self.store.set_config("microblog.webmention", s.get("webmention"))
+        self.store.set_config("microblog.bridgy", s.get("bridgy") or None)  # (None: as if never set)
+
+    def _newest_post_ms(self) -> int:
+        rows = self.store.range("time", *prefix_range(time_prefix(POST)), owner=self.me, reverse=True, limit=1)
+        e = self.store.entity(entity_of_key(rows[0][0])) if rows else None
+        return e.entry["m"] if e else 0
+
+    def syndicate(self, log=None) -> dict:
+        """After a publish: ping the hub if the feed changed, and send webmentions
+        for public posts newer than the last ones sent. Best effort: what fails is
+        logged ({"pinged", "sent", "failed"}). O(new posts)."""
+        import sys
+
+        log = log or (lambda m: print(f"syndication: {m}", file=sys.stderr))
+        s = self.settings()["syndication"]
+        base = self.store.config("microblog.base_url")
+        out = {"pinged": False, "sent": 0, "failed": 0}
+        if not base or not s:
+            return out
+        allow = getattr(self.fetcher, "allow", None)
+        if s.get("websub"):
+            self.engine.refresh()
+            digest = hashlib.sha256(self.engine.get("microblog.atom@1", None).encode()).hexdigest()
+            if self.store.get_meta("syndication.feed") != digest:
+                try:
+                    syndication.ping_hub(s["websub"], [base + "feed.xml", base + "feed.json"], allow)
+                    self.store.set_meta("syndication.feed", digest)
+                    out["pinged"] = True
+                except FetchError as e:
+                    log(f"hub: {e}")
+        if not (s.get("bridgy") or s.get("mentions")):
+            return out
+        upto = self.store.get_meta("syndication.sent_upto", 0)
+        new = []
+        for k, _ in self.store.range("time", *prefix_range(time_prefix(POST)), owner=self.me, reverse=True,
+                                     limit=ATOM_ENTRIES):
+            e = self.store.entity(entity_of_key(k))
+            if e is None or e.entry["m"] <= upto:
+                break
+            if e.live and e.record:
+                new.append(e)
+        for e in reversed(new):
+            source = base + post_path(e.id)
+            sends = []
+            if s.get("bridgy"):
+                sends.append((syndication.BRIDGY_FED, syndication.BRIDGY_WEBMENTION))
+            if s.get("mentions"):
+                for target in syndication.links_in(str(e.record.get("text", ""))):
+                    endpoint = syndication.discover(target, self.fetcher)
+                    if endpoint:
+                        sends.append((target, endpoint))
+            for target, endpoint in sends:
+                try:
+                    syndication.send(source, target, endpoint, allow)
+                    out["sent"] += 1
+                except FetchError as ex:
+                    out["failed"] += 1
+                    log(f"webmention to {target}: {ex}")
+            self.store.set_meta("syndication.sent_upto", e.entry["m"])
+        return out
 
     def set_labeling(self, on: bool):
         """Offer a Label action on others' posts and accounts (I'm a labeler)."""
@@ -1092,9 +1178,11 @@ class App:
     def _render_routed(self) -> dict[str, bytes | None]:
         st, eng = self.store, self.engine
         last = st.consumer_rev(eng.ns) or 0
-        changed = sorted({(m, k) for _r, kind, m, k in st.changes_since(last) if kind == "key"})
+        log = st.changes_since(last)
+        changed = sorted({(m, k) for _r, kind, m, k in log if kind == "key"})
         eng.refresh()
         mans, files, dels, full = eng.routes(changed)
+        full = full or any(kind == "config" and m in PAGE_CONFIG for _r, kind, m, _k in log)  # (in every page)
         if full:  # a change every page shows (profile): the whole site, once
             return eng.sync_outputs("microblog.site@1")
         return eng.sync_routed(mans, files, dels)
@@ -1106,6 +1194,7 @@ class App:
         out = self.repo.publish(target)
         for p in self.projections:
             p.after_publish()
+        self.syndicate()
         return out
 
     def local_view(self, n: int = 100) -> dict[str, bytes]:

@@ -525,6 +525,9 @@ class Web:
             "labeler": (lambda: p().set_labeler(form["identity"], self._followable(form["location"])), "Added."),
             "unlabeler": (lambda: p().set_labeler(form["identity"], on=False), "Removed."),
             "labeling": (lambda: p().set_labeling(form.get("on") == "1"), "Saved."),
+            "syndication": (lambda: p().set_syndication(form.get("websub", ""), form.get("webmention", ""),
+                                                        form.get("bridgy") == "1", form.get("mentions") == "1"),
+                            "Saved."),
         }
         whose = {route: None for route in own}
         actions = dict(own)
@@ -873,9 +876,21 @@ class Web:
                 f"<label>Their identity <input name=identity required></label>"
                 f"<label>Their site address <input name=location required placeholder=https://…></label>"
                 f"<button>Follow</button></form>"
-                + self._labelers(acct, sess)
+                + self._labelers(acct, sess) + self._open_web(acct, sess)
                 + f"<h2>You</h2><p class=muted>For people following you from an app or another server: your "
                 f"identity is <code>{_e(mine)}</code> and your site is <code>{_e(p.whoami()['location'])}</code>.</p>")
+
+    def _open_web(self, acct: Account, sess: Session) -> str:
+        """Open-web syndication (microblog.syndication), each piece off until turned on."""
+        s = acct.p.app.settings()["syndication"]
+        box = lambda name, label: (f"<label><input type=checkbox name={name} value=1"
+                                   f"{' checked' if s.get(name) else ''}> {label}</label>")
+        return (f"<h2>Open web</h2><form method=post action=/app/syndication>{csrf(sess)}"
+                "<input type=hidden name=back value=/app/people>"
+                + box("bridgy", "Bridge to the fediverse and Bluesky") + box("mentions", "Send webmentions to linked pages")
+                + f"<label>WebSub hub <input name=websub value='{_e(s.get('websub') or '')}' placeholder=https://…></label>"
+                f"<label>Webmention receiver <input name=webmention value='{_e(s.get('webmention') or '')}' "
+                "placeholder=https://…></label><button>Save</button></form>")
 
     def _labelers(self, acct: Account, sess: Session) -> str:
         p = acct.p

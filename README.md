@@ -511,6 +511,14 @@ routes name the affected pages. Posting to a 600–1500-post site, a phone holds
 and writes 7 site files, byte-identical to a full render
 (`tests/test_multidevice.py`, `tests/test_scaling.py`).
 
+## The open web
+
+Every site has Atom and JSON feeds and microformats (h-card, h-entry), so feed readers and
+IndieWeb tools read it as posts. Under **Open web** in the app's settings (People in the web app),
+each of these is off until turned on: a WebSub hub to ping after publishing, a webmention receiver
+to name, webmentions to the pages a post links to, and Bridgy Fed (the site as a fediverse and
+Bluesky account).
+
 ## A CDN in front of the sites
 
     COULOMB_CDN_TOKEN=… coulomb-serve --cdn cloudflare:ZONE_ID …    # or --cdn bunny

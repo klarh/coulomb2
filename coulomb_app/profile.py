@@ -849,6 +849,10 @@ class Profile:
                     pass
         if home_ok and self._pending(home) == 0:
             self.chat.rooms.announce()  # (what I said in rooms is on my site now: point the rooms at it)
+            try:
+                self.app.syndicate()  # (open-web pings and webmentions, when turned on)
+            except Exception:  # noqa: BLE001, S110 -- best effort; never fails a publish
+                pass
         for d in self.destinations():
             if d["home"] or self._pending(d) == 0:
                 continue
@@ -1172,6 +1176,13 @@ class Profile:
         """(Admin.) Consent to aggregation services: None, "index" (they may
         point to your posts) or "serve" (also serve copies of them)."""
         self.repo.set_aggregate(level or None)
+        return self.preferences()
+
+    def set_syndication(self, websub: str = "", webmention: str = "", bridgy: bool = False,
+                        mentions: bool = False):
+        """Open-web pieces (all off by default): a WebSub hub, a webmention
+        receiver, Bridgy Fed, and sending webmentions to linked pages."""
+        self.app.set_syndication(websub or None, webmention or None, bool(bridgy), bool(mentions))
         return self.preferences()
 
     def set_public_follows(self, on: bool):

@@ -140,7 +140,7 @@ def test_reply_tree_reactions_repost_quote_and_images(server):
     alice, bob = Browser(server), Browser(server)
     alice.post("/app/signup", name="alice", password="correct horse")
     _, page = alice.post("/app/post", text="with a picture", alt="a red dot", files=[("dot.png", PNG)])
-    m = re.search(r'<img class=embed src="(/app/media/[^"]+)" alt="a red dot"', page)
+    m = re.search(r'<img class="embed u-photo" src="(/app/media/[^"]+)" alt="a red dot"', page)
     assert m
     status, data = alice.get(m.group(1))
     assert status == 200 and data.startswith(b"\x89PNG")
@@ -153,7 +153,7 @@ def test_reply_tree_reactions_repost_quote_and_images(server):
     bob.post("/app/refresh")
     _, page = bob.get("/app/")
     assert "with a picture" in page
-    status, data = bob.get(re.search(r'<img class=embed src="(/app/media/[^"]+)"', page).group(1))
+    status, data = bob.get(re.search(r'<img class="embed u-photo" src="(/app/media/[^"]+)"', page).group(1))
     assert status == 200 and data == PNG  # alice's image, fetched from her site when shown
 
     # reactions: any emoji, several per account, counted per account; a like is a ❤️
@@ -198,8 +198,8 @@ def test_reply_tree_reactions_repost_quote_and_images(server):
     assert "<span class=chip>👍 1</span>" in site and "<details class=branch open>" in site
     # the same cards: the site's and the web front end's differ only in links and buttons
     web_card, site_card = card_of(page, reply), card_of(site, reply)
-    assert re.search(r"<div class=text>.*?</div>", web_card).group(0) == \
-        re.search(r"<div class=text>.*?</div>", site_card).group(0)
+    assert re.search(r"<div class=\"text e-content\">.*?</div>", web_card).group(0) == \
+        re.search(r"<div class=\"text e-content\">.*?</div>", site_card).group(0)
     status, css = alice.get("/app/style.css")
     assert status == 200 and css.decode().startswith(respond(server.roles, "GET", "/s/alice/style.css")[2].decode())
 
@@ -556,7 +556,7 @@ def test_a_site_as_our_own_pages(server, monkeypatch):
     ident = server.web.accounts["alice"].identity
     base = "/app/people/" + ident
 
-    texts = lambda page: [re.sub("<[^>]+>", "", t) for t in re.findall(r"class=text>(.*?)</div>", page)]
+    texts = lambda page: [re.sub("<[^>]+>", "", t) for t in re.findall(r"class=\"text e-content\">(.*?)</div>", page)]
     _, page = carol.get(base + "/tags")
     assert f"<a href='{base}/tags/cats'>#cats</a> (2)" in page and "#été</a> (1)" in page
     _, page = carol.get(base + "/tags/cats")
@@ -1097,7 +1097,7 @@ def test_circles(server):
     assert "family only" in page and re.search(r"class='space c\d on'", page)
     card = card_of(page, first_id(page))
     assert "Repost" not in card and f'href="/app/circle/{cid}">🔒 Family Trip' in card
-    src = re.search(r'<img class=embed src="(/app/media/[^"]+)"', card).group(1)
+    src = re.search(r'<img class="embed u-photo" src="(/app/media/[^"]+)"', card).group(1)
     assert b.get(src)[1] == PNG
     pid = first_id(page)
     b.post("/app/post", reply_to=pid, text="see you there", back=f"/app/post/{pid}")

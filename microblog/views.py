@@ -22,13 +22,14 @@ Published site (all links relative, so it works under any path prefix):
     page/<name>.html        every feed page (stable names)
     post/<id>.html          a post with its thread context and replies
     tags.html, tag/<slug>.html, tag/<slug>/<name>.html
-    feed.xml                Atom feed of recent posts
+    feed.xml, feed.json     Atom and JSON Feed of recent posts
     style.css, .nojekyll
 """
 
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 from datetime import UTC, datetime
 
@@ -55,6 +56,7 @@ from .text import esc, identicon, render_text
 
 PAGE_TARGET = 16  # power of two: pages are runs between keys with mark_level >= log2(target)
 ATOM_ENTRIES = 20
+BRIDGY_FED = "https://fed.brid.gy/"  # (bridges a site to the fediverse and Bluesky: see syndication)
 THREAD_DEPTH = 12
 
 CSS = render.CSS
@@ -277,7 +279,13 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
     def page(ctx: Ctx, title: str, body: str, depth: int) -> str:
         rel = _rel(depth)
         prof = ctx.get("microblog.profile@1", me)
-        bio = f'<p class=bio>{esc(prof["bio"])}</p>' if prof["bio"] else ""
+        bio = f'<p class="bio p-note">{esc(prof["bio"])}</p>' if prof["bio"] else ""
+        # discovery for the open web (microblog.syndication): where webmentions go, and a
+        # bridge's link when the site is bridged
+        wm = ctx.config("microblog.webmention")
+        extra = f'<link rel=webmention href="{esc(wm)}">' if wm else ""
+        bridge = f'<a class=u-bridgy-fed href="{BRIDGY_FED}" hidden></a>' if ctx.config("microblog.bridgy") else ""
+        avatar = avatar_html(ctx, me, depth, 56).replace("<img class=avatar", '<img class="avatar u-photo"', 1)
         return (
             f'<!doctype html><html lang=en><meta charset=utf-8>'
             f'<meta name=viewport content="width=device-width,initial-scale=1">'
@@ -285,10 +293,11 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
             f'<meta name=coulomb-identity content="{identity_text(me)}">'
             f'<title>{esc(title)}</title><link rel=stylesheet href="{rel}style.css">'
             f'<link rel=alternate type="application/atom+xml" href="{rel}feed.xml">'
-            f'<header class=site><div class=who>{avatar_html(ctx, me, depth, 56)}<div><h1>'
-            f'<a href="{rel}index.html">{esc(prof["name"])}</a></h1></div></div>{bio}'
+            f'<link rel=alternate type="application/feed+json" href="{rel}feed.json">{extra}'
+            f'<header class="site h-card"><div class=who>{avatar}<div><h1>'
+            f'<a class="p-name u-url" href="{rel}index.html">{esc(prof["name"])}</a></h1></div></div>{bio}'
             f'<nav class=site><a href="{rel}index.html">Posts</a><a href="{rel}tags.html">Tags</a>'
-            f'<a href="{rel}feed.xml">Atom</a></nav></header><main>{body}</main></html>'
+            f'<a href="{rel}feed.xml">Atom</a></nav></header><main>{body}{bridge}</main></html>'
         )
 
     # --- paged lists --------------------------------------------------------------------
@@ -497,27 +506,52 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
 
     # --- Atom ---------------------------------------------------------------------------
 
-    @eng.rule("microblog.atom@1")
-    def atom(ctx: Ctx, _):
-        base = ctx.config("microblog.base_url") or ""
-        prof = ctx.get("microblog.profile@1", me)
+    def feed_posts(ctx: Ctx):
+        """(the newest public posts, for the feeds): [(entity, iso time, text)]."""
         rows = ctx.range("time", *prefix_range(time_prefix(POST)), owner=me, reverse=True, limit=ATOM_ENTRIES)
-        entries, updated = [], None
+        out = []
         for k, _ in rows:
             e = ctx.entity(entity_of_key(k))
-            if not (e and e.live and e.record):
-                continue
-            ts = datetime.fromtimestamp(e.entry["m"] / 1000, UTC).isoformat()
+            if e and e.live and e.record:
+                out.append((e, datetime.fromtimestamp(e.entry["m"] / 1000, UTC).isoformat(),
+                            str(e.record.get("text", ""))))
+        return out
+
+    @eng.rule("microblog.atom@1", revision=1)
+    def atom(ctx: Ctx, _):
+        base = ctx.config("microblog.base_url") or ""
+        hub = ctx.config("microblog.websub_hub")
+        prof = ctx.get("microblog.profile@1", me)
+        entries, updated = [], None
+        for e, ts, text in feed_posts(ctx):
             updated = max(updated or ts, ts)
-            text = str(e.record.get("text", ""))
             entries.append(
                 f"<entry><id>urn:coulomb:{object_text(e.id)}</id><title>{esc(text[:80])}</title>"
                 f'<link href="{esc(base + post_path(e.id))}"/><updated>{ts}</updated>'
                 f'<content type="html">{esc(render_text(text))}</content></entry>')
         return ('<?xml version="1.0" encoding="utf-8"?><feed xmlns="http://www.w3.org/2005/Atom">'
                 f"<id>urn:coulomb:{identity_text(me)}</id><title>{esc(prof['name'])}</title>"
-                f'<link href="{esc(base)}"/><updated>{updated or "1970-01-01T00:00:00+00:00"}</updated>'
-                f'{"".join(entries)}</feed>')
+                f"<author><name>{esc(prof['name'])}</name>{f'<uri>{esc(base)}</uri>' if base else ''}</author>"
+                f'<link href="{esc(base)}"/>'
+                + (f'<link rel="self" href="{esc(base)}feed.xml"/>' if base else "")
+                + (f'<link rel="hub" href="{esc(hub)}"/>' if hub else "")
+                + f'<updated>{updated or "1970-01-01T00:00:00+00:00"}</updated>{"".join(entries)}</feed>')
+
+    @eng.rule("microblog.jsonfeed@1")
+    def jsonfeed(ctx: Ctx, _):
+        """JSON Feed 1.1 (jsonfeed.org): the Atom feed's posts, for readers that prefer JSON."""
+        base = ctx.config("microblog.base_url") or ""
+        hub = ctx.config("microblog.websub_hub")
+        prof = ctx.get("microblog.profile@1", me)
+        feed = {"version": "https://jsonfeed.org/version/1.1", "title": prof["name"],
+                "authors": [{"name": prof["name"], **({"url": base} if base else {})}],
+                "items": [{"id": f"urn:coulomb:{object_text(e.id)}", "url": base + post_path(e.id),
+                           "content_html": render_text(text), "date_published": ts} for e, ts, text in feed_posts(ctx)]}
+        if base:
+            feed.update(home_page_url=base, feed_url=base + "feed.json")
+        if hub:
+            feed["hubs"] = [{"type": "WebSub", "url": hub}]
+        return json.dumps(feed, ensure_ascii=False, separators=(",", ":"))
 
     # --- the site manifest --------------------------------------------------------------
 
@@ -525,11 +559,12 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
     def static(ctx: Ctx, name: str):
         return {"style.css": CSS, ".nojekyll": ""}[name]
 
-    @eng.rule("microblog.site@1")
+    @eng.rule("microblog.site@1", revision=1)
     def site(ctx: Ctx, _):
         """Root manifest: fixed files plus one sub-manifest per feed page and per tag."""
         files = {"index.html": ["microblog.list-head@1", ["feed"]], "tags.html": ["microblog.tags-page@1", None],
-                 "feed.xml": ["microblog.atom@1", None], "style.css": ["microblog.static@1", "style.css"],
+                 "feed.xml": ["microblog.atom@1", None], "feed.json": ["microblog.jsonfeed@1", None],
+                 "style.css": ["microblog.static@1", "style.css"],
                  ".nojekyll": ["microblog.static@1", ".nojekyll"]}
         subs = [["microblog.feed-files@1", start] for _n, start in ctx.get("microblog.pages@1", ["feed"])]
         subs += [["microblog.tag-files@1", t] for t in ctx.get("microblog.tags@1")]
@@ -710,6 +745,7 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
                         list_change(["feed"], time_prefix(t), k[len(time_prefix(t)):])
                         if t == POST:
                             add_file("feed.xml", "microblog.atom@1", None)
+                            add_file("feed.json", "microblog.jsonfeed@1", None)
                             ent = store.entity(eid)
                             if ent is None or not ent.live:
                                 dels.add(post_path(eid))

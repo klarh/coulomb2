@@ -34,12 +34,16 @@ def when(ms: int | None) -> str:
     if ms is None:
         return ""
     d = datetime.fromtimestamp(ms / 1000, UTC)
-    return f'<time datetime="{d.isoformat()}" title="UTC">{d.strftime("%Y-%m-%d %H:%M")}</time>'
+    return f'<time class=dt-published datetime="{d.isoformat()}" title="UTC">{d.strftime("%Y-%m-%d %H:%M")}</time>'
 
 
-def a(href: str | None, inner: str) -> str:
-    """A link if href is known, else just the (already escaped) inner HTML."""
-    return f'<a href="{esc(href)}">{inner}</a>' if href else inner
+def a(href: str | None, inner: str, cls: str = "") -> str:
+    """A link if href is known, else just the (already escaped) inner HTML
+    (`cls`: its microformats classes, on a span without a link)."""
+    c = f' class="{cls}"' if cls else ""
+    if href:
+        return f'<a{c} href="{esc(href)}">{inner}</a>'
+    return f"<span{c}>{inner}</span>" if cls else inner
 
 
 def plural(n: int, one: str, many: str) -> str:
@@ -112,7 +116,10 @@ def card_html(c: dict, links: Links, nested: bool = False, tree: bool = False) -
     why = esc(", ".join(dict.fromkeys(lb["value"] for lb in c.get("labels") or [] if lb["action"] == mod)))
     if mod == "hide":
         return f'<article class="card gone" id="p-{esc(c["id"])}">Hidden: {why}</article>'
-    meta = [f'<b>{a(links.person(c), esc(c["name"]))}</b>', a(links.post(c["id"]), links.when(c.get("created")))]
+    # (microformats2 classes: h-entry, its author, link, time, text and photos, so IndieWeb
+    # tools read a page as posts: webmention receivers, feed readers, Bridgy Fed)
+    meta = [f'<b>{a(links.person(c), esc(c["name"]), "p-author h-card")}</b>',
+            a(links.post(c["id"]), links.when(c.get("created")), "u-url")]
     if c.get("edited"):
         meta.append("edited")
     if c.get("circle"):
@@ -120,14 +127,14 @@ def card_html(c: dict, links: Links, nested: bool = False, tree: bool = False) -
     parts = [f'<div class=meta>{" · ".join(meta)}</div>', links.note(c)]
     if c.get("reply_to") and not tree:
         parts.append(f'<div class=meta>replying to '
-                     f'{a(links.post(c["reply_to"]), esc(c.get("reply_name") or "a post"))}</div>')
+                     f'{a(links.post(c["reply_to"]), esc(c.get("reply_name") or "a post"), "u-in-reply-to")}</div>')
     if c.get("text"):
-        parts.append(f'<div class=text>{render_text(c["text"], links.tag_href(c))}</div>')
+        parts.append(f'<div class="text e-content">{render_text(c["text"], links.tag_href(c))}</div>')
     imgs = []
     for emb in c.get("embeds") or []:
         src = links.image(c, emb)
         if src:
-            imgs.append(f'<img class=embed src="{esc(src)}" alt="{esc(emb.get("alt") or "")}" '
+            imgs.append(f'<img class="embed u-photo" src="{esc(src)}" alt="{esc(emb.get("alt") or "")}" '
                         f'title="{esc(emb.get("alt") or "")}" loading=lazy>')
         elif emb.get("alt"):
             imgs.append(f'<span class=noimg>[image: {esc(emb["alt"])}]</span>')
@@ -149,7 +156,7 @@ def card_html(c: dict, links: Links, nested: bool = False, tree: bool = False) -
         elif add:  # (no reactions yet: the button goes with the others)
             acts = acts.replace("<div class=acts>", "<div class=acts>" + add, 1) if acts else f"<div class=acts>{add}</div>"
         parts.append(acts)
-    cls = "card mine" if c.get("mine") else "card"
+    cls = "card mine h-entry" if c.get("mine") else "card h-entry"
     return (f'<article class="{cls}" id="p-{esc(c["id"])}">{links.avatar(c)}'
             f'<div class=body>{"".join(parts)}</div></article>')
 

@@ -1620,6 +1620,22 @@ class CoulombApp(toga.App):
                 await self._people_loaded()
         self.following_box.add(row(ident, loc, button("Add", add, "quiet"), margin_bottom=M, align_items="center"))
 
+    def _open_web(self, s: dict):
+        """Open-web syndication: each piece off until turned on."""
+        bridgy = theme.switch("Bridge to the fediverse and Bluesky", value=bool(s.get("bridgy")))
+        mentions = theme.switch("Send webmentions to linked pages", value=bool(s.get("mentions")))
+        hub = toga.TextInput(value=s.get("websub") or "", placeholder="WebSub hub", style=Pack(flex=1))
+        wm = toga.TextInput(value=s.get("webmention") or "", placeholder="Webmention receiver", style=Pack(flex=1))
+
+        async def save(_w=None):
+            if await self.run("Saving", "set_syndication", self.pid, hub.value.strip(), wm.value.strip(),
+                              bridgy.value, mentions.value) is not FAILED:
+                self.publish_soon(reset=True)
+                self.set_status("Saved.", "ok")
+        bridgy.on_change = mentions.on_change = save
+        self.following_box.add(h2("Open web"), bridgy, mentions, row(hub, margin_bottom=M), row(wm, button(
+            "Save", save, "quiet"), margin_bottom=M, align_items="center"))
+
     async def on_aggregator(self, widget):
         url = self.agg_url.value.strip()
         if await self.run("Saving", "set_aggregator", self.pid, url) is not FAILED:
@@ -1647,6 +1663,7 @@ class CoulombApp(toga.App):
                                           placeholder="Aggregator address", style=Pack(flex=1))
             self.following_box.add(row(self.agg_url, button("Save", self.on_aggregator, "quiet"), margin_bottom=M,
                                        align_items="center"))
+            self._open_web(st.get("syndication") or {})
         for f in [] if fs is FAILED else fs:
             self.following_box.add(row(avatar(f["name"] or "?"), col(
                 Text(f["name"] or "Unknown", style=Pack(font_weight="bold")),

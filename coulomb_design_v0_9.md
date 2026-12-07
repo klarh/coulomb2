@@ -2288,6 +2288,52 @@ service's own key. On top of that:
      the head relays (C.A.3) still say what's new sooner.
    - The signed-in web app (`/app/`) stays uncached.
 
+### C.L.4 The open web: feeds, IndieWeb and bridges (partly implemented)
+
+A coulomb site is a static web site, so the open web's static-friendly standards cost almost
+nothing. The ones that need a live server use either a service the user picks or one of our roles.
+Each optional piece is off until the identity turns it on (`MicroblogApp.set_syndication`, the
+**Open web** settings). It is stored in the personal box, so every device uses the same settings.
+
+| Standard | What it does | Cost here | State |
+|---|---|---|---|
+| Atom | Feed readers poll `feed.xml`. | One derived file, re-rendered when posts change. | **Done** (now with author, `rel=self`) |
+| JSON Feed 1.1 | The same feed as JSON. | One more derived file. | **Done** (`feed.json`) |
+| RSS 2.0 | The older feed format. | Readers that take RSS also take Atom. | Skipped |
+| microformats2 (h-card, h-entry) | Classes in the HTML that mark the author, each post, its link, time, text and photos. | Class names on the existing markup. | **Done**, always on |
+| WebSub | Push for feeds (below). | One POST to a hub after a publish that changed the feed. | **Done** (opt-in) |
+| Webmention, sending | Notify pages a post links to (below). | Fetch each linked page, POST to its endpoint. | **Done** (opt-in) |
+| Webmention, receiving | Accept replies and mentions from other sites. | Needs a live endpoint. We advertise one the user chose (e.g. webmention.io). | Advertising **done**; showing received mentions not started |
+| Bridgy Fed | Makes the site a fediverse (ActivityPub) and Bluesky account. | `u-bridgy-fed` link plus a webmention per new post. Replies and follows come back through Bridgy Fed. | **Done** (opt-in) |
+| ActivityPub, native | Be a fediverse server ourselves. | An actor, inbox, outbox, WebFinger and signed HTTP delivery to every follower's server: a live service with per-follower state. It also needs moderation. | Not started (a future `activitypub` role); Bridgy Fed covers it for now |
+| AT Protocol (Bluesky) | Bluesky's network. | A PDS and repository signing: a parallel identity. | Bridgy Fed covers it |
+| Nostr | Signed events sent to relays. | Its own keys (secp256k1) and a relay connection on each post. | Not started; a bridge (e.g. Bridgy Fed's Nostr support) is the cheap way |
+| IndieAuth | Sign in elsewhere with your site's URL. | An authorization endpoint: a live server. Our hosted server could provide it later. | Not started |
+| Micropub | Post from third-party IndieWeb apps. | A token-protected endpoint that turns requests into `post()`. Only makes sense with IndieAuth. | Not started |
+
+**WebSub** (W3C; formerly PubSubHubbub). Feed readers poll a feed, perhaps hourly. With WebSub
+the feed names a *hub*, and readers subscribe there. After publishing, the site sends the hub one
+"this feed changed" ping. The hub fetches the feed and pushes it to every subscriber at once.
+Public hubs are free (e.g. Google's `pubsubhubbub.appspot.com`), so a static site gets push
+delivery with one POST per publish. We ping only when the feed's rendered bytes changed: the
+digest of `microblog.atom@1` is kept in device metadata.
+
+**Webmention** (W3C). It is a cross-site "@mention" or reply notice. When post A links to page B,
+A's site finds B's endpoint (a `rel=webmention` link) and POSTs `source=A&target=B`. B's server
+fetches A, checks that it really links to B, and can show it as a reply, like or mention. It reads
+the microformats to tell which, which is why the classes above matter. Sending fits our model: it
+runs after a publish, for public posts newer than the last ones sent, and starts from the moment
+it's turned on, so turning it on doesn't re-send old posts. Receiving needs a live endpoint, so a
+static site names a service such as webmention.io. Showing what it received would be a reader
+for that service's feed, which is not done yet.
+
+**Safety.** Only public posts are sent (circle posts never are). On a hosted server the endpoints
+named by a page or a hub URL obey the server's fetch policy, both for the first request and for
+redirects. That stops a page naming an endpoint inside the server's network. The hub and receiver
+addresses must be https. Everything is best effort: failures are logged and never fail a publish.
+Mention discovery runs in the publish round, so a slow linked page delays that account's next
+round by at most its timeout.
+
 ---
 
 ## C.A — Aggregation: head relays, queries, caches, lists and labels (implemented)
