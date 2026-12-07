@@ -510,3 +510,13 @@ O(change): store reads complete themselves from the signed trees on demand, and 
 routes name the affected pages. Posting to a 600–1500-post site, a phone holds ~50 entities
 and writes 7 site files, byte-identical to a full render
 (`tests/test_multidevice.py`, `tests/test_scaling.py`).
+
+## Installing and packaging
+
+    uv tool install .            # coulomb, coulomb-serve, mb  (add [fast] for PyNaCl)
+    scripts/build.py             # dist/: a wheel, coulomb.pyz, and a compiled coulomb
+    scripts/smoke.sh dist/coulomb    # start a server from a build, sign up, post
+
+The packaged `coulomb` is one command: `coulomb serve …`, `coulomb mb …`, else the core
+commands. `coulomb.pyz` needs Python 3.12+. The compiled one needs nothing installed, but is
+built for the machine's OS and CPU (and on Linux, its C library version or newer).

@@ -53,6 +53,7 @@ import threading
 import time
 import urllib.parse
 from concurrent.futures import ThreadPoolExecutor
+from importlib.resources import files
 from pathlib import Path
 
 from coulomb.loopback import LoopFetcher, LoopNet, reachable
@@ -85,6 +86,12 @@ from .webpage import (  # noqa: F401 -- (_back, _same_origin: for tests)
     reader_zone,
     zone,
 )
+
+
+def _asset(name: str) -> bytes:
+    """A file beside this module (also from inside a zip or a compiled build)."""
+    return files(__package__).joinpath(name).read_bytes()
+
 
 COOKIE = "coulomb_session"
 PARTS = {"social": Social, "chat": Chat}  # (in the order they show)
@@ -1230,9 +1237,9 @@ STATIC = {  # (public: needs no session)
     "/app/style.css": lambda: ("text/css; charset=utf-8", STYLE),
     "/app/emoji.js": lambda: ("text/javascript; charset=utf-8", SCRIPT),
     "/app/emoji.json": lambda: ("application/json", _emoji_json()),
-    "/app/app.js": lambda: ("text/javascript; charset=utf-8", (Path(__file__).parent / "app.js").read_bytes()),
+    "/app/app.js": lambda: ("text/javascript; charset=utf-8", _asset("app.js")),
 }
-SCRIPT = (Path(__file__).parent / "emoji.js").read_bytes()
+SCRIPT = _asset("emoji.js")
 
 
 def _element(html: str, eid: str) -> str | None:
