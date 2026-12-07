@@ -13,7 +13,9 @@ WORKER_JS = """
 importScripts(CONFIG.pyodide);
 const ready = (async () => {
   const py = await loadPyodide();
-  await py.loadPackage(["sqlite3", "hashlib", ...CONFIG.wheels]);  // hashlib: OpenSSL's pbkdf2_hmac
+  // hashlib: OpenSSL's pbkdf2_hmac. pynacl, cryptography: Pyodide's own builds, else signing and
+  // encryption run in Python (far slower, and not constant-time)
+  await py.loadPackage(["sqlite3", "hashlib", "pynacl", "cryptography", ...CONFIG.wheels]);
   await py.runPythonAsync("from coulomb_app.webworker import start, handle\\nawait start()");
   return py;
 })();
