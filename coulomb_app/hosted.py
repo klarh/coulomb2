@@ -182,6 +182,7 @@ class Session:
         self.csrf = csrf or secrets.token_urlsafe(16)
         self.flash: tuple[str, str] | None = None
         self.pairing: dict | None = None  # an add-device code being shown
+        self.recovery: list[str] | None = None  # (shown once after signing up; never stored here)
 
 
 class Web:
@@ -461,6 +462,14 @@ class Web:
             return self._events(acct, query or {})
         if route == "people":
             return self._page(sess, "People", acct.run(self._people, acct, sess))
+        if route == "recovery":
+            keys, sess.recovery = sess.recovery, None  # (once: this server keeps no copy)
+            if not keys:
+                return 303, {"Location": "/app/"}, b""
+            return self._page(sess, "Your recovery key", (
+                "<h2>Your recovery key</h2><p>It takes your identity back from this server, or anywhere else, "
+                "if you lose access. Write it down and keep it offline. It isn't kept here and can't be shown again."
+                f"</p><pre class=key>{_e(' '.join(keys))}</pre><p><a href=/app/>I've written it down</a></p>"))
         if route == "devices":
             body, waiting = acct.run(self._devices, acct, sess)
             return self._page(sess, "Devices", body, refresh=5 if waiting else None)
@@ -630,9 +639,10 @@ class Web:
     def _token_vault(token: str) -> Vault:
         return Vault(hashlib.sha256(b"coulomb-web-session/v1\0" + token.encode()).digest())
 
-    def _start(self, name: str, key: bytes) -> tuple[int, dict, bytes]:
+    def _start(self, name: str, key: bytes, recovery: list[str] | None = None) -> tuple[int, dict, bytes]:
         token = secrets.token_urlsafe(32)
         sess = self.sessions[token] = Session(name, token)
+        sess.recovery = recovery
         if self.remember_s:
             f = self._session_file(token)
             f.parent.mkdir(parents=True, exist_ok=True)
@@ -640,7 +650,7 @@ class Web:
             write_atomic(f, json.dumps({"name": name, "csrf": sess.csrf, "expires": time.time() + self.remember_s,
                                         "key": base64.b64encode(sealed).decode()}).encode(), mode=0o600)
         self.sync_all()  # (the first fetch starts now, in the background)
-        return 303, {"Location": "/app/",
+        return 303, {"Location": "/app/recovery" if recovery else "/app/",
                      "Set-Cookie": self._cookie(token, self.remember_s or None)}, b""
 
     def _restore(self, token: str) -> Session | None:
@@ -798,21 +808,22 @@ class Web:
 
         def create():
             acct.client = self._client(name)
-            acct.pid = acct.client.create_hosted(display or name, invite, name, passphrase=password)["id"]
+            made = acct.client.create_hosted(display or name, invite, name, passphrase=password)
+            acct.pid = made["id"]
             self._moderated(acct)
             self._about(acct)
             acct.p.flush()
-            return acct.client.master_key()
+            return acct.client.master_key(), made["recovery"]
 
         try:
-            key = acct.run(create)
+            key, recovery = acct.run(create)
         except Exception as e:  # noqa: BLE001 -- e.g. the name is taken on the host
             with self.lock:
                 self.accounts.pop(name, None)
             acct.pool.shutdown(wait=False)
             shutil.rmtree(self.base / name, ignore_errors=True)
             return again(f"Couldn't sign up: {e}")
-        return self._start(name, key)
+        return self._start(name, key, recovery)
 
     # --- actions (on the account's thread) ----------------------------------------------------
 
@@ -1276,6 +1287,8 @@ def _v(path: str) -> str:
     return f"{path}?v={hashlib.sha256(STATIC[path]()[1]).hexdigest()[:10]}"
 MOD_CSS = (  # (web_admin's: a report, a decision, a notice; their forms in a row that wraps)
     ".mod-item{padding:.8rem 0;border-bottom:1px solid var(--line)}.mod-item p{margin:.2rem 0}"
+    "pre.key{white-space:pre-wrap;word-break:break-word;padding:.8rem;border:1px solid var(--line);"
+    "border-radius:.5rem;font-size:1.05rem}"
     ".mod-item form{display:flex;flex-wrap:wrap;gap:.4rem;align-items:center;margin:.4rem 0 0}"
     ".mod-item form input:not([type=checkbox]),.mod-item form textarea{flex:1 1 14rem;min-width:0}"
     ".mod-item form label.check{display:flex;gap:.3rem;align-items:center}"

@@ -111,6 +111,11 @@ def test_sign_up_post_follow_message(server):
     status, page = alice.get("/")
     assert status == 200 and "Sign up" in page
     _, page = alice.post("/app/signup", name="alice", display="Alice", password="correct horse")
+    words = re.search(r"<pre class=key>([^<]+)</pre>", page).group(1)  # (the recovery key, shown once)
+    from coulomb_app.profile import parse_recovery_key
+
+    assert parse_recovery_key(words) and words not in alice.get("/app/recovery")[1]  # (then never again)
+    _, page = alice.get("/app/")
     assert "Your site" in page and BASE + "s/alice/" in page
     alice.post("/app/post", text="hello <b>world</b>\nsecond line")
     _, page = alice.get("/app/")
@@ -328,8 +333,8 @@ def test_invite_needed_without_open_signup(tmp_path):
     _, page = b.get(path)
     assert "value='erin' pattern" in page and "readonly" not in page and "name=code" in page  # (suggested)
     code = re.search(r"name=code value='([^']+)'", page).group(1)
-    _, page = b.post("/app/signup", code=code, name="erin-b", password="12345678")  # (another name of theirs)
-    assert BASE + "s/erin-b/" in page
+    b.post("/app/signup", code=code, name="erin-b", password="12345678")  # (another name of theirs)
+    assert BASE + "s/erin-b/" in b.get("/app/")[1]
     b2 = Browser(srv)
     assert "used or has expired" in b2.get(path)[1]
     assert "used or has expired" in b2.post("/app/signup", code=code, name="x", password="12345678")[1]

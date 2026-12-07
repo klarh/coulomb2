@@ -46,8 +46,8 @@ def test_sites_from_their_own_address(tmp_path):
     s = Server(tmp_path, sites_url=SITES)
     try:
         alice, bob = Browser(s), Browser(s)
-        _, page = alice.post("/app/signup", name="alice", password="correct horse")
-        assert SITES + "alice/" in page
+        alice.post("/app/signup", name="alice", password="correct horse")
+        assert SITES + "alice/" in alice.get("/app/")[1]
         alice.post("/app/post", text="over there")
         status, h, _ = respond(s.roles, "GET", "/s/alice/index.html?x=1")
         assert status == 301 and h["Location"] == SITES + "alice/index.html?x=1"  # (old links still work)

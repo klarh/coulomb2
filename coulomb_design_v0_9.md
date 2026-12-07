@@ -2358,6 +2358,48 @@ the sites address (`--sites-url`) is shared by every site on it, so both are ser
 `sandbox`, and readers get the plain pages there. A static host such as GitHub Pages, a bucket
 served directly, or the user's own domain runs the script.
 
+### C.L.6 Keys a web user keeps (survey; the first step implemented)
+
+**What the hosted web front end holds today** (checked in code). A web account is one ordinary
+device on the server (`coulomb_app/hosted.py`, `Repo.new`). It holds every key that device has:
+- the **controller** (changes the authority: devices, locations, services);
+- the **writer** and **publisher** (signs posts and publishes);
+- the **box ring** (the personal box: private follows, settings);
+- **dbox** (the X-Wing key that opens DMs).
+
+These are sealed at rest under the password-derived master key. While someone is signed in, the
+master key is in memory, and a remembered session keeps it sealed under the cookie. So whoever
+runs the server can act as any account while it is signed in, or whenever it can capture a
+password at sign-in: it can post, read DMs and private follows, and add or remove devices. The
+**recovery keys** that `Repo.new` makes were discarded at web signup, so nobody held them and a
+web user could never take the identity back. **Fixed:** signup now shows the recovery key once
+(`/app/recovery`), and the server keeps no copy.
+
+**What the server needs a key for.** Signing posts and publishes (writer, publisher), opening the
+personal box (box), reading and sending DMs, and MLS upkeep for rooms (dbox and group secrets).
+Pages are rendered from plaintext, so rendering needs whatever made that plaintext. Changing
+devices or services needs the controller.
+
+**The options.**
+
+| Option | What the user keeps | What the server can still do | Verdict |
+|---|---|---|---|
+| Recovery key held offline | The recovery key | Everything while you're signed in, but you can revoke its device and move your identity, and every signed act is in your public log | **Done**. Cheap and bounds the damage; doesn't prevent it |
+| Controller off the server | The controller, in the browser: a passkey's **WebAuthn PRF** output → HKDF → Ed25519 seed, used only when an admin act is needed (add/revoke a device, change services, rotate). WebCrypto Ed25519 (current Chrome, Firefox, Safari) or a small JS signer | Post, publish, read the box and DMs (it still holds writer and dbox), but it can't add devices, change where you live, or lock you out. Its device is already a scoped, revocable grant (C.P), so revoking it ends what it can do next | **Next step**. The hosted device becomes a non-admin device; the authority changes it prepares are signed in the page |
+| DM and box keys in the browser too | dbox and box ring, derived from the same PRF secret and unwrapped only in the page | Store and relay ciphertext and publish what you signed. It can't read DMs, private follows or circles. Notifications can't show previews; the server can't search or render private content | That's the in-browser app: run the client in the page (the Pyodide build, 477028d) with the server as storage and services. Nothing smaller keeps it out of private content |
+| Every post signed in the browser | Writer and publisher too | Nothing in your name without you present: no background publishing, retries or scheduled upkeep | Same as the in-browser app |
+| Threshold keys (FROST for Ed25519, 2-of-2 or 2-of-3) | A share | Nothing alone, but every signature needs your share online, so it's browser signing with an extra round trip | **Not worth it.** The recovery policy already does k-of-n at the policy level (C.P), with plain keys, which is simpler. FROST would only matter if the identity format required one public key |
+| Proxy re-encryption | A re-encryption key per reader | Turn ciphertext for you into ciphertext for someone else without reading it | **Doesn't fit.** Sharing is already per-recipient HPKE and MLS. PRE solves delegated forwarding, not "work on my behalf without seeing" |
+| Homomorphic encryption | Everything | In principle, compute on ciphertext | **Impractical, plainly.** FHE is 10⁴–10⁶× slower than plaintext for this kind of work, can't produce signatures, and the result must still be decrypted to show you a page, so the browser does the real work anyway. No production system renders feeds or decrypts messages under FHE |
+
+**Recommendation.** First, keep the recovery key with the user (done). Next, move the controller
+into a passkey-derived key in the page, so the server holds a revocable, non-admin device. That
+is the biggest gain for little code. After that the honest line is the in-browser app: a server
+that renders your private pages can read them, so keeping it out means rendering in the browser.
+The derived-views rule (site HTML never on the app origin) stays either way. The web front end's
+docstring already says it is a convenience for testing, and it should keep saying so until the
+second step lands.
+
 ---
 
 ## C.A — Aggregation: head relays, queries, caches, lists and labels (implemented)
