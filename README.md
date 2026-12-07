@@ -517,6 +517,7 @@ and writes 7 site files, byte-identical to a full render
     scripts/build.py             # dist/: a wheel, coulomb.pyz, and a compiled coulomb
     scripts/smoke.sh dist/coulomb    # start a server from a build, sign up, post
     scripts/build.py nuitka-portable # the executable for older Linux too, built with podman
+    scripts/build.py wheel-fast      # a wheel with the codec compiled by mypyc (this OS/CPU/Python)
 
 The packaged `coulomb` is one command: `coulomb serve …`, `coulomb mb …`, else the core
 commands. `coulomb.pyz` needs Python 3.12+, and without PyNaCl and `cryptography` there it signs and

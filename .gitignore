@@ -7,3 +7,5 @@ build/
 dist/
 logs/
 service.key
+*.so
+*.pyd

@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Build what coulomb is distributed as, into dist/:
 
-    scripts/build.py wheel    for `uv tool install` / `uvx` / pip
+    scripts/build.py wheel    for `uv tool install` / `uvx` / pip (pure Python: runs anywhere)
+    scripts/build.py wheel-fast  the same with the hot modules compiled by mypyc, for this
+                              OS, CPU and Python version (a C compiler is needed)
     scripts/build.py pyz      one small file; needs Python 3.12+ on the machine
     scripts/build.py nuitka   one compiled executable for this OS and CPU
     scripts/build.py          all three
@@ -31,6 +33,16 @@ def run(*cmd, **env):
 
 def wheel():
     run("uv", "build", "--out-dir", str(DIST))
+
+
+def wheel_fast():
+    try:
+        run("uv", "build", "--wheel", "--out-dir", str(DIST), HATCH_BUILD_HOOK_ENABLE_MYPYC="true")
+    finally:  # (the hook leaves the compiled modules beside the sources, where they'd shadow them)
+        for p in ROOT.glob("coulomb/*.so"):
+            p.unlink()
+        for p in ROOT.glob("coulomb/*.pyd"):
+            p.unlink()
 
 
 def pyz():
@@ -85,5 +97,6 @@ if __name__ == "__main__":
     targets = {"wheel": wheel, "pyz": pyz, "nuitka": nuitka}
     chosen = sys.argv[1:] or list(targets)
     targets["nuitka-portable"] = nuitka_portable
+    targets["wheel-fast"] = wheel_fast
     for t in chosen:
         targets[t]()

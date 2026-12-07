@@ -23,6 +23,15 @@ build-backend = "hatchling.build"
 [tool.hatch.build.targets.wheel]
 packages = ["coulomb", "microblog", "chat", "coulomb_app"]
 
+[tool.hatch.build.targets.wheel.hooks.mypyc]
+# Off by default: the plain wheel stays pure Python (phones, browsers). On
+# (`scripts/build.py wheel-fast`), these modules are compiled with mypyc; the
+# .py beside each compiled module is the fallback a pure install uses.
+enable-by-default = false
+dependencies = ["hatch-mypyc"]
+include = ["coulomb/codec.py"]
+require-runtime-dependencies = false
+
 [tool.hatch.build.targets.sdist]
 # Only these: whatever else lies in the folder (keys, environments) never ships.
 only-include = ["coulomb", "microblog", "chat", "coulomb_app", "tests", "examples", "scripts", "README.md"]
