@@ -67,6 +67,7 @@ RESEND_MAX = 100  # messages sent again for one request
 UNOPENED_MAX = 500  # placeholders tracked for resend requests
 REJOIN_EVERY_MS = 6 * 3600 * 1000  # how often a stuck device asks to be re-added
 REJOIN_GRACE_MS = 10 * 60 * 1000  # how long other members wait before re-adding a device themselves
+SYNCED_GRAIN_MS = 3600 * 1000  # `synced_at` moves on only this often (it's read in weeks)
 AWAY_MS = 7 * 86400 * 1000  # away longer than this: some live-only messages may be gone (a relay keeps 7 days)
 GROUP_GRACE_MS = 86400 * 1000  # how long other members wait before doing a group's upkeep themselves
 TRANSFER_MAX = 200 * 1024
@@ -2362,8 +2363,11 @@ class Messenger:
         step("prekeys", self.replenish_prekeys)
         read = []
         new = step("messages", lambda: read.append(1) or self.receive(list(peers)), [])
-        if read and not any(p.startswith("messages:") for p in self.problems):
-            self.st["synced_at"] = now  # (what was missed up to now has been looked for)
+        if read and not any(p.startswith("messages:") for p in self.problems) \
+                and (not last or now - last >= SYNCED_GRAIN_MS):
+            # (what was missed up to now has been looked for; kept to the hour, so an idle
+            # sync leaves the state, and what's saved of it, unchanged)
+            self.st["synced_at"] = now
         step("waiting messages", self.retry_outbox)
         step("groups", self.maintain_groups)
         step("wake-ups", self.watch)

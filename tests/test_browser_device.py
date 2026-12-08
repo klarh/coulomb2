@@ -153,6 +153,8 @@ def test_a_message_reaches_the_browser_device(web, tmp_path):
     dev.sync()
     texts = [x["inner"].get("text") for x in dev.repo.dm.log.newest(20)]
     assert "hello, page" in texts
+    dev.sync()
+    assert dev.sync() == {"files": 0, "blocks": 0}  # (an idle sync changes nothing: sends nothing)
 
     again = page_device(web, alice, tmp_path / "page2")
     again.start()  # (restored from the sealed blocks; the first page's lease is over)
