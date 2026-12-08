@@ -33,6 +33,8 @@ def _device():
     from .page_device import PageDevice
 
     if _s["dev"] is None:
+        if _s.get("retired"):
+            raise PermissionError("handed back to the server")
         if _s["key"] is None:
             raise PermissionError("no browser key: sign in again")
         import shutil
@@ -60,6 +62,9 @@ def _sync() -> dict:
 
     try:
         out = _device().sync()
+        if out["done"]:  # (handed back to the server's device: this one is revoked)
+            _s.update(dev=None, shell=None, retired=True)
+            return out
         shell = _shell()
         shell.chat._count(shell.acct)  # (the menu's count: the server's is nothing now)
         return {**out, "unread": shell.acct.unread}
@@ -69,7 +74,7 @@ def _sync() -> dict:
 
 
 METHODS = {
-    "hello": lambda csrf: _s.update(csrf=csrf) or {"key": _s["key"] is not None, "started": _s["dev"] is not None,
+    "hello": lambda csrf: _s.update(csrf=csrf, retired=False) or {"key": _s["key"] is not None, "started": _s["dev"] is not None,
                                                    "routes": list(_routes())},
     "vapid": lambda: _device().vapid,
     "notify": lambda endpoint: _device().notify(endpoint) or True,

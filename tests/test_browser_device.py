@@ -43,9 +43,11 @@ def call(b, web, op, **req):
     return status, decode(out) if out[:1] != b"f" else out
 
 
-def signed_up(web, name="alice"):
+def signed_up(web, name="alice", level="posts"):
+    """level: how much the account trusts the server (posts: its messages are the browser device's)."""
     b = Browser(web)
-    b.post("/app/signup", name=name, password="correct horse battery", password2="correct horse battery")
+    b.post("/app/signup", name=name, password="correct horse battery", password2="correct horse battery",
+           level=level)
     b.get("/app/")
     return b
 
@@ -164,7 +166,7 @@ def test_a_message_reaches_the_browser_device(web, tmp_path):
     texts = [x["inner"].get("text") for x in dev.repo.dm.log.newest(20)]
     assert "hello, page" in texts
     dev.sync()
-    assert dev.sync() == {"files": 0, "blocks": 0}  # (an idle sync changes nothing: sends nothing)
+    assert dev.sync() == {"files": 0, "blocks": 0, "handback": False, "done": False}  # (an idle sync changes nothing: sends nothing)
     assert not dev.call("feed", token=dev.token, since=dev.cursor)["reset"]  # (the feed: only what's new)
 
     # the message pages, drawn by the device; a reply sent from it reaches Bob
@@ -287,3 +289,60 @@ def test_pages_carry_the_browser_device(tmp_path, monkeypatch):
     finally:
         page_worker._s.update(csrf=None, key=None, dev=None)
         s.web.stop()
+
+
+def test_how_much_the_server_is_trusted(web, tmp_path):
+    """Trusting the server fully, an account's pages run no browser device;
+    "posts only" switches it over at the device's grant; trusting the server
+    again, the browser device hands back the box and its history, and is
+    revoked."""
+    from .test_hosted import follow_by_name
+
+    alice, bob = signed_up(web, "alice", "full"), signed_up(web, "bob", "full")
+    alice.name, bob.name = "alice", "bob"
+    follow_by_name(alice, "bob")
+    follow_by_name(bob, "alice")
+    a, z = web.web.accounts["alice"], web.web.accounts["bob"]
+    alice_id = a.run(lambda: a.p.whoami()["identity"])
+    page = alice.get("/app/messages")[1]
+    assert "data-device>" not in page and "<meta name=csrf" not in page  # (the server draws; no device runs)
+    assert call(alice, web, "device", token=call(alice, web, "lease")[1]["token"],
+                request={"key": b"x"})[0] != 200  # (no switch-over the account didn't choose)
+    assert "How much do you trust it?" in alice.get("/app/devices")[1]
+
+    alice.post("/app/devices/trust", level="posts", back="/app/devices")
+    page = alice.get("/app/messages")[1]
+    assert "data-device>" in page and "<meta name=csrf" in page
+    dev = page_device(web, alice, tmp_path / "page")
+    dev.start()
+    assert a.run(lambda: a.p.repo.box_refused())
+    dev.sync()
+    a.run(lambda: web.web._sync(a))
+    dev.sync()
+    a.run(lambda: web.web._sync(a))
+    z.run(lambda: (z.p.sync(), z.p.send_message(alice_id, "to the page"), z.p.flush()))
+    a.run(lambda: web.web._sync(a))
+    dev.sync()
+    assert "to the page" in [x["inner"].get("text") for x in dev.repo.dm.log.newest(20)]
+
+    n = dev.repo.authority.box["n"]
+    alice.post("/app/devices/trust", level="full", back="/app/devices")
+    assert a.run(lambda: a.p.repo.box_trusted())
+    assert "data-device>" not in alice.get("/app/messages")[1]  # (the server draws again)
+    for _ in range(4):  # (its keyring delivered, the history sealed to it, then handed)
+        if dev.sync()["done"]:
+            break
+        a.run(lambda: web.web._sync(a))
+    assert dev.done
+    assert a.run(lambda: not any(d["active"] and not d["this"] for d in a.p.devices()))  # (the page's: revoked)
+    assert "<meta name=csrf" not in alice.get("/app/messages")[1]
+    a.run(lambda: web.web._sync(a))
+    assert a.run(lambda: a.p.repo.authority.box["n"]) > n  # (a box key the page's device never held)
+    texts = a.run(lambda: [x["inner"].get("text") for x in a.p.repo.dm.log.newest(20)])
+    assert "to the page" in texts  # (the history came back with it)
+    z.run(lambda: (z.p.sync(), z.p.send_message(alice_id, "to the server again"), z.p.flush()))
+    for _ in range(2):  # (sealed to the page's device, which Bob still knew: a reset, then sent again)
+        a.run(lambda: web.web._sync(a))
+        z.run(lambda: (z.p.sync(), z.p.flush()))
+    a.run(lambda: web.web._sync(a))
+    assert "to the server again" in alice.get("/app/messages/" + z.run(lambda: z.p.whoami()["identity"]))[1]

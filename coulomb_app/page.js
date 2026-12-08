@@ -158,6 +158,8 @@
     shown(await call("sync"));
   }
   function shown(r) {
+    if (r && r.done) { routes = null; location.reload(); return; }  // (handed back: the server draws again)
+    if (r && r.handback) routes = null;
     if (r && r.unread != null && window.coulombApp) coulombApp.badge(r.unread);
   }
   const active = () => !!routes;
@@ -208,9 +210,10 @@
       return;
     }
     if (!st.key) await call("key", hex(key));
-    shown(await call("sync"));
+    const first = await call("sync");
     last = Date.now();
-    routes = st.routes;
+    routes = first.handback ? null : st.routes;
+    shown(first);
     document.addEventListener("coulomb-synced", (e) => {
       shown(e.detail);
       if (e.detail && (e.detail.files || e.detail.blocks) && window.coulombApp) coulombApp.refresh();

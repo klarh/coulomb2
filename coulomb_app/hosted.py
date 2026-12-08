@@ -110,6 +110,9 @@ def _asset(name: str) -> bytes:
 
 COOKIE = "coulomb_session"
 PYODIDE_CDN = "https://cdn.jsdelivr.net/pyodide/v0.27.7/full/"  # (--web-pyodide: where pages load Pyodide)
+# how much an account trusts this server (C.L.7): its own choice, at sign-up and on Devices
+SERVER_TRUST = {"full": "Fully: it can read your messages and circles",
+                "posts": "With your posts only: messages and circles open in your browser"}
 BROWSER_SYNC_S = 20  # (how often an open page's browser device syncs)
 BUNDLED = ("coulomb", "microblog", "chat", "coulomb_app")  # (the Python a browser device runs)
 PARTS = {"social": Social, "chat": Chat}  # (in the order they show)
@@ -159,6 +162,8 @@ class Account:
         self.versions = {"chat": 0, "posts": 0}
         self.chat_mark = None  # (the chat part's: what the list showed last)
         self.page_rev = 0  # (its browser device's feed, as of the last sync: something new, open pages look)
+        self.trust = "full"  # (how much it trusts this server: Web._server_trust)
+        self.page_device = False  # (its pages run the browser device)
 
     def changed(self, what: str):
         """Something new of a kind ("chat", "posts"): wake the pages waiting."""
@@ -578,6 +583,7 @@ class Web:
             "follow": (lambda: p().follow(form["identity"], self._followable(form["location"])), "Following."),
             "unfollow": (lambda: p().unfollow(form["identity"]), "Unfollowed."),
             "devices/code": (lambda: self._make_code(acct, sess, form), None),
+            "devices/trust": (lambda: self.set_server_trust(acct, form.get("level", "")), "Saved."),
             "devices/cancel": (lambda: self._cancel_code(acct, sess), "Code cancelled."),
             "devices/approve": (lambda: self._approve(acct, sess, form), None),
             "password": (lambda: self._change_password(acct, sess, form), None),
@@ -754,11 +760,20 @@ class Web:
 
     # --- accounts ---------------------------------------------------------------------------
 
-    @staticmethod
-    def _about(acct: Account):
+    def _about(self, acct: Account):
         me = acct.p.whoami()
         acct.identity, acct.site = me["identity"], me["location"]
         acct.about = acct.p.about()
+        # (whether its pages run the browser device: it holds the messages, or is handing them back)
+        acct.trust = self._server_trust(acct)
+        acct.page_device = self.browser_device and (acct.trust == "posts" or self._handing_back(acct))
+
+    def _handing_back(self, acct: Account) -> bool:
+        if not (self.base / acct.name / "browser").exists():
+            return False
+        dev = self._device(acct.name)
+        g = acct.p.repo.authority.writers.get(dev.wid) if dev.wid else None
+        return g is not None and g.get("end") is None
 
     # --- the browser device (C.L.7) ------------------------------------------------------------
 
@@ -838,11 +853,8 @@ class Web:
         """Is this a page only the account's browser device can draw (C.L.7)?"""
         from .page_shell import Shell
 
-        if not self.browser_device or not Shell.takes("/app/" + route):
-            return False
-        dev = self.devices.get(acct.name) or (self._device(acct.name) if (self.base / acct.name / "browser").exists()
-                                               else None)
-        return dev is not None and dev.wid is not None and acct.run(lambda: acct.p.repo.box_refused())
+        return bool(getattr(acct, "page_device", False)) and getattr(acct, "trust", "") == "posts" \
+            and Shell.takes("/app/" + route)
 
     def _page_news(self, acct: Account):
         """(After a sync.) New in its browser device's feed: open pages ask
@@ -887,7 +899,7 @@ class Web:
                    "parts": [x.name for x in self.parts] + (["webpush"] if push and push.get("vapid") else []),
                    "sites_url": self.host.sites_url, "name": acct.name}
             return {**dev.lease(), "inbox": self.inbox_url(acct.name), "identity": p.repo.iid, "web": web,
-                    "push": push}
+                    "push": push, "server": p.repo.keys["wid"], "handback": self._server_trust(acct) == "full"}
         token = req.get("token")
         if op == "chunks":
             return {"chunks": dev.chunks(token, list(req.get("names") or []))}
@@ -900,6 +912,8 @@ class Web:
             old = p.repo.authority.writers.get(dev.wid) if dev.wid else None
             if old is not None and old["key"] == request.get("key"):
                 return {"wid": dev.wid}
+            if self._server_trust(acct) != "posts":
+                raise ValueError("this account trusts the server with its messages")
             if old is not None and old.get("end") is None:
                 p.repo.revoke_device(dev.wid)  # (its state never reached us: that device is gone)
             request["inbox"] = [self.inbox_url(acct.name)]
@@ -931,8 +945,62 @@ class Web:
                 self._reindex(acct)
             if files:
                 p.flush()
-            return {"version": version}
+            if req.get("handed") and self._server_trust(acct) == "full" and self._hand_back(acct, dev):
+                return {"version": version, "done": True}
+            return {"version": version, "handback": self._server_trust(acct) == "full"}
         return None
+
+    def _hand_back(self, acct: Account, dev: BrowserDevice) -> bool:
+        """(Trusting the server again.) Once this device holds the box key the
+        browser device delivered (its history came with it), the browser
+        device is revoked and its state on the server cleared: the box goes
+        stale and this device replaces the key at its next sync (C.K.3)."""
+        p = acct.p
+        box = p.repo.authority.box
+        if box is None or box["n"] not in p.repo.box_keyring():
+            return False
+        p.repo.dm.import_transfer()
+        p.repo.revoke_device(dev.wid)
+        dev.reset()
+        p.flush()
+        acct.page_device = False
+        return True
+
+    def _trust_choice(self, current: str) -> str:
+        return "".join(f"<label><input type=radio name=level value={k}{' checked' if k == current else ''}> {v}</label>"
+                       for k, v in SERVER_TRUST.items())
+
+    def _trust_form(self, acct: Account, sess: Session) -> str:
+        if not self.browser_device:
+            return ""
+        return (f"<h2>This server</h2><form method=post action=/app/devices/trust>{csrf(sess)}"
+                f"<input type=hidden name=back value=/app/devices><fieldset><legend>How much do you trust it?</legend>"
+                f"{self._trust_choice(self._server_trust(acct))}</fieldset><button>Save</button></form>")
+
+    def _server_trust(self, acct: Account) -> str:
+        """How much the account trusts this server (C.L.7, chosen at sign-up and
+        on Devices): "full" (its device reads messages and circles) or "posts"
+        (they're the browser device's)."""
+        return acct.p.settings.get("server_trust") or ("posts" if acct.p.repo.box_refused() else "full")
+
+    def set_server_trust(self, acct: Account, level: str):
+        """(On the account's thread.) "posts": the next page's browser device
+        takes messages over (the switch-over, at its grant). "full": this
+        device is trusted with the box again, and the browser device hands it
+        over (`_hand_back`) at its next round."""
+        if level not in ("full", "posts"):
+            raise ValueError("full or posts")
+        p = acct.p
+        if level == "posts" and not self.browser_device:
+            raise ValueError("this server doesn't run devices in the browser")
+        p._save(server_trust=level)
+        if level == "full" and p.repo.box_refused():
+            p.repo.set_device_box(p.repo.keys["wid"], True)
+            svc = self._push_service()
+            if svc:
+                p.repo.dm.set_push({"url": svc["url"], "key": svc["key"]})
+            p.flush()
+        self._about(acct)
 
     def _client(self, name: str) -> Client:
         reader = lambda path: BrowserDevice.read_file(self.base / name / "browser", path)
@@ -1086,6 +1154,7 @@ class Web:
             made = acct.client.create_hosted(display or name, invite, name)
             WebMaster.write(self.base / name, acct.client.master_key(), kdf, server)
             acct.pid = made["id"]
+            acct.p._save(server_trust="posts" if self.browser_device and form.get("level") == "posts" else "full")
             self._moderated(acct)
             self._about(acct)
             acct.p.flush()
@@ -1217,7 +1286,7 @@ class Web:
             f"<tr><td>{_e(d['label'] or 'device')}{' <span class=muted>(this one: the web)</span>' if d['this'] else ''}"
             f"</td><td class=muted>{'publishes' if d['publisher'] else ''}{'' if d['active'] else ' · removed'}</td>"
             f"<td class=muted>{_when(d['at'])}</td></tr>" for d in p.devices())
-        out = f"<h2>Your devices</h2><table>{rows}</table><h2>Add a device</h2>"
+        out = f"<h2>Your devices</h2><table>{rows}</table>" + self._trust_form(acct, sess) + "<h2>Add a device</h2>"
         if sess.pairing is None:
             return out + self._consent_form(acct, sess) + (
                 "<p>Use Coulomb on your phone or computer too: make a code here, then in the app's setup "
@@ -1320,7 +1389,11 @@ class Web:
             + f"<label>Display name <input name=display value='{_e(f.get('display', ''))}'></label>"
             "<label>Password <input name=password type=password minlength=8 autocomplete=new-password "
             "required></label>"
-            "<p class=muted>The password also locks your keys: it can't be reset.</p><button>Sign up</button></form>"
+            "<p class=muted>The password also locks your keys: it can't be reset.</p>"
+            + (f"<fieldset><legend>How much do you trust this server?</legend>"
+               f"{self._trust_choice('posts' if f.get('level') == 'posts' else 'full')}</fieldset>"
+               if self.browser_device else "")
+            + "<button>Sign up</button></form>"
         ) if signup_form else ""
         return ((f"<p class=err>{_e(error)}</p>" if error else "")
                 + "<p>A Coulomb server for trying things out: your own site, posts and messages, from the "
@@ -1393,9 +1466,9 @@ class Web:
                 return self._fragment(sess, el)
         # (without the script: the page reloads itself; with it, /app/events says when)
         meta = f"<noscript><meta http-equiv=refresh content={refresh}></noscript>" if refresh else ""
-        if self.browser_device:  # (the browser device: its script on every page, the session's token for it)
+        if self.browser_device:  # (its script on every page: it keeps the browser key at sign-in)
             meta += "<script src=/app/page.js defer></script>"
-            if acct is not None:
+            if acct is not None and acct.page_device:  # (the session's token: the browser device runs)
                 meta += f"<meta name=csrf content='{_e(sess.csrf)}'>"
         page = (f"<!doctype html><html lang=en><head><meta charset=utf-8>{meta}"
                 f"<meta name=viewport content='width=device-width,initial-scale=1,interactive-widget=resizes-content'><title>{_e(title)} · Coulomb"

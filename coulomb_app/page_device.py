@@ -73,6 +73,10 @@ class PageDevice:
         self.token = None
         self.version = 0
         self.cursor = 0
+        self.server: bytes | None = None  # (the server's device: the account may trust it again)
+        self.handback = False  # (it does: hand it the box and history, then this device is done)
+        self._handed = False
+        self.done = False
         self._sent: dict[str, bytes] = {}  # block name -> digest of what the server holds
 
     def call(self, op: str, **req) -> dict:
@@ -89,6 +93,7 @@ class PageDevice:
         got = self.call("lease")
         self.token, self.version = got["token"], got["version"]
         self.web = got.get("web") or {}  # (what the message pages need of the server: page_shell)
+        self.server, self.handback = got.get("server"), bool(got.get("handback"))
         iid = got["identity"]
         feed = self.call("feed", token=self.token, since=0)
         env = decode(feed["envelopes"][b32(iid)])
@@ -201,7 +206,12 @@ class PageDevice:
         self._catch_up()
         for p in self.app.projections:
             p.after_sync()
-        self.repo.box_upkeep()
+        self.repo.box_upkeep()  # (with the server trusted again: its box keyring, C.K.3)
+        if self.handback and not self._handed:
+            dbox = self.repo._device_dboxes(trusted=True).get(self.server)
+            if dbox is not None:
+                self.repo.dm.transfer_history(self.server, dbox)  # (the history it dropped)
+                self._handed = True
         return self.commit()
 
     def notify(self, endpoint: str | None):
@@ -238,10 +248,12 @@ class PageDevice:
             drop.append("wrap.next")
         push = self.repo.dm.push_info()
         got = self.call("change", token=self.token, version=self.version, put=put, drop=drop, files=sent.files,
-                        reads=self.reads(), **({"mailbox": push["mailbox"]} if push else {}))
+                        reads=self.reads(), handed=self._handed, **({"mailbox": push["mailbox"]} if push else {}))
         self.version = got["version"]
+        self.handback = self.handback or bool(got.get("handback"))
+        self.done = bool(got.get("done"))
         self._sent, self._wrap, self._drop_next = digests, {}, False
-        return {"files": len(sent.files), "blocks": len(put)}
+        return {"files": len(sent.files), "blocks": len(put), "handback": self.handback, "done": self.done}
 
     def _persisted(self) -> dict[str, bytes]:
         """The device's files kept on the server: keys and the private tier."""

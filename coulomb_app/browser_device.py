@@ -110,6 +110,16 @@ class BrowserDevice:
     def set_mailbox(self, mid: bytes):
         self._set("mailbox", mid)
 
+    def reset(self):
+        """(Revoked.) Its state, lease and what it read are gone; a new browser
+        device starts from nothing."""
+        db = self.db
+        db.execute("BEGIN IMMEDIATE")
+        db.execute("DELETE FROM chunks")
+        db.execute("DELETE FROM meta WHERE k != 'version'")  # (the version goes on: no old change applies)
+        db.execute("COMMIT")
+        self._set("version", self.version + 1)
+
     # --- the lease ------------------------------------------------------------------------
 
     def lease(self) -> dict:
