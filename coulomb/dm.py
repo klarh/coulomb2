@@ -26,7 +26,17 @@ import os
 import random
 
 from . import chacha, hpke, mlkem, mls, pairing, ratchet, x25519
-from .box import SEALED, SUITE, BoxError, _aad, _pad, _unpad, tag_from_shared
+from .box import (
+    SEALED,
+    SUITE,
+    BoxError,
+    _aad,
+    _pad,
+    _unpad,
+    open_on_device,
+    seal_to_device,
+    tag_from_shared,
+)
 from .codec import decode, encode
 from .crypto import CryptoError, SigningKey, verify_struct
 from .identity import EVERY_LOCATION, verify_identity
@@ -2399,9 +2409,8 @@ class Messenger:
             size += n
         if not items:
             return None
-        nonce = os.urandom(16)
-        enc, ct = hpke.seal(dbox, encode(items), info=b"coulomb-dm-transfer/v1" + self.repo.iid + wid + nonce)
-        return self.repo.create({"type": TRANSFER, "wid": wid, "enc": enc, "ct": ct, "nonce": nonce})
+        return self.repo.create({"type": TRANSFER, "wid": wid,
+                                 **seal_to_device("transfer", self.repo.iid, wid, dbox, items)})
 
     def import_transfer(self) -> int:
         """(New device.) Read a history transfer sealed to us, delete it, and
@@ -2416,8 +2425,7 @@ class Messenger:
             opened = True
             r = e.record
             try:
-                items = decode(hpke.open(repo.keys["dbox"], r["enc"], r["ct"],
-                                         info=b"coulomb-dm-transfer/v1" + repo.iid + wid + r["nonce"]))
+                items = open_on_device("transfer", repo.iid, wid, repo.keys["dbox"], r)
             except (CryptoError, ValueError, KeyError):
                 continue
             for x in items:

@@ -28,8 +28,7 @@ from __future__ import annotations
 import os
 import time
 
-from coulomb import hpke
-from coulomb.box import SEALED
+from coulomb.box import SEALED, open_on_device, seal_to_device
 from coulomb.codec import decode, encode
 from coulomb.ids import (
     b32,
@@ -50,7 +49,6 @@ KINDS = {"circles": 1, "rooms": 2}
 DEFAULT = {"messages": True, "circles": True, "rooms": True, "days": None, "max_mb": 200,
            "remote": None,  # (another device that searches for this one: its wid, as text)
            "answer": True}  # (search for the identity's other devices trusted with the box)
-ASK_INFO = b"coulomb-search/v1"
 TEXT_MAX = 600  # characters of a result sent back
 DAYS = (None, 365, 90, 30)  # (choices: everything, a year, ...)
 MAX_MB = (None, 1000, 200, 50, 10)
@@ -295,16 +293,11 @@ class Search:
         dbox = self.repo._device_dboxes(trusted=True).get(wid)
         if dbox is None:
             return None
-        nonce = os.urandom(16)
-        info = ASK_INFO + self.repo.iid + wid + nonce
-        enc, ct = hpke.seal(dbox, encode(note), info=info)
-        return encode({"enc": enc, "ct": ct, "nonce": nonce})
+        return encode(seal_to_device("search", self.repo.iid, wid, dbox, note))
 
     def _open(self, data: bytes) -> dict | None:
         try:
-            box = decode(data)
-            info = ASK_INFO + self.repo.iid + self.repo.keys["wid"] + box["nonce"]
-            return decode(hpke.open(self.repo.keys["dbox"], box["enc"], box["ct"], info=info))
+            return open_on_device("search", self.repo.iid, self.repo.keys["wid"], self.repo.keys["dbox"], decode(data))
         except Exception:  # noqa: BLE001 -- (anything that doesn't open: dropped)
             return None
 

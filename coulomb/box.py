@@ -74,18 +74,34 @@ def tag_from_shared(shared: bytes, ns: tuple[int, int], epoch: int) -> bytes:
     return hpke.hkdf(shared, b"coulomb-tag/v1" + struct.pack(">III", ns[0], ns[1], epoch), 16)
 
 
+# --- sealed to one device's delivery key (dbox) ----------------------------------------
+# Each use has its own label; what's sealed is bound to the identity, the device and a
+# fresh nonce, so it opens only as what it was sealed as, for that device.
+
+TO_DEVICE = {"keyring": b"coulomb-keyring/v1", "own": b"coulomb-own-keyring/v1",
+             "transfer": b"coulomb-dm-transfer/v1", "search": b"coulomb-search/v1"}
+
+
+def seal_to_device(use: str, iid: bytes, wid: bytes, dbox: bytes, value) -> dict:
+    """{"enc", "ct", "nonce"}: `value` sealed to device `wid`'s delivery key, for `use`."""
+    nonce = os.urandom(16)
+    enc, ct = hpke.seal(dbox, encode(value), info=TO_DEVICE[use] + iid + wid + nonce)
+    return {"enc": enc, "ct": ct, "nonce": nonce}
+
+
+def open_on_device(use: str, iid: bytes, wid: bytes, dbox_sk: bytes, sealed: dict):
+    """What `seal_to_device` sealed to this device (`wid`, its key `dbox_sk`). Raises if it doesn't open."""
+    return decode(hpke.open(dbox_sk, sealed["enc"], sealed["ct"], info=TO_DEVICE[use] + iid + wid + sealed["nonce"]))
+
+
 def keyring_record(iid: bytes, wid: bytes, dbox: bytes, keyring: list) -> dict:
     """The keyring, sealed to one device's delivery key."""
-    nonce = os.urandom(16)
-    enc, ct = hpke.seal(dbox, encode(sorted(keyring)), info=b"coulomb-keyring/v1" + iid + wid + nonce)
-    return {"type": KEYRING, "wid": wid, "dbox": dbox, "n": max(k[0] for k in keyring), "enc": enc, "ct": ct,
-            "nonce": nonce}
+    return {"type": KEYRING, "wid": wid, "dbox": dbox, "n": max(k[0] for k in keyring),
+            **seal_to_device("keyring", iid, wid, dbox, sorted(keyring))}
 
 
 def open_keyring(iid: bytes, record: dict, dbox_sk: bytes) -> list:
-    pt = hpke.open(dbox_sk, record["enc"], record["ct"],
-                   info=b"coulomb-keyring/v1" + iid + record["wid"] + record["nonce"])
-    ring = decode(pt)
+    ring = open_on_device("keyring", iid, record["wid"], dbox_sk, record)
     if not (isinstance(ring, list) and all(isinstance(k, list) and len(k) == 3 for k in ring)):
         raise BoxError("malformed keyring")
     return ring
@@ -306,7 +322,6 @@ class Box:
 # in a `coulomb.keyring@1` record with "box": "own". The newest key seals.
 
 OWN = "own"
-OWN_INFO = b"coulomb-own-keyring/v1"
 
 
 def new_own_key(at: int) -> list:
@@ -314,14 +329,12 @@ def new_own_key(at: int) -> list:
 
 
 def own_keyring_record(iid: bytes, wid: bytes, dbox: bytes, ring: list) -> dict:
-    nonce = os.urandom(16)
-    enc, ct = hpke.seal(dbox, encode(sorted(ring)), info=OWN_INFO + iid + wid + nonce)
-    return {"type": KEYRING, "box": OWN, "wid": wid, "dbox": dbox, "n": 0, "enc": enc, "ct": ct, "nonce": nonce}
+    return {"type": KEYRING, "box": OWN, "wid": wid, "dbox": dbox, "n": 0,
+            **seal_to_device("own", iid, wid, dbox, sorted(ring))}
 
 
 def open_own_keyring(iid: bytes, record: dict, dbox_sk: bytes) -> list:
-    pt = hpke.open(dbox_sk, record["enc"], record["ct"], info=OWN_INFO + iid + record["wid"] + record["nonce"])
-    ring = decode(pt)
+    ring = open_on_device("own", iid, record["wid"], dbox_sk, record)
     if not (isinstance(ring, list) and all(isinstance(k, list) and len(k) == 3 and isinstance(k[0], bytes)
                                            and len(k[0]) == 16 and isinstance(k[1], bytes) and len(k[1]) == 32
                                            and isinstance(k[2], int) for k in ring)):
