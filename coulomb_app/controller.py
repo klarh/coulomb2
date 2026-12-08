@@ -177,7 +177,7 @@ class Client:
         server, in-process: `coulomb.serve.hosted_invite`)."""
         site = (site or inv["name"] or "").strip().lower()
         if not site:
-            raise ValueError("choose a name for your site (letters, digits and -)")
+            raise ValueError("choose a name for your site: letters, digits and -")
         name = name.strip() or "anonymous"
         pid, rec = self._new_profile(lambda p: p.create_hosted(name, inv, site, bio), [], passphrase)
         return {"id": pid, "recovery": rec, "location": self.profile(pid).repo.authority.locations[0]}

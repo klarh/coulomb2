@@ -80,7 +80,7 @@ def test_app_flow(tmp_path, monkeypatch):
     run(app._chats_loaded())
     assert "Nothing here yet." in texts(app.chats_box)
     run(app.open_new_chat())
-    assert "Follow someone first (under People)." in texts(app.root)
+    assert "Follow someone first, under People." in texts(app.root)
     buttons = [getattr(w, "text", None) for w in widgets(app.root)]
     assert "🔒 New group" in buttons and "🌐 New room" not in buttons  # (a group needs no sequencer; a room does)
     run(app.open_new_group())
@@ -271,7 +271,7 @@ def test_app_flow(tmp_path, monkeypatch):
     assert texts(app.loc_list)[0] == "https://alice.example/"
     app.go("people")
     run(app._people_loaded())
-    assert "Site addresses (any of them works)" in texts(app.share_box)
+    assert "Site addresses" in texts(app.share_box)
 
     # a second identity with no destination yet
     app.go("you")

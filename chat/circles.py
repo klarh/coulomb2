@@ -37,7 +37,7 @@ class CircleChats:
     def _c(self, gid: str) -> bytes:
         cid = circle_of(gid)
         if cid is None or not any(c["cid"] == cid and c["status"] == "in" for c in self.circles.list()):
-            raise ValueError("no such group (or you're no longer in it)")
+            raise ValueError("no such group, or you're no longer in it")
         return cid
 
     def joined(self) -> list[dict]:

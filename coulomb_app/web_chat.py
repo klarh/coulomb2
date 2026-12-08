@@ -492,7 +492,7 @@ class Chat(Part):
                                       "fields": {"conv": cid, "ref": m.get("ref")}},
                     "compose": lambda query: self._composer(
                         sess, here, find_person, query, "send", {"identity": cid}, "messages/edit",
-                        lambda m: {"conv": cid, "ref": m["ref"]}, "Message (end-to-end encrypted)"),
+                        lambda m: {"conv": cid, "ref": m["ref"]}, "Message"),
                     "mark": lambda: msgs and p.mark_read(cid)}
         if kind == "group":
             try:
@@ -569,7 +569,7 @@ class Chat(Part):
                 "compose": (lambda query: withheld_note(r["withheld"], "This room isn't shown on this server"))
                 if r.get("withheld") is not None else lambda query: self._composer(
                     sess, here, find_room, query, "rooms/say", {"room": cid}, "rooms/edit",
-                    lambda m: {"room": cid, "msg": m["id"]}, "Say something (anyone can read it)"),
+                    lambda m: {"room": cid, "msg": m["id"]}, "Say something"),
                 "mark": lambda: p.mark_room_read(cid)}
 
     @staticmethod
@@ -799,7 +799,7 @@ class Chat(Part):
                    "<select name=identity>" + "".join(
                        f"<option value='{_e(f['identity'])}'>{_e(_who(f['name'], f['identity'], local))}</option>"
                        for f in others) + "</select><button>Add</button></form>") if others else ""
-            code = (f"<p class=muted>Group code: <code>{_e(g['code'])}</code> (everyone in the group sees the same)</p>"
+            code = (f"<p class=muted>Group code: <code>{_e(g['code'])}</code></p>"
                     if g.get("code") else "")
             return (top + f"<h2>{_e(g['name'] or 'Unnamed group')} {LOCK}</h2>"
                     f"<h3>{len(g['members'])} in the group</h3><table>{rows}</table>{add}{code}"

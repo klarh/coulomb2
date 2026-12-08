@@ -658,7 +658,7 @@ class Profile:
             raise dst.DestinationError("the home must serve one of your site addresses")
         if ds and canon is not None and not self.repo.store.anchor_complete(self.repo.iid):
             raise dst.DestinationError(
-                "this device holds only part of your site (it joined from a checkpoint), so it can't fill a "
+                "this device joined from a checkpoint and holds only part of your site, so it can't fill a "
                 "new destination: add it on a device that holds everything, e.g. the one that created it")
         pub, secret = dst.split(d)
         if pub["home"]:
@@ -865,7 +865,7 @@ class Profile:
         published = bool(rows) and not behind
         stuck = [r for r in behind if r["error_kind"]]
         if not rows:
-            summary = "Saved on this device only (no destination yet)"
+            summary = "Saved on this device only: no destination yet"
         elif published:
             optional = [r for r in rows if r["pending"] and r["error"]]
             summary = "Published" + (f" ({optional[0]['label']}: {optional[0]['error']})" if optional else "")

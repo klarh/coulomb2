@@ -237,7 +237,7 @@ class Social(Part):
             status = f"<p class=err>Last refresh: {_e(acct.sync_error)}</p>"
         st = p.status()
         if st.get("pending") and any(r.get("error") for r in st.get("destinations", [])):
-            status += f"<p class=err>{_e(st['summary'])} (tried again in the background)</p>"
+            status += f"<p class=err>{_e(st['summary'])}</p>"
         return (f"<p class=muted>Your site: {_e(me['location'])}</p>{status}"
                 + self._compose(sess, "/app/")
                 + f"<div class=bar>{button(sess, 'refresh', 'Refresh', '/app/')}"
@@ -289,7 +289,7 @@ class Social(Part):
                 f"<textarea name=text rows=3 maxlength=5000 placeholder=\"{_e(placeholder)}\"></textarea>"
                 f"<details><summary>Images</summary><input type=file name=images multiple "
                 f"accept='image/png,image/jpeg,image/gif,image/webp'>"
-                f"<input name=alt maxlength=1000 placeholder='Describe them (alt text)'></details>"
+                f"<input name=alt maxlength=1000 placeholder='Alt text'></details>"
                 f"<button>{'Reply' if reply_to else 'Post'}</button></form>")
 
     def _card(self, c: dict, sess: Session, back: str, nested: bool = False, acct: Account | None = None) -> str:

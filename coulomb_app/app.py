@@ -74,7 +74,7 @@ FORMS = {
                           ("token", "Token", "secret", "fine-grained, this repository only, contents: read and write"),
                           ("api", "API URL", "text", "GitHub Enterprise only")]),
     "S3": ("s3", [("endpoint", "Endpoint URL", "text", None), ("bucket", "Bucket", "text", None),
-                  ("region", "Region", "text", "e.g. us-east-1 (R2: auto)"), ("prefix", "Prefix", "text", "optional"),
+                  ("region", "Region", "text", "e.g. us-east-1, or auto for R2"), ("prefix", "Prefix", "text", "optional"),
                   ("access_key", "Access key", "text", None), ("secret_key", "Secret key", "secret", None)]),
     "Folder on this device": ("folder", []),  # see folder_field: a path natively, a picker in a browser
 }
@@ -83,7 +83,7 @@ FORMS = {
 CREATE, JOIN, RECOVER = ("Create a new identity", "Join my identity from another device",
                          "Recover with my recovery key")
 FOLDER = "Folder on this device"
-LATER = "Later (posts stay on this device until then)"
+LATER = "Later"
 INVITE = "An invite to a Coulomb host"
 
 
@@ -776,7 +776,7 @@ class CoulombApp(toga.App):
         if (self.dest_mode.value or "") == INVITE:
             if (self.mode.value or CREATE) != CREATE:
                 return self.set_status("An invite sets up a new identity. To add this device to yours, paste "
-                                       "the code from your other device instead (Devices → Add a device).", "err")
+                                       "the code from your other device instead: Devices → Add a device.", "err")
             passphrase = self.pass_in.value if self.ov.get("needs_passphrase") and WEB else None
             made = await self.run("Creating", "create_from_invite", self.name_in.value, self.invite_in.value,
                                   self.site_in.value, None, passphrase)
@@ -798,7 +798,7 @@ class CoulombApp(toga.App):
         mode = self.mode.value or CREATE
         if mode == RECOVER:
             if not dests:
-                return self.set_status("Recovering needs your home destination (where your site is published).",
+                return self.set_status("Recovering needs the destination your site is published to.",
                                        "err")
             rec = await self.run("Recovering", "recover", self.ident_in.value, loc, self.rec_in.value, dests,
                                  passphrase)
@@ -1265,7 +1265,7 @@ class CoulombApp(toga.App):
         """Swap the card's actions for my labels on it: withdraw one, add one."""
         self.editing.add(c["id"])
         mine = await self.run("Loading", "my_labels", self.pid, c["id"])
-        value = toga.TextInput(placeholder="Label (spam, !warn, …)", style=Pack(flex=1))
+        value = toga.TextInput(placeholder="Label, e.g. spam or !warn", style=Pack(flex=1))
 
         async def apply(v, on):
             if v and await self.run("Labeling", "label", self.pid, c["id"], v, on) is not FAILED:
@@ -1444,7 +1444,7 @@ class CoulombApp(toga.App):
                            ctx["quote"]["id"] if ctx["quote"] else None, ctx.get("draft"))
         if d is not FAILED:
             ctx["draft"] = d
-            self.set_status("Draft saved (sealed: only your devices can read it).", "ok")
+            self.set_status("Draft saved.", "ok")
             await self._drafts_loaded()
 
     async def _drafts_loaded(self):
@@ -1511,7 +1511,7 @@ class CoulombApp(toga.App):
                 self.set_status(f"{name}: only PNG, JPEG, GIF and WebP images up to "
                                 f"{IMAGE_MAX // (1024 * 1024)} MB.", "err")
                 continue
-            imgs.append({"name": name, "data": data, "alt": toga.TextInput(placeholder="Describe it (alt text)")})
+            imgs.append({"name": name, "data": data, "alt": toga.TextInput(placeholder="Alt text")})
         self._show_attachments()
 
     def _show_attachments(self):
@@ -1569,7 +1569,7 @@ class CoulombApp(toga.App):
         asyncio.ensure_future(self._people_loaded())
         return col(
             card(h2("Follow someone"),
-                 muted("Ask them for their identity and site address (they're under You in their app).",
+                 muted("Ask them for their identity and site address, found under You in their app.",
                        margin_bottom=10),
                  field("Identity", self.follow_id), field("Site address", self.follow_url),
                  button("Follow", self.on_follow, "primary")),
@@ -1684,7 +1684,7 @@ class CoulombApp(toga.App):
         locs = who["locations"]
         box.add(muted("Give people your identity and a site address to follow you.", margin_bottom=8),
                 field("Identity", readonly(who["identity"])),
-                field("Site address" if len(locs) == 1 else "Site addresses (any of them works)",
+                field("Site address" if len(locs) == 1 else "Site addresses",
                       col(*[readonly(u) for u in locs])))
 
     async def on_follow(self, widget):
@@ -1943,7 +1943,7 @@ class CoulombApp(toga.App):
                            button("Message", lambda w, f=f: self.open_chat("person", f["identity"], f["name"]),
                                   "quiet"), margin_bottom=M, align_items="center"))
         if not fs:
-            people.add(muted("Follow someone first (under People)."))
+            people.add(muted("Follow someone first, under People."))
         start = row()
         if gs["can_create"]:
             start.add(button(f"{LOCK} New group", lambda w: asyncio.ensure_future(self.open_new_group(gs["kind"])),
@@ -2008,11 +2008,11 @@ class CoulombApp(toga.App):
             return
         self.new_group_name = toga.TextInput(placeholder="e.g. Book club")
         self.new_group_who = [(f["identity"], theme.switch(f["name"] or short_id(f["identity"]))) for f in fs]
-        people = col(*(sw for _, sw in self.new_group_who)) if fs else muted("Follow someone first (under People).")
+        people = col(*(sw for _, sw in self.new_group_who)) if fs else muted("Follow someone first, under People.")
         self.show(col(self.header(), self.nav("messages"), self._back(),
                       card(h2(f"New group {LOCK}"),
                            hint("It works through your sites alone. Changes made at the same moment by two people "
-                                "can conflict (the later one wins); a sequencer under Devices → Live services "
+                                "can conflict, and the later one wins; a sequencer under Devices → Live services "
                                 "removes that, and makes larger groups cheaper.") if kind == "static" else None,
                            field("Name", self.new_group_name),
                            h2("Who's in it"), people,
@@ -2045,9 +2045,9 @@ class CoulombApp(toga.App):
         self.chat_title = col(flex=1)
         self.chat_title.add(h2(name or ""))
         self.msg_list = col()
-        self.msg_in = theme.text_area(2, placeholder={"person": "Message (end-to-end encrypted)",
+        self.msg_in = theme.text_area(2, placeholder={"person": "Message",
                                                       "group": "Message the group",
-                                                      "room": "Say something (anyone can read it)"}[kind])
+                                                      "room": "Say something"}[kind])
         banner, attach = col(), col()
         self._compose_state(cid, self.msg_in, banner, self._chat_loaded)
         self.msg_ctx["attach"] = attach
@@ -2096,7 +2096,7 @@ class CoulombApp(toga.App):
             for m in ms:
                 via = m.get("via", "")
                 m["how"] = " · by inbox" if via == "inbox" else (
-                    " · published (their inbox was unreachable)" if "unreachable" in via else
+                    " · published: their inbox was unreachable" if "unreachable" in via else
                     " · waiting for their inbox" if via.startswith("waiting") else "")
                 m["from"] = "me" if m.get("mine") else cid
             self._thread(ms, names=False)
@@ -2374,7 +2374,7 @@ class CoulombApp(toga.App):
             dv = await self.run("Loading", "delivery", self.pid, cid)
             box.add(h2(f"{self.chat['name'] or short_id(cid)} {LOCK}"), Text(cid, "c-mono", margin_bottom=8))
             if dv is not FAILED and dv["inbox"]:
-                sw = theme.switch("Only by their inbox (never published)", value=dv["mode"] == "required")
+                sw = theme.switch("Only by their inbox, never published", value=dv["mode"] == "required")
                 sw.on_change = self.on_delivery
                 box.add(sw, muted("They have an inbox: messages go there and aren't published. If it's "
                                   "unreachable, they wait and are tried again, then published after 10 minutes "
@@ -2487,13 +2487,12 @@ class CoulombApp(toga.App):
         self.pair_box = col()
         return col(
             card(h2("Add a device"),
-                 muted("Make a code here and paste it into the new device's setup (“Join my identity from "
-                       "another device”). Its request comes back here to grant.", margin_bottom=10),
+                 muted("Make a code here and paste it into the new device's setup, under “Join my identity from "
+                       "another device”. Its request comes back here to grant.", margin_bottom=10),
                  field("How much do you trust it?", self.grant_trust), row(self.grant_history, margin_bottom=M),
                  button("Make a code", self.on_make_code, "primary"), self.pair_box,
                  h2("Or paste a request"),
-                 muted("From a new device set up without a code (or whose request couldn't come back by "
-                       "itself).", margin_bottom=8),
+                 muted("From a new device set up without a code.", margin_bottom=8),
                  self.grant_in, button("Grant", self.on_grant, margin_top=M), self.grant_out),
             card(h2("Admin certificate"),
                  muted("If another device granted this one as an admin, paste the certificate it showed.",
@@ -2512,8 +2511,8 @@ class CoulombApp(toga.App):
             card(h2("Lost the device you started on?"),
                  muted("The device you created this identity on holds its controller key. If it's lost or "
                        "stolen, your recovery key makes this device the controller instead: every other "
-                       "device is cut off after what it already published (grant your other devices again "
-                       "afterwards).", margin_bottom=10),
+                       "device is cut off after what it already published, and has to be granted again.",
+                       margin_bottom=10),
                  field("Recovery key", self.recovery_in),
                  button("Make this device the controller", self.on_replace_controller, "danger")),
         )
@@ -2525,7 +2524,7 @@ class CoulombApp(toga.App):
         if sv is FAILED:
             return
         box.add(muted("Optional servers that add what static hosting can't: an inbox delivers messages "
-                      "without publishing them (and lets people you don't follow write to you); a prekey "
+                      "without publishing them and lets people you don't follow write to you; a prekey "
                       "service gives first messages full forward secrecy. Without them, messages are "
                       "published, sealed.", margin_bottom=8))
         for s in sv["services"]:
@@ -2677,7 +2676,7 @@ class CoulombApp(toga.App):
                                  style=Pack(width=side, height=side, margin_top=8))
         self.pair_box.add(
             muted("Paste this into the new device. It works once, for an hour. It holds what the device needs "
-                  "to publish your site (a token, if your site needs one): keep it to yourself.", margin_top=10),
+                  "to publish your site, such as a token: keep it to yourself.", margin_top=10),
             picture,
             muted("On the new device's setup, choose Scan the code and point it here. Or copy the text:"),
             readonly(made["code"], multiline=True),
@@ -2713,7 +2712,7 @@ class CoulombApp(toga.App):
             return
         self.pair_box.clear()
         self.pair_box.add(Text(f"Granted “{out['label']}”. The new device continues by itself once this is "
-                               "published (in a moment).", style=Pack(margin_top=10)))
+                               "published.", style=Pack(margin_top=10)))
         if out["cert"]:
             self.pair_box.add(muted("Admin certificate for the new device (Devices → Admin certificate):",
                                     margin_top=8), readonly(out["cert"], multiline=True))
@@ -2773,7 +2772,7 @@ class CoulombApp(toga.App):
                        "destination.", margin_bottom=10),
                  self.loc_list,
                  field("Add an address served elsewhere", self.new_loc,
-                       "For an address this device doesn't publish to (another device or service does). "
+                       "For an address another device or service publishes to. "
                        "To publish to it from here, add a destination below."),
                  button("Add address", self.on_add_location)),
             card(h2("Where your posts go"),
@@ -2782,7 +2781,7 @@ class CoulombApp(toga.App):
                  self.dest_list, self.dest_summary,
                  button("Publish now", lambda w: self.publish_soon(reset=True), margin_top=M)),
             card(h2("Add a destination"), field("Kind", self.add_kind), self.add_fields,
-                 field("Site address it serves", self.add_serves, "Leave empty for a plain copy (a backup)."),
+                 field("Site address it serves", self.add_serves, "Leave empty for a plain copy, such as a backup."),
                  self.add_list,
                  self.add_required,
                  hint("Required: a post counts as published only once it's here too. Optional mirrors are "
@@ -2826,7 +2825,7 @@ class CoulombApp(toga.App):
             chooser = row(self.folder_path, button("Choose…", self.on_choose_folder, margin_left=M),
                           align_items="center")
         return col(
-            field("Folder", chooser, "An empty folder (or a new one) is claimed for this identity's site. A "
+            field("Folder", chooser, "An empty or new folder is claimed for this identity's site. A "
                                      "folder holding another identity's site is refused."),
             col(self.folder_adopt, hint("Files already there are kept; each is copied to .coulomb-backup "
                                         "before the site first replaces it."), margin_bottom=10),
@@ -2856,7 +2855,7 @@ class CoulombApp(toga.App):
 
         fs = browser_fs()
         if not fs.supported():
-            self.set_status("This browser can't write to folders on your computer (Chrome and Edge can). "
+            self.set_status("This browser can't write to folders on your computer; Chrome and Edge can. "
                             "Your posts are still kept in this browser.", "err")
             return
         dest_id = "d" + os.urandom(5).hex()
@@ -2877,8 +2876,8 @@ class CoulombApp(toga.App):
             self.folder_label.text = (f"“{name}” already has files ({', '.join(info['sample'])}{more}). Turn on "
                                       "“Use it even if it already has files” to use it anyway.")
         else:
-            self.folder_label.text = f"“{name}”" + (" (your site is already here)" if info["state"] == "claimed"
-                                                    else " (empty)")
+            self.folder_label.text = f"“{name}”" + (" · your site is already here" if info["state"] == "claimed"
+                                                    else " · empty")
 
     async def refresh_destinations(self):
         st = await self.run("Loading", "status", self.pid)
@@ -3007,7 +3006,7 @@ class CoulombApp(toga.App):
         sec = self.ov.get("security") or {}
         store = {"android-keystore": "the Android Keystore", "ios-keychain": "the iOS Keychain",
                  "keyring": "the system keyring", "passphrase": "your passphrase",
-                 "file": "a file on this device (no keystore found)"}.get(sec.get("store"), sec.get("store", ""))
+                 "file": "a file on this device, as no keystore was found"}.get(sec.get("store"), sec.get("store", ""))
         asyncio.ensure_future(self._share_card(self.share_you))
         self.prof_name = toga.TextInput(value=me["name"])
         self.prof_bio = theme.text_area(2, placeholder="A line about you")

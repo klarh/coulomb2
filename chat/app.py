@@ -240,7 +240,7 @@ class Chat:
     def edit_message(self, conv, ref: bytes, text: str) -> bytes:
         text = text.strip()
         if not text:
-            raise ValueError("empty message (delete it instead)")
+            raise ValueError("empty message: delete it instead")
         if circle_of(conv):
             return self.circle_chats.edit(conv, ref, text[:4000])
         try:
@@ -450,7 +450,7 @@ class Chat:
             return self.circle_chats.group(gid)
         g = next((x for x in self.repo.dm.all_groups() if x["id"] == gid), None)
         if g is None:
-            raise ValueError("no such group (or you're no longer in it)")
+            raise ValueError("no such group, or you're no longer in it")
         return g
 
     def create_group(self, name: str, iids: list[bytes]) -> str:

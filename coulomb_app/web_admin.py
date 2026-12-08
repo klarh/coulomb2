@@ -139,7 +139,7 @@ class Admin:
                 + (f"<input type=hidden name=report value='{_e(report)}'>" if report else "")
                 + "<input type=hidden name=back value='/app/admin'>"
                 f"<select name=action>{opts}</select>"
-                "<input name=reason maxlength=2000 required placeholder='Reason (the author is told)'>"
+                "<input name=reason maxlength=2000 required placeholder='Reason, for the author'>"
                 f"{keep}<button>Decide</button></form>")
 
     def _author_action(self, iid: bytes) -> str:

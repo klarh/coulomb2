@@ -1204,7 +1204,7 @@ class Web:
         got = acct.p.approve_device(form["pair_id"], form["request"])
         sess.pairing = None
         if got.get("cert"):
-            raise ValueError("couldn't send the approval to the new device (the inbox is unreachable)")
+            raise ValueError("couldn't reach the new device's inbox")
         return f"Added {got['label']}. It finishes setting up by itself."
 
     # --- pages (each runs on the account's thread) ------------------------------------------
@@ -1295,14 +1295,14 @@ class Web:
 
         p = acct.p
         rows = "".join(
-            f"<tr><td>{_e(d['label'] or 'device')}{' <span class=muted>(this one: the web)</span>' if d['this'] else ''}"
+            f"<tr><td>{_e(d['label'] or 'device')}{' <span class=muted>· this one</span>' if d['this'] else ''}"
             f"</td><td class=muted>{'publishes' if d['publisher'] else ''}{'' if d['active'] else ' · removed'}</td>"
             f"<td class=muted>{_when(d['at'])}</td></tr>" for d in p.devices())
         out = f"<h2>Your devices</h2><table>{rows}</table>" + self._trust_form(acct, sess) + "<h2>Add a device</h2>"
         if sess.pairing is None:
             return out + self._consent_form(acct, sess) + (
                 "<p>Use Coulomb on your phone or computer too: make a code here, then in the app's setup "
-                "choose <i>Join my identity from another device</i> and scan it (or paste its text).</p>"
+                "choose <i>Join my identity from another device</i> and scan it or paste its text.</p>"
                 f"<form method=post action=/app/devices/code>{csrf(sess)}"
                 "<input type=hidden name=back value=/app/devices>"
                 "<label class=check><input type=checkbox name=admin value=1> It may manage devices too (admin)"
@@ -1318,7 +1318,7 @@ class Web:
                 f"<details><summary>The code as text</summary><textarea readonly rows=4>{_e(code)}</textarea>"
                 "</details>")
         if not reqs:
-            out += "<p class=muted data-wait=device>Waiting for the new device… (this page checks by itself)</p>"
+            out += "<p class=muted data-wait=device>Waiting for the new device…</p>"
         for r in reqs:
             approve = button(sess, "devices/approve", "They match: add it", "/app/devices", "primary",
                                    pair_id=r["id"], request=r["request"])
@@ -1409,8 +1409,7 @@ class Web:
         ) if signup_form else ""
         return ((f"<p class=err>{_e(error)}</p>" if error else "")
                 + "<p>A Coulomb server for trying things out: your own site, posts and messages, from the "
-                "browser. (Whoever runs this server can act as you while you're signed in: the app keeps your "
-                "keys on your own devices instead, and you can move to it later.)</p>"
+                "browser.</p>"
                 "<div class=two><form method=post action=/app/login data-kdf=login><h2>Sign in</h2>"
                 "<label>Site name <input name=name autocomplete=username autocapitalize=none required></label>"
                 "<label>Password <input name=password type=password autocomplete=current-password required>"

@@ -115,7 +115,7 @@ class Rooms:
 
     def _remember(self, rid: bytes, loc: str):
         if self.repo.authority.box is None:
-            raise RoomError("this device can't keep your rooms yet (it has no box key)")
+            raise RoomError("this device can't keep your rooms yet: it has no box key")
         self.repo.box.put({"type": JOINED, "room": rid, "location": loc})
 
     def leave(self, rid: bytes):
@@ -291,7 +291,7 @@ class Rooms:
         e = self._own(eid)
         text = text.strip()
         if not text and not e.record.get("embeds"):
-            raise RoomError("empty message (delete it instead)")
+            raise RoomError("empty message: delete it instead")
         out = self.repo.edit(eid, {**e.record, "text": text[:TEXT_MAX]})
         self._queue(_room_of(e.record), eid)
         return out
@@ -304,7 +304,7 @@ class Rooms:
     def react(self, rid: bytes, target: bytes, key: str, on: bool = True) -> bytes | None:
         key = " ".join(str(key).split())
         if not 0 < len(key) <= REACTION_MAX:
-            raise RoomError("a reaction is a short text (an emoji)")
+            raise RoomError("a reaction is an emoji")
         self._member(rid)
         mine = [e for e in self._mine(links_prefix("chat-react", target)) if (e.record or {}).get("key") == key]
         if on:
