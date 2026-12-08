@@ -70,13 +70,14 @@ PROFILE_METHODS = {"whoami", "check_grant", "grant", "install_admin", "add_devic
                    "chats", "set_rooms_in_list", "mark_room_read", "receive", "unread", "unseen", "message_image",
                    "circles", "circle", "circle_create", "circle_add", "circle_remove", "circle_admin",
                    "circle_rotation", "circle_leave", "spaces", "circle_of",
-                   "circle_invites", "circle_join", "chat_health", "fix_chat", "dismiss_unopened", "chat_away", "dismiss_away", "search_messages"}
+                   "circle_invites", "circle_join", "chat_health", "fix_chat", "dismiss_unopened", "chat_away", "dismiss_away", "search_messages",
+                   "messages_missing", "restart_messages", "start_new_box"}
 READ_ONLY = {"overview", "security", "private_state", "whoami", "timeline", "status", "destinations", "following", "locations",
              "view", "blob", "about", "devices", "preferences", "conversations", "conversation", "conversation_page",
              "find_message", "room_message", "drafts", "services", "delivery",
              "box_backup", "groups", "group", "rooms", "room", "listed_rooms", "chats", "unread", "unseen", "message_image",
              "circles", "circle", "spaces", "circle_of", "chat_health", "chat_away", "circle_invites",
-             "search_messages"}
+             "search_messages", "messages_missing"}
 
 
 class Locked(RuntimeError):
@@ -295,6 +296,29 @@ class Client:
             if key is None:
                 return None
             self._private_vault = Vault(key)
+        return self._private_vault
+
+    def private_vault_anew(self):
+        """(A device restored without its private tier.) The private tier's
+        vault to start it again: the key here if it still opens, else a new
+        one (a key restored from elsewhere can't be used). Raises Locked
+        until the platform has the user."""
+        if self.private_master is None:
+            return SAME
+        from .secrets import SecretsLocked
+
+        try:
+            key = self.private_master.load()
+        except SecretsLocked:
+            raise Locked("unlock this device first") from None
+        except SecretsError:
+            key = None
+        if key is None:
+            try:
+                key = self.private_master.create()
+            except SecretsLocked:
+                raise Locked("unlock this device first") from None
+        self._private_vault = Vault(key)
         return self._private_vault
 
     def private_state(self) -> str:

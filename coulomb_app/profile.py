@@ -1304,6 +1304,21 @@ class Profile:
             return None
         return self._msg(self.chat._shown(x))
 
+    def messages_missing(self) -> bool:
+        """This device was restored without its messages (`Repo.private_missing`)."""
+        return self.repo.private_missing
+
+    def restart_messages(self) -> dict:
+        """Start this device's messages again (`Repo.restart_private`):
+        {"elsewhere": whether another device will send the box's keys}."""
+        return {"elsewhere": self.repo.restart_private(self.client.private_vault_anew())}
+
+    def start_new_box(self):
+        """(No device or backup key holds the box's keys.) A new box: what
+        the old keys sealed stays unreadable."""
+        self._require_admin("start a new box")
+        self.repo.start_new_box()
+
     def search_messages(self, q: str, limit: int = 20, before: str | None = None) -> dict:
         """Messages (in conversations and groups) with every word of `q`, as
         they read now, newest first: from this device's own index, which

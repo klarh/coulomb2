@@ -1746,6 +1746,34 @@ class CoulombApp(toga.App):
             self.list_sig = None
             await self._chats_loaded()
 
+    async def on_restart_messages(self, widget):
+        got = await self.run("Setting up", "restart_messages", self.pid)
+        if got is FAILED and await self._confirm_device_credential():  # (Android: the screen lock first)
+            got = await self.run("Setting up", "restart_messages", self.pid)
+        if got is FAILED:
+            return
+        self.publish_soon(reset=True)
+        if got["elsewhere"]:
+            self.set_status("Your other devices send the keys at their next sync.", "ok")
+            self.list_sig = None
+            return await self._chats_loaded()
+        self.list_sig = "missing-keys"
+        box = self.chats_box
+        box.clear()
+        box.add(muted("No other device holds your messages' keys.", margin_bottom=8),
+                button("Restore with a box backup key", lambda w: self.go("devices"), "primary"),
+                button("Start without them", self._new_box_prompt, "quiet", margin_top=M))
+
+    def _new_box_prompt(self, widget):
+        async def really(w):
+            if await self.run("Saving", "start_new_box", self.pid) is not FAILED:
+                self.publish_soon(reset=True)
+                self.list_sig = None
+                await self._chats_loaded()
+        self.chats_box.remove(widget)
+        self.chats_box.add(muted("Old messages and private follows stay unreadable.", margin_top=M),
+                           button("Start without them", really, "danger"))
+
     async def on_unlock_private(self, widget):
         """The private tier (C.K.4): on Android, the device credential first
         if the screen wasn't unlocked lately; iOS asks by itself."""
@@ -1782,6 +1810,15 @@ class CoulombApp(toga.App):
 
     async def _chats_loaded(self):
         kind = getattr(self, "chat_filter", None)
+        if not WEB and await self.call("messages_missing", self.pid):  # (restored without them: C.K.4)
+            if self.list_sig not in ("missing", "missing-keys"):
+                self.list_sig = "missing"
+                self.chats_box.clear()
+                self.chats_box.add(muted("This device's messages weren't restored with it.", margin_bottom=8),
+                                   button("Set them up again", self.on_restart_messages, "primary"))
+            return
+        if self.list_sig == "missing-keys":
+            return
         if not WEB and await self.call("private_state") == "locked":
             if self.list_sig is None:  # (first look: Android opens silently after a screen unlock, iOS asks)
                 with contextlib.suppress(Exception):

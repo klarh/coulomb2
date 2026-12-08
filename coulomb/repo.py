@@ -435,6 +435,40 @@ class Repo:
         return (self.vault is not None and self.path is not None and not self._legacy
                 and self.keys.get("dbox_pub") is not None and not (self.private_dir / "keys.sealed").exists())
 
+    def restart_private(self, vault) -> bool:
+        """(`private_missing`: restored without its private tier.) Start it
+        again under `vault`: a new delivery key, no messaging state; device
+        keys published anew (peers' sessions with this device reset), and
+        the box keyring delivered again by another trusted device. Returns
+        whether one can: False, the box's keys are only in its backup
+        (`restore_box`), or a new box (`start_new_box`) leaves them behind."""
+        if not self.private_missing:
+            raise RepoError("this device's messages are here")
+        self._private_vault = self.vault if vault is SAME else vault
+        self._drop_messaging()  # (anything left over from before)
+        for k in PRIVATE_KEYS:
+            self.keys.pop(k, None)
+        self.keys["dbox"] = hpke.xwing_generate()
+        self._save_keys()
+        if self.box_trusted():
+            self.dm.ensure_devkeys(force=True)
+        return self._box_elsewhere()
+
+    def _box_elsewhere(self) -> bool:
+        """Another active device trusted with the box, that could deliver its keys."""
+        me = self.keys.get("wid")
+        return any(w != me and g.get("end") is None and g.get("box", True) is not False
+                   for w, g in self.authority.writers.items())
+
+    def start_new_box(self):
+        """(No device holds the box's keys, and no backup key: they're gone.)
+        A new box key from this device: what was sealed under the old keys
+        stays unreadable."""
+        box = self.authority.box
+        if box is not None and box["n"] in self.box_keyring():
+            raise RepoError("this device holds the box's keys")
+        self._rotate_box(lambda box: self._publish_authority(box=box))
+
     def _load_tiers(self):
         """At open: move the private tier's files into private/, read the
         private and controller tiers that are open, and finish moving keys
@@ -1206,18 +1240,21 @@ class Repo:
         return True
 
     def _deliver_keyrings(self) -> bool:
-        """The keyring to each trusted device whose latest one lacks the current key."""
+        """The keyring to each trusted device whose latest one (sealed to its
+        current delivery key: a device set up again has a new one) lacks the
+        current key."""
         box = self.authority.box
         ring = self.box_keyring()
         if box is None or box["n"] not in ring:
             return False
-        have: dict[bytes, int] = {}
+        have: dict[tuple[bytes, bytes], int] = {}
         for rec in self._keyring_records():
             if rec.get("box") != OWN:
-                have[rec["wid"]] = max(have.get(rec["wid"], 0), rec["n"])
+                k = (rec["wid"], rec.get("dbox") or b"")
+                have[k] = max(have.get(k, 0), rec["n"])
         items = None
         for wid, dbox in self._device_dboxes(trusted=True).items():
-            if have.get(wid, 0) < box["n"]:
+            if have.get((wid, dbox), 0) < box["n"]:
                 items = items or [[n, *k] for n, k in sorted(ring.items())]
                 self.create(keyring_record(self.iid, wid, dbox, items))
         return items is not None

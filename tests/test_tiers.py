@@ -176,3 +176,58 @@ def test_an_admin_without_the_box_has_a_trusted_device_replace_it(world):
     server.pull(world.fetcher)
     server.revoke_device(phone.keys["wid"])
     assert server.authority.box.get("stale")
+
+
+def test_a_device_restored_without_its_messages(world):
+    """Restored from a backup that left out private/ (C.K.4): it says so; set
+    up again, it has a new delivery key and the box's keys come from
+    another device. Alone, it can start a new box instead."""
+    import shutil
+
+    every, private, _ = vaults()
+    world.host("alice")
+    alice, _ = Repo.new(world.tmp / "devices" / "alice", [world.url("alice")], clock=world.clock, vault=every,
+                        private_vault=private)
+    alice.box.put({"type": "note", "text": "kept"})
+    world.publish(alice, "alice")
+    pv, pp = Vault(os.urandom(32)), Vault(os.urandom(32))
+    phone = Repo.join(world.tmp / "devices" / "phone", alice.iid, alice.envelope_bytes, "phone", clock=world.clock,
+                      vault=pv, private_vault=pp)
+    alice.grant_device(phone.device_request())
+    world.publish(alice, "alice")
+    phone.refresh_identity(world.fetcher)
+    phone.pull(world.fetcher)
+    alice.box_upkeep()
+    world.publish(alice, "alice")
+    phone.refresh_identity(world.fetcher)
+    phone.pull(world.fetcher)
+    assert [i["text"] for _, i in phone.box.items()] == ["kept"]
+
+    # the phone, restored elsewhere: its private/ wasn't in the backup
+    p, old_dbox = phone.path, phone._dbox_pub()
+    phone.store.close()
+    shutil.rmtree(p / "private")
+    restored = Repo.open(p, clock=world.clock, vault=pv, private_vault=None)
+    assert restored.private_missing
+    assert restored.restart_private(Vault(os.urandom(32))) is True  # (alice can send the keys)
+    assert not restored.private_missing and restored._dbox_pub() != old_dbox
+    restored.build()
+    world.publish(restored, "alice")
+    alice.pull(world.fetcher)
+    alice.box_upkeep()  # (delivers the keyring to its new delivery key)
+    world.publish(alice, "alice")
+    restored.pull(world.fetcher)
+    assert [i["text"] for _, i in restored.box.items()] == ["kept"]
+
+    # alone: alice restored too, the phone revoked; no device holds the box
+    alice.revoke_device(restored.keys["wid"])
+    world.publish(alice, "alice")
+    a, n = alice.path, alice.authority.box["n"]
+    alice.store.close()
+    shutil.rmtree(a / "private")
+    lone = Repo.open(a, clock=world.clock, vault=every, private_vault=None)
+    assert lone.private_missing and lone.restart_private(Vault(os.urandom(32))) is False
+    lone.start_new_box()
+    assert lone.authority.box["n"] > n and lone.authority.box["n"] in lone.box_keyring()
+    lone.box.put({"type": "note", "text": "new"})
+    assert [i["text"] for _, i in lone.box.items()] == ["new"]
