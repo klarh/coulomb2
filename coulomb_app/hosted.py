@@ -131,6 +131,10 @@ ALL_TOO_MANY = 10  # failed sign-ins for any names within ALL_PAUSE_S, then a pa
 ALL_PAUSE_S = 10  # (each try costs a passphrase derivation: guessing across names is capped too)
 
 
+PRIVATE_OPS = {"lease": "_op_lease", "chunks": "_op_chunks", "feed": "_op_feed", "device": "_op_device",
+               "change": "_op_change"}  # /app/private/<op> -> Web's method
+
+
 class Account:
     """A signed-in account: its Client, used only on its own thread (its
     stores are SQLite connections, which belong to the thread that opened
@@ -886,63 +890,77 @@ class Web:
             return self.devices[name]
 
     def _private_op(self, acct: Account, op: str, req: dict):
-        dev, p = self._device(acct.name), acct.p
-        if op == "lease":
-            push = self._push_service()
-            web = {"public": self.public, "local": self.local_names(),
-                   "parts": [x.name for x in self.parts] + (["webpush"] if push and push.get("vapid") else []),
-                   "sites_url": self.host.sites_url, "name": acct.name}
-            return {**dev.lease(), "inbox": self.inbox_url(acct.name), "identity": p.repo.iid, "web": web,
-                    "push": push, "server": p.repo.keys["wid"], "handback": self._server_trust(acct) == "full"}
+        """/app/private/<op> (the browser device's endpoints; None: no such op)."""
+        do = getattr(self, PRIVATE_OPS[op]) if op in PRIVATE_OPS else None
+        return None if do is None else do(acct, self._device(acct.name), acct.p, req)
+
+    def _op_lease(self, acct: Account, dev: BrowserDevice, p, req: dict):
+        """The browser device's lease: what it needs to start (C.L.7)."""
+        push = self._push_service()
+        web = {"public": self.public, "local": self.local_names(),
+               "parts": [x.name for x in self.parts] + (["webpush"] if push and push.get("vapid") else []),
+               "sites_url": self.host.sites_url, "name": acct.name}
+        return {**dev.lease(), "inbox": self.inbox_url(acct.name), "identity": p.repo.iid, "web": web,
+                "push": push, "server": p.repo.keys["wid"], "handback": self._server_trust(acct) == "full"}
+
+    def _op_chunks(self, acct: Account, dev: BrowserDevice, p, req: dict):
+        """Blocks of its sealed state."""
         token = req.get("token")
-        if op == "chunks":
-            return {"chunks": dev.chunks(token, list(req.get("names") or []))}
-        if op == "feed":
-            dev.check(token)
-            return dev.feed(p.repo, int(req.get("since") or 0))
-        if op == "device":
-            dev.check(token)
-            request = dict(req["request"])
-            old = p.repo.authority.writers.get(dev.wid) if dev.wid else None
-            if old is not None and old["key"] == request.get("key"):
-                return {"wid": dev.wid}
-            if self._server_trust(acct) != "posts":
-                raise ValueError("this account trusts the server with its messages")
-            if old is not None and old.get("end") is None:
-                p.repo.revoke_device(dev.wid)  # (its state never reached us: that device is gone)
-            request["inbox"] = [self.inbox_url(acct.name)]
-            dev.set_wid(p.repo.grant_device(request, views=(), box=True))
-            if p.repo.box_trusted():
-                # the switch-over: messages are the browser device's from now on; this device drops
-                # the box and its messaging state, and the browser proposes a new box key (C.K.3)
-                p.repo.set_device_box(p.repo.keys["wid"], False)
-            p.flush()
+        return {"chunks": dev.chunks(token, list(req.get("names") or []))}
+
+    def _op_feed(self, acct: Account, dev: BrowserDevice, p, req: dict):
+        """What reached the account since `since`, for the device to read."""
+        token = req.get("token")
+        dev.check(token)
+        return dev.feed(p.repo, int(req.get("since") or 0))
+
+    def _op_device(self, acct: Account, dev: BrowserDevice, p, req: dict):
+        """Its device, granted (posts-only trust: the switch-over of messaging to it)."""
+        token = req.get("token")
+        dev.check(token)
+        request = dict(req["request"])
+        old = p.repo.authority.writers.get(dev.wid) if dev.wid else None
+        if old is not None and old["key"] == request.get("key"):
             return {"wid": dev.wid}
-        if op == "change":
-            files = dict(req.get("files") or {})
+        if self._server_trust(acct) != "posts":
+            raise ValueError("this account trusts the server with its messages")
+        if old is not None and old.get("end") is None:
+            p.repo.revoke_device(dev.wid)  # (its state never reached us: that device is gone)
+        request["inbox"] = [self.inbox_url(acct.name)]
+        dev.set_wid(p.repo.grant_device(request, views=(), box=True))
+        if p.repo.box_trusted():
+            # the switch-over: messages are the browser device's from now on; this device drops
+            # the box and its messaging state, and the browser proposes a new box key (C.K.3)
+            p.repo.set_device_box(p.repo.keys["wid"], False)
+        p.flush()
+        return {"wid": dev.wid}
 
-            def verify(files):  # the server's device pulls the commits: refused if they don't hold
-                wid = dev.wid
-                if wid is None:
-                    raise ValueError("no browser device yet")
-                fetcher = dev.overlay(p.repo.fetcher or self.fetcher, self.inbox_url(acct.name), files)
-                got = p.repo.pull(fetcher, writers=[wid]).get(wid) or {}
-                if got.get("fork"):
-                    raise ValueError("those commits fork the device's chain")
+    def _op_change(self, acct: Account, dev: BrowserDevice, p, req: dict):
+        """Its state changed: new blocks, and commits the server's device pulls."""
+        token = req.get("token")
+        files = dict(req.get("files") or {})
 
-            version = dev.change(token, int(req["version"]), dict(req.get("put") or {}),
-                                 list(req.get("drop") or []), files, verify)
-            if "reads" in req and dev.set_reads(dict(req["reads"])):
-                acct.woken = True  # (new people or tags to read: sync soon)
-            if isinstance(req.get("mailbox"), bytes) and req["mailbox"] != dev.mailbox:
-                dev.set_mailbox(req["mailbox"])  # (where its wake-ups land: they sync this account)
-                self._reindex(acct)
-            if files:
-                p.flush()
-            if req.get("handed") and self._server_trust(acct) == "full" and self._hand_back(acct, dev):
-                return {"version": version, "done": True}
-            return {"version": version, "handback": self._server_trust(acct) == "full"}
-        return None
+        def verify(files):  # the server's device pulls the commits: refused if they don't hold
+            wid = dev.wid
+            if wid is None:
+                raise ValueError("no browser device yet")
+            fetcher = dev.overlay(p.repo.fetcher or self.fetcher, self.inbox_url(acct.name), files)
+            got = p.repo.pull(fetcher, writers=[wid]).get(wid) or {}
+            if got.get("fork"):
+                raise ValueError("those commits fork the device's chain")
+
+        version = dev.change(token, int(req["version"]), dict(req.get("put") or {}),
+                             list(req.get("drop") or []), files, verify)
+        if "reads" in req and dev.set_reads(dict(req["reads"])):
+            acct.woken = True  # (new people or tags to read: sync soon)
+        if isinstance(req.get("mailbox"), bytes) and req["mailbox"] != dev.mailbox:
+            dev.set_mailbox(req["mailbox"])  # (where its wake-ups land: they sync this account)
+            self._reindex(acct)
+        if files:
+            p.flush()
+        if req.get("handed") and self._server_trust(acct) == "full" and self._hand_back(acct, dev):
+            return {"version": version, "done": True}
+        return {"version": version, "handback": self._server_trust(acct) == "full"}
 
     def _hand_back(self, acct: Account, dev: BrowserDevice) -> bool:
         """(Trusting the server again.) Once this device holds the box key the
