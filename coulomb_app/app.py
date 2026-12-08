@@ -29,7 +29,8 @@ from toga.style import Pack
 
 from microblog import render
 
-from . import theme
+from . import choices, theme
+from .choices import DEVICE_TRUST, DEVICE_TRUST_DEFAULT
 from .theme import (
     M,
     Text,
@@ -64,8 +65,6 @@ VIEWS = (("home", "Home"), ("site", "Site"), ("people", "People"), ("messages", 
          ("publish", "Publish"), ("you", "You"))
 ACCOUNT = ("devices", "publish", "you")  # (with circles, these are the account's own, behind ⚙)
 # how much a new device is trusted: (admin: adds and removes devices, box: reads messages and circles)
-TRUST = {"Fully": (True, True), "With messages": (False, True), "With posts only": (False, False)}
-TRUST_DEFAULT = "With messages"
 SPACE = (("circle-feed", "Feed"), ("circle-chat", "Chat"), ("circle-members", "Members"))
 
 # destination forms: (field, label, input: text | secret | switch | folder, hint) per kind, in the order shown
@@ -1896,20 +1895,18 @@ class CoulombApp(toga.App):
 
     def _index_setting(self, pol: dict, hosts: list[dict]):
         """What this device indexes for search: its own choice (`chat.search`)."""
-        from chat.search import DAYS, MAX_MB
+        switches = {k: theme.switch(label, value=pol[k]) for k, label in choices.SEARCH_KINDS}
 
-        switches = {k: theme.switch(label, value=pol[k]) for k, label in
-                    (("messages", "Messages"), ("circles", "Circle posts"), ("rooms", "Rooms"))}
-        days = {"Everything" if d is None else f"Last {d} days": d for d in DAYS}
-        sizes = {"No limit" if m is None else f"Up to {m} MB": m for m in MAX_MB}
-        pick_days = theme.selection(list(days))
-        pick_days.value = next(k for k, v in days.items() if v == pol["days"])
-        pick_size = theme.selection(list(sizes))
-        pick_size.value = next(k for k, v in sizes.items() if v == pol["max_mb"])
-        remotes = {"No other device": None} | {h["label"] or f"device {h['wid'][:6]}": h["wid"] for h in hosts}
-        pick_remote = theme.selection(list(remotes))
-        pick_remote.value = next((k for k, v in remotes.items() if v == pol["remote"]), "No other device")
-        answer = theme.switch("Search for my other devices", value=pol["answer"])
+        def pick(options, current):  # (label -> value, and its selection)
+            by_label = {label: v for v, label in options}
+            got = theme.selection(list(by_label))
+            got.value = next((label for v, label in options if v == current), options[0][1])
+            return by_label, got
+
+        days, pick_days = pick(choices.SEARCH_DAYS, pol["days"])
+        sizes, pick_size = pick(choices.SEARCH_SPACE, pol["max_mb"])
+        remotes, pick_remote = pick(choices.search_remotes(hosts), pol["remote"])
+        answer = theme.switch(choices.SEARCH_ANSWER, value=pol["answer"])
 
         async def save(w):
             got = await self.run("Saving", "set_search_policy", self.pid,
@@ -1917,9 +1914,9 @@ class CoulombApp(toga.App):
                                  days[str(pick_days.value)], sizes[str(pick_size.value)],
                                  remotes[str(pick_remote.value)], answer.value)
             if got is not FAILED:
-                self.set_status(f"Saved · about {got['bytes'] / 1_000_000:.1f} MB", "ok")
+                self.set_status(f"Saved · {choices.size(got['bytes'])}", "ok")
 
-        return col(muted(f"Search on this device · about {pol['bytes'] / 1_000_000:.1f} MB", margin_top=10),
+        return col(muted(f"Search on this device · {choices.size(pol['bytes'])}", margin_top=10),
                    *[row(sw) for sw in switches.values()],
                    row(muted("Index", margin_right=M), pick_days, align_items="center"),
                    row(muted("Space", margin_right=M), pick_size, align_items="center"),
@@ -2475,7 +2472,7 @@ class CoulombApp(toga.App):
 
     def view_devices(self):
         self.grant_in = theme.text_area(3, placeholder="request from the new device")
-        self.grant_trust = toga.Selection(items=list(TRUST), value=TRUST_DEFAULT)
+        self.grant_trust = toga.Selection(items=list(DEVICE_TRUST), value=DEVICE_TRUST_DEFAULT)
         self.grant_history = theme.switch("Give it this device's message history")
         self.grant_out = col()
         self.cert_in = toga.TextInput(placeholder="admin certificate")
@@ -2666,7 +2663,7 @@ class CoulombApp(toga.App):
             self.show_recovery(out["recovery"], replaced=True)
 
     async def on_make_code(self, widget):
-        admin, box = TRUST[self.grant_trust.value]
+        admin, box = DEVICE_TRUST[self.grant_trust.value]
         made = await self.run("Making a code", "add_device_code", self.pid, admin, self.grant_history.value, box)
         if made is FAILED:
             return
@@ -2734,7 +2731,7 @@ class CoulombApp(toga.App):
             button("Grant", self.on_grant_confirmed, "primary"))
 
     async def on_grant_confirmed(self, widget):
-        admin, box = TRUST[self.grant_trust.value]
+        admin, box = DEVICE_TRUST[self.grant_trust.value]
         cert = await self.act("Granting", "grant", self.pid, self.grant_in.value, admin, self.grant_history.value,
                               box)
         if cert is not FAILED:

@@ -68,6 +68,7 @@ from coulomb.transport import MirrorFetcher
 from coulomb.vault import Vault, VaultError, write_atomic
 from microblog import render
 
+from . import choices
 from .browser_device import BrowserDevice, LeaseError, Reads
 from .controller import Client
 from .secrets import (
@@ -112,8 +113,6 @@ def _asset(name: str) -> bytes:
 COOKIE = "coulomb_session"
 PYODIDE_CDN = "https://cdn.jsdelivr.net/pyodide/v0.27.7/full/"  # (--web-pyodide: where pages load Pyodide)
 # how much an account trusts this server (C.L.7): its own choice, at sign-up and on Devices
-SERVER_TRUST = {"full": "Fully: it can read your messages and circles",
-                "posts": "With your posts only: messages and circles open in your browser"}
 BROWSER_SYNC_S = 20  # (how often an open page's browser device syncs)
 BUNDLED = ("coulomb", "microblog", "chat", "coulomb_app")  # (the Python a browser device runs)
 PARTS = {"social": Social, "chat": Chat}  # (in the order they show)
@@ -963,7 +962,7 @@ class Web:
 
     def _trust_choice(self, current: str) -> str:
         return "".join(f"<label><input type=radio name=level value={k}{' checked' if k == current else ''}> {v}</label>"
-                       for k, v in SERVER_TRUST.items())
+                       for k, v in choices.SERVER_TRUST)
 
     def _trust_form(self, acct: Account, sess: Session) -> str:
         if not self.browser_device:

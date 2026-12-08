@@ -23,11 +23,11 @@ import time
 import urllib.parse
 from typing import TYPE_CHECKING
 
-from chat.search import DAYS, MAX_MB
 from microblog import render
 from microblog.schema import REACTION_MAX
 from microblog.text import esc, render_text
 
+from . import choices
 from .webpage import (
     Fragment,
     Part,
@@ -273,17 +273,17 @@ class Chat(Part):
             return f"<option value='{'' if v is None else v}'{' selected' if v == cur else ''}>{label}</option>"
 
         checks = "".join(f"<label><input type=checkbox name={k}{' checked' if pol[k] else ''}> {label}</label>"
-                         for k, label in (("messages", "Messages"), ("circles", "Circle posts"), ("rooms", "Rooms")))
-        days = "".join(opt(d, "Everything" if d is None else f"Last {d} days", pol["days"]) for d in DAYS)
-        mb = "".join(opt(m, "No limit" if m is None else f"Up to {m} MB", pol["max_mb"]) for m in MAX_MB)
+                         for k, label in choices.SEARCH_KINDS)
+        days = "".join(opt(d, label, pol["days"]) for d, label in choices.SEARCH_DAYS)
+        mb = "".join(opt(m, label, pol["max_mb"]) for m, label in choices.SEARCH_SPACE)
         remote = ""
         if hosts:
-            remote = ("<label>Also search on <select name=remote>" + opt(None, "No other device", pol["remote"])
-                      + "".join(opt(h["wid"], _e(h["label"] or "device"), pol["remote"]) for h in hosts)
+            remote = ("<label>Also search on <select name=remote>"
+                      + "".join(opt(w, _e(label), pol["remote"]) for w, label in choices.search_remotes(hosts))
                       + "</select></label>")
         answer = (f"<label><input type=checkbox name=answer{' checked' if pol['answer'] else ''}> "
-                  "Search for my other devices</label>")
-        return (f"<details class=search-index><summary>Search on this device ({_size(pol['bytes'])})</summary>"
+                  f"{choices.SEARCH_ANSWER}</label>")
+        return (f"<details class=search-index><summary>Search on this device ({choices.size(pol['bytes'])})</summary>"
                 f"<form method=post action=/app/chat/search-index>{csrf(sess)}"
                 f"<input type=hidden name=back value=/app/messages>{checks}"
                 f"<label>Index <select name=days>{days}</select></label>"
@@ -891,13 +891,8 @@ def _policy_form(form: dict) -> dict:
     def num(v):
         return int(v) if str(v or "").strip() else None
 
-    return {"messages": bool(form.get("messages")), "circles": bool(form.get("circles")),
-            "rooms": bool(form.get("rooms")), "days": num(form.get("days")), "max_mb": num(form.get("max_mb")),
-            "remote": form.get("remote") or None, "answer": bool(form.get("answer"))}
-
-
-def _size(n: int) -> str:
-    return f"{n / 1_000_000:.1f} MB" if n >= 100_000 else f"{max(n // 1000, 0)} kB"
+    return {**{k: bool(form.get(k)) for k, _ in choices.SEARCH_KINDS}, "days": num(form.get("days")),
+            "max_mb": num(form.get("max_mb")), "remote": form.get("remote") or None, "answer": bool(form.get("answer"))}
 
 
 def _page_of(query: dict, target: str) -> dict:
