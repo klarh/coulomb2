@@ -81,11 +81,34 @@
   let routes = null;  // (/app/<these> are drawn here, once the device runs)
   const tz = (() => { try { return Intl.DateTimeFormat().resolvedOptions().timeZone || ""; } catch { return ""; } })();
 
+  // Images in messages are opened by the device: the server can't. What it draws names them
+  // (data-media); they're filled in with blob: URLs, kept for the page.
+  const MEDIA = /(<img\b[^>]*?)\ssrc=(['"]?)(\/app\/chat-media\/[^'"\s>]+)\2/g;
+  const local = (html) => html.replace(MEDIA, (_, head, q, src) => `${head} data-media=${q}${src}${q}`);
+  const blobs = new Map();
+  async function media(img) {
+    const src = img.dataset.media;
+    img.removeAttribute("data-media");
+    let url = blobs.get(src);
+    if (!url) {
+      const got = await call("media", src).catch(() => null);
+      if (!got) return;
+      url = URL.createObjectURL(new Blob([unb64(got.data)], {type: got.type}));
+      blobs.set(src, url);
+    }
+    img.src = url;
+    const a = img.closest("a[href]");  // (a link to the image itself: the same)
+    if (a && a.getAttribute("href") === src) a.href = url;
+  }
+  function fill() {
+    for (const img of document.querySelectorAll("img[data-media]")) media(img);
+  }
+
   function page(r, url) {  // a whole page: this one, its <main> from the device
-    if (r.fragment != null) return {html: r.fragment, fragment: true, unread: r.unread, url};
+    if (r.fragment != null) return {html: local(r.fragment), fragment: true, unread: r.unread, url};
     const root = document.documentElement.cloneNode(true);
     const main = document.createElement("main");
-    main.innerHTML = r.main;
+    main.innerHTML = local(r.main);
     if (r.wide) main.className = "wide";
     root.querySelector("main").replaceWith(main);
     root.querySelector("title").textContent = r.title + " · Coulomb";
@@ -163,7 +186,6 @@
     vapid = await call("vapid");
     if (vapid && window.Notification && Notification.permission === "granted") await subscribe();
     offer();
-    new MutationObserver(offer).observe(document.body, {childList: true, subtree: true});
     document.addEventListener("click", async (e) => {
       const b = e.target.closest && e.target.closest("[data-notify]");
       if (!b || !canAsk()) return;
@@ -186,6 +208,7 @@
       shown(e.detail);
       if (e.detail && (e.detail.files || e.detail.blocks) && window.coulombApp) coulombApp.refresh();
     });
+    new MutationObserver(() => { fill(); offer(); }).observe(document.body, {childList: true, subtree: true});
     notifications().catch((e) => console.warn("coulomb: notifications:", e));
     const here = location.pathname.slice(5).split("/")[0];
     if (location.pathname.startsWith("/app/") && routes.includes(here) && window.coulombApp) coulombApp.redraw();

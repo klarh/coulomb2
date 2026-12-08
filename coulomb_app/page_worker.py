@@ -79,6 +79,7 @@ METHODS = {
     "conversations": lambda: _plain(_device().app.projections[-1].conversations()),
     "render": lambda path, part="", since="", tz="": _shell().render(path, part, since, tz),
     "act": lambda route, form, files=(): _shell().act(route, form, files),
+    "media": lambda path: _shell().media(path),
     "stage_rewrap": lambda hexkey: _device().stage_rewrap(bytes.fromhex(hexkey)) or True,
 }
 

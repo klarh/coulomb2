@@ -181,14 +181,29 @@ def test_a_message_reaches_the_browser_device(web, tmp_path):
                               "back": "/app/messages/" + bob_id})
     assert went == {"go": "/app/messages/" + bob_id}
     assert "hello back, from the page" in shell.render(went["go"])["main"]
+
+    # an image from Bob: opened by the page's device (the server can't)
+    import base64
+    import re
+
+    from .test_hosted import PNG
+
+    z.run(lambda: (z.p.send_message(alice_id, "a picture", None, [{"data": base64.b64encode(PNG).decode(),
+                                                                     "alt": ""}]), z.p.flush()))
+    dev.sync()
+    src = re.search(r"src='?(/app/chat-media/[^'\s>]+)", shell.render("/app/messages/" + bob_id)["main"]).group(1)
+    got = shell.media(src)
+    assert got["type"] == "image/png" and base64.b64decode(got["data"]) == PNG
     a.run(lambda: (a.p.sync(), a.p.flush()))  # (the server's device pulls and publishes the page's commits)
     z.run(lambda: z.p.sync())
     assert "hello back, from the page" in [m["text"] for m in z.run(lambda: z.p.conversation(alice_id))]
 
+    assert shell.act("chat/rooms-in-list", {"mode": "to_me", "back": "/app/messages"}) == {"go": "/app/messages"}
     again = page_device(web, alice, tmp_path / "page2")
     again.start()  # (restored from the sealed blocks; the first page's lease is over)
     assert "hello, page" in [x["inner"].get("text") for x in again.repo.dm.log.newest(20)]
     assert again.repo.keys["wid"] == dev.repo.keys["wid"]
+    assert Shell(again, again.web, alice.csrf).p.preferences()["rooms_in_list"] == "to_me"  # (kept: the own box)
     with pytest.raises(Stale):
         dev.commit()
 

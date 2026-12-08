@@ -154,6 +154,20 @@ class Shell:
             return self.web._fragment(self.sess, out)
         return out
 
+    def media(self, path: str) -> dict | None:
+        """An image of a message (/app/chat-media/<conv>/<ref>/<i>), opened
+        here: {"type", "data" (base64)}, or None."""
+        import base64
+
+        arg = urllib.parse.unquote(path.partition("?")[0][len("/app/chat-media/"):])
+        if not path.startswith("/app/chat-media/") or arg.count("/") < 2:
+            return None
+        conv, ref, i = arg.rsplit("/", 2)
+        status, headers, body = self.chat._image(self.acct, conv, ref, i)
+        if status != 200:
+            return None
+        return {"type": headers["Content-Type"], "data": base64.b64encode(body).decode()}
+
     def act(self, route: str, form: dict, files: list = ()) -> dict | None:
         """POST /app/<route>: {"go": where to} (what to say is shown on that
         page, as the server's flash); None: not an action of the chat part
