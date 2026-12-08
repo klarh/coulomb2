@@ -2651,9 +2651,18 @@ page.js first for every page and form under /app/; the chat part's pages and act
 from the device (an action's commits go in the same round's change), the rest by the server. The
 feed also carries the account's follows and profile (the server's device makes them; replying
 needs the follow). Tried in Chrome: a message from another account listed and opened from the
-device, a reply sent from its composer. Left: images in messages (still fetched from the server's
-/app/chat-media/), the chat part's settings (kept in memory only), waking recipients on this
-server after the page sends (they wait for their sync). (5) The switch-over (done, without moving history: no live server holds messages worth
+device, a reply sent from its composer. Images in messages are opened by the device too
+(`Shell.media`, shown as blob: URLs); the chat part's settings were already in the own box. The
+worker also runs the social part's circles (`/app/circles`, `/app/circle/...`, the `circles/*`
+actions, posting from a circle's page): their keys are the browser device's. For a switched-over
+account the server sends "Opening…" for those pages, and page.js asks to sign in again where the
+browser has no key. Where there's no SharedWorker (Chrome on Android) the device runs in a worker
+per page. The `/app/private/` endpoints answer only with `--web-browser-device`.
+
+**Not done.** Home doesn't show circle posts for a switched-over account (the server can't open
+them; the circle's page does). With a worker per page, several tabs take the lease from each
+other in turn. The browser key lives per tab (sessionStorage): with every tab closed, the next
+visit asks for the password. (5) The switch-over (done, without moving history: no live server holds messages worth
 keeping). Granting the browser device is the switch-over: the server's device drops its box trust
 (`set_device_box`, which now also deletes the device's messaging state, history and circle keys),
 the box goes stale, the browser device proposes a new key and the server adopts it. A device not
