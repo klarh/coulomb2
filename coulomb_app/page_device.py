@@ -1,0 +1,206 @@
+"""The browser device itself (design C.L.7, step 4): what runs in the
+page's worker, against the server's side (`browser_device`, /app/private/).
+
+It's an ordinary `Repo` trusted with the box, in a scratch directory:
+  * its keys and private tier (keys.sealed, private/: the box keyring,
+    messaging state, history, circles) are sealed under one vault from the
+    browser key, which never leaves the page, and kept on the server as
+    64 KiB blocks, each sealed again under its name, so a change sends only
+    the blocks that changed (SQLite writes are local: O(change));
+  * its store is a mirror, filled from the server's feed (the identity's
+    sealed records and keyrings, the people it reads); its own commits are
+    pulled back from its inbox when it starts;
+  * its work (messaging's upkeep, sending) makes commits, which go to the
+    server with the changed blocks and what it reads (pair, group and
+    circle tags) in one change, under the lease.
+
+`call(op, request) -> answer` reaches the server: in the page a fetch,
+in tests `respond`. A refused change (another browser took the lease, or
+the state moved) raises `Stale`: drop this device and start again."""
+
+from __future__ import annotations
+
+import hashlib
+from pathlib import Path
+
+from coulomb.codec import decode
+from coulomb.identity import EVERY_LOCATION, verify_identity
+from coulomb.ids import b32, unb32
+from coulomb.repo import Repo
+from coulomb.vault import Vault
+
+BLOCK = 64 * 1024
+MIRROR = b"mirror"  # (`src` of entities the feed brought: not this device's own)
+
+
+class Stale(RuntimeError):
+    """The lease or the version moved on: start again from the server's state."""
+
+
+class Recorder:
+    """A publish target that keeps what was written: the commits to send."""
+
+    name = "page"
+
+    def __init__(self):
+        self.files: dict[str, bytes] = {}
+
+    def put(self, path, data):
+        self.files[path] = data
+
+    def delete(self, path):
+        self.files.pop(path, None)
+
+
+class PageDevice:
+    def __init__(self, call, browser_key: bytes, path: str | Path, fetcher, label: str = "browser", net=None):
+        """net: how it reaches live services (inbox, prekeys, sequencer: C.B.9);
+        None: HTTP."""
+        self._call, self.path, self.fetcher, self.label, self.net = call, Path(path), fetcher, label, net
+        self.vault = Vault(browser_key)
+        self.repo: Repo | None = None
+        self.app = None
+        self.token = None
+        self.version = 0
+        self.cursor = 0
+        self._sent: dict[str, bytes] = {}  # block name -> digest of what the server holds
+
+    def call(self, op: str, **req) -> dict:
+        got = self._call(op, req)
+        if got.get("stale"):
+            raise Stale(got.get("error") or "stale")
+        return got
+
+    # --- starting -------------------------------------------------------------------------
+
+    def start(self) -> Repo:
+        """Take the lease; restore this device from its blocks (or make it,
+        the first time); fill the mirror; pull its own commits back."""
+        got = self.call("lease")
+        self.token, self.version = got["token"], got["version"]
+        iid = got["identity"]
+        feed = self.call("feed", token=self.token, since=0)
+        env = decode(feed["envelopes"][b32(iid)])
+        if got["wid"] is None or not got["chunks"]:
+            repo = Repo.join(self.path, iid, env, self.label, vault=self.vault)
+            wid = self.call("device", token=self.token, request=repo.device_request())["wid"]
+            repo.keys["wid"] = wid
+            repo._save_keys()
+        else:
+            self._restore(sorted(got["chunks"]))
+            repo = Repo.open(self.path, vault=self.vault)
+        self.repo = repo
+        if self.net is not None:
+            repo.dm.net = self.net
+        self._apply(feed)
+        self._catch_up()
+        repo.pull(self.fetcher, writers=[repo.keys["wid"]])  # (its own chain: the next commit follows it)
+        repo.publish(Recorder())  # (what's already sent: later publishes send only what's new)
+        from chat import attach
+        from microblog.app import App
+
+        self.app = App(repo, self.fetcher)
+        attach(self.app)
+        return repo
+
+    def _restore(self, names: list[str]):
+        blocks = self.call("chunks", token=self.token, names=names)["chunks"]
+        files: dict[str, dict[int, bytes]] = {}
+        for name, sealed in blocks.items():
+            path, _, i = name.rpartition("#")
+            data = self.vault.unseal(sealed, b"coulomb-page/block " + name.encode())
+            files.setdefault(path, {})[int(i)] = data
+            self._sent[name] = hashlib.sha256(data).digest()
+        for path, parts in files.items():
+            f = self.path / path
+            f.parent.mkdir(parents=True, exist_ok=True)
+            f.write_bytes(b"".join(parts[i] for i in sorted(parts)))
+
+    # --- the mirror -----------------------------------------------------------------------
+
+    def _apply(self, feed: dict):
+        st = self.repo.store
+        for key, env in feed["envelopes"].items():
+            iid = unb32(key)
+            if st.envelope(iid) != decode(env):
+                st.save_identity(verify_identity(decode(env), iid, served=EVERY_LOCATION))
+        with st.tx():
+            for item in feed["items"]:
+                eid, entry = item["id"], decode(item["entry"])
+                cur = st.q1("SELECT src FROM entities WHERE id=?", eid)
+                if cur is not None and cur[0] is None:
+                    continue  # (this device's own: its commits say)
+                if item["record"] is not None and entry.get("s") == "live":
+                    st.put_object(entry["v"], "record", item["record"])
+                st.set_entity(eid, entry, MIRROR)
+        self.cursor = feed["cursor"]
+
+    def _catch_up(self):
+        while True:
+            feed = self.call("feed", token=self.token, since=self.cursor)
+            self._apply(feed)
+            if not feed["more"]:
+                return
+
+    # --- working ----------------------------------------------------------------------------
+
+    def sync(self) -> dict:
+        """What's new from the server, messaging's upkeep (device keys,
+        sessions, groups, circles), then the change that sends it all."""
+        self._catch_up()
+        for p in self.app.projections:
+            p.after_sync()
+        self.repo.box_upkeep()
+        return self.commit()
+
+    def reads(self) -> dict:
+        """What the server should read for this device: messaging's
+        selections of the people it follows and of its contacts."""
+        app = self.app
+        people = dict(app.following())
+        for p in app.projections:
+            people.update(p.people_to_read())
+        out = {}
+        for iid, locs in people.items():
+            if iid == self.repo.iid:
+                continue
+            sels = [s.to_cbor() for p in app.projections for s in p.selections(iid)]
+            if sels and locs:
+                out[b32(iid)] = {"locations": list(locs), "selections": sels}
+        return out
+
+    def commit(self) -> dict:
+        """One change: new commits, changed blocks, what to read."""
+        sent = Recorder()
+        self.repo.publish(sent)
+        put, drop, digests = self._blocks()
+        got = self.call("change", token=self.token, version=self.version, put=put, drop=drop, files=sent.files,
+                        reads=self.reads())
+        self.version = got["version"]
+        self._sent = digests
+        return {"files": len(sent.files), "blocks": len(put)}
+
+    def _persisted(self) -> dict[str, bytes]:
+        """The device's files kept on the server: keys and the private tier."""
+        log = getattr(self.repo.dm, "_log", None)
+        if log is not None and log._db is not None:
+            log._db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        out = {}
+        for f in [self.path / "keys.sealed", *sorted((self.path / "private").rglob("*"))]:
+            rel = f.relative_to(self.path).as_posix()
+            if f.is_file() and not rel.endswith(("-wal", "-shm", ".tmp")):
+                out[rel] = f.read_bytes()
+        return out
+
+    def _blocks(self) -> tuple[dict[str, bytes], list[str], dict[str, bytes]]:
+        put, digests = {}, {}
+        for rel, data in self._persisted().items():
+            for i in range(0, max(len(data), 1), BLOCK):
+                name = f"{rel}#{i // BLOCK}"
+                part = data[i:i + BLOCK]
+                d = hashlib.sha256(part).digest()
+                digests[name] = d
+                if self._sent.get(name) != d:
+                    put[name] = self.vault.seal(part, b"coulomb-page/block " + name.encode())
+        drop = sorted(set(self._sent) - set(digests))
+        return put, drop, digests

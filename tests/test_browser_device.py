@@ -111,3 +111,52 @@ def test_lease_state_inbox_and_feed(web, tmp_path):
     assert status == 200
     on(lambda: acct.p.sync())
     assert bob_iid in on(lambda: subscriptions(repo.store))
+
+
+def page_device(web, b, path, key=b"\x07" * 32):
+    """The browser device, as the page's worker runs it (here in-process)."""
+    from coulomb_app.page_device import PageDevice
+
+    def to_server(op, req):
+        status, out = call(b, web, op, **req)
+        if status == 409:
+            return {"stale": True, "error": out["error"]}
+        assert status == 200, out
+        return out
+
+    acct = web.web.accounts[b.name]
+    return PageDevice(to_server, key, path, acct.run(lambda: acct.client.fetcher), net=web.web.net)
+
+
+def test_a_message_reaches_the_browser_device(web, tmp_path):
+    """Bob's server-side messaging reaches Alice's browser device: it
+    published its device keys through the server, the server read Bob under
+    the tags it asked for, and the feed brought his message to the page.
+    Its state survives as sealed blocks; a second page takes over."""
+    from coulomb_app.page_device import Stale
+
+    from .test_hosted import follow_by_name
+
+    alice, bob = signed_up(web, "alice"), signed_up(web, "bob")
+    alice.name, bob.name = "alice", "bob"
+    follow_by_name(alice, "bob")
+    follow_by_name(bob, "alice")
+    a, z = web.web.accounts["alice"], web.web.accounts["bob"]
+    alice_id = a.run(lambda: a.p.whoami()["identity"])
+
+    dev = page_device(web, alice, tmp_path / "page")
+    dev.start()
+    dev.sync()  # (its device keys, and what to read: sent)
+    a.run(lambda: a.p.sync())
+    z.run(lambda: (z.p.sync(), z.p.send_message(alice_id, "hello, page"), z.p.flush()))
+    a.run(lambda: a.p.sync())
+    dev.sync()
+    texts = [x["inner"].get("text") for x in dev.repo.dm.log.newest(20)]
+    assert "hello, page" in texts
+
+    again = page_device(web, alice, tmp_path / "page2")
+    again.start()  # (restored from the sealed blocks; the first page's lease is over)
+    assert "hello, page" in [x["inner"].get("text") for x in again.repo.dm.log.newest(20)]
+    assert again.repo.keys["wid"] == dev.repo.keys["wid"]
+    with pytest.raises(Stale):
+        dev.commit()

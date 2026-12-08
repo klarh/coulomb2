@@ -2634,7 +2634,12 @@ through its new `devkeys`.
 **Order of work.** (1) The own box (done). (2) Device trust, box proposals and vault tiers in the
 core (C.K; done). (3) Server side: the chunked state, leases, the change endpoint, the inbox,
 selections and the cursor feed (done). (4) The worker: the in-page mirror store, the messaging code against it, and the
-message pages rendered there. (5) The switch-over. (6) Push without content; later previews from
+message pages rendered there. Done: the browser device's Python (`coulomb_app/page_device.py`:
+its keys and private tier kept on the server as 64 KiB blocks sealed under the browser key, only
+changed blocks sent; the mirror filled from the feed; its own chain pulled back from its inbox;
+messaging's upkeep; one change per round), tested in-process against the server. Left: the
+page's shell (booting Pyodide in a worker, holding the browser key between pages, rendering the
+message pages there). (5) The switch-over. (6) Push without content; later previews from
 a service worker.
 
 ---

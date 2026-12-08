@@ -237,7 +237,7 @@ class IdentityService(Service):
                  tenants=(), open: bool = False, max_tenants: int = TENANTS_MAX, net=None):
         super().__init__(key, kv, clock, net)
         self.fetcher, self.open, self.max_tenants = fetcher, open, max_tenants
-        self._auth: dict[bytes, tuple[VerifiedAuthority, Store]] = {}
+        self._auth: dict[bytes, tuple[VerifiedAuthority, None]] = {}
         for iid, locs in tenants:
             cur = self.kv.getc("tenants", iid.hex()) or {}
             self.kv.putc("tenants", iid.hex(), {**cur, "locations": list(locs)})
@@ -267,7 +267,7 @@ class IdentityService(Service):
         if cached is not None and not refresh:
             return cached[0]
         t = self.tenant(iid)
-        store = cached[1] if cached else Store(":memory:", owner=iid)
+        store = Store(":memory:", owner=iid)  # (fresh: requests come on many threads; `seen` guards rollback)
         try:
             auth = self._fetch(iid, t["locations"], store, t.get("seen"))
         except ServiceError:
@@ -276,7 +276,7 @@ class IdentityService(Service):
             auth = cached[0]
         if [auth.gen, auth.rev] != t.get("seen"):
             self.kv.putc("tenants", iid.hex(), {**t, "seen": [auth.gen, auth.rev]})
-        self._auth[iid] = (auth, store)
+        self._auth[iid] = (auth, None)
         return auth
 
     def devices(self, iid: bytes) -> dict[bytes, bytes]:
@@ -320,7 +320,7 @@ class IdentityService(Service):
             raise ServiceError("not signed by an active device of this identity")
         self._fresh(req)
         self.kv.putc("tenants", iid.hex(), {"locations": locs, "seen": [auth.gen, auth.rev]})
-        self._auth[iid] = (auth, store)
+        self._auth[iid] = (auth, None)
         return True
 
 
