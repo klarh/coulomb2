@@ -194,14 +194,19 @@ class Circles:
 
     def _files(self):
         p = self.repo.path
-        return (p / "circles.sealed", p / "circles.cbor") if p else None
+        return (self.repo.private_path("circles.sealed"), self.repo.private_path("circles.cbor")) if p else None
+
+    def forget_private(self):
+        """(The private tier locked.) Circle state and opened records leave memory."""
+        self._st, self._cache, self._wtags = None, {}, {}
 
     @property
     def st(self) -> dict:
         if self._st is None:
+            self.repo.private_vault  # noqa: B018 -- (raises Locked while the private tier is)
             f, data = self._files(), None
             if f and f[0].exists():
-                data = decode(self.repo.vault.unseal(f[0].read_bytes(), b"coulomb/circles"))
+                data = decode(self.repo.private_vault.unseal(f[0].read_bytes(), b"coulomb/circles"))
             elif f and f[1].exists():
                 data = decode(f[1].read_bytes())
             self._st = data or {"circles": {}, "welcomes": {}}
@@ -213,10 +218,11 @@ class Circles:
         f = self._files()
         if f is None:
             return
-        if self.repo.vault is None:
+        vault = self.repo.private_vault
+        if vault is None:
             write_atomic(f[1], encode(self.st))
         else:
-            write_atomic(f[0], self.repo.vault.seal(encode(self.st), b"coulomb/circles"))
+            write_atomic(f[0], vault.seal(encode(self.st), b"coulomb/circles"))
             if f[1].exists():
                 f[1].unlink()
 

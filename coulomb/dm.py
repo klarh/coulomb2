@@ -138,15 +138,23 @@ class Messenger:
 
     def _files(self) -> tuple[Path, Path] | None:
         p = self.repo.path
-        return (p / "dm.sealed", p / "dm.cbor") if p else None
+        return (self.repo.private_path("dm.sealed"), self.repo.private_path("dm.cbor")) if p else None
+
+    def forget_private(self):
+        """(The private tier locked.) State and history leave memory."""
+        if self._log is not None:
+            self._log.close()
+        self._st, self._log, self._last_kept = None, None, None
+        self.__dict__.pop("_saved", None)
 
     @property
     def st(self) -> dict:
         if self._st is None:
+            self.repo.private_vault  # noqa: B018 -- (raises Locked while the private tier is)
             f = self._files()
             data = None
             if f and f[0].exists():
-                data = decode(self.repo.vault.unseal(f[0].read_bytes(), b"coulomb/dm"))
+                data = decode(self.repo.private_vault.unseal(f[0].read_bytes(), b"coulomb/dm"))
             elif f and f[1].exists():
                 data = decode(f[1].read_bytes())
             self._st = data or {"ik": x25519.generate(), "spk": [], "pq": [], "devkeys": None, "since": None,
@@ -165,7 +173,8 @@ class Messenger:
             from .dmlog import DmLog
 
             f = self._files()
-            self._log = DmLog(f[0].parent / "dm.sqlite" if f else None, self.st["hk"], self.repo.vault,
+            st = self.st
+            self._log = DmLog(f[0].parent / "dm.sqlite" if f else None, st["hk"], self.repo.private_vault,
                               kind=_kind, content=lambda x: x["inner"]["type"] not in NOT_CONTENT,
                               listed=lambda x: x["inner"]["type"] not in (RESET, RESEND, MLS_REJOIN, GROUP,
                                                                           MLS_WELCOME, CIRCLE_INVITE, *CONTROL),
@@ -201,10 +210,11 @@ class Messenger:
         data = encode(self.st)
         if data == getattr(self, "_saved", None):
             return  # (as written last: nothing changed)
-        if self.repo.vault is None:
+        vault = self.repo.private_vault
+        if vault is None:
             write_atomic(f[1], data)
         else:
-            write_atomic(f[0], self.repo.vault.seal(data, b"coulomb/dm"))
+            write_atomic(f[0], vault.seal(data, b"coulomb/dm"))
             if f[1].exists():
                 f[1].unlink()
         self._saved = data
@@ -215,10 +225,11 @@ class Messenger:
         """Publish (or refresh) this device's `devkeys`: on first use, when
         the signed prekeys are a week old, and when the delivery key changed.
         Returns the record's entity id (None on a device not granted yet)."""
-        repo, st = self.repo, self.st
+        repo = self.repo
         wid = repo.keys.get("wid")
-        if wid is None or repo.revoked:
-            return None
+        if wid is None or repo.revoked or not repo.box_trusted():
+            return None  # (not granted, or not trusted with the box: no messaging keys, C.K.2)
+        st = self.st
         now = repo.clock()
         dbox = hpke.xwing_public(repo.keys["dbox"])
         stale = not st["spk"] or now - st["spk"][0][2] >= PREKEY_MS
@@ -280,8 +291,8 @@ class Messenger:
                 continue
             r = e.record
             g = auth.writers.get(r.get("wid"))
-            if not (g and g.get("end") is None and g.get("device")):
-                continue
+            if not (g and g.get("end") is None and g.get("device") and g.get("box", True) is not False):
+                continue  # (a device not trusted with the box gets no messages, C.K.2)
             if not verify_struct(g["device"], "devkeys", r):
                 continue
             if r["wid"] not in out or r["at"] > out[r["wid"]]["at"]:
@@ -2329,7 +2340,8 @@ class Messenger:
 
         self.problems = []
         repo = self.repo
-        if repo.keys.get("wid") is None or repo.authority.box is None or repo.revoked:
+        if (repo.keys.get("wid") is None or repo.authority.box is None or repo.revoked or not repo.private_unlocked
+                or not repo.box_trusted()):
             return []
 
         def step(name, fn, default=None):

@@ -276,13 +276,14 @@ def make_admin_cert(iid, gen, key, label, at, controller: SigningKey):
     return controller.sign_struct("admin", body)
 
 
-def make_writer_grant(key, label, at, end=None, inbox=None, scope=None, device=None):
+def make_writer_grant(key, label, at, end=None, inbox=None, scope=None, device=None, box=True):
     """inbox: locations this writer uploads its commits/objects to (builders
     pull from there; default: the identity's locations). scope: restricts
     which records the writer may introduce: {"types": [type or "prefix*"],
     "delete": bool}; ops outside it have no effect (Store.advance).
     device: the same device's publisher/admin key, so revoking the device
-    revokes all of its keys at once."""
+    revokes all of its keys at once. box=False: the device isn't trusted
+    with the box (C.K.2): no box keyring, no messaging keys."""
     g = {"key": key, "label": label, "at": at, "end": end}
     if device is not None:
         g["device"] = device
@@ -290,6 +291,8 @@ def make_writer_grant(key, label, at, end=None, inbox=None, scope=None, device=N
         g["inbox"] = list(inbox)
     if scope is not None:
         g["scope"] = {"types": sorted(scope.get("types", [])), "delete": bool(scope.get("delete", False))}
+    if not box:
+        g["box"] = False
     return g
 
 
@@ -362,7 +365,7 @@ class VerifiedAuthority:
     revoked: frozenset = frozenset()  # admin keys revoked in this generation
     signer: bytes | None = None  # key that signed the authority (controller or an admin)
     chain: bytes | None = None  # digest of the latest recovery event (None: never recovered)
-    box: dict | None = None  # the identity's box key {"n", "suite", "pub", "tag", "prev"?: [n, tag]} (C.B.2)
+    box: dict | None = None  # the identity's box key {"n", "suite", "pub", "tag", "prev"?: [n, tag], "stale"?: True} (C.B.2, C.K.3)
     services: list = field(default_factory=list)  # live services [{"kind", "url", "key"}] (C.B.9)
     aggregate: str | None = None  # consent to aggregation (C.A.1): None, "index" or "serve"
 
@@ -523,10 +526,11 @@ def verify_identity(env, expected_id: bytes, last_seen=None, served=None) -> Ver
             end is None or end == "none" or (isinstance(end, list) and len(end) == 2 and end[0] >= 1),
             "bad writer end",
         )
-        _require(set(grant) <= {"key", "label", "at", "end", "inbox", "scope", "device"},
+        _require(set(grant) <= {"key", "label", "at", "end", "inbox", "scope", "device", "box"},
                  "unknown writer grant field")
         if "device" in grant:
             check_pubkey(grant["device"])
+        _require(grant.get("box", False) is False, "bad writer box trust")  # (absent: trusted; else false)
         if "inbox" in grant:
             _require(isinstance(grant["inbox"], list) and grant["inbox"], "bad writer inbox")
             for u in grant["inbox"]:
@@ -546,7 +550,8 @@ def verify_identity(env, expected_id: bytes, last_seen=None, served=None) -> Ver
     retired = auth.get("retired")
     _require(retired is None or (isinstance(retired, bytes) and len(retired) >= 32), "bad retired digest")
     box = auth.get("box")
-    _require(box is None or (isinstance(box, dict) and set(box) - {"prev"} == {"n", "suite", "pub", "tag"}
+    _require(box is None or (isinstance(box, dict) and set(box) - {"prev", "stale"} == {"n", "suite", "pub", "tag"}
+                             and box.get("stale", True) is True
                              and isinstance(box["n"], int) and box["n"] >= 1 and box["suite"] == 1
                              and isinstance(box["pub"], bytes) and len(box["pub"]) == 1216
                              and isinstance(box["tag"], bytes) and len(box["tag"]) == 32), "bad box key")

@@ -18,6 +18,7 @@ from . import hpke, layout, mentions, tree
 from .box import (
     BACKUP_WID,
     BOX_BACKUP,
+    BOX_PROPOSAL,
     KEYRING,
     OWN,
     SEALED,
@@ -42,7 +43,7 @@ from .checkpoint import (
     verify_checkpoint,
 )
 from .codec import decode, encode
-from .crypto import CryptoError, SigningKey
+from .crypto import CryptoError, SigningKey, verify_struct
 from .files import DirFiles
 from .hints import handle_hint, make_hint, send_hint
 from .identity import (
@@ -116,6 +117,16 @@ GRACE_MS = 24 * 3600 * 1000  # replaced or folded-in files stay this long for re
 
 class RepoError(Exception):
     pass
+
+
+class Locked(RepoError, BoxError):
+    """This device's private tier is locked (C.K.4): the box, messages,
+    rooms and circles wait for `Repo.unlock_private`."""
+
+
+SAME = "same"  # (a tier's vault: the everyday one)
+PRIVATE_KEYS = ("box", "dbox", "box_pending")  # the private tier (C.K.4): private/keys.sealed
+PRIVATE_FILES = ("dm.sealed", "dm.cbor", "dm.sqlite", "circles.sealed", "circles.cbor")  # also there
 
 
 class PublishConflict(RepoError):
@@ -261,9 +272,17 @@ class Materializer:
 
 
 class Repo:
-    def __init__(self, path: str | Path | None, store: Store, keys: dict, clock=now_ms, vault=None):
+    def __init__(self, path: str | Path | None, store: Store, keys: dict, clock=now_ms, vault=None, private_vault=SAME,
+                 controller_vault=SAME):
+        """vault: the everyday tier's (coulomb.vault.Vault; None: keys in
+        plaintext, development only). private_vault: the private tier's vault (None:
+        locked); controller_vault: the controller tier's, or a callable that returns
+        it for each use. Both default to `vault` (C.K.4)."""
         self.path = Path(path) if path else None
         self.vault = vault  # coulomb.vault.Vault: keys are sealed at rest (keys.sealed)
+        self._private_vault = vault if private_vault is SAME else private_vault
+        self._controller = vault if controller_vault is SAME else controller_vault
+        self._legacy = False  # (keys.sealed from before the tiers: private keys in it, sealed under `vault`)
         self._box = None
         self._own_box = None
         self._moved = None  # (`mine_box`: the types and store change it last looked at the box for)
@@ -292,7 +311,8 @@ class Repo:
     @classmethod
     def new(cls, path, locations: list[str], *, recovery: int = 1, threshold: int = 1, label: str = "primary",
             recovery_locations: list[str] = (), location_threshold: int | None = None, controller_factor=False,
-            rules: Iterable[IndexRule] = (), clock=now_ms, vault=None) -> tuple[Repo, list[SigningKey]]:
+            rules: Iterable[IndexRule] = (), clock=now_ms, vault=None, private_vault=SAME,
+            controller_vault=SAME) -> tuple[Repo, list[SigningKey]]:
         """New identity on this device. Returns (repo, recovery keys). The
         recovery keys are NOT stored in the repo: keep them offline.
 
@@ -319,16 +339,19 @@ class Repo:
                 "publisher": publisher.seed, "locations": list(locations), "label": label,
                 "admin_cert": make_admin_cert(iid, 0, publisher.public, label, at, controller),
                 "box": [ring_item], "own": [new_own_key(at)], "dbox": hpke.xwing_generate()}
-        repo = cls(path, store, keys, clock, vault)
+        repo = cls(path, store, keys, clock, vault, private_vault, controller_vault)
         repo._save_keys()
         return repo, rec
 
     @classmethod
-    def open(cls, path, rules: Iterable[IndexRule] = (), clock=now_ms, vault=None) -> Repo:
+    def open(cls, path, rules: Iterable[IndexRule] = (), clock=now_ms, vault=None, private_vault=SAME,
+             controller_vault=SAME) -> Repo:
         """Open a device directory. Keys sealed at rest (keys.sealed) need the
-        device's `vault`; given a vault, plaintext keys.cbor is sealed now."""
+        device's `vault`; given a vault, plaintext keys.cbor is sealed now.
+        `private_vault`, `controller_vault`: the other tiers' vaults (see __init__)."""
         keys = cls.read_keys(path, vault)
-        repo = cls(path, cls._open_store(path, rules, keys["identity"]), keys, clock, vault)
+        repo = cls(path, cls._open_store(path, rules, keys["identity"]), keys, clock, vault, private_vault, controller_vault)
+        repo._load_tiers()
         if vault is not None and (Path(path) / "keys.cbor").exists():
             repo._save_keys()  # migrate: seal, then drop the plaintext file
         return repo
@@ -362,7 +385,7 @@ class Repo:
 
     @classmethod
     def join(cls, path, iid: bytes, envelope, label: str = "device", rules=(), clock=now_ms, vault=None,
-             served=None) -> Repo:
+             served=None, private_vault=SAME, controller_vault=SAME) -> Repo:
         """A new device for an existing identity. It holds only a fresh writer key
         until the controller grants it (see `writer_request` / `grant_writer`).
         served: see `verify_identity` (`sync.served_by` fetches it)."""
@@ -372,9 +395,135 @@ class Repo:
         keys = {"identity": iid, "controller": None, "writer": SigningKey.generate().seed, "wid": None,
                 "publisher": SigningKey.generate().seed, "label": label, "locations": list(auth.locations),
                 "admin_cert": None, "box": [], "dbox": hpke.xwing_generate()}
-        repo = cls(path, store, keys, clock, vault)
+        repo = cls(path, store, keys, clock, vault, private_vault, controller_vault)
         repo._save_keys()
         return repo
+
+    # --- vault tiers (C.K.4) ------------------------------------------------------------
+
+    @property
+    def private_dir(self) -> Path | None:
+        """Where the private tier's files are (kept out of platform backups)."""
+        return self.path / "private" if self.path else None
+
+    def private_path(self, name: str) -> Path | None:
+        if self.path is None:
+            return None
+        self.private_dir.mkdir(exist_ok=True)
+        return self.private_dir / name
+
+    @property
+    def private_unlocked(self) -> bool:
+        return self.vault is None or self._legacy or self._private_vault is not None
+
+    @property
+    def private_vault(self):
+        """The vault the private tier's files are sealed with (None: plaintext,
+        development only). Raises `Locked` while it's locked."""
+        if self.vault is None:
+            return None
+        if self._legacy:
+            return self.vault
+        if self._private_vault is None:
+            raise Locked("this device's messages are locked")
+        return self._private_vault
+
+    @property
+    def private_missing(self) -> bool:
+        """Restored without its private tier (left out of backups): this
+        device can't read the box or its messages; set it up again."""
+        return (self.vault is not None and self.path is not None and not self._legacy
+                and self.keys.get("dbox_pub") is not None and not (self.private_dir / "keys.sealed").exists())
+
+    def _load_tiers(self):
+        """At open: move the private tier's files into private/, read the
+        private and controller tiers that are open, and finish moving keys
+        from before the tiers out of keys.sealed once the private tier is."""
+        if self.path is None:
+            return
+        self._move_private_files()
+        if self.vault is None:
+            return
+        self._legacy = any(self.keys.get(k) is not None for k in PRIVATE_KEYS)
+        f = self.private_dir / "keys.sealed"
+        if self._private_vault is not None and f.exists():
+            self.keys.update(decode(self._private_vault.unseal(f.read_bytes(), b"coulomb/keys-private")))
+        c = self.path / "controller.sealed"
+        if c.exists() and not callable(self._controller) and self._controller is not None:
+            self.keys.update(decode(self._controller.unseal(c.read_bytes(), b"coulomb/keys-controller")))
+        if self._legacy and self._private_vault is not None:
+            self._leave_legacy()
+        elif self.keys.get("controller") and callable(self._controller):  # (from before: into its tier)
+            self._save_keys()
+
+    def _move_private_files(self):
+        old = [n for n in PRIVATE_FILES if (self.path / n).exists()]
+        if not old:
+            return
+        self.private_dir.mkdir(exist_ok=True)
+        for n in old:
+            for suffix in ("", "-wal", "-shm") if n.endswith(".sqlite") else ("",):
+                if (self.path / (n + suffix)).exists():
+                    (self.path / (n + suffix)).replace(self.private_dir / (n + suffix))
+
+    def _leave_legacy(self):
+        """Keys from before the tiers: re-seal what the private tier holds
+        under its own vault, then split the keys file."""
+        from .vault import same_key, write_atomic
+
+        old, new = self.vault, self._private_vault
+        if not same_key(old, new):
+            for name, aad in (("dm.sealed", b"coulomb/dm"), ("circles.sealed", b"coulomb/circles")):
+                f = self.private_dir / name
+                if f.exists():
+                    write_atomic(f, new.seal(old.unseal(f.read_bytes(), aad), aad))
+            db = self.private_dir / "dm.sqlite"
+            if db.exists():
+                from .dmlog import reseal
+
+                reseal(db, old, new)
+        self._legacy = False
+        self._save_keys()
+
+    def unlock_private(self, vault) -> bool:
+        """Open the private tier with its vault (a wrong one raises
+        coulomb.vault.VaultError). Returns False if it was open."""
+        if self.private_unlocked and not (self._legacy and vault is not None):
+            return False
+        f = self.private_dir / "keys.sealed" if self.path else None
+        data = decode(vault.unseal(f.read_bytes(), b"coulomb/keys-private")) if f and f.exists() else {}
+        self._private_vault = vault
+        if self._legacy:
+            self._leave_legacy()
+        else:
+            self.keys.update(data)
+            self.own_keyring()  # (own keys delivered while it was locked)
+        return True
+
+    def lock_private(self) -> bool:
+        """Close the private tier: its keys, messaging state and what was
+        opened with them leave memory. Returns False if there was nothing to
+        lock (plaintext keys, or keys from before the tiers)."""
+        if self.vault is None or self._legacy or self._private_vault is None:
+            return False
+        for k in PRIVATE_KEYS:
+            self.keys.pop(k, None)
+        self._private_vault = None
+        for part in (getattr(self, "_dm", None), getattr(self, "_circles", None), self._box):
+            if part is not None:
+                part.forget_private()
+        return True
+
+    def _tier_vault(self, tier):
+        v = self._controller if tier == "controller" else self._private_vault
+        v = v() if callable(v) else v
+        if v is None:
+            raise Locked(f"this device's {tier} key is locked")
+        return v
+
+    @property
+    def _holds_controller(self) -> bool:
+        return bool(self.keys.get("controller") or self.keys.get("has_controller"))
 
     def _save_keys(self):
         from .vault import write_atomic
@@ -384,13 +533,40 @@ class Repo:
         if self.vault is None:
             write_atomic(self.path / "keys.cbor", encode(self.keys))
             return
-        write_atomic(self.path / "keys.sealed", self.vault.seal(encode(self.keys), b"coulomb/keys"))
+        tiered = () if self._legacy else PRIVATE_KEYS
+        every = {k: v for k, v in self.keys.items() if k not in tiered and k != "controller"}
+        if not self._legacy:
+            priv = {k: self.keys[k] for k in PRIVATE_KEYS if self.keys.get(k) is not None}
+            if priv or self._private_vault is not None:
+                write_atomic(self.private_path("keys.sealed"),
+                             self._tier_vault("private").seal(encode(priv), b"coulomb/keys-private"))
+        if self.keys.get("dbox") is not None:
+            every["dbox_pub"] = self._dbox_pub()
+        every["has_controller"] = self._holds_controller
+        if self.keys.get("controller"):
+            write_atomic(self.path / "controller.sealed", self._tier_vault("controller").seal(
+                encode({"controller": self.keys["controller"]}), b"coulomb/keys-controller"))
+            if callable(self._controller):
+                del self.keys["controller"]  # (opened again for each use)
+        elif not self._holds_controller and (self.path / "controller.sealed").exists():
+            (self.path / "controller.sealed").unlink()
+        write_atomic(self.path / "keys.sealed", self.vault.seal(encode(every), b"coulomb/keys"))
         plain = self.path / "keys.cbor"
         if plain.exists():
             plain.unlink()
 
+    def _dbox_pub(self) -> bytes:
+        seed = self.keys["dbox"]
+        if getattr(self, "_dbox_cache", (None,))[0] != seed:
+            self._dbox_cache = (seed, hpke.xwing_public(seed))
+        return self._dbox_cache[1]
+
     def _key(self, name) -> SigningKey:
         seed = self.keys.get(name)
+        if seed is None and name == "controller" and self.keys.get("has_controller") and self.path:
+            v = self._tier_vault("controller")
+            seed = decode(v.unseal((self.path / "controller.sealed").read_bytes(), b"coulomb/keys-controller"))[
+                "controller"]
         if seed is None:
             raise RepoError(f"this device has no {name} key")
         return SigningKey(seed)
@@ -432,16 +608,20 @@ class Repo:
     @property
     def is_admin(self) -> bool:
         """Can this device sign authority updates (controller, or a valid admin cert)?"""
-        if self.keys.get("controller"):
+        if self._holds_controller:
             return True
         key = self.device_key
         return key is not None and self.authority.may_sign_authority(key, self.keys.get("admin_cert"))
 
     def _authority_signer(self, gen: int):
-        """(signing key, admin cert or None) for an authority of generation `gen`."""
+        """(signing key, admin cert or None) for an authority of generation `gen`:
+        the controller if it's open, else the admin cert, else the controller
+        opened for this once (its tier may ask the user)."""
         if self.keys.get("controller"):
             return self._key("controller"), None
         cert = self.keys.get("admin_cert")
+        if self._holds_controller and (cert is None or cert["gen"] != gen or cert["key"] in self.authority.revoked):
+            return self._key("controller"), None
         if cert is None or cert["gen"] != gen:
             raise RepoError("this device is not an admin (it needs an admin cert for this generation)")
         if cert["key"] in self.authority.revoked:
@@ -497,15 +677,16 @@ class Repo:
         req = {"key": self.writer_key.public, "label": self.keys.get("label", "device")}
         if self.keys.get("publisher"):
             req["device"] = self._key("publisher").public
-        if self.keys.get("dbox"):
-            req["dbox"] = hpke.xwing_public(self.keys["dbox"])
+        if self.keys.get("dbox") or self.keys.get("dbox_pub"):
+            req["dbox"] = self._dbox_pub() if self.keys.get("dbox") else self.keys["dbox_pub"]
         if inbox:
             req["inbox"] = list(inbox)
         return req
 
     writer_request = device_request
 
-    def grant_device(self, request: dict, scope: dict | None = None, views=("mine",), history: bool = False) -> bytes:
+    def grant_device(self, request: dict, scope: dict | None = None, views=("mine",), history: bool = False,
+                     box: bool = True) -> bytes:
         """(Admin.) Grant a device: its writer, plus a publisher grant for its
         device key over `views` (every device builds and publishes `mine`,
         C.D; views=() grants only the writer). `scope` ({"types": [...],
@@ -514,22 +695,26 @@ class Repo:
         (no credentials for the location) get no publisher grant. With
         `history`, this device's message history is sealed to it (C.B.7).
         It joins our message groups by itself once it published its device
-        keys (`Messenger.sync`)."""
+        keys (`Messenger.sync`). box=False: not trusted with the box (C.K.2):
+        no box keyring, no messaging. A trusted device's box keyring comes
+        from here if this device holds it, else from one that does
+        (`box_upkeep`)."""
         wid = os.urandom(16)
         writers = dict(self.authority.writers)
         writers[wid] = make_writer_grant(request["key"], request["label"], self.clock(),
-                                         inbox=request.get("inbox"), scope=scope, device=request.get("device"))
+                                         inbox=request.get("inbox"), scope=scope, device=request.get("device"),
+                                         box=box)
         pubs = dict(self.authority.publishers)
         if request.get("device") and views and scope is None and not request.get("inbox"):
             pubs[request["device"]] = set(pubs.get(request["device"], set())) | set(views)
         self._publish_authority(writers=writers, publishers=pubs)
-        ring = self.box_keyring()
+        ring = self.box_keyring() if box and self._holds_box else {}
         if request.get("dbox") and ring:  # the box keys, sealed to that device (C.B.2)
             self.create(keyring_record(self.iid, wid, request["dbox"], [[n, *k] for n, k in ring.items()]))
         own = self.own_keyring() or self.ensure_own_box()
         if request.get("dbox") and own:  # and the own box's (C.L.7)
             self.create(own_keyring_record(self.iid, wid, request["dbox"], [[i, *k] for i, k in own.items()]))
-        if history and request.get("dbox"):
+        if history and box and request.get("dbox"):
             self.dm.transfer_history(wid, request["dbox"])
         return wid
 
@@ -639,8 +824,8 @@ class Repo:
         dev = g.get("device")
         pubs = {k: v for k, v in cur.publishers.items() if k != dev}
         revoked = sorted(set(cur.revoked) | ({dev} if dev and dev != self.device_key else set()))
-        self._rotate_box(lambda box: self._publish_authority(writers=writers, publishers=pubs, revoked=revoked,
-                                                             box=box))
+        self._change_box(lambda box: self._publish_authority(writers=writers, publishers=pubs, revoked=revoked,
+                                                             box=box), g.get("box", True) is not False)
 
     def take_over(self, recovery_signers: list[SigningKey], label: str = "recovered device") -> list[SigningKey]:
         """Recovery with the recovery key(s), on a device that joined and
@@ -712,6 +897,8 @@ class Repo:
     def box_keyring(self) -> dict:
         """{n: (xwing seed, tag key)}: the box keys this device holds, after
         absorbing any keyring an admin delivered to it."""
+        if not self.private_unlocked:
+            raise Locked("this device's messages are locked")
         ring = {k[0]: (k[1], k[2]) for k in self.keys.get("box") or []}
         wid, dbox = self.keys.get("wid"), self.keys.get("dbox")
         if wid is None or dbox is None:
@@ -765,15 +952,17 @@ class Repo:
         self.keys["own"] = [[i, *k] for i, k in sorted(ring.items())]
         self._save_keys()
 
-    def _device_dboxes(self) -> dict[bytes, bytes]:
-        """{wid: delivery key} of each other device still active."""
+    def _device_dboxes(self, trusted: bool = False) -> dict[bytes, bytes]:
+        """{wid: delivery key} of each other device still active (with
+        `trusted`: only those trusted with the box)."""
         dboxes = {}
         for rec in self._keyring_records():  # the latest delivery key of each device
             dboxes[rec["wid"]] = rec["dbox"]
         for wid, rec in self.dm.devkeys(self.iid).items():  # newer: from its signed device keys
             dboxes[wid] = rec["dbox"]
         return {wid: dboxes[wid] for wid, g in self.authority.writers.items()
-                if wid != self.keys.get("wid") and g.get("end") is None and wid in dboxes}
+                if wid != self.keys.get("wid") and g.get("end") is None and wid in dboxes
+                and not (trusted and g.get("box", True) is False)}
 
     def ensure_own_box(self) -> dict:
         """(An identity from before the own box.) On an admin device holding
@@ -792,7 +981,8 @@ class Repo:
         if not own.ready() and not self.ensure_own_box():
             return self.box
         seen = (tuple(move), self.store.change_seq())
-        if move and self._moved != seen and self.is_admin and self.authority.box is not None and self.box_keyring():
+        if (move and self._moved != seen and self.is_admin and self.authority.box is not None and self._holds_box
+                and self.box_keyring()):
             old = [(eid, r) for eid, r in self.box.items() if r.get("type") in move]
             if old:
                 with self.batch():
@@ -834,11 +1024,181 @@ class Repo:
         items = [[n, *k] for n, k in sorted(ring.items())]
         self.keys["box"] = items
         self._save_keys()
-        for wid, dbox in self._device_dboxes().items():
+        for wid, dbox in self._device_dboxes(trusted=True).items():
             self.create(keyring_record(self.iid, wid, dbox, items))
         self._new_own_key()  # (a removed device keeps the own keys it had, too: a new one, without it)
         if backup is not None:
             self._seal_backup(backup)
+
+    # --- device trust and box rotation without the box (C.K.2, C.K.3) ----------------------
+
+    def box_trusted(self, wid: bytes | None = None) -> bool:
+        """Is the device `wid` (default: this one) an active device trusted with the box?"""
+        g = self.authority.writers.get(wid or self.keys.get("wid"))
+        return g is not None and g.get("end") is None and g.get("box", True) is not False
+
+    @property
+    def _holds_box(self) -> bool:
+        """Trusted with the box, and its private tier is open."""
+        if self.keys.get("wid") is None:
+            return self.private_unlocked  # (a new identity, before its envelope is read back)
+        return self.box_trusted() and self.private_unlocked
+
+    def _change_box(self, publish, needed: bool = True):
+        """Publish `publish(box)`, an authority change after which someone
+        should no longer read the box: with a new box key if this device
+        can make one, else with the box marked stale for a trusted device
+        to replace (C.K.3). The own box gets a new key either way."""
+        if needed and self._holds_box and self.authority.box is not None:
+            self._rotate_box(publish)
+            return
+        cur = self.authority.box
+        publish({**cur, "stale": True} if needed and cur is not None else "keep")
+        self._new_own_key()
+
+    def set_device_box(self, wid: bytes, trusted: bool):
+        """(Admin.) Trust the device `wid` with the box, or stop (C.K.2). A
+        device trusted now gets the box keyring from one that holds it; one
+        no longer trusted is treated as if revoked from the box. This device
+        dropping its own trust also drops its box keys and device keys."""
+        cur = self.authority
+        g = cur.writers.get(wid)
+        if g is None:
+            raise RepoError("no such device")
+        if (g.get("box", True) is not False) == trusted:
+            return
+        writers = dict(cur.writers)
+        writers[wid] = {k: v for k, v in g.items() if k != "box"} | ({} if trusted else {"box": False})
+        if trusted:
+            self._publish_authority(writers=writers)
+            if self._holds_box:
+                self._deliver_keyrings()
+            return
+        me = wid == self.keys.get("wid")
+        if me:
+            if self.private_unlocked and self.keys.get("wid"):
+                eid = self.dm.st.get("devkeys")
+                if eid and self.store.entity(eid) is not None and self.store.entity(eid).live:
+                    self.delete(eid)
+            cur_box = cur.box
+            self._publish_authority(writers=writers, box={**cur_box, "stale": True} if cur_box else "keep")
+            self.keys.pop("box", None)
+            self.keys.pop("box_pending", None)
+            self._save_keys()
+            if self._box is not None:
+                self._box.forget_private()
+            return
+        self._change_box(lambda box: self._publish_authority(writers=writers, box=box))
+
+    def box_upkeep(self) -> bool:
+        """The box work this device owes, run after each sync (C.K.3): a
+        trusted device with its private tier open replaces a stale box key
+        (directly if it's an admin, else by a proposal), takes its proposed
+        key once adopted, and delivers the keyring to trusted devices that
+        lack the current key; an admin adopts a proposal for a stale box.
+        Returns whether it changed anything."""
+        box, wid = self.authority.box, self.keys.get("wid")
+        if box is None or wid is None or self.revoked:
+            return False
+        seen = (self.store.change_seq(), self.store.last_seen(self.iid), self.private_unlocked)
+        if getattr(self, "_upkept", None) == seen:
+            return False  # (nothing changed since the last look: O(change))
+        did = False
+        if self._holds_box:
+            did = self._settle_pending()
+            box = self.authority.box
+            if box.get("stale") and not self.keys.get("box_pending"):
+                if self.is_admin:
+                    self._rotate_box(lambda b: self._publish_authority(box=b))
+                else:
+                    self._propose_box()
+                did = True
+            did = self._deliver_keyrings() or did
+        if self.is_admin and self.authority.box.get("stale"):
+            did = self._adopt_proposal() or did
+        self._upkept = (self.store.change_seq(), self.store.last_seen(self.iid), self.private_unlocked)
+        return did
+
+    def _propose_box(self):
+        cur = self.authority.box
+        entry, item = new_box_key(cur["n"] + 1, cur)
+        self.keys["box_pending"] = [*item, entry["pub"]]
+        self._save_keys()
+        rec = {"type": BOX_PROPOSAL, "wid": self.keys["wid"], "box": entry, "at": self.clock(),
+               "nonce": os.urandom(16)}
+        self.create(self._key("publisher").sign_struct("box-proposal", rec))
+
+    def _proposals(self) -> list[tuple[bytes, dict]]:
+        out = []
+        for k, _ in self.store.range("time", *prefix_range(time_prefix(BOX_PROPOSAL)), owner=self.iid):
+            e = self.store.entity(entity_of_key(k))
+            if e and e.live and e.type == BOX_PROPOSAL:
+                out.append((e.id, e.record))
+        return out
+
+    def _adopt_proposal(self) -> bool:
+        """(Admin, the box stale.) Publish the earliest valid proposal's box key."""
+        cur, auth = self.authority.box, self.authority
+        props = self._proposals()
+        good = []
+        for eid, r in props:
+            g = auth.writers.get(r.get("wid"))
+            b = r.get("box")
+            if not (g and g.get("end") is None and g.get("box", True) is not False and g.get("device")
+                    and isinstance(b, dict) and b.get("n") == cur["n"] + 1 and "stale" not in b
+                    and b.get("prev") == [cur["n"], cur["tag"]] and verify_struct(g["device"], "box-proposal", r)):
+                continue
+            good.append((r.get("at", 0), r["wid"], b))
+        for at, _, b in sorted(good):
+            try:
+                self._publish_authority(box=b)
+            except (RepoError, ValueError):
+                continue  # (malformed: the next)
+            for eid, _ in props:
+                self.delete(eid)
+            return True
+        return False
+
+    def _settle_pending(self) -> bool:
+        """Our proposed key: into the keyring once the authority carries it,
+        dropped once another took its place."""
+        p, box = self.keys.get("box_pending"), self.authority.box
+        if not p:
+            return False
+        n, xsk, tsk, pub = p
+        if box["n"] < n or (box["n"] == n and box.get("stale")):
+            return False
+        del self.keys["box_pending"]
+        if box["n"] == n and box["pub"] == pub:
+            ring = self.box_keyring()
+            ring[n] = (xsk, tsk)
+            self.keys["box"] = [[i, *k] for i, k in sorted(ring.items())]
+        self._save_keys()
+        for eid, r in self._proposals():
+            if r.get("wid") == self.keys["wid"]:
+                self.delete(eid)
+        if box["n"] == n and box["pub"] == pub:
+            backup = self.box_backup()
+            if backup is not None:
+                self._seal_backup(backup)
+        return True
+
+    def _deliver_keyrings(self) -> bool:
+        """The keyring to each trusted device whose latest one lacks the current key."""
+        box = self.authority.box
+        ring = self.box_keyring()
+        if box is None or box["n"] not in ring:
+            return False
+        have: dict[bytes, int] = {}
+        for rec in self._keyring_records():
+            if rec.get("box") != OWN:
+                have[rec["wid"]] = max(have.get(rec["wid"], 0), rec["n"])
+        items = None
+        for wid, dbox in self._device_dboxes(trusted=True).items():
+            if have.get(wid, 0) < box["n"]:
+                items = items or [[n, *k] for n, k in sorted(ring.items())]
+                self.create(keyring_record(self.iid, wid, dbox, items))
+        return items is not None
 
     # --- the box backup key (C.B.2) ------------------------------------------------------
 
@@ -847,7 +1207,7 @@ class Repo:
         box, keyrings, device keys and history transfers (small, read whole)."""
         from .dm import DEVKEYS, TRANSFER
 
-        return [Selection("time", time_prefix(t)) for t in (KEYRING, SEALED, DEVKEYS, TRANSFER)]
+        return [Selection("time", time_prefix(t)) for t in (KEYRING, SEALED, DEVKEYS, TRANSFER, BOX_PROPOSAL)]
 
     def box_backup(self) -> bytes | None:
         """The box backup key's public part, if one is set up (a box item)."""
@@ -929,8 +1289,7 @@ class Repo:
             raise RepoError("that isn't a recovery key of this identity (or it was already used)")
         nxt, keys = fresh_shares(policy)
         chain = list(env["chain"])
-        old = self.keys.get("controller")
-        old_ctl = SigningKey(old) if old and CONTROLLER in policy_leaves(policy) else None
+        old_ctl = self._key("controller") if self._holds_controller and CONTROLLER in policy_leaves(policy) else None
         prev = recovery_digest(chain[-1]) if chain else self.iid
         ev = make_recovery(self.iid, len(chain) + 1, prev, policy, new_controller.public, nxt,
                            [k.seed for k in keys], self.clock(), signers, old_ctl)
@@ -962,8 +1321,8 @@ class Repo:
         new_controller = new_controller or SigningKey.generate()
         cur = self.authority
         chain, new_keys = self._recovery_chain(recovery_signers, new_controller)
-        self._rotate_box(lambda box: self._publish_authority(gen=cur.gen + 1, chain=chain, controller=new_controller,
-                                                             box=box))
+        self._change_box(lambda box: self._publish_authority(gen=cur.gen + 1, chain=chain,
+                                                             controller=new_controller, box=box))
         self.keys["controller"] = new_controller.seed
         if self.keys.get("publisher"):  # every admin cert of the old generation is void; re-certify ourselves
             self.keys["admin_cert"] = make_admin_cert(self.iid, cur.gen + 1, self._key("publisher").public,

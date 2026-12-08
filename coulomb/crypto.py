@@ -32,6 +32,7 @@ DOMAINS = frozenset(
         "retired",
         "admin",
         "devkeys",
+        "box-proposal",
         "onetime-prekey",
         "service-request",
         "service-response",

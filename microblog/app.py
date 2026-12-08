@@ -575,8 +575,9 @@ class App:
         return sels + self._more(iid)
 
     def _more(self, iid: bytes) -> list[Selection]:
-        """What the other projections (chat) read of `iid`."""
-        return [s for p in self.projections for s in p.selections(iid)]
+        """What the other projections (chat) read of `iid` (while the private
+        tier is locked, what they can work out: the rest at unlock)."""
+        return [s for p in self.projections for s in _unless_locked(lambda p=p: p.selections(iid), [])]
 
     def own_selections(self, days: int = 90) -> list[Selection]:
         """What a device starting from a checkpoint (shallow) reads of its own
@@ -594,8 +595,12 @@ class App:
         read privately, for that only, and their profile (their name).
         Returns who's read for the projections only."""
         follows, subs, public = self.following(), subscriptions(self.store), self.following(public=True)
-        contacts = {i: w for p in self.projections for i, w in p.people_to_read().items()
-                    if i not in follows and i != self.me}
+        locked = not self.repo.private_unlocked  # (what the projections read is private: kept as it is)
+        if locked:
+            contacts = {i: s["locations"] for i, s in subs.items() if s["private"] and i not in follows}
+        else:
+            contacts = {i: w for p in self.projections for i, w in p.people_to_read().items()
+                        if i not in follows and i != self.me}
         labelers = {i: v["locations"] for i, v in self.labelers().items() if i not in follows and i != self.me}
         for i, locs in labelers.items():
             contacts.setdefault(i, locs)
@@ -606,11 +611,13 @@ class App:
         self._resubscribed = set()
         for iid, (locs, sels, private) in want.items():
             cur = subs.get(iid)
+            if locked and cur is not None:
+                continue
             if locs and (cur is None or [s.to_cbor() for s in cur["selections"]] != [s.to_cbor() for s in sels]
                          or cur["private"] != private):
                 core_follow(self.store, iid, cur["locations"] if cur else locs, sels, private=private)
                 self._resubscribed.add(iid)
-        for iid in set(subs) - set(want):
+        for iid in set(subs) - set(want) if not locked else ():
             core_unfollow(self.store, iid)
         return set(contacts)
 
@@ -622,21 +629,25 @@ class App:
         people this time (a light check: chat's), and the new ones."""
         contacts = self._subscribe()
         follows = set(self.following())
-        quiet = {i for p in self.projections for i in getattr(p, "quiet", set)()} - follows
+        quiet = {i for p in self.projections for i in _unless_locked(getattr(p, "quiet", set), set())} - follows
         if only is not None:
             quiet |= {row[0] for row in self.store.q("SELECT id FROM subs")} - set(only)
         reps = self._read(fetcher, quiet)
         for iid, locs in self.following().items():
             self._note_location(iid, (locs or [None])[0])
         for p in self.projections:
-            p.after_sync()
+            _unless_locked(p.after_sync)
         new = self._subscribe() - contacts
         again = new | self._resubscribed  # (joined something: a circle's tags, a group's members)
         if again:
             everyone = {row[0] for row in self.store.q("SELECT id FROM subs")}
             reps.update(self.repo.sync(self._fetcher(fetcher), skip=everyone - again))
             for p in self.projections:
-                p.after_sync()
+                _unless_locked(p.after_sync)
+        try:
+            self.repo.box_upkeep()  # (a stale box key replaced, keyrings delivered: C.K.3)
+        except BoxError:
+            pass  # (the private tier locked: at the next sync)
         return reps
 
     def _fetcher(self, fetcher: Fetcher | None = None) -> Fetcher:
@@ -1215,3 +1226,13 @@ class App:
         self.engine.refresh()
         return {"index.html": self.engine.get("microblog.timeline@1", n).encode(),
                 "style.css": self.engine.get("microblog.static@1", "style.css").encode()}
+
+
+def _unless_locked(fn, default=None):
+    """fn(), or `default` while the device's private tier is locked (C.K.4)."""
+    from coulomb.repo import Locked
+
+    try:
+        return fn()
+    except Locked:
+        return default

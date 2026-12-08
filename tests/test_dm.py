@@ -183,13 +183,13 @@ def test_history_reads_by_the_page(world):
     items = list(reversed(b.dm.log.newest(10_000)))
     old = {**b.dm.st, "history": items, "seen": {}, "refs": {x["ref"].hex(): 1 for x in items if x.get("ref")}}
     b.dm.log.close()
-    path = b.path / "dm.sqlite"
-    for f in b.path.glob("dm.sqlite*"):
+    path = b.private_dir / "dm.sqlite"
+    for f in b.private_dir.glob("dm.sqlite*"):
         f.unlink()
-    if (b.path / "dm.sealed").exists():
-        (b.path / "dm.sealed").write_bytes(b.vault.seal(encode(old), b"coulomb/dm"))
+    if (b.private_dir / "dm.sealed").exists():
+        (b.private_dir / "dm.sealed").write_bytes(b.vault.seal(encode(old), b"coulomb/dm"))
     else:
-        (b.path / "dm.cbor").write_bytes(encode(old))
+        (b.private_dir / "dm.cbor").write_bytes(encode(old))
     m = Messenger(b)
     assert words(m.page(a.iid, 3)[0]) == ["m4", "m5", "m6"] and "history" not in m.st and path.exists()
     assert words(m.messages(a.iid)) == [f"m{i}" for i in range(7)]

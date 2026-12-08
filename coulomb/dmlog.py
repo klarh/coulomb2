@@ -46,6 +46,21 @@ CREATE TABLE IF NOT EXISTS marks(set_ TEXT NOT NULL, h BLOB NOT NULL, v BLOB, PR
 """
 
 
+def reseal(path: Path, old, new):
+    """Every sealed row of the history at `path`, from vault `old` to `new`
+    (the private tier given its own master key, C.K.4): one transaction."""
+    db = sqlite3.connect(str(path), isolation_level=None)
+    try:
+        db.execute("BEGIN IMMEDIATE")
+        for table, key in (("items", "seq"), ("convs", "conv")):
+            for k, d in db.execute(f"SELECT {key}, data FROM {table}").fetchall():  # (fixed names)
+                db.execute(f"UPDATE {table} SET data=? WHERE {key}=?",
+                           (new.seal(old.unseal(d, b"coulomb/dm-log"), b"coulomb/dm-log"), k))
+        db.execute("COMMIT")
+    finally:
+        db.close()
+
+
 class DmLog:
     """`kind(item)` -> SHOWN, CONTROL_ROW or SILENT; `content(item)` -> bool;
     `listed(item)` -> whether it moves its conversation up the list."""

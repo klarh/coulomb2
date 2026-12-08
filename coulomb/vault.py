@@ -72,6 +72,11 @@ class Vault:
         return self._xor(ct, nonce)
 
 
+def same_key(a: Vault, b: Vault) -> bool:
+    """Do two vaults seal under the same master key?"""
+    return hmac.compare_digest(a._mac, b._mac)
+
+
 def write_atomic(path, data: bytes, mode: int = 0o600):
     """Write via a temporary file and rename, so a crash never leaves half a secret."""
     from pathlib import Path

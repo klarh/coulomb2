@@ -40,6 +40,7 @@ INNER_MAX = 256 * 1024 - 4096  # leaves room for the envelope within a record
 SUITE = 1
 
 
+BOX_PROPOSAL = "coulomb.box-proposal@1"  # a trusted device's next box key, for an admin to adopt (C.K.3)
 BOX_BACKUP = "coulomb.box-backup@1"  # a box item: {"pub"} of the box backup key
 BACKUP_WID = bytes(16)  # a keyring record sealed to the backup key carries this "wid"
 
@@ -194,6 +195,10 @@ class Box:
     @property
     def keyring(self) -> dict:
         return self.repo.box_keyring()
+
+    def forget_private(self):
+        """(The private tier locked.) What was opened leaves memory."""
+        self._cache, self._listed, self._tags = {}, None, {}
 
     def _current(self):
         box = self.repo.authority.box
