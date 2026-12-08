@@ -229,7 +229,9 @@ class Chat(Part):
                     f"{button(sess, 'chat/away-seen', 'OK', '/app/messages')}</div>")
         return (f"<div class=chat-top><nav class=chat-tabs>{tabs}</nav><a class=new-chat href=/app/new-chat>+ New</a></div>"
                 + (away or "") + (f"<div class=chat-rows>{self._rows(chats, self.web.local_names())}</div>" if chats else
-                   f"<p class=muted>{empty}</p>") + setting)
+                   f"<p class=muted>{empty}</p>") + setting
+                + ("<p><button type=button class=quiet data-notify hidden>Turn on notifications</button></p>"
+                   if self.web.has("webpush") else ""))  # (page.js shows it where it can: C.L.7)
 
     def _new_chat(self, acct: Account, sess: Session) -> str:
         p = acct.p

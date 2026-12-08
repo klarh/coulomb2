@@ -176,6 +176,7 @@ def test_a_message_reaches_the_browser_device(web, tmp_path):
     assert "hello, page" in page["main"] and "chat-compose" in page["main"]
     assert shell.render("/app/people") is None  # (the server's)
     assert dev.app.following()  # (Alice's follows, made by the server's device, reach the page's)
+    assert "data-notify" in listed["main"] and dev.vapid  # (this server sends Web Push: notifications offered)
     went = shell.act("send", {"identity": bob_id, "text": "hello back, from the page",
                               "back": "/app/messages/" + bob_id})
     assert went == {"go": "/app/messages/" + bob_id}
@@ -190,6 +191,10 @@ def test_a_message_reaches_the_browser_device(web, tmp_path):
     assert again.repo.keys["wid"] == dev.repo.keys["wid"]
     with pytest.raises(Stale):
         dev.commit()
+
+    # notifications: woken through this browser's Web Push subscription instead of the mailbox
+    again.notify("https://push.example.test/sub/1")
+    assert again.repo.dm.st["push"]["channel"] == {"kind": "webpush", "endpoint": "https://push.example.test/sub/1"}
 
     # a new password: the state key is wrapped for it too, then taken up by it
     again.stage_rewrap(b"\x08" * 32)
@@ -219,6 +224,7 @@ def test_pages_carry_the_browser_device(tmp_path, monkeypatch):
     try:
         b = signed_up(s)
         assert "/app/page.js" in b.last and "<meta name=csrf content='" + b.csrf + "'>" in b.last
+        assert respond(s.roles, "GET", "/app/sw.js", b"", {}, s.web)[0] == 200
         status, _, js = respond(s.roles, "GET", "/app/page-worker.js", b"", {}, s.web)
         assert status == 200 and b'"pyodide": "https://example.test/pyodide/"' in js
         url = json.loads(js.split(b";\n", 1)[0][len(b"const CONFIG = "):])["bundle"]

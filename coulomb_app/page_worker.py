@@ -71,6 +71,8 @@ def _sync() -> dict:
 METHODS = {
     "hello": lambda csrf: _s.update(csrf=csrf) or {"key": _s["key"] is not None, "started": _s["dev"] is not None,
                                                    "routes": list(_routes())},
+    "vapid": lambda: _device().vapid,
+    "notify": lambda endpoint: _device().notify(endpoint) or True,
     "key": lambda hexkey: _s.update(key=bytes.fromhex(hexkey), dev=None) or True,
     "forget": lambda: _s.update(key=None, dev=None) or True,
     "sync": _sync,

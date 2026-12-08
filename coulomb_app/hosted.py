@@ -444,7 +444,7 @@ class Web:
             return self._join(path[len("/app/join/"):].strip("/"))
         if path.startswith("/app/inbox/") and method in ("GET", "HEAD"):
             return self._inbox_file(path[len("/app/inbox/"):])
-        if self.browser_device and path in ("/app/page.js", "/app/page-worker.js", "/app/page-py.zip") \
+        if self.browser_device and path in ("/app/page.js", "/app/page-worker.js", "/app/page-py.zip", "/app/sw.js") \
                 and method in ("GET", "HEAD"):
             return self._page_asset(path)
         sess = self._session(headers)
@@ -771,8 +771,8 @@ class Web:
         """The browser device's code: the page's script, the SharedWorker
         (CONFIG first: where Pyodide and our Python are), and our Python."""
         cache = {"Cache-Control": "no-cache", "X-Content-Type-Options": "nosniff"}
-        if path == "/app/page.js":
-            return 200, {"Content-Type": "text/javascript; charset=utf-8", **cache}, _asset("page.js")
+        if path in ("/app/page.js", "/app/sw.js"):
+            return 200, {"Content-Type": "text/javascript; charset=utf-8", **cache}, _asset(path[len("/app/"):])
         if path == "/app/page-worker.js":
             config = {"pyodide": self.pyodide, "bundle": self._bundle_url(),
                       "every": BROWSER_SYNC_S}
@@ -847,10 +847,13 @@ class Web:
     def _push_service(self) -> dict | None:
         """This server's push service, as a device sets it (`dm.set_push`)."""
         from coulomb.host import Host
+        from coulomb.platform_push import b64url
 
         for path, svc in self.roles.items():
             if isinstance(svc, Push) and isinstance(self.roles.get("/host"), Host):
-                return {"url": self.public + path.strip("/") + "/", "key": self.roles["/host"].key.public}
+                web = svc.platforms.get("webpush")  # (the key browsers subscribe with, for notifications)
+                return {"url": self.public + path.strip("/") + "/", "key": self.roles["/host"].key.public,
+                        **({"vapid": b64url(web.public)} if web is not None else {})}
         return None
 
     def _device(self, name: str) -> BrowserDevice:
@@ -862,10 +865,12 @@ class Web:
     def _private_op(self, acct: Account, op: str, req: dict):
         dev, p = self._device(acct.name), acct.p
         if op == "lease":
-            web = {"public": self.public, "local": self.local_names(), "parts": [x.name for x in self.parts],
+            push = self._push_service()
+            web = {"public": self.public, "local": self.local_names(),
+                   "parts": [x.name for x in self.parts] + (["webpush"] if push and push.get("vapid") else []),
                    "sites_url": self.host.sites_url, "name": acct.name}
             return {**dev.lease(), "inbox": self.inbox_url(acct.name), "identity": p.repo.iid, "web": web,
-                    "push": self._push_service()}
+                    "push": push}
         token = req.get("token")
         if op == "chunks":
             return {"chunks": dev.chunks(token, list(req.get("names") or []))}

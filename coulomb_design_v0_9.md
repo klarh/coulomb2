@@ -2545,7 +2545,7 @@ The derived-views rule (site HTML never on the app origin) stays either way. The
 docstring already says it is a convenience for testing, and it should keep saying so until the
 second step lands.
 
-### C.L.7 Private content in the browser (designed; steps 1–5 implemented)
+### C.L.7 Private content in the browser (implemented, behind --web-browser-device)
 
 **Goal.** Under C.L.6's threat model, the hosted server keeps posting, publishing, following and
 syncing for an account, but it can't read the account's DMs, rooms, circles or message history,
@@ -2658,8 +2658,16 @@ keeping). Granting the browser device is the switch-over: the server's device dr
 (`set_device_box`, which now also deletes the device's messaging state, history and circle keys),
 the box goes stale, the browser device proposes a new key and the server adopts it. A device not
 trusted with the box keeps no messaging or circle state at all (saving is skipped; making a circle
-says why). The server's chat pages are empty until the page's device draws them. (6) Push without content; later previews from
-a service worker.
+says why). The server's chat pages are empty until the page's device draws them. (6) Push without content (done). The lease names the server's push service; the browser device
+registers with it, and each change carries its mailbox, so a wake-up syncs the account and tells
+open pages to look (their device syncs first: DMs come from its inbox, which it reads itself). The
+Chat badge counts from the device. With notifications turned on (a button on the chat list, where
+the browser can), the device's wake channel is this browser's Web Push subscription: the service
+worker (`/app/sw.js`) has open pages sync, or with none in view shows "New message" and nothing
+more. Later: previews, by a service worker that takes the lease.
+
+The feed is a consumer of the store's change log, with a cursor that never goes back (it had used
+the log's newest entry, which pruning resets, and resent everything each time).
 
 ---
 

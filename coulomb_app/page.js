@@ -126,8 +126,8 @@
   }
 
   let last = 0;
-  async function synced() {  // (at most every few seconds: a refresh asks, the worker's own round too)
-    if (Date.now() - last < 3000) return;
+  async function synced(now) {  // (at most every few seconds: a refresh asks, the worker's own round too)
+    if (!now && Date.now() - last < 3000) return;
     last = Date.now();
     shown(await call("sync"));
   }
@@ -135,6 +135,42 @@
     if (r && r.unread != null && window.coulombApp) coulombApp.badge(r.unread);
   }
   const active = () => !!routes;
+
+  // --- notifications: Web Push wakes the device (sw.js) ------------------------------------------
+
+  let vapid = null, reg = null;
+  const canAsk = () => vapid && reg && window.Notification && Notification.permission === "default";
+
+  async function subscribe() {
+    const sub = await reg.pushManager.getSubscription() ||
+      await reg.pushManager.subscribe({userVisibleOnly: true, applicationServerKey: unb64url(vapid)});
+    await call("notify", sub.endpoint);
+  }
+  const unb64url = (s) => unb64(s.replace(/-/g, "+").replace(/_/g, "/") + "===".slice((s.length + 3) % 4));
+
+  function offer() {  // (the chat part's button: shown where it can do something)
+    for (const b of document.querySelectorAll("[data-notify]")) b.hidden = !canAsk();
+  }
+
+  async function notifications() {
+    if (!("serviceWorker" in navigator) || !window.PushManager) return;
+    reg = await navigator.serviceWorker.register("/app/sw.js", {scope: "/app/"});
+    navigator.serviceWorker.addEventListener("message", async (e) => {
+      if (!e.data || e.data.event !== "woken") return;
+      await synced(true);
+      if (window.coulombApp) coulombApp.refresh();
+    });
+    vapid = await call("vapid");
+    if (vapid && window.Notification && Notification.permission === "granted") await subscribe();
+    offer();
+    new MutationObserver(offer).observe(document.body, {childList: true, subtree: true});
+    document.addEventListener("click", async (e) => {
+      const b = e.target.closest && e.target.closest("[data-notify]");
+      if (!b || !canAsk()) return;
+      if (await Notification.requestPermission() === "granted") await subscribe();
+      offer();
+    });
+  }
 
   async function start() {
     const csrf = document.querySelector("meta[name=csrf]");
@@ -150,6 +186,7 @@
       shown(e.detail);
       if (e.detail && (e.detail.files || e.detail.blocks) && window.coulombApp) coulombApp.refresh();
     });
+    notifications().catch((e) => console.warn("coulomb: notifications:", e));
     const here = location.pathname.slice(5).split("/")[0];
     if (location.pathname.startsWith("/app/") && routes.includes(here) && window.coulombApp) coulombApp.redraw();
   }

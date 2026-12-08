@@ -69,6 +69,7 @@ class PageDevice:
         self.repo: Repo | None = None
         self.app = None
         self.web: dict = {}
+        self.vapid: str | None = None  # (the push service's key for Web Push, if it sends it)
         self.token = None
         self.version = 0
         self.cursor = 0
@@ -116,8 +117,9 @@ class PageDevice:
         self.app = App(repo, self.fetcher)
         attach(self.app)
         svc = got.get("push")
+        self.vapid = (svc or {}).get("vapid")
         if svc and (repo.dm.st.get("push") or {}).get("url") != svc["url"]:
-            repo.dm.set_push(svc)  # (this server's push service: wake-ups for it reach the server, C.L.7)
+            repo.dm.set_push({"url": svc["url"], "key": svc["key"]})  # (this server's push service: wake-ups for it reach the server, C.L.7)
         if self._wrap:
             self.commit()  # (a new device's state, at once: its keys must outlive this page)
         return repo
@@ -201,6 +203,14 @@ class PageDevice:
             p.after_sync()
         self.repo.box_upkeep()
         return self.commit()
+
+    def notify(self, endpoint: str | None):
+        """Be woken through this browser's Web Push subscription (notifications
+        with no page open), or (None) the mailbox again."""
+        channel = {"kind": "webpush", "endpoint": endpoint} if endpoint else None
+        if (self.repo.dm.st.get("push") or {}).get("channel") != channel:
+            self.repo.dm.set_channel(channel)
+            self.commit()
 
     def reads(self) -> dict:
         """What the server should read for this device: messaging's
