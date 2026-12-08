@@ -41,7 +41,7 @@ from coulomb.ids import (
 )
 from coulomb.index import time_prefix
 from coulomb.wordindex import WordIndex
-from coulomb.words import matches, query_terms
+from coulomb.words import checked, matches, query_terms
 
 from .rooms import SAY, _room_of
 
@@ -387,20 +387,13 @@ class Search:
 
     def _records(self, q: str, kinds: list[int], limit: int, before) -> tuple[list[dict], tuple | None]:
         terms = query_terms(q)
-        out: list[dict] = []
-        cursor = before
-        while len(out) < limit:
-            rows = self.ix.search(terms, kinds, limit * 2, cursor)
-            if not rows:
-                return out, None
-            for place, kind, eid in rows:
-                cursor = place
-                x = self._check(kind, eid)
-                if x is not None and matches(terms, x["text"]):
-                    out.append({**x, "place": place})
-                    if len(out) == limit:
-                        return out, cursor
-        return out, cursor
+
+        def check(cand):
+            x = self._check(*cand)
+            return x if x is not None and matches(terms, x["text"]) else None
+
+        return checked(lambda n, c: [(p, (k, e)) for p, k, e in self.ix.search(terms, kinds, n, c)],
+                       check, limit, before)
 
     def _check(self, kind: int, eid: bytes) -> dict | None:
         """The record as it reads now (opened, not deleted, not hidden)."""

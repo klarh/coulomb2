@@ -50,3 +50,26 @@ def matches(terms: list[str], text: str) -> bool:
     """Every term begins a word of `text` (as the index found it)."""
     have = words(text)
     return all(any(w.startswith(t) for w in have) for t in terms)
+
+
+def checked(fetch, check, limit: int, before=None) -> tuple[list[dict], object]:
+    """Search results an index proposes, kept only if they check out.
+
+    `fetch(n, cursor)` gives up to n candidates [(place, candidate)] older
+    than `cursor`, newest first; `check(candidate)` gives what to show (a
+    dict, read as it is now) or None. Returns (up to `limit` of them, each
+    with its "place"; the cursor for more, or None at the end)."""
+    out: list[dict] = []
+    cursor = before
+    while len(out) < limit:
+        rows = fetch(limit * 2, cursor)
+        if not rows:
+            return out, None
+        for place, cand in rows:
+            cursor = place
+            y = check(cand)
+            if y is not None:
+                out.append({**y, "place": place})
+                if len(out) == limit:
+                    return out, cursor
+    return out, cursor

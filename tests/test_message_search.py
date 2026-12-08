@@ -4,7 +4,7 @@ kept only as keyed hashes; history from before the index is caught up."""
 
 import sqlite3
 
-from coulomb.dmlog import matches, query_terms, word_keys, words
+from coulomb.words import matches, query_terms, word_keys, words
 
 from .test_dm import deliver, friends, note
 
@@ -52,13 +52,14 @@ def test_search_on_the_device(world):
     assert len(first) == 1 and more and len(rest) == 1 and rest[0]["id"] != first[0]["id"]
 
     # the index keeps no words, only keyed hashes (under a key of this device's sealed state)
-    hs = [h for (h,) in b.dm.log.db.execute("SELECT h FROM words")]
+    hs = [h for (h,) in b.dm.log.db.execute("SELECT h FROM w_words")]
     assert hs and all(len(h) == 8 for h in hs) and not any(w.encode() in h for h in hs for w in ("mon", "meet"))
-    assert set(hs).isdisjoint(h for (h,) in a.dm.log.db.execute("SELECT h FROM words"))  # (each device its own)
+    assert set(hs).isdisjoint(h for (h,) in a.dm.log.db.execute("SELECT h FROM w_words"))  # (each device its own)
 
     # history kept before the index: caught up newest first
     db = sqlite3.connect(str(b.private_dir / "dm.sqlite"))
-    db.execute("DELETE FROM words")
+    db.execute("DELETE FROM w_words")
+    db.execute("DELETE FROM w_docs")
     db.execute("UPDATE marks SET v=? WHERE set_='index'", ((10_000).to_bytes(8, "big"),))
     db.commit()
     db.close()

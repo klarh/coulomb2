@@ -1422,31 +1422,23 @@ class Messenger:
         this device's own index (`dmlog`). Returns (items folded as in
         `page`, each with "conv" and "place" (its (at, key) in this order);
         the `before` for more, or None)."""
-        from .dmlog import item_text, matches, query_terms
+        from .dmlog import item_text
+        from .words import checked, matches, query_terms
 
         terms = query_terms(q)
-        out: list[dict] = []
         seen: set[bytes] = set()
-        cursor = before
-        while len(out) < limit:
-            rows = self.log.search(terms, limit * 2, cursor)
-            if not rows:
-                return out, None
-            for place, x in rows:
-                cursor = place
-                if x["inner"]["type"] == EDIT:  # (found by its new text: the message it edits)
-                    x = self.log.by_ref(x["inner"].get("to"), x["conv"]) if isinstance(x["inner"].get("to"),
-                                                                                     bytes) else None
-                if x is None or _kind(x) != 0 or x["inner"]["type"] in CONTROL or x["id"] in seen:
-                    continue
-                seen.add(x["id"])
-                y = self._fold(x["conv"], [x])[0]
-                if not y.get("deleted") and matches(terms, item_text(y)):
-                    out.append({**y, "place": place})
-                    if len(out) == limit:
-                        return out, cursor
-        return out, cursor
-        return out, cursor
+
+        def check(x):
+            if x["inner"]["type"] == EDIT:  # (found by its new text: the message it edits)
+                to = x["inner"].get("to")
+                x = self.log.by_ref(to, x["conv"]) if isinstance(to, bytes) else None
+            if x is None or _kind(x) != 0 or x["inner"]["type"] in CONTROL or x["id"] in seen:
+                return None
+            seen.add(x["id"])
+            y = self._fold(x["conv"], [x])[0]
+            return y if not y.get("deleted") and matches(terms, item_text(y)) else None
+
+        return checked(lambda n, c: self.log.search(terms, n, c), check, limit, before)
 
     # --- groups (pairwise slots; tags from the group secret) ---------------------------
 

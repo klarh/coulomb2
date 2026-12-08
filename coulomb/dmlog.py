@@ -12,8 +12,9 @@ conversation is read newest first, by time), as do two flags: whether an
 item is a control (a reaction, an edit, a deletion) or shown, and whether
 it counts as content (for unread counts).
 
-Search (`search`): the words of each item's text, kept as keyed hashes too
-(`words`): a word's prefixes, so "mee" finds "meeting". The index only
+Search (`search`): the words of each item's text, kept as keyed hashes too,
+in this file's w_ tables (`wordindex`, the same index circles and rooms
+use): a word's prefixes, so "mee" finds "meeting". The index only
 proposes items; what's shown is checked against the item as it reads now
 (edited, deleted), so a hash collision or a stale word never shows. The
 file alone gives away how often hashed words occur together, not the words.
@@ -34,7 +35,6 @@ import sqlite3
 from pathlib import Path
 
 from .codec import decode, encode
-from .words import PREFIX, matches, query_terms, word_keys, words  # noqa: F401 -- (search's, used from here)
 
 SHOWN, CONTROL_ROW, SILENT = 0, 1, 2  # kind: in a conversation's pages; folded into them; kept only
 
@@ -52,7 +52,7 @@ CREATE INDEX IF NOT EXISTS items_unbacked ON items(backed) WHERE backed=0;
 CREATE TABLE IF NOT EXISTS convs(conv BLOB PRIMARY KEY, at INTEGER NOT NULL, data BLOB NOT NULL);
 CREATE INDEX IF NOT EXISTS convs_at ON convs(at);
 CREATE TABLE IF NOT EXISTS marks(set_ TEXT NOT NULL, h BLOB NOT NULL, v BLOB, PRIMARY KEY(set_, h)) WITHOUT ROWID;
-CREATE TABLE IF NOT EXISTS words(h BLOB NOT NULL, seq INTEGER NOT NULL, PRIMARY KEY(h, seq)) WITHOUT ROWID;
+DROP TABLE IF EXISTS words;
 """
 def item_text(x: dict) -> str:
     """The searchable text of a history item (a message's, or an edit's new text)."""
@@ -86,6 +86,7 @@ class DmLog:
         self.path, self._k, self.vault = path, key, vault
         self.kind_of, self.content_of, self.listed_of, self.me = kind, content, listed, me
         self._db: sqlite3.Connection | None = None
+        self._words = None
 
     @property
     def db(self) -> sqlite3.Connection:
@@ -94,7 +95,10 @@ class DmLog:
             if self.path:
                 self._db.execute("PRAGMA journal_mode=WAL")
                 self._db.execute("PRAGMA journal_size_limit=1048576")
+            old = self._db.execute("SELECT 1 FROM sqlite_master WHERE name='words'").fetchone()
             self._db.executescript(SCHEMA)
+            if old:  # (indexed in the table before `wordindex`'s: indexed anew)
+                self._db.execute("DELETE FROM marks WHERE set_='index' AND h=?", (b"below",))
             if self._db.execute("SELECT 1 FROM marks WHERE set_='index' AND h=?", (b"below",)).fetchone() is None:
                 # (rows kept before there was an index: added newest first by `index_backlog`)
                 top = self._db.execute("SELECT COALESCE(MAX(seq), 0) + 1 FROM items").fetchone()[0]
@@ -102,6 +106,7 @@ class DmLog:
         return self._db
 
     def close(self):
+        self._words = None
         if self._db is not None:
             self._db.close()
             self._db = None
@@ -173,19 +178,23 @@ class DmLog:
     floor = 0
     indexing = True
 
-    def _wh(self, key: str) -> bytes:
-        return hmac.new(self._k, b"word:" + key.encode(), hashlib.sha256).digest()[:8]
+    @property
+    def words(self):
+        """The index (`wordindex`, in this file's w_ tables): each item under its
+        id's keyed hash, which says nothing by itself (no sealing needed)."""
+        if self._words is None:
+            from .wordindex import WordIndex
+
+            self._words = WordIndex(None, self._k, None, db=lambda: self.db, prefix="w_")
+        return self._words
 
     def _index(self, seq: int, x: dict):
         if x.get("deleted") or not self.indexing or int(x.get("at") or 0) < self.floor:
             return
-        self.db.executemany("INSERT OR IGNORE INTO words(h, seq) VALUES(?,?)",
-                            [(self._wh(k), seq) for k in word_keys(item_text(x))])
+        self.words.put(0, self.h(x["id"]), int(x.get("at") or 0), item_text(x))
 
     def _unindex(self, hid: bytes):
-        r = self.db.execute("SELECT seq FROM items WHERE id=?", (hid,)).fetchone()
-        if r is not None:
-            self.db.execute("DELETE FROM words WHERE seq=?", (r[0],))
+        self.words.drop(hid)
 
     def _below(self) -> int:
         return int.from_bytes(self.db.execute("SELECT v FROM marks WHERE set_='index' AND h=?",
@@ -212,39 +221,30 @@ class DmLog:
 
     def unindex_all(self):
         """(Indexing turned off.) No words kept; turned on again, everything is indexed anew."""
-        with self.db:
-            self.db.execute("DELETE FROM words")
-            self._set_below(self.db.execute("SELECT COALESCE(MAX(seq), 0) + 1 FROM items").fetchone()[0])
+        self.words.clear()
+        self._set_below(self.db.execute("SELECT COALESCE(MAX(seq), 0) + 1 FROM items").fetchone()[0])
 
     def unindex_before(self, at: int) -> int:
         """Words of items older than `at` leave (the floor went up)."""
-        return self.db.execute("DELETE FROM words WHERE seq IN (SELECT seq FROM items WHERE at<?)", (at,)).rowcount
+        return self.words.drop_before(at)
 
     def index_rows(self) -> int:
-        return self.db.execute("SELECT COUNT(*) FROM words").fetchone()[0]
+        return self.words.rows()
 
     def oldest_indexed(self, n: int) -> int | None:
         """The time of the `n`th oldest indexed item (for a floor that drops about n)."""
-        r = self.db.execute("SELECT at FROM items WHERE seq IN (SELECT DISTINCT seq FROM words) ORDER BY at "
-                            "LIMIT 1 OFFSET ?", (n,)).fetchone()
-        return r[0] if r else None
+        return self.words.oldest(n)
 
     def search(self, terms: list[str], limit: int, before: tuple[int, bytes] | None = None) \
             -> list[tuple[tuple[int, bytes], dict]]:
-        """[((at, key), item)] whose text the index says has every term,
-        newest first, older than `before`. Candidates only: check them."""
-        if not terms:
-            return []
-        keys = [self._wh(t[:PREFIX]) for t in terms]
-        sql = " INTERSECT ".join(["SELECT seq FROM words WHERE h=?"] * len(keys))
-        args: list = list(keys)
-        where = ""
-        if before is not None:
-            where = "WHERE i.at<? OR (i.at=? AND i.id<?)"
-            args += [before[0], before[0], before[1]]
-        rows = self.db.execute(f"SELECT i.at, i.id, i.data FROM items i JOIN ({sql}) w ON w.seq=i.seq {where} "
-                               "ORDER BY i.at DESC, i.id DESC LIMIT ?", (*args, limit)).fetchall()
-        return [((at, k), self._open(d)) for at, k, d in rows]
+        """[(place, item)] whose text the index says has every term, newest
+        first, older than `before`. Candidates only: check them."""
+        out = []
+        for place, _, hid in self.words.search(terms, [0], limit, before):
+            r = self.db.execute("SELECT data FROM items WHERE id=?", (hid,)).fetchone()
+            if r is not None:
+                out.append((place, self._open(r[0])))
+        return out
 
     def get(self, iid: bytes) -> dict | None:
         got = self._rows("SELECT data FROM items WHERE id=?", self.h(iid))
