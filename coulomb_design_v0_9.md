@@ -2444,6 +2444,78 @@ The derived-views rule (site HTML never on the app origin) stays either way. The
 docstring already says it is a convenience for testing, and it should keep saying so until the
 second step lands.
 
+### C.L.7 Private content in the browser (designed; not implemented)
+
+**Goal.** Under C.L.6's threat model, the hosted server keeps posting, publishing, following and
+syncing for an account, but it can't read the account's DMs, rooms, circles or message history,
+from its disk, backups or memory. The encryption is unchanged: the same PQXDH, Double Ratchet,
+MLS, X-Wing and circle keys. What changes is where they are unsealed.
+
+**Two boxes.** Today the personal box key does two jobs. Others use it to reach the identity
+(circle keys and welcomes are wrapped to it; DM pair tags come from its tag key), and the
+identity's own devices keep private settings in it. A server that holds it can read circles. So:
+- the **box** (unchanged format, `authority.box`) becomes the private one. Its keyring is held by
+  the app's devices and, for a web account, by the browser (below), never by the server. It keeps
+  what others send to the identity and history backups: circle keys and welcomes, MLS welcomes and
+  rejoins to our own devices, `coulomb.dm-history@1`;
+- a new **own box** (`authority.obox`: the same structure, its own keyring, delivered by an admin
+  in a `coulomb.keyring@1` record with `"box": "own"`) holds what only the identity's devices read,
+  the server's device included: private follows, mutes, bookmarks, settings, labelers. Nobody
+  else ever encrypts to it. The microblog's box records move there; an existing account's are
+  re-sealed once.
+
+The box's keyring is rotated and delivered by a device that holds it (the browser, or an app
+device), not by the controller: that device makes the new key, seals the keyring to each device's
+`dbox`, and the controller (on the server) signs the authority change carrying the new public key.
+Approving a new app device in the browser delivers the box keyring the same way.
+
+**Private state.** One sealed blob per web account, `private.sealed`, stored on the server and
+sealed under the browser key (C.L.6), which the server never sees. It holds the box keyring,
+messaging state (PQXDH identity and prekeys, ratchet sessions, MLS groups and key packages),
+circle state, and message history. The server stores it opaquely with a version number.
+
+**Leases: one writer at a time.** Ratchet and MLS state must never fork. The server is the
+serialization point (trusted for availability, not secrecy):
+- a browser takes the lease (`POST /app/private/lease` → `{token, version, blob}`); taking it ends
+  any other holder's lease. Within one browser, Web Locks keeps it to one tab;
+- every change the browser makes is one request carrying the lease token and the version it
+  started from: the new blob, plus the records to create (sealed messages, circle steps, devkeys
+  to sign). The server applies it only if the token and version are current, creating the records
+  and storing the blob together, or refuses it all. A refused browser drops its copy and takes
+  the lease again, so a stale state never sends;
+- receiving is a change too: the browser reads new sealed records, opens them, and writes the
+  advanced blob back the same way.
+
+**What each side does.**
+
+| Server's device | Browser (the Pyodide worker, with the lease) |
+|---|---|
+| Holds writer, publisher, controller, own box, dbox | Holds the box keyring and the private state |
+| Signs and publishes the records the browser hands it; signs devkeys it is given | Encrypts and decrypts DMs, rooms, circles; makes devkeys, prekeys, key packages, circle steps |
+| Syncs peers under the selections the browser gives it (pair tags, group and circle tags), as it syncs follows | Computes those selections, and gives them to the server when they change |
+| Serves the browser the sealed records under them since a cursor | Keeps a mirror of them (an in-page `Store`), so the messaging code reads locally |
+| Push: "something new" for a selection, no content | Renders the chat, room and circle pages itself (`web_chat`'s Python, in the worker) |
+
+So the messaging code (`coulomb.dm`, `coulomb.circle`, `microblog.circles`) runs unchanged
+against a repo whose store is the in-page mirror and whose writes go to the server.
+
+**What's lost while no browser is open.** MLS upkeep (commits for joins and leaves, key
+updates) and replenishing prekeys wait for the next visit; MLS tolerates this and prekeys are
+kept in batches of 20. Notifications say only that something arrived, until a service worker can
+take the lease to show a preview. Searching messages happens in the browser.
+
+**Switching an account over.** At the next sign-in after this ships, the server hands the
+browser its current messaging state, box keyring and history (it held them in plaintext until
+then anyway). The browser seals them as `private.sealed`, and the server deletes its copies and
+stops using them. A new box key is made at the same step (the server knew the old one), which
+rotates circle keys as a box rotation already does.
+
+**Order of work.** (1) The own box, and moving the microblog's records into it. (2) The private
+state blob, leases and the change endpoint, server side. (3) The worker: an in-page mirror store,
+the messaging code against it, and rendering the message pages there. (4) The switch-over, and
+the server no longer holding the box keyring or messaging state. (5) Push without content; later
+previews from a service worker.
+
 ---
 
 ## C.A — Aggregation: head relays, queries, caches, lists and labels (implemented)
