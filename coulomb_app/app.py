@@ -250,6 +250,21 @@ class CoulombApp(toga.App):
             self.set_status("")
         return result
 
+    async def act(self, label: str, method: str, *args):
+        """run() for a change: once it's made, published soon. Returns the
+        result, or FAILED."""
+        result = await self.run(label, method, *args)
+        if result is not FAILED:
+            self.publish_soon(reset=True)
+        return result
+
+    @staticmethod
+    def confirm(box, label: str, really, cancel, *say):
+        """A danger button's second step, in `box`: what to know (`say`),
+        then `label` (doing it) and Cancel."""
+        box.clear()
+        box.add(*say, button(label, really, "danger"), button("Cancel", cancel, "quiet"))
+
     def show(self, content, screen: str = ""):
         self.screen = screen
         self.root.clear()
@@ -1046,8 +1061,7 @@ class CoulombApp(toga.App):
         invites = await self.run("Loading", "circle_invites", self.pid)
         for v in [] if invites is FAILED else invites:
             async def join(w, cid=v["id"]):
-                if await self.run("Joining", "circle_join", self.pid, cid) is not FAILED:
-                    self.publish_soon(reset=True)
+                if await self.act("Joining", "circle_join", self.pid, cid) is not FAILED:
                     await self._refresh_spaces()
                     self.open_route(["circle", cid])
 
@@ -1060,9 +1074,8 @@ class CoulombApp(toga.App):
 
         async def create(w):
             if name.value.strip():
-                cid = await self.run("Creating", "circle_create", self.pid, name.value.strip())
+                cid = await self.act("Creating", "circle_create", self.pid, name.value.strip())
                 if cid is not FAILED:
-                    self.publish_soon(reset=True)
                     await self._refresh_spaces()
                     self.to_space(cid)
         box.add(row(name, button("Create", lambda w: asyncio.ensure_future(create(w)), "primary"),
@@ -1081,8 +1094,7 @@ class CoulombApp(toga.App):
         members.add(h2(f"{len(info['members'])} members"))
 
         async def act(label, method, *args, then=None):
-            if await self.run(label, method, self.pid, cid, *args) is not FAILED:
-                self.publish_soon(reset=True)
+            if await self.act(label, method, self.pid, cid, *args) is not FAILED:
                 if then:
                     return then()
                 await self.refresh_page()
@@ -1332,8 +1344,7 @@ class CoulombApp(toga.App):
         show()
 
     async def _post_react(self, eid, key, on):
-        if await self.run("Saving", "react", self.pid, eid, key, on) is not FAILED:
-            self.publish_soon(reset=True)
+        if await self.act("Saving", "react", self.pid, eid, key, on) is not FAILED:
             await self.refresh_page()
 
     def _edit_post(self, acts, c):
@@ -1343,8 +1354,7 @@ class CoulombApp(toga.App):
         area.value = c.get("text") or ""
 
         async def save(w):
-            if await self.run("Saving", "edit_post", self.pid, c["id"], area.value) is not FAILED:
-                self.publish_soon(reset=True)
+            if await self.act("Saving", "edit_post", self.pid, c["id"], area.value) is not FAILED:
                 await self.refresh_page()
 
         acts.add(col(area, row(spacer(), button("Cancel", lambda w: asyncio.ensure_future(self.refresh_page()),
@@ -1352,26 +1362,21 @@ class CoulombApp(toga.App):
                                button("Save", save, "primary"), margin_top=4), flex=1))
 
     def _toggle(self, method, eid, on, publish=True):
-        async def act(widget):
-            if await self.run("Saving", method, self.pid, eid, on) is not FAILED:
-                self.publish_soon(reset=True)  # (a bookmark is sealed: it syncs to your devices, unreadable to others)
+        async def act(widget):  # (a bookmark is sealed: it syncs to your devices, unreadable to others)
+            if await self.act("Saving", method, self.pid, eid, on) is not FAILED:
                 await self.refresh_page()
         return act
 
     def _delete_confirm(self, acts, c):
-        acts.clear()
-
         async def really(widget):
-            if await self.run("Deleting", "delete", self.pid, c["id"]) is not FAILED:
-                self.publish_soon(reset=True)
+            if await self.act("Deleting", "delete", self.pid, c["id"]) is not FAILED:
                 if self.route[0] == "post" and self.route[1] == c["id"]:
                     return self.go_back()
                 await self.refresh_page()
 
-        acts.add(Text("Delete this post everywhere it's published?", style=Pack(margin_right=M)),
-                 button("Delete", really, "danger"),
-                 button("Cancel", lambda w: (acts.clear(), [acts.add(x) for x in self.card_actions(c).children]),
-                        "quiet"))
+        self.confirm(acts, "Delete", really,
+                     lambda w: (acts.clear(), [acts.add(x) for x in self.card_actions(c).children]),
+                     Text("Delete this post everywhere it's published?", style=Pack(margin_right=M)))
 
     async def load_picture(self, holder, oid: str, alt: str, avatar_size: int | None = None):
         data = self.blobs.get(oid)
@@ -1435,12 +1440,11 @@ class CoulombApp(toga.App):
         ctx = self.compose_ctx
         if not self.compose.value.strip():
             return
-        d = await self.run("Saving", "save_draft", self.pid, self.compose.value,
+        d = await self.act("Saving", "save_draft", self.pid, self.compose.value,
                            ctx["reply_to"]["id"] if ctx["reply_to"] else None,
                            ctx["quote"]["id"] if ctx["quote"] else None, ctx.get("draft"))
         if d is not FAILED:
             ctx["draft"] = d
-            self.publish_soon(reset=True)
             self.set_status("Draft saved (sealed: only your devices can read it).", "ok")
             await self._drafts_loaded()
 
@@ -1461,8 +1465,7 @@ class CoulombApp(toga.App):
         self.compose_ctx["draft"] = d["id"]
 
     async def _delete_draft(self, d: dict):
-        if await self.run("Deleting", "delete_draft", self.pid, d["id"]) is not FAILED:
-            self.publish_soon(reset=True)
+        if await self.act("Deleting", "delete_draft", self.pid, d["id"]) is not FAILED:
             await self._drafts_loaded()
 
     def _unquote(self, widget):
@@ -1537,7 +1540,7 @@ class CoulombApp(toga.App):
         quote = ctx["quote"]["id"] if ctx["quote"] else None
         widget.enabled = False
         circle = ctx.get("circle")
-        if await self.run("Posting", "post", self.pid, text, reply, quote, images, circle) is not FAILED:
+        if await self.act("Posting", "post", self.pid, text, reply, quote, images, circle) is not FAILED:
             if ctx.get("draft"):
                 await self.run("Saving", "delete_draft", self.pid, ctx["draft"])
                 ctx["draft"] = None
@@ -1549,7 +1552,6 @@ class CoulombApp(toga.App):
                 self.pending_quote = None
                 self.quote_box.clear()
             theme.set_pill(self.sync_pill, "Publishing…", "warn")
-            self.publish_soon(reset=True)
             await self.refresh_page()
         widget.enabled = True
 
@@ -1578,26 +1580,22 @@ class CoulombApp(toga.App):
 
     def _follow_actions(self, f: dict):
         async def mute(widget):
-            if await self.run("Saving", "mute", self.pid, f["identity"], not f["muted"]) is not FAILED:
-                self.publish_soon(reset=True)
+            if await self.act("Saving", "mute", self.pid, f["identity"], not f["muted"]) is not FAILED:
                 await self._people_loaded()
 
         async def unfollow(widget):
-            if await self.run("Saving", "unfollow", self.pid, f["identity"]) is not FAILED:
-                self.publish_soon(reset=True)
+            if await self.act("Saving", "unfollow", self.pid, f["identity"]) is not FAILED:
                 await self._people_loaded()
 
         return row(button("Unmute" if f["muted"] else "Mute", mute, "quiet"), button("Unfollow", unfollow, "quiet"))
 
     async def on_public_follows(self, widget):
-        if await self.run("Saving", "set_public_follows", self.pid, widget.value) is not FAILED:
-            self.publish_soon(reset=True)
+        if await self.act("Saving", "set_public_follows", self.pid, widget.value) is not FAILED:
             await self._people_loaded()
 
     async def on_aggregate(self, widget):
         level = {t: v for v, t in AGGREGATE_CHOICES}.get(widget.value)
-        if await self.run("Saving", "set_aggregate", self.pid, level) is not FAILED:
-            self.publish_soon(reset=True)
+        await self.act("Saving", "set_aggregate", self.pid, level)
 
     async def _labelers_card(self):
         lbs = await self.run("Loading", "labelers", self.pid)
@@ -1770,8 +1768,7 @@ class CoulombApp(toga.App):
 
     def _new_box_prompt(self, widget):
         async def really(w):
-            if await self.run("Saving", "start_new_box", self.pid) is not FAILED:
-                self.publish_soon(reset=True)
+            if await self.act("Saving", "start_new_box", self.pid) is not FAILED:
                 self.list_sig = None
                 await self._chats_loaded()
         self.chats_box.remove(widget)
@@ -1985,9 +1982,8 @@ class CoulombApp(toga.App):
         await self._join(self.join_in.value)
 
     async def _join(self, code: str):
-        out = await self.run("Joining", "join_room", self.pid, code)
+        out = await self.act("Joining", "join_room", self.pid, code)
         if out is not FAILED:
-            self.publish_soon(reset=True)
             await self.run("Reading the room", "sync", self.pid)
             self.open_chat("room", out["id"], "")
 
@@ -2003,10 +1999,9 @@ class CoulombApp(toga.App):
                   "messages")
 
     async def on_create_room(self, widget):
-        out = await self.run("Making the room", "create_room", self.pid, self.new_room_name.value,
+        out = await self.act("Making the room", "create_room", self.pid, self.new_room_name.value,
                              self.new_room_about.value, bool(self.new_room_listed.value))
         if out is not FAILED:
-            self.publish_soon(reset=True)
             self.open_chat("room", out["id"], self.new_room_name.value)
 
     async def open_new_group(self, kind: str = "static"):
@@ -2029,9 +2024,8 @@ class CoulombApp(toga.App):
 
     async def on_create_group(self, widget):
         who = [i for i, sw in self.new_group_who if sw.value]
-        out = await self.run("Creating the group", "create_group", self.pid, self.new_group_name.value, who)
+        out = await self.act("Creating the group", "create_group", self.pid, self.new_group_name.value, who)
         if out is not FAILED:
-            self.publish_soon(reset=True)
             self.open_chat("group", out["id"], self.new_group_name.value)
 
     # --- one screen for a conversation, a group or a room ---
@@ -2239,9 +2233,8 @@ class CoulombApp(toga.App):
             method = {"send": "send_message" if kind == "person" else "send_group", "react": "react_message",
                       "edit": "edit_message", "delete": "delete_message"}[op]
             args = (cid, *args)
-        out = await self.run(doing, method, self.pid, *args)
+        out = await self.act(doing, method, self.pid, *args)
         if out is not FAILED:
-            self.publish_soon(reset=True)
             await self.msg_ctx["reload"]()
         return out
 
@@ -2357,8 +2350,7 @@ class CoulombApp(toga.App):
                     "Banning", "room_ban", m["from"], True)), "quiet"))
 
     async def _room_mod(self, doing: str, op: str, what: str, on: bool):
-        if await self.run(doing, op, self.pid, self.chat["id"], what, on) is not FAILED:
-            self.publish_soon(reset=True)
+        if await self.act(doing, op, self.pid, self.chat["id"], what, on) is not FAILED:
             if self.msg_view == "chat":
                 await self._chat_loaded()
             else:
@@ -2368,10 +2360,8 @@ class CoulombApp(toga.App):
         async def really(w):
             await self._op("Deleting", "delete", m["ref"])
 
-        acts.clear()
-        acts.add(muted("Delete for everyone? Their apps remove it, but a copy can't be taken back.", flex=1),
-                 button("Delete", really, "danger"),
-                 button("Cancel", lambda w: self._close_menu(acts), "quiet"))
+        self.confirm(acts, "Delete", really, lambda w: self._close_menu(acts),
+                     muted("Delete for everyone? Their apps remove it, but a copy can't be taken back.", flex=1))
 
     # --- about a chat: who's in it, its address, moderation, leaving ---
 
@@ -2472,15 +2462,13 @@ class CoulombApp(toga.App):
                               self.chat["id"]) is not FAILED:
                 self.set_status(f"You left the {kind}.", "ok")
                 self.go("messages")
-        line.clear()
-        line.add(button("Leave it", really, "danger"), button("Cancel", lambda w: asyncio.ensure_future(self.open_info()), "quiet"))
+        self.confirm(line, "Leave it", really, lambda w: asyncio.ensure_future(self.open_info()))
         if kind == "group":
             self.set_status("Leaving takes all your devices out of the group; someone still in it has to add you "
                             "to come back.")
 
     async def _group_change(self, doing: str, op: str, identity: str):
-        if await self.run(doing, op, self.pid, self.chat["id"], identity) is not FAILED:
-            self.publish_soon(reset=True)
+        if await self.act(doing, op, self.pid, self.chat["id"], identity) is not FAILED:
             await self.open_info()
 
     # --- Devices ------------------------------------------------------------------------
@@ -2615,8 +2603,7 @@ class CoulombApp(toga.App):
             await self._backup_loaded()
 
     async def _set_services(self, services):
-        if await self.run("Saving", "set_services", self.pid, services) is not FAILED:
-            self.publish_soon(reset=True)
+        if await self.act("Saving", "set_services", self.pid, services) is not FAILED:
             await self._services_loaded()
 
     async def _set_push(self, url, key):
@@ -2655,17 +2642,15 @@ class CoulombApp(toga.App):
 
     def _trust(self, d):
         async def change(widget):
-            if await self.run("Saving", "set_device_box", self.pid, d["wid"], not d["box"]) is not FAILED:
-                self.publish_soon(reset=True)
+            if await self.act("Saving", "set_device_box", self.pid, d["wid"], not d["box"]) is not FAILED:
                 await self._devices_loaded()
         return change
 
     def _revoke_prompt(self, line, d):
         def ask(widget):
             async def really(w):
-                if await self.run("Revoking", "revoke_device", self.pid, d["wid"]) is not FAILED:
+                if await self.act("Revoking", "revoke_device", self.pid, d["wid"]) is not FAILED:
                     self.set_status(f"Revoked “{d['label']}”. It's published with your next sync.", "ok")
-                    self.publish_soon(reset=True)
                     await self._devices_loaded()
             line.remove(widget)
             line.add(button("Revoke it", really, "danger"),
@@ -2675,10 +2660,9 @@ class CoulombApp(toga.App):
         return ask
 
     async def on_replace_controller(self, widget):
-        out = await self.run("Recovering", "replace_controller", self.pid, self.recovery_in.value)
+        out = await self.act("Recovering", "replace_controller", self.pid, self.recovery_in.value)
         if out is not FAILED:
             self.recovery_in.value = ""
-            self.publish_soon(reset=True)
             self.show_recovery(out["recovery"], replaced=True)
 
     async def on_make_code(self, widget):
@@ -2751,7 +2735,7 @@ class CoulombApp(toga.App):
 
     async def on_grant_confirmed(self, widget):
         admin, box = TRUST[self.grant_trust.value]
-        cert = await self.run("Granting", "grant", self.pid, self.grant_in.value, admin, self.grant_history.value,
+        cert = await self.act("Granting", "grant", self.pid, self.grant_in.value, admin, self.grant_history.value,
                               box)
         if cert is not FAILED:
             self.grant_in.value = ""
@@ -2761,7 +2745,6 @@ class CoulombApp(toga.App):
             if cert:
                 self.grant_out.add(muted("Admin certificate for the new device (Devices → Admin certificate):",
                                          margin_top=8), readonly(cert, multiline=True))
-            self.publish_soon(reset=True)
 
     async def on_install(self, widget):
         if await self.run("Installing", "install_admin", self.pid, self.cert_in.value) is not FAILED:
@@ -2968,21 +2951,18 @@ class CoulombApp(toga.App):
 
     def _loc_action(self, method, url):
         async def act(widget):
-            if await self.run("Saving", method, self.pid, url) is not FAILED:
-                self.publish_soon(reset=True)
+            if await self.act("Saving", method, self.pid, url) is not FAILED:
                 await self.refresh_destinations()
         return act
 
     async def on_add_location(self, widget):
-        if await self.run("Adding", "add_location", self.pid, self.new_loc.value.strip()) is not FAILED:
+        if await self.act("Adding", "add_location", self.pid, self.new_loc.value.strip()) is not FAILED:
             self.new_loc.value = ""
-            self.publish_soon(reset=True)
             await self.refresh_destinations()
 
     def _dest_action(self, dest_id, changes):
         async def act(widget):
-            if await self.run("Saving", "update_destination", self.pid, dest_id, changes) is not FAILED:
-                self.publish_soon(reset=True)
+            if await self.act("Saving", "update_destination", self.pid, dest_id, changes) is not FAILED:
                 await self.refresh_destinations()
         return act
 
@@ -3015,10 +2995,9 @@ class CoulombApp(toga.App):
             return self.set_status(str(e), "err")
         cfg = {"required": self.add_required.value, "location": serves, "list": bool(serves) and self.add_list.value,
                **fields}
-        if await self.run("Adding", "add_destination", self.pid, cfg) is not FAILED:
+        if await self.act("Adding", "add_destination", self.pid, cfg) is not FAILED:
             self._kind_changed(self.add_kind)
             self.add_serves.value = ""
-            self.publish_soon(reset=True)
             await self.refresh_destinations()
 
     # --- You ----------------------------------------------------------------------------
@@ -3134,12 +3113,11 @@ class CoulombApp(toga.App):
         import base64
 
         av = base64.b64encode(self.new_avatar).decode() if self.new_avatar is not None else None
-        prof = await self.run("Saving", "set_profile", self.pid, self.prof_name.value, self.prof_bio.value, av,
+        prof = await self.act("Saving", "set_profile", self.pid, self.prof_name.value, self.prof_bio.value, av,
                               self.drop_avatar)
         if prof is not FAILED:
             self.new_avatar, self.drop_avatar = None, False
             await self.reload_overview()
-            self.publish_soon(reset=True)
             self.go("you")
             self.set_status("Saved. Your site updates with the next sync.", "ok")
 
@@ -3172,12 +3150,9 @@ class CoulombApp(toga.App):
             button("Remove…", lambda w: self._remove_confirm(), "danger"))
 
     def _remove_confirm(self):
-        self.remove_box.clear()
-        self.remove_box.add(
-            Text("Really remove it? To get it back here you'll need another device or your recovery key. "
-                 "Changes not yet published are lost.", style=Pack(margin_bottom=10)),
-            row(button("Remove from this device", self.on_remove, "danger"),
-                button("Cancel", lambda w: self._remove_prompt(), margin_left=M)))
+        self.confirm(self.remove_box, "Remove from this device", self.on_remove, lambda w: self._remove_prompt(),
+                     Text("Really remove it? To get it back here you'll need another device or your recovery key. "
+                          "Changes not yet published are lost.", style=Pack(margin_bottom=10)))
 
     async def on_remove(self, widget):
         if await self.run("Removing", "remove_identity", self.pid) is not FAILED:
