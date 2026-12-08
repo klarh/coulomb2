@@ -2375,7 +2375,7 @@ the sites address (`--sites-url`) is shared by every site on it, so both are ser
 `sandbox`, and readers get the plain pages there. A static host such as GitHub Pages, a bucket
 served directly, or the user's own domain runs the script.
 
-### C.L.6 Keys a web user keeps (survey; the first step implemented)
+### C.L.6 Keys a web user keeps (survey; the first steps implemented)
 
 **What the hosted web front end holds today** (checked in code). A web account is one ordinary
 device on the server (`coulomb_app/hosted.py`, `Repo.new`). It holds every key that device has:
@@ -2387,8 +2387,8 @@ device on the server (`coulomb_app/hosted.py`, `Repo.new`). It holds every key t
   sessions, and MLS group states and key packages for rooms and circles;
 - in `dm.sqlite`: message history, each row sealed, with lookups as keyed hashes.
 
-All of it is sealed under the account's master key. That key is random and wrapped by
-PBKDF2-SHA256 (300,000 iterations) of the password. While someone is signed in, the master key
+All of it is sealed under the account's master key. That key is random and wrapped by a key
+derived from the password (see "Passwords" below). While someone is signed in, the master key
 is in the server's memory, and background sync keeps using it. A remembered session's copy is
 sealed under a key derived from the session cookie. So whoever runs the server can act as any
 account while it is signed in, or whenever it can capture a password at sign-in: it can post,
@@ -2397,6 +2397,26 @@ that `Repo.new` makes were discarded at web signup, so nobody held them and a we
 never take the identity back. **Fixed:** signup now shows the recovery key once
 (`/app/recovery`), and the server keeps no copy. Recovery makes a new controller generation and
 ends every other writer, including the server's device.
+
+**Passwords** (implemented). The password never reaches the server. The browser (`kdf.js`)
+derives `S = scrypt(password, salt, N=2^15, r=8, p=3)`, OWASP's parameters (32 MiB, hard on
+GPUs), and from it two keys: `server = HMAC(S, "coulomb-web/v1 server")` and
+`browser = HMAC(S, "coulomb-web/v1 browser")`. Only the server key is sent; it unwraps the master
+key in `master.web` (`{"kdf": params and salt, "wrapped"}`). The browser key never leaves the
+page and is reserved for C.L.7. Signing in first asks `POST /app/kdf` for the name's params; an
+unknown name gets made-up params that are the same on every ask (salt = HMAC of the name under a
+server secret), so the answer doesn't say whether the account exists. Without JS the form sends
+the password and the server derives the same server key, then forgets the password. Accounts
+from before (PBKDF2-SHA256 in `master.wrapped`) answer `{"kdf": "password"}`, so the browser
+sends the password once and the server converts the account. The server can still guess
+passwords offline against `master.web`, which no scheme with a server-held wrapping avoids; scrypt
+makes each guess cost 32 MiB of memory.
+
+**The threat model** (decided). Users trust the server to some extent: a compromised server
+that serves the page malicious code is out of scope, and the server may know who you follow so it
+can aggregate for you. Within that, a breach or misuse of the server (its disk, backups, memory,
+a curious admin, a demand for stored data) should not expose private content: DMs, rooms,
+circles and message history. That is C.L.7.
 
 **What the server needs a key for.** Signing posts and publishes (writer, publisher), opening the
 personal box (box keyring), reading and sending DMs, and MLS upkeep for rooms and circles

@@ -113,6 +113,92 @@ class KeyMaster:
         raise SecretsError("no new master key here")
 
 
+# The web front end's password derivation, done in the browser (kdf.js) so the
+# server never sees the password: scrypt (OWASP's N=2^15, r=8, p=3: 32 MiB,
+# hard on GPUs), then two keys. "server" unwraps the account's master key and
+# is all the server is sent; "browser" never leaves the browser (it will seal
+# what only the browser opens). Without JS the form sends the password and the
+# server derives the server key itself, discarding the password.
+WEB_KDF = {"kdf": "scrypt", "n": 1 << 15, "r": 8, "p": 3}
+WEB_SALT_LEN = 16
+
+
+def web_kdf_params(kdf) -> dict:
+    """`kdf` ({"kdf", "salt" (hex), "n", "r", "p"}, e.g. from a browser), checked."""
+    if not isinstance(kdf, dict) or any(kdf.get(k) != v for k, v in WEB_KDF.items()):
+        raise SecretsError("unsupported key derivation")
+    try:
+        salt = bytes.fromhex(kdf.get("salt", ""))
+    except (TypeError, ValueError):
+        raise SecretsError("bad salt") from None
+    if len(salt) != WEB_SALT_LEN:
+        raise SecretsError("bad salt")
+    return {**WEB_KDF, "salt": salt.hex()}
+
+
+def new_web_kdf() -> dict:
+    return {**WEB_KDF, "salt": os.urandom(WEB_SALT_LEN).hex()}
+
+
+def web_keys(password: str, kdf: dict) -> tuple[bytes, bytes]:
+    """(server key, browser key) from a password, as kdf.js derives them."""
+    import hmac
+
+    s = hashlib.scrypt(password.encode(), salt=bytes.fromhex(kdf["salt"]), n=kdf["n"], r=kdf["r"], p=kdf["p"],
+                       maxmem=1 << 26, dklen=32)
+    return (hmac.new(s, b"coulomb-web/v1 server", hashlib.sha256).digest(),
+            hmac.new(s, b"coulomb-web/v1 browser", hashlib.sha256).digest())
+
+
+class WebMaster:
+    """The web front end's: a random master key, wrapped by the server key
+    (`web_keys`), in master.web: {"kdf": params with the salt, "wrapped"}.
+    (Accounts from before it have PassphraseMaster's master.wrapped: the next
+    sign-in with the password converts them.)"""
+
+    AAD = b"coulomb-web/master"
+    FILE = "master.web"
+
+    @classmethod
+    def kdf(cls, base: str | Path) -> dict | None:
+        import json
+
+        f = Path(base) / cls.FILE
+        return json.loads(f.read_text())["kdf"] if f.exists() else None
+
+    @classmethod
+    def load(cls, base: str | Path, server_key: bytes) -> bytes:
+        """The master key; a wrong server key raises SecretsError."""
+        import base64
+        import json
+
+        from coulomb.vault import Vault, VaultError
+
+        rec = json.loads((Path(base) / cls.FILE).read_text())
+        if not isinstance(server_key, bytes) or len(server_key) != 32:
+            raise SecretsError("wrong password")
+        try:
+            return Vault(server_key).unseal(base64.b64decode(rec["wrapped"]), cls.AAD)
+        except VaultError:
+            raise SecretsError("wrong password") from None
+
+    @classmethod
+    def write(cls, base: str | Path, key: bytes, kdf: dict, server_key: bytes):
+        """Wrap `key` with `server_key` (derived with `kdf`); an older wrapping goes."""
+        import base64
+        import json
+
+        from coulomb.vault import Vault, write_atomic
+
+        base = Path(base)
+        base.mkdir(parents=True, exist_ok=True)
+        wrapped = base64.b64encode(Vault(server_key).seal(key, cls.AAD)).decode()
+        write_atomic(base / cls.FILE, json.dumps({"kdf": web_kdf_params(kdf), "wrapped": wrapped}).encode(),
+                     mode=0o600)
+        for old in ("master.wrapped", "master.salt"):
+            (base / old).unlink(missing_ok=True)
+
+
 class KeyringMaster:
     """Desktop: the master key in the OS keyring, one entry per device directory."""
 

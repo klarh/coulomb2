@@ -7,8 +7,9 @@ browser, at <server>/app/.
     coulomb-serve --web --web-dir ./users …      # on any server with the host role
 
 Each account is an ordinary identity whose one device lives here, in
-<web-dir>/<site name>/ (a `Client`, as the app would keep it). The
-password is the passphrase that seals its keys. Sites are on this server's
+<web-dir>/<site name>/ (a `Client`, as the app would keep it). Its keys
+are sealed under a master key wrapped by one the browser derives from the
+password (kdf.js, `secrets.web_keys`): the password itself isn't sent. Sites are on this server's
 content host and use its inbox, prekeys, sequencer and push service, as an
 app that took an invite would; following and messaging reach anyone,
 anywhere, as usual. Signed-in accounts sync in the background (new posts,
@@ -19,8 +20,8 @@ goes instead).
 Signing in is remembered for --web-remember-days (default 30; 0: until
 the server restarts). The server keeps each session's copy of the
 account's master key sealed with a key derived from the browser's cookie:
-the files alone don't unlock anything, the cookie (or the password) is
-needed too.
+the files alone don't unlock anything, the cookie (or the password's
+derived key) is needed too.
 
 This is a convenience for testing: whoever runs the server can act as
 any account that's signed in. Real use is the app, where the keys never
@@ -44,7 +45,9 @@ import base64
 import contextvars
 import functools
 import hashlib
+import hmac
 import json
+import os
 import re
 import secrets
 import shutil
@@ -64,7 +67,16 @@ from coulomb.vault import Vault, VaultError, write_atomic
 from microblog import render
 
 from .controller import Client
-from .secrets import PassphraseMaster, SecretsError
+from .secrets import (
+    WEB_KDF,
+    KeyMaster,
+    PassphraseMaster,
+    SecretsError,
+    WebMaster,
+    new_web_kdf,
+    web_kdf_params,
+    web_keys,
+)
 from .web_chat import CSS as CHAT_CSS
 from .web_chat import Chat
 from .web_social import Social
@@ -426,7 +438,7 @@ class Web:
             else:
                 form = {k: v[0] for k, v in urllib.parse.parse_qs(body.decode("utf-8", "replace"),
                                                                    keep_blank_values=True).items()}
-            if path not in ("/app/login", "/app/signup", "/app/reports/new"):
+            if path not in ("/app/login", "/app/signup", "/app/kdf", "/app/reports/new"):
                 if sess is None:
                     return 303, {"Location": "/app/"}, b""
                 if not secrets.compare_digest(form.get("csrf", ""), sess.csrf):
@@ -509,6 +521,9 @@ class Web:
             return self._login(form)
         if route == "signup":
             return self._signup(form)
+        if route == "kdf":
+            return 200, {"Content-Type": "application/json", "Cache-Control": "no-store"}, \
+                json.dumps(self._kdf_for(form.get("name", "").strip().lower())).encode()
         acct = self.accounts.get(sess.name)
         if acct is None:
             return self._signed_out(sess)
@@ -741,7 +756,7 @@ class Web:
             return self.accounts.setdefault(name, acct)
 
     def _login(self, form: dict):
-        name, password = form.get("name", "").strip().lower(), form.get("password", "")
+        name = form.get("name", "").strip().lower()
         wrong = "No such account, or a wrong password."
         if not NAME.match(name) or not (self.base / name).is_dir():
             return self._page(None, "Coulomb", self._welcome(error=wrong))
@@ -755,9 +770,7 @@ class Web:
         if len(recent) >= TOO_MANY:
             return self._page(None, "Coulomb", self._welcome(error="Too many tries: wait a minute."))
         try:
-            key = PassphraseMaster(self.base / name, password).load()
-            if key is None:
-                raise ValueError("no key")
+            key = self._unwrap(name, form)
             gone = self.admin.suspension(name)
             if gone is not None:  # (the passphrase was right: they're told why, and nothing is loaded)
                 return self._page(None, "Coulomb", self._suspension_note(gone))
@@ -769,6 +782,51 @@ class Web:
             return self._page(None, "Coulomb", self._welcome(error=wrong))
         self.failures.pop(name, None)
         return self._start(name, key)
+
+    def _kdf_for(self, name: str) -> dict:
+        """How a browser derives a name's server key (kdf.js): its params; for
+        an account from before, {"kdf": "password"} (send it, once: it's
+        converted); for no such account, params as if there were one."""
+        if NAME.match(name) and (self.base / name).is_dir():
+            kdf = WebMaster.kdf(self.base / name)
+            return kdf if kdf is not None else {"kdf": "password"}
+        f = self.base / "_kdf_secret"
+        if not f.exists():
+            write_atomic(f, secrets.token_bytes(32))
+        salt = hmac.new(f.read_bytes(), name.encode(), hashlib.sha256).digest()[:16]
+        return {**new_web_kdf(), "salt": salt.hex()}
+
+    def _unwrap(self, name: str, form: dict) -> bytes:
+        """An account's master key from a sign-in: the server key kdf.js sent,
+        or (no JS; an account from before) the password, which is then
+        forgotten. Wrong: raises SecretsError or ValueError."""
+        base, password = self.base / name, form.get("password", "")
+        kdf = WebMaster.kdf(base)
+        if kdf is not None:
+            server = bytes.fromhex(form["key"]) if form.get("key") else web_keys(password, kdf)[0]
+            return WebMaster.load(base, server)
+        key = PassphraseMaster(base, password).load()
+        if key is None:
+            raise ValueError("no key")
+        new = new_web_kdf()  # (the password was right: wrap the key the new way)
+        WebMaster.write(base, key, new, web_keys(password, new)[0])
+        return key
+
+    @staticmethod
+    def _new_wrapping(form: dict, key_field: str, password: str) -> tuple[dict, bytes]:
+        """(kdf params, server key) for a new password: kdf.js's, or derived here (no JS)."""
+        if form.get(key_field):
+            try:
+                kdf, server = web_kdf_params(json.loads(form.get("kdf", ""))), bytes.fromhex(form[key_field])
+            except (ValueError, SecretsError):
+                raise ValueError("Something went wrong: reload the page and try again.") from None
+            if len(server) != 32:
+                raise ValueError("Something went wrong: reload the page and try again.")
+            return kdf, server
+        if len(password) < 8:
+            raise ValueError("Choose a password of at least 8 characters.")
+        kdf = new_web_kdf()
+        return kdf, web_keys(password, kdf)[0]
 
     def _join(self, code: str):
         """An invite link, opened in a browser: sign up with it."""
@@ -793,8 +851,10 @@ class Web:
             return again("This invite has been used or has expired.")
         if not NAME.match(name):
             return again("A site name is 1-32 of a-z, 0-9 and -.")
-        if len(password) < 8:
-            return again("Choose a password of at least 8 characters.")
+        try:
+            kdf, server = self._new_wrapping(form, "key", password)
+        except ValueError as e:
+            return again(str(e))
         if raw is None:
             if not self.host.open_signup:
                 return again("This server needs an invite to sign up: ask whoever runs it.")
@@ -810,7 +870,9 @@ class Web:
 
         def create():
             acct.client = self._client(name)
-            made = acct.client.create_hosted(display or name, invite, name, passphrase=password)
+            acct.client.master = KeyMaster(os.urandom(32))
+            made = acct.client.create_hosted(display or name, invite, name)
+            WebMaster.write(self.base / name, acct.client.master_key(), kdf, server)
             acct.pid = made["id"]
             self._moderated(acct)
             self._about(acct)
@@ -984,7 +1046,9 @@ class Web:
                 "<button>Save</button></form>")
 
     def _password_form(self, sess: Session) -> str:
-        return ("<h2>Password</h2><form method=post action=/app/password>"
+        cur = WebMaster.kdf(self.base / sess.name) or {"kdf": "password"}
+        return ("<h2>Password</h2><form method=post action=/app/password data-kdf=change "
+                f"data-kdf-current='{_e(json.dumps(cur))}' data-kdf-params='{_e(json.dumps(WEB_KDF))}'>"
                 f"{csrf(sess)}<input type=hidden name=back value=/app/devices>"
                 f"<input type=text name=name value='{_e(sess.name)}' autocomplete=username hidden>"
                 "<label>Current password <input name=old type=password autocomplete=current-password required>"
@@ -995,7 +1059,19 @@ class Web:
     def _change_password(self, acct: Account, sess: Session, form: dict) -> str:
         """A new password; every other sign-in of the account ends (someone
         who knew the old one is out)."""
-        acct.client.change_passphrase(form.get("old", ""), form.get("new", ""))
+        base, current = self.base / sess.name, acct.client.master_key()
+        kdf = WebMaster.kdf(base)
+        try:
+            if kdf is None:
+                got = PassphraseMaster(base, form.get("old", "")).load()
+            else:
+                got = WebMaster.load(base, bytes.fromhex(form["old_key"]) if form.get("old_key")
+                                     else web_keys(form.get("old", ""), kdf)[0])
+        except (SecretsError, ValueError):
+            got = None
+        if not hmac.compare_digest(got or b"", current):
+            raise ValueError("The current password isn't right.")
+        WebMaster.write(base, current, *self._new_wrapping(form, "new_key", form.get("new", "")))
         with self.lock:
             for t, s in list(self.sessions.items()):
                 if s.name == sess.name and t != sess.token:
@@ -1026,7 +1102,8 @@ class Web:
         name_in = (f"<label>Site name <input name=name value='{_e(f.get('name', ''))}' "
                    "pattern='[a-z0-9\\-]{1,32}' autocapitalize=none placeholder='a-z, 0-9 and -' required></label>")
         signup_html = (
-            "<form method=post action=/app/signup><h2>Sign up</h2>"
+            f"<form method=post action=/app/signup data-kdf=signup data-kdf-params='{_e(json.dumps(WEB_KDF))}'>"
+            "<h2>Sign up</h2>"
             + (f"<input type=hidden name=code value='{_e(code)}'>" if code else "") + name_in
             + f"<label>Display name <input name=display value='{_e(f.get('display', ''))}'></label>"
             "<label>Password <input name=password type=password minlength=8 autocomplete=new-password "
@@ -1037,7 +1114,7 @@ class Web:
                 + "<p>A Coulomb server for trying things out: your own site, posts and messages, from the "
                 "browser. (Whoever runs this server can act as you while you're signed in: the app keeps your "
                 "keys on your own devices instead, and you can move to it later.)</p>"
-                "<div class=two><form method=post action=/app/login><h2>Sign in</h2>"
+                "<div class=two><form method=post action=/app/login data-kdf=login><h2>Sign in</h2>"
                 "<label>Site name <input name=name autocomplete=username autocapitalize=none required></label>"
                 "<label>Password <input name=password type=password autocomplete=current-password required>"
                 "</label><button>Sign in</button></form>"
@@ -1106,7 +1183,7 @@ class Web:
         meta = f"<noscript><meta http-equiv=refresh content={refresh}></noscript>" if refresh else ""
         page = (f"<!doctype html><html lang=en><head><meta charset=utf-8>{meta}"
                 f"<meta name=viewport content='width=device-width,initial-scale=1,interactive-widget=resizes-content'><title>{_e(title)} · Coulomb"
-                f"</title><link rel=stylesheet href={_v('/app/style.css')}><script src={_v('/app/emoji.js')} defer></script><script src={_v('/app/app.js')} defer></script></head><body{f" class='app{body_class}'" if acct is not None else ''}>{header}<main{' class=wide' if wide else ''}>{flash}{body}</main>"
+                f"</title><link rel=stylesheet href={_v('/app/style.css')}><script src={_v('/app/emoji.js')} defer></script><script src={_v('/app/kdf.js')} defer></script><script src={_v('/app/app.js')} defer></script></head><body{f" class='app{body_class}'" if acct is not None else ''}>{header}<main{' class=wide' if wide else ''}>{flash}{body}</main>"
                 f"</body></html>")
         return 200, dict(HTML_HEADERS), page.encode()
 
@@ -1266,6 +1343,7 @@ STATIC = {  # (public: needs no session)
     "/app/emoji.js": lambda: ("text/javascript; charset=utf-8", SCRIPT),
     "/app/emoji.json": lambda: ("application/json", _emoji_json()),
     "/app/app.js": lambda: ("text/javascript; charset=utf-8", _asset("app.js")),
+    "/app/kdf.js": lambda: ("text/javascript; charset=utf-8", _asset("kdf.js")),
 }
 SCRIPT = _asset("emoji.js")
 

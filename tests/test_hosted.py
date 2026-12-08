@@ -363,6 +363,87 @@ def test_change_password(server):
     assert "Sign out" in b.post("/app/login", name="erin", password="abcdefgh")[1]
 
 
+def kdf_of(b, name):
+    status, out = b.post("/app/kdf", name=name)
+    assert status == 200
+    return json.loads(out)
+
+
+def test_the_password_stays_in_the_browser(server):
+    """What kdf.js sends: keys derived from the password, never the password."""
+    from coulomb_app.secrets import new_web_kdf, web_keys
+
+    a = Browser(server)
+    kdf = new_web_kdf()
+    a.post("/app/signup", name="hal", kdf=json.dumps(kdf), key=web_keys("12345678", kdf)[0].hex())
+    assert "Sign out" in a.last
+    disk = (server.tmp / "web" / "hal" / "master.web").read_text()
+    assert json.loads(disk)["kdf"]["salt"] == kdf["salt"]
+
+    b = Browser(server)
+    got = kdf_of(b, "hal")
+    assert got == json.loads(disk)["kdf"]
+    assert "wrong password" in b.post("/app/login", name="hal", key=web_keys("nope nope", got)[0].hex())[1]
+    assert "wrong password" in b.post("/app/login", name="hal", key="zz")[1]
+    assert "Sign out" in b.post("/app/login", name="hal", key=web_keys("12345678", got)[0].hex())[1]
+    assert "Sign out" in Browser(server).post("/app/login", name="hal", password="12345678")[1]  # (no JS)
+
+    # no such account: params all the same, and the same each time
+    nobody = kdf_of(b, "nobody")
+    assert nobody.keys() == got.keys() and nobody == kdf_of(Browser(server), "nobody") and nobody != got
+
+    # a new password, from the browser
+    new = new_web_kdf()
+    _, page = b.post("/app/password", old_key=web_keys("12345678", got)[0].hex(), kdf=json.dumps(new),
+                     new_key=web_keys("abcdefgh", new)[0].hex(), back="/app/devices")
+    assert "Password changed." in page and f"&quot;{new['salt']}&quot;" in page  # (the form's current params)
+    assert "Sign out" in Browser(server).post("/app/login", name="hal", password="abcdefgh")[1]
+    _, page = b.post("/app/signup", name="ivy", kdf=json.dumps({**new, "n": 2}), key="00" * 32)
+    assert "Something went wrong" in page  # (weaker params aren't taken)
+
+
+def test_an_account_from_before_converts_at_sign_in(server):
+    from coulomb_app.secrets import PassphraseMaster
+
+    a = Browser(server)
+    a.post("/app/signup", name="jo", password="12345678")
+    a.post("/app/logout")
+    base = server.tmp / "web" / "jo"
+    key = server.web._unwrap("jo", {"password": "12345678"})
+    PassphraseMaster(base, "12345678").rewrap(key)  # (as accounts were wrapped before)
+    (base / "master.web").unlink()
+    server.restart()
+    assert kdf_of(a, "jo") == {"kdf": "password"}
+    assert "Sign out" in a.post("/app/login", name="jo", password="12345678")[1]
+    assert (base / "master.web").exists() and not (base / "master.wrapped").exists()
+    assert kdf_of(a, "jo")["kdf"] == "scrypt"
+
+
+def test_kdf_js_derives_what_the_server_does(tmp_path):
+    import shutil
+    import subprocess
+    from pathlib import Path
+
+    from coulomb_app.secrets import new_web_kdf, web_keys
+
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("no node")
+    js = Path(__file__).parent.parent / "coulomb_app" / "kdf.js"
+    run = tmp_path / "run.mjs"
+    run.write_text("""import {readFileSync} from "fs";
+globalThis.window = globalThis; globalThis.document = {addEventListener() {}};
+(0, eval)(readFileSync(process.argv[2], "utf8"));
+const k = await window.coulombWebKeys(process.argv[4], JSON.parse(process.argv[3]));
+const hex = (u) => [...u].map((v) => v.toString(16).padStart(2, "0")).join("");
+console.log(hex(k.server), hex(k.browser));
+""")
+    kdf = new_web_kdf()
+    out = subprocess.run([node, str(run), str(js), json.dumps(kdf), "pässwörd ☃"], capture_output=True, text=True,
+                         check=True).stdout.split()
+    assert out == [k.hex() for k in web_keys("pässwörd ☃", kdf)]
+
+
 def test_consent_to_aggregators(server):
     a = Browser(server)
     a.post("/app/signup", name="gil", password="12345678")
