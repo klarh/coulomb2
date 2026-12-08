@@ -725,6 +725,7 @@ sync_source(sub, store) -> SyncReport:
 
 - `coulomb init` generates genesis with `n` recovery keys and threshold `k` (default 1-of-1 for dev; recommend 2-of-3), a controller key, and a first writer + publisher grant on the same device. Recovery secrets are exported to files the user is told to move offline.
 - Adding a device: the new device generates a writer key and a device key, and prints a request (b32 CBOR). Any admin device runs `coulomb device-grant <request>`, which grants the writer plus a `mine` publisher for the device key and publishes a new authority revision. To make the new device an admin too, the controller signs an `AdminCert` for its device key (`coulomb admin-cert <request>`), and the device installs it (`coulomb admin-install`). `init` makes the first device an admin as well as the controller.
+- Which devices hold which secrets, the `"box": false` grant field, and the three vault tiers (everyday, private, controller) are in C.K.
 - Secret keys are sealed at rest (`coulomb.vault`: encrypt-then-MAC under a device master key). The app keeps the master key in the platform keystore (Android Keystore, iOS Keychain, desktop keyring), or derives it from a passphrase in a browser. The command line derives it from a passphrase (PBKDF2-SHA256; salt and work factor in `keys.kdf`). `--plaintext` keeps them unencrypted, for development only.
 
 ---
@@ -2007,6 +2008,103 @@ outside this project.
 
 ---
 
+## C.K — Who holds which secret: kinds, device trust and vault tiers (implemented)
+
+**The line between core and deployment.** The core decides *who may hold* each secret: which
+devices get which keys, how keys reach them and when they rotate. These rules are the same on a
+phone, a laptop, the command line or a hosted account, and other devices must agree on them. A
+deployment decides *where* a device keeps its secrets and *how they're unlocked*: the platform
+keystore, a passphrase, a password-derived key opening a blob on a server. Nobody outside the
+device sees those choices. Test: if another implementation, or another of your own devices, has
+to agree on it, it's core.
+
+### C.K.1 Kinds of secret
+
+| Secret | Held by | Tier on a device (C.K.4) |
+|---|---|---|
+| Recovery keys | offline (C.P) | none: never on a device |
+| Controller | one device, or a passkey later (C.L.6) | controller |
+| Writer, publisher (device key), admin cert | each device its own | everyday |
+| Own box keyring (C.L.7: follows, mutes, bookmarks, drafts, settings) | every device of the identity | everyday |
+| Box keyring (what others send the identity: circle keys, welcomes, history backups) | only devices trusted with the box (C.K.2) | private |
+| `dbox` (receives keyrings) | each device its own | private (its public part: everyday) |
+| Messaging state (PQXDH, ratchets, MLS, prekeys) and message history | one device, never copied | private |
+
+### C.K.2 Device trust: the box grant field
+
+A writer grant may carry `"box": false`: the device is not trusted with the box. Absent means
+trusted, so every grant from before is a trusted device. The core enforces what follows:
+- **Keyrings:** a box keyring is delivered only to trusted devices, on grant and at every
+  rotation. The own box's keyring goes to every device.
+- **Messaging:** an untrusted device publishes no `devkeys`, and readers ignore any `devkeys` of
+  a device whose grant says `"box": false`. Nobody encrypts a DM to it, and it never joins an MLS
+  group, a room or a circle (they all reach devices through `devkeys`).
+- **Changing trust** (`Repo.set_device_box(wid, trusted)`) is an authority change. Dropping a
+  device's trust makes the box key stale (C.K.3), since it may have held it.
+
+Uses: the hosted server's device (C.L.7), a bot or feed tool, a backup service, a CI publisher.
+
+### C.K.3 Box rotation without the box on the admin
+
+An admin that holds the box keyring rotates as before (C.B.2): one authority revision with key
+`n + 1`, then a keyring for each remaining trusted device. An admin that doesn't (an untrusted
+device, or one whose private tier is locked) can't make a key the others should use, so the work
+is split:
+- **The admin** revokes the device (or drops its trust) and marks the authority's box entry
+  `"stale": true`. The own box it rotates itself, since it holds that.
+- **A trusted device** that sees a stale box makes the next key (`n + 1`, `prev` the current tag
+  key), keeps its private parts pending in its private tier, and publishes a
+  `coulomb.box-proposal@1` record: `{"wid", "box": the new authority entry}`, signed by its
+  device key (domain `box-proposal`), like `devkeys`. If it is an admin itself, it rotates
+  directly instead.
+- **An admin** adopts a proposal when the box is stale and the proposal is valid: signed by an
+  active trusted device's key, `n` one past the current, `prev` the current `[n, tag]`. It
+  publishes the authority with the proposed entry (not stale) and deletes the proposal. Of
+  several, the earliest `(at, wid)` wins.
+- **The proposer**, seeing its pending key in the authority, adds it to its keyring and delivers
+  the keyring to every trusted device (and to the box backup key). A proposer whose key lost
+  drops it.
+
+Until a trusted device has synced, others keep sealing to the stale key, which the removed
+device may hold. That window is the cost of an admin that can't read the box.
+
+### C.K.4 Vault tiers within a device
+
+Every device's secrets are sealed in three tiers, each under its own master key
+(`coulomb.vault`), so that each is open only while it's needed:
+
+| Tier | Files | Holds | Open |
+|---|---|---|---|
+| everyday | `keys.sealed` | writer, publisher, admin cert, own keyring, `dbox` public part, label, locations | always: background sync, posting, follows and settings work |
+| private | `private/keys.sealed`, `private/dm.sealed`, `private/dm.sqlite`, `private/circles.sealed` | box keyring, `dbox`, a pending box key, messaging state, history, circle state | only while the user is there (`Repo.unlock_private`, `lock_private`) |
+| controller | `controller.sealed` | the controller key | per use, through a callback; never kept open |
+
+- **Locked private tier:** sync still fetches every sealed record (they're published files), but
+  nothing opens them. The box, DMs, rooms and circles raise `Locked` (a `BoxError` and a
+  `RepoError`), and notifications can say only that something arrived. An own keyring delivered
+  meanwhile is absorbed at the next unlock.
+- **Defaults:** given one vault, all three tiers use it and are always open (the command line,
+  tests, servers). The everyday tier never needs the others to be open.
+- **Platform masters** (deployment, `coulomb_app.secrets.platform_private_master`; the app's
+  `Client` closes the private tier after five minutes without a call from the UI, and the
+  message list offers Unlock; the Android and iOS providers are untested on devices):
+
+  | Platform | Private tier master | Controller tier master |
+  |---|---|---|
+  | Android | a Keystore key that needs user authentication, valid for a few minutes after unlocking the screen | the everyday master, until a prompt per use |
+  | iOS | a Keychain item that needs user presence | as Android |
+  | Desktop | the everyday master (the OS keyring); a separate password for messages is not built yet | the everyday master |
+  | Desktop without a keyring | a password; never a key file beside the data (`FileMaster` only for tests and headless servers) | the same password |
+  | Hosted web | the browser device's sealed blob (C.L.7) | the server's device, until a passkey (C.L.6) |
+
+- **Backups:** the `private/` directory is kept out of platform backups: macOS (Time Machine)
+  and iOS by the backup-exclusion attribute; on Android a restored copy can't be opened, since
+  Keystore keys are never backed up. A copy of ratchet or MLS state restored elsewhere would
+  fork it. A device restored without its private tier reports `Repo.private_missing` and is set
+  up again as a new device. Linux and Windows have no standard exclusion.
+
+---
+
 ## C.L — Live infrastructure: layers, roles and deployment (partly implemented)
 
 **Status:** C.L.0, C.L.2, the push service (layer 1), the sequencer relay and the content host
@@ -2444,81 +2542,86 @@ The derived-views rule (site HTML never on the app origin) stays either way. The
 docstring already says it is a convenience for testing, and it should keep saying so until the
 second step lands.
 
-### C.L.7 Private content in the browser (designed; step 1 implemented)
+### C.L.7 Private content in the browser (designed; steps 1–2 implemented)
 
 **Goal.** Under C.L.6's threat model, the hosted server keeps posting, publishing, following and
 syncing for an account, but it can't read the account's DMs, rooms, circles or message history,
 from its disk, backups or memory. The encryption is unchanged: the same PQXDH, Double Ratchet,
-MLS, X-Wing and circle keys. What changes is where they are unsealed.
+MLS, X-Wing and circle keys. Nothing here is special to the web in the protocol: a web account
+becomes two ordinary devices under C.K's rules, and what's left is plumbing for a device with no
+disk of its own.
 
-**Two boxes** (implemented: `coulomb.box.OwnBox`, `Repo.own_box`, `Repo.mine_box`). The personal box key did two jobs. Others use it to reach the identity
-(circle keys and welcomes are wrapped to it; DM pair tags come from its tag key), and the
-identity's own devices keep private settings in it. A server that holds it can read circles. So:
-- the **box** (unchanged format, `authority.box`) becomes the private one. Its keyring is held by
-  the app's devices and, for a web account, by the browser (below), never by the server. It keeps
-  what others send to the identity and history backups: circle keys and welcomes, MLS welcomes and
-  rejoins to our own devices, `coulomb.dm-history@1`;
-- a new **own box** holds what only the identity's devices read, the server's device included:
-  private follows, mutes, bookmarks, drafts, labelers, the microblog's and chat's settings. Nobody
-  else ever encrypts to it, so it isn't in the authority and its keys are symmetric: a keyring of
+**Two boxes** (implemented: `coulomb.box.OwnBox`, `Repo.own_box`, `Repo.mine_box`). The personal
+box key did two jobs. Others use it to reach the identity (circle keys and welcomes are wrapped to
+it; DM pair tags come from its tag key), and the identity's own devices keep private settings in
+it. A server that holds it can read circles. So:
+- the **box** (unchanged format, `authority.box`) is the private one, held only by devices trusted
+  with it (C.K.2). It keeps what others send the identity and history backups: circle keys and
+  welcomes, MLS welcomes and rejoins to our own devices, `coulomb.dm-history@1`;
+- the **own box** holds what every device reads, the server's included: private follows, mutes,
+  bookmarks, drafts, labelers, the microblog's and chat's settings. Nobody else ever encrypts to
+  it, so it isn't in the authority and its keys are symmetric: a keyring of
   `[key id, 32-byte key, made at]`, delivered to each device's `dbox` in a `coulomb.keyring@1`
-  record with `"box": "own"` (on grant, and a new key to the remaining devices whenever the box
-  rotates). A record is a `coulomb.sealed@1` with `"seal": {"own": key id}`, its body
+  record with `"box": "own"` (on grant, and a new key to the remaining devices whenever a device
+  is revoked). A record is a `coulomb.sealed@1` with `"seal": {"own": key id}`, its body
   ChaCha20-Poly1305 under `HKDF(key, nonce)`, listed under the tag `HKDF(key, "tag")`. The newest
   key seals. An identity from before gets its first own key from an admin device, which also
   moves the apps' records there from the box (`Repo.mine_box(move=types)`).
 
-The box's keyring is rotated and delivered by a device that holds it (the browser, or an app
-device), not by the controller: that device makes the new key, seals the keyring to each device's
-`dbox`, and the controller (on the server) signs the authority change carrying the new public key.
-Approving a new app device in the browser delivers the box keyring the same way.
+**Two devices per web account.**
 
-**Private state.** One sealed blob per web account, `private.sealed`, stored on the server and
-sealed under the browser key (C.L.6), which the server never sees. It holds the box keyring,
-messaging state (PQXDH identity and prekeys, ratchet sessions, MLS groups and key packages),
-circle state, and message history. The server stores it opaquely with a version number.
+| | Server's device | Browser device |
+|---|---|---|
+| Grant | writer, publisher, admin; `"box": false` (C.K.2) | writer with an inbox (it can't publish to the locations); trusted with the box |
+| Holds | writer, publisher, controller, own keyring, its `dbox` | its writer and device key, `dbox`, box keyring, messaging state, history: all in `private.sealed` |
+| Does | posts, follows, syncs and publishes; publishes the browser device's signed commits; rotates the own box; marks the box stale and adopts proposals (C.K.3) | encrypts and decrypts DMs, rooms and circles; makes `devkeys`, prekeys, key packages and circle steps; proposes box keys |
+| Renders | public pages, Home, profiles, settings | chat, room and circle pages (`web_chat`'s Python, in the worker) |
 
-**Leases: one writer at a time.** Ratchet and MLS state must never fork. The server is the
-serialization point (trusted for availability, not secrecy):
+The browser device signs its own records, so the server can't forge its messages, and its
+`devkeys` are its own, so nobody's DMs reach the server. One browser device serves every browser
+of the account: browser storage gets cleared, and a device per browser would pile up dead devices
+and lose history.
+
+**The browser device's vault, `private.sealed`.** Its private tier (C.K.4), sealed under the
+browser key (C.L.6), which the server never sees, and stored by the server opaquely with a
+version number.
+
+**Leases: one writer at a time.** Several browsers open the same device, and ratchet and MLS
+state must never fork. The server is the serialization point (trusted for availability, not
+secrecy):
 - a browser takes the lease (`POST /app/private/lease` → `{token, version, blob}`); taking it ends
   any other holder's lease. Within one browser, Web Locks keeps it to one tab;
-- every change the browser makes is one request carrying the lease token and the version it
-  started from: the new blob, plus the records to create (sealed messages, circle steps, devkeys
-  to sign). The server applies it only if the token and version are current, creating the records
-  and storing the blob together, or refuses it all. A refused browser drops its copy and takes
-  the lease again, so a stale state never sends;
+- every change is one request carrying the lease token and the version it started from: the new
+  blob, plus the browser device's signed commits. The server applies it only if the token and
+  version are current, storing the commits and the blob together, or refuses it all. A refused
+  browser drops its copy and takes the lease again, so a stale state never sends;
 - receiving is a change too: the browser reads new sealed records, opens them, and writes the
   advanced blob back the same way.
 
-**What each side does.**
+**Selections and the mirror.** The browser device gives the server the selections it reads (pair
+tags, group and circle tags); the server syncs peers under them as it syncs follows, and serves
+the browser the sealed records under them since a cursor. The browser keeps them in an in-page
+`Store`, so the messaging code (`coulomb.dm`, `coulomb.circle`, `microblog.circles`) runs
+unchanged against a `Repo` whose store is that mirror and whose commits go to the server.
 
-| Server's device | Browser (the Pyodide worker, with the lease) |
-|---|---|
-| Holds writer, publisher, controller, own box, dbox | Holds the box keyring and the private state |
-| Signs and publishes the records the browser hands it; signs devkeys it is given | Encrypts and decrypts DMs, rooms, circles; makes devkeys, prekeys, key packages, circle steps |
-| Syncs peers under the selections the browser gives it (pair tags, group and circle tags), as it syncs follows | Computes those selections, and gives them to the server when they change |
-| Serves the browser the sealed records under them since a cursor | Keeps a mirror of them (an in-page `Store`), so the messaging code reads locally |
-| Push: "something new" for a selection, no content | Renders the chat, room and circle pages itself (`web_chat`'s Python, in the worker) |
+**What's lost while no browser is open.** MLS upkeep (commits for joins and leaves, key updates)
+and replenishing prekeys wait for the next visit; MLS tolerates this and prekeys are kept in
+batches of 20. Notifications say only that something arrived, until a service worker can take
+the lease to show a preview. Searching messages happens in the browser.
 
-So the messaging code (`coulomb.dm`, `coulomb.circle`, `microblog.circles`) runs unchanged
-against a repo whose store is the in-page mirror and whose writes go to the server.
+**Switching an account over** uses only C.K's operations. At the next sign-in after this ships:
+the server grants the browser device (trusted), delivers it the box keyring and transfers the
+history (C.B.7); the browser seals its private tier as `private.sealed`. Then the server drops its
+own device's box trust (`set_device_box`), deletes its private tier and messaging state, and the
+box goes stale, so the browser device proposes a new box key (C.K.3), which rotates circle keys
+as any box rotation does. The server's old DM sessions end; peers reach the browser device
+through its new `devkeys`.
 
-**What's lost while no browser is open.** MLS upkeep (commits for joins and leaves, key
-updates) and replenishing prekeys wait for the next visit; MLS tolerates this and prekeys are
-kept in batches of 20. Notifications say only that something arrived, until a service worker can
-take the lease to show a preview. Searching messages happens in the browser.
-
-**Switching an account over.** At the next sign-in after this ships, the server hands the
-browser its current messaging state, box keyring and history (it held them in plaintext until
-then anyway). The browser seals them as `private.sealed`, and the server deletes its copies and
-stops using them. A new box key is made at the same step (the server knew the old one), which
-rotates circle keys as a box rotation already does.
-
-**Order of work.** (1) The own box, and moving the microblog's records into it. (2) The private
-state blob, leases and the change endpoint, server side. (3) The worker: an in-page mirror store,
-the messaging code against it, and rendering the message pages there. (4) The switch-over, and
-the server no longer holding the box keyring or messaging state. (5) Push without content; later
-previews from a service worker.
+**Order of work.** (1) The own box (done). (2) Device trust, box proposals and vault tiers in the
+core (C.K; done). (3) Server side: `private.sealed`, leases, the change endpoint, selections and
+the cursor feed. (4) The worker: the in-page mirror store, the messaging code against it, and the
+message pages rendered there. (5) The switch-over. (6) Push without content; later previews from
+a service worker.
 
 ---
 
