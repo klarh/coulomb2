@@ -1658,7 +1658,14 @@ pair(A, B, nA, nB, epoch) = HKDF-SHA256(X25519(A.tag_priv_nA, B.tag_pub_nB),
   reads now (edits, deletions), so collisions and stale words never show. What the file gives
   away is how often hashed words occur together. History from before the index is added newest
   first, a batch per sync. The web pages search whichever device holds the messages: the server's,
-  or the browser device's (C.L.7). Not indexed yet: circle posts and rooms.
+  or the browser device's (C.L.7). Circle posts and the rooms a device is in are indexed the same
+  way in `private/search.sqlite` (`wordindex`: record ids sealed under the private vault), fed from
+  the store's change log; `chat.search` merges the three by (time, key).
+- **What a device indexes is its own choice** (`chat.search` policy, kept in that file): messages,
+  circle posts, rooms; how far back (`days`); how much room (`max_mb`: 200 by default, 50 for the
+  browser device, whose state is uploaded). Over the limit, the oldest leave first and a floor
+  keeps older ones out until the limit moves. Other schemes (per-conversation choices, an index
+  shared between a person's devices through the box) can sit behind the same policy later.
 - **Chats show pages.** A chat opens on its newest 50 messages. On the web, scrolling to the top
   loads the page before (`?before=<at>.<id>`, as a fragment). A live refresh asks for everything
   from the oldest message shown (`X-From`), so what was scrolled back to stays. The apps have an
