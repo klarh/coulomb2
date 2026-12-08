@@ -6,7 +6,7 @@ much room), with the oldest leaving first."""
 from chat import attach
 from chat import search as search_mod
 
-from .test_circle_posts import four, round_  # noqa: F401 -- (fixture)
+from .test_circle_posts import four  # noqa: F401 -- (fixture)
 from .test_rooms import lobby, publish  # noqa: F401 -- (fixture)
 
 
@@ -22,7 +22,7 @@ def test_circle_posts(four):  # noqa: F811
     a.repo.circles.add(cid, [b.me])
     pid = a.post("family dinner sunday", circle=cid)
     a.post("public dinner plans")
-    round_(world, apps)
+    world.rounds(apps)
 
     bc = chats["bob"]
     assert found(bc, "dinner sun") == [("circle", "family dinner sunday")]
@@ -31,7 +31,7 @@ def test_circle_posts(four):  # noqa: F811
     assert found(chats["dave"], "dinner") == []  # (not a member: nothing to open, nothing indexed)
 
     a.delete(pid)
-    round_(world, apps)
+    world.rounds(apps)
     assert found(bc, "dinner") == []
     assert bc.search.ix.rows() == 0  # (it left the index too)
 

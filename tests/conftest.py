@@ -59,6 +59,19 @@ class World:
         self.publish(repo, name)
         return r
 
+    def publish_app(self, app, name):
+        """An app (microblog) builds its site and publishes it to `name`'s host."""
+        app.build()
+        return app.publish(self.host(name))
+
+    def rounds(self, apps: dict, n: int = 2):
+        """Everyone publishes, then everyone syncs (`n` times: answers to what arrived go out too)."""
+        for _ in range(n):
+            for name, a in apps.items():
+                self.publish_app(a, name)
+            for a in apps.values():
+                a.sync()
+
 
 @pytest.fixture
 def world(tmp_path):

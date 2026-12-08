@@ -32,14 +32,9 @@ def alice(world, monkeypatch):
     return a
 
 
-def publish(world, a):
-    a.build()
-    return a.publish(world.host("alice"))
-
-
 def test_off_by_default_feeds_and_microformats(world, alice):
     p = alice.post("hello https://example.com/x")
-    publish(world, alice)
+    world.publish_app(alice, "alice")
     home, base = page(world, "index.html"), world.url("alice")
     assert 'class="site h-card"' in home and 'h-entry"' in home and "e-content" in home
     assert "u-url" in home and "dt-published" in home
@@ -54,7 +49,7 @@ def test_off_by_default_feeds_and_microformats(world, alice):
 
 def test_hub_receiver_bridge_and_mentions(world, alice):
     old = alice.post("before turning it on")
-    publish(world, alice)
+    world.publish_app(alice, "alice")
     with pytest.raises(ValueError):
         alice.set_syndication(websub="http://hub.example/")
     alice.set_syndication("https://hub.example/", "https://wm.example/alice", bridgy=True, mentions=True)
@@ -62,7 +57,7 @@ def test_hub_receiver_bridge_and_mentions(world, alice):
     (world.hosts.setdefault("bob", world.host("bob")).root / "page.html").write_text(
         '<html><link rel="webmention" href="/wm"><p>bob')
     p = alice.post(f"see {target}")
-    publish(world, alice)
+    world.publish_app(alice, "alice")
     base = world.url("alice")
     home = page(world, "index.html")
     assert '<link rel=webmention href="https://wm.example/alice">' in home and "u-bridgy-fed" in home
@@ -76,7 +71,7 @@ def test_hub_receiver_bridge_and_mentions(world, alice):
         (world.url("bob") + "wm", {"source": src, "target": target})]
     assert base + post_path(old) not in json.dumps(alice.sent)  # (from when it was turned on)
     alice.sent.clear()
-    publish(world, alice)
+    world.publish_app(alice, "alice")
     assert alice.sent == []  # (nothing new: nothing sent, the hub not pinged again)
 
 
@@ -87,7 +82,7 @@ def test_a_failed_send_never_fails_the_publish(world, alice, monkeypatch):
     alice.set_syndication("https://hub.example/", bridgy=True)
     monkeypatch.setattr(syndication, "http_request", down)
     alice.post("hello")
-    publish(world, alice)
+    world.publish_app(alice, "alice")
     assert "hello" in page(world, "index.html")
 
 

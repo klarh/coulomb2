@@ -11,6 +11,7 @@ from coulomb.index import time_prefix
 from coulomb.repo import Repo
 from coulomb.serve import respond
 from coulomb.sync import Selection, subscriptions
+from coulomb_app.page_device import Recorder
 
 from .test_hosted import Browser, Server
 
@@ -20,21 +21,6 @@ def web(tmp_path):
     s = Server(tmp_path, browser_device=True)
     yield s
     s.web.stop()
-
-
-class Recorder:
-    """A publish target that keeps what was written (what the page sends)."""
-
-    name = "recorder"
-
-    def __init__(self):
-        self.files: dict[str, bytes] = {}
-
-    def put(self, path, data):
-        self.files[path] = data
-
-    def delete(self, path):
-        self.files.pop(path, None)
 
 
 def call(b, web, op, **req):

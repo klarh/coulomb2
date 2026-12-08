@@ -18,11 +18,6 @@ def ab(world):
     return world, alice, bob
 
 
-def publish(world, app, name):
-    app.build()
-    return app.publish(world.host(name))
-
-
 def page(world, name, path):
     return (world.hosts[name].root / path).read_text()
 
@@ -31,7 +26,7 @@ def test_post_reply_like_notifications_and_site(ab):
     world, alice, bob = ab
     p = alice.post("hello #Coulomb world")
     assert schema.link_targets(alice.store.entity(p).record, "tag") == ["coulomb"]
-    publish(world, alice, "alice")
+    world.publish_app(alice, "alice")
 
     bob.follow(alice.me, world.url("alice"))
     bob.sync()
@@ -39,21 +34,21 @@ def test_post_reply_like_notifications_and_site(ab):
     r = bob.post("hi alice!", reply_to=p)
     bob.like(p)
     assert bob.like(p) == bob.like(p)  # idempotent
-    publish(world, bob, "bob")
+    world.publish_app(bob, "bob")
 
     alice.follow(bob.me, world.url("bob"))
     alice.sync()
     kinds = sorted(n.kind for n in alice.notifications())
     assert kinds == ["like", "reply"]  # bob's follow is private (in his box): no notification
     bob.set_public_follows(True)  # "publish who I follow"
-    publish(world, bob, "bob")
+    world.publish_app(bob, "bob")
     alice.sync()
     kinds = sorted(n.kind for n in alice.notifications())
     assert kinds == ["follow", "like", "reply"]
     anc, post, replies = alice.thread(r)
     assert anc == [p] and [x.id for x in alice.thread(p)[2]] == [r]
 
-    publish(world, alice, "alice")
+    world.publish_app(alice, "alice")
     home = page(world, "alice", "index.html")
     assert "Alice" in home and "hello" in home and 'href="tag/coulomb.html"' in home
     pp = page(world, "alice", post_path(p))
@@ -70,14 +65,14 @@ def test_post_reply_like_notifications_and_site(ab):
 def test_incremental_publish_touches_only_affected_pages(ab):
     world, alice, bob = ab
     posts = [alice.post(f"post {i}") for i in range(200)]
-    publish(world, alice, "alice")
+    world.publish_app(alice, "alice")
     bob.follow(alice.me, world.url("alice"))
     bob.sync()
     bob.like(posts[10])  # an old post: ~190 newer posts, so not on the newest page
-    publish(world, bob, "bob")
+    world.publish_app(bob, "bob")
     alice.follow(bob.me, world.url("bob"))
     alice.sync()
-    out = publish(world, alice, "alice")
+    out = world.publish_app(alice, "alice")
     html = [p for p in out["written"] if p.endswith(".html")]
     # the liked post's page, and the one feed page showing it -- not the other 199 posts
     assert post_path(posts[10]) in html
@@ -86,30 +81,30 @@ def test_incremental_publish_touches_only_affected_pages(ab):
     assert "index.html" not in html  # newest page unaffected by a like on an old post
     # nothing changed -> nothing written
     alice.sync()
-    out = publish(world, alice, "alice")
+    out = world.publish_app(alice, "alice")
     assert not [p for p in out["written"] if not p.startswith("coulomb/")]
 
 
 def test_deletes_and_unlikes_propagate(ab):
     world, alice, bob = ab
     p = alice.post("original")
-    publish(world, alice, "alice")
+    world.publish_app(alice, "alice")
     bob.follow(alice.me, world.url("alice"))
     bob.sync()
     r = bob.post("a reply I will regret", reply_to=p)
     bob.like(p)
-    publish(world, bob, "bob")
+    world.publish_app(bob, "bob")
     alice.follow(bob.me, world.url("bob"))
     alice.sync()
-    publish(world, alice, "alice")
+    world.publish_app(alice, "alice")
     assert "regret" in page(world, "alice", post_path(p))
 
     bob.delete(r)
     bob.unlike(p)
-    publish(world, bob, "bob")
+    world.publish_app(bob, "bob")
     rep = alice.sync()[bob.me]
     assert r in rep.deleted
-    publish(world, alice, "alice")
+    world.publish_app(alice, "alice")
     pp = page(world, "alice", post_path(p))
     assert "regret" not in pp and "❤️" not in pp and "0 replies" in pp
     assert not [n for n in alice.notifications() if n.kind in ("reply", "like")]
@@ -118,21 +113,21 @@ def test_deletes_and_unlikes_propagate(ab):
 def test_repost_and_quote(ab):
     world, alice, bob = ab
     p = alice.post("quotable")
-    publish(world, alice, "alice")
+    world.publish_app(alice, "alice")
     bob.follow(alice.me, world.url("alice"))
     bob.sync()
     bob.repost(p)
     q = bob.post("so true", quote=p)
-    publish(world, bob, "bob")
+    world.publish_app(bob, "bob")
     feed = "".join(f.read_text() for f in (world.hosts["bob"].root / "page").glob("*.html"))
     assert "↻ Bob reposted" in feed and "quotable" in feed and "so true" in feed
     alice.follow(bob.me, world.url("bob"))
     alice.sync()
     assert {n.kind for n in alice.notifications()} >= {"repost", "quote"}
-    publish(world, alice, "alice")
+    world.publish_app(alice, "alice")
     assert "1 repost<" in page(world, "alice", post_path(p))
     bob.unrepost(p)
-    publish(world, bob, "bob")
+    world.publish_app(bob, "bob")
     feed = "".join(f.read_text() for f in (world.hosts["bob"].root / "page").glob("*.html"))
     assert "reposted" not in feed
     assert q in [e.id for e in bob.timeline()]
@@ -143,7 +138,7 @@ def test_recent_window_follow(ab):
     now = world.clock.t
     old = alice.repo.create(schema.post("ancient history"), at=now - 30 * DAY_MS)
     new = alice.post("fresh")
-    publish(world, alice, "alice")
+    world.publish_app(alice, "alice")
     bob.follow(alice.me, world.url("alice"), recent_days=7)
     bob.sync()
     held = {e.id for e in bob.timeline()}
@@ -151,11 +146,11 @@ def test_recent_window_follow(ab):
     assert bob.name(alice.me) == "Alice"  # profiles are synced regardless of window
     # replies to me are synced even if old
     b = bob.post("bob's old post")
-    publish(world, bob, "bob")
+    world.publish_app(bob, "bob")
     alice.follow(bob.me, world.url("bob"), recent_days=7)
     alice.sync()
     reply = alice.repo.create(schema.post("old reply", reply_to=b), at=now - 20 * DAY_MS)
-    publish(world, alice, "alice")
+    world.publish_app(alice, "alice")
     bob.sync()
     assert any(n.entity.id == reply for n in bob.notifications())
 
@@ -164,7 +159,7 @@ def test_follows_replicate_to_subscriptions(ab):
     """Follow records are the source of truth; sync() derives subscriptions."""
     world, alice, bob = ab
     alice.post("x")
-    publish(world, alice, "alice")
+    world.publish_app(alice, "alice")
     bob.repo.create(schema.follow(alice.me, [world.url("alice")]))  # e.g. made on another device
     assert alice.me in bob.following()
     bob.sync()
@@ -206,7 +201,7 @@ def test_search_shards_chain_and_change_one_at_a_time(ab):
 
     world, alice, _ = ab
     posts = [alice.post(f"note {i} #t{i % 3}") for i in range(70)]
-    publish(world, alice, "alice")
+    world.publish_app(alice, "alice")
     shard, found = json.loads(page(world, "alice", "search.json"))["newest"], []
     while shard:
         got = json.loads(page(world, "alice", shard))
@@ -226,7 +221,7 @@ def test_mentions_by_name(ab):
     p = alice.post("hi @Bob and @nobody, mail a@bob.example #x")
     rec = alice.store.entity(p).record
     assert schema.link_targets(rec, "mention") == [bob.me] and rec["handles"] == {"bob": bob.me}
-    publish(world, alice, "alice")
+    world.publish_app(alice, "alice")
     pp = page(world, "alice", post_path(p))
     assert f'<a class="mention h-card u-url" href="{world.url("bob")}">@Bob</a>' in pp
     assert "@nobody" in pp and 'href="mailto' not in pp and "a@bob.example" in pp  # (neither is a mention)
@@ -234,7 +229,7 @@ def test_mentions_by_name(ab):
     assert [n.kind for n in bob.notifications()] == ["mention"]
 
     bob.set_profile("Robert")  # (names change; what the post meant doesn't)
-    publish(world, bob, "bob")
+    world.publish_app(bob, "bob")
     alice.sync()
     alice.edit_post(p, "hi again @bob")
     assert alice.store.entity(p).record["handles"] == {"bob": bob.me}

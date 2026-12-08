@@ -15,7 +15,7 @@ def four(world):
     for n, a in apps.items():
         a.set_profile(n.title())
         a.repo.dm.ensure_devkeys()
-    pub = lambda: [publish(world, a, n) for n, a in apps.items()]
+    pub = lambda: [world.publish_app(a, n) for n, a in apps.items()]
     pub()
     url = world.url
     a, b, c, d = apps.values()
@@ -28,19 +28,6 @@ def four(world):
     return world, apps
 
 
-def publish(world, app, name):
-    app.build()
-    return app.publish(world.host(name))
-
-
-def round_(world, apps):
-    for _ in range(2):
-        for n, a in apps.items():
-            publish(world, a, n)
-        for a in apps.values():
-            a.sync()
-
-
 def test_circle_posts_end_to_end(four):
     world, apps = four
     a, b, c, d = apps.values()
@@ -48,7 +35,7 @@ def test_circle_posts_end_to_end(four):
     a.repo.circles.add(cid, [b.me, c.me])
     a.post("public hello")
     pid = a.post("family dinner sunday", images=[(png(), "", "the table")], circle=cid)
-    round_(world, apps)
+    world.rounds(apps)
 
     assert [x.get("text") for x in b.view(["home"])["cards"]] == ["public hello"]  # (Home is public)
     card = b.view(["circle", cid.hex()])["cards"][0]
@@ -61,7 +48,7 @@ def test_circle_posts_end_to_end(four):
     rid = c.post("count me in", reply_to=pid)
     b.react(pid, "🎉")
     b.like(pid)
-    round_(world, apps)
+    world.rounds(apps)
     t = a.view(["post", object_text(pid)])
     assert [x["card"]["text"] for x in t["tree"]] == ["count me in"]
     assert t["focus"]["counts"]["react"] == {"❤️": 1, "🎉": 1} or t["focus"]["counts"]["react"] == {"🎉": 1, "❤️": 1}
@@ -81,11 +68,11 @@ def test_circle_posts_end_to_end(four):
 
     # edits and deletes
     a.edit_post(pid, "family dinner saturday")
-    round_(world, apps)
+    world.rounds(apps)
     assert b.view(["circle", cid.hex()])["cards"][0]["text"] == "family dinner saturday"
     assert b.view(["circle", cid.hex()])["cards"][0]["edited"]
     c.delete(rid)
-    round_(world, apps)
+    world.rounds(apps)
     assert a.view(["post", object_text(pid)])["tree"] == []
 
 
@@ -101,7 +88,7 @@ def test_group_chats_on_circles(four):
     gid = ca.create_group("Trip", [b.me, c.me])
     assert a.repo.circles.roster(bytes.fromhex(gid[7:]))["rotate"] == DAY_MS  # (a chat's key: daily)
     ref = ca.send_group(gid, "who's driving?", images=[(png(), "map")])
-    round_(world, apps)
+    world.rounds(apps)
     msgs = cb.group_messages(gid)
     assert [m["text"] for m in msgs if "text" in m] == ["who's driving?"]
     assert any(m.get("notice", "").startswith("You joined") for m in msgs)
@@ -109,7 +96,7 @@ def test_group_chats_on_circles(four):
     assert cb.image(gid, m["ref"], 0)[0].startswith(b"\x89PNG")
     cc.send_group(gid, "me", reply=ref)
     cb.react_message(gid, ref, "👍")
-    round_(world, apps)
+    world.rounds(apps)
     got = [m for m in ca.group_messages(gid) if "text" in m]
     assert got[1]["reply"]["text"] == "who's driving?" and got[0]["reactions"]["👍"]["n"] == 1
     assert ca.groups()[0]["unread"] == 1
@@ -117,17 +104,17 @@ def test_group_chats_on_circles(four):
     assert ca.groups()[0]["unread"] == 0
     ca.edit_message(gid, ref, "who's driving saturday?")
     cc.delete_message(gid, got[1]["ref"])
-    round_(world, apps)
+    world.rounds(apps)
     assert [m["text"] for m in cb.group_messages(gid) if "text" in m] == ["who's driving saturday?"]
     world.clock.t += 2 * DAY_MS  # (a day on: a new key; messages keep coming)
-    round_(world, apps)
+    world.rounds(apps)
     cb.send_group(gid, "I can")
-    round_(world, apps)
+    world.rounds(apps)
     assert [m["text"] for m in cc.group_messages(gid) if "text" in m][-1] == "I can"
     # read by the page, newest first: an old message keeps its reactions
     for i in range(3):
         cb.send_group(gid, f"later {i}")
-    round_(world, apps)
+    world.rounds(apps)
 
     def said(items):
         return [m["text"] for m in items if "text" in m]
@@ -143,5 +130,5 @@ def test_group_chats_on_circles(four):
     assert next(m for m in page if m.get("text") == "who's driving saturday?")["reactions"]["👍"]["n"] == 1
     assert a.repo.circles.roster(bytes.fromhex(gid[7:]))["epoch"] >= 2
     cc.leave_group(gid)
-    round_(world, apps)
+    world.rounds(apps)
     assert any(m.get("notice") == "Carol left" for m in ca.group_messages(gid))
