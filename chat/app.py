@@ -81,6 +81,8 @@ class Chat:
 
     def after_sync(self):
         self.receive()
+        if not self.repo.box_refused():
+            self.repo.dm.log.index_backlog()  # (history from before search: a batch a round)
         if self.fetcher is not None:
             self.rooms.read_logs(self.fetcher)
 

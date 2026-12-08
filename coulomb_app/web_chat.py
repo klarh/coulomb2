@@ -68,6 +68,8 @@ class Chat(Part):
                 return self.web._fragment(sess, body, {"X-Unread": str(acct.unread)})
             return self.web._page(sess, title, body, wide=True)
 
+        if parts == ["messages"] and query.get("q", "").strip():
+            return page("Chat", acct.run(self._search, acct, query["q"], query.get("before")))
         if parts == ["messages"]:
             return page("Chat", acct.run(self._list, acct, sess, query.get("f", ""), _wanted(query, "list")))
         if parts[0] == "messages" and arg:
@@ -228,10 +230,34 @@ class Chat(Part):
                     f"{stamp(away['to'], 'date')}; some messages from then may be missing."
                     f"{button(sess, 'chat/away-seen', 'OK', '/app/messages')}</div>")
         return (f"<div class=chat-top><nav class=chat-tabs>{tabs}</nav><a class=new-chat href=/app/new-chat>+ New</a></div>"
-                + (away or "") + (f"<div class=chat-rows>{self._rows(chats, self.web.local_names())}</div>" if chats else
+                + self._search_form("") + (away or "") + (f"<div class=chat-rows>{self._rows(chats, self.web.local_names())}</div>" if chats else
                    f"<p class=muted>{empty}</p>") + setting
                 + ("<p><button type=button class=quiet data-notify hidden>Turn on notifications</button></p>"
                    if self.web.has("webpush") else ""))  # (page.js shows it where it can: C.L.7)
+
+    @staticmethod
+    def _search_form(q: str) -> str:
+        return (f"<form method=get action=/app/messages class=bar-form role=search><input type=search name=q "
+                f"value='{_e(q)}' maxlength=200 placeholder='Search messages' aria-label='Search messages'>"
+                "<button class=quiet>Search</button></form>")
+
+    def _search(self, acct: Account, q: str, before: str | None) -> str:
+        """Messages found by this device's index (`Profile.search_messages`):
+        each opens its conversation at that message."""
+        got = acct.p.search_messages(q[:200], 30, before)
+        local = self.web.local_names()
+        rows = []
+        for r in got["results"]:
+            base = "/app/messages/" if r["kind"] == "person" else "/app/groups/"
+            name = _who(r["name"], r["id"], local) if r["kind"] == "person" else r["name"] or "Unnamed group"
+            href = f"{base}{urllib.parse.quote(r['id'])}?from={urllib.parse.quote(r['place'])}"
+            rows.append(f"<a class=chat-row href='{href}'><span class=kind>{LOCK}</span><span class=chat-name>"
+                        f"{_e(name)}<span class=last>{'You: ' if r['mine'] else ''}{_e(_short(r['text'], 140))}"
+                        f"</span></span><span class=when>{at_label(r['at'])}</span></a>")
+        more = (f"<a class=earlier href='/app/messages?q={urllib.parse.quote(q)}&before={got['more']}'>More</a>"
+                if got["more"] else "")
+        return (f"<div class=chat-top><a href=/app/messages>← Chat</a></div>{self._search_form(q)}"
+                + (f"<div class=chat-rows>{''.join(rows)}</div>{more}" if rows else "<p class=muted>Nothing found.</p>"))
 
     def _new_chat(self, acct: Account, sess: Session) -> str:
         p = acct.p

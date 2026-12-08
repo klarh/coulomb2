@@ -12,6 +12,14 @@ conversation is read newest first, by time), as do two flags: whether an
 item is a control (a reaction, an edit, a deletion) or shown, and whether
 it counts as content (for unread counts).
 
+Search (`search`): the words of each item's text, kept as keyed hashes too
+(`words`): a word's prefixes, so "mee" finds "meeting". The index only
+proposes items; what's shown is checked against the item as it reads now
+(edited, deleted), so a hash collision or a stale word never shows. The
+file alone gives away how often hashed words occur together, not the words.
+Rows from before the index are added newest first, a batch at a time
+(`index_backlog`).
+
 Also here, as sets of keyed hashes: the entity ids already handled
 (`seen`), the refs ever held (`refs`: a message reaching us twice, by inbox
 and by a backup, is kept once), deletions (`retracted`: a deletion can
@@ -22,7 +30,9 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import re
 import sqlite3
+import unicodedata
 from pathlib import Path
 
 from .codec import decode, encode
@@ -43,7 +53,60 @@ CREATE INDEX IF NOT EXISTS items_unbacked ON items(backed) WHERE backed=0;
 CREATE TABLE IF NOT EXISTS convs(conv BLOB PRIMARY KEY, at INTEGER NOT NULL, data BLOB NOT NULL);
 CREATE INDEX IF NOT EXISTS convs_at ON convs(at);
 CREATE TABLE IF NOT EXISTS marks(set_ TEXT NOT NULL, h BLOB NOT NULL, v BLOB, PRIMARY KEY(set_, h)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS words(h BLOB NOT NULL, seq INTEGER NOT NULL, PRIMARY KEY(h, seq)) WITHOUT ROWID;
 """
+PREFIX = 10  # a word is found by its first 2..PREFIX characters (and longer queries by those)
+WORDS_MAX = 400  # index keys an item at most
+QUERY_TERMS = 8
+_WORD = re.compile(r"\w+")
+_CJK = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af\uf900-\ufaff]")
+
+
+def normalize(text: str) -> str:
+    """Case and accents folded: "Café" and "cafe" are the same word."""
+    t = unicodedata.normalize("NFKD", text)
+    return "".join(c for c in t if not unicodedata.combining(c)).casefold()
+
+
+def words(text: str) -> list[str]:
+    """The words of a text, folded. Scripts written without spaces (CJK)
+    give their characters' pairs, so any two-character run is found."""
+    out = []
+    for w in _WORD.findall(normalize(text)):
+        if _CJK.search(w):
+            out += [w[i:i + 2] for i in range(max(len(w) - 1, 1))]
+        else:
+            out.append(w)
+    return out
+
+
+def word_keys(text: str) -> set[str]:
+    """What an item is indexed under: each word's prefixes."""
+    keys: set[str] = set()
+    for w in words(text):
+        keys.update(w[:k] for k in range(min(2, len(w)), min(len(w), PREFIX) + 1))
+        if len(keys) >= WORDS_MAX:
+            break
+    return keys
+
+
+def query_terms(q: str) -> list[str]:
+    return list(dict.fromkeys(words(q)))[:QUERY_TERMS]
+
+
+def matches(terms: list[str], text: str) -> bool:
+    """Every term begins a word of `text` (as the index found it)."""
+    have = words(text)
+    return all(any(w.startswith(t) for w in have) for t in terms)
+
+
+def item_text(x: dict) -> str:
+    """The searchable text of a history item (a message's, or an edit's new text)."""
+    inner = x.get("inner") or {}
+    t = inner.get("text")
+    if not isinstance(t, str) and isinstance(inner.get("set"), dict):
+        t = inner["set"].get("text")
+    return t if isinstance(t, str) else ""
 
 
 def reseal(path: Path, old, new):
@@ -78,6 +141,10 @@ class DmLog:
                 self._db.execute("PRAGMA journal_mode=WAL")
                 self._db.execute("PRAGMA journal_size_limit=1048576")
             self._db.executescript(SCHEMA)
+            if self._db.execute("SELECT 1 FROM marks WHERE set_='index' AND h=?", (b"below",)).fetchone() is None:
+                # (rows kept before there was an index: added newest first by `index_backlog`)
+                top = self._db.execute("SELECT COALESCE(MAX(seq), 0) + 1 FROM items").fetchone()[0]
+                self._db.execute("INSERT INTO marks VALUES('index', ?, ?)", (b"below", top.to_bytes(8, "big")))
         return self._db
 
     def close(self):
@@ -121,6 +188,7 @@ class DmLog:
                      self.h(to) if isinstance(to, bytes) else None,
                      self.h(x["from"]) if x.get("from") else None, int(bool(x.get("deleted"))), int(backed),
                      self._seal(x)))
+                self._index(self.db.execute("SELECT last_insert_rowid()").fetchone()[0], x)
                 if x.get("request"):
                     self.mark("request", x["conv"])
                 if self.listed_of(x):
@@ -133,11 +201,63 @@ class DmLog:
 
     def update(self, x: dict):
         """Write back an item changed in place (scrubbed, delivered...)."""
-        self.db.execute("UPDATE items SET data=?, deleted=? WHERE id=?",
-                        (self._seal(x), int(bool(x.get("deleted"))), self.h(x["id"])))
+        with self.db:
+            self.db.execute("UPDATE items SET data=?, deleted=? WHERE id=?",
+                            (self._seal(x), int(bool(x.get("deleted"))), self.h(x["id"])))
+            if x.get("deleted"):
+                self._unindex(self.h(x["id"]))
 
     def remove(self, iid: bytes) -> bool:
-        return self.db.execute("DELETE FROM items WHERE id=?", (self.h(iid),)).rowcount > 0
+        with self.db:
+            self._unindex(self.h(iid))
+            return self.db.execute("DELETE FROM items WHERE id=?", (self.h(iid),)).rowcount > 0
+
+    # --- search -----------------------------------------------------------------------------
+
+    def _wh(self, key: str) -> bytes:
+        return hmac.new(self._k, b"word:" + key.encode(), hashlib.sha256).digest()[:8]
+
+    def _index(self, seq: int, x: dict):
+        if x.get("deleted"):
+            return
+        self.db.executemany("INSERT OR IGNORE INTO words(h, seq) VALUES(?,?)",
+                            [(self._wh(k), seq) for k in word_keys(item_text(x))])
+
+    def _unindex(self, hid: bytes):
+        r = self.db.execute("SELECT seq FROM items WHERE id=?", (hid,)).fetchone()
+        if r is not None:
+            self.db.execute("DELETE FROM words WHERE seq=?", (r[0],))
+
+    def index_backlog(self, n: int = 500) -> int:
+        """Index up to `n` more rows kept before the index (newest first);
+        how many are left."""
+        below = int.from_bytes(self.db.execute("SELECT v FROM marks WHERE set_='index' AND h=?",
+                                               (b"below",)).fetchone()[0], "big")
+        if below <= 1:
+            return 0
+        rows = self.db.execute("SELECT seq, data FROM items WHERE seq<? ORDER BY seq DESC LIMIT ?",
+                               (below, n)).fetchall()
+        with self.db:
+            for seq, d in rows:
+                self._index(seq, self._open(d))
+            low = rows[-1][0] if rows else 1
+            self.db.execute("UPDATE marks SET v=? WHERE set_='index' AND h=?", (low.to_bytes(8, "big"), b"below"))
+        return self.db.execute("SELECT COUNT(*) FROM items WHERE seq<?", (low,)).fetchone()[0]
+
+    def search(self, terms: list[str], limit: int, before: int | None = None) -> list[tuple[int, dict]]:
+        """[(seq, item)] whose text the index says has every term, newest
+        first, below `before` (a seq). Candidates only: check them."""
+        if not terms:
+            return []
+        keys = [self._wh(t[:PREFIX]) for t in terms]
+        sql = " INTERSECT ".join(["SELECT seq FROM words WHERE h=?"] * len(keys))
+        args: list = list(keys)
+        if before is not None:
+            sql = f"SELECT seq FROM ({sql}) WHERE seq<?"
+            args.append(before)
+        rows = self.db.execute(f"SELECT i.seq, i.data FROM items i JOIN ({sql}) w ON w.seq=i.seq "
+                               "ORDER BY i.seq DESC LIMIT ?", (*args, limit)).fetchall()
+        return [(seq, self._open(d)) for seq, d in rows]
 
     def get(self, iid: bytes) -> dict | None:
         got = self._rows("SELECT data FROM items WHERE id=?", self.h(iid))

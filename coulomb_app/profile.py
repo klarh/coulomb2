@@ -1304,6 +1304,30 @@ class Profile:
             return None
         return self._msg(self.chat._shown(x))
 
+    def search_messages(self, q: str, limit: int = 20, before: str | None = None) -> dict:
+        """Messages (in conversations and groups) with every word of `q`, as
+        they read now, newest first: from this device's own index, which
+        holds no words (`dmlog`). {"results": [{"kind": "person" | "group",
+        "id", "name", "text", "at", "mine", "place" (the conversation's
+        cursor that shows it first)}], "more": the `before` for more, or None}."""
+        if self.repo.box_refused() or not q.strip():
+            return {"results": [], "more": None}
+        try:
+            cursor = int(before) if before else None
+        except ValueError:
+            cursor = None
+        got, more = self.repo.dm.search(q, limit, cursor)
+        names = {c["peer"]: c["name"] for c in self.chat.conversations()} | \
+            {g["id"]: g["name"] for g in self.chat.groups()}
+        out = []
+        for x in got:
+            conv = x["conv"]
+            out.append({"kind": "person" if isinstance(conv, bytes) else "group",
+                        "id": identity_text(conv) if isinstance(conv, bytes) else conv,
+                        "name": names.get(conv, ""), "text": str(x["inner"].get("text", "")), "at": x["at"],
+                        "mine": x["from"] == self.repo.iid, "place": f"{x['at']}.{x['id'].hex()}"})
+        return {"results": out, "more": str(more) if more is not None else None}
+
     def mark_read(self, conv: str):
         self.chat.mark_read(self._conv(conv))
 

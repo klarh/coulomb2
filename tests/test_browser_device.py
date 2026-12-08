@@ -179,6 +179,9 @@ def test_a_message_reaches_the_browser_device(web, tmp_path):
     page = shell.render("/app/messages/" + bob_id)
     assert "hello, page" in page["main"] and "chat-compose" in page["main"]
     assert shell.render("/app/people") is None  # (the server's)
+    found = shell.render("/app/messages?q=HELLO pa")["main"]  # (searched by the page's own index)
+    assert "hello, page" in found and "?from=" in found
+    assert "Nothing found" in shell.render("/app/messages?q=goodbye")["main"]
     assert dev.app.following()  # (Alice's follows, made by the server's device, reach the page's)
     assert "data-notify" in listed["main"] and dev.vapid  # (this server sends Web Push: notifications offered)
     went = shell.act("send", {"identity": bob_id, "text": "hello back, from the page",
@@ -346,3 +349,6 @@ def test_how_much_the_server_is_trusted(web, tmp_path):
         z.run(lambda: (z.p.sync(), z.p.flush()))
     a.run(lambda: web.web._sync(a))
     assert "to the server again" in alice.get("/app/messages/" + z.run(lambda: z.p.whoami()["identity"]))[1]
+    found = alice.get("/app/messages?q=again")[1]  # (searched by the server's device, trusted again)
+    assert "to the server again" in found and "to the page" not in found
+    assert "to the page" in alice.get("/app/messages?q=page")[1]  # (the history handed back: indexed too)

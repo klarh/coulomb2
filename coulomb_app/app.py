@@ -1710,8 +1710,35 @@ class CoulombApp(toga.App):
                                                              ("group", "Groups"), ("room", "Rooms"))],
                    spacer(), button("+ New", lambda w: asyncio.ensure_future(self.open_new_chat()), "quiet"),
                    margin_bottom=8, align_items="center")
+        self.chat_search = toga.TextInput(placeholder="Search messages", on_confirm=self.on_search_messages,
+                                          style=Pack(flex=1))
+        search = row(self.chat_search, button("Search", self.on_search_messages, "quiet", margin_left=4),
+                     margin_bottom=8, align_items="center")
         asyncio.ensure_future(self._chats_loaded())
-        return col(card(tabs, self.chats_box, self.chats_setting))
+        return col(card(tabs, search, self.chats_box, self.chats_setting))
+
+    async def on_search_messages(self, widget):
+        """Messages found by this device's own index; empty: the list again."""
+        q = self.chat_search.value.strip()
+        self.list_sig = None
+        if not q:
+            return await self._chats_loaded()
+        got = await self.run("Searching", "search_messages", self.pid, q, 50)
+        if got is FAILED:
+            return
+        self.list_sig = "search"  # (the list stays until the search is cleared)
+        box = self.chats_box
+        box.clear()
+        for r in got["results"]:
+            name = r["name"] or (short_id(r["id"]) if r["kind"] == "person" else "Unnamed group")
+            box.add(row(Text(LOCK, margin_right=8),
+                        col(Text(name, style=Pack(font_weight="bold")),
+                            muted(("You: " if r["mine"] else "") + r["text"][:120]), flex=1),
+                        muted(_at(r["at"]), margin_right=8),
+                        button("Open", lambda w, r=r: self.open_chat(r["kind"], r["id"], r["name"]), "quiet"),
+                        margin_bottom=M, align_items="center"))
+        if not got["results"]:
+            box.add(muted("Nothing found.", margin_bottom=8))
 
     async def _shown(self):
         await self.call("app_shown")
@@ -1767,6 +1794,8 @@ class CoulombApp(toga.App):
                                        button("Unlock", self.on_unlock_private, "primary"))
                 return
             self.list_sig = None
+        if self.list_sig == "search":
+            return
         chats = await self.run("Loading", "chats", self.pid, kind)
         sig = repr((kind, chats))
         if sig == self.list_sig and self.chats_box.children:

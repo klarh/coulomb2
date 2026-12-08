@@ -1441,6 +1441,36 @@ class Messenger:
         """[(peer or group id, latest at)], newest first."""
         return self.log.conversations()
 
+    def search(self, q: str, limit: int = 20, before: int | None = None) -> tuple[list[dict], int | None]:
+        """Messages whose text (as it reads now: edited, not deleted) has
+        every word of `q` (or a word beginning with it), newest first, from
+        this device's own index (`dmlog`). Returns (items folded as in
+        `page`, each with "conv"; the `before` for more, or None)."""
+        from .dmlog import item_text, matches, query_terms
+
+        terms = query_terms(q)
+        out: list[dict] = []
+        seen: set[bytes] = set()
+        cursor = before
+        while len(out) < limit:
+            rows = self.log.search(terms, limit * 2, cursor)
+            if not rows:
+                return out, None
+            for seq, x in rows:
+                cursor = seq
+                if x["inner"]["type"] == EDIT:  # (found by its new text: the message it edits)
+                    x = self.log.by_ref(x["inner"].get("to"), x["conv"]) if isinstance(x["inner"].get("to"),
+                                                                                     bytes) else None
+                if x is None or _kind(x) != 0 or x["inner"]["type"] in CONTROL or x["id"] in seen:
+                    continue
+                seen.add(x["id"])
+                y = self._fold(x["conv"], [x])[0]
+                if not y.get("deleted") and matches(terms, item_text(y)):
+                    out.append(y)
+                    if len(out) == limit:
+                        return out, cursor
+        return out, cursor
+
     # --- groups (pairwise slots; tags from the group secret) ---------------------------
 
     # A static-tier group (no live service): its state (members, where they
