@@ -198,6 +198,24 @@ def test_a_message_reaches_the_browser_device(web, tmp_path):
     z.run(lambda: z.p.sync())
     assert "hello back, from the page" in [m["text"] for m in z.run(lambda: z.p.conversation(alice_id))]
 
+    # circles: their keys are the page's device's now; their pages and actions are drawn and done there
+    went = shell.act("circles/create", {"name": "friends", "back": "/app/circles"})
+    cid = went["go"].rsplit("/", 1)[1]
+    assert "friends" in shell.render("/app/circles")["main"]
+    shell.act("post", {"text": "only for friends", "circle": cid, "back": went["go"]})
+    assert "only for friends" in shell.render(went["go"])["main"]
+    assert shell.act("post", {"text": "public", "back": "/app/"}) is None  # (the server's)
+    shell.act("circles/add", {"id": cid, "identity": bob_id, "back": went["go"] + "/members"})
+    a.run(lambda: web.web._sync(a))
+    z.run(lambda: z.p.sync())
+    if cid in [v["id"] for v in z.run(lambda: z.p.circle_invites())]:
+        z.run(lambda: z.p.circle_join(cid))
+    assert cid in [c["id"] for c in z.run(lambda: z.p.circles())]  # (Bob's in: the page's device let him in)
+    z.run(lambda: (z.p.post("from bob, in the circle", circle=cid), z.p.flush()))
+    dev.sync()  # (what it reads: the circle's tags too)
+    a.run(lambda: web.web._sync(a))
+    dev.sync()
+    assert "from bob, in the circle" in shell.render(went["go"])["main"]
     assert shell.act("chat/rooms-in-list", {"mode": "to_me", "back": "/app/messages"}) == {"go": "/app/messages"}
     again = page_device(web, alice, tmp_path / "page2")
     again.start()  # (restored from the sealed blocks; the first page's lease is over)

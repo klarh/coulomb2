@@ -18,7 +18,9 @@ from .profile import Profile
 from .web_chat import Chat
 from .webpage import Fragment, _back, _e, reader_zone, zone
 
-ROUTES = ("messages", "new-chat", "groups", "rooms", "menu", "info")  # (/app/<these>: the chat part's pages)
+ROUTES = ("messages", "new-chat", "groups", "rooms", "menu", "info",  # (/app/<these>: the chat part's pages)
+          "circles", "circle")  # (and the social part's circles: their keys are the browser device's)
+CIRCLE_ROUTES = ("circles", "circle")
 
 
 class _Client:
@@ -63,7 +65,8 @@ class _Account:
 
     def __init__(self, p: PageProfile, name: str):
         self.p, self.name, self.identity = p, name, p.whoami()["identity"]
-        self.unread, self.received = 0, 0.0
+        self.unread, self.unseen, self.received = 0, 0, 0.0
+        self.sync_error, self.synced = None, 0.0
         self.versions = {"chat": 0}  # (what's changed, for the page's script to ask: page.js)
         self.recent: list[str] = []
         self.last_group = None
@@ -110,8 +113,14 @@ class _Web:
 
 
 class _Host:
+    mod = None  # (moderation: the server's pages say what it withholds)
+
     def __init__(self, sites_url: str):
         self.sites_url = sites_url
+
+    @staticmethod
+    def sites() -> list:
+        return []
 
     def site_url(self, name: str) -> str:
         return f"{self.sites_url}{name}/"
@@ -124,6 +133,10 @@ class Shell:
         self.p = PageProfile(dev)
         self.web = _Web(info, dev.fetcher)
         self.chat = Chat(self.web)
+        from .web_social import Social
+
+        self.social = Social.__new__(Social)  # (its circles only: no directory of Everyone here)
+        self.social.web, self.social.engine, self.social.directory = self.web, None, None
         self.acct = _Account(self.p, info.get("name", ""))
         self.sess = _Session(csrf)
 
@@ -147,7 +160,8 @@ class Shell:
         route = path[len("/app/"):].strip("/")
         parts = route.split("/", 1)
         arg = urllib.parse.unquote(parts[1]) if len(parts) > 1 else ""
-        out = self.chat.page(parts, arg, self.acct, self.sess, query)
+        part = self.social if parts[0] in CIRCLE_ROUTES else self.chat
+        out = part.page(parts, arg, self.acct, self.sess, query)
         if isinstance(out, tuple):  # (a status answer: not a page, the server's)
             return None
         if isinstance(out, Fragment):
@@ -176,6 +190,8 @@ class Shell:
 
         got_files = [(f, name, base64.b64decode(data)) for f, name, data in files]
         actions = self.chat.actions(self.acct, self.sess, form, got_files)
+        if route.startswith("circles/") or form.get("circle") or str(form.get("back", "")).startswith("/app/circle/"):
+            actions = {**self.social.actions(self.acct, self.sess, form, got_files), **actions}  # (a circle's)
         if route not in actions:
             return None
         do, msg = actions[route]
