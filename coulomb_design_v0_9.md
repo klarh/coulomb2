@@ -2659,6 +2659,16 @@ account the server sends "Opening…" for those pages, and page.js asks to sign 
 browser has no key. Where there's no SharedWorker (Chrome on Android) the device runs in a worker
 per page. The `/app/private/` endpoints answer only with `--web-browser-device`.
 
+**How much each device is trusted is the user's choice.** No setting is imposed: someone running
+their own server can let it read everything; someone on a server another person runs and moderates
+may not. Adding a device (the app) asks "How much do you trust it?": fully (admin and the box),
+with messages (the box), or with posts only (neither). An admin can change the box trust of each
+device later, but never drop the last box-trusted device. A web account answers the same question
+for the server at sign-up and on Devices: "full" keeps messages on the server's device with no
+browser device; "posts" is the switch-over above. Going back to "full", the browser device delivers
+the box keyring and seals its history to the server's device, which then takes it in, revokes the
+browser device and replaces the box key it held.
+
 **Not done.** Home doesn't show circle posts for a switched-over account (the server can't open
 them; the circle's page does). With a worker per page, several tabs take the lease from each
 other in turn. The browser key lives per tab (sessionStorage): with every tab closed, the next
