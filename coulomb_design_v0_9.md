@@ -3342,3 +3342,145 @@ legally required fields; blocking a sender at the inbox (an inbox can't tell who
 item: tokens and per-recipient limits are its levers); moderation inside circles (sealed: the
 server can't see it, so it acts on reports with the content attached by the reporter).
 
+
+---
+
+## C.X — Apps as build rules
+
+**Status: in progress.** This section is the target, with what's done marked at the end.
+
+**The thesis.** The core gives the bare primitives: storage, federation (sync, delivery,
+subscriptions) and encryption. An app is declarations plus build rules over them, in the same
+universe as a Makefile: it says what each built item depends on and how it's built, and the
+engine rebuilds exactly what a change touches (§9). Microblog already works this way: its site
+is ~30 view rules over the core's indexes. Chat didn't: its history, folding, pages, unread
+counts, conversation list and search index were hand-written incremental code, and about
+2,500 lines of messaging semantics lived in the core (`dm.py`, `dmlog.py`). This section
+removes that difference.
+
+### C.X.1 What a built item is
+
+Everything an app shows is built from sources by rules, and every rule is pure: it reads only
+through its context, which records each read as a dependency (§II.12).
+
+| Built item | Rule | Lives | Read by |
+|---|---|---|---|
+| A **value** | view rule `fn(ctx, key) -> value` | a memo | other rules (`ctx.get`), app code (`engine.get`) |
+| An **index**: entries in a named, ordered map | index rule `fn(ctx, dkey) -> [(key, value)]`, one call per domain key | the engine's maps | rules (`ctx.scan`, `ctx.count`), queries (`engine.scan`) |
+| A **file** | view rule listed by a manifest | the publication target | readers of the site |
+
+An index is just another built item. The engine materializes an index rule's entries into its
+map, as it materializes a manifest's files into the target. When a domain key's entries change,
+only that key's rows change, and the change feeds invalidation like a change in the core's own
+maps. Index rules can read other indexes, so derived indexes chain: messages, then a conversation
+list built from them.
+
+**Domains** say which keys an index rule is built for:
+
+| Domain | Keys | Typical use |
+|---|---|---|
+| `items(app)` | each private item of that app | one message's entries |
+| `entities(map, prefix)` | each public entity with a key in that range of a core map | a room's messages |
+| `groups(map, of)` | each distinct group of another index's entries (`of(value)`) | one row per conversation |
+
+A domain key whose entries are all gone, and whose source is gone, drops its memo. The rest
+stay, even when they emit nothing, so a later change to what they read still reaches them.
+
+**Queries** are reads of built maps at request time: a page of a conversation is one range read
+of already-built entries. A query records nothing and costs what it returns. That's the
+division: rules decide what's built, queries only read what was.
+
+**Storage policy** belongs to the device, not to rules: an index can be bounded by time or size
+(`engine.drop_older`, `engine.touch`), which deletes or rebuilds entries in batches without
+recomputing the rest.
+
+### C.X.2 Sources
+
+| Source | What | Dependency |
+|---|---|---|
+| The public store | verified entities and the core's maps (`time`, `links`, …) | entity, range |
+| Identities | an identity's current authority (devices, locations) | identity |
+| **Private items** (`coulomb/items.py`) | opened records the device holds sealed: messages, circle posts | item, scan |
+| Config | the store's (public engine) or the items store's (private engine) | config |
+| Built maps | indexes this engine built | scan |
+
+**Private items** are the core's output of encryption: whatever the core opens (a pairwise or
+group message, a circle post) becomes an item, `{"id", "app", "thread", "from", "at", "inner",
+…}`, sealed at rest under the private vault. The core keeps only what its protocols need: lookups
+by id, ref, sender and thread, the dedupe and retraction sets, and the backup state. A
+retraction by the sender scrubs the target's content on disk; that's storage, so it's the core's.
+Edits, reactions, replies, pages, unread counts, lists and search are an app's rules.
+
+The core opens circle posts into items as they arrive, and again for a circle whose keys or
+roster changed. Pairwise and group messages become items as they're received, as before.
+
+### C.X.3 Books: where the engine keeps its work
+
+| | Plain book | Sealed book |
+|---|---|---|
+| Where | the public store's database and cache | the private tier (`private/items.sqlite`), with the private vault |
+| Memo keys | as encoded | keyed hash; the key itself sealed beside it |
+| Values | inline or content-addressed in the cache | sealed |
+| Change hashes (early cutoff) | SHA-256 | keyed (HMAC), so equal small values can't be confirmed by guessing |
+| Entity, item and identity dependencies | ids | keyed hashes |
+| Range dependencies on public maps | bounds | bounds sealed; found by keyed hashes of key prefixes |
+| Built map keys | encoded tuples | each element that isn't an integer replaced by its keyed hash; integers (times) stay, for order |
+| Built map values | encoded | sealed |
+| Outputs (files) | yes | no: a sealed engine builds values and indexes only |
+
+What a sealed book's file says without the key: how many rows each rule and map has, their sizes,
+times, which rows share a hashed element (one conversation's messages do), and which public maps
+were read (their names), as `dmlog` did before it. It doesn't say who talks with whom, what was
+said, or which public entities a private rule read.
+
+Blinding is by element, not by key, so a query can ask for a prefix: `(conversation,)` becomes
+`(h(conversation),)`, and its entries come back in time order, then hash order. Ordering by
+anything other than time inside a sealed map is ordering by hash: stable, but meaningless.
+
+A rule can't put clear text in a sealed map's keys by mistake: every string and byte element is
+hashed by the book. Values are sealed whole. Rule names and map names are in the clear.
+
+**Atomicity.** A sealed engine's marks are committed before the public store's change cursor
+moves, so a crash at worst marks twice; it never misses a change.
+
+### C.X.4 An app's declarations
+
+An app is a module that registers, at startup:
+- **record types** and their schemas (as microblog's `schema.py`);
+- **rules** on the public engine (what it publishes) and the private engine (what it shows);
+- **subscriptions**: who and what to read, as a view rule over its state, read by the core's sync
+  in place of the `people_to_read`/`quiet` hooks;
+- **actions**: the writes the UI may call, each a core call (`repo.put`, a sealed record to an
+  audience, a message to a thread).
+
+Audiences and delivery are named in the action: a public record (published), a sealed record
+for the own box, a circle record, a pairwise or group message (inbox, static tier or sequencer,
+as the core chooses from the recipient's services). The core does the federation work.
+
+### C.X.5 Chat as rules
+
+| Map / view | Domain | Built from |
+|---|---|---|
+| `chat.ref` (thread, ref) | items(dm) | each message: where it is, by ref |
+| `chat.ctl` (thread, target ref, at, id) | items(dm) | reactions, edits and deletions, by target |
+| `chat.msg` (thread, at, id) → folded message | items(dm) | each shown message, with its edits, reactions, deletion and the message it replies to applied |
+| `chat.unread` (thread, at, id) | items(dm) | others' content messages, not deleted |
+| `chat.threads` (at, thread) | groups(`chat.msg`) | one row per conversation, at its newest message |
+| `chat.words` (word, at, id) | items(dm), items(circle), entities(room) | the searchable text's word prefixes, within the device's storage policy |
+| circle and room maps | items(circle), entities(`links` room) | the same shapes for circle chats and rooms |
+
+A page is `scan("chat.msg", (thread,), before=…, limit=n)`, the unread count is
+`count("chat.unread", (thread,), after=(read mark,))`, and the list of chats is a reverse scan of
+`chat.threads`. Search reads `chat.words` for the rarest term, probes the others by key, and checks
+each candidate against the message as it reads now.
+
+### C.X.6 Order of work
+
+1. The engine: books, index rules and their domains, scans, identity dependencies.
+2. Private items in the core; the sealed engine over them.
+3. Chat's messages and groups as rules; the semantics leave `dm.py`; `dmlog` goes.
+4. Circle posts opened into items by the core; circle chats and circle feeds as rules.
+5. Rooms as rules.
+6. Search as index rules, with the device's storage policy; `wordindex` and `chat/search.py`'s
+   indexing go.
+7. Subscriptions as a rule; the projection hooks go.

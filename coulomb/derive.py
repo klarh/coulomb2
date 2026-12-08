@@ -1,49 +1,80 @@
-"""Incremental view derivation (design §9, §II.12).
+"""Incremental derivation (design §9, §II.12, C.X): the build system apps are
+written in.
 
-View rules are pure functions `fn(ctx, key) -> value` registered under a rule
-ID. Every read through `ctx` records a dependency:
+Rules are pure functions registered under an id. Every read through `ctx`
+records a dependency:
 
-    ctx.entity(id)                      that entity's state
-    ctx.range(map, lo, hi, owner=, limit=, reverse=)
-                                        query-shaped: a key added/removed/changed
-                                        that could alter *this* result -- inside
-                                        [lo, hi), of that owner, and (with a limit)
-                                        not beyond the last row returned; a
-                                        previously empty range counts too
+    ctx.entity(id)                      a public entity's state
+    ctx.range(map, lo, hi, owner=, limit=, reverse=, marks=)
+                                        a range of one of the core's maps (the
+                                        public store's): a key added, removed or
+                                        changed that could alter *this* result --
+                                        inside [lo, hi), of that owner, and (with
+                                        a limit) not beyond the last row returned;
+                                        a previously empty range counts too
+    ctx.count(map, lo, hi, owner=)      the same dependency, for a count
+    ctx.identity(iid)                   an identity's current authority
+    ctx.item(id)                        a private item (`coulomb.items`)
+    ctx.scan(map, prefix, ...)          a range of a map this engine builds
+    ctx.lookup(map, key)                one entry of such a map
     ctx.config(name)                    a config value (lazy=True: read but not
                                         invalidated by later changes)
     ctx.get(rule, key)                  another view, compared by value hash
 
+Three kinds of built item (C.X.1):
+
+  * a **value**: a view rule `fn(ctx, key) -> value`, pulled (`get`) and
+    memoized;
+  * an **index**: an index rule `fn(ctx, dkey) -> [(key tuple, value)]`,
+    called once per key of its *domain* (each private item of an app, each
+    public entity with a key in a range of a core map, or each group of
+    another index's entries). Its entries are materialized into the map
+    named by the rule, diffed per domain key, and their changes invalidate
+    whatever scanned them -- so indexes chain. Built eagerly (`build`),
+    read by `scan`, `count` and `lookup`;
+  * a **file**: a view rule listed by a manifest rule ({"files": {path:
+    [rule, key]}, "subs": [[rule, key], ...]}), materialized into the
+    publication target by `sync_outputs`.
+
 Work is proportional to what changed, never to the number of memos:
 
-  * Push marking. The store's change log (read through this engine's own
-    cursor) marks directly affected memos DIRTY; marking propagates CHECK to
-    transitive dependents through reverse edges, and flags the output files
-    and manifests built from them. Clean memos are never visited.
+  * Push marking. The change logs (the public store's, and the private
+    items store's) are read through this engine's own cursors; they mark
+    directly affected memos DIRTY; marking propagates CHECK to transitive
+    dependents through reverse edges, and flags the outputs, manifests and
+    index memos built from them. Clean memos are never visited.
   * Pull evaluation with early cutoff. A CHECK memo re-validates its derived
     inputs; if all hash the same it is clean again without recomputing.
-  * Outputs. A manifest rule returns {"files": {path: [rule, key]}, "subs":
-    [[rule, key], ...]}; sub-manifests let a site partition its file list so a
-    new post only re-lists one partition. `sync_outputs` re-evaluates only
-    flagged manifests and files and returns the changed bytes.
-  * Values live in the device cache as content-addressed files (small values
-    inline); memos nothing depends on are garbage-collected incrementally.
-  * Indexed invalidation: range deps are bucketed by the common prefix of
-    their bounds, so a key change looks up only deps whose prefix matches.
+  * Indexed invalidation: range and scan dependencies are bucketed by the
+    common prefix of their bounds, so a key change looks up only the
+    dependencies whose prefix matches.
+
+**Books** (C.X.3): where an engine keeps its memos, dependencies and built
+maps. A plain book is the public store's database and cache. A sealed book
+lives in the private tier: memo keys, entity, item and identity ids are
+keyed hashes (the key itself sealed beside it); values and built entries
+are sealed; change hashes are keyed; range dependencies on public maps
+have their bounds sealed and are found by keyed hashes of key prefixes; a
+built map's key elements are hashed, except integers (times), which keep
+their order.
 
 Versioning: a new rule ID is a new rule (old memos are dropped by `prune`).
 A rule's `revision` can be bumped instead: old memos stay valid until their
 inputs change ("future builds use the new code, cached output isn't broken");
-`upgrade(rule)` forces recomputation of memos from older revisions.
+`upgrade(rule)` forces recomputation of memos from older revisions. An index
+rule's new revision rebuilds all of its entries.
 """
 
 from __future__ import annotations
 
 import hashlib
-from typing import Callable
+import hmac
+from collections.abc import Callable, Iterable
+from contextlib import contextmanager
+from dataclasses import dataclass
 
 from .codec import decode, encode
-from .ids import entity_of_key, owner_of
+from .ids import ckey, entity_of_key, owner_of, prefix_range
 from .index import Entity
 from .pages import mark_level
 from .store import Store
@@ -68,11 +99,23 @@ CREATE TABLE IF NOT EXISTS dirty_outputs(ns TEXT, path TEXT, PRIMARY KEY(ns, pat
 CREATE TABLE IF NOT EXISTS dirty_manifests(ns TEXT, rule TEXT, key BLOB, PRIMARY KEY(ns, rule, key));
 CREATE TABLE IF NOT EXISTS gc_candidates(ns TEXT, rule TEXT, key BLOB, PRIMARY KEY(ns, rule, key));
 CREATE TABLE IF NOT EXISTS cas(hash BLOB PRIMARY KEY, refs INT);
+CREATE TABLE IF NOT EXISTS imap(ns TEXT, map TEXT, key BLOB, value BLOB, dkey BLOB, PRIMARY KEY(ns, map, key, dkey));
+CREATE INDEX IF NOT EXISTS imap_memo ON imap(ns, map, dkey);
+CREATE TABLE IF NOT EXISTS dirty_indexes(ns TEXT, rule TEXT, key BLOB, PRIMARY KEY(ns, rule, key));
+CREATE TABLE IF NOT EXISTS index_revs(ns TEXT, rule TEXT, rev INT, PRIMARY KEY(ns, rule));
+"""
+# columns added since the first schema (ALTERed into older databases)
+COLUMNS = {"memo": [("ks", "BLOB")], "deps": [("sb", "BLOB"), ("cpl", "INT")]}
+LATER_INDEXES = """
+CREATE INDEX IF NOT EXISTS deps_id ON deps(ns, kind, lo) WHERE kind IN ('item', 'identity');
+CREATE INDEX IF NOT EXISTS deps_scan ON deps(ns, map, cp) WHERE kind = 'scan';
+CREATE INDEX IF NOT EXISTS deps_cpl ON deps(ns, map, cpl) WHERE kind = 'range' AND sb IS NOT NULL;
 """
 
 CLEAN, CHECK, DIRTY = 0, 1, 2
-INLINE_MAX = 1024  # larger values are stored as content-addressed cache files
+INLINE_MAX = 1024  # (plain book) larger values are stored as content-addressed cache files
 CP_MAX = 48  # range-dep bucket prefix length
+ROUNDS_MAX = 64  # times one index memo may be rebuilt in one build before it's called a cycle
 
 ViewFn = Callable[["Ctx", object], object]
 
@@ -93,19 +136,169 @@ def _common_prefix(a: bytes, b: bytes) -> bytes:
     return a[:i]
 
 
+def _after(key: bytes) -> bytes:
+    """The smallest key greater than every key starting with `key`'s elements."""
+    return key + b"\xff"
+
+
+# --- books -----------------------------------------------------------------------------------
+
+
+class Book:
+    """A plain book: memos, dependencies and built maps as they are, in the
+    public store's database (content-addressed values in its cache)."""
+
+    sealed = False
+
+    def __init__(self, db, tx, cache=None):
+        self.db, self._tx, self.cache = db, tx, cache
+
+    @contextmanager
+    def tx(self):
+        with self._tx():
+            yield
+
+    def ref(self, x) -> bytes:
+        """How an entity, item or identity id is kept in a dependency."""
+        return x
+
+    def mk(self, kb: bytes) -> bytes:
+        """How a memo key (encoded) is kept."""
+        return kb
+
+    def ks(self, kb: bytes) -> bytes | None:
+        """The memo key itself, kept beside `mk` when that doesn't say it."""
+        return None
+
+    def vh(self, vb: bytes) -> bytes:
+        """A value's change hash (early cutoff)."""
+        return _h(vb)
+
+    def seal(self, b: bytes) -> bytes:
+        return b
+
+    def unseal(self, b: bytes) -> bytes:
+        return b
+
+    def elem(self, e):
+        return e
+
+    def key(self, t) -> bytes:
+        """A built map's key, from a tuple (or one element)."""
+        t = t if isinstance(t, tuple) else (t,)
+        return ckey(*(self.elem(e) for e in t))
+
+    def cp(self, prefix: bytes) -> bytes:
+        """A range dependency's bucket, as kept (sealed: keyed)."""
+        return prefix
+
+
+class SealedBook(Book):
+    """A sealed book (C.X.3): in the private tier, under `vault` (None: the
+    plaintext development mode; ids are still keyed hashes) and keyed hashes
+    under `key`."""
+
+    sealed = True
+    AAD = b"coulomb/derive"
+
+    def __init__(self, db, tx, key: bytes, vault=None):
+        super().__init__(db, tx)
+        self._k, self.vault = key, vault
+
+    def h(self, b: bytes) -> bytes:
+        return hmac.new(self._k, b, hashlib.sha256).digest()[:16]
+
+    def ref(self, x) -> bytes:
+        return self.h(encode(x))
+
+    def mk(self, kb: bytes) -> bytes:
+        return self.h(kb)
+
+    def ks(self, kb: bytes) -> bytes:
+        return self.seal(kb)
+
+    def vh(self, vb: bytes) -> bytes:
+        return hmac.new(self._k, b"value:" + vb, hashlib.sha256).digest()
+
+    def seal(self, b: bytes) -> bytes:
+        return self.vault.seal(b, self.AAD) if self.vault is not None else b
+
+    def unseal(self, b: bytes) -> bytes:
+        return self.vault.unseal(b, self.AAD) if self.vault is not None else b
+
+    def elem(self, e):
+        if isinstance(e, int) and not isinstance(e, bool):
+            return e
+        return self.h(encode(e))
+
+    def cp(self, prefix: bytes) -> bytes:
+        return self.h(b"cp:" + prefix)
+
+
+# --- domains of index rules ---------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Items:
+    """Each private item of an app (`coulomb.items`; app None: every item)."""
+
+    app: str | None = None
+
+
+@dataclass(frozen=True)
+class Entities:
+    """Each public entity with a key in [prefix...] of a core map."""
+
+    map: str
+    prefix: bytes = b""
+
+
+@dataclass(frozen=True)
+class Groups:
+    """Each group of another index's entries: `of(value)` is the group key
+    (a tuple, which must be its entries' key prefix: it's checked)."""
+
+    map: str
+    of: Callable[[object], tuple | None]
+
+
+@dataclass
+class IndexRule:
+    fn: Callable
+    rev: int
+    domain: Items | Entities | Groups
+    background: bool  # built a batch at a time (`build(budget=)`), e.g. a search index
+
+
+# --- the context --------------------------------------------------------------------------------
+
+
 class Ctx:
-    """The only way a rule may read state (the store raises PurityError on
+    """The only way a rule may read state (the stores raise PurityError on
     direct reads while a rule runs)."""
 
     def __init__(self, engine: Engine):
         self._engine = engine
         self._store = engine.store
+        self._book = engine.book
         self.deps: list[tuple] = []
 
+    def _dep(self, kind, map_=None, lo=None, hi=None, owner=None, cp=None, mark=None, dhash=None, sb=None, cpl=None):
+        self.deps.append((kind, map_, lo, hi, owner, cp, mark, dhash, sb, cpl))
+
     def entity(self, eid: bytes) -> Entity | None:
-        self.deps.append(("entity", None, eid, None, None, None, None, None))
+        self._dep("entity", lo=self._book.ref(eid))
         with self._store.unguarded():
             return self._store.entity(eid)
+
+    def _range_dep(self, map_, lo, hi, owner, marks):
+        b = self._book
+        cp = _common_prefix(lo, hi) if lo is not None and hi is not None else b""
+        if b.sealed:  # (bounds sealed; found by the keyed hash of their common prefix)
+            self._dep("range", map_, None, None, None, b.cp(cp), marks, None,
+                      b.seal(encode([lo, hi, owner])), len(cp))
+        else:
+            self._dep("range", map_, lo, hi, owner, cp, marks)
 
     def range(self, map_: str, lo: bytes | None = None, hi: bytes | None = None, *, owner: bytes | None = None,
               limit: int | None = None, reverse: bool = False, marks: int | None = None) -> list[tuple[bytes, object]]:
@@ -120,41 +313,108 @@ class Ctx:
                 dlo = rows[-1][0]
             else:
                 dhi = rows[-1][0] + b"\x00"
-        cp = _common_prefix(dlo, dhi) if dlo is not None and dhi is not None else b""
-        self.deps.append(("range", map_, dlo, dhi, owner, cp, marks, None))
+        self._range_dep(map_, dlo, dhi, owner, marks)
         return rows
 
     def count(self, map_: str, lo: bytes | None = None, hi: bytes | None = None, *,
               owner: bytes | None = None) -> int:
-        """Number of keys in a range (same dependency as reading it)."""
-        cp = _common_prefix(lo, hi) if lo is not None and hi is not None else b""
-        self.deps.append(("range", map_, lo, hi, owner, cp, None, None))
+        """Number of keys in a range of a core map (same dependency as reading it)."""
+        self._range_dep(map_, lo, hi, owner, None)
         with self._store.unguarded():
             return self._store.count(map_, lo, hi, owner=owner)
 
     def config(self, name: str, default=None, lazy: bool = False):
-        self.deps.append(("config-lazy" if lazy else "config", name, None, None, None, None, None, None))
+        self._dep("config-lazy" if lazy else "config", name)
+        src = self._engine.items if self._engine.items is not None else self._store
+        with src.unguarded():
+            return src.config(name, default)
+
+    def identity(self, iid: bytes):
+        """The identity's authority, as the engine's `identities` reads it (None: unknown)."""
+        self._dep("identity", lo=self._book.ref(iid))
+        if self._engine.identities is None:
+            return None
         with self._store.unguarded():
-            return self._store.config(name, default)
+            return self._engine.identities(iid)
+
+    def item(self, iid: bytes) -> dict | None:
+        """A private item (None: not held, or not yet)."""
+        items = self._engine.items
+        if items is None:
+            raise RuntimeError("this engine has no private items")
+        self._dep("item", lo=self._book.ref(iid))
+        with items.unguarded():
+            return items.get(iid)
+
+    def scan(self, map_: str, prefix=(), *, after=None, before=None, limit: int | None = None,
+             reverse: bool = False) -> list[tuple[bytes, object]]:
+        """[(place, value)] of a built map: the entries under `prefix` (a
+        tuple), from `after` (inclusive) to `before` (exclusive) -- each a
+        tuple continuing the prefix, or a place (bytes) as returned -- in key
+        order (`reverse`: from the end). A place is the entry's key as kept:
+        a cursor, and in a sealed book nothing more."""
+        lo, hi = self._engine._bounds(prefix, after, before)
+        rows = self._engine._imap_range(map_, lo, hi, limit, reverse)
+        dlo, dhi = lo, hi
+        if limit is not None and len(rows) >= limit:
+            if reverse:
+                dlo = rows[-1][0]
+            else:
+                dhi = rows[-1][0] + b"\x00"
+        self._dep("scan", map_, dlo, dhi, None, _common_prefix(dlo, dhi))
+        return rows
+
+    def count_in(self, map_: str, prefix=(), *, after=None, before=None) -> int:
+        """How many entries `scan` would return (same dependency)."""
+        lo, hi = self._engine._bounds(prefix, after, before)
+        self._dep("scan", map_, lo, hi, None, _common_prefix(lo, hi))
+        return self._engine._imap_count(map_, lo, hi)
+
+    def lookup(self, map_: str, key):
+        """One entry of a built map by its whole key (a tuple), or None."""
+        k = self._book.key(key)
+        self._dep("scan", map_, k, k + b"\x00", None, _common_prefix(k, k + b"\x00"))
+        return self._engine._imap_get(map_, k)
 
     def get(self, rule: str, key=None):
         value, h = self._engine._get(rule, key)
-        self.deps.append(("derived", rule, encode(key), None, None, None, None, h))
+        self._dep("derived", rule, self._book.mk(encode(key)), dhash=h)
         return value
 
 
+# --- the engine ---------------------------------------------------------------------------------
+
+
 class Engine:
-    def __init__(self, store: Store, rules: dict[str, ViewFn] | None = None, ns: str = "default"):
-        self.store, self.ns = store, ns
-        store.db.executescript(SCHEMA)
+    """`store`: the public store (its entities, maps and change log). `book`:
+    where this engine keeps its work (default: plainly, in the store).
+    `items`: a private items store (with a sealed book). `identities`: iid ->
+    authority, for `ctx.identity`."""
+
+    def __init__(self, store: Store, rules: dict[str, ViewFn] | None = None, ns: str = "default", *,
+                 book: Book | None = None, items=None, identities=None):
+        self.store, self.ns, self.items, self.identities = store, ns, items, identities
+        self.book = book if book is not None else Book(store.db, store.tx, store.cache)
+        db = self.book.db
+        db.executescript(SCHEMA)
+        for table, cols in COLUMNS.items():
+            have = {r[1] for r in db.execute(f"PRAGMA table_info({table})")}  # (fixed names)
+            for col, typ in cols:
+                if col not in have:
+                    db.execute(f"ALTER TABLE {table} ADD COLUMN {col} {typ}")
+        db.executescript(LATER_INDEXES)
         self.rules: dict[str, tuple[ViewFn, int]] = {
             k: (v if isinstance(v, tuple) else (v, 0)) for k, v in (rules or {}).items()}
+        self.indexes: dict[str, IndexRule] = {}
+        self._shared: set[tuple[str, bytes]] = set()  # entry keys two domain keys held during a build
         self._fresh: dict[tuple, tuple] = {}
         self._stack: list[tuple] = []
         self.recomputed: list[tuple] = []  # (rule, key) recomputed since the last refresh (tests/metrics)
         self.visited = 0  # memos looked at since the last refresh (tests/metrics)
         if store.consumer_rev(ns) is None:
             store.set_consumer_rev(ns, store.change_rev())
+        if items is not None and items.consumer_rev(ns) is None:
+            items.set_consumer_rev(ns, items.change_rev())
 
     def rule(self, rule_id: str, revision: int = 0):
         def deco(fn):
@@ -163,51 +423,109 @@ class Engine:
 
         return deco
 
+    def index(self, map_: str, domain: Items | Entities | Groups, revision: int = 0, background: bool = False):
+        """Register an index rule building map `map_` (its id too): `fn(ctx,
+        dkey) -> [(key tuple, value)]` for each key of `domain`. Every key it
+        emits must be unique in the map (include the domain key in it)."""
+        def deco(fn):
+            if isinstance(domain, Items) and self.items is None:
+                raise ValueError("an items domain needs an engine over private items")
+            self.rules[map_] = (fn, revision)
+            self.indexes[map_] = IndexRule(fn, revision, domain, background)
+            return fn
+
+        return deco
+
     def _x(self, sql, *args):
-        return self.store.db.execute(sql, args)
+        return self.book.db.execute(sql, args)
 
     # --- invalidation (push) ---------------------------------------------------------
 
     def refresh(self):
         """Consume this engine's unread change-log entries and mark what they
-        affect. Cost: O(changes × matching deps + transitively marked memos)."""
-        st, ns = self.store, self.ns
+        affect. Cost: O(changes × matching deps + transitively marked memos).
+        Marks are kept before the cursors move: a crash marks twice, never misses."""
         self._fresh.clear()
         self.recomputed = []
         self.visited = 0
-        last = st.consumer_rev(ns) or 0
-        changes = st.changes_since(last)
-        if not changes:
+        self._new_index_revs()
+        st, ns = self.store, self.ns
+        changes = st.changes_since(st.consumer_rev(ns) or 0)
+        ichanges = self.items.changes_since(self.items.consumer_rev(ns) or 0) if self.items is not None else []
+        if not changes and not ichanges:
             return
-        with st.tx():
-            hits: set[tuple] = set()
+        with self.book.tx():
             for _rev, kind, map_, key in changes:
-                if kind == "entity":
-                    hits.update(self._x("SELECT rule, key FROM deps WHERE ns=? AND kind='entity' AND lo=?",
-                                        ns, key).fetchall())
-                elif kind == "key":
-                    try:
-                        owner = owner_of(entity_of_key(key))
-                    except ValueError:
-                        owner = None
-                    prefixes = [key[:i] for i in range(min(len(key), CP_MAX) + 1)]
-                    marks = ",".join("?" * len(prefixes))
-                    hits.update(self._x(
-                        f"SELECT rule, key FROM deps WHERE ns=? AND kind='range' AND map=? AND cp IN ({marks}) "
-                        "AND (lo IS NULL OR lo<=?) AND (hi IS NULL OR hi>?) AND (owner IS NULL OR owner=?) "
-                        "AND (mark IS NULL OR mark<=?)",
-                        ns, map_, *prefixes, key, key, owner, mark_level(key)).fetchall())
-                elif kind == "config":
-                    hits.update(self._x("SELECT rule, key FROM deps WHERE ns=? AND kind='config' AND map=?",
-                                        ns, map_).fetchall())
-            for rule, kb in hits:
-                self._mark(rule, kb, DIRTY)
-            st.set_consumer_rev(ns, changes[-1][0])
-            st.prune_changes()
+                self._store_change(kind, map_, key)
+            for _rev, kind, name, key in ichanges:
+                self._items_change(kind, name, key)
+        if changes:
+            with st.tx():
+                st.set_consumer_rev(ns, changes[-1][0])
+                st.prune_changes()
+        if ichanges:
+            with self.items.tx():
+                self.items.set_consumer_rev(ns, ichanges[-1][0])
+                self.items.prune_changes()
+
+    def _hits(self, sql: str, *args):
+        for rule, kb in self._x(sql, *args).fetchall():
+            self._mark(rule, kb, DIRTY)
+
+    def _store_change(self, kind: str, map_: str | None, key: bytes):
+        ns, b = self.ns, self.book
+        if kind == "entity":
+            self._hits("SELECT rule, key FROM deps WHERE ns=? AND kind='entity' AND lo=?", ns, b.ref(key))
+        elif kind == "identity":
+            self._hits("SELECT rule, key FROM deps WHERE ns=? AND kind='identity' AND lo=?", ns, b.ref(key))
+        elif kind == "key":
+            try:
+                owner = owner_of(entity_of_key(key))
+            except ValueError:
+                owner = None
+            if b.sealed:
+                lens = [n for (n,) in self._x("SELECT DISTINCT cpl FROM deps WHERE ns=? AND kind='range' AND map=? "
+                                              "AND sb IS NOT NULL", ns, map_) if n <= len(key)]
+                cps = [b.cp(key[:n]) for n in lens]
+                for i in range(0, len(cps), 400):
+                    chunk = cps[i:i + 400]
+                    for rule, kb, sb, mark in self._x(
+                            f"SELECT rule, key, sb, mark FROM deps WHERE ns=? AND kind='range' AND map=? "
+                            f"AND cp IN ({','.join('?' * len(chunk))})", ns, map_, *chunk).fetchall():
+                        lo, hi, dep_owner = decode(b.unseal(sb))
+                        if (lo is None or lo <= key) and (hi is None or hi > key) and \
+                                (dep_owner is None or dep_owner == owner) and (mark is None or mark <= mark_level(key)):
+                            self._mark(rule, kb, DIRTY)
+            else:
+                prefixes = [key[:i] for i in range(min(len(key), CP_MAX) + 1)]
+                marks = ",".join("?" * len(prefixes))
+                self._hits(
+                    f"SELECT rule, key FROM deps WHERE ns=? AND kind='range' AND map=? AND cp IN ({marks}) "
+                    "AND (lo IS NULL OR lo<=?) AND (hi IS NULL OR hi>?) AND (owner IS NULL OR owner=?) "
+                    "AND (mark IS NULL OR mark<=?)",
+                    ns, map_, *prefixes, key, key, owner, mark_level(key))
+            for name, ix in self.indexes.items():  # (domains: each entity with a key in a core map's range)
+                d = ix.domain
+                if isinstance(d, Entities) and d.map == map_ and key.startswith(d.prefix):
+                    self._want(name, entity_of_key(key))
+        elif kind == "config" and self.items is None:
+            self._hits("SELECT rule, key FROM deps WHERE ns=? AND kind='config' AND map=?", ns, map_)
+
+    def _items_change(self, kind: str, name: str | None, key: bytes | None):
+        ns = self.ns
+        if kind == "item":  # (key: the item's keyed hash -- the book's own `ref`)
+            self._hits("SELECT rule, key FROM deps WHERE ns=? AND kind='item' AND lo=?", ns, key)
+            app = name
+            for rname, ix in self.indexes.items():
+                d = ix.domain
+                if isinstance(d, Items) and (d.app is None or d.app == app):
+                    self._want_hashed(rname, key)
+        elif kind == "config":
+            self._hits("SELECT rule, key FROM deps WHERE ns=? AND kind='config' AND map=?", ns, name)
 
     def _mark(self, rule: str, kb: bytes, state: int):
         """Set a memo DIRTY/CHECK; newly marked memos propagate CHECK to their
-        dependents and flag the outputs/manifests built from them."""
+        dependents and flag the outputs, manifests and index memos built from them."""
         ns = self.ns
         self._fresh.clear()  # values read earlier in this cycle may now be stale
         todo = [(rule, kb, state)]
@@ -217,6 +535,8 @@ class Engine:
             if row is None or row[0] >= state:
                 continue
             self._x("UPDATE memo SET state=? WHERE ns=? AND rule=? AND key=?", state, ns, rule, kb)
+            if rule in self.indexes:
+                self._x("INSERT OR IGNORE INTO dirty_indexes VALUES(?,?,?)", ns, rule, kb)
             if row[0] != CLEAN:
                 continue  # already marked: dependents were marked then
             self._x("INSERT OR IGNORE INTO dirty_outputs SELECT ns, path FROM outputs WHERE ns=? AND rule=? AND key=?",
@@ -230,7 +550,7 @@ class Engine:
     def touch_config(self, name: str):
         """Recompute everything that read `name`, lazily-read included (e.g. to
         roll a new template out to all pages after all)."""
-        with self.store.tx():
+        with self.book.tx():
             for r, k in self._x("SELECT rule, key FROM deps WHERE ns=? AND kind IN ('config','config-lazy') "
                                 "AND map=?", self.ns, name).fetchall():
                 self._mark(r, k, DIRTY)
@@ -238,7 +558,7 @@ class Engine:
     def upgrade(self, rule: str):
         """Force memos computed by older revisions of `rule` to recompute."""
         rev = self.rules[rule][1]
-        with self.store.tx():
+        with self.book.tx():
             for (kb,) in self._x("SELECT key FROM memo WHERE ns=? AND rule=? AND rev<?", self.ns, rule, rev).fetchall():
                 self._mark(rule, kb, DIRTY)
 
@@ -248,67 +568,97 @@ class Engine:
         return self._get(rule, key)[0]
 
     def _get(self, rule: str, key):
+        if rule in self.indexes:
+            raise KeyError(f"{rule} is an index: read it with scan")
         kb = encode(key)
-        mk = (rule, kb)
-        if mk in self._fresh:
-            return self._fresh[mk]
-        if mk in self._stack:
+        mk = self.book.mk(kb)
+        mkey = (rule, mk)
+        if mkey in self._fresh:
+            return self._fresh[mkey]
+        if mkey in self._stack:
             raise CycleError(f"cycle through {rule}")
         if rule not in self.rules:
             raise KeyError(f"unknown view rule {rule}")
         self.visited += 1
-        row = self._x("SELECT value, hash, state FROM memo WHERE ns=? AND rule=? AND key=?", self.ns, rule, kb).fetchone()
-        if row is not None and (row[2] == CLEAN or (row[2] == CHECK and self._inputs_same(rule, kb))):
+        row = self._x("SELECT value, hash, state FROM memo WHERE ns=? AND rule=? AND key=?", self.ns, rule, mk).fetchone()
+        if row is not None and (row[2] == CLEAN or (row[2] == CHECK and self._inputs_same(rule, mk))):
             if row[2] != CLEAN:
-                self._x("UPDATE memo SET state=0 WHERE ns=? AND rule=? AND key=?", self.ns, rule, kb)
+                self._x("UPDATE memo SET state=0 WHERE ns=? AND rule=? AND key=?", self.ns, rule, mk)
             out = (self._load(row[0], row[1]), row[1])
-            self._fresh[mk] = out
+            self._fresh[mkey] = out
             return out
-        out = self._compute(rule, key, kb, row)
-        self._fresh[mk] = out
+        out = self._compute(rule, key, kb, mk, row)
+        self._fresh[mkey] = out
         return out
 
-    def _inputs_same(self, rule, kb) -> bool:
+    def _inputs_same(self, rule, mk) -> bool:
         for map_, lo, dhash in self._x("SELECT map, lo, dhash FROM deps WHERE ns=? AND rule=? AND key=? "
-                                       "AND kind='derived'", self.ns, rule, kb).fetchall():
-            if map_ not in self.rules or self._get(map_, decode(lo))[1] != dhash:
+                                       "AND kind='derived'", self.ns, rule, mk).fetchall():
+            if map_ not in self.rules or map_ in self.indexes:
+                return False
+            key = self._key_of(map_, lo)
+            if key is _MISSING or self._get(map_, key)[1] != dhash:
                 return False
         return True
 
-    def _compute(self, rule, key, kb, old_row):
-        st, ns = self.store, self.ns
-        fn, rev = self.rules[rule]
-        self._stack.append((rule, kb))
+    def _key_of(self, rule: str, mk: bytes):
+        """The key of memo (rule, mk): the encoded key itself (plain), or the sealed one beside it."""
+        if not self.book.sealed:
+            return decode(mk)
+        row = self._x("SELECT ks FROM memo WHERE ns=? AND rule=? AND key=?", self.ns, rule, mk).fetchone()
+        if row is None or row[0] is None:
+            return _MISSING
+        return decode(self.book.unseal(row[0]))
+
+    def _run(self, rule, key):
+        """Call a rule under purity guards; returns (value, ctx)."""
+        fn = self.rules[rule][0]
         ctx = Ctx(self)
-        st._guard += 1
+        guards = [self.store] + ([self.items] if self.items is not None else [])
+        for g in guards:
+            g._guard += 1
         try:
             value = fn(ctx, key)
         finally:
-            st._guard -= 1
+            for g in guards:
+                g._guard -= 1
+        return value, ctx
+
+    def _compute(self, rule, key, kb, mk, old_row):
+        ns, rev = self.ns, self.rules[rule][1]
+        self._stack.append((rule, mk))
+        try:
+            value, ctx = self._run(rule, key)
+        finally:
             self._stack.pop()
         vb = encode(value)
-        h = _h(vb)
-        with st.tx():
+        h = self.book.vh(vb)
+        with self.book.tx():
             old_targets = {(m, lo) for m, lo in self._x(
-                "SELECT map, lo FROM deps WHERE ns=? AND rule=? AND key=? AND kind='derived'", ns, rule, kb)}
-            if old_row is not None and old_row[0] is None and old_row[1] != h:
+                "SELECT map, lo FROM deps WHERE ns=? AND rule=? AND key=? AND kind='derived'", ns, rule, mk)}
+            if old_row is not None and old_row[0] is None and old_row[1] != h and not self.book.sealed:
                 self._cas_deref(old_row[1])
-            stored = vb
-            if len(vb) > INLINE_MAX:
+            stored = self.book.seal(vb)
+            if not self.book.sealed and len(vb) > INLINE_MAX:
                 if old_row is None or old_row[0] is not None or old_row[1] != h:
                     self._cas_ref(h, vb)
                 stored = None
-            self._x("INSERT OR REPLACE INTO memo VALUES(?,?,?,?,?,0,?)", ns, rule, kb, stored, h, rev)
-            self._x("DELETE FROM deps WHERE ns=? AND rule=? AND key=?", ns, rule, kb)
-            deps = list(dict.fromkeys(ctx.deps))
-            st.db.executemany("INSERT INTO deps VALUES(?,?,?,?,?,?,?,?,?,?,?)", [(ns, rule, kb, *d) for d in deps])
-            new_targets = {(d[1], d[2]) for d in deps if d[0] == "derived"}
+            self._x("INSERT OR REPLACE INTO memo(ns, rule, key, value, hash, state, rev, ks) VALUES(?,?,?,?,?,0,?,?)",
+                    ns, rule, mk, stored, h, rev, self.book.ks(kb))
+            self._write_deps(rule, mk, ctx.deps)
+            new_targets = {(d[1], d[2]) for d in ctx.deps if d[0] == "derived"}
             for m, lo in old_targets - new_targets:
                 self._x("INSERT OR IGNORE INTO gc_candidates VALUES(?,?,?)", ns, m, lo)
             if not self._stack:
-                self._x("INSERT OR IGNORE INTO gc_candidates VALUES(?,?,?)", ns, rule, kb)
+                self._x("INSERT OR IGNORE INTO gc_candidates VALUES(?,?,?)", ns, rule, mk)
         self.recomputed.append((rule, key))
         return value, h
+
+    def _write_deps(self, rule, mk, deps):
+        self._x("DELETE FROM deps WHERE ns=? AND rule=? AND key=?", self.ns, rule, mk)
+        self.book.db.executemany(
+            "INSERT INTO deps(ns, rule, key, kind, map, lo, hi, owner, cp, mark, dhash, sb, cpl) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)", [(self.ns, rule, mk, *d) for d in dict.fromkeys(deps)])
 
     # --- value storage -----------------------------------------------------------------
 
@@ -320,22 +670,279 @@ class Engine:
     def _cas_ref(self, h: bytes, vb: bytes):
         cur = self._x("UPDATE cas SET refs=refs+1 WHERE hash=?", h)
         if cur.rowcount == 0:
-            self.store.cache.put(self._cas_path(h), vb)
+            self.book.cache.put(self._cas_path(h), vb)
             self._x("INSERT INTO cas VALUES(?,1)", h)
 
     def _cas_deref(self, h: bytes):
         self._x("UPDATE cas SET refs=refs-1 WHERE hash=?", h)
         if self._x("SELECT 1 FROM cas WHERE hash=? AND refs<=0", h).fetchone():
             self._x("DELETE FROM cas WHERE hash=?", h)
-            self.store.cache.delete(self._cas_path(h))
+            self.book.cache.delete(self._cas_path(h))
 
-    def _load(self, inline: bytes | None, h: bytes):
-        if inline is not None:
-            return decode(inline)
-        data = self.store.cache.get(self._cas_path(h))
+    def _load(self, stored: bytes | None, h: bytes):
+        if stored is not None:
+            return decode(self.book.unseal(stored))
+        data = self.book.cache.get(self._cas_path(h))
         if data is None or _h(data) != h:
             raise KeyError("memo value missing from cache")
         return decode(data)
+
+    # --- built maps (index rules) -------------------------------------------------------------
+
+    def _bounds(self, prefix, after, before) -> tuple[bytes, bytes]:
+        b = self.book
+        p = b.key(tuple(prefix)) if prefix else b""
+        lo, hi = prefix_range(p) if p else (b"", b"\xff")
+
+        def bound(x):
+            return x if isinstance(x, bytes) else p + b.key(tuple(x) if isinstance(x, (tuple, list)) else (x,))
+
+        if after is not None:
+            lo = max(lo, bound(after))
+        if before is not None:
+            hi = min(hi, bound(before))
+        return lo, hi
+
+    def _imap_range(self, map_, lo, hi, limit, reverse) -> list[tuple[bytes, object]]:
+        sql = "SELECT key, value FROM imap WHERE ns=? AND map=? AND key>=? AND key<? ORDER BY key" + \
+            (" DESC" if reverse else "") + (" LIMIT ?" if limit is not None else "")
+        args = [self.ns, map_, lo, hi] + ([limit] if limit is not None else [])
+        return [(k, decode(self.book.unseal(v))) for k, v in self._x(sql, *args).fetchall()]
+
+    def _imap_count(self, map_, lo, hi) -> int:
+        return self._x("SELECT COUNT(*) FROM imap WHERE ns=? AND map=? AND key>=? AND key<?",
+                       self.ns, map_, lo, hi).fetchone()[0]
+
+    def _imap_get(self, map_, k):
+        r = self._x("SELECT value FROM imap WHERE ns=? AND map=? AND key=?", self.ns, map_, k).fetchone()
+        return decode(self.book.unseal(r[0])) if r else None
+
+    def scan(self, map_: str, prefix=(), *, after=None, before=None, limit: int | None = None,
+             reverse: bool = False) -> list[tuple[bytes, object]]:
+        """A query (C.X.1): read a built map as it is now (`build` first)."""
+        lo, hi = self._bounds(prefix, after, before)
+        return self._imap_range(map_, lo, hi, limit, reverse)
+
+    def count(self, map_: str, prefix=(), *, after=None, before=None) -> int:
+        lo, hi = self._bounds(prefix, after, before)
+        return self._imap_count(map_, lo, hi)
+
+    def lookup(self, map_: str, key):
+        return self._imap_get(map_, self.book.key(key))
+
+    def rows(self, map_: str) -> int:
+        """Entries in a built map (what its size goes by)."""
+        return self._x("SELECT COUNT(*) FROM imap WHERE ns=? AND map=?", self.ns, map_).fetchone()[0]
+
+    def _want(self, rule: str, dkey):
+        """Domain key `dkey` of index rule `rule` changed: (re)build it."""
+        kb = encode(dkey)
+        mk = self.book.mk(kb)
+        if self._x("SELECT 1 FROM memo WHERE ns=? AND rule=? AND key=?", self.ns, rule, mk).fetchone() is None:
+            self._x("INSERT INTO memo(ns, rule, key, value, hash, state, rev, ks) VALUES(?,?,?,NULL,NULL,?,?,?)",
+                    self.ns, rule, mk, DIRTY, self.rules[rule][1], self.book.ks(kb))
+            self._x("INSERT OR IGNORE INTO dirty_indexes VALUES(?,?,?)", self.ns, rule, mk)
+        else:
+            self._mark(rule, mk, DIRTY)
+
+    def _want_hashed(self, rule: str, mk: bytes):
+        """An item changed (known by its keyed hash, the memo key of its
+        index memos): rebuild its memo, or create one from the item."""
+        if self._x("SELECT 1 FROM memo WHERE ns=? AND rule=? AND key=?", self.ns, rule, mk).fetchone() is not None:
+            self._mark(rule, mk, DIRTY)
+            return
+        with self.items.unguarded():
+            x = self.items.get_hashed(mk)
+        if x is not None:
+            self._want(rule, x["id"])
+
+    def _domain_has(self, rule: str, dkey) -> bool:
+        d = self.indexes[rule].domain
+        if isinstance(d, Items):
+            with self.items.unguarded():
+                x = self.items.get(dkey)
+            return x is not None and (d.app is None or x.get("app") == d.app)
+        if isinstance(d, Entities):
+            lo, hi = prefix_range(d.prefix) if d.prefix else (b"", b"\xff")
+            return self.store.q1("SELECT 1 FROM emissions WHERE entity=? AND map=? AND key>=? AND key<? LIMIT 1",
+                                 dkey, d.map, lo, hi) is not None
+        lo, hi = prefix_range(self.book.key(tuple(dkey)))
+        return self._imap_count(d.map, lo, hi) > 0
+
+    def _entry_changed(self, map_: str, key: bytes, old, new):
+        """A built map's entry changed (old/new: decoded values, None if absent)."""
+        ns = self.ns
+        prefixes = [key[:i] for i in range(min(len(key), CP_MAX) + 1)]
+        marks = ",".join("?" * len(prefixes))
+        self._hits(f"SELECT rule, key FROM deps WHERE ns=? AND kind='scan' AND map=? AND cp IN ({marks}) "
+                   "AND lo<=? AND hi>?", ns, map_, *prefixes, key, key)
+        for name, ix in self.indexes.items():
+            d = ix.domain
+            if isinstance(d, Groups) and d.map == map_:
+                for v in (old, new):
+                    if v is None:
+                        continue
+                    g = d.of(v)
+                    if g is not None:
+                        if not key.startswith(self.book.key(tuple(g))):
+                            raise ValueError(f"{name}: a group key must be its entries' key prefix")
+                        self._want(name, tuple(g))
+
+    def _new_index_revs(self):
+        """An index rule new to this book, or at a new revision: every key of its domain is built."""
+        ns = self.ns
+        for name, ix in self.indexes.items():
+            r = self._x("SELECT rev FROM index_revs WHERE ns=? AND rule=?", ns, name).fetchone()
+            if r is not None and r[0] == ix.rev:
+                continue
+            with self.book.tx():
+                for key in self._domain_keys(ix.domain):
+                    self._want(name, key)
+                self._x("INSERT OR REPLACE INTO index_revs VALUES(?,?,?)", ns, name, ix.rev)
+
+    def _domain_keys(self, d) -> Iterable:
+        if isinstance(d, Items):
+            with self.items.unguarded():
+                yield from self.items.ids(d.app)
+        elif isinstance(d, Entities):
+            lo, hi = prefix_range(d.prefix) if d.prefix else (b"", b"\xff")
+            seen = set()
+            for (eid,) in self.store.q("SELECT entity FROM emissions WHERE map=? AND key>=? AND key<?", d.map, lo, hi):
+                if eid not in seen:
+                    seen.add(eid)
+                    yield eid
+        else:
+            seen = set()
+            for _, v in self._imap_range(d.map, b"", b"\xff", None, False):
+                g = d.of(v)
+                if g is not None and tuple(g) not in seen:
+                    seen.add(tuple(g))
+                    yield tuple(g)
+
+    def build(self, budget: int | None = None) -> int:
+        """Bring every index up to date (`refresh` first); background rules
+        (`index(background=True)`) at most `budget` domain keys this time
+        (None: all). Returns how many index memos were rebuilt."""
+        self.refresh()
+        ns, done, rounds = self.ns, 0, {}
+        self._shared = set()
+        background = {n for n, ix in self.indexes.items() if ix.background}
+        order = {n: i for i, n in enumerate(self.indexes)}
+        spent = 0
+        while True:
+            rows = self._x("SELECT rule, key FROM dirty_indexes WHERE ns=?", ns).fetchall()
+            rows = [r for r in rows if r[0] in self.indexes and (
+                r[0] not in background or budget is None or spent < budget)]
+            if not rows:
+                break
+            rows.sort(key=lambda r: order[r[0]])  # (registration order: what's read first is built first)
+            rule, mk = rows[0]
+            n = rounds[(rule, mk)] = rounds.get((rule, mk), 0) + 1
+            if n > ROUNDS_MAX:
+                raise CycleError(f"index {rule} keeps changing what it reads")
+            with self.book.tx():
+                self._x("DELETE FROM dirty_indexes WHERE ns=? AND rule=? AND key=?", ns, rule, mk)
+                if self._build_one(rule, mk):
+                    done += 1
+                    if rule in background:
+                        spent += 1
+        for rule, k in self._shared:
+            if self._x("SELECT COUNT(*) FROM imap WHERE ns=? AND map=? AND key=?", ns, rule, k).fetchone()[0] > 1:
+                raise ValueError(f"{rule}: two domain keys emit the same key")
+        return done
+
+    def pending(self, rule: str | None = None) -> int:
+        """Index memos waiting to be built (of `rule`)."""
+        if rule is None:
+            return self._x("SELECT COUNT(*) FROM dirty_indexes WHERE ns=?", self.ns).fetchone()[0]
+        return self._x("SELECT COUNT(*) FROM dirty_indexes WHERE ns=? AND rule=?", self.ns, rule).fetchone()[0]
+
+    def _build_one(self, rule: str, mk: bytes) -> bool:
+        ns = self.ns
+        row = self._x("SELECT state FROM memo WHERE ns=? AND rule=? AND key=?", ns, rule, mk).fetchone()
+        if row is None or row[0] == CLEAN:
+            return False
+        if row[0] == CHECK and self._inputs_same(rule, mk):
+            self._x("UPDATE memo SET state=0 WHERE ns=? AND rule=? AND key=?", ns, rule, mk)
+            return False
+        key = self._key_of(rule, mk)
+        if key is _MISSING:
+            self._drop_index_memo(rule, mk)
+            return True
+        if isinstance(key, list):
+            key = tuple(key)
+        if not self._domain_has(rule, key):
+            self._drop_index_memo(rule, mk)
+            return True
+        entries, ctx = self._run(rule, key)
+        b = self.book
+        new: dict[bytes, tuple[bytes, object]] = {}
+        for k, v in entries or ():
+            kk = b.key(k)
+            if kk in new:
+                raise ValueError(f"{rule} emitted one key twice")
+            new[kk] = (encode(v), v)
+        old = {k: v for k, v in self._x("SELECT key, value FROM imap WHERE ns=? AND map=? AND dkey=?",
+                                         ns, rule, mk).fetchall()}
+        for k in old.keys() - new.keys():
+            ov = decode(b.unseal(old[k]))
+            self._x("DELETE FROM imap WHERE ns=? AND map=? AND key=? AND dkey=?", ns, rule, k, mk)
+            self._entry_changed(rule, k, ov, None)
+        for k, (vb, v) in new.items():
+            if k in old and b.unseal(old[k]) == vb:
+                continue
+            if k not in old and self._x("SELECT 1 FROM imap WHERE ns=? AND map=? AND key=? AND dkey!=?",
+                                        ns, rule, k, mk).fetchone():
+                self._shared.add((rule, k))  # (an error only if it's still so when the build ends)
+            self._x("INSERT OR REPLACE INTO imap VALUES(?,?,?,?,?)", ns, rule, k, b.seal(vb), mk)
+            self._entry_changed(rule, k, decode(b.unseal(old[k])) if k in old else None, v)
+        h = b.vh(encode(sorted(new)))
+        self._x("UPDATE memo SET value=NULL, hash=?, state=0, rev=? WHERE ns=? AND rule=? AND key=?",
+                h, self.rules[rule][1], ns, rule, mk)
+        self._write_deps(rule, mk, ctx.deps)
+        self.recomputed.append((rule, key))
+        return True
+
+    def _drop_index_memo(self, rule: str, mk: bytes):
+        ns, b = self.ns, self.book
+        for k, v in self._x("SELECT key, value FROM imap WHERE ns=? AND map=? AND dkey=?", ns, rule, mk).fetchall():
+            self._x("DELETE FROM imap WHERE ns=? AND map=? AND key=? AND dkey=?", ns, rule, k, mk)
+            self._entry_changed(rule, k, decode(b.unseal(v)), None)
+        self._x("DELETE FROM deps WHERE ns=? AND rule=? AND key=?", ns, rule, mk)
+        self._x("DELETE FROM memo WHERE ns=? AND rule=? AND key=?", ns, rule, mk)
+
+    def drop_entries(self, rule: str, keys: Iterable):
+        """(Storage policy, C.X.1) Drop the entries of these domain keys
+        without rebuilding them; they stay built-as-empty until something
+        they read changes, or `touch`."""
+        ns, b = self.ns, self.book
+        with b.tx():
+            for key in keys:
+                mk = b.mk(encode(key))
+                for k, v in self._x("SELECT key, value FROM imap WHERE ns=? AND map=? AND dkey=?", ns, rule, mk).fetchall():
+                    self._x("DELETE FROM imap WHERE ns=? AND map=? AND key=? AND dkey=?", ns, rule, k, mk)
+                    self._entry_changed(rule, k, decode(b.unseal(v)), None)
+                self._x("UPDATE memo SET hash=NULL, state=0 WHERE ns=? AND rule=? AND key=?", ns, rule, mk)
+
+    def touch(self, rule: str, keys: Iterable):
+        """Rebuild these domain keys of an index rule at the next `build`."""
+        with self.book.tx():
+            for key in keys:
+                self._want(rule, key)
+
+    def clear_index(self, rule: str):
+        """Every entry of an index rule gone, and its memos (built again from its whole domain on demand: `rebuild`)."""
+        ns = self.ns
+        with self.book.tx():
+            for (mk,) in self._x("SELECT key FROM memo WHERE ns=? AND rule=?", ns, rule).fetchall():
+                self._drop_index_memo(rule, mk)
+            self._x("DELETE FROM dirty_indexes WHERE ns=? AND rule=?", ns, rule)
+
+    def rebuild(self, rule: str):
+        """Every key of an index rule's domain is built again at the next `build`."""
+        with self.book.tx():
+            for key in self._domain_keys(self.indexes[rule].domain):
+                self._want(rule, key)
 
     # --- outputs ---------------------------------------------------------------------------
 
@@ -345,35 +952,44 @@ class Engine:
             return dict(value.get("files") or {}), [list(s) for s in value.get("subs") or []]
         return dict(value), []  # plain {path: [rule, key]}
 
+    def _no_outputs(self):
+        if self.book.sealed:
+            raise RuntimeError("a sealed engine builds values and indexes, not files")
+
     def sync_outputs(self, root_rule: str, key=None) -> dict[str, bytes | None]:
         """Bring the output set of manifest `root_rule` up to date and return
         what changed: {path: bytes} for new/changed files, {path: None} for
         files that are gone. Only flagged manifests and files are evaluated."""
-        st, ns = self.store, self.ns
+        self._no_outputs()
+        ns = self.ns
         self.refresh()
         changes: dict[str, bytes | None] = {}
         kb = encode(key)
-        with st.tx():
+        with self.book.tx():
             if self._x("SELECT 1 FROM manifests WHERE ns=? AND rule=? AND key=?", ns, root_rule, kb).fetchone() is None:
                 self._x("INSERT INTO manifests VALUES(?,?,?,NULL,?,?,1)", ns, root_rule, kb, encode({}), encode([]))
                 self._x("INSERT OR IGNORE INTO dirty_manifests VALUES(?,?,?)", ns, root_rule, kb)
-            while True:
-                row = self._x("SELECT rule, key FROM dirty_manifests WHERE ns=? LIMIT 1", ns).fetchone()
-                if row is None:
-                    break
-                self._x("DELETE FROM dirty_manifests WHERE ns=? AND rule=? AND key=?", ns, *row)
-                self._apply_manifest(row[0], row[1], changes)
-            for (path,) in self._x("SELECT path FROM dirty_outputs WHERE ns=?", ns).fetchall():
-                self._x("DELETE FROM dirty_outputs WHERE ns=? AND path=?", ns, path)
-                out = self._x("SELECT rule, key, hash FROM outputs WHERE ns=? AND path=?", ns, path).fetchone()
-                if out is None:
-                    continue
-                value, h = self._get(out[0], decode(out[1]))
-                if h != out[2]:
-                    changes[path] = value.encode("utf-8") if isinstance(value, str) else value
-                    self._x("UPDATE outputs SET hash=? WHERE ns=? AND path=?", h, ns, path)
+            self._drain(changes)
         self.gc()
         return changes
+
+    def _drain(self, changes: dict):
+        ns = self.ns
+        while True:
+            row = self._x("SELECT rule, key FROM dirty_manifests WHERE ns=? LIMIT 1", ns).fetchone()
+            if row is None:
+                break
+            self._x("DELETE FROM dirty_manifests WHERE ns=? AND rule=? AND key=?", ns, *row)
+            self._apply_manifest(row[0], row[1], changes)
+        for (path,) in self._x("SELECT path FROM dirty_outputs WHERE ns=?", ns).fetchall():
+            self._x("DELETE FROM dirty_outputs WHERE ns=? AND path=?", ns, path)
+            out = self._x("SELECT rule, key, hash FROM outputs WHERE ns=? AND path=?", ns, path).fetchone()
+            if out is None:
+                continue
+            value, h = self._get(out[0], decode(out[1]))
+            if h != out[2]:
+                changes[path] = value.encode("utf-8") if isinstance(value, str) else value
+                self._x("UPDATE outputs SET hash=? WHERE ns=? AND path=?", h, ns, path)
 
     def sync_routed(self, manifests=(), files=(), deletes=()) -> dict[str, bytes | None]:
         """For a device that never evaluated the root manifest (a shallow
@@ -382,10 +998,11 @@ class Engine:
         that the change log marked. `manifests`: [(rule, key)], evaluated and
         all their files written; `files`: [(path, rule, key)]; `deletes`:
         paths the routes decided are gone. Returns {path: bytes | None}."""
-        st, ns = self.store, self.ns
+        self._no_outputs()
+        ns = self.ns
         self.refresh()
         changes: dict[str, bytes | None] = {}
-        with st.tx():
+        with self.book.tx():
             for r, k in manifests:
                 kb = encode(k)
                 if self._x("SELECT 1 FROM manifests WHERE ns=? AND rule=? AND key=?", ns, r, kb).fetchone() is None:
@@ -401,21 +1018,7 @@ class Engine:
                 self._drop_output(path, None)
                 self._x("DELETE FROM dirty_outputs WHERE ns=? AND path=?", ns, path)
                 changes[path] = None
-            while True:
-                row = self._x("SELECT rule, key FROM dirty_manifests WHERE ns=? LIMIT 1", ns).fetchone()
-                if row is None:
-                    break
-                self._x("DELETE FROM dirty_manifests WHERE ns=? AND rule=? AND key=?", ns, *row)
-                self._apply_manifest(row[0], row[1], changes)
-            for (path,) in self._x("SELECT path FROM dirty_outputs WHERE ns=?", ns).fetchall():
-                self._x("DELETE FROM dirty_outputs WHERE ns=? AND path=?", ns, path)
-                out = self._x("SELECT rule, key, hash FROM outputs WHERE ns=? AND path=?", ns, path).fetchone()
-                if out is None:
-                    continue
-                value, h = self._get(out[0], decode(out[1]))
-                if h != out[2]:
-                    changes[path] = value.encode("utf-8") if isinstance(value, str) else value
-                    self._x("UPDATE outputs SET hash=? WHERE ns=? AND path=?", h, ns, path)
+            self._drain(changes)
         self.gc()
         return changes
 
@@ -481,6 +1084,7 @@ class Engine:
     def outputs(self, root_rule: str, key=None) -> dict[str, bytes]:
         """Every output file of a manifest, evaluated (O(outputs); for tests and
         render-everything callers -- incremental callers use sync_outputs)."""
+        self._no_outputs()
         self.refresh()
         files: dict[str, bytes] = {}
         todo = [(root_rule, key)]
@@ -496,16 +1100,18 @@ class Engine:
     # --- garbage collection ------------------------------------------------------------
 
     def gc(self) -> int:
-        """Delete memos nothing needs (no dependents, not an output or manifest),
-        cascading to their inputs. Cost: O(candidates)."""
+        """Delete memos nothing needs (no dependents, not an output, manifest
+        or index), cascading to their inputs. Cost: O(candidates)."""
         ns, n = self.ns, 0
-        with self.store.tx():
+        with self.book.tx():
             while True:
                 rows = self._x("SELECT rule, key FROM gc_candidates WHERE ns=? LIMIT 256", ns).fetchall()
                 if not rows:
                     break
                 for rule, kb in rows:
                     self._x("DELETE FROM gc_candidates WHERE ns=? AND rule=? AND key=?", ns, rule, kb)
+                    if rule in self.indexes:
+                        continue
                     if self._x("SELECT 1 FROM deps WHERE ns=? AND kind='derived' AND map=? AND lo=? LIMIT 1",
                                ns, rule, kb).fetchone():
                         continue
@@ -516,7 +1122,7 @@ class Engine:
                     row = self._x("SELECT value, hash FROM memo WHERE ns=? AND rule=? AND key=?", ns, rule, kb).fetchone()
                     if row is None:
                         continue
-                    if row[0] is None:
+                    if row[0] is None and not self.book.sealed:
                         self._cas_deref(row[1])
                     for m, lo in self._x("SELECT map, lo FROM deps WHERE ns=? AND rule=? AND key=? AND kind='derived'",
                                          ns, rule, kb).fetchall():
@@ -528,15 +1134,19 @@ class Engine:
         return n
 
     def prune(self) -> int:
-        """Drop memos of rules no longer registered (after renaming a rule ID).
-        O(memos of those rules)."""
+        """Drop memos (and built entries) of rules no longer registered (after
+        renaming a rule ID). O(memos of those rules)."""
         ns, n = self.ns, 0
-        with self.store.tx():
+        with self.book.tx():
             for (rule,) in self._x("SELECT DISTINCT rule FROM memo WHERE ns=?", ns).fetchall():
                 if rule not in self.rules:
                     for (kb,) in self._x("SELECT key FROM memo WHERE ns=? AND rule=?", ns, rule).fetchall():
                         self._x("INSERT OR IGNORE INTO gc_candidates VALUES(?,?,?)", ns, rule, kb)
                         n += 1
+            for (map_,) in self._x("SELECT DISTINCT map FROM imap WHERE ns=?", ns).fetchall():
+                if map_ not in self.indexes:
+                    self._x("DELETE FROM imap WHERE ns=? AND map=?", ns, map_)
+                    self._x("DELETE FROM index_revs WHERE ns=? AND rule=?", ns, map_)
             # unregistered rules can't be outputs any more
             self._x("DELETE FROM outputs WHERE ns=? AND rule NOT IN (%s)" % ",".join("?" * len(self.rules)),
                     ns, *self.rules)
@@ -546,22 +1156,40 @@ class Engine:
     # --- checking purity -----------------------------------------------------------------
 
     def verify(self, limit: int | None = None) -> list[tuple]:
-        """Recompute clean memos from scratch and report those whose value
-        differs: a rule reading something it didn't declare (time, randomness,
-        globals) or a missed invalidation. For tests and debugging."""
+        """Recompute clean memos from scratch and report those whose value (an
+        index's: entries) differs: a rule reading something it didn't declare
+        (time, randomness, globals) or a missed invalidation. For tests and debugging."""
         bad = []
         rows = self._x("SELECT rule, key, hash FROM memo WHERE ns=? AND state=0" + (" LIMIT ?" if limit else ""),
                        self.ns, *([limit] if limit else [])).fetchall()
-        for rule, kb, h in rows:
+        for rule, mk, h in rows:
             if rule not in self.rules:
                 continue
-            ctx = Ctx(self)
-            self.store._guard += 1
-            try:
-                value = self.rules[rule][0](ctx, decode(kb))
-            finally:
-                self.store._guard -= 1
-            if _h(encode(value)) != h:
-                bad.append((rule, decode(kb)))
+            key = self._key_of(rule, mk)
+            if key is _MISSING:
+                continue
+            if rule in self.indexes:
+                if isinstance(key, list):
+                    key = tuple(key)
+                if h is None or not self._domain_has(rule, key):
+                    continue
+                entries, _ = self._run(rule, key)
+                got = self.book.vh(encode(sorted(self.book.key(k) for k, _ in entries or ())))
+                stored = {k: decode(self.book.unseal(v)) for k, v in self._x(
+                    "SELECT key, value FROM imap WHERE ns=? AND map=? AND dkey=?", self.ns, rule, mk).fetchall()}
+                fresh = {self.book.key(k): v for k, v in entries or ()}
+                if got != h or sorted((k, encode(v)) for k, v in stored.items()) != \
+                        sorted((k, encode(v)) for k, v in fresh.items()):
+                    bad.append((rule, key))
+                continue
+            value, _ = self._run(rule, key)
+            if self.book.vh(encode(value)) != h:
+                bad.append((rule, key))
         return bad
 
+
+class _Missing:
+    pass
+
+
+_MISSING = _Missing()

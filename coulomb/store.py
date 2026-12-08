@@ -278,6 +278,7 @@ class Store:
         self.db.execute("INSERT OR REPLACE INTO identities VALUES(?,?,?,?,?)",
                         (auth.id, auth.gen, auth.rev, auth.digest,
                          encode({"revoked": sorted(auth.revoked), "chain": auth.chain})))
+        self.log("identity", None, auth.id)
         self._seen.pop(auth.id, None)
         self._verified.pop(auth.id, None)
         if keep_file:
