@@ -328,7 +328,8 @@ def test_app_flow(tmp_path, monkeypatch):
     # no plaintext token on disk, and the UI knows the store isn't a keystore
     disk = b"".join(p.read_bytes() for p in (tmp_path / "dev").rglob("*") if p.is_file())
     assert b"t0ken" not in disk
-    assert run(app.call("security")) == {"store": "file", "secure": False}
+    sec = run(app.call("security"))
+    assert sec["store"] == "file" and not sec["secure"]
 
 
 def make_app(tmp_path, monkeypatch):

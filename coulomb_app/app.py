@@ -2932,9 +2932,26 @@ class CoulombApp(toga.App):
                      align_items="center", margin_bottom=10),
                  self.share_you),
             *([self._passphrase_card()] if sec.get("store") == "passphrase" else []),
+            *([self._message_lock_card(sec)] if sec.get("private") not in (None, "shared") else []),
             self.identities_card(),
             card(h2("Remove from this device"), self.remove_box),
         )
+
+    @staticmethod
+    def _lock_label(m: int) -> str:
+        if m == 1440:
+            return "1 day"
+        return f"{m // 60} hour{'s' if m >= 120 else ''}" if m >= 60 else f"{m} minute{'s' if m > 1 else ''}"
+
+    def _message_lock_card(self, sec: dict):
+        labels = {self._lock_label(m): m for m in sec["lock_choices"]}
+        pick = toga.Selection(items=list(labels), value=self._lock_label(int(sec["lock_minutes"])))
+
+        async def changed(widget):
+            await self.run("Saving", "set_private_lock", labels[widget.value])
+
+        pick.on_change = changed
+        return card(h2("Messages"), field("Lock after the app is away for", pick))
 
     def _passphrase_card(self):
         self.old_pass = toga.PasswordInput()

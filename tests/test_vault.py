@@ -69,7 +69,7 @@ def test_client_keeps_no_plaintext_secrets(tmp_path):
     assert "token" not in json.loads((c.profile(a).base / "profile.json").read_text())["destinations"][0]
     disk = files_text(tmp_path / "lap")
     assert b"ghp_SECRET_TOKEN" not in disk and c.profile(a).repo.keys["writer"] not in disk
-    assert c.security() == {"store": "file", "secure": False}
+    assert c.security()["store"] == "file" and not c.security()["secure"]
     home = c.destinations(a)[0]
     c.update_destination(a, home["id"], {"token": "ghp_NEW"})
     assert c.profile(a).target(home).token == "ghp_NEW"
@@ -246,10 +246,15 @@ def test_messages_lock_apart_from_the_rest(tmp_path):
     p = c.profile(a)
     assert (p.repo.private_dir / "keys.sealed").exists() and (p.repo.private_dir / ".no-backup").exists()
 
+    assert c.security()["lock_minutes"] == 30
     c.app_hidden()
-    c.sync(a)  # (a background sync, away less than a minute: still open)
+    c.sync(a)  # (a background sync, away less than the setting: still open)
     assert c.private_state() == "open"
-    c.private_lock_after = 0
+    with pytest.raises(ValueError):
+        c.set_private_lock(7)
+    c.set_private_lock(1)
+    assert Client(base, DirFetcher({}), gh, master=secrets.FileMaster(base)).private_lock_after == 60  # (kept)
+    c._hidden_at -= 61
     private.present = False
     c.sync(a)  # (away longer)
     assert c.private_state() == "locked" and not p.repo.private_unlocked and "box" not in p.repo.keys

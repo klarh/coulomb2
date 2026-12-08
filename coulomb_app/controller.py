@@ -49,7 +49,7 @@ from .secrets import (
 WEB = sys.platform == "emscripten"
 
 CLIENT_METHODS = {"overview", "security", "unlock", "private_state", "unlock_private", "lock_private", "app_hidden",
-                  "app_shown",
+                  "app_shown", "set_private_lock",
                   "change_passphrase", "create", "create_from_invite", "join", "join_with_code", "recover", "remove_identity",
                   "use", "flush"}
 PROFILE_METHODS = {"whoami", "check_grant", "grant", "install_admin", "add_device_code", "cancel_device_code",
@@ -82,7 +82,8 @@ class Locked(RuntimeError):
     """The master key isn't available yet (a browser: give the passphrase)."""
 
 
-PRIVATE_LOCK_AFTER = 60  # seconds in the background before the private tier closes (C.K.4)
+PRIVATE_LOCK_MINUTES = 30  # default time in the background before the private tier closes (C.K.4)
+PRIVATE_LOCK_CHOICES = (1, 5, 30, 60, 240, 1440)  # (minutes; set_private_lock takes any of these)
 
 
 def new_pid() -> str:
@@ -104,7 +105,6 @@ class Client:
         self.private_master = platform_private_master(self.base) if master == "platform" else private_master
         self._private_vault: Vault | None = None
         self._hidden_at: float | None = None  # (when the app went to the background)
-        self.private_lock_after = PRIVATE_LOCK_AFTER
         self._profiles: dict[str, Profile] = {}
         self.folders = self.base / "folders"  # shadow copies of browser folders (webfolder)
         self._adopt_single_identity_layout()
@@ -332,6 +332,18 @@ class Client:
         self._lock_if_away()
         self._hidden_at = None
 
+    @property
+    def private_lock_after(self) -> float:
+        """Seconds in the background before the private tier closes (this device's setting)."""
+        return 60 * self._client_settings.get("private_lock_minutes", PRIVATE_LOCK_MINUTES)
+
+    def set_private_lock(self, minutes: int):
+        if minutes not in PRIVATE_LOCK_CHOICES:
+            raise ValueError(f"one of {PRIVATE_LOCK_CHOICES} minutes")
+        self.base.mkdir(parents=True, exist_ok=True)
+        write_atomic(self.base / "client.json",
+                     json.dumps({**self._client_settings, "private_lock_minutes": minutes}).encode(), mode=0o644)
+
     def _lock_if_away(self):
         if self._hidden_at is not None and time.monotonic() - self._hidden_at > self.private_lock_after:
             self.lock_private()
@@ -426,7 +438,9 @@ class Client:
 
     def security(self) -> dict:
         m = self.master
-        return {"store": m.kind if m else "locked", "secure": bool(m and m.secure)}
+        return {"store": m.kind if m else "locked", "secure": bool(m and m.secure),
+                "private": self.private_state(), "lock_minutes": int(self.private_lock_after // 60),
+                "lock_choices": list(PRIVATE_LOCK_CHOICES)}
 
     # --- the layout before identities were scoped -------------------------------------------
 

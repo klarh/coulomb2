@@ -2087,7 +2087,8 @@ Every device's secrets are sealed in three tiers, each under its own master key
   tests, servers). The everyday tier never needs the others to be open.
 - **Platform masters** (deployment, `coulomb_app.secrets.platform_private_master`; the app's
   `Client` keeps the private tier open while the app is in front and closes it once the app has
-  been in the background over a minute; opening Messages opens it again, silently on Android
+  been in the background longer than this device's setting (30 minutes unless changed, from a
+  minute to a day); opening Messages opens it again, silently on Android
   within a few minutes of a screen unlock, with Face ID or the passcode on iOS; the Android and
   iOS providers are untested on devices):
 
