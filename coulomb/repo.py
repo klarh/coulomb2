@@ -1060,7 +1060,8 @@ class Repo:
         """(Admin.) Trust the device `wid` with the box, or stop (C.K.2). A
         device trusted now gets the box keyring from one that holds it; one
         no longer trusted is treated as if revoked from the box. This device
-        dropping its own trust also drops its box keys and device keys."""
+        dropping its own trust also drops its box keys, device keys and
+        messaging state (history, sessions, circle keys)."""
         cur = self.authority
         g = cur.writers.get(wid)
         if g is None:
@@ -1085,10 +1086,20 @@ class Repo:
             self.keys.pop("box", None)
             self.keys.pop("box_pending", None)
             self._save_keys()
-            if self._box is not None:
-                self._box.forget_private()
+            self._drop_messaging()
             return
         self._change_box(lambda box: self._publish_authority(writers=writers, box=box))
+
+    def _drop_messaging(self):
+        """(No longer trusted with the box.) Messaging state, history and
+        circle keys leave memory and disk: they're the trusted devices' now."""
+        for part in (getattr(self, "_dm", None), getattr(self, "_circles", None), self._box):
+            if part is not None:
+                part.forget_private()
+        for name in PRIVATE_FILES:
+            for f in (self.private_dir / name, self.path / name):
+                for g in (f, f.with_name(f.name + "-wal"), f.with_name(f.name + "-shm")):
+                    g.unlink(missing_ok=True)
 
     def box_upkeep(self) -> bool:
         """The box work this device owes, run after each sync (C.K.3): a

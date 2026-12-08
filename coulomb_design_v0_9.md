@@ -2545,7 +2545,7 @@ The derived-views rule (site HTML never on the app origin) stays either way. The
 docstring already says it is a convenience for testing, and it should keep saying so until the
 second step lands.
 
-### C.L.7 Private content in the browser (designed; steps 1–3 implemented)
+### C.L.7 Private content in the browser (designed; steps 1–5 implemented)
 
 **Goal.** Under C.L.6's threat model, the hosted server keeps posting, publishing, following and
 syncing for an account, but it can't read the account's DMs, rooms, circles or message history,
@@ -2653,7 +2653,12 @@ feed also carries the account's follows and profile (the server's device makes t
 needs the follow). Tried in Chrome: a message from another account listed and opened from the
 device, a reply sent from its composer. Left: images in messages (still fetched from the server's
 /app/chat-media/), the chat part's settings (kept in memory only), waking recipients on this
-server after the page sends (they wait for their sync). (5) The switch-over. (6) Push without content; later previews from
+server after the page sends (they wait for their sync). (5) The switch-over (done, without moving history: no live server holds messages worth
+keeping). Granting the browser device is the switch-over: the server's device drops its box trust
+(`set_device_box`, which now also deletes the device's messaging state, history and circle keys),
+the box goes stale, the browser device proposes a new key and the server adopts it. A device not
+trusted with the box keeps no messaging or circle state at all (saving is skipped; making a circle
+says why). The server's chat pages are empty until the page's device draws them. (6) Push without content; later previews from
 a service worker.
 
 ---

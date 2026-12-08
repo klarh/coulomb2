@@ -206,8 +206,8 @@ class Messenger:
         from .vault import write_atomic
 
         f = self._files()
-        if f is None:
-            return
+        if f is None or not self.repo.box_trusted():
+            return  # (messaging state is the trusted devices' only: C.K.2)
         data = encode(self.st)
         if data == getattr(self, "_saved", None):
             return  # (as written last: nothing changed)

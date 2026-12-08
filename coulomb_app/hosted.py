@@ -848,6 +848,10 @@ class Web:
                 p.repo.revoke_device(dev.wid)  # (its state never reached us: that device is gone)
             request["inbox"] = [self.inbox_url(acct.name)]
             dev.set_wid(p.repo.grant_device(request, views=(), box=True))
+            if p.repo.box_trusted():
+                # the switch-over: messages are the browser device's from now on; this device drops
+                # the box and its messaging state, and the browser proposes a new box key (C.K.3)
+                p.repo.set_device_box(p.repo.keys["wid"], False)
             p.flush()
             return {"wid": dev.wid}
         if op == "change":

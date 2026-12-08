@@ -106,6 +106,14 @@ def test_a_device_not_trusted_with_the_box(world):
     assert not d.box_trusted() and d.box_keyring() == {}
     assert [i["text"] for _, i in d.own_box.items()] == ["own"]
     assert d.dm.ensure_devkeys() is None  # (no messaging keys: nobody's DMs reach it)
+    from coulomb.circle import CircleError
+
+    with pytest.raises(CircleError):
+        d.circles.create("friends")
+    d.dm.st["probe"] = 1
+    d.dm.save()
+    d.circles.save()
+    assert not [f for f in d.private_dir.glob("*") if f.name.startswith(("dm.", "circles."))]  # (kept nowhere)
     assert set(alice.dm.devkeys(alice.iid)) == {alice.keys["wid"]}
 
 
@@ -120,8 +128,13 @@ def test_an_admin_without_the_box_has_a_trusted_device_replace_it(world):
     browser.pull(world.fetcher)
     old_n = server.authority.box["n"]
 
+    server.dm.st["probe"] = 1
+    server.dm.save()
+    held = lambda: [f.name for f in server.private_dir.glob("dm.*")]
+    assert held()
     server.set_device_box(server.keys["wid"], False)  # the switch-over
     assert server.authority.box.get("stale") and "box" not in server.keys
+    assert not held() and "probe" not in server.dm.st
     world.publish(server, "alice")
 
     browser.refresh_identity(world.fetcher)

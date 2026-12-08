@@ -93,11 +93,11 @@ def test_lease_state_inbox_and_feed(web, tmp_path):
     token = got["token"]
 
     # the feed: the identity's sealed records, then only what's new
-    on(lambda: repo.box.put({"type": "note", "text": "in the box"}))
+    on(lambda: repo.own_box.put({"type": "note", "text": "in the own box"}))  # (the box: the browser's now)
     status, feed = call(b, server, "feed", token=token, since=0)
     sealed = [i for i in feed["items"] if decode(i["record"] or encode({})).get("type") == SEALED]
     assert status == 200 and feed["reset"] and sealed and b32(repo.iid) in feed["envelopes"]
-    on(lambda: repo.box.put({"type": "note", "text": "later"}))
+    on(lambda: repo.own_box.put({"type": "note", "text": "later"}))
     status, newer = call(b, server, "feed", token=token, since=feed["cursor"])
     assert not newer["reset"] and len([i for i in newer["items"]
                                        if decode(i["record"] or encode({})).get("type") == SEALED]) == 1
@@ -145,11 +145,16 @@ def test_a_message_reaches_the_browser_device(web, tmp_path):
     alice_id = a.run(lambda: a.p.whoami()["identity"])
 
     dev = page_device(web, alice, tmp_path / "page")
-    dev.start()
-    dev.sync()  # (its device keys, and what to read: sent)
-    a.run(lambda: a.p.sync())
+    dev.start()  # (granted: the switch-over, the server's device drops the box and messaging)
+    assert a.run(lambda: not a.p.repo.box_trusted() and a.p.repo.authority.box.get("stale"))
+    dev.sync()  # (its device keys, a new box key proposed, what to read: sent)
+    a.run(lambda: (a.p.sync(), a.p.flush()))  # (adopted; as the server's background does)
+    dev.sync()  # (its box key taken up: pair tags from it)
+    assert dev.repo.authority.box["n"] in dev.repo.box_keyring() and not dev.repo.authority.box.get("stale")
+    a.run(lambda: (a.p.sync(), a.p.flush()))
+    assert a.run(lambda: set(a.p.repo.dm.devkeys(a.p.repo.iid))) == {dev.repo.keys["wid"]}  # (DMs: the page's)
     z.run(lambda: (z.p.sync(), z.p.send_message(alice_id, "hello, page"), z.p.flush()))
-    a.run(lambda: a.p.sync())
+    a.run(lambda: (a.p.sync(), a.p.flush()))  # (as the server's background does)
     dev.sync()
     texts = [x["inner"].get("text") for x in dev.repo.dm.log.newest(20)]
     assert "hello, page" in texts
