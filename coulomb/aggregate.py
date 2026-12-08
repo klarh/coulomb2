@@ -30,7 +30,6 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import ClassVar
 
 from . import layout
 from .checkpoint import CheckpointError, SiblingCheckpoint, verify_checkpoint
@@ -47,7 +46,7 @@ from .ids import (
     unb32,
 )
 from .index import links_prefix, time_prefix
-from .services import Service, ServiceError, now_ms
+from .services import Service, ServiceError, now_ms, op
 from .store import Store
 from .sync import (
     Selection,
@@ -567,7 +566,6 @@ class Heads(Service):
     info."""
 
     kind = "heads"
-    ops: ClassVar[dict[str, str]] = {"changes": "changes", "head": "head", "ping": "ping", "watch": "watch", "info": "info"}
     NS = "heads"
 
     def __init__(self, key, agg: Aggregator, kv=None, clock=now_ms, net=None):
@@ -590,6 +588,7 @@ class Heads(Service):
     def wake(self):
         self._wake_all(self.NS, "w/")
 
+    @op
     def changes(self, req):
         """{cursor, heads, reset}: every member head that changed after
         `cursor` (0, or one older than the log: every head, with reset)."""
@@ -612,11 +611,13 @@ class Heads(Service):
                 heads.append(h["cp"])
         return {"cursor": top, "heads": heads, "reset": reset}
 
+    @op
     def head(self, req):
         iid = req["args"].get("iid")
         h = self.kv.getc(self.NS, "h/" + iid.hex()) if isinstance(iid, bytes) else None
         return {"head": h["cp"] if h else None, "indexed": iid in self.agg.indexed}
 
+    @op
     def ping(self, req):
         """A member published: check its head soon (rate-limited)."""
         iid = req["args"].get("iid")
@@ -631,9 +632,11 @@ class Heads(Service):
         self.agg.submit(go)
         return True
 
+    @op
     def watch(self, req):
         return self._watch(self.NS, "w/", req["args"].get("wake"))
 
+    @op
     def info(self, req):
         return self.agg.describe()
 
@@ -649,8 +652,6 @@ class Query(Service):
     The content comes from a cache or the author; looking it up verifies it."""
 
     kind = "query"
-    ops: ClassVar[dict[str, str]] = {"replies": "replies", "quotes": "quotes", "reactions": "reactions", "mentions": "mentions",
-           "tag": "tag", "timeline": "timeline", "author": "author", "search": "search", "info": "info"}
 
     def __init__(self, key, agg: Aggregator, kv=None, clock=now_ms, net=None):
         super().__init__(key, kv, clock, net)
@@ -697,6 +698,7 @@ class Query(Service):
             return {"items": out, "next": last if more else None}
         return self.agg.run(go)
 
+    @op
     def search(self, req):
         """Posts whose text has every term (newest first), if this service
         searches (--search): pointers, like every answer."""
@@ -725,6 +727,7 @@ class Query(Service):
         except SearchError as e:
             raise ServiceError(str(e)) from None
 
+    @op
     def author(self, req):
         """One member's posts (or another record type, e.g. their profile), newest first."""
         iid, t = req["args"].get("iid"), req["args"].get("type", "coulomb.microblog.post@1")
@@ -748,30 +751,37 @@ class Query(Service):
             return None
         return {"cp": encode(cp), "nodes": [store.fetch_node(d, source, remote=False) for d in sorted(seen)]}
 
+    @op
     def replies(self, req):
         return self._answer("links", links_prefix("reply", req["args"]["target"]), req)
 
+    @op
     def quotes(self, req):
         return self._answer("links", links_prefix("quote", req["args"]["target"]), req)
 
+    @op
     def reactions(self, req):
         return self._answer("links", links_prefix("react", req["args"]["target"]), req)
 
+    @op
     def mentions(self, req):
         return self._answer("links", links_prefix("mention", req["args"]["iid"]), req)
 
+    @op
     def tag(self, req):
         t = req["args"]["tag"]
         if not isinstance(t, str):
             raise ServiceError("bad tag")
         return self._answer("links", links_prefix("tag", t.lower()), req)
 
+    @op
     def timeline(self, req):
         t = req["args"].get("type", "coulomb.microblog.post@1")
         if not isinstance(t, str):
             raise ServiceError("bad type")
         return self._answer("time", time_prefix(t), req)
 
+    @op
     def info(self, req):
         return self.agg.describe()
 
@@ -786,13 +796,13 @@ class Cache(Service):
     longer has goes. Blobs (media) only with `cache_media`."""
 
     kind = "cache"
-    ops: ClassVar[dict[str, str]] = {"info": "info"}
     NS = "cache"
 
     def __init__(self, key, agg: Aggregator, kv=None, clock=now_ms, net=None):
         super().__init__(key, kv, clock, net)
         self.agg = agg
 
+    @op
     def info(self, req):
         return {**self.agg.describe(), "media": self.agg.cache_media}
 

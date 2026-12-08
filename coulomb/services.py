@@ -159,13 +159,23 @@ def call(net, service: dict, op: str, args: dict | None = None, signer: tuple | 
 # --- server side ------------------------------------------------------------------------
 
 
+def op(fn):
+    """Mark a service's method as an op its clients may call (by its name)."""
+    fn.service_op = True
+    return fn
+
+
 class Service:
     """A service: `handle(request bytes) -> answer bytes`. Its state is in a
     key-value store (`coulomb.kv`, C.L.2), in small keys, so several
     processes can share one store; the default keeps it in memory."""
 
     kind = ""
-    ops: ClassVar[dict[str, str]] = {}  # op -> method name
+    ops: ClassVar[dict[str, str]] = {}  # op -> method name: those marked @op, its own and inherited
+
+    def __init_subclass__(cls, **kw):
+        super().__init_subclass__(**kw)
+        cls.ops = {n: n for n in dir(cls) if getattr(getattr(cls, n, None), "service_op", False)}
     max_request = MAX_REQUEST
 
     def __init__(self, key: SigningKey, kv: KV | None = None, clock: Callable[[], int] = now_ms, net=None):
@@ -300,6 +310,7 @@ class IdentityService(Service):
         self._fresh(req)
         return iid, req["wid"]
 
+    @op
     def enroll(self, req):
         """A device enrolls its identity: the authority (fetched from the
         given locations) must list this service, by kind and key."""
@@ -334,10 +345,8 @@ class Inbox(IdentityService):
     RELAY_TTL_MS: a search asked of another device, its answer)."""
 
     kind = "inbox"
-    ops: ClassVar[dict[str, str]] = {"submit": "submit", "fetch": "fetch", "ack": "ack", "unsend": "unsend",
-                                     "add_token": "add_token", "revoke_token": "revoke_token", "enroll": "enroll",
-                                     "watch": "watch", "relay": "relay", "collect": "collect"}
 
+    @op
     def relay(self, req):
         """One of the identity's devices leaves a note for another (woken for it)."""
         iid, wid = self.device_of(req)
@@ -353,6 +362,7 @@ class Inbox(IdentityService):
         self._wake_all(ns, f"w/{to.hex()}/")
         return True
 
+    @op
     def collect(self, req):
         """The notes left for the calling device (each given once)."""
         iid, wid = self.device_of(req)
@@ -362,6 +372,7 @@ class Inbox(IdentityService):
                 out.append({"from": v["from"], "data": v["data"], "at": v["at"]})
         return sorted(out, key=lambda x: x["at"])
 
+    @op
     def watch(self, req):
         """A device registers its wake token: woken at each new item."""
         iid, wid = self.device_of(req)
@@ -371,6 +382,7 @@ class Inbox(IdentityService):
         """{id hex: item} waiting for `iid`'s devices (for operators and tests)."""
         return {k[2:]: v for k, v in self.kv.scanc(self.ns(iid), "i/")}
 
+    @op
     def submit(self, req):
         a = req["args"]
         to, data = a.get("to"), a.get("item")
@@ -398,11 +410,13 @@ class Inbox(IdentityService):
         self._wake_all(ns, "w/")
         return {"id": item_id, "unsend": secret}
 
+    @op
     def fetch(self, req):
         iid, wid = self.device_of(req)
         return [{"id": it["id"], "data": it["data"], "at": it["at"], "request": it["request"]}
                 for it in sorted(self.items(iid).values(), key=lambda x: x["at"]) if wid not in it["acked"]]
 
+    @op
     def ack(self, req):
         iid, wid = self.device_of(req)
         ns, active, now, gone = self.ns(iid), set(self.devices(iid)), self.clock(), 0
@@ -418,6 +432,7 @@ class Inbox(IdentityService):
                 self.kv.putc(ns, "i/" + i.hex(), it, max(1, INBOX_TTL_MS - (now - it["at"])))
         return {"deleted": gone}
 
+    @op
     def unsend(self, req):
         a = req["args"]
         self.tenant(a.get("to"))
@@ -429,6 +444,7 @@ class Inbox(IdentityService):
             return {"deleted": False}  # a device already has it
         return {"deleted": self.kv.delete(ns, key)}
 
+    @op
     def add_token(self, req):
         iid, _ = self.device_of(req)
         tok = req["args"]["token"]
@@ -437,6 +453,7 @@ class Inbox(IdentityService):
         self.kv.putc(self.ns(iid), "t/" + _h(tok).hex(), self.clock())
         return True
 
+    @op
     def revoke_token(self, req):
         iid, _ = self.device_of(req)
         self.kv.delete(self.ns(iid), "t/" + _h(req["args"]["token"]).hex())
@@ -449,11 +466,11 @@ class Prekeys(IdentityService):
     "claims" recent claim times."""
 
     kind = "prekeys"
-    ops: ClassVar[dict[str, str]] = {"upload": "upload", "claim": "claim", "count": "count", "enroll": "enroll"}
 
     def keys(self, iid: bytes, wid: bytes) -> list[tuple[str, dict]]:
         return self.kv.scanc(self.ns(iid), f"k/{wid.hex()}/")
 
+    @op
     def upload(self, req):
         iid, wid = self.device_of(req)
         dev, ns = self.devices(iid)[wid], self.ns(iid)
@@ -468,10 +485,12 @@ class Prekeys(IdentityService):
         self.kv.putc(ns, "n/" + wid.hex(), n)
         return have
 
+    @op
     def count(self, req):
         iid, wid = self.device_of(req)
         return self.kv.count(self.ns(iid), f"k/{wid.hex()}/")
 
+    @op
     def claim(self, req):
         a = req["args"]
         iid, wid = a.get("iid"), a.get("wid")
@@ -498,13 +517,13 @@ class Witness(Service):
     remembered), and signs what it saw."""
 
     kind = "witness"
-    ops: ClassVar[dict[str, str]] = {"observe": "observe"}
 
     def __init__(self, key: SigningKey, fetcher, kv: KV | None = None, clock: Callable[[], int] = now_ms):
         super().__init__(key, kv, clock)
         self.fetcher = fetcher
         self.store = Store(":memory:")
 
+    @op
     def observe(self, req):
         from .sync import SyncError, fetch_identity
 
@@ -542,7 +561,6 @@ class Push(Service):
     store (so several processes can share them)."""
 
     kind = "push"
-    ops: ClassVar[dict[str, str]] = {"register": "register", "wake": "wake", "wait": "wait"}
     NS = "push"
 
     def __init__(self, key: SigningKey, kv: KV | None = None, clock: Callable[[], int] = now_ms, net=None,
@@ -568,6 +586,7 @@ class Push(Service):
 
         self.dispatch[sender.kind] = send
 
+    @op
     def register(self, req):
         ch = req["args"].get("channel")
         ok = isinstance(ch, dict) and ch.get("kind") in self.dispatch and (
@@ -582,6 +601,7 @@ class Push(Service):
         nonce = os.urandom(12)
         return nonce + chacha.seal(self._k, nonce, encode(ch), b"coulomb-push-token")
 
+    @op
     def wake(self, req):
         tok = req["args"].get("token")
         if not isinstance(tok, bytes) or len(tok) < 13:
@@ -612,6 +632,7 @@ class Push(Service):
         except (FetchError, OSError):
             pass
 
+    @op
     def wait(self, req):
         a = req["args"]
         mid, timeout = a.get("id"), a.get("timeout", 0)
@@ -635,10 +656,6 @@ class Sequencer(Service):
     can't both win even across processes."""
 
     kind = "sequencer"
-    ops: ClassVar[dict[str, str]] = {"create": "create", "post": "post", "fetch": "fetch", "watch": "watch",
-                                     "relay": "relay", "relayed": "relayed",
-                                     "room_post": "room_post", "room_read": "room_read", "room_watch": "room_watch",
-                                     "room_list": "room_list"}
     NS = "sequencer"
 
     # Public rooms (design C.O): one agreed order of a room's messages, as
@@ -666,6 +683,7 @@ class Sequencer(Service):
                                      (item is not None and self.mod.withheld_object(item))):
             raise ServiceError("not available on this server")
 
+    @op
     def room_post(self, req):
         a = req["args"]
         room, rh = self._room(a)
@@ -702,6 +720,7 @@ class Sequencer(Service):
         self._wake_all(self.NS, f"RW/{rh}/")
         return {"seq": head + 1}
 
+    @op
     def room_read(self, req):
         """Entries after `after` (0: from the oldest kept): {"base", "head", "entries"}."""
         a = req["args"]
@@ -716,6 +735,7 @@ class Sequencer(Service):
                                                limit=ROOM_FETCH_MAX)]
         return {"base": r["base"], "head": r["head"], "entries": entries}
 
+    @op
     def room_list(self, req):
         """The rooms here whose owner pointed at the room itself, most recently
         active first: [{"room", "locs", "head", "at"}]. Unverified: what a
@@ -729,6 +749,7 @@ class Sequencer(Service):
         return [{"room": r["room"], "locs": r["locs"], "head": r["head"], "at": r["at"]}
                 for r in rooms[:min(n, ROOM_LIST_MAX)]]
 
+    @op
     def room_watch(self, req):
         """Be woken at each new entry of a room (anyone may: rooms are public)."""
         _, rh = self._room(req["args"])
@@ -741,6 +762,7 @@ class Sequencer(Service):
     # the current epoch); reading, any key the group had (like `fetch`).
     # The sequencer sees ciphertext, sizes and times, never who sent what.
 
+    @op
     def relay(self, req):
         self._group(req)
         a = req["args"]
@@ -755,6 +777,7 @@ class Sequencer(Service):
         self._wake_all(self.NS, f"w/{gx}/")
         return {"cursor": key}
 
+    @op
     def relayed(self, req):
         """Messages after `after` (a cursor from an earlier answer, or "")."""
         self._group(req, any_key=True)
@@ -765,6 +788,7 @@ class Sequencer(Service):
         return [{"cursor": k, "at": v["at"], "data": v["data"]}
                 for k, v in self.kv.scanc(self.NS, f"r/{gx}/", after=after or None, limit=SEQ_FETCH_MAX)]
 
+    @op
     def watch(self, req):
         """A member device registers its wake token (signed with any key the
         group had, like a fetch): woken at each new entry."""
@@ -789,6 +813,7 @@ class Sequencer(Service):
         self._fresh(req)
         return g
 
+    @op
     def create(self, req):
         key = req["args"].get("key")
         if not isinstance(key, bytes):
@@ -802,6 +827,7 @@ class Sequencer(Service):
             raise ServiceError("that group exists")
         return {"seq": 0, "chain": bytes(32)}
 
+    @op
     def post(self, req):
         g, a = self._group(req), req["args"]
         gx, head = a["group"].hex(), g["head"]
@@ -826,6 +852,7 @@ class Sequencer(Service):
         self._wake_all(self.NS, f"w/{gx}/")
         return {"seq": head + 1}
 
+    @op
     def fetch(self, req):
         g, after = self._group(req, any_key=True), req["args"].get("after")
         if not isinstance(after, int) or after < g["base"]:

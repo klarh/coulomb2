@@ -35,7 +35,7 @@ from . import layout
 from .crypto import SigningKey, verify_struct
 from .ids import b32, unb32
 from .kv import KV
-from .services import Service, ServiceError, call, now_ms
+from .services import Service, ServiceError, call, now_ms, op
 
 NAME = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}$")
 FILE_MAX = 72 * 1024 * 1024  # one file (a pack can be 64 MB)
@@ -142,7 +142,6 @@ class Host(Service):
     the namespace "site/<name>", by path."""
 
     kind = "host"
-    ops: ClassVar[dict[str, str]] = {"claim": "claim", "apply": "apply", "put_if": "put_if", "get": "get"}
     max_request = REQUEST_MAX
     NS = "host"
 
@@ -249,6 +248,7 @@ class Host(Service):
 
     # -- device side --
 
+    @op
     def claim(self, req):
         """{"device": the signing device's key, "code" (an invite), "name"
         (the one asked for; else the invite's)} -> {"location"}. An invite's
@@ -428,6 +428,7 @@ class Host(Service):
                                                else cur.get("claim")})
         self._authority(name, cur)  # (verify and keep what's now there)
 
+    @op
     def apply(self, req):
         """{"ops": [["put", path, bytes] | ["delete", path]]}, in order."""
         ops = req["args"].get("ops")
@@ -450,6 +451,7 @@ class Host(Service):
             self._changed(name)
         return len(ops)
 
+    @op
     def put_if(self, req):
         """{"path", "data", "expect" (bytes, or None: absent)} -> whether it wrote."""
         a = req["args"]
@@ -468,6 +470,7 @@ class Host(Service):
             self._changed(name)
         return ok
 
+    @op
     def get(self, req):
         """{"name", "path"} -> the file, or None (unsigned: sites are public)."""
         a = req["args"]
