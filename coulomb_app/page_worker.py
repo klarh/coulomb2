@@ -1,0 +1,84 @@
+"""Inside the page's SharedWorker (page_worker.js, design C.L.7): the
+account's browser device (`page_device.PageDevice`), shared by the site's
+open tabs. Pages send it the session's CSRF token and the browser key; it
+starts the device, keeps it in step with the server, and answers the
+message pages. Calls arrive as (method, JSON args) and leave as JSON
+{"ok": result} or {"error", "kind"}."""
+
+from __future__ import annotations
+
+import json
+
+DEVICE_DIR = "/home/pyodide/browser-device"  # (in memory: the state lives on the server, sealed)
+
+_s: dict = {"csrf": None, "key": None, "dev": None}
+
+
+def _call(op: str, req: dict) -> dict:
+    from coulomb.codec import decode, encode
+    from coulomb.webio import xhr_request
+
+    status, out = xhr_request("POST", f"/app/private/{op}",
+                              {"content-type": "application/cbor", "x-csrf": _s["csrf"] or ""}, encode(req), 60)
+    if status == 409:
+        return {"stale": True, "error": decode(out).get("error", "")}
+    if status != 200:
+        raise RuntimeError(f"{op}: {status} {out[:200]!r}")
+    return decode(out)
+
+
+def _device():
+    from coulomb.transport import HttpFetcher
+
+    from .page_device import PageDevice
+
+    if _s["dev"] is None:
+        if _s["key"] is None:
+            raise PermissionError("no browser key: sign in again")
+        import shutil
+
+        shutil.rmtree(DEVICE_DIR, ignore_errors=True)
+        dev = PageDevice(_call, _s["key"], DEVICE_DIR, HttpFetcher())
+        dev.start()
+        _s["dev"] = dev
+    return _s["dev"]
+
+
+def _sync() -> dict:
+    from .page_device import Stale
+
+    try:
+        return _device().sync()
+    except Stale:
+        _s["dev"] = None  # (another browser took over, or the state moved: start again next time)
+        raise
+
+
+METHODS = {
+    "hello": lambda csrf: _s.update(csrf=csrf) or {"key": _s["key"] is not None, "started": _s["dev"] is not None},
+    "key": lambda hexkey: _s.update(key=bytes.fromhex(hexkey), dev=None) or True,
+    "forget": lambda: _s.update(key=None, dev=None) or True,
+    "sync": _sync,
+    "conversations": lambda: _plain(_device().app.projections[-1].conversations()),
+    "stage_rewrap": lambda hexkey: _device().stage_rewrap(bytes.fromhex(hexkey)) or True,
+}
+
+
+def _plain(v):
+    if isinstance(v, bytes):
+        return v.hex()
+    if isinstance(v, dict):
+        return {str(k): _plain(x) for k, x in v.items()}
+    if isinstance(v, (list, tuple)):
+        return [_plain(x) for x in v]
+    return v
+
+
+def handle(method: str, args: str) -> str:
+    fn = METHODS.get(method)
+    if fn is None:
+        return json.dumps({"error": f"unknown method {method}", "kind": "ValueError"})
+    try:
+        return json.dumps({"ok": _plain(fn(*json.loads(args)))})
+    except Exception as e:  # noqa: BLE001 -- returned to the page
+        return json.dumps({"error": str(e), "kind": type(e).__name__})

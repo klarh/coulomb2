@@ -492,7 +492,8 @@ CONFIG = {
          "key": ("key", str), "open": ("open", bool), "tenants": ("tenant", list)},
     "host": {"open_signup": ("open_signup", bool), "quota_mb": ("quota_mb", int), "cdn": ("cdn", str)},
     "web": {"enabled": ("web", bool), "dir": ("web_dir", str), "remember_days": ("web_remember_days", int),
-            "apps": ("web_apps", list)},
+            "apps": ("web_apps", list), "browser_device": ("web_browser_device", bool),
+            "pyodide": ("web_pyodide", str)},
     "tls": {"cert": ("tls_cert", str), "key": ("tls_key", str)},
     "apns": {"key": ("apns_key", str), "key_id": ("apns_key_id", str), "team": ("apns_team", str),
              "topic": ("apns_topic", str)},
@@ -648,6 +649,11 @@ def parse_args(argv=None):
                    help="--web keeps browsers signed in for N days, across restarts (0: until a restart)")
     p.add_argument("--web-apps", default="social,chat", metavar="A,B",
                    help="--web's parts: social (posts, sites, Everyone), chat (messages)")
+    p.add_argument("--web-browser-device", action="store_true",
+                   help="--web's pages run each account's browser device (messages in the page, design C.L.7; "
+                        "loads Pyodide, see --web-pyodide)")
+    p.add_argument("--web-pyodide", metavar="URL", default=None,
+                   help="where --web-browser-device pages load Pyodide from (a URL ending in /; default: jsDelivr)")
     p.add_argument("--quota-mb", type=int, default=1024, help="bytes per site on the content host, in MB")
     p.add_argument("--tenant", action="append", default=[], metavar="ID=URL",
                    help="serve this identity (found at URL); repeatable")
@@ -954,7 +960,9 @@ def main(argv=None):  # pragma: no cover -- a server entry point
 
         apps = a.web_apps if isinstance(a.web_apps, list) else [x.strip() for x in a.web_apps.split(",") if x.strip()]
         try:
-            web = Web(roles, a.public_url, web_dir(a), a.web_remember_days, apps=apps)
+            extra = {"pyodide": a.web_pyodide} if a.web_pyodide else {}
+            web = Web(roles, a.public_url, web_dir(a), a.web_remember_days, apps=apps,
+                      browser_device=bool(a.web_browser_device), **extra)
         except ValueError as e:
             raise SystemExit(f"coulomb-serve: --web-apps: {e}") from None
         print(f"\nin a browser (no app needed): {a.public_url}app/", flush=True)

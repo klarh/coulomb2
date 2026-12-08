@@ -8,6 +8,7 @@
 //   data-kdf=signup   new params (data-kdf-params, a fresh salt): "kdf", "key"
 //   data-kdf=change   "old_key" with the current params (data-kdf-current),
 //                     "new_key" and "kdf" with new ones
+// The browser key goes to page.js (the browser device, C.L.7) where it's loaded.
 "use strict";
 (() => {
   if (!window.crypto || !crypto.subtle) return;
@@ -100,20 +101,28 @@
       const k = await webKeys(el.value, kdf);
       put(out, hex(k.server));
       hidden.push([el, el.name]);
+      return k;
     };
+    const page = window.coulombPage;  // (page.js: the browser device, where the server runs them)
     if (mode === "login") {
       const r = await fetch("/app/kdf", {method: "POST", body: new URLSearchParams({name: form.elements.name.value})});
       const kdf = await r.json();
-      if (kdf.kdf !== "password") await swap("password", "key", kdf);  // ("password": from before: sent once)
+      if (kdf.kdf !== "password") {  // ("password": from before: sent once)
+        const k = await swap("password", "key", kdf);
+        if (page) await page.keep(k.browser).catch(() => {});
+      }
     } else if (mode === "signup") {
       const kdf = fresh(JSON.parse(form.dataset.kdfParams));
-      await swap("password", "key", kdf);
+      const k = await swap("password", "key", kdf);
+      if (page) await page.keep(k.browser).catch(() => {});
       put("kdf", JSON.stringify(kdf));
     } else if (mode === "change") {
       const cur = JSON.parse(form.dataset.kdfCurrent);
       if (cur.kdf !== "password") await swap("old", "old_key", cur);
       const kdf = fresh(JSON.parse(form.dataset.kdfParams));
-      await swap("new", "new_key", kdf);
+      const k = await swap("new", "new_key", kdf);
+      // the browser device's state key, wrapped for the new password too (taken up at its first sign-in)
+      if (page) await page.call("stage_rewrap", hex(k.browser)).catch(() => {});
       put("kdf", JSON.stringify(kdf));
     }
     for (const [el] of hidden) el.removeAttribute("name");

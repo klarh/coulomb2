@@ -2637,9 +2637,14 @@ selections and the cursor feed (done). (4) The worker: the in-page mirror store,
 message pages rendered there. Done: the browser device's Python (`coulomb_app/page_device.py`:
 its keys and private tier kept on the server as 64 KiB blocks sealed under the browser key, only
 changed blocks sent; the mirror filled from the feed; its own chain pulled back from its inbox;
-messaging's upkeep; one change per round), tested in-process against the server. Left: the
-page's shell (booting Pyodide in a worker, holding the browser key between pages, rendering the
-message pages there). (5) The switch-over. (6) Push without content; later previews from
+messaging's upkeep; one change per round), tested in-process against the server. The page's
+shell (`--web-browser-device`, off by default): a SharedWorker (`page_worker.js`) shared by the
+site's tabs boots Pyodide (from `--web-pyodide`, default jsDelivr) and our Python (served as one
+zip) and runs the device, syncing while a page is open. The device's state is sealed under a random
+state key, itself wrapped by the browser key ("wrap"); a password change stages "wrap.next" for the
+new key. Between page loads the browser key stays in the worker, and in sessionStorage wrapped by
+a non-extractable WebCrypto key kept in IndexedDB. Left: rendering the message pages from the
+worker, and trying it in real browsers. (5) The switch-over. (6) Push without content; later previews from
 a service worker.
 
 ---

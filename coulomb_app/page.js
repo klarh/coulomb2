@@ -1,0 +1,92 @@
+// The page's side of the browser device (design C.L.7; /app/page.js, on
+// accounts' pages when the server runs browser devices). The browser key
+// (kdf.js derives it at sign-in) stays in the SharedWorker's memory; for
+// reloads and new tabs within the browser session it's also kept in
+// sessionStorage, wrapped by a non-extractable AES-GCM key that lives in
+// IndexedDB (so sessionStorage alone doesn't give it away).
+"use strict";
+(() => {
+  const STORE = "coulomb-browser-key";
+
+  function idbKey(make) {  // the wrapping key: non-extractable, in IndexedDB
+    return new Promise((done, fail) => {
+      const open = indexedDB.open("coulomb-page", 1);
+      open.onupgradeneeded = () => open.result.createObjectStore("keys");
+      open.onerror = () => fail(open.error);
+      open.onsuccess = async () => {
+        const db = open.result;
+        const get = db.transaction("keys").objectStore("keys").get("wrap");
+        get.onerror = () => fail(get.error);
+        get.onsuccess = async () => {
+          if (get.result || !make) return done(get.result || null);
+          const k = await crypto.subtle.generateKey({name: "AES-GCM", length: 256}, false, ["encrypt", "decrypt"]);
+          const put = db.transaction("keys", "readwrite").objectStore("keys").put(k, "wrap");
+          put.onsuccess = () => done(k);
+          put.onerror = () => fail(put.error);
+        };
+      };
+    });
+  }
+
+  const b64 = (u) => btoa(String.fromCharCode(...u));
+  const unb64 = (s) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
+  const hex = (u) => [...u].map((v) => v.toString(16).padStart(2, "0")).join("");
+
+  async function keep(browserKey) {  // (kdf.js, after deriving it)
+    const k = await idbKey(true);
+    const iv = crypto.getRandomValues(new Uint8Array(12));
+    const ct = new Uint8Array(await crypto.subtle.encrypt({name: "AES-GCM", iv}, k, browserKey));
+    sessionStorage.setItem(STORE, b64(iv) + "." + b64(ct));
+  }
+
+  async function kept() {
+    const v = sessionStorage.getItem(STORE);
+    if (!v) return null;
+    const k = await idbKey(false);
+    if (!k) return null;
+    const [iv, ct] = v.split(".").map(unb64);
+    try {
+      return new Uint8Array(await crypto.subtle.decrypt({name: "AES-GCM", iv}, k, ct));
+    } catch (e) {
+      return null;
+    }
+  }
+
+  let worker = null, n = 0;
+  const waiting = new Map();
+  function connect() {
+    if (worker || !window.SharedWorker) return worker;
+    worker = new SharedWorker("/app/page-worker.js", {name: "coulomb-browser-device"});
+    worker.port.onmessage = (m) => {
+      const d = m.data || {};
+      if (d.event) return document.dispatchEvent(new CustomEvent("coulomb-" + d.event, {detail: d.detail}));
+      const w = waiting.get(d.id);
+      if (w) { waiting.delete(d.id); d.error ? w[1](Object.assign(new Error(d.error), {kind: d.kind})) : w[0](d.ok); }
+    };
+    worker.port.start();
+    addEventListener("pagehide", () => worker.port.postMessage({method: "bye"}));
+    return worker;
+  }
+  function call(method, ...args) {
+    if (!connect()) return Promise.reject(new Error("no SharedWorker here"));
+    const id = ++n;
+    return new Promise((ok, fail) => {
+      waiting.set(id, [ok, fail]);
+      worker.port.postMessage({id, method, args});
+    });
+  }
+
+  async function start() {
+    const csrf = document.querySelector("meta[name=csrf]");
+    if (!csrf || !window.SharedWorker) return;
+    const key = await kept();
+    if (!key) return;  // (signed in before this browser session: the next sign-in brings it)
+    const st = await call("hello", csrf.content);
+    if (!st.key) await call("key", hex(key));
+    call("sync").catch(() => {});
+  }
+
+  window.coulombPage = {keep, kept, call, forget: () => { sessionStorage.removeItem(STORE); return call("forget"); }};
+  if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", start);
+  else start();
+})();

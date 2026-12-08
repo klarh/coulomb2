@@ -3,10 +3,13 @@ page's worker, against the server's side (`browser_device`, /app/private/).
 
 It's an ordinary `Repo` trusted with the box, in a scratch directory:
   * its keys and private tier (keys.sealed, private/: the box keyring,
-    messaging state, history, circles) are sealed under one vault from the
-    browser key, which never leaves the page, and kept on the server as
-    64 KiB blocks, each sealed again under its name, so a change sends only
-    the blocks that changed (SQLite writes are local: O(change));
+    messaging state, history, circles) are sealed under a random state key
+    and kept on the server as 64 KiB blocks, each sealed again under its
+    name, so a change sends only the blocks that changed (SQLite writes are
+    local: O(change)). The state key is kept as one more chunk, "wrap",
+    sealed under the browser key, which never leaves the page; a new
+    password rewraps only that (`stage_rewrap`: "wrap.next" first, taken
+    up by whichever key opens it);
   * its store is a mirror, filled from the server's feed (the identity's
     sealed records and keyrings, the people it reads); its own commits are
     pulled back from its inbox when it starts;
@@ -21,6 +24,7 @@ the state moved) raises `Stale`: drop this device and start again."""
 from __future__ import annotations
 
 import hashlib
+import os
 from pathlib import Path
 
 from coulomb.codec import decode
@@ -30,6 +34,7 @@ from coulomb.repo import Repo
 from coulomb.vault import Vault
 
 BLOCK = 64 * 1024
+WRAP_AAD = b"coulomb-page/state-key"
 MIRROR = b"mirror"  # (`src` of entities the feed brought: not this device's own)
 
 
@@ -57,7 +62,10 @@ class PageDevice:
         """net: how it reaches live services (inbox, prekeys, sequencer: C.B.9);
         None: HTTP."""
         self._call, self.path, self.fetcher, self.label, self.net = call, Path(path), fetcher, label, net
-        self.vault = Vault(browser_key)
+        self.browser = Vault(browser_key)
+        self.vault: Vault | None = None  # (the state key's, once known)
+        self._wrap: dict[str, bytes] = {}  # chunks to put with the next change (a new or promoted wrap)
+        self._drop_next = False  # ("wrap.next" became "wrap": drop it with the next change)
         self.repo: Repo | None = None
         self.app = None
         self.token = None
@@ -81,13 +89,17 @@ class PageDevice:
         iid = got["identity"]
         feed = self.call("feed", token=self.token, since=0)
         env = decode(feed["envelopes"][b32(iid)])
-        if got["wid"] is None or not got["chunks"]:
+        if got["wid"] is None or "wrap" not in got["chunks"]:
+            key = os.urandom(32)
+            self.vault = Vault(key)
+            self._wrap["wrap"] = self.browser.seal(key, WRAP_AAD)
             repo = Repo.join(self.path, iid, env, self.label, vault=self.vault)
             wid = self.call("device", token=self.token, request=repo.device_request())["wid"]
             repo.keys["wid"] = wid
             repo._save_keys()
         else:
-            self._restore(sorted(got["chunks"]))
+            self.vault = Vault(self._state_key(got["chunks"]))
+            self._restore(sorted(n for n in got["chunks"] if not n.startswith("wrap")))
             repo = Repo.open(self.path, vault=self.vault)
         self.repo = repo
         if self.net is not None:
@@ -101,7 +113,39 @@ class PageDevice:
 
         self.app = App(repo, self.fetcher)
         attach(self.app)
+        if self._wrap:
+            self.commit()  # (a new device's state, at once: its keys must outlive this page)
         return repo
+
+    def _state_key(self, have) -> bytes:
+        """The state key, from whichever wrap the browser key opens."""
+        from coulomb.vault import VaultError
+
+        names = [n for n in ("wrap", "wrap.next") if n in have]
+        got = self.call("chunks", token=self.token, names=names)["chunks"]
+        for n in names:
+            try:
+                key = self.browser.unseal(got[n], WRAP_AAD)
+            except (VaultError, KeyError):
+                continue
+            if n == "wrap.next":  # (the password changed: this is the wrap now)
+                self._wrap["wrap"] = got[n]
+                self._drop_next = True
+            return key
+        raise Stale("this password's key doesn't open the browser device's state")
+
+    def stage_rewrap(self, new_browser_key: bytes):
+        """(Before a password change.) The state key wrapped for the new
+        password too, as "wrap.next": the next start with either key works."""
+        got = self.call("change", token=self.token, version=self.version,
+                        put={"wrap.next": Vault(new_browser_key).seal(self._key_bytes(), WRAP_AAD)}, drop=[], files={})
+        self.version = got["version"]
+
+    def _key_bytes(self) -> bytes:
+        got = self.call("chunks", token=self.token, names=["wrap"])["chunks"]
+        if "wrap" in got:
+            return self.browser.unseal(got["wrap"], WRAP_AAD)
+        return self.browser.unseal(self._wrap["wrap"], WRAP_AAD)
 
     def _restore(self, names: list[str]):
         blocks = self.call("chunks", token=self.token, names=names)["chunks"]
@@ -174,10 +218,13 @@ class PageDevice:
         sent = Recorder()
         self.repo.publish(sent)
         put, drop, digests = self._blocks()
+        put.update(self._wrap)
+        if self._drop_next:
+            drop.append("wrap.next")
         got = self.call("change", token=self.token, version=self.version, put=put, drop=drop, files=sent.files,
                         reads=self.reads())
         self.version = got["version"]
-        self._sent = digests
+        self._sent, self._wrap, self._drop_next = digests, {}, False
         return {"files": len(sent.files), "blocks": len(put)}
 
     def _persisted(self) -> dict[str, bytes]:

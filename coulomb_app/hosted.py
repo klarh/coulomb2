@@ -109,6 +109,9 @@ def _asset(name: str) -> bytes:
 
 
 COOKIE = "coulomb_session"
+PYODIDE_CDN = "https://cdn.jsdelivr.net/pyodide/v0.27.7/full/"  # (--web-pyodide: where pages load Pyodide)
+BROWSER_SYNC_S = 20  # (how often an open page's browser device syncs)
+BUNDLED = ("coulomb", "microblog", "chat", "coulomb_app")  # (the Python a browser device runs)
 PARTS = {"social": Social, "chat": Chat}  # (in the order they show)
 SYNC_EVERY_S = 20  # an account with a page open fetches this often (what's not woken: other servers' sites)
 IDLE_SYNC_S = 600  # with no page open: this often; a wake-up (push, a followed site here) syncs at once
@@ -205,8 +208,13 @@ class Web:
     max_request = MAX_UPLOAD
 
     def __init__(self, roles: dict, public_url: str, base: str | Path, remember_days: int = 30,
-                 background: bool = True, sync_every: float = SYNC_EVERY_S, apps=tuple(PARTS)):
+                 background: bool = True, sync_every: float = SYNC_EVERY_S, apps=tuple(PARTS),
+                 browser_device: bool = False, pyodide: str = PYODIDE_CDN):
+        """browser_device: pages run each account's browser device (C.L.7: a
+        SharedWorker with Pyodide from `pyodide`, a URL ending in /)."""
         self.roles, self.public, self.base = roles, public_url, Path(base)
+        self.browser_device, self.pyodide = browser_device, pyodide.rstrip("/") + "/"
+        self._bundle: bytes | None = None
         self.host = roles.get("/host")
         self._local = (public_url,) + ((self.host.sites_url,) if self.host is not None else ())
         self._reachable = reachable(public_url)
@@ -429,6 +437,9 @@ class Web:
             return self._join(path[len("/app/join/"):].strip("/"))
         if path.startswith("/app/inbox/") and method in ("GET", "HEAD"):
             return self._inbox_file(path[len("/app/inbox/"):])
+        if self.browser_device and path in ("/app/page.js", "/app/page-worker.js", "/app/page-py.zip") \
+                and method in ("GET", "HEAD"):
+            return self._page_asset(path)
         sess = self._session(headers)
         if path.startswith("/app/private/") and method == "POST":
             return self._private(path[len("/app/private/"):], body, headers, sess)
@@ -749,6 +760,42 @@ class Web:
             return 404, {"Content-Type": "text/plain"}, b"not found"
         return 200, {"Content-Type": "application/octet-stream", "Cache-Control": "no-cache"}, data
 
+    def _page_asset(self, path: str):
+        """The browser device's code: the page's script, the SharedWorker
+        (CONFIG first: where Pyodide and our Python are), and our Python."""
+        cache = {"Cache-Control": "no-cache", "X-Content-Type-Options": "nosniff"}
+        if path == "/app/page.js":
+            return 200, {"Content-Type": "text/javascript; charset=utf-8", **cache}, _asset("page.js")
+        if path == "/app/page-worker.js":
+            config = {"pyodide": self.pyodide, "bundle": self._bundle_url(),
+                      "every": BROWSER_SYNC_S}
+            src = b"const CONFIG = " + json.dumps(config).encode() + b";\n" + _asset("page_worker.js")
+            return 200, {"Content-Type": "text/javascript; charset=utf-8", **cache}, src
+        return 200, {"Content-Type": "application/zip", "Cache-Control": "public, max-age=31536000, immutable",
+                     "X-Content-Type-Options": "nosniff"}, self._python_bundle()
+
+    def _bundle_url(self) -> str:
+        return "/app/page-py.zip?v=" + hashlib.sha256(self._python_bundle()).hexdigest()[:12]
+
+    def _python_bundle(self) -> bytes:
+        """Our packages' Python files, zipped once per process."""
+        if self._bundle is None:
+            import importlib.util
+            import io
+            import zipfile
+
+            out = io.BytesIO()
+            with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
+                for pkg in BUNDLED:
+                    spec = importlib.util.find_spec(pkg)
+                    root = Path(next(iter(spec.submodule_search_locations)))
+                    for f in sorted(root.rglob("*")):
+                        rel = f.relative_to(root.parent).as_posix()
+                        if f.is_file() and "__pycache__" not in rel and f.suffix not in (".pyc", ".so", ".pyd"):
+                            z.writestr(rel, f.read_bytes())
+            self._bundle = out.getvalue()
+        return self._bundle
+
     def _private(self, op: str, body: bytes, headers: dict, sess: Session | None):
         """The browser device's requests (CBOR in, CBOR out): lease, chunks,
         change, device, feed. The session's CSRF token comes in a header."""
@@ -791,11 +838,15 @@ class Web:
             return dev.feed(p.repo, int(req.get("since") or 0))
         if op == "device":
             dev.check(token)
-            if dev.wid is None:
-                request = dict(req["request"])
-                request["inbox"] = [self.inbox_url(acct.name)]
-                dev.set_wid(p.repo.grant_device(request, views=(), box=True))
-                p.flush()
+            request = dict(req["request"])
+            old = p.repo.authority.writers.get(dev.wid) if dev.wid else None
+            if old is not None and old["key"] == request.get("key"):
+                return {"wid": dev.wid}
+            if old is not None and old.get("end") is None:
+                p.repo.revoke_device(dev.wid)  # (its state never reached us: that device is gone)
+            request["inbox"] = [self.inbox_url(acct.name)]
+            dev.set_wid(p.repo.grant_device(request, views=(), box=True))
+            p.flush()
             return {"wid": dev.wid}
         if op == "change":
             files = dict(req.get("files") or {})
@@ -1277,6 +1328,10 @@ class Web:
                 return self._fragment(sess, el)
         # (without the script: the page reloads itself; with it, /app/events says when)
         meta = f"<noscript><meta http-equiv=refresh content={refresh}></noscript>" if refresh else ""
+        if self.browser_device:  # (the browser device: its script on every page, the session's token for it)
+            meta += "<script src=/app/page.js defer></script>"
+            if acct is not None:
+                meta += f"<meta name=csrf content='{_e(sess.csrf)}'>"
         page = (f"<!doctype html><html lang=en><head><meta charset=utf-8>{meta}"
                 f"<meta name=viewport content='width=device-width,initial-scale=1,interactive-widget=resizes-content'><title>{_e(title)} · Coulomb"
                 f"</title><link rel=stylesheet href={_v('/app/style.css')}><script src={_v('/app/emoji.js')} defer></script><script src={_v('/app/kdf.js')} defer></script><script src={_v('/app/app.js')} defer></script></head><body{f" class='app{body_class}'" if acct is not None else ''}>{header}<main{' class=wide' if wide else ''}>{flash}{body}</main>"

@@ -160,3 +160,57 @@ def test_a_message_reaches_the_browser_device(web, tmp_path):
     assert again.repo.keys["wid"] == dev.repo.keys["wid"]
     with pytest.raises(Stale):
         dev.commit()
+
+    # a new password: the state key is wrapped for it too, then taken up by it
+    again.stage_rewrap(b"\x08" * 32)
+    moved = page_device(web, alice, tmp_path / "page3", key=b"\x08" * 32)
+    moved.start()
+    moved.commit()
+    assert "hello, page" in [x["inner"].get("text") for x in moved.repo.dm.log.newest(20)]
+    with pytest.raises(Stale):
+        page_device(web, alice, tmp_path / "page4").start()  # (the old password's key: no longer)
+
+
+def test_pages_carry_the_browser_device(tmp_path, monkeypatch):
+    """With browser devices on: pages load page.js and carry the session's
+    token, the worker script names Pyodide and our Python, and the worker's
+    Python (run here, its XHR answered by the server) starts the device."""
+    import io
+    import json
+    import zipfile
+
+    import coulomb.webio
+    from coulomb_app import page_worker
+
+    s = Server(tmp_path)
+    s.web.stop()
+    s.web = type(s.web)(s.roles, s.public, tmp_path / "web2", background=False, browser_device=True,
+                        pyodide="https://example.test/pyodide/")
+    try:
+        b = signed_up(s)
+        assert "/app/page.js" in b.last and "<meta name=csrf content='" + b.csrf + "'>" in b.last
+        status, _, js = respond(s.roles, "GET", "/app/page-worker.js", b"", {}, s.web)
+        assert status == 200 and b'"pyodide": "https://example.test/pyodide/"' in js
+        url = json.loads(js.split(b";\n", 1)[0][len(b"const CONFIG = "):])["bundle"]
+        status, _, zipped = respond(s.roles, "GET", url, b"", {}, s.web)
+        names = zipfile.ZipFile(io.BytesIO(zipped)).namelist()
+        assert "coulomb_app/page_worker.py" in names and "coulomb/repo.py" in names
+
+        def xhr(method, url, headers, body, timeout):
+            status, _, out = respond(s.roles, method, url, body, {"cookie": b.cookie, **headers}, s.web)
+            return status, out
+
+        monkeypatch.setattr(coulomb.webio, "xhr_request", xhr)
+        monkeypatch.setattr(page_worker, "DEVICE_DIR", str(tmp_path / "worker-device"))
+        acct = s.web.accounts["alice"]
+        monkeypatch.setattr("coulomb.transport.HttpFetcher", lambda: acct.run(lambda: acct.client.fetcher))
+        assert json.loads(page_worker.handle("hello", json.dumps([b.csrf])))["ok"] == {"key": False,
+                                                                                       "started": False}
+        assert "error" in json.loads(page_worker.handle("sync", "[]"))  # (no key yet)
+        page_worker.handle("key", json.dumps(["07" * 32]))
+        got = json.loads(page_worker.handle("sync", "[]"))
+        assert "ok" in got, got
+        assert json.loads(page_worker.handle("conversations", "[]"))["ok"] == []
+    finally:
+        page_worker._s.update(csrf=None, key=None, dev=None)
+        s.web.stop()
