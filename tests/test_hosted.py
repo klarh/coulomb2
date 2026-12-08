@@ -64,16 +64,19 @@ class Browser:
 
 
 class Server:
-    def __init__(self, tmp, open_signup=True, remember_days=30, public=BASE, apps=("social", "chat"), **host):
+    def __init__(self, tmp, open_signup=True, remember_days=30, public=BASE, apps=("social", "chat"),
+                 browser_device=False, **host):
         fetcher = LoopFetcher({}, public)
         self.tmp, self.remember, self.public, self.apps = tmp, remember_days, public, apps
+        self.browser_device = browser_device
         self.roles = make_roles(SigningKey.generate(), MemoryKV(now_ms), fetcher, open=True, public_url=public,
                                 open_signup=open_signup, **host)
         fetcher.roles = self.roles
         self.web = self._web()
 
     def _web(self):
-        return Web(self.roles, self.public, self.tmp / "web", self.remember, background=False, apps=self.apps)
+        return Web(self.roles, self.public, self.tmp / "web", self.remember, background=False, apps=self.apps,
+                   browser_device=self.browser_device)
 
     def restart(self):
         """The web front end starts over (sessions in memory are gone)."""

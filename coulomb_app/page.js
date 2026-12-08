@@ -1,6 +1,6 @@
 // The page's side of the browser device (design C.L.7; /app/page.js, on
 // accounts' pages when the server runs browser devices). The browser key
-// (kdf.js derives it at sign-in) stays in the SharedWorker's memory; for
+// (kdf.js derives it at sign-in) stays in the worker's memory; for
 // reloads and new tabs within the browser session it's also kept in
 // sessionStorage, wrapped by a non-extractable AES-GCM key that lives in
 // IndexedDB (so sessionStorage alone doesn't give it away).
@@ -54,21 +54,24 @@
 
   let worker = null, n = 0;
   const waiting = new Map();
+  const runs = () => !!(window.SharedWorker || window.Worker);
   function connect() {
-    if (worker || !window.SharedWorker) return worker;
-    worker = new SharedWorker("/app/page-worker.js", {name: "coulomb-browser-device"});
+    if (worker || !runs()) return worker;
+    // (one shared by the site's tabs; where there's none, Android's Chrome, one for this page)
+    worker = window.SharedWorker ? new SharedWorker("/app/page-worker.js", {name: "coulomb-browser-device"})
+      : {port: new Worker("/app/page-worker.js")};
     worker.port.onmessage = (m) => {
       const d = m.data || {};
       if (d.event) return document.dispatchEvent(new CustomEvent("coulomb-" + d.event, {detail: d.detail}));
       const w = waiting.get(d.id);
       if (w) { waiting.delete(d.id); d.error ? w[1](Object.assign(new Error(d.error), {kind: d.kind})) : w[0](d.ok); }
     };
-    worker.port.start();
+    if (worker.port.start) worker.port.start();
     addEventListener("pagehide", () => worker.port.postMessage({method: "bye"}));
     return worker;
   }
   function call(method, ...args) {
-    if (!connect()) return Promise.reject(new Error("no SharedWorker here"));
+    if (!connect()) return Promise.reject(new Error("no workers here"));
     const id = ++n;
     return new Promise((ok, fail) => {
       waiting.set(id, [ok, fail]);
@@ -196,10 +199,14 @@
 
   async function start() {
     const csrf = document.querySelector("meta[name=csrf]");
-    if (!csrf || !window.SharedWorker) return;
+    if (!csrf || !runs()) return;
     const key = await kept();
     let st = await call("hello", csrf.content);
-    if (!st.key && !key) return;  // (signed in before this browser session: the next sign-in brings it)
+    if (!st.key && !key) {  // (signed in before this browser session: the next sign-in brings it)
+      for (const el of document.querySelectorAll("[data-device-key]")) el.hidden = false;
+      for (const el of document.querySelectorAll("[data-device]")) el.hidden = true;
+      return;
+    }
     if (!st.key) await call("key", hex(key));
     shown(await call("sync"));
     last = Date.now();

@@ -1,5 +1,5 @@
 // The account's browser device, in a SharedWorker shared by the site's open
-// tabs (design C.L.7; served at /app/page-worker.js with CONFIG first):
+// tabs, or a worker of its own where browsers have none (design C.L.7; served at /app/page-worker.js with CONFIG first):
 // Pyodide from CONFIG.pyodide, our Python from CONFIG.bundle, then
 // coulomb_app.page_worker answers the pages: {id, method, args} in,
 // {id, ok} or {id, error, kind} out. While a page is open it syncs every
@@ -34,8 +34,7 @@ setInterval(() => {
   });
 }, CONFIG.every * 1000);
 
-onconnect = (e) => {
-  const port = e.ports[0];
+function attach(port) {
   ports.add(port);
   port.onmessage = async (m) => {
     const {id, method, args} = m.data || {};
@@ -44,5 +43,11 @@ onconnect = (e) => {
     try { out = await call(method, args); } catch (err) { out = {error: String(err), kind: "Error"}; }
     port.postMessage({id, ...out});
   };
-  port.start();
-};
+  if (port.start) port.start();
+}
+// a SharedWorker (one for the site's tabs), or where there's none (Android) a worker per page
+if (typeof SharedWorkerGlobalScope !== "undefined" && self instanceof SharedWorkerGlobalScope) {
+  onconnect = (e) => attach(e.ports[0]);
+} else {
+  attach(self);
+}

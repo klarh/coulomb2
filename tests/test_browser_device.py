@@ -17,7 +17,7 @@ from .test_hosted import Browser, Server
 
 @pytest.fixture
 def web(tmp_path):
-    s = Server(tmp_path)
+    s = Server(tmp_path, browser_device=True)
     yield s
     s.web.stop()
 
@@ -147,6 +147,8 @@ def test_a_message_reaches_the_browser_device(web, tmp_path):
     dev = page_device(web, alice, tmp_path / "page")
     dev.start()  # (granted: the switch-over, the server's device drops the box and messaging)
     assert a.run(lambda: not a.p.repo.box_trusted() and a.p.repo.authority.box.get("stale"))
+    assert "data-device>" in alice.get("/app/messages")[1]  # (the server's page: only the page's device can draw it)
+    assert "data-device>" not in alice.get("/app/people")[1]
     dev.sync()  # (its device keys, a new box key proposed, what to read: sent)
     a.run(lambda: web.web._sync(a))  # (adopted; the server's background sync)
     dev.sync()  # (its box key taken up: pair tags from it)

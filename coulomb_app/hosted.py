@@ -449,6 +449,8 @@ class Web:
             return self._page_asset(path)
         sess = self._session(headers)
         if path.startswith("/app/private/") and method == "POST":
+            if not self.browser_device:
+                return 404, {"Content-Type": "text/plain"}, b"not found"
             return self._private(path[len("/app/private/"):], body, headers, sess)
         reader_zone.set(zone(_cookie(headers, TZ_COOKIE)))
         current_path.set(path)
@@ -501,6 +503,11 @@ class Web:
         arg = urllib.parse.unquote(parts[1]) if len(parts) > 1 else ""
         if route == "events":
             return self._events(acct, query or {})
+        if self._in_browser(acct, route):
+            # (switched over: only the page's device can draw this; page.js puts it in, or asks to sign in)
+            return self._page(sess, "Coulomb", f"<p class=muted data-device>Opening…</p>"
+                                               f"<div data-device-key hidden>{button(sess, 'logout', 'Sign in again', '/app/')}"
+                                               f" to open this here.</div>", wide=True)
         if route == "people":
             return self._page(sess, "People", acct.run(self._people, acct, sess))
         if route == "recovery":
@@ -826,6 +833,16 @@ class Web:
         if out is None:
             return 404, {"Content-Type": "text/plain"}, b"not found"
         return 200, cbor, encode(out)
+
+    def _in_browser(self, acct: Account, route: str) -> bool:
+        """Is this a page only the account's browser device can draw (C.L.7)?"""
+        from .page_shell import Shell
+
+        if not self.browser_device or not Shell.takes("/app/" + route):
+            return False
+        dev = self.devices.get(acct.name) or (self._device(acct.name) if (self.base / acct.name / "browser").exists()
+                                               else None)
+        return dev is not None and dev.wid is not None and acct.run(lambda: acct.p.repo.box_refused())
 
     def _page_news(self, acct: Account):
         """(After a sync.) New in its browser device's feed: open pages ask
