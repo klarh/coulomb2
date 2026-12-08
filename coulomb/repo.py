@@ -1037,6 +1037,12 @@ class Repo:
         g = self.authority.writers.get(wid or self.keys.get("wid"))
         return g is not None and g.get("end") is None and g.get("box", True) is not False
 
+    def box_refused(self) -> bool:
+        """Is this device granted without the box (C.K.2)? Then it keeps no
+        messaging or circle state. (A device not granted yet isn't refused.)"""
+        g = self.authority.writers.get(self.keys.get("wid")) if self.keys.get("wid") else None
+        return g is not None and g.get("box", True) is False
+
     @property
     def _holds_box(self) -> bool:
         """Trusted with the box, and its private tier is open."""

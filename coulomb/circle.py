@@ -216,7 +216,7 @@ class Circles:
         from .vault import write_atomic
 
         f = self._files()
-        if f is None or not self.repo.box_trusted():
+        if f is None or self.repo.box_refused():
             return  # (circle keys are the trusted devices' only: C.K.2)
         vault = self.repo.private_vault
         if vault is None:
@@ -287,7 +287,7 @@ class Circles:
     def create(self, name: str, kind: str = "posts", rotate: int | None = None) -> bytes:
         """A circle with us as its admin. kind: what it's for ("posts", "chat");
         rotate: how often its key changes by itself, in ms (default by kind; 0: never)."""
-        if not self.repo.box_trusted():
+        if self.repo.box_refused():
             raise CircleError("circles are kept by this identity's devices trusted with its box")
         repo, cid, k = self.repo, os.urandom(16), os.urandom(32)
         h0 = hpke.hkdf(k, b"coulomb-circle-genesis/v1" + cid)

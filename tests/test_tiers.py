@@ -112,6 +112,7 @@ def test_a_device_not_trusted_with_the_box(world):
         d.circles.create("friends")
     d.dm.st["probe"] = 1
     d.dm.save()
+    d.dm.log.newest(1)  # (the history, opened: in memory)
     d.circles.save()
     assert not [f for f in d.private_dir.glob("*") if f.name.startswith(("dm.", "circles."))]  # (kept nowhere)
     assert set(alice.dm.devkeys(alice.iid)) == {alice.keys["wid"]}

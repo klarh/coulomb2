@@ -175,7 +175,8 @@ class Messenger:
 
             f = self._files()
             st = self.st
-            self._log = DmLog(f[0].parent / "dm.sqlite" if f else None, st["hk"], self.repo.private_vault,
+            keep = f and not self.repo.box_refused()  # (a device without the box: in memory, empty)
+            self._log = DmLog(f[0].parent / "dm.sqlite" if keep else None, st["hk"], self.repo.private_vault,
                               kind=_kind, content=lambda x: x["inner"]["type"] not in NOT_CONTENT,
                               listed=lambda x: x["inner"]["type"] not in (RESET, RESEND, MLS_REJOIN, GROUP,
                                                                           MLS_WELCOME, CIRCLE_INVITE, *CONTROL),
@@ -206,7 +207,7 @@ class Messenger:
         from .vault import write_atomic
 
         f = self._files()
-        if f is None or not self.repo.box_trusted():
+        if f is None or self.repo.box_refused():
             return  # (messaging state is the trusted devices' only: C.K.2)
         data = encode(self.st)
         if data == getattr(self, "_saved", None):
