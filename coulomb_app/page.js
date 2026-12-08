@@ -76,17 +76,72 @@
     });
   }
 
+  // --- the message pages, drawn by the device ------------------------------------------------
+
+  let routes = null;  // (/app/<these> are drawn here, once the device runs)
+  const tz = (() => { try { return Intl.DateTimeFormat().resolvedOptions().timeZone || ""; } catch { return ""; } })();
+
+  function page(r, url) {  // a whole page: this one, its <main> from the device
+    if (r.fragment != null) return {html: r.fragment, fragment: true, unread: r.unread, url};
+    const root = document.documentElement.cloneNode(true);
+    const main = document.createElement("main");
+    main.innerHTML = r.main;
+    if (r.wide) main.className = "wide";
+    root.querySelector("main").replaceWith(main);
+    root.querySelector("title").textContent = r.title + " · Coulomb";
+    return {html: "<!doctype html>" + root.outerHTML, fragment: false, url};
+  }
+
+  async function form(body) {  // {field: value}, [[field, name, base64]]
+    const fields = {}, files = [];
+    for (const [k, v] of body instanceof FormData ? body.entries() : new URLSearchParams(body || "").entries()) {
+      if (typeof v === "string") fields[k] = v;
+      else if (v.size) files.push([k, v.name, b64(new Uint8Array(await v.arrayBuffer()))]);
+    }
+    return [fields, files];
+  }
+
+  // app.js asks this first: an answer from the device, or null (the server's)
+  async function route(href, init, headers) {
+    if (!routes) return null;
+    const u = new URL(href, location.href);
+    if (u.origin !== location.origin || !u.pathname.startsWith("/app/")) return null;
+    try {
+      if ((init && init.method || "GET").toUpperCase() === "POST") {
+        const [fields, files] = await form(init.body);
+        const went = await call("act", u.pathname.slice(5).replace(/^\/+|\/+$/g, ""), fields, files);
+        if (!went) return null;
+        const at = new URL(went.go, location.href);
+        const r = await call("render", at.pathname + at.search, headers["X-Part"] || "", headers["X-From"] || "", tz);
+        return r ? page(r, at.href) : {html: "", fragment: false, url: at.href, server: true};
+      }
+      if (!routes.includes(u.pathname.slice(5).split("/")[0])) return null;
+      const r = await call("render", u.pathname + u.search, headers["X-Part"] || "", headers["X-From"] || "", tz);
+      return r ? page(r, u.href) : null;
+    } catch (e) {
+      console.warn("coulomb: the browser device:", e);
+      return null;
+    }
+  }
+
   async function start() {
     const csrf = document.querySelector("meta[name=csrf]");
     if (!csrf || !window.SharedWorker) return;
     const key = await kept();
-    if (!key) return;  // (signed in before this browser session: the next sign-in brings it)
-    const st = await call("hello", csrf.content);
+    let st = await call("hello", csrf.content);
+    if (!st.key && !key) return;  // (signed in before this browser session: the next sign-in brings it)
     if (!st.key) await call("key", hex(key));
-    call("sync").catch(() => {});
+    await call("sync");
+    routes = st.routes;
+    document.addEventListener("coulomb-synced", (e) => {
+      if (e.detail && (e.detail.files || e.detail.blocks) && window.coulombApp) coulombApp.refresh();
+    });
+    const here = location.pathname.slice(5).split("/")[0];
+    if (location.pathname.startsWith("/app/") && routes.includes(here) && window.coulombApp) coulombApp.redraw();
   }
 
-  window.coulombPage = {keep, kept, call, forget: () => { sessionStorage.removeItem(STORE); return call("forget"); }};
+  window.coulombPage = {keep, kept, call, route,
+                        forget: () => { sessionStorage.removeItem(STORE); return call("forget"); }};
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", start);
   else start();
 })();

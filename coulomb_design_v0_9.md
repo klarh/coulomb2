@@ -2644,8 +2644,16 @@ site's tabs boots Pyodide (from `--web-pyodide`, default jsDelivr) and our Pytho
 zip) and runs the device, syncing while a page is open. The device's state is sealed under a random
 state key, itself wrapped by the browser key ("wrap"); a password change stages "wrap.next" for the
 new key. Between page loads the browser key stays in the worker, and in sessionStorage wrapped by
-a non-extractable WebCrypto key kept in IndexedDB. Left: rendering the message pages from the
-worker, and trying it in real browsers. (5) The switch-over. (6) Push without content; later previews from
+a non-extractable WebCrypto key kept in IndexedDB. The message pages are drawn in the worker
+(`coulomb_app/page_shell.py`): the web front end's chat part, unchanged, over a `Profile` bound to
+the browser device, with stand-ins for the few pieces of the server's shell it uses. app.js asks
+page.js first for every page and form under /app/; the chat part's pages and actions are answered
+from the device (an action's commits go in the same round's change), the rest by the server. The
+feed also carries the account's follows and profile (the server's device makes them; replying
+needs the follow). Tried in Chrome: a message from another account listed and opened from the
+device, a reply sent from its composer. Left: images in messages (still fetched from the server's
+/app/chat-media/), the chat part's settings (kept in memory only), waking recipients on this
+server after the page sends (they wait for their sync). (5) The switch-over. (6) Push without content; later previews from
 a service worker.
 
 ---

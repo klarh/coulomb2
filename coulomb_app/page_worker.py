@@ -11,7 +11,7 @@ import json
 
 DEVICE_DIR = "/home/pyodide/browser-device"  # (in memory: the state lives on the server, sealed)
 
-_s: dict = {"csrf": None, "key": None, "dev": None}
+_s: dict = {"csrf": None, "key": None, "dev": None, "shell": None}
 
 
 def _call(op: str, req: dict) -> dict:
@@ -44,6 +44,17 @@ def _device():
     return _s["dev"]
 
 
+def _shell():
+    """The message pages, over the device (page_shell)."""
+    from .page_shell import Shell
+
+    dev = _device()
+    if _s["shell"] is None or _s["shell"].p.dev is not dev:
+        _s["shell"] = Shell(dev, dev.web, _s["csrf"] or "")
+    _s["shell"].sess.csrf = _s["csrf"] or ""
+    return _s["shell"]
+
+
 def _sync() -> dict:
     from .page_device import Stale
 
@@ -55,13 +66,22 @@ def _sync() -> dict:
 
 
 METHODS = {
-    "hello": lambda csrf: _s.update(csrf=csrf) or {"key": _s["key"] is not None, "started": _s["dev"] is not None},
+    "hello": lambda csrf: _s.update(csrf=csrf) or {"key": _s["key"] is not None, "started": _s["dev"] is not None,
+                                                   "routes": list(_routes())},
     "key": lambda hexkey: _s.update(key=bytes.fromhex(hexkey), dev=None) or True,
     "forget": lambda: _s.update(key=None, dev=None) or True,
     "sync": _sync,
     "conversations": lambda: _plain(_device().app.projections[-1].conversations()),
+    "render": lambda path, part="", since="", tz="": _shell().render(path, part, since, tz),
+    "act": lambda route, form, files=(): _shell().act(route, form, files),
     "stage_rewrap": lambda hexkey: _device().stage_rewrap(bytes.fromhex(hexkey)) or True,
 }
+
+
+def _routes():
+    from .page_shell import ROUTES
+
+    return ROUTES
 
 
 def _plain(v):

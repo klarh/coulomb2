@@ -20,8 +20,9 @@ page, and the server only keeps what the browser hands it:
     the browser asks for, which the server's device syncs as it syncs
     follows (`Reads`, a projection of the server's app);
   * a feed of records since a cursor (the store's change log): the
-    identity's own keyrings, sealed records, device keys, transfers and box
-    proposals, and whatever arrives from the people it reads.
+    identity's own keyrings, sealed records, device keys, transfers, box
+    proposals, follows and profile, and whatever arrives from the people it
+    reads.
 
 Requests and answers are CBOR (`coulomb.codec`)."""
 
@@ -55,9 +56,13 @@ class LeaseError(ValueError):
 
 
 def own_types() -> tuple:
+    """The identity's own records the browser device mirrors: what messaging
+    reads (keyrings, sealed records, device keys, transfers, proposals),
+    and who it follows and how it's named (the server's device makes those)."""
     from coulomb.dm import DEVKEYS, TRANSFER
+    from microblog.schema import FOLLOW, PROFILE
 
-    return (KEYRING, SEALED, DEVKEYS, TRANSFER, BOX_PROPOSAL)
+    return (KEYRING, SEALED, DEVKEYS, TRANSFER, BOX_PROPOSAL, FOLLOW, PROFILE)
 
 
 class BrowserDevice:

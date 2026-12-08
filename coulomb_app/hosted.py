@@ -829,7 +829,9 @@ class Web:
     def _private_op(self, acct: Account, op: str, req: dict):
         dev, p = self._device(acct.name), acct.p
         if op == "lease":
-            return {**dev.lease(), "inbox": self.inbox_url(acct.name), "identity": p.repo.iid}
+            web = {"public": self.public, "local": self.local_names(), "parts": [x.name for x in self.parts],
+                   "sites_url": self.host.sites_url, "name": acct.name}
+            return {**dev.lease(), "inbox": self.inbox_url(acct.name), "identity": p.repo.iid, "web": web}
         token = req.get("token")
         if op == "chunks":
             return {"chunks": dev.chunks(token, list(req.get("names") or []))}

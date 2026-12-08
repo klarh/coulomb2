@@ -1,0 +1,180 @@
+"""The message pages, drawn by the browser device (design C.L.7, inside the
+page's SharedWorker): the web front end's chat part (`web_chat.Chat`), run
+here over the device's own repo instead of the server's, so what the pages
+show is read from state only this browser can open.
+
+The chat part is written against the server's shell (`hosted.Web`, its
+`Account` and `Session`); these are the few pieces of those it uses. What
+it draws is the page's <main> (or, for an X-Part request, the pieces);
+page.js puts that in the page the server sent, and app.js carries on as
+for any page. An action (send, react, ...) runs here and its commits go to
+the server in one change (`PageDevice.commit`)."""
+
+from __future__ import annotations
+
+import urllib.parse
+
+from .profile import Profile
+from .web_chat import Chat
+from .webpage import Fragment, _back, _e, reader_zone, zone
+
+ROUTES = ("messages", "new-chat", "groups", "rooms", "menu", "info")  # (/app/<these>: the chat part's pages)
+
+
+class _Client:
+    """What a Profile asks of its Client, for the browser device."""
+
+    def __init__(self, dev):
+        self.fetcher = dev.fetcher
+        self.service_net = dev.net
+        self.aggregator = None
+        self.projections = []
+
+
+class PageProfile(Profile):
+    """A Profile over the browser device: its repo, its app (microblog +
+    chat), settings in memory; flushing is the device's change."""
+
+    def __init__(self, dev):
+        self.client, self.pid, self.dev = _Client(dev), "page", dev
+        self.base = self.dir = dev.path
+        self._app = dev.app
+        self._scanned = {}
+        self._settings = {"ready": True}
+
+    @property
+    def settings(self) -> dict:
+        return dict(self._settings)
+
+    def _save(self, **kw):
+        self._settings.update(kw)
+
+    def flush(self) -> dict:
+        return self.dev.commit()
+
+
+class _Session:
+    def __init__(self, csrf: str):
+        self.csrf, self.flash, self.name = csrf, None, ""
+
+
+class _Account:
+    """The chat part's view of an account: the profile, and its counters."""
+
+    def __init__(self, p: PageProfile, name: str):
+        self.p, self.name, self.identity = p, name, p.whoami()["identity"]
+        self.unread, self.received = 0, 0.0
+        self.versions = {"chat": 0}  # (what's changed, for the page's script to ask: page.js)
+        self.recent: list[str] = []
+        self.last_group = None
+        self.chat_mark = None
+        self.client, self.pool = p.client, None
+
+    def changed(self, what: str):
+        self.versions[what] = self.versions.get(what, 0) + 1
+
+    @staticmethod
+    def run(fn, *args, **kw):
+        return fn(*args, **kw)
+
+
+class _Web:
+    """The chat part's view of the server's shell."""
+
+    def __init__(self, info: dict, fetcher):
+        self.public = info.get("public", "/")
+        self._local = dict(info.get("local") or {})
+        self._parts = set(info.get("parts") or ())
+        self.host = _Host(info.get("sites_url", ""))
+        self.accounts: dict = {}  # (other accounts here: the server wakes them, not this page)
+        self.fetcher = fetcher
+
+    def local_names(self) -> dict[str, str]:
+        return self._local
+
+    def has(self, part: str) -> bool:
+        return part in self._parts
+
+    @staticmethod
+    def _flash(sess) -> str:
+        if not sess.flash:
+            return ""
+        (kind, msg), sess.flash = sess.flash, None
+        return f"<p class='flash {kind}'>{_e(msg)}</p>"
+
+    def _page(self, sess, title, body, refresh=None, wide=False):
+        return {"title": title, "main": self._flash(sess) + str(body), "wide": wide}
+
+    def _fragment(self, sess, body, extra=None):
+        return {"fragment": self._flash(sess) + str(body), "unread": (extra or {}).get("X-Unread")}
+
+
+class _Host:
+    def __init__(self, sites_url: str):
+        self.sites_url = sites_url
+
+    def site_url(self, name: str) -> str:
+        return f"{self.sites_url}{name}/"
+
+
+class Shell:
+    """The chat part over the browser device."""
+
+    def __init__(self, dev, info: dict, csrf: str):
+        self.p = PageProfile(dev)
+        self.web = _Web(info, dev.fetcher)
+        self.chat = Chat(self.web)
+        self.acct = _Account(self.p, info.get("name", ""))
+        self.sess = _Session(csrf)
+
+    @staticmethod
+    def takes(path: str) -> bool:
+        route = path[len("/app/"):].strip("/") if path.startswith("/app/") else ""
+        return route.split("/", 1)[0] in ROUTES and not route.startswith("chat-media")
+
+    def render(self, path: str, part: str = "", since: str = "", tz: str = "") -> dict | None:
+        """GET <path>: {"title", "main", "wide", "flash"} or {"fragment", ...};
+        None: not a page drawn here (the server's)."""
+        path, _, qs = path.partition("?")
+        if not self.takes(path):
+            return None
+        query = {k: v[0] for k, v in urllib.parse.parse_qs(qs).items() if not k.startswith("_")}
+        if part:
+            query["_part"] = part
+            if since:
+                query["_from"] = since
+        reader_zone.set(zone(tz))
+        route = path[len("/app/"):].strip("/")
+        parts = route.split("/", 1)
+        arg = urllib.parse.unquote(parts[1]) if len(parts) > 1 else ""
+        out = self.chat.page(parts, arg, self.acct, self.sess, query)
+        if isinstance(out, tuple):  # (a status answer: not a page, the server's)
+            return None
+        if isinstance(out, Fragment):
+            return self.web._fragment(self.sess, out)
+        return out
+
+    def act(self, route: str, form: dict, files: list = ()) -> dict | None:
+        """POST /app/<route>: {"go": where to} (what to say is shown on that
+        page, as the server's flash); None: not an action of the chat part
+        here (the server's)."""
+        import base64
+
+        got_files = [(f, name, base64.b64decode(data)) for f, name, data in files]
+        actions = self.chat.actions(self.acct, self.sess, form, got_files)
+        if route not in actions:
+            return None
+        do, msg = actions[route]
+        try:
+            got = do()
+            self.p.flush()
+        except Exception as e:  # noqa: BLE001 -- shown, as the server would
+            self.sess.flash = ("err", str(e) or type(e).__name__)
+            return {"go": _back(form)}
+        go = _back(form)
+        if isinstance(got, dict):
+            go, got = _back({"back": got.get("go")}), got.get("flash")
+        text = got if isinstance(got, str) else msg
+        if text:
+            self.sess.flash = ("ok", text)
+        return {"go": go}

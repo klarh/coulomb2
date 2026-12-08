@@ -156,6 +156,25 @@ def test_a_message_reaches_the_browser_device(web, tmp_path):
     dev.sync()
     assert dev.sync() == {"files": 0, "blocks": 0}  # (an idle sync changes nothing: sends nothing)
 
+    # the message pages, drawn by the device; a reply sent from it reaches Bob
+    from coulomb_app.page_shell import Shell
+
+    bob_id = z.run(lambda: z.p.whoami()["identity"])
+    shell = Shell(dev, dev.web, alice.csrf)
+    listed = shell.render("/app/messages")
+    assert "hello, page" in listed["main"] and listed["wide"]
+    page = shell.render("/app/messages/" + bob_id)
+    assert "hello, page" in page["main"] and "chat-compose" in page["main"]
+    assert shell.render("/app/people") is None  # (the server's)
+    assert dev.app.following()  # (Alice's follows, made by the server's device, reach the page's)
+    went = shell.act("send", {"identity": bob_id, "text": "hello back, from the page",
+                              "back": "/app/messages/" + bob_id})
+    assert went == {"go": "/app/messages/" + bob_id}
+    assert "hello back, from the page" in shell.render(went["go"])["main"]
+    a.run(lambda: (a.p.sync(), a.p.flush()))  # (the server's device pulls and publishes the page's commits)
+    z.run(lambda: z.p.sync())
+    assert "hello back, from the page" in [m["text"] for m in z.run(lambda: z.p.conversation(alice_id))]
+
     again = page_device(web, alice, tmp_path / "page2")
     again.start()  # (restored from the sealed blocks; the first page's lease is over)
     assert "hello, page" in [x["inner"].get("text") for x in again.repo.dm.log.newest(20)]
@@ -206,13 +225,15 @@ def test_pages_carry_the_browser_device(tmp_path, monkeypatch):
         monkeypatch.setattr(page_worker, "DEVICE_DIR", str(tmp_path / "worker-device"))
         acct = s.web.accounts["alice"]
         monkeypatch.setattr("coulomb.transport.HttpFetcher", lambda: acct.run(lambda: acct.client.fetcher))
-        assert json.loads(page_worker.handle("hello", json.dumps([b.csrf])))["ok"] == {"key": False,
-                                                                                       "started": False}
+        hello = json.loads(page_worker.handle("hello", json.dumps([b.csrf])))["ok"]
+        assert not hello["key"] and not hello["started"] and "messages" in hello["routes"]
         assert "error" in json.loads(page_worker.handle("sync", "[]"))  # (no key yet)
         page_worker.handle("key", json.dumps(["07" * 32]))
         got = json.loads(page_worker.handle("sync", "[]"))
         assert "ok" in got, got
         assert json.loads(page_worker.handle("conversations", "[]"))["ok"] == []
+        drawn = json.loads(page_worker.handle("render", json.dumps(["/app/messages"])))["ok"]
+        assert "<" in drawn["main"] and b.csrf in drawn["main"]
     finally:
         page_worker._s.update(csrf=None, key=None, dev=None)
         s.web.stop()

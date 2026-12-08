@@ -68,6 +68,7 @@ class PageDevice:
         self._drop_next = False  # ("wrap.next" became "wrap": drop it with the next change)
         self.repo: Repo | None = None
         self.app = None
+        self.web: dict = {}
         self.token = None
         self.version = 0
         self.cursor = 0
@@ -86,6 +87,7 @@ class PageDevice:
         the first time); fill the mirror; pull its own commits back."""
         got = self.call("lease")
         self.token, self.version = got["token"], got["version"]
+        self.web = got.get("web") or {}  # (what the message pages need of the server: page_shell)
         iid = got["identity"]
         feed = self.call("feed", token=self.token, since=0)
         env = decode(feed["envelopes"][b32(iid)])

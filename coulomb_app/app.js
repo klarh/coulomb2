@@ -24,6 +24,8 @@
 //   (X-Part: "<kind>/<id>|chat,aside,compose", "list|rows"); the server
 //   answers with just those (X-Fragment: 1), in the same wrappers, or with
 //   the whole page when the request landed elsewhere.
+// - Where this browser runs the account's device (page.js), the message pages
+//   come from it instead of the server: fetchPage asks it first.
 // - Times are the reader's: the browser's zone goes to the server in a cookie
 //   (for "Today" and where days begin), and each <time> is written in the
 //   browser's own format.
@@ -415,6 +417,14 @@
       const headers = pieces ? {...H, "X-Part": pieces} : {...H};
       const from = pieces && /\|(.*,)?chat(,|$)/.test(pieces) ? shownFrom() : "";
       if (from) headers["X-From"] = from;
+      // (the message pages, where this browser's device draws them: page.js)
+      const mine = window.coulombPage && await window.coulombPage.route(url, init, headers);
+      if (mine) {
+        const doc = new DOMParser().parseFromString(mine.fragment ? `<main>${mine.html}</main>` : mine.html,
+                                                    "text/html");
+        if (mine.fragment && mine.unread != null) badge(Number(mine.unread));
+        return {res: {ok: true, status: 200, url: mine.url}, doc, fragment: mine.fragment};
+      }
       const res = await fetch(url, {...init, headers, credentials: "same-origin"});
       const type = res.headers.get("content-type") || "";
       if (!type.startsWith("text/html")) return {res, doc: null, text: await res.text()};
@@ -479,6 +489,8 @@
   });
 
   addEventListener("popstate", () => go(new URL(location.href), false));
+  // (page.js: this page again, from the browser's device; what's new, after it syncs)
+  window.coulombApp = {redraw: () => go(new URL(location.href), false), refresh: () => refresh()};
 
   // --- older messages -------------------------------------------------------------------------
 
