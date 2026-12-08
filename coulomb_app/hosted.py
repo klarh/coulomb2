@@ -96,6 +96,7 @@ from .webpage import (  # noqa: F401 -- (_back, _same_origin: for tests)
     _text,
     _unb32,
     _when,
+    acted,
     button,
     csrf,
     reader_zone,
@@ -614,13 +615,7 @@ class Web:
         got = acct.run(act)
         if whose[route] is not None:
             whose[route].acted(route, form, acct)
-        go = _back(form)
-        if isinstance(got, dict):  # {"go": where to (one of our pages), "flash"}
-            go, got = _back({"back": got.get("go")}), got.get("flash")
-        text = got if isinstance(got, str) else msg
-        if text:
-            sess.flash = ("ok", text)
-        return 303, {"Location": go}, b""
+        return 303, {"Location": acted(got, msg, form, sess)}, b""
 
     # --- moderation ---------------------------------------------------------------------------
 

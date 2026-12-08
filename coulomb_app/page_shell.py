@@ -16,7 +16,7 @@ import urllib.parse
 
 from .profile import Profile
 from .web_chat import Chat
-from .webpage import Fragment, _back, _e, reader_zone, zone
+from .webpage import Fragment, _back, _e, acted, reader_zone, zone
 
 ROUTES = ("messages", "new-chat", "groups", "rooms", "menu", "info",  # (/app/<these>: the chat part's pages)
           "circles", "circle")  # (and the social part's circles: their keys are the browser device's)
@@ -201,10 +201,4 @@ class Shell:
         except Exception as e:  # noqa: BLE001 -- shown, as the server would
             self.sess.flash = ("err", str(e) or type(e).__name__)
             return {"go": _back(form)}
-        go = _back(form)
-        if isinstance(got, dict):
-            go, got = _back({"back": got.get("go")}), got.get("flash")
-        text = got if isinstance(got, str) else msg
-        if text:
-            self.sess.flash = ("ok", text)
-        return {"go": go}
+        return {"go": acted(got, msg, form, self.sess)}

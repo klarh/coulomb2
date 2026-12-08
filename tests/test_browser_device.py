@@ -174,6 +174,14 @@ def test_a_message_reaches_the_browser_device(web, tmp_path):
 
     bob_id = z.run(lambda: z.p.whoami()["identity"])
     shell = Shell(dev, dev.web, alice.csrf)
+    # both shells carry what a part may ask of one (webpage's Shell* protocols)
+    from coulomb_app import webpage as wp
+
+    sess = next(iter(web.web.sessions.values()))
+    for got, proto in ((shell.web, wp.ShellWeb), (shell.web.host, wp.ShellHost), (shell.acct, wp.ShellAccount),
+                       (shell.sess, wp.ShellSession), (web.web, wp.ShellWeb), (web.web.host, wp.ShellHost),
+                       (a, wp.ShellAccount), (sess, wp.ShellSession)):
+        assert wp.missing(got, proto) == [], (type(got).__name__, proto.__name__)
     listed = shell.render("/app/messages")
     assert "hello, page" in listed["main"] and listed["wide"]
     page = shell.render("/app/messages/" + bob_id)

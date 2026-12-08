@@ -11,12 +11,81 @@ import re
 import time
 import urllib.parse
 from datetime import UTC, datetime, timedelta, tzinfo
+from typing import Any, Protocol
 
 from microblog.text import identicon
 
 
 class Fragment(str):
     """Pieces of a page, not a page (the answer to an X-Part request)."""
+
+
+# --- what a part may ask of its shell ----------------------------------------------------------
+# Two shells carry the parts: the server's (hosted.Web, Account, Session) and the browser
+# device's (page_shell: messages and circles drawn in the page). A part uses only these;
+# `missing` says what a shell lacks (the tests check both).
+
+class ShellHost(Protocol):
+    mod: Any  # (moderation: what this server withholds; None: nothing)
+
+    def sites(self) -> list: ...
+    def site_url(self, name: str) -> str: ...
+
+
+class ShellWeb(Protocol):
+    public: str
+    host: ShellHost
+    accounts: dict
+    fetcher: Any
+
+    def local_names(self) -> dict[str, str]: ...
+    def has(self, part: str) -> bool: ...
+    def _page(self, sess, title: str, body: str, refresh: int | None = None, wide: bool = False): ...
+    def _fragment(self, sess, body: str, extra: dict | None = None): ...
+
+
+class ShellAccount(Protocol):
+    p: Any  # (the Profile)
+    name: str
+    identity: str
+    unread: int
+    unseen: int
+    received: float
+    sync_error: str | None
+    synced: float
+    recent: list
+    last_group: Any
+    chat_mark: Any
+    client: Any
+    pool: Any
+
+    def changed(self, what: str): ...
+    def run(self, fn, *args, **kw): ...
+
+
+class ShellSession(Protocol):
+    csrf: str | None
+    flash: tuple[str, str] | None
+    name: str
+
+
+def missing(obj, proto) -> list[str]:
+    """What of `proto` (a shell Protocol above) `obj` lacks."""
+    names = set(getattr(proto, "__annotations__", {})) | {
+        n for n, v in vars(proto).items() if callable(v) and not n.startswith("__")}
+    return sorted(n for n in names if not hasattr(obj, n))
+
+
+def acted(got, msg: str | None, form: dict, sess) -> str:
+    """After an action: what to say (`sess.flash`) and where to go. `got` is
+    what the action returned: a flash, or {"go": one of our pages, "flash"}."""
+    go = _back(form)
+    if isinstance(got, dict):
+        go, got = _back({"back": got.get("go")}), got.get("flash")
+    text = got if isinstance(got, str) else msg
+    if text:
+        sess.flash = ("ok", text)
+    return go
 
 
 class Part:
