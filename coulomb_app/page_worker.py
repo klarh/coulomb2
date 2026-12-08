@@ -59,7 +59,10 @@ def _sync() -> dict:
     from .page_device import Stale
 
     try:
-        return _device().sync()
+        out = _device().sync()
+        shell = _shell()
+        shell.chat._count(shell.acct)  # (the menu's count: the server's is nothing now)
+        return {**out, "unread": shell.acct.unread}
     except Stale:
         _s["dev"] = None  # (another browser took over, or the state moved: start again next time)
         raise

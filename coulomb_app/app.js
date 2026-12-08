@@ -490,7 +490,7 @@
 
   addEventListener("popstate", () => go(new URL(location.href), false));
   // (page.js: this page again, from the browser's device; what's new, after it syncs)
-  window.coulombApp = {redraw: () => go(new URL(location.href), false), refresh: () => refresh()};
+  window.coulombApp = {redraw: () => go(new URL(location.href), false), refresh: () => refresh(), badge: n => badge(n)};
 
   // --- older messages -------------------------------------------------------------------------
 
@@ -778,7 +778,7 @@
           continue;
         }
         if (me !== run) return;
-        badge(got.unread);
+        if (!(window.coulombPage && coulombPage.active())) badge(got.unread);  // (else the page's device counts)
         if ("unseen" in got) dot("/app/notifications", got.unseen);
         if (seen && got.chat !== seen.chat && ($(".chat-main") || $(".chat-rows"))) refresh();
         else if (seen && got.posts !== seen.posts && (isFeed(location.pathname) || LIVE.test(location.pathname)))

@@ -148,18 +148,22 @@ def test_a_message_reaches_the_browser_device(web, tmp_path):
     dev.start()  # (granted: the switch-over, the server's device drops the box and messaging)
     assert a.run(lambda: not a.p.repo.box_trusted() and a.p.repo.authority.box.get("stale"))
     dev.sync()  # (its device keys, a new box key proposed, what to read: sent)
-    a.run(lambda: (a.p.sync(), a.p.flush()))  # (adopted; as the server's background does)
+    a.run(lambda: web.web._sync(a))  # (adopted; the server's background sync)
     dev.sync()  # (its box key taken up: pair tags from it)
     assert dev.repo.authority.box["n"] in dev.repo.box_keyring() and not dev.repo.authority.box.get("stale")
-    a.run(lambda: (a.p.sync(), a.p.flush()))
+    a.run(lambda: web.web._sync(a))
     assert a.run(lambda: set(a.p.repo.dm.devkeys(a.p.repo.iid))) == {dev.repo.keys["wid"]}  # (DMs: the page's)
+    assert web.web._by_mailbox.get(web.web.devices["alice"].mailbox) is a  # (its wake-ups: this account's)
+    a.woken, seen = False, a.versions["chat"]
     z.run(lambda: (z.p.sync(), z.p.send_message(alice_id, "hello, page"), z.p.flush()))
-    a.run(lambda: (a.p.sync(), a.p.flush()))  # (as the server's background does)
+    assert a.woken and a.versions["chat"] > seen  # (Bob's delivery woke the page's device: open pages look)
+    a.run(lambda: web.web._sync(a))
     dev.sync()
     texts = [x["inner"].get("text") for x in dev.repo.dm.log.newest(20)]
     assert "hello, page" in texts
     dev.sync()
     assert dev.sync() == {"files": 0, "blocks": 0}  # (an idle sync changes nothing: sends nothing)
+    assert not dev.call("feed", token=dev.token, since=dev.cursor)["reset"]  # (the feed: only what's new)
 
     # the message pages, drawn by the device; a reply sent from it reaches Bob
     from coulomb_app.page_shell import Shell

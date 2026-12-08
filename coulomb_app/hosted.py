@@ -158,6 +158,7 @@ class Account:
         self.changes = threading.Condition()
         self.versions = {"chat": 0, "posts": 0}
         self.chat_mark = None  # (the chat part's: what the list showed last)
+        self.page_rev = 0  # (its browser device's feed, as of the last sync: something new, open pages look)
 
     def changed(self, what: str):
         """Something new of a kind ("chat", "posts"): wake the pages waiting."""
@@ -348,6 +349,9 @@ class Web:
         if acct is not None:
             push = self.roles["/push"]
             push.kv.delete(push.NS, "m/" + mid.hex())  # (taken: nobody else waits on it)
+            dev = self.devices.get(acct.name)
+            if dev is not None and dev.mailbox == mid:
+                acct.changed("chat")  # (the browser device's: open pages' devices sync and read their inbox)
             self._wake(acct)
 
     def _site_changed(self, name: str):
@@ -366,6 +370,8 @@ class Web:
 
         info = acct.p.push_info()
         mailbox = info["mailbox"] if info and info["url"].startswith(self.public) else None
+        if mailbox is None and acct.name in self.devices:  # (switched over: the browser device's)
+            mailbox = self.devices[acct.name].mailbox
         prefix = self.host.sites_url if self.host is not None else None
         local = {acct.name} | {loc[len(prefix):].split("/")[0]
                                for sub in subscriptions(acct.p.repo.store).values() for loc in sub["locations"]
@@ -402,6 +408,7 @@ class Web:
             acct.p.flush()
             if n:
                 acct.changed("posts")
+            self._page_news(acct)
             for part in self.parts:
                 part.synced(acct)
             self._reindex(acct)
@@ -820,6 +827,32 @@ class Web:
             return 404, {"Content-Type": "text/plain"}, b"not found"
         return 200, cbor, encode(out)
 
+    def _page_news(self, acct: Account):
+        """(After a sync.) New in its browser device's feed: open pages ask
+        for the chat again (and their page's device syncs first: page.js)."""
+        dev = self.devices.get(acct.name)
+        if dev is None or dev.wid is None:
+            return
+        from .browser_device import CONSUMER, LAG_MAX
+
+        st = acct.p.repo.store
+        rev = st.change_seq()
+        if acct.page_rev and rev != acct.page_rev and dev.feed(acct.p.repo, acct.page_rev, ack=False)["items"]:
+            acct.changed("chat")
+        acct.page_rev = rev
+        held = st.consumer_rev(CONSUMER)
+        if held is not None and rev - held > LAG_MAX:  # (gone a long while: it starts from scratch)
+            st.drop_consumer(CONSUMER)
+
+    def _push_service(self) -> dict | None:
+        """This server's push service, as a device sets it (`dm.set_push`)."""
+        from coulomb.host import Host
+
+        for path, svc in self.roles.items():
+            if isinstance(svc, Push) and isinstance(self.roles.get("/host"), Host):
+                return {"url": self.public + path.strip("/") + "/", "key": self.roles["/host"].key.public}
+        return None
+
     def _device(self, name: str) -> BrowserDevice:
         with self.lock:
             if name not in self.devices:
@@ -831,7 +864,8 @@ class Web:
         if op == "lease":
             web = {"public": self.public, "local": self.local_names(), "parts": [x.name for x in self.parts],
                    "sites_url": self.host.sites_url, "name": acct.name}
-            return {**dev.lease(), "inbox": self.inbox_url(acct.name), "identity": p.repo.iid, "web": web}
+            return {**dev.lease(), "inbox": self.inbox_url(acct.name), "identity": p.repo.iid, "web": web,
+                    "push": self._push_service()}
         token = req.get("token")
         if op == "chunks":
             return {"chunks": dev.chunks(token, list(req.get("names") or []))}
@@ -870,6 +904,9 @@ class Web:
                                  list(req.get("drop") or []), files, verify)
             if "reads" in req and dev.set_reads(dict(req["reads"])):
                 acct.woken = True  # (new people or tags to read: sync soon)
+            if isinstance(req.get("mailbox"), bytes) and req["mailbox"] != dev.mailbox:
+                dev.set_mailbox(req["mailbox"])  # (where its wake-ups land: they sync this account)
+                self._reindex(acct)
             if files:
                 p.flush()
             return {"version": version}

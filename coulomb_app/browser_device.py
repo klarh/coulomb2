@@ -43,6 +43,8 @@ from coulomb.transport import MirrorFetcher
 CHUNK_MAX = 4 << 20  # one chunk of private state
 NAME_MAX = 200
 FEED_MAX = 500  # entities per feed answer (more: ask again from its cursor)
+CONSUMER = "browser-device"  # (the feed's place in the store's change log: kept from there on)
+LAG_MAX = 200_000  # changes a device not seen since may lag by before the log stops keeping them
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v BLOB);
@@ -99,6 +101,14 @@ class BrowserDevice:
 
     def set_wid(self, wid: bytes):
         self._set("wid", wid)
+
+    @property
+    def mailbox(self) -> bytes | None:
+        """Its push mailbox on this server (wake-ups for it sync the account)."""
+        return self._get("mailbox")
+
+    def set_mailbox(self, mid: bytes):
+        self._set("mailbox", mid)
 
     # --- the lease ------------------------------------------------------------------------
 
@@ -215,11 +225,13 @@ class BrowserDevice:
 
     # --- the feed -------------------------------------------------------------------------
 
-    def feed(self, repo, since: int) -> dict:
+    def feed(self, repo, since: int, ack: bool = True) -> dict:
         """Entities for the browser's mirror store since `since` (the change
-        log's rev): {"cursor", "items": [{"id", "owner", "entry", "record"}],
+        log's seq): {"cursor", "items": [{"id", "owner", "entry", "record"}],
         "envelopes": {iid (b32 text): envelope}, "more"}. `reset`: the log no longer
-        reaches back that far (or since=0): everything relevant, from scratch."""
+        reaches back that far (or since=0): everything relevant, from scratch.
+        `ack`: the browser has everything up to `since`; the log keeps the rest
+        for it (a consumer of the store's change log)."""
         st, me = repo.store, repo.iid
         readers = set(self.reads())
         types = own_types()
@@ -229,20 +241,23 @@ class BrowserDevice:
                 return not e.live or e.type in types  # (a deletion: the mirror may hold it)
             return e.owner in readers
 
-        low = st.q1("SELECT MIN(rev) FROM changes")[0]
-        reset = since <= 0 or (low is not None and since < low - 1)
+        seq, low = st.change_seq(), st.q1("SELECT MIN(rev) FROM changes")[0]
+        # what was logged after `since` is all still there (else: from scratch)
+        reset = since <= 0 or since > seq or (since < seq and (low is None or low > since + 1))
+        if ack:
+            st.set_consumer_rev(CONSUMER, seq if reset else since)
         if reset:
             ids = [r[0] for r in st.q("SELECT id FROM entities WHERE owner=?", me)]
             for iid in readers:
                 ids += [r[0] for r in st.q("SELECT id FROM entities WHERE owner=?", iid)]
-            cursor, more = st.change_rev(), False
+            cursor, more = seq, False
             rows = ids
         else:
             log = st.q("SELECT rev, key FROM changes WHERE rev>? AND kind='entity' ORDER BY rev LIMIT ?", since,
                        FEED_MAX + 1)
             more = len(log) > FEED_MAX
             log = log[:FEED_MAX]
-            cursor = log[-1][0] if log else max(since, st.change_rev() if not more else since)
+            cursor = log[-1][0] if more else seq
             rows = list(dict.fromkeys(k for _, k in log))
         items, owners = [], set()
         for eid in rows:

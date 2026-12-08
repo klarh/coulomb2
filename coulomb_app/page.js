@@ -116,6 +116,7 @@
         return r ? page(r, at.href) : {html: "", fragment: false, url: at.href, server: true};
       }
       if (!routes.includes(u.pathname.slice(5).split("/")[0])) return null;
+      if (headers["X-Part"] && !(init && init.method)) await synced();  // (a live refresh: what's new first)
       const r = await call("render", u.pathname + u.search, headers["X-Part"] || "", headers["X-From"] || "", tz);
       return r ? page(r, u.href) : null;
     } catch (e) {
@@ -124,6 +125,17 @@
     }
   }
 
+  let last = 0;
+  async function synced() {  // (at most every few seconds: a refresh asks, the worker's own round too)
+    if (Date.now() - last < 3000) return;
+    last = Date.now();
+    shown(await call("sync"));
+  }
+  function shown(r) {
+    if (r && r.unread != null && window.coulombApp) coulombApp.badge(r.unread);
+  }
+  const active = () => !!routes;
+
   async function start() {
     const csrf = document.querySelector("meta[name=csrf]");
     if (!csrf || !window.SharedWorker) return;
@@ -131,16 +143,18 @@
     let st = await call("hello", csrf.content);
     if (!st.key && !key) return;  // (signed in before this browser session: the next sign-in brings it)
     if (!st.key) await call("key", hex(key));
-    await call("sync");
+    shown(await call("sync"));
+    last = Date.now();
     routes = st.routes;
     document.addEventListener("coulomb-synced", (e) => {
+      shown(e.detail);
       if (e.detail && (e.detail.files || e.detail.blocks) && window.coulombApp) coulombApp.refresh();
     });
     const here = location.pathname.slice(5).split("/")[0];
     if (location.pathname.startsWith("/app/") && routes.includes(here) && window.coulombApp) coulombApp.redraw();
   }
 
-  window.coulombPage = {keep, kept, call, route,
+  window.coulombPage = {keep, kept, call, route, active,
                         forget: () => { sessionStorage.removeItem(STORE); return call("forget"); }};
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", start);
   else start();

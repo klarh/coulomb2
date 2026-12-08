@@ -115,6 +115,9 @@ class PageDevice:
 
         self.app = App(repo, self.fetcher)
         attach(self.app)
+        svc = got.get("push")
+        if svc and (repo.dm.st.get("push") or {}).get("url") != svc["url"]:
+            repo.dm.set_push(svc)  # (this server's push service: wake-ups for it reach the server, C.L.7)
         if self._wrap:
             self.commit()  # (a new device's state, at once: its keys must outlive this page)
         return repo
@@ -223,8 +226,9 @@ class PageDevice:
         put.update(self._wrap)
         if self._drop_next:
             drop.append("wrap.next")
+        push = self.repo.dm.push_info()
         got = self.call("change", token=self.token, version=self.version, put=put, drop=drop, files=sent.files,
-                        reads=self.reads())
+                        reads=self.reads(), **({"mailbox": push["mailbox"]} if push else {}))
         self.version = got["version"]
         self._sent, self._wrap, self._drop_next = digests, {}, False
         return {"files": len(sent.files), "blocks": len(put)}
