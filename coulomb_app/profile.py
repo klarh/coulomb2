@@ -1320,28 +1320,53 @@ class Profile:
         self.repo.start_new_box()
 
     def search_messages(self, q: str, limit: int = 20, before: str | None = None) -> dict:
-        """Messages (in conversations and groups) with every word of `q`, as
-        they read now, newest first: from this device's own index, which
-        holds no words (`dmlog`). {"results": [{"kind": "person" | "group",
-        "id", "name", "text", "at", "mine", "place" (the conversation's
-        cursor that shows it first)}], "more": the `before` for more, or None}."""
-        if self.repo.box_refused() or not q.strip():
+        """Messages, circle posts and room messages with every word of `q`,
+        as they read now, newest first, from this device's own index
+        (`chat.search`): {"results": [{"kind": "person" | "group" | "circle"
+        | "room", "id" (what opens it), "name", "text", "at", "mine",
+        "place" (the cursor that shows it first in its chat, or None)}],
+        "more": the `before` for more, or None}."""
+        if not q.strip():
             return {"results": [], "more": None}
-        try:
-            cursor = int(before) if before else None
-        except ValueError:
-            cursor = None
-        got, more = self.repo.dm.search(q, limit, cursor)
+        cursor = None
+        if before:
+            at, _, h = before.partition(".")
+            try:
+                cursor = (int(at), bytes.fromhex(h))
+            except ValueError:
+                cursor = None
+        got, more = self.chat.search.find(q, limit, cursor)
         names = {c["peer"]: c["name"] for c in self.chat.conversations()} | \
             {g["id"]: g["name"] for g in self.chat.groups()}
         out = []
         for x in got:
-            conv = x["conv"]
-            out.append({"kind": "person" if isinstance(conv, bytes) else "group",
-                        "id": identity_text(conv) if isinstance(conv, bytes) else conv,
-                        "name": names.get(conv, ""), "text": str(x["inner"].get("text", "")), "at": x["at"],
-                        "mine": x["from"] == self.repo.iid, "place": f"{x['at']}.{x['id'].hex()}"})
-        return {"results": out, "more": str(more) if more is not None else None}
+            r = {"text": x["text"], "at": x["at"], "mine": x["from"] == self.repo.iid,
+                 "place": f"{x['at']}.{x['id'].hex()}"}
+            if x["source"] == "message":
+                conv = x["conv"]
+                r |= {"kind": "person" if isinstance(conv, bytes) else "group",
+                      "id": identity_text(conv) if isinstance(conv, bytes) else conv, "name": names.get(conv, "")}
+            elif x["source"] == "circle" and x["circle_kind"] == "chat":
+                r |= {"kind": "group", "id": "circle-" + x["circle"].hex(), "name": x["circle_name"]}
+            elif x["source"] == "circle":
+                r |= {"kind": "circle", "id": x["circle"].hex(), "name": x["circle_name"], "place": None}
+            else:
+                r |= {"kind": "room", "id": object_text(x["room"]), "name": x["room_name"]}
+            out.append(r)
+        return {"results": out, "more": f"{more[0]}.{more[1].hex()}" if more else None}
+
+    def search_policy(self) -> dict:
+        """What this device indexes for search, and about how much room it takes:
+        {"messages", "circles", "rooms" (bools), "days", "max_mb" (None: no
+        limit), "bytes"}."""
+        u = self.chat.search.usage()
+        return {**u["policy"], "bytes": u["bytes"]}
+
+    def set_search_policy(self, messages: bool, circles: bool, rooms: bool, days: int | None,
+                          max_mb: int | None) -> dict:
+        """Change what this device indexes (`chat.search.Search.set_policy`)."""
+        self.chat.search.set_policy(messages=messages, circles=circles, rooms=rooms, days=days, max_mb=max_mb)
+        return self.search_policy()
 
     def mark_read(self, conv: str):
         self.chat.mark_read(self._conv(conv))

@@ -68,6 +68,7 @@ class PageDevice:
         self._drop_next = False  # ("wrap.next" became "wrap": drop it with the next change)
         self.repo: Repo | None = None
         self.app = None
+        self.chat = None
         self.web: dict = {}
         self.vapid: str | None = None  # (the push service's key for Web Push, if it sends it)
         self.token = None
@@ -120,7 +121,8 @@ class PageDevice:
         from microblog.app import App
 
         self.app = App(repo, self.fetcher)
-        attach(self.app)
+        self.chat = attach(self.app)
+        self.chat.search.default = {**self.chat.search.default, "max_mb": 50}  # (its state is uploaded: smaller)
         svc = got.get("push")
         self.vapid = (svc or {}).get("vapid")
         if svc and (repo.dm.st.get("push") or {}).get("url") != svc["url"]:
@@ -257,9 +259,10 @@ class PageDevice:
 
     def _persisted(self) -> dict[str, bytes]:
         """The device's files kept on the server: keys and the private tier."""
-        log = getattr(self.repo.dm, "_log", None)
-        if log is not None and log._db is not None:
-            log._db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        search = self.chat.search._ix if self.chat is not None else None
+        for db in (getattr(self.repo.dm, "_log", None), search):
+            if db is not None and db._db is not None:
+                db._db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
         out = {}
         for f in [self.path / "keys.sealed", *sorted((self.path / "private").rglob("*"))]:
             rel = f.relative_to(self.path).as_posix()

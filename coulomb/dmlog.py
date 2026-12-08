@@ -30,12 +30,11 @@ from __future__ import annotations
 
 import hashlib
 import hmac
-import re
 import sqlite3
-import unicodedata
 from pathlib import Path
 
 from .codec import decode, encode
+from .words import PREFIX, matches, query_terms, word_keys, words  # noqa: F401 -- (search's, used from here)
 
 SHOWN, CONTROL_ROW, SILENT = 0, 1, 2  # kind: in a conversation's pages; folded into them; kept only
 
@@ -55,51 +54,6 @@ CREATE INDEX IF NOT EXISTS convs_at ON convs(at);
 CREATE TABLE IF NOT EXISTS marks(set_ TEXT NOT NULL, h BLOB NOT NULL, v BLOB, PRIMARY KEY(set_, h)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS words(h BLOB NOT NULL, seq INTEGER NOT NULL, PRIMARY KEY(h, seq)) WITHOUT ROWID;
 """
-PREFIX = 10  # a word is found by its first 2..PREFIX characters (and longer queries by those)
-WORDS_MAX = 400  # index keys an item at most
-QUERY_TERMS = 8
-_WORD = re.compile(r"\w+")
-_CJK = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af\uf900-\ufaff]")
-
-
-def normalize(text: str) -> str:
-    """Case and accents folded: "Café" and "cafe" are the same word."""
-    t = unicodedata.normalize("NFKD", text)
-    return "".join(c for c in t if not unicodedata.combining(c)).casefold()
-
-
-def words(text: str) -> list[str]:
-    """The words of a text, folded. Scripts written without spaces (CJK)
-    give their characters' pairs, so any two-character run is found."""
-    out = []
-    for w in _WORD.findall(normalize(text)):
-        if _CJK.search(w):
-            out += [w[i:i + 2] for i in range(max(len(w) - 1, 1))]
-        else:
-            out.append(w)
-    return out
-
-
-def word_keys(text: str) -> set[str]:
-    """What an item is indexed under: each word's prefixes."""
-    keys: set[str] = set()
-    for w in words(text):
-        keys.update(w[:k] for k in range(min(2, len(w)), min(len(w), PREFIX) + 1))
-        if len(keys) >= WORDS_MAX:
-            break
-    return keys
-
-
-def query_terms(q: str) -> list[str]:
-    return list(dict.fromkeys(words(q)))[:QUERY_TERMS]
-
-
-def matches(terms: list[str], text: str) -> bool:
-    """Every term begins a word of `text` (as the index found it)."""
-    have = words(text)
-    return all(any(w.startswith(t) for w in have) for t in terms)
-
-
 def item_text(x: dict) -> str:
     """The searchable text of a history item (a message's, or an edit's new text)."""
     inner = x.get("inner") or {}
@@ -213,12 +167,17 @@ class DmLog:
             return self.db.execute("DELETE FROM items WHERE id=?", (self.h(iid),)).rowcount > 0
 
     # --- search -----------------------------------------------------------------------------
+    # (what's indexed follows the device's choice: `floor`, a time below which nothing is, and
+    # `indexing`, whether at all: chat.search.Search sets both)
+
+    floor = 0
+    indexing = True
 
     def _wh(self, key: str) -> bytes:
         return hmac.new(self._k, b"word:" + key.encode(), hashlib.sha256).digest()[:8]
 
     def _index(self, seq: int, x: dict):
-        if x.get("deleted"):
+        if x.get("deleted") or not self.indexing or int(x.get("at") or 0) < self.floor:
             return
         self.db.executemany("INSERT OR IGNORE INTO words(h, seq) VALUES(?,?)",
                             [(self._wh(k), seq) for k in word_keys(item_text(x))])
@@ -228,36 +187,64 @@ class DmLog:
         if r is not None:
             self.db.execute("DELETE FROM words WHERE seq=?", (r[0],))
 
+    def _below(self) -> int:
+        return int.from_bytes(self.db.execute("SELECT v FROM marks WHERE set_='index' AND h=?",
+                                              (b"below",)).fetchone()[0], "big")
+
+    def _set_below(self, seq: int):
+        self.db.execute("UPDATE marks SET v=? WHERE set_='index' AND h=?", (seq.to_bytes(8, "big"), b"below"))
+
     def index_backlog(self, n: int = 500) -> int:
-        """Index up to `n` more rows kept before the index (newest first);
+        """Index up to `n` more rows not indexed yet (kept before the index,
+        or before indexing was turned on), newest first, down to `floor`;
         how many are left."""
-        below = int.from_bytes(self.db.execute("SELECT v FROM marks WHERE set_='index' AND h=?",
-                                               (b"below",)).fetchone()[0], "big")
-        if below <= 1:
+        below = self._below()
+        if below <= 1 or not self.indexing:
             return 0
-        rows = self.db.execute("SELECT seq, data FROM items WHERE seq<? ORDER BY seq DESC LIMIT ?",
-                               (below, n)).fetchall()
+        rows = self.db.execute("SELECT seq, data FROM items WHERE seq<? AND at>=? ORDER BY seq DESC LIMIT ?",
+                               (below, self.floor, n)).fetchall()
         with self.db:
             for seq, d in rows:
                 self._index(seq, self._open(d))
-            low = rows[-1][0] if rows else 1
-            self.db.execute("UPDATE marks SET v=? WHERE set_='index' AND h=?", (low.to_bytes(8, "big"), b"below"))
-        return self.db.execute("SELECT COUNT(*) FROM items WHERE seq<?", (low,)).fetchone()[0]
+            low = rows[-1][0] if len(rows) == n else 1
+            self._set_below(low)
+        return self.db.execute("SELECT COUNT(*) FROM items WHERE seq<? AND at>=?", (low, self.floor)).fetchone()[0]
 
-    def search(self, terms: list[str], limit: int, before: int | None = None) -> list[tuple[int, dict]]:
-        """[(seq, item)] whose text the index says has every term, newest
-        first, below `before` (a seq). Candidates only: check them."""
+    def unindex_all(self):
+        """(Indexing turned off.) No words kept; turned on again, everything is indexed anew."""
+        with self.db:
+            self.db.execute("DELETE FROM words")
+            self._set_below(self.db.execute("SELECT COALESCE(MAX(seq), 0) + 1 FROM items").fetchone()[0])
+
+    def unindex_before(self, at: int) -> int:
+        """Words of items older than `at` leave (the floor went up)."""
+        return self.db.execute("DELETE FROM words WHERE seq IN (SELECT seq FROM items WHERE at<?)", (at,)).rowcount
+
+    def index_rows(self) -> int:
+        return self.db.execute("SELECT COUNT(*) FROM words").fetchone()[0]
+
+    def oldest_indexed(self, n: int) -> int | None:
+        """The time of the `n`th oldest indexed item (for a floor that drops about n)."""
+        r = self.db.execute("SELECT at FROM items WHERE seq IN (SELECT DISTINCT seq FROM words) ORDER BY at "
+                            "LIMIT 1 OFFSET ?", (n,)).fetchone()
+        return r[0] if r else None
+
+    def search(self, terms: list[str], limit: int, before: tuple[int, bytes] | None = None) \
+            -> list[tuple[tuple[int, bytes], dict]]:
+        """[((at, key), item)] whose text the index says has every term,
+        newest first, older than `before`. Candidates only: check them."""
         if not terms:
             return []
         keys = [self._wh(t[:PREFIX]) for t in terms]
         sql = " INTERSECT ".join(["SELECT seq FROM words WHERE h=?"] * len(keys))
         args: list = list(keys)
+        where = ""
         if before is not None:
-            sql = f"SELECT seq FROM ({sql}) WHERE seq<?"
-            args.append(before)
-        rows = self.db.execute(f"SELECT i.seq, i.data FROM items i JOIN ({sql}) w ON w.seq=i.seq "
-                               "ORDER BY i.seq DESC LIMIT ?", (*args, limit)).fetchall()
-        return [(seq, self._open(d)) for seq, d in rows]
+            where = "WHERE i.at<? OR (i.at=? AND i.id<?)"
+            args += [before[0], before[0], before[1]]
+        rows = self.db.execute(f"SELECT i.at, i.id, i.data FROM items i JOIN ({sql}) w ON w.seq=i.seq {where} "
+                               "ORDER BY i.at DESC, i.id DESC LIMIT ?", (*args, limit)).fetchall()
+        return [((at, k), self._open(d)) for at, k, d in rows]
 
     def get(self, iid: bytes) -> dict | None:
         got = self._rows("SELECT data FROM items WHERE id=?", self.h(iid))

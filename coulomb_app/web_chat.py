@@ -23,6 +23,7 @@ import time
 import urllib.parse
 from typing import TYPE_CHECKING
 
+from chat.search import DAYS, MAX_MB
 from microblog import render
 from microblog.schema import REACTION_MAX
 from microblog.text import esc, render_text
@@ -115,6 +116,7 @@ class Chat(Part):
             "messages/dismiss": (lambda: p.dismiss_unopened(form["id"]) and None, None),
             "chat/away-seen": (lambda: p.dismiss_away(), None),
             "chat/rooms-in-list": (lambda: p.set_rooms_in_list(form.get("mode", "all")) and None, "Saved."),
+            "chat/search-index": (lambda: p.set_search_policy(**_policy_form(form)) and None, "Saved."),
             "groups/new": (lambda: self._create(acct, form), None),
             "groups/send": (lambda: _quietly(p.send_group(gid, _text(form, "text"), reply, imgs)), None),
             "groups/add": (lambda: p.group_add(gid, form["identity"]), "Added."),
@@ -223,7 +225,8 @@ class Chat(Part):
                    "<select id=rooms-mode name=mode>"
                    f"<option value=all{' selected' if mode == 'all' else ''}>All of them</option>"
                    f"<option value=to_me{' selected' if mode == 'to_me' else ''}>Only with replies to me</option>"
-                   "</select><button class=quiet>Save</button></form>") if not kind else ""
+                   "</select><button class=quiet>Save</button></form>"
+                   + self._index_form(sess, p.search_policy())) if not kind else ""
         away = p.chat_away()
         if away:
             away = (f"<div class=chat-health>This device was away from {stamp(away['from'], 'date')} to "
@@ -248,16 +251,36 @@ class Chat(Part):
         local = self.web.local_names()
         rows = []
         for r in got["results"]:
-            base = "/app/messages/" if r["kind"] == "person" else "/app/groups/"
-            name = _who(r["name"], r["id"], local) if r["kind"] == "person" else r["name"] or "Unnamed group"
-            href = f"{base}{urllib.parse.quote(r['id'])}?from={urllib.parse.quote(r['place'])}"
-            rows.append(f"<a class=chat-row href='{href}'><span class=kind>{LOCK}</span><span class=chat-name>"
+            base = {"person": "/app/messages/", "group": "/app/groups/", "circle": "/app/circle/",
+                    "room": "/app/rooms/"}[r["kind"]]
+            name = _who(r["name"], r["id"], local) if r["kind"] == "person" else \
+                r["name"] or {"group": "Unnamed group", "circle": "A circle", "room": "A room"}[r["kind"]]
+            href = base + urllib.parse.quote(r["id"]) + (f"?from={urllib.parse.quote(r['place'])}" if r["place"] else "")
+            rows.append(f"<a class=chat-row href='{href}'><span class=kind>{GLOBE if r['kind'] == 'room' else LOCK}"
+                        "</span><span class=chat-name>"
                         f"{_e(name)}<span class=last>{'You: ' if r['mine'] else ''}{_e(_short(r['text'], 140))}"
                         f"</span></span><span class=when>{at_label(r['at'])}</span></a>")
         more = (f"<a class=earlier href='/app/messages?q={urllib.parse.quote(q)}&before={got['more']}'>More</a>"
                 if got["more"] else "")
         return (f"<div class=chat-top><a href=/app/messages>← Chat</a></div>{self._search_form(q)}"
                 + (f"<div class=chat-rows>{''.join(rows)}</div>{more}" if rows else "<p class=muted>Nothing found.</p>"))
+
+    @staticmethod
+    def _index_form(sess: Session, pol: dict) -> str:
+        """What this device indexes for search (its own choice: `chat.search`)."""
+        def opt(v, label, cur):
+            return f"<option value='{'' if v is None else v}'{' selected' if v == cur else ''}>{label}</option>"
+
+        checks = "".join(f"<label><input type=checkbox name={k}{' checked' if pol[k] else ''}> {label}</label>"
+                         for k, label in (("messages", "Messages"), ("circles", "Circle posts"), ("rooms", "Rooms")))
+        days = "".join(opt(d, "Everything" if d is None else f"Last {d} days", pol["days"]) for d in DAYS)
+        mb = "".join(opt(m, "No limit" if m is None else f"Up to {m} MB", pol["max_mb"]) for m in MAX_MB)
+        return (f"<details class=search-index><summary>Search on this device ({_size(pol['bytes'])})</summary>"
+                f"<form method=post action=/app/chat/search-index>{csrf(sess)}"
+                f"<input type=hidden name=back value=/app/messages>{checks}"
+                f"<label>Index <select name=days>{days}</select></label>"
+                f"<label>Space <select name=max_mb>{mb}</select></label><button class=quiet>Save</button>"
+                "</form></details>")
 
     def _new_chat(self, acct: Account, sess: Session) -> str:
         p = acct.p
@@ -852,6 +875,19 @@ class Chat(Part):
         acct.p.react_message(form["conv"], form["ref"], key, on)
         if on:
             acct.recent = [key, *(k for k in acct.recent if k != key)][:12]
+
+
+def _policy_form(form: dict) -> dict:
+    """The search index's choices from `_index_form` (unchecked boxes aren't sent)."""
+    def num(v):
+        return int(v) if str(v or "").strip() else None
+
+    return {"messages": bool(form.get("messages")), "circles": bool(form.get("circles")),
+            "rooms": bool(form.get("rooms")), "days": num(form.get("days")), "max_mb": num(form.get("max_mb"))}
+
+
+def _size(n: int) -> str:
+    return f"{n / 1_000_000:.1f} MB" if n >= 100_000 else f"{max(n // 1000, 0)} kB"
 
 
 def _page_of(query: dict, target: str) -> dict:

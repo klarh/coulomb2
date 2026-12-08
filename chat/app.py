@@ -60,6 +60,9 @@ class Chat:
         from .circles import CircleChats
 
         self.circle_chats = CircleChats(self)
+        from .search import Search
+
+        self.search = Search(self)  # (this device's own index: messages, circle posts, rooms)
 
     # --- as a projection (what the social side's sync asks) ---------------------------------
 
@@ -81,8 +84,7 @@ class Chat:
 
     def after_sync(self):
         self.receive()
-        if not self.repo.box_refused():
-            self.repo.dm.log.index_backlog()  # (history from before search: a batch a round)
+        self.search.upkeep()  # (what's new, and some of what was held before: indexed)
         if self.fetcher is not None:
             self.rooms.read_logs(self.fetcher)
 

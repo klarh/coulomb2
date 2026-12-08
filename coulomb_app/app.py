@@ -1730,13 +1730,15 @@ class CoulombApp(toga.App):
         box = self.chats_box
         box.clear()
         for r in got["results"]:
-            name = r["name"] or (short_id(r["id"]) if r["kind"] == "person" else "Unnamed group")
-            box.add(row(Text(LOCK, margin_right=8),
+            name = r["name"] or (short_id(r["id"]) if r["kind"] == "person" else
+                                 {"group": "Unnamed group", "circle": "A circle", "room": "A room"}[r["kind"]])
+            go = (lambda w, r=r: self.open_route(["circle", r["id"]])) if r["kind"] == "circle" else \
+                (lambda w, r=r: self.open_chat(r["kind"], r["id"], r["name"]))
+            box.add(row(Text(GLOBE if r["kind"] == "room" else LOCK, margin_right=8),
                         col(Text(name, style=Pack(font_weight="bold")),
                             muted(("You: " if r["mine"] else "") + r["text"][:120]), flex=1),
                         muted(_at(r["at"]), margin_right=8),
-                        button("Open", lambda w, r=r: self.open_chat(r["kind"], r["id"], r["name"]), "quiet"),
-                        margin_bottom=M, align_items="center"))
+                        button("Open", go, "quiet"), margin_bottom=M, align_items="center"))
         if not got["results"]:
             box.add(muted("Nothing found.", margin_bottom=8))
 
@@ -1888,6 +1890,35 @@ class CoulombApp(toga.App):
                 pick.on_change = lambda w: asyncio.ensure_future(changed(w))
                 self.chats_setting.add(row(muted("In this list:", margin_right=M), pick, margin_top=10,
                                            align_items="center"))
+            pol = await self.run("Loading", "search_policy", self.pid)
+            if pol is not FAILED:
+                self.chats_setting.add(self._index_setting(pol))
+
+    def _index_setting(self, pol: dict):
+        """What this device indexes for search: its own choice (`chat.search`)."""
+        from chat.search import DAYS, MAX_MB
+
+        switches = {k: theme.switch(label, value=pol[k]) for k, label in
+                    (("messages", "Messages"), ("circles", "Circle posts"), ("rooms", "Rooms"))}
+        days = {"Everything" if d is None else f"Last {d} days": d for d in DAYS}
+        sizes = {"No limit" if m is None else f"Up to {m} MB": m for m in MAX_MB}
+        pick_days = theme.selection(list(days))
+        pick_days.value = next(k for k, v in days.items() if v == pol["days"])
+        pick_size = theme.selection(list(sizes))
+        pick_size.value = next(k for k, v in sizes.items() if v == pol["max_mb"])
+
+        async def save(w):
+            got = await self.run("Saving", "set_search_policy", self.pid,
+                                 *[sw.value for sw in switches.values()],
+                                 days[str(pick_days.value)], sizes[str(pick_size.value)])
+            if got is not FAILED:
+                self.set_status(f"Saved · about {got['bytes'] / 1_000_000:.1f} MB", "ok")
+
+        return col(muted(f"Search on this device · about {pol['bytes'] / 1_000_000:.1f} MB", margin_top=10),
+                   *[row(sw) for sw in switches.values()],
+                   row(muted("Index", margin_right=M), pick_days, align_items="center"),
+                   row(muted("Space", margin_right=M), pick_size, align_items="center"),
+                   button("Save", save, "quiet", margin_top=4))
 
     # --- starting a chat ---
 

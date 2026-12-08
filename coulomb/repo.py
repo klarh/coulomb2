@@ -126,7 +126,8 @@ class Locked(RepoError, BoxError):
 
 SAME = "same"  # (a tier's vault: the everyday one)
 PRIVATE_KEYS = ("box", "dbox", "box_pending")  # the private tier (C.K.4): private/keys.sealed
-PRIVATE_FILES = ("dm.sealed", "dm.cbor", "dm.sqlite", "circles.sealed", "circles.cbor")  # also there
+PRIVATE_FILES = ("dm.sealed", "dm.cbor", "dm.sqlite", "circles.sealed", "circles.cbor",  # also there
+                 "search.sqlite")
 
 
 class PublishConflict(RepoError):
@@ -516,6 +517,8 @@ class Repo:
                 from .dmlog import reseal
 
                 reseal(db, old, new)
+            for f in self.private_dir.glob("search.sqlite*"):  # (its sealed refs: indexed again)
+                f.unlink()
         self._legacy = False
         self._save_keys()
 
