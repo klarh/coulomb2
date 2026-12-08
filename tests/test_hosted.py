@@ -1284,3 +1284,13 @@ def test_added_to_a_circle_by_someone_not_followed(server):
     assert "family only" in page
     _, page = bob.get("/app/circles")
     assert "action=/app/circles/join" not in page
+
+
+def test_mention_someone_on_this_server(server):
+    alice, bob = Browser(server), Browser(server)
+    alice.post("/app/signup", name="alice", password="correct horse")
+    bob.post("/app/signup", name="bob", password="battery staple")
+    bob.post("/app/post", text="hello @alice")  # (not followed: a site on this server)
+    _, page = bob.get("/app/")
+    ident = server.web.accounts["alice"].identity
+    assert f'<a class="mention h-card u-url" href="/app/people/{ident}">@alice</a>' in page

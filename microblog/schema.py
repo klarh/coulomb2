@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import re
 
+from coulomb import mentions as core_mentions
 from coulomb.codec import encode
 from coulomb.ids import is_oid
 
@@ -45,7 +46,8 @@ def _links(links: list) -> list:
 
 
 def post(text: str, reply_to: bytes | None = None, root: bytes | None = None, quote: bytes | None = None,
-         mentions: list[bytes] = (), embeds: list[dict] = ()) -> dict:
+         mentions: list[bytes] = (), embeds: list[dict] = (), at: dict[str, bytes] | None = None) -> dict:
+    """`mentions`, `at`: the core's (`coulomb.mentions.attach`)."""
     if not isinstance(text, str) or len(text) > TEXT_MAX:
         raise ValueError(f"post text must be a string of at most {TEXT_MAX} characters")
     links = [["tag", t] for t in tags_in(text)]
@@ -54,13 +56,12 @@ def post(text: str, reply_to: bytes | None = None, root: bytes | None = None, qu
         links.append(["root", root or reply_to])
     if quote is not None:
         links.append(["quote", quote])
-    links += [["mention", m] for m in mentions]
     rec = {"type": POST, "text": text}
     if links:
         rec["links"] = _links(links)
     if embeds:
         rec["embeds"] = list(embeds)
-    return rec
+    return core_mentions.attach(rec, mentions, at)
 
 
 def repost(target: bytes) -> dict:

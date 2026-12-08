@@ -48,12 +48,21 @@ from coulomb.ids import (
     unckey,
 )
 from coulomb.index import links_prefix, time_prefix
+from coulomb.mentions import at_map
 from coulomb.pages import mark_level, page_name
 from coulomb.store import Store
 
 from . import render
 from .render import HEART, TREE_DEPTH
-from .schema import FOLLOW, POST, PROFILE, REPOST, first_oid, link_targets, reaction_key
+from .schema import (
+    FOLLOW,
+    POST,
+    PROFILE,
+    REPOST,
+    first_oid,
+    link_targets,
+    reaction_key,
+)
 from .site_js import SITE_JS
 from .text import esc, identicon, render_text
 
@@ -185,12 +194,12 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
 
     # --- cards --------------------------------------------------------------------------
 
-    @eng.rule("microblog.card-data@1")
+    @eng.rule("microblog.card-data@1", revision=1)
     def card_data(ctx: Ctx, eid: bytes):
         """What a post (or repost) card shows, independent of where it's shown:
         the static pages render it as HTML (`card@1`), the app natively.
         {"state": "ok" | "deleted" | "missing", "id", "owner", "kind": "post" |
-        "repost", "name", "avatar", "created", "edited", "text", "tags",
+        "repost", "name", "avatar", "created", "edited", "text", "tags", "at" ({handle: identity}),
         "embeds", "reply_to", "reply_name", "quote", "target" (a repost's post)}."""
         e = ctx.entity(eid)
         base = {"id": eid, "owner": owner_of(eid)}
@@ -207,7 +216,7 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
         return {**out, "kind": "post", "edited": e.entry.get("m") != e.entry.get("c"),
                 "text": text if isinstance(text, str) else "",
                 "tags": [t for t in link_targets(e.record, "tag") if isinstance(t, str)],
-                "embeds": embeds, "reply_to": parent,
+                "at": at_map(e.record), "embeds": embeds, "reply_to": parent,
                 "reply_name": ctx.get("microblog.profile@1", owner_of(parent))["name"] if parent else None,
                 "quote": first_oid(e.record, "quote")}
 
@@ -241,7 +250,7 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
         if d["kind"] == "repost":
             c["target"] = card_dict(ctx, d["target"], nested) if d["target"] else None
             return c
-        c.update(edited=d["edited"], text=d["text"], tags=d["tags"], reply_name=d["reply_name"],
+        c.update(edited=d["edited"], text=d["text"], tags=d["tags"], _at=d.get("at") or {}, reply_name=d["reply_name"],
                  reply_to=object_text(d["reply_to"]) if d["reply_to"] else None,
                  embeds=[{**m, "id": object_text(m["id"]), "_oid": m["id"]} for m in d["embeds"]],
                  quote=card_dict(ctx, d["quote"], True) if d["quote"] is not None and not nested else None)
@@ -265,13 +274,22 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
         def tag_href(self, c):
             return (lambda t: f"{_rel(self.depth)}tag/{tag_slug(t)}.html") if c["mine"] else None
 
+        def at_href(self, c):
+            """@mentions link to the person's site (this one's front page for its owner)."""
+            def href(h):
+                iid = c.get("_at", {}).get(h)
+                if iid is None:
+                    return None
+                return _rel(self.depth) + "index.html" if iid == me else self.ctx.get("microblog.location@1", iid)
+            return href if c.get("_at") else None
+
         def image(self, c, emb):
             return _rel(self.depth) + layout.obj(emb["_oid"]) if c["mine"] else None
 
         def avatar(self, c):
             return avatar_html(self.ctx, c["_owner"], self.depth)
 
-    @eng.rule("microblog.card@1", revision=1)
+    @eng.rule("microblog.card@1", revision=2)
     def card(ctx: Ctx, key):
         """One post (or repost) as HTML. key = [entity, depth, nested(, in a reply tree)]."""
         eid, depth, nested = key[:3]

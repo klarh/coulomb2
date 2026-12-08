@@ -57,6 +57,10 @@ class Links:
     def post(self, cid: str) -> str | None:
         return None
 
+    def at_href(self, c: dict):
+        """A function handle -> href (or None) for this card's @mentions, or None (not linked)."""
+        return
+
     def tag_href(self, c: dict):
         """A function tag -> href for this card's #tags, or None (not linked)."""
         return
@@ -129,7 +133,7 @@ def card_html(c: dict, links: Links, nested: bool = False, tree: bool = False) -
         parts.append(f'<div class=meta>replying to '
                      f'{a(links.post(c["reply_to"]), esc(c.get("reply_name") or "a post"), "u-in-reply-to")}</div>')
     if c.get("text"):
-        parts.append(f'<div class="text e-content">{render_text(c["text"], links.tag_href(c))}</div>')
+        parts.append(f'<div class="text e-content">{render_text(c["text"], links.tag_href(c), at_href=links.at_href(c))}</div>')
     imgs = []
     for emb in c.get("embeds") or []:
         src = links.image(c, emb)

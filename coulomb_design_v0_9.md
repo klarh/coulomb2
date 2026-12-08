@@ -534,6 +534,7 @@ Record = {
     "nonce": bytes16,                              # SHOULD; distinguishes identical content (anti-confirmation, reposts)
     "links": [[rel, target], ...],                 # optional; sorted, unique
     "embeds": [{"id": ObjectId, "mime": text, "size": int, "name"?: text}, ...],  # optional, owner's blobs
+    "handles": {handle: IdentityId, ...},          # optional; what @handles in the text meant (each also a mention link)
     ...app fields...
 }
 target = ObjectId (bytes, 66) | IdentityId (bytes, 33) | URL (text)
@@ -549,6 +550,22 @@ target = ObjectId (bytes, 66) | IdentityId (bytes, 33) | URL (text)
 | `mention` | IdentityId | mentions an identity |
 | `about` | URL | discussion/bookmark/annotation of a URL (normalize: lowercase scheme+host, drop fragment) |
 | `tag` | text | hashtag (lowercased; target is text) |
+
+**Mentions** (core, `coulomb.mentions`; any record type). A mention is the `mention` link, so
+it is indexed under the person: their apps find it with a range read, `mentions(iid)` answers
+it, and it notifies them. Text that says `@bob` also carries the core field
+`"handles": {handle: identity}`, recording whom the author's app meant when it was written. The
+text then keeps pointing at that person after either of them renames, and an edit keeps it.
+`@c1i…` names an identity outright. The repo refuses a `handles` entry that isn't also a
+`mention` link, so the index is never missing one. The author's app resolves a handle among
+the people it knows: itself, the people it follows, and on a hosted server, the sites on that
+host. A person answers to their site's name (the last path segment, or the host's first label)
+and to their display name without spaces or punctuation. Only a unique match counts. Each
+projection renders mentions its own way; the microblog links them to the person's site.
+
+Mentions aren't tags with an `@`, for three reasons. A mention targets an identity, while names
+collide and change. Its index is keyed by the person, who is notified and can find it. And
+notices are what get abused, so they need their own rel to mute or limit.
 
 **Core indexes** (rule `coulomb.mine@3` always emits these; apps may add more):
 
@@ -2362,21 +2379,28 @@ served directly, or the user's own domain runs the script.
 
 **What the hosted web front end holds today** (checked in code). A web account is one ordinary
 device on the server (`coulomb_app/hosted.py`, `Repo.new`). It holds every key that device has:
-- the **controller** (changes the authority: devices, locations, services);
-- the **writer** and **publisher** (signs posts and publishes);
-- the **box ring** (the personal box: private follows, settings);
-- **dbox** (the X-Wing key that opens DMs).
+- in `keys.sealed`: the **controller** (authority changes: devices, locations, services, box
+  rotation) and the publisher's **admin cert**; the **writer** and **publisher** (they sign
+  commits and publishes); the **box keyring** (opens the personal box: private follows, mutes,
+  bookmarks, settings, room and circle joins); and **dbox** (receives the keyring when it rotates);
+- in `dm.sealed`: messaging state, meaning the PQXDH identity and prekeys, Double Ratchet
+  sessions, and MLS group states and key packages for rooms and circles;
+- in `dm.sqlite`: message history, each row sealed, with lookups as keyed hashes.
 
-These are sealed at rest under the password-derived master key. While someone is signed in, the
-master key is in memory, and a remembered session keeps it sealed under the cookie. So whoever
-runs the server can act as any account while it is signed in, or whenever it can capture a
-password at sign-in: it can post, read DMs and private follows, and add or remove devices. The
-**recovery keys** that `Repo.new` makes were discarded at web signup, so nobody held them and a
-web user could never take the identity back. **Fixed:** signup now shows the recovery key once
-(`/app/recovery`), and the server keeps no copy.
+All of it is sealed under the account's master key. That key is random and wrapped by
+PBKDF2-SHA256 (300,000 iterations) of the password. While someone is signed in, the master key
+is in the server's memory, and background sync keeps using it. A remembered session's copy is
+sealed under a key derived from the session cookie. So whoever runs the server can act as any
+account while it is signed in, or whenever it can capture a password at sign-in: it can post,
+read DMs, rooms, circles and private follows, and add or remove devices. The **recovery keys**
+that `Repo.new` makes were discarded at web signup, so nobody held them and a web user could
+never take the identity back. **Fixed:** signup now shows the recovery key once
+(`/app/recovery`), and the server keeps no copy. Recovery makes a new controller generation and
+ends every other writer, including the server's device.
 
 **What the server needs a key for.** Signing posts and publishes (writer, publisher), opening the
-personal box (box), reading and sending DMs, and MLS upkeep for rooms (dbox and group secrets).
+personal box (box keyring), reading and sending DMs, and MLS upkeep for rooms and circles
+(messaging state).
 Pages are rendered from plaintext, so rendering needs whatever made that plaintext. Changing
 devices or services needs the controller.
 
@@ -2385,8 +2409,8 @@ devices or services needs the controller.
 | Option | What the user keeps | What the server can still do | Verdict |
 |---|---|---|---|
 | Recovery key held offline | The recovery key | Everything while you're signed in, but you can revoke its device and move your identity, and every signed act is in your public log | **Done**. Cheap and bounds the damage; doesn't prevent it |
-| Controller off the server | The controller, in the browser: a passkey's **WebAuthn PRF** output → HKDF → Ed25519 seed, used only when an admin act is needed (add/revoke a device, change services, rotate). WebCrypto Ed25519 (current Chrome, Firefox, Safari) or a small JS signer | Post, publish, read the box and DMs (it still holds writer and dbox), but it can't add devices, change where you live, or lock you out. Its device is already a scoped, revocable grant (C.P), so revoking it ends what it can do next | **Next step**. The hosted device becomes a non-admin device; the authority changes it prepares are signed in the page |
-| DM and box keys in the browser too | dbox and box ring, derived from the same PRF secret and unwrapped only in the page | Store and relay ciphertext and publish what you signed. It can't read DMs, private follows or circles. Notifications can't show previews; the server can't search or render private content | That's the in-browser app: run the client in the page (the Pyodide build, 477028d) with the server as storage and services. Nothing smaller keeps it out of private content |
+| Controller off the server | The controller, in the browser: a passkey's **WebAuthn PRF** output → HKDF → Ed25519 seed, used only when an admin act is needed (add/revoke a device, change services, rotate). WebCrypto Ed25519 (current Chrome, Firefox, Safari) or a small JS signer | Post, publish, read the box and DMs (it still holds the writer, the keyring and messaging state), but it can't add devices, change where you live, or lock you out. Its device is already a scoped, revocable grant (C.P), so revoking it ends what it can do next | **Next step**. The hosted device becomes a non-admin device; the authority changes it prepares are signed in the page |
+| DM and box keys in the browser too | Messaging state and the box keyring, unwrapped only in the page with a key from the same PRF secret | Store and relay ciphertext and publish what you signed. It can't read DMs, private follows or circles. Notifications can't show previews; the server can't search or render private content | That's the in-browser app: run the client in the page (the Pyodide build, 477028d) with the server as storage and services. Nothing smaller keeps it out of private content |
 | Every post signed in the browser | Writer and publisher too | Nothing in your name without you present: no background publishing, retries or scheduled upkeep | Same as the in-browser app |
 | Threshold keys (FROST for Ed25519, 2-of-2 or 2-of-3) | A share | Nothing alone, but every signature needs your share online, so it's browser signing with an extra round trip | **Not worth it.** The recovery policy already does k-of-n at the policy level (C.P), with plain keys, which is simpler. FROST would only matter if the identity format required one public key |
 | Proxy re-encryption | A re-encryption key per reader | Turn ciphertext for you into ciphertext for someone else without reading it | **Doesn't fit.** Sharing is already per-recipient HPKE and MLS. PRE solves delegated forwarding, not "work on my behalf without seeing" |

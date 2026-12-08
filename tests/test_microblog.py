@@ -217,3 +217,46 @@ def test_search_shards_chain_and_change_one_at_a_time(ab):
     changed = alice.render()
     shards = [p for p in changed if p.startswith("search/")]
     assert 1 <= len(shards) <= 2  # (its page's; and the one before, when the post starts a page)
+
+
+def test_mentions_by_name(ab):
+    world, alice, bob = ab
+    bob.follow(alice.me, world.url("alice"))
+    alice.follow(bob.me, world.url("bob"))
+    p = alice.post("hi @Bob and @nobody, mail a@bob.example #x")
+    rec = alice.store.entity(p).record
+    assert schema.link_targets(rec, "mention") == [bob.me] and rec["handles"] == {"bob": bob.me}
+    publish(world, alice, "alice")
+    pp = page(world, "alice", post_path(p))
+    assert f'<a class="mention h-card u-url" href="{world.url("bob")}">@Bob</a>' in pp
+    assert "@nobody" in pp and 'href="mailto' not in pp and "a@bob.example" in pp  # (neither is a mention)
+    bob.sync()
+    assert [n.kind for n in bob.notifications()] == ["mention"]
+
+    bob.set_profile("Robert")  # (names change; what the post meant doesn't)
+    publish(world, bob, "bob")
+    alice.sync()
+    alice.edit_post(p, "hi again @bob")
+    assert alice.store.entity(p).record["handles"] == {"bob": bob.me}
+    assert alice.resolve_mentions("@robert")[0] == [bob.me]  # (his new name answers too)
+
+
+def test_ambiguous_and_whole_identity_mentions(world):
+    from coulomb.ids import identity_text
+
+    alice, bob, carol = (App(world.identity(n), world.fetcher) for n in ("alice", "bob", "carol"))
+    bob.set_profile("Bob")
+    carol.set_profile("bob")  # (answers to "bob" too: so nobody does)
+    for x in (bob, carol):
+        x.build()
+        x.publish(world.host(x.repo.authority.locations[0].split("//")[1].split(".")[0]))
+        alice.follow(x.me, x.repo.authority.locations[0])
+    alice.sync()
+    assert alice.resolve_mentions("@bob") == ([], {})
+    assert alice.resolve_mentions("@carol") == ([carol.me], {"carol": carol.me})
+    whole = "@" + identity_text(bob.me)
+    p = alice.post(f"hello {whole}")
+    assert schema.link_targets(alice.store.entity(p).record, "mention") == [bob.me]
+    alice.build()
+    alice.publish(world.host("alice"))
+    assert f'href="{world.url("bob")}">{whole}</a>' in page(world, "alice", post_path(p))

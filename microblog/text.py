@@ -7,6 +7,8 @@ import hashlib
 import html
 import re
 
+from coulomb.mentions import MENTION_RE
+
 from .schema import TAG_RE
 
 _URL = re.compile(r"\bhttps?://[^\s<>\"']+[^\s<>\"'.,;:!?)\]]", re.IGNORECASE)
@@ -25,7 +27,7 @@ def esc(s) -> str:
     return html.escape(str(s), quote=True)
 
 
-def _inline(line: str, tag_href) -> str:
+def _inline(line: str, tag_href, at_href=None) -> str:
     """One escaped line: code spans are protected, then links ([text](url) and
     bare URLs), tags, emphasis."""
     parts = _CODE.split(line)
@@ -36,39 +38,47 @@ def _inline(line: str, tag_href) -> str:
             continue
         chunks, pos = [], 0
         for m in _LINK.finditer(part):
-            chunks.append(_plain(part[pos:m.start()], tag_href))
+            chunks.append(_plain(part[pos:m.start()], tag_href, at_href))
             if m.group(1) is not None:  # [text](url): the text, without links of its own
                 chunks.append(f'<a href="{esc(m.group(2))}"{_A}>{_plain(m.group(1), None)}</a>')
             else:
                 chunks.append(f'<a href="{esc(m.group(0))}"{_A}>{esc(m.group(0))}</a>')
             pos = m.end()
-        chunks.append(_plain(part[pos:], tag_href))
+        chunks.append(_plain(part[pos:], tag_href, at_href))
         out.append("".join(chunks))
     return "".join(out)
 
 
-def _plain(s: str, tag_href) -> str:
+def _plain(s: str, tag_href, at_href=None) -> str:
     s = esc(s)
     s = _BOLD.sub(r"<strong>\1</strong>", s)
     s = _EM.sub(r"<em>\1</em>", s)
     s = _DEL.sub(r"<del>\1</del>", s)
     if tag_href is not None:
         s = TAG_RE.sub(lambda m: f'<a class=tag href="{esc(tag_href(m.group(1).lower()))}">#{m.group(1)}</a>', s)
+    if at_href is not None:
+        s = MENTION_RE.sub(lambda m: _at(m, at_href), s)
     return s
 
 
-def render_text(text: str, tag_href=None, _depth: int = 0) -> str:
+def _at(m, at_href) -> str:
+    href = at_href(m.group(1).lower())
+    return f'<a class="mention h-card u-url" href="{esc(href)}">@{m.group(1)}</a>' if href else m.group(0)
+
+
+def render_text(text: str, tag_href=None, _depth: int = 0, at_href=None) -> str:
     """A markdown subset, the same for posts and messages: paragraphs on blank
     lines, <br> within; **bold**, *em*, ~~struck~~, `code`, ``` blocks ```,
     > quotes, - and 1. lists, [text](https://…) and bare http(s) URLs, #tags
-    (linked via tag_href(tag) if given). Built from escaped text only."""
+    (linked via tag_href(tag) if given), @mentions (via at_href(handle), when
+    it gives an address). Built from escaped text only."""
     lines = str(text).strip().split("\n")
     out: list[str] = []
     para: list[str] = []
 
     def flush():
         if para:
-            out.append("<p>" + "<br>".join(_inline(x, tag_href) for x in para) + "</p>")
+            out.append("<p>" + "<br>".join(_inline(x, tag_href, at_href) for x in para) + "</p>")
             para.clear()
 
     i = 0
@@ -91,12 +101,12 @@ def render_text(text: str, tag_href=None, _depth: int = 0) -> str:
             while i < len(lines) and (m := _QUOTE.match(lines[i])):
                 quoted.append(m.group(1))
                 i += 1
-            out.append(f"<blockquote>{render_text(chr(10).join(quoted), tag_href, _depth + 1)}</blockquote>")
+            out.append(f"<blockquote>{render_text(chr(10).join(quoted), tag_href, _depth + 1, at_href)}</blockquote>")
         elif m := _ITEM.match(line):
             flush()
             ordered, items = m.group(2) is not None, []
             while i < len(lines) and (m := _ITEM.match(lines[i])) and (m.group(2) is not None) == ordered:
-                items.append(f"<li>{_inline(m.group(3), tag_href)}</li>")
+                items.append(f"<li>{_inline(m.group(3), tag_href, at_href)}</li>")
                 i += 1
             out.append(f"<{'ol' if ordered else 'ul'}>{''.join(items)}</{'ol' if ordered else 'ul'}>")
         else:

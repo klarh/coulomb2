@@ -12,6 +12,7 @@ from __future__ import annotations
 
 from coulomb.box import BoxError, open_blob
 from coulomb.ids import ckey, identity_text, object_text, owner_of, split_oid
+from coulomb.mentions import at_map
 
 from . import media, schema
 from .render import HEART, TREE_DEPTH
@@ -42,15 +43,20 @@ class CirclePosts:
 
     # --- writing -----------------------------------------------------------------------
 
-    def post(self, cid: bytes, text: str, reply_to, root, quote, mentions, cleaned) -> bytes:
+    def post(self, cid: bytes, text: str, reply_to, root, quote, mentions, cleaned, at=None) -> bytes:
         embeds = []
         for data, mime, alt in cleaned:
             oid, key = self.app.repo.put_sealed_blob(data)
             self._keys[oid] = key
             embeds.append({"id": oid, "key": key, "mime": mime, "alt": alt})
-        return self.circles.seal(cid, schema.post(text, reply_to, root, quote, mentions, embeds))
+        return self.circles.seal(cid, schema.post(text, reply_to, root, quote, mentions, embeds, at))
 
-    def edit(self, cid: bytes, eid: bytes, text: str, mentions) -> bytes:
+    def at(self, cid: bytes, eid: bytes) -> dict:
+        """A circle post's {handle: identity} (what its @mentions meant)."""
+        rec = self._record(cid, eid)
+        return at_map(rec["inner"]) if rec else {}
+
+    def edit(self, cid: bytes, eid: bytes, text: str, mentions, at=None) -> bytes:
         rec = self._record(cid, eid)
         if rec is None or rec["author"] != self.app.me or rec["inner"]["type"] != POST:
             raise ValueError("can only edit your own posts")
@@ -58,7 +64,7 @@ class CirclePosts:
         if not text.strip() and not old.get("embeds") and first_oid(old, "quote") is None:
             raise ValueError("empty post")
         return self.circles.edit(cid, eid, schema.post(text, first_oid(old, "reply"), first_oid(old, "root"),
-                                                       first_oid(old, "quote"), mentions, old.get("embeds") or ()))
+                                                       first_oid(old, "quote"), mentions, old.get("embeds") or (), at))
 
     def delete(self, cid: bytes, eid: bytes):
         rec = self._record(cid, eid)
@@ -124,7 +130,8 @@ class CirclePosts:
                "url": None, "kind": "post", "name": app.name(author), "created": r["created"] or 0,
                "avatar": object_text(av) if av else None,
                "edited": r.get("edited") not in (None, r["created"]), "text": inner.get("text") or "",
-               "tags": [], "reply_to": object_text(parent) if parent else None,
+               "tags": [], "at": {h: identity_text(i) for h, i in at_map(inner).items()},
+               "reply_to": object_text(parent) if parent else None,
                "reply_name": app.name(owner_of(parent)) if parent else None,
                "embeds": [{"id": object_text(m["id"]), "alt": m.get("alt") or "", "mime": m.get("mime"),
                            "held": True} for m in inner.get("embeds") or [] if isinstance(m.get("id"), bytes)],

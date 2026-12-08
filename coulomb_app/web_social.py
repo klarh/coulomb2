@@ -638,6 +638,10 @@ class Links(render.Links):
     def circle(self, c):
         return "/app/circle/" + urllib.parse.quote(c["circle"]["id"])
 
+    def at_href(self, c):
+        at = c.get("at") or {}
+        return (lambda h: "/app/people/" + urllib.parse.quote(at[h]) if h in at else None) if at else None
+
     def tag_href(self, c):
         base = "/app/people/" + urllib.parse.quote(c["owner"]) + "/tags/"
         return lambda t: base + urllib.parse.quote(t, safe="")

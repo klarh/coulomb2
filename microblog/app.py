@@ -20,21 +20,21 @@ everything of theirs that targets you (replies, mentions, likes, ...).
 from __future__ import annotations
 
 import hashlib
-import re
 from dataclasses import dataclass
 
+from coulomb import mentions as core_mentions
 from coulomb.ids import (
     ckey,
     entity_of_key,
     identity_text,
     object_text,
     owner_of,
-    parse_identity,
     parse_object,
     prefix_range,
     unckey,
 )
 from coulomb.index import Entity, links_prefix, time_prefix
+from coulomb.mentions import at_map
 from coulomb.repo import Repo
 from coulomb.sync import ALL, Selection, subscriptions
 from coulomb.sync import follow as core_follow
@@ -54,7 +54,6 @@ from .views import ATOM_ENTRIES, make_engine, post_path
 DAY_MS = 86_400_000
 MORE_TTL_S = 300  # replies from people not followed (an aggregator's): kept this long
 NOTIFY_RELS = ("reply", "quote", "mention", "like", "repost", "react", "follow")
-MENTION_RE = re.compile(r"@(c1i[a-z2-7]{20,})")
 
 
 @dataclass
@@ -73,6 +72,7 @@ class App:
         # aggregation services this reader uses (C.A.3): {"heads", "query": {"url", "key"},
         # "cache": base url, "net": how to call them}; None: read every author directly
         self.aggregator: dict | None = None
+        self.directory = None  # (more people an @handle may mean: () -> {handle: identity}; a hosted server's)
         self._more_cache: dict[bytes, tuple[float, list]] = {}
         self._stranger_locs: dict[bytes, list[str]] = {}  # (where the query service said they live)
         from coulomb.sync import LookupCache
@@ -136,7 +136,7 @@ class App:
         cleaned = [(*media.clean(data), media.check_alt(alt)) for data, _mime, alt in images]
         if not text.strip() and not cleaned and quote is None:
             raise ValueError("empty post")
-        mentions = self._mentions(text)
+        mentions, at = self.resolve_mentions(text)
         cp = self.circle_posts
         inherited = cp.of(reply_to) or cp.of(quote)
         if inherited is not None and circle not in (None, inherited):
@@ -147,43 +147,42 @@ class App:
             if reply_to is not None:
                 got = self.repo.circles.find(reply_to)
                 root = first_oid(got[1]["inner"], "root") if got else None
-            return cp.post(circle, text, reply_to, root, quote, mentions, cleaned)
+            return cp.post(circle, text, reply_to, root, quote, mentions, cleaned, at)
         root = None
         if reply_to is not None:
             parent = self.store.entity(reply_to)
             root = first_oid(parent.record, "root") if parent and parent.record else None
         embeds = [{"id": self.repo.put_blob(data), "mime": mime, "alt": alt} for data, mime, alt in cleaned]
-        return self.repo.create(schema.post(text, reply_to, root, quote, mentions, embeds))
+        return self.repo.create(schema.post(text, reply_to, root, quote, mentions, embeds, at))
 
-    def _mentions(self, text: str) -> list[bytes]:
-        out = []
-        for m in MENTION_RE.findall(text):
-            try:
-                out.append(parse_identity(m))
-            except ValueError:
-                pass
-        return out
+    # --- mentions ---------------------------------------------------------------------------
+
+    def handles(self) -> dict[str, set[bytes]]:
+        """Who an @handle can mean (`coulomb.mentions.handles`): me, the people
+        I follow, and `directory()`'s (a hosted server's own sites)."""
+        people = {iid: (locs, self.name(iid)) for iid, locs in self.following().items()}
+        people[self.me] = (list(self.repo.authority.locations), self.name(self.me))
+        return core_mentions.handles(people, self.directory() if self.directory else None)
+
+    def resolve_mentions(self, text: str, keep: dict[str, bytes] | None = None) -> tuple[list[bytes], dict]:
+        """(identities, at map) for a text's @handles (`coulomb.mentions.resolve`)."""
+        return core_mentions.resolve(text, self.handles, keep)
 
     def edit_post(self, eid: bytes, text: str) -> bytes:
         """Change a post's text, keeping what it replies to, quotes and shows
         (tags and mentions follow the new text). Readers see "edited"."""
         cid = self.circle_posts.of(eid)
         if cid is not None:
-            return self.circle_posts.edit(cid, eid, text, self._mentions(text))
+            return self.circle_posts.edit(cid, eid, text, *self.resolve_mentions(text, self.circle_posts.at(cid, eid)))
         e = self.store.entity(eid)
         if owner_of(eid) != self.me or e is None or not e.live or (e.record or {}).get("type") != POST:
             raise ValueError("can only edit your own posts")
         old = e.record
         if not text.strip() and not old.get("embeds") and first_oid(old, "quote") is None:
             raise ValueError("empty post")
-        mentions = []
-        for m in MENTION_RE.findall(text):
-            try:
-                mentions.append(parse_identity(m))
-            except ValueError:
-                pass
+        mentions, at = self.resolve_mentions(text, at_map(old))
         return self.repo.edit(eid, schema.post(text, first_oid(old, "reply"), first_oid(old, "root"),
-                                               first_oid(old, "quote"), mentions, old.get("embeds") or ()))
+                                               first_oid(old, "quote"), mentions, old.get("embeds") or (), at))
 
     def react(self, target: bytes, key: str, on: bool = True) -> bytes | None:
         """Add (or, with on=False, take back) a reaction to a post."""
@@ -787,6 +786,7 @@ class App:
                 "url": locs[0] + post_path(eid) if locs else None, "kind": "post",
                 "name": self.stranger_name(owner, locs), "created": r.entry.get("c") or 0, "avatar": None,
                 "edited": False, "text": text, "tags": schema.tags_in(text),
+                "at": {h: identity_text(i) for h, i in at_map(rec).items()},
                 "reply_name": None, "reply_to": object_text(parent) if parent else None,
                 "embeds": [{"id": object_text(m["id"]), "alt": str(m.get("alt") or "")[:1000],
                             "mime": str(m.get("mime") or ""), "held": False}
@@ -1072,6 +1072,7 @@ class App:
             out["target"] = self.card(d["target"], nested, viewer) if d["target"] else None
             return out
         out.update(edited=d["edited"], text=d["text"], tags=d["tags"], reply_name=d["reply_name"],
+                   at={h: identity_text(i) for h, i in (d.get("at") or {}).items()},
                    reply_to=object_text(d["reply_to"]) if d["reply_to"] else None,
                    embeds=[{"id": object_text(m["id"]), "alt": m["alt"], "mime": m["mime"],
                             "held": self.store.get_object(m["id"]) is not None} for m in d["embeds"]],

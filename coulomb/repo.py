@@ -14,7 +14,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import hpke, layout, tree
+from . import hpke, layout, mentions, tree
 from .box import (
     BACKUP_WID,
     BOX_BACKUP,
@@ -932,6 +932,9 @@ class Repo:
             raise RepoError("a record is a map with a text 'type'")
         if record["type"] == SEALED and "links" in record:
             raise RepoError("a sealed record carries no links (they would say who it's about)")
+        bad = mentions.check(record)
+        if bad:
+            raise RepoError(bad)
         record = {**record}
         record.setdefault("nonce", os.urandom(16))
         data = encode(record)
