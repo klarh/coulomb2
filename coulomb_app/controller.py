@@ -48,7 +48,8 @@ from .secrets import (
 
 WEB = sys.platform == "emscripten"
 
-CLIENT_METHODS = {"overview", "security", "unlock", "private_state", "unlock_private", "lock_private",
+CLIENT_METHODS = {"overview", "security", "unlock", "private_state", "unlock_private", "lock_private", "app_hidden",
+                  "app_shown",
                   "change_passphrase", "create", "create_from_invite", "join", "join_with_code", "recover", "remove_identity",
                   "use", "flush"}
 PROFILE_METHODS = {"whoami", "check_grant", "grant", "install_admin", "add_device_code", "cancel_device_code",
@@ -81,7 +82,7 @@ class Locked(RuntimeError):
     """The master key isn't available yet (a browser: give the passphrase)."""
 
 
-PRIVATE_LOCK_AFTER = 300  # seconds without a call from the UI before the private tier closes (C.K.4)
+PRIVATE_LOCK_AFTER = 60  # seconds in the background before the private tier closes (C.K.4)
 
 
 def new_pid() -> str:
@@ -101,7 +102,7 @@ class Client:
         # the private tier's own master (C.K.4), where the platform ties one to the user; None: the everyday one
         self.private_master = platform_private_master(self.base) if master == "platform" else private_master
         self._private_vault: Vault | None = None
-        self._private_used = 0.0
+        self._hidden_at: float | None = None  # (when the app went to the background)
         self.private_lock_after = PRIVATE_LOCK_AFTER
         self._profiles: dict[str, Profile] = {}
         self.folders = self.base / "folders"  # shadow copies of browser folders (webfolder)
@@ -292,7 +293,6 @@ class Client:
             if key is None:
                 return None
             self._private_vault = Vault(key)
-        self._private_used = time.monotonic()
         return self._private_vault
 
     def private_state(self) -> str:
@@ -321,16 +321,19 @@ class Client:
         self._private_vault = None
         return True
 
-    def _private_touch(self, method: str):
-        """A call from the UI keeps the private tier open; a background sync
-        after `private_lock_after` seconds of none closes it."""
-        if self._private_vault is None:
-            return
-        if method == "sync":
-            if time.monotonic() - self._private_used > self.private_lock_after:
-                self.lock_private()
-        else:
-            self._private_used = time.monotonic()
+    def app_hidden(self):
+        """The app went to the background (or its window was hidden)."""
+        self._hidden_at = time.monotonic()
+
+    def app_shown(self):
+        """The app is in front again: the private tier closes if it was away
+        longer than `private_lock_after` (C.K.4); it stays open while in use."""
+        self._lock_if_away()
+        self._hidden_at = None
+
+    def _lock_if_away(self):
+        if self._hidden_at is not None and time.monotonic() - self._hidden_at > self.private_lock_after:
+            self.lock_private()
 
     def vault(self, create: bool = False) -> Vault:
         """The device vault. Raises Locked when there is no master key here
@@ -447,7 +450,8 @@ class Client:
 
 def _delegate(name: str):
     def method(self, pid: str, *args, **kw):
-        self._private_touch(name)
+        if name == "sync":
+            self._lock_if_away()  # (a background sync while the app's away)
         return getattr(self.profile(pid), name)(*args, **kw)
 
     method.__name__ = name

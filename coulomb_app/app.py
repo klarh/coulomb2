@@ -209,6 +209,9 @@ class CoulombApp(toga.App):
             self.thread = ThreadPoolExecutor(1, thread_name_prefix="coulomb")
             self.ctl = Client(os.environ.get("COULOMB_APP_DIR") or str(self.paths.data))
         asyncio.ensure_future(self.show_current())
+        if not WEB:  # (messages lock once the app has been away a while, C.K.4)
+            self.main_window.on_hide = lambda w, **kw: asyncio.ensure_future(self.call("app_hidden"))
+            self.main_window.on_show = lambda w, **kw: asyncio.ensure_future(self._shown())
         self.main_window.show()
 
     # --- plumbing -----------------------------------------------------------------------
@@ -1707,6 +1710,12 @@ class CoulombApp(toga.App):
         asyncio.ensure_future(self._chats_loaded())
         return col(card(tabs, self.chats_box, self.chats_setting))
 
+    async def _shown(self):
+        await self.call("app_shown")
+        if self.screen == "messages":
+            self.list_sig = None
+            await self._chats_loaded()
+
     async def on_unlock_private(self, widget):
         """The private tier (C.K.4): on Android, the device credential first
         if the screen wasn't unlocked lately; iOS asks by itself."""
@@ -1744,12 +1753,17 @@ class CoulombApp(toga.App):
     async def _chats_loaded(self):
         kind = getattr(self, "chat_filter", None)
         if not WEB and await self.call("private_state") == "locked":
-            if self.list_sig != "locked":
-                self.list_sig = "locked"
-                self.chats_box.clear()
-                self.chats_box.add(muted("Messages are locked.", margin_bottom=8),
-                                   button("Unlock", self.on_unlock_private, "primary"))
-            return
+            if self.list_sig is None:  # (first look: Android opens silently after a screen unlock, iOS asks)
+                with contextlib.suppress(Exception):
+                    await self.call("unlock_private")
+            if await self.call("private_state") == "locked":
+                if self.list_sig != "locked":
+                    self.list_sig = "locked"
+                    self.chats_box.clear()
+                    self.chats_box.add(muted("Messages are locked.", margin_bottom=8),
+                                       button("Unlock", self.on_unlock_private, "primary"))
+                return
+            self.list_sig = None
         chats = await self.run("Loading", "chats", self.pid, kind)
         sig = repr((kind, chats))
         if sig == self.list_sig and self.chats_box.children:

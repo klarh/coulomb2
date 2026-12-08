@@ -2086,12 +2086,14 @@ Every device's secrets are sealed in three tiers, each under its own master key
 - **Defaults:** given one vault, all three tiers use it and are always open (the command line,
   tests, servers). The everyday tier never needs the others to be open.
 - **Platform masters** (deployment, `coulomb_app.secrets.platform_private_master`; the app's
-  `Client` closes the private tier after five minutes without a call from the UI, and the
-  message list offers Unlock; the Android and iOS providers are untested on devices):
+  `Client` keeps the private tier open while the app is in front and closes it once the app has
+  been in the background over a minute; opening Messages opens it again, silently on Android
+  within a few minutes of a screen unlock, with Face ID or the passcode on iOS; the Android and
+  iOS providers are untested on devices):
 
   | Platform | Private tier master | Controller tier master |
   |---|---|---|
-  | Android | a Keystore key that needs user authentication, valid for a few minutes after unlocking the screen | the everyday master, until a prompt per use |
+  | Android | a Keystore key that needs user authentication: it opens within five minutes of a screen unlock (or after the credential prompt), and stays open in memory while the app is in use | the everyday master, until a prompt per use |
   | iOS | a Keychain item that needs user presence | as Android |
   | Desktop | the everyday master (the OS keyring); a separate password for messages is not built yet | the everyday master |
   | Desktop without a keyring | a password; never a key file beside the data (`FileMaster` only for tests and headless servers) | the same password |
