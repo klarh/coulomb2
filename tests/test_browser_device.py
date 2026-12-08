@@ -1,0 +1,113 @@
+"""The server's side of a web account's browser device (design C.L.7):
+its sealed state under a lease, its inbox, what it reads, and its feed.
+The browser device is played here by an ordinary Repo."""
+
+import pytest
+
+from coulomb.box import SEALED
+from coulomb.codec import decode, encode
+from coulomb.ids import b32
+from coulomb.index import time_prefix
+from coulomb.repo import Repo
+from coulomb.serve import respond
+from coulomb.sync import Selection, subscriptions
+
+from .test_hosted import Browser, Server
+
+
+@pytest.fixture
+def web(tmp_path):
+    s = Server(tmp_path)
+    yield s
+    s.web.stop()
+
+
+class Recorder:
+    """A publish target that keeps what was written (what the page sends)."""
+
+    name = "recorder"
+
+    def __init__(self):
+        self.files: dict[str, bytes] = {}
+
+    def put(self, path, data):
+        self.files[path] = data
+
+    def delete(self, path):
+        self.files.pop(path, None)
+
+
+def call(b, web, op, **req):
+    status, _, out = respond(web.roles, "POST", f"/app/private/{op}", encode(req),
+                             {"cookie": b.cookie, "x-csrf": b.csrf, "content-type": "application/cbor"}, web.web)
+    return status, decode(out) if out[:1] != b"f" else out
+
+
+def signed_up(web, name="alice"):
+    b = Browser(web)
+    b.post("/app/signup", name=name, password="correct horse battery", password2="correct horse battery")
+    b.get("/app/")
+    return b
+
+
+def test_lease_state_inbox_and_feed(web, tmp_path):
+    server = web
+    b = signed_up(server)
+    acct = server.web.accounts["alice"]
+    on = acct.run  # (the account's repo lives on its own thread)
+    repo = on(lambda: acct.p.repo)
+
+    status, got = call(b, server, "lease")
+    assert status == 200 and got["version"] == 0 and got["chunks"] == {} and got["wid"] is None
+    token, inbox = got["token"], got["inbox"]
+
+    # the browser device: granted by the server's device, trusted with the box, writing to its inbox
+    dev = Repo.join(tmp_path / "page", repo.iid, on(lambda: repo.envelope_bytes), "browser")
+    status, got = call(b, server, "device", token=token, request=dev.device_request())
+    assert status == 200
+    wid = got["wid"]
+    auth = on(lambda: repo.authority)
+    g = auth.writers[wid]
+    assert g["inbox"] == [inbox] and g.get("box", True) is not False and g["device"] not in auth.publishers
+    dev.store.save_identity(auth)
+    dev.keys["wid"] = wid
+
+    note = dev.create({"type": "note", "text": "from the page"})
+    sent = Recorder()
+    dev.publish(sent)
+    assert sent.files and all(p.startswith(("_c/", "coulomb/")) for p in sent.files)
+    status, got = call(b, server, "change", token=token, version=0, put={"state": b"sealed state v1"},
+                       files=sent.files)
+    assert status == 200 and got["version"] == 1, got
+    assert on(lambda: repo.store.entity(note).record["text"]) == "from the page"  # (pulled by the server's device)
+    any_path = next(iter(sent.files))
+    status, _, served = respond(server.roles, "GET", f"/app/inbox/alice/{any_path}", b"", {}, server.web)
+    assert status == 200 and served == sent.files[any_path]
+
+    # one change per version, from the lease's holder only
+    assert call(b, server, "change", token=token, version=0, put={"state": b"stale"})[0] == 409
+    assert call(b, server, "chunks", token=token, names=["state"])[1]["chunks"] == {"state": b"sealed state v1"}
+    status, got = call(b, server, "lease")
+    assert got["version"] == 1 and got["chunks"] == {"state": len(b"sealed state v1")} and got["wid"] == wid
+    assert call(b, server, "chunks", token=token, names=["state"])[0] == 409  # (the old lease ended)
+    token = got["token"]
+
+    # the feed: the identity's sealed records, then only what's new
+    on(lambda: repo.box.put({"type": "note", "text": "in the box"}))
+    status, feed = call(b, server, "feed", token=token, since=0)
+    sealed = [i for i in feed["items"] if decode(i["record"] or encode({})).get("type") == SEALED]
+    assert status == 200 and feed["reset"] and sealed and b32(repo.iid) in feed["envelopes"]
+    on(lambda: repo.box.put({"type": "note", "text": "later"}))
+    status, newer = call(b, server, "feed", token=token, since=feed["cursor"])
+    assert not newer["reset"] and len([i for i in newer["items"]
+                                       if decode(i["record"] or encode({})).get("type") == SEALED]) == 1
+
+    # what the browser asks to have read is read with the follows
+    signed_up(server, "bob")
+    bob_iid = server.web.accounts["bob"].run(lambda: server.web.accounts["bob"].p.repo.iid)
+    sel = Selection("time", time_prefix(SEALED)).to_cbor()
+    status, _ = call(b, server, "change", token=token, version=1,
+                     reads={b32(bob_iid): {"locations": [server.public + "s/bob/"], "selections": [sel]}})
+    assert status == 200
+    on(lambda: acct.p.sync())
+    assert bob_iid in on(lambda: subscriptions(repo.store))

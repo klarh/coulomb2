@@ -249,6 +249,8 @@ class Profile:
         (messages, groups) read along with it."""
         app = App(repo, self.client.fetcher)
         attach(app)
+        for make in self.client.projections:
+            app.add(make(app))
         app.aggregator = self._aggregator_services()
         return app
 

@@ -2544,7 +2544,7 @@ The derived-views rule (site HTML never on the app origin) stays either way. The
 docstring already says it is a convenience for testing, and it should keep saying so until the
 second step lands.
 
-### C.L.7 Private content in the browser (designed; steps 1–2 implemented)
+### C.L.7 Private content in the browser (designed; steps 1–3 implemented)
 
 **Goal.** Under C.L.6's threat model, the hosted server keeps posting, publishing, following and
 syncing for an account, but it can't read the account's DMs, rooms, circles or message history,
@@ -2584,25 +2584,37 @@ The browser device signs its own records, so the server can't forge its messages
 of the account: browser storage gets cleared, and a device per browser would pile up dead devices
 and lose history.
 
-**The browser device's vault, `private.sealed`.** Its private tier (C.K.4), sealed under the
-browser key (C.L.6), which the server never sees, and stored by the server opaquely with a
-version number.
+**The browser device's vault** (implemented server side: `coulomb_app/browser_device.py`). Its
+private tier (C.K.4), sealed under the browser key (C.L.6), which the server never sees, kept by
+the server as named chunks (`<account>/browser/state.sqlite`) with one version number. A change
+rewrites only the chunks it touches (the state, a page of history), so nothing costs in
+proportion to how much was ever said.
 
 **Leases: one writer at a time.** Several browsers open the same device, and ratchet and MLS
 state must never fork. The server is the serialization point (trusted for availability, not
 secrecy):
-- a browser takes the lease (`POST /app/private/lease` → `{token, version, blob}`); taking it ends
-  any other holder's lease. Within one browser, Web Locks keeps it to one tab;
-- every change is one request carrying the lease token and the version it started from: the new
-  blob, plus the browser device's signed commits. The server applies it only if the token and
-  version are current, storing the commits and the blob together, or refuses it all. A refused
-  browser drops its copy and takes the lease again, so a stale state never sends;
+- a browser takes the lease (`POST /app/private/lease` → `{token, version, chunks: {name: size},
+  wid, inbox}`); taking it ends any other holder's lease. Within one browser, Web Locks keeps it
+  to one tab. `chunks` reads chunks by name;
+- every change (`POST /app/private/change`) carries the lease token and the version it started
+  from: chunks to put and drop, the browser device's files (its commits and objects, what its
+  `Repo.publish` writes) and, optionally, what it reads. The server's device first pulls the
+  commits from the inbox as it will be (refused if they don't verify or fork); then the chunks,
+  the version and the files go in one transaction. Otherwise nothing changes (409 for a stale
+  lease or version). A refused browser drops its copy and takes the lease again, so a stale
+  state never sends;
+- `POST /app/private/device` grants the browser device once (trusted with the box, its inbox
+  `/app/inbox/<account>/`, which any builder can read);
+- requests and answers are CBOR; the session's CSRF token comes in an `x-csrf` header;
 - receiving is a change too: the browser reads new sealed records, opens them, and writes the
   advanced blob back the same way.
 
 **Selections and the mirror.** The browser device gives the server the selections it reads (pair
-tags, group and circle tags); the server syncs peers under them as it syncs follows, and serves
-the browser the sealed records under them since a cursor. The browser keeps them in an in-page
+tags, group and circle tags), as `reads` in a change; the server syncs peers under them as it
+syncs follows (a projection of its app, `Reads`), and `POST /app/private/feed` serves the
+browser what changed since a cursor of the store's change log: the identity's keyrings, sealed
+records, device keys, transfers and box proposals, everything of the people it reads, and their
+envelopes (from scratch when the log no longer reaches back). The browser keeps them in an in-page
 `Store`, so the messaging code (`coulomb.dm`, `coulomb.circle`, `microblog.circles`) runs
 unchanged against a `Repo` whose store is that mirror and whose commits go to the server.
 
@@ -2620,8 +2632,8 @@ as any box rotation does. The server's old DM sessions end; peers reach the brow
 through its new `devkeys`.
 
 **Order of work.** (1) The own box (done). (2) Device trust, box proposals and vault tiers in the
-core (C.K; done). (3) Server side: `private.sealed`, leases, the change endpoint, selections and
-the cursor feed. (4) The worker: the in-page mirror store, the messaging code against it, and the
+core (C.K; done). (3) Server side: the chunked state, leases, the change endpoint, the inbox,
+selections and the cursor feed (done). (4) The worker: the in-page mirror store, the messaging code against it, and the
 message pages rendered there. (5) The switch-over. (6) Push without content; later previews from
 a service worker.
 

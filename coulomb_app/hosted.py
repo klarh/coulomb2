@@ -59,13 +59,16 @@ from concurrent.futures import ThreadPoolExecutor
 from importlib.resources import files
 from pathlib import Path
 
+from coulomb.codec import CodecError, decode, encode
 from coulomb.loopback import LoopFetcher, LoopNet, reachable
 from coulomb.moderation import ModerationError
 from coulomb.serve import PEER, hosted_invite, server_info
 from coulomb.services import Push
+from coulomb.transport import MirrorFetcher
 from coulomb.vault import Vault, VaultError, write_atomic
 from microblog import render
 
+from .browser_device import BrowserDevice, LeaseError, Reads
 from .controller import Client
 from .secrets import (
     WEB_KDF,
@@ -180,6 +183,7 @@ class Account:
         def shut():
             if self.client and self.pid:
                 self.client.profile(self.pid).close()
+
         try:
             self.run(shut)
         except Exception:  # noqa: BLE001, S110 -- closing anyway
@@ -220,6 +224,7 @@ class Web:
         self.remember_s = remember_days * 86400
         self.sessions: dict[str, Session] = {}
         self.accounts: dict[str, Account] = {}
+        self.devices: dict[str, BrowserDevice] = {}  # (accounts' browser devices, C.L.7)
         self.failures: dict[str, list[float]] = {}
         self.all_failures: list[float] = []
         self.lock = threading.Lock()
@@ -256,6 +261,8 @@ class Web:
             acct.close()
         for part in self.parts:
             part.stop()
+        for d in self.devices.values():
+            d.close()
 
     def has(self, part: str) -> bool:
         return any(p.name == part for p in self.parts)
@@ -420,7 +427,11 @@ class Web:
                          "X-Content-Type-Options": "nosniff"}, data
         if path.startswith("/app/join/") and method in ("GET", "HEAD"):
             return self._join(path[len("/app/join/"):].strip("/"))
+        if path.startswith("/app/inbox/") and method in ("GET", "HEAD"):
+            return self._inbox_file(path[len("/app/inbox/"):])
         sess = self._session(headers)
+        if path.startswith("/app/private/") and method == "POST":
+            return self._private(path[len("/app/private/"):], body, headers, sess)
         reader_zone.set(zone(_cookie(headers, TZ_COOKIE)))
         current_path.set(path)
         form: dict = {}
@@ -724,8 +735,93 @@ class Web:
         acct.identity, acct.site = me["identity"], me["location"]
         acct.about = acct.p.about()
 
+    # --- the browser device (C.L.7) ------------------------------------------------------------
+
+    def inbox_url(self, name: str) -> str:
+        return f"{self.public}app/inbox/{name}/"
+
+    def _inbox_file(self, rest: str):
+        name, _, p = rest.partition("/")
+        if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,62}", name) or not p:
+            return 404, {"Content-Type": "text/plain"}, b"not found"
+        data = BrowserDevice.read_file(self.base / name / "browser", p)
+        if data is None:
+            return 404, {"Content-Type": "text/plain"}, b"not found"
+        return 200, {"Content-Type": "application/octet-stream", "Cache-Control": "no-cache"}, data
+
+    def _private(self, op: str, body: bytes, headers: dict, sess: Session | None):
+        """The browser device's requests (CBOR in, CBOR out): lease, chunks,
+        change, device, feed. The session's CSRF token comes in a header."""
+        cbor = {"Content-Type": "application/cbor", "Cache-Control": "no-store"}
+        if not _same_origin(headers, self.public) or sess is None:
+            return 403, {"Content-Type": "text/plain"}, b"forbidden"
+        if not secrets.compare_digest(headers.get("x-csrf", ""), sess.csrf):
+            return 403, {"Content-Type": "text/plain"}, b"stale page: reload it"
+        acct = self.accounts.get(sess.name)
+        if acct is None:
+            return 401, {"Content-Type": "text/plain"}, b"signed out"
+        try:
+            req = decode(body) if body else {}
+            if not isinstance(req, dict):
+                raise TypeError("not a request")
+            out = acct.run(lambda: self._private_op(acct, op, req))
+        except LeaseError as e:
+            return 409, cbor, encode({"error": str(e)})
+        except (ValueError, KeyError, TypeError, CodecError) as e:
+            return 400, cbor, encode({"error": str(e) or type(e).__name__})
+        if out is None:
+            return 404, {"Content-Type": "text/plain"}, b"not found"
+        return 200, cbor, encode(out)
+
+    def _device(self, name: str) -> BrowserDevice:
+        with self.lock:
+            if name not in self.devices:
+                self.devices[name] = BrowserDevice(self.base / name / "browser")
+            return self.devices[name]
+
+    def _private_op(self, acct: Account, op: str, req: dict):
+        dev, p = self._device(acct.name), acct.p
+        if op == "lease":
+            return {**dev.lease(), "inbox": self.inbox_url(acct.name)}
+        token = req.get("token")
+        if op == "chunks":
+            return {"chunks": dev.chunks(token, list(req.get("names") or []))}
+        if op == "feed":
+            dev.check(token)
+            return dev.feed(p.repo, int(req.get("since") or 0))
+        if op == "device":
+            dev.check(token)
+            if dev.wid is None:
+                request = dict(req["request"])
+                request["inbox"] = [self.inbox_url(acct.name)]
+                dev.set_wid(p.repo.grant_device(request, views=(), box=True))
+                p.flush()
+            return {"wid": dev.wid}
+        if op == "change":
+            files = dict(req.get("files") or {})
+
+            def verify(files):  # the server's device pulls the commits: refused if they don't hold
+                wid = dev.wid
+                if wid is None:
+                    raise ValueError("no browser device yet")
+                fetcher = dev.overlay(p.repo.fetcher or self.fetcher, self.inbox_url(acct.name), files)
+                got = p.repo.pull(fetcher, writers=[wid]).get(wid) or {}
+                if got.get("fork"):
+                    raise ValueError("those commits fork the device's chain")
+
+            version = dev.change(token, int(req["version"]), dict(req.get("put") or {}),
+                                 list(req.get("drop") or []), files, verify)
+            if "reads" in req and dev.set_reads(dict(req["reads"])):
+                acct.woken = True  # (new people or tags to read: sync soon)
+            if files:
+                p.flush()
+            return {"version": version}
+        return None
+
     def _client(self, name: str) -> Client:
-        c = Client(self.base / name, self.fetcher, master=None)
+        reader = lambda path: BrowserDevice.read_file(self.base / name / "browser", path)
+        c = Client(self.base / name, MirrorFetcher(self.fetcher, [self.inbox_url(name)], reader), master=None)
+        c.projections.append(lambda app: Reads(self._device(name)))  # (what its browser device reads)
         c.service_net = self.net
         c.aggregator = self.aggregator
         return c
