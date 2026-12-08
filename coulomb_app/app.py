@@ -1739,6 +1739,8 @@ class CoulombApp(toga.App):
                             muted(("You: " if r["mine"] else "") + r["text"][:120]), flex=1),
                         muted(_at(r["at"]), margin_right=8),
                         button("Open", go, "quiet"), margin_bottom=M, align_items="center"))
+        if got["remote"] == "unreachable":
+            box.add(muted("Your other device didn't answer.", margin_bottom=8))
         if not got["results"]:
             box.add(muted("Nothing found.", margin_bottom=8))
 
@@ -1891,10 +1893,11 @@ class CoulombApp(toga.App):
                 self.chats_setting.add(row(muted("In this list:", margin_right=M), pick, margin_top=10,
                                            align_items="center"))
             pol = await self.run("Loading", "search_policy", self.pid)
-            if pol is not FAILED:
-                self.chats_setting.add(self._index_setting(pol))
+            hosts = await self.run("Loading", "search_hosts", self.pid)
+            if FAILED not in (pol, hosts):
+                self.chats_setting.add(self._index_setting(pol, hosts))
 
-    def _index_setting(self, pol: dict):
+    def _index_setting(self, pol: dict, hosts: list[dict]):
         """What this device indexes for search: its own choice (`chat.search`)."""
         from chat.search import DAYS, MAX_MB
 
@@ -1906,11 +1909,16 @@ class CoulombApp(toga.App):
         pick_days.value = next(k for k, v in days.items() if v == pol["days"])
         pick_size = theme.selection(list(sizes))
         pick_size.value = next(k for k, v in sizes.items() if v == pol["max_mb"])
+        remotes = {"No other device": None} | {h["label"] or f"device {h['wid'][:6]}": h["wid"] for h in hosts}
+        pick_remote = theme.selection(list(remotes))
+        pick_remote.value = next((k for k, v in remotes.items() if v == pol["remote"]), "No other device")
+        answer = theme.switch("Search for my other devices", value=pol["answer"])
 
         async def save(w):
             got = await self.run("Saving", "set_search_policy", self.pid,
                                  *[sw.value for sw in switches.values()],
-                                 days[str(pick_days.value)], sizes[str(pick_size.value)])
+                                 days[str(pick_days.value)], sizes[str(pick_size.value)],
+                                 remotes[str(pick_remote.value)], answer.value)
             if got is not FAILED:
                 self.set_status(f"Saved · about {got['bytes'] / 1_000_000:.1f} MB", "ok")
 
@@ -1918,6 +1926,9 @@ class CoulombApp(toga.App):
                    *[row(sw) for sw in switches.values()],
                    row(muted("Index", margin_right=M), pick_days, align_items="center"),
                    row(muted("Space", margin_right=M), pick_size, align_items="center"),
+                   *([row(muted("Also search on", margin_right=M), pick_remote, align_items="center")]
+                     if hosts else []),
+                   row(answer),
                    button("Save", save, "quiet", margin_top=4))
 
     # --- starting a chat ---

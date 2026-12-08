@@ -50,6 +50,8 @@ CLOCK_SKEW_MS = 5 * 60 * 1000
 INBOX_TTL_MS = 30 * 86400 * 1000
 INBOX_ITEM_MAX = 400 * 1024
 INBOX_ITEMS_MAX = 10_000
+RELAY_TTL_MS = 120 * 1000  # a sealed note between two of an identity's devices waits this long
+RELAY_MAX = 64  # notes waiting for one device
 STRANGERS_PER_HOUR = 20
 PREKEYS_PER_DEVICE = 200
 CLAIMS_PER_MINUTE = 30
@@ -326,12 +328,39 @@ class IdentityService(Service):
 
 class Inbox(IdentityService):
     """Keys (per tenant): "i/<id>" an item (expires after INBOX_TTL_MS),
-    "t/<hash>" a delivery token, "strangers" recent unknown submissions."""
+    "t/<hash>" a delivery token, "strangers" recent unknown submissions,
+    "p/<wid>/<id>" a note for one device from another of the identity's
+    (`relay`: sealed between them, gone once collected or after
+    RELAY_TTL_MS: a search asked of another device, its answer)."""
 
     kind = "inbox"
     ops: ClassVar[dict[str, str]] = {"submit": "submit", "fetch": "fetch", "ack": "ack", "unsend": "unsend",
                                      "add_token": "add_token", "revoke_token": "revoke_token", "enroll": "enroll",
-                                     "watch": "watch"}
+                                     "watch": "watch", "relay": "relay", "collect": "collect"}
+
+    def relay(self, req):
+        """One of the identity's devices leaves a note for another (woken for it)."""
+        iid, wid = self.device_of(req)
+        to, data = req["args"].get("to"), req["args"].get("data")
+        if not isinstance(data, bytes) or len(data) > INBOX_ITEM_MAX:
+            raise ServiceError("bad note")
+        if to not in self.devices(iid):
+            raise ServiceError("not an active device of this identity")
+        ns, prefix = self.ns(iid), f"p/{to.hex()}/"
+        if self.kv.count(ns, prefix) >= RELAY_MAX:
+            raise ServiceError("that device has too many notes waiting")
+        self.kv.putc(ns, prefix + os.urandom(8).hex(), {"from": wid, "data": data, "at": self.clock()}, RELAY_TTL_MS)
+        self._wake_all(ns, f"w/{to.hex()}/")
+        return True
+
+    def collect(self, req):
+        """The notes left for the calling device (each given once)."""
+        iid, wid = self.device_of(req)
+        ns, out = self.ns(iid), []
+        for k, v in self.kv.scanc(ns, f"p/{wid.hex()}/"):
+            if self.kv.delete(ns, k):
+                out.append({"from": v["from"], "data": v["data"], "at": v["at"]})
+        return sorted(out, key=lambda x: x["at"])
 
     def watch(self, req):
         """A device registers its wake token: woken at each new item."""

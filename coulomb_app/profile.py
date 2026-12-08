@@ -17,6 +17,7 @@ against the home, then the mirrors (see `destinations`).
 from __future__ import annotations
 
 import base64
+import contextlib
 import hashlib
 import json
 import os
@@ -1319,15 +1320,17 @@ class Profile:
         self._require_admin("start a new box")
         self.repo.start_new_box()
 
-    def search_messages(self, q: str, limit: int = 20, before: str | None = None) -> dict:
+    def search_messages(self, q: str, limit: int = 20, before: str | None = None, wait: float = 8.0) -> dict:
         """Messages, circle posts and room messages with every word of `q`,
         as they read now, newest first, from this device's own index
-        (`chat.search`): {"results": [{"kind": "person" | "group" | "circle"
-        | "room", "id" (what opens it), "name", "text", "at", "mine",
-        "place" (the cursor that shows it first in its chat, or None)}],
-        "more": the `before` for more, or None}."""
+        (`chat.search`) and, if this device searches on another of yours,
+        from that one's too. {"results": [{"kind": "person" | "group" |
+        "circle" | "room", "id" (what opens it), "name", "text", "at",
+        "mine", "open" (its place in its chat, or None)}], "more": the
+        `before` for more, or None, "remote": None (none asked), "ok", or
+        "unreachable"}."""
         if not q.strip():
-            return {"results": [], "more": None}
+            return {"results": [], "more": None, "remote": None}
         cursor = None
         if before:
             at, _, h = before.partition(".")
@@ -1335,25 +1338,36 @@ class Profile:
                 cursor = (int(at), bytes.fromhex(h))
             except ValueError:
                 cursor = None
-        got, more = self.chat.search.find(q, limit, cursor)
-        names = {c["peer"]: c["name"] for c in self.chat.conversations()} | \
-            {g["id"]: g["name"] for g in self.chat.groups()}
-        out = []
-        for x in got:
-            r = {"text": x["text"], "at": x["at"], "mine": x["from"] == self.repo.iid,
-                 "place": f"{x['at']}.{x['id'].hex()}"}
-            if x["source"] == "message":
-                conv = x["conv"]
-                r |= {"kind": "person" if isinstance(conv, bytes) else "group",
-                      "id": identity_text(conv) if isinstance(conv, bytes) else conv, "name": names.get(conv, "")}
-            elif x["source"] == "circle" and x["circle_kind"] == "chat":
-                r |= {"kind": "group", "id": "circle-" + x["circle"].hex(), "name": x["circle_name"]}
-            elif x["source"] == "circle":
-                r |= {"kind": "circle", "id": x["circle"].hex(), "name": x["circle_name"], "place": None}
-            else:
-                r |= {"kind": "room", "id": object_text(x["room"]), "name": x["room_name"]}
-            out.append(r)
-        return {"results": out, "more": f"{more[0]}.{more[1].hex()}" if more else None}
+        search = self.chat.search
+        rid, remote = None, None
+        if search.policy()["remote"]:
+            try:
+                rid = search.ask(q, limit, cursor)
+            except Exception:  # noqa: BLE001 -- (unreachable, or its keys not here yet: this device's alone)
+                remote = "unreachable"
+        got, more = search.results(q, limit, cursor)
+        if rid is not None:
+            answer, deadline = None, time.monotonic() + wait
+            while answer is None and time.monotonic() < deadline:
+                with contextlib.suppress(Exception):  # (try again until the deadline)
+                    search.collect()
+                answer = search.answer_to(rid)
+                if answer is None:
+                    time.sleep(0.25)
+            remote = "unreachable" if answer is None else "ok"
+            if answer is not None:
+                seen = {(r["kind"], r["id"], r["text"], r["at"]) for r in got}
+                got += [r for r in answer["results"] if (r["kind"], r["id"], r["text"], r["at"]) not in seen]
+                got.sort(key=lambda r: tuple(r["place"]), reverse=True)
+                more = more or answer["more"]
+                if len(got) > limit:
+                    got, more = got[:limit], tuple(got[limit - 1]["place"])
+        out = [{k: v for k, v in r.items() if k != "place"} for r in got]
+        return {"results": out, "more": f"{more[0]}.{bytes(more[1]).hex()}" if more else None, "remote": remote}
+
+    def search_hosts(self) -> list[dict]:
+        """Your other devices that could search for this one: [{"wid", "label"}]."""
+        return self.chat.search.hosts()
 
     def search_policy(self) -> dict:
         """What this device indexes for search, and about how much room it takes:
@@ -1363,9 +1377,11 @@ class Profile:
         return {**u["policy"], "bytes": u["bytes"]}
 
     def set_search_policy(self, messages: bool, circles: bool, rooms: bool, days: int | None,
-                          max_mb: int | None) -> dict:
-        """Change what this device indexes (`chat.search.Search.set_policy`)."""
-        self.chat.search.set_policy(messages=messages, circles=circles, rooms=rooms, days=days, max_mb=max_mb)
+                          max_mb: int | None, remote: str | None = None, answer: bool = True) -> dict:
+        """Change what this device indexes, which of your devices it also
+        searches on, and whether it answers theirs (`chat.search.Search.set_policy`)."""
+        self.chat.search.set_policy(messages=messages, circles=circles, rooms=rooms, days=days, max_mb=max_mb,
+                                    remote=remote or None, answer=answer)
         return self.search_policy()
 
     def mark_read(self, conv: str):

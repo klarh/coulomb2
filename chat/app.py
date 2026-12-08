@@ -22,6 +22,7 @@ sequencer among my services, as MLS groups.
 
 from __future__ import annotations
 
+import contextlib
 import re
 from typing import Protocol
 
@@ -85,6 +86,8 @@ class Chat:
     def after_sync(self):
         self.receive()
         self.search.upkeep()  # (what's new, and some of what was held before: indexed)
+        with contextlib.suppress(Exception):  # (the inbox unreachable: at the next sync)
+            self.search.collect()  # (searches my other devices asked of this one: answered)
         if self.fetcher is not None:
             self.rooms.read_logs(self.fetcher)
 
