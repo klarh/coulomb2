@@ -46,6 +46,7 @@ from .crypto import CryptoError
 from .dm import DMError
 from .ids import ckey, entity_of_key, prefix_range
 from .index import tag_prefix
+from .sealed_state import SealedState
 
 STEP = "coulomb.circle-step@1"
 WRAPS = "coulomb.circle-wraps@1"
@@ -187,44 +188,25 @@ class Circles:
     def __init__(self, repo):
         self.repo = repo
         self._st: dict | None = None
+        self._state = SealedState(repo, "circles", lambda: {"circles": {}, "welcomes": {}})
         self._cache: dict[bytes, dict | None] = {}  # op digest -> opened inner
         self._wtags: dict = {}
 
     # --- device state --------------------------------------------------------------------
 
-    def _files(self):
-        p = self.repo.path
-        return (self.repo.private_path("circles.sealed"), self.repo.private_path("circles.cbor")) if p else None
-
     def forget_private(self):
         """(The private tier locked.) Circle state and opened records leave memory."""
         self._st, self._cache, self._wtags = None, {}, {}
+        self._state.forget()
 
     @property
     def st(self) -> dict:
         if self._st is None:
-            self.repo.private_vault  # noqa: B018 -- (raises Locked while the private tier is)
-            f, data = self._files(), None
-            if f and f[0].exists():
-                data = decode(self.repo.private_vault.unseal(f[0].read_bytes(), b"coulomb/circles"))
-            elif f and f[1].exists():
-                data = decode(f[1].read_bytes())
-            self._st = data or {"circles": {}, "welcomes": {}}
+            self._st = self._state.load()
         return self._st
 
     def save(self):
-        from .vault import write_atomic
-
-        f = self._files()
-        if f is None or self.repo.box_refused():
-            return  # (circle keys are the trusted devices' only: C.K.2)
-        vault = self.repo.private_vault
-        if vault is None:
-            write_atomic(f[1], encode(self.st))
-        else:
-            write_atomic(f[0], vault.seal(encode(self.st), b"coulomb/circles"))
-            if f[1].exists():
-                f[1].unlink()
+        self._state.save(self.st)  # (circle keys are the trusted devices' only: C.K.2)
 
     def _c(self, cid: bytes, need: str = "in") -> dict:
         c = self.st["circles"].get(cid.hex())

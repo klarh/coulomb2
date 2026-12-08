@@ -126,8 +126,7 @@ class Locked(RepoError, BoxError):
 
 SAME = "same"  # (a tier's vault: the everyday one)
 PRIVATE_KEYS = ("box", "dbox", "box_pending")  # the private tier (C.K.4): private/keys.sealed
-PRIVATE_FILES = ("dm.sealed", "dm.cbor", "dm.sqlite", "circles.sealed", "circles.cbor",  # also there
-                 "search.sqlite")
+from .sealed_state import DATABASES, PRIVATE_FILES, STATES  # (what else the tier holds)
 
 
 class PublishConflict(RepoError):
@@ -497,7 +496,7 @@ class Repo:
             return
         self.private_dir.mkdir(exist_ok=True)
         for n in old:
-            for suffix in ("", "-wal", "-shm") if n.endswith(".sqlite") else ("",):
+            for suffix in ("", "-wal", "-shm") if n in DATABASES else ("",):
                 if (self.path / (n + suffix)).exists():
                     (self.path / (n + suffix)).replace(self.private_dir / (n + suffix))
 
@@ -508,8 +507,8 @@ class Repo:
 
         old, new = self.vault, self._private_vault
         if not same_key(old, new):
-            for name, aad in (("dm.sealed", b"coulomb/dm"), ("circles.sealed", b"coulomb/circles")):
-                f = self.private_dir / name
+            for name, aad in STATES.items():
+                f = self.private_dir / (name + ".sealed")
                 if f.exists():
                     write_atomic(f, new.seal(old.unseal(f.read_bytes(), aad), aad))
             db = self.private_dir / "dm.sqlite"

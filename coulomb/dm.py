@@ -24,7 +24,6 @@ from __future__ import annotations
 import hashlib
 import os
 import random
-from pathlib import Path
 
 from . import chacha, hpke, mlkem, mls, pairing, ratchet, x25519
 from .box import SEALED, SUITE, BoxError, _aad, _pad, _unpad, tag_from_shared
@@ -33,6 +32,7 @@ from .crypto import CryptoError, SigningKey, verify_struct
 from .identity import EVERY_LOCATION, verify_identity
 from .ids import entity_of_key, owner_of, prefix_range
 from .index import tag_prefix, time_prefix
+from .sealed_state import SealedState
 
 DEVKEYS = "coulomb.devkeys@1"
 RESET = "coulomb.dm-reset@1"
@@ -129,6 +129,8 @@ class Messenger:
         self.repo = repo
         self.net = net  # posts to live services (coulomb.services.HttpNet by default)
         self._st: dict | None = None
+        self._state = SealedState(repo, "dm", lambda: {"ik": x25519.generate(), "spk": [], "pq": [], "devkeys": None,
+                                                        "since": None, "sessions": {}, "resets": {}, "groups": {}})
         self._log = None
         self._last_kept: dict | None = None  # (the item `_remember` kept last)
         self._auths: dict[bytes, tuple] = {}
@@ -137,29 +139,17 @@ class Messenger:
 
     # --- device-local state -----------------------------------------------------------
 
-    def _files(self) -> tuple[Path, Path] | None:
-        p = self.repo.path
-        return (self.repo.private_path("dm.sealed"), self.repo.private_path("dm.cbor")) if p else None
-
     def forget_private(self):
         """(The private tier locked.) State and history leave memory."""
         if self._log is not None:
             self._log.close()
         self._st, self._log, self._last_kept = None, None, None
-        self.__dict__.pop("_saved", None)
+        self._state.forget()
 
     @property
     def st(self) -> dict:
         if self._st is None:
-            self.repo.private_vault  # noqa: B018 -- (raises Locked while the private tier is)
-            f = self._files()
-            data = None
-            if f and f[0].exists():
-                data = decode(self.repo.private_vault.unseal(f[0].read_bytes(), b"coulomb/dm"))
-            elif f and f[1].exists():
-                data = decode(f[1].read_bytes())
-            self._st = data or {"ik": x25519.generate(), "spk": [], "pq": [], "devkeys": None, "since": None,
-                                "sessions": {}, "resets": {}, "groups": {}}
+            self._st = self._state.load()
             self._st.setdefault("groups", {})
             if "hk" not in self._st:
                 self._st["hk"] = os.urandom(32)  # (the history's keyed hashes, `dmlog`)
@@ -173,10 +163,9 @@ class Messenger:
         if self._log is None:
             from .dmlog import DmLog
 
-            f = self._files()
             st = self.st
-            keep = f and not self.repo.box_refused()  # (a device without the box: in memory, empty)
-            self._log = DmLog(f[0].parent / "dm.sqlite" if keep else None, st["hk"], self.repo.private_vault,
+            keep = self.repo.path is not None and not self.repo.box_refused()  # (without the box: in memory, empty)
+            self._log = DmLog(self.repo.private_path("dm.sqlite") if keep else None, st["hk"], self.repo.private_vault,
                               kind=_kind, content=lambda x: x["inner"]["type"] not in NOT_CONTENT,
                               listed=lambda x: x["inner"]["type"] not in (RESET, RESEND, MLS_REJOIN, GROUP,
                                                                           MLS_WELCOME, CIRCLE_INVITE, *CONTROL),
@@ -204,22 +193,7 @@ class Messenger:
         self.log.mark("seen", eid)
 
     def save(self):
-        from .vault import write_atomic
-
-        f = self._files()
-        if f is None or self.repo.box_refused():
-            return  # (messaging state is the trusted devices' only: C.K.2)
-        data = encode(self.st)
-        if data == getattr(self, "_saved", None):
-            return  # (as written last: nothing changed)
-        vault = self.repo.private_vault
-        if vault is None:
-            write_atomic(f[1], data)
-        else:
-            write_atomic(f[0], vault.seal(data, b"coulomb/dm"))
-            if f[1].exists():
-                f[1].unlink()
-        self._saved = data
+        self._state.save(self.st)  # (not on a device without the box: C.K.2)
 
     # --- device keys ------------------------------------------------------------------
 
