@@ -420,12 +420,13 @@ class Profile:
             pass
         return True
 
-    def grant(self, request: str, admin: bool = False, history: bool = False) -> str | None:
+    def grant(self, request: str, admin: bool = False, history: bool = False, box: bool = True) -> str | None:
         """(Admin device.) Grant a joining device; it is published with the
         next flush. With admin=True also returns an admin cert for it.
-        history: seal this device's message history to it (C.B.7)."""
+        history: seal this device's message history to it (C.B.7). box: trust
+        it with messages and circles (C.K.2)."""
         req = decode(unb32(request.strip()))
-        self.repo.grant_device(req, history=history)
+        self.repo.grant_device(req, history=history and box, box=box)
         return b32(encode(self.repo.issue_admin(req))) if admin else None
 
     def install_admin(self, cert: str):
@@ -444,7 +445,7 @@ class Profile:
         s["_pairings"] = pend
         self._save_secrets(s)
 
-    def add_device_code(self, admin: bool = False, history: bool = False) -> dict:
+    def add_device_code(self, admin: bool = False, history: bool = False, box: bool = True) -> dict:
         """(Admin device.) A one-time code for a new device: it holds the
         identity, the site address, the home destination with its
         credentials, and a pairing key. Returns {"code", "id", "inbox"
@@ -458,7 +459,7 @@ class Profile:
         cfg = {k: v for k, v in home.items() if k != "id"}
         key = os.urandom(32)
         pid = b32(pairing.kid(key))
-        self._set_pairings({**self._pairings(), pid: {"key": b32(key), "admin": bool(admin),
+        self._set_pairings({**self._pairings(), pid: {"key": b32(key), "admin": bool(admin), "box": bool(box),
                                                       "history": bool(history), "at": int(time.time() * 1000)}})
         inbox = self.repo.authority.service("inbox")
         if inbox is not None:  # (enrolled now, if it wasn't: the new device's request goes there)
@@ -512,7 +513,7 @@ class Profile:
         if p is None:
             raise ValueError("that code expired or was cancelled: make a new one")
         info = self.inspect_request(request)
-        cert = self.grant(request, p["admin"], p["history"])
+        cert = self.grant(request, p["admin"], p["history"], p.get("box", True))
         key = unb32(p["key"])
         sent = False
         inbox = self.repo.authority.service("inbox")
@@ -1072,6 +1073,14 @@ class Profile:
         """This identity's devices (from its authority)."""
         return [{**d, "wid": b32(d["wid"]), "device": b32(d["device"]) if d["device"] else None}
                 for d in self.repo.devices()]
+
+    def set_device_box(self, wid: str, on: bool):
+        """(Admin.) Trust a device with messages and circles, or stop (C.K.2):
+        published with the next flush. A device trusted again gets the keys
+        from one that holds them; one no longer trusted gets new ones kept
+        from it."""
+        self._require_admin("change what devices may read")
+        self.repo.set_device_box(unb32(wid), bool(on))
 
     def revoke_device(self, wid: str):
         """(Admin.) Revoke a lost or retired device: its writer (after what it

@@ -796,7 +796,8 @@ class Repo:
     def devices(self) -> list[dict]:
         """The identity's devices, from the authority: [{"wid", "label", "at",
         "active", "device" (key or None), "publisher", "admin" (the key may
-        sign authority: not revoked; a cert is needed too), "this"}]."""
+        sign authority: not revoked; a cert is needed too), "box" (trusted
+        with the box: reads messages and circles, C.K.2), "this"}]."""
         auth = self.authority
         out = []
         for wid, g in auth.writers.items():
@@ -804,7 +805,8 @@ class Repo:
             out.append({"wid": wid, "label": g.get("label", ""), "at": g.get("at", 0), "active": g.get("end") is None,
                         "device": dev, "publisher": dev in auth.publishers if dev else False,
                         "revoked": dev in auth.revoked if dev else False,
-                        "this": wid == self.keys.get("wid"), "scoped": "scope" in g})
+                        "this": wid == self.keys.get("wid"), "scoped": "scope" in g,
+                        "box": g.get("box", True) is not False})
         return sorted(out, key=lambda d: (not d["this"], -d["at"]))
 
     def revoke_device(self, wid: bytes):
@@ -1074,6 +1076,9 @@ class Repo:
             raise RepoError("no such device")
         if (g.get("box", True) is not False) == trusted:
             return
+        if not trusted and not any(w != wid and x.get("end") is None and x.get("box", True) is not False
+                                   for w, x in cur.writers.items()):
+            raise RepoError("no other device could read messages: trust another one first")
         writers = dict(cur.writers)
         writers[wid] = {k: v for k, v in g.items() if k != "box"} | ({} if trusted else {"box": False})
         if trusted:

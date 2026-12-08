@@ -63,6 +63,9 @@ RUN_MS = 5 * 60_000  # a sender's messages closer together than this show their 
 VIEWS = (("home", "Home"), ("site", "Site"), ("people", "People"), ("messages", "Chat"), ("devices", "Devices"),
          ("publish", "Publish"), ("you", "You"))
 ACCOUNT = ("devices", "publish", "you")  # (with circles, these are the account's own, behind ⚙)
+# how much a new device is trusted: (admin: adds and removes devices, box: reads messages and circles)
+TRUST = {"Fully": (True, True), "With messages": (False, True), "With posts only": (False, False)}
+TRUST_DEFAULT = "With messages"
 SPACE = (("circle-feed", "Feed"), ("circle-chat", "Chat"), ("circle-members", "Members"))
 
 # destination forms: (field, label, input: text | secret | switch | folder, hint) per kind, in the order shown
@@ -2376,7 +2379,7 @@ class CoulombApp(toga.App):
 
     def view_devices(self):
         self.grant_in = theme.text_area(3, placeholder="request from the new device")
-        self.grant_admin = theme.switch("Let it add devices too (admin)")
+        self.grant_trust = toga.Selection(items=list(TRUST), value=TRUST_DEFAULT)
         self.grant_history = theme.switch("Give it this device's message history")
         self.grant_out = col()
         self.cert_in = toga.TextInput(placeholder="admin certificate")
@@ -2393,7 +2396,7 @@ class CoulombApp(toga.App):
             card(h2("Add a device"),
                  muted("Make a code here and paste it into the new device's setup (“Join my identity from "
                        "another device”). Its request comes back here to grant.", margin_bottom=10),
-                 row(self.grant_admin, margin_top=M), row(self.grant_history, margin_bottom=M),
+                 field("How much do you trust it?", self.grant_trust), row(self.grant_history, margin_bottom=M),
                  button("Make a code", self.on_make_code, "primary"), self.pair_box,
                  h2("Or paste a request"),
                  muted("From a new device set up without a code (or whose request couldn't come back by "
@@ -2530,14 +2533,24 @@ class CoulombApp(toga.App):
                 state = "revoked"
             else:
                 state = "publishes" if d["publisher"] else "writes"
+            if d["active"] and not d["box"]:
+                state += " · posts only"
             line = row(col(Text(d["label"] or "device", style=Pack(font_weight="bold")),
                            muted(f"added {when(d['at'])} · {state}" if d["at"] else state), flex=1),
                        align_items="center", margin_bottom=M)
             if who["admin"] and d["active"] and not d["this"]:
+                line.add(button("Posts only" if d["box"] else "Trust with messages", self._trust(d), "quiet"))
                 line.add(button("Revoke…", self._revoke_prompt(line, d), "quiet"))
             self.device_box.add(line)
         if not who["admin"]:
             self.device_box.add(hint("Only an admin device can revoke devices."))
+
+    def _trust(self, d):
+        async def change(widget):
+            if await self.run("Saving", "set_device_box", self.pid, d["wid"], not d["box"]) is not FAILED:
+                self.publish_soon(reset=True)
+                await self._devices_loaded()
+        return change
 
     def _revoke_prompt(self, line, d):
         def ask(widget):
@@ -2561,8 +2574,8 @@ class CoulombApp(toga.App):
             self.show_recovery(out["recovery"], replaced=True)
 
     async def on_make_code(self, widget):
-        made = await self.run("Making a code", "add_device_code", self.pid, self.grant_admin.value,
-                              self.grant_history.value)
+        admin, box = TRUST[self.grant_trust.value]
+        made = await self.run("Making a code", "add_device_code", self.pid, admin, self.grant_history.value, box)
         if made is FAILED:
             return
         self.pair_box.clear()
@@ -2629,8 +2642,9 @@ class CoulombApp(toga.App):
             button("Grant", self.on_grant_confirmed, "primary"))
 
     async def on_grant_confirmed(self, widget):
-        cert = await self.run("Granting", "grant", self.pid, self.grant_in.value, self.grant_admin.value,
-                              self.grant_history.value)
+        admin, box = TRUST[self.grant_trust.value]
+        cert = await self.run("Granting", "grant", self.pid, self.grant_in.value, admin, self.grant_history.value,
+                              box)
         if cert is not FAILED:
             self.grant_in.value = ""
             self.grant_out.clear()

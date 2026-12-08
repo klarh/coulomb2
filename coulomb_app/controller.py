@@ -53,7 +53,7 @@ CLIENT_METHODS = {"overview", "security", "unlock", "private_state", "unlock_pri
                   "change_passphrase", "create", "create_from_invite", "join", "join_with_code", "recover", "remove_identity",
                   "use", "flush"}
 PROFILE_METHODS = {"whoami", "check_grant", "grant", "install_admin", "add_device_code", "cancel_device_code",
-                   "device_requests", "inspect_request", "approve_device", "post", "follow", "following", "sync", "timeline",
+                   "device_requests", "inspect_request", "approve_device", "set_device_box", "post", "follow", "following", "sync", "timeline",
                    "status", "destinations", "add_destination", "update_destination", "remove_destination",
                    "locations", "add_location", "remove_location", "set_primary_location",
                    "view", "blob", "like", "repost", "delete", "about", "set_profile", "devices", "revoke_device",

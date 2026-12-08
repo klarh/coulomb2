@@ -116,3 +116,38 @@ def test_codes_are_checked(tmp_path):
     assert laptop.device_requests(a) == []  # cancelled: its requests aren't shown
     with pytest.raises(ValueError, match="already on this device"):
         laptop.join_with_code(made["code"])
+
+
+def test_how_much_a_device_is_trusted(tmp_path):
+    """A device added "with posts only" posts but holds no messaging keys;
+    trusted later, it gets them; one device can't drop the last trust."""
+    roles, net, web = server()
+    laptop = client(tmp_path / "laptop", web, net)
+    a = laptop.create_from_invite("Alice", invite_for(roles, BASE, "alice"))["id"]
+    laptop.sync(a)
+    laptop.flush()
+    made = laptop.add_device_code(a, False, True, False)
+    phone = client(tmp_path / "phone", web, net)
+    p = phone.join_with_code(made["code"], "phone")["id"]
+    reqs = laptop.device_requests(a)
+    laptop.approve_device(a, reqs[0]["id"], reqs[0]["request"])
+    laptop.flush()
+    assert phone.check_grant(p) is True
+    devs = {d["label"]: d for d in laptop.devices(a)}
+    assert devs["phone"]["box"] is False and devs["phone"]["active"]
+    phone.post(p, "posts only")
+    phone.sync(p)
+    assert phone.profile(p).repo.box_keyring() == {} and phone.profile(p).repo.box_refused()
+
+    laptop.set_device_box(a, devs["phone"]["wid"], True)  # trusted after all
+    laptop.flush()
+    laptop.sync(a)
+    laptop.flush()
+    phone.flush()  # (its own identity, with the other devices: the publish round pulls them)
+    phone.sync(p)
+    assert phone.profile(p).repo.box_trusted() and phone.profile(p).repo.box_keyring()
+
+    me = next(d for d in laptop.devices(a) if d["this"])["wid"]
+    laptop.set_device_box(a, devs["phone"]["wid"], False)
+    with pytest.raises(Exception, match="no other device"):
+        laptop.set_device_box(a, me, False)
