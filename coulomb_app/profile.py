@@ -52,6 +52,7 @@ from coulomb.vault import VaultError, write_atomic
 from microblog.app import App
 
 from . import destinations as dst
+from .api import CircleId, Conversation, HexBytes, IdentityId, ObjectId, api
 from .models import Post
 
 
@@ -271,6 +272,7 @@ class Profile:
                 "cache": a.get("cache"), "search": bool(a.get("search")),
                 "net": self.client.service_net or HttpNet(timeout=20)}
 
+    @api
     def aggregator(self) -> dict | None:
         """The aggregator this device reads through: {"url", "heads", "query",
         "cache", "own"} (own: chosen here, not the default), or None."""
@@ -278,6 +280,7 @@ class Profile:
         a = self.client.aggregator if own == "default" else own
         return {**a, "own": own != "default"} if a else None
 
+    @api
     def set_aggregator(self, url: str | None):
         """Read through the aggregator at `url` (its /.well-known/coulomb.json
         says what it offers); "" turns aggregators off; None goes back to the
@@ -324,6 +327,7 @@ class Profile:
         return {"id": self.pid, "name": s.get("name", ""), "identity": s.get("identity", ""),
                 "state": self.state()}
 
+    @api(read_only=True)
     def whoami(self) -> dict:
         r = self.repo
         return {"id": self.pid, "name": self.settings.get("name", ""), "identity": identity_text(r.iid),
@@ -400,6 +404,7 @@ class Profile:
         return round_fetcher(self.target(home), repo.keys.get("locations") or repo.authority.locations,
                              self.client.fetcher)
 
+    @api
     def check_grant(self) -> bool:
         """Joined devices: once granted (and published by the admin), start
         from the latest checkpoint. True when ready."""
@@ -421,6 +426,7 @@ class Profile:
             pass
         return True
 
+    @api
     def grant(self, request: str, admin: bool = False, history: bool = False, box: bool = True) -> str | None:
         """(Admin device.) Grant a joining device; it is published with the
         next flush. With admin=True also returns an admin cert for it.
@@ -430,6 +436,7 @@ class Profile:
         self.repo.grant_device(req, history=history and box, box=box)
         return b32(encode(self.repo.issue_admin(req))) if admin else None
 
+    @api
     def install_admin(self, cert: str):
         self.repo.install_admin(decode(unb32(cert.strip())))
 
@@ -446,6 +453,7 @@ class Profile:
         s["_pairings"] = pend
         self._save_secrets(s)
 
+    @api
     def add_device_code(self, admin: bool = False, history: bool = False, box: bool = True) -> dict:
         """(Admin device.) A one-time code for a new device: it holds the
         identity, the site address, the home destination with its
@@ -472,9 +480,11 @@ class Profile:
                                           [{**cfg, **secret}], key),
                 "id": pid, "inbox": inbox is not None}
 
+    @api
     def cancel_device_code(self, pair_id: str):
         self._set_pairings({i: p for i, p in self._pairings().items() if i != pair_id})
 
+    @api
     def device_requests(self) -> list[dict]:
         """(Admin device.) Requests that came back through the inbox for an
         open code: [{"id", "label", "words", "request"}]. Granting is
@@ -496,6 +506,7 @@ class Profile:
             out.append({"id": keys[pairing.kid(got[0])][0], **self.inspect_request(b32(req)), "request": b32(req)})
         return out
 
+    @api
     def inspect_request(self, request: str) -> dict:
         """{"label", "words"} of a device request (pasted, or from the inbox)."""
         raw = unb32(request.strip())
@@ -505,6 +516,7 @@ class Profile:
         return {"label": str(req.get("label") or "device"), "words": pairing.check_words(raw),
                 "emoji": pairing.check_emoji(raw)}
 
+    @api
     def approve_device(self, pair_id: str, request: str) -> dict:
         """(Admin device.) Grant the device whose request came back for code
         `pair_id`, with what the code was made for (admin, history). An
@@ -575,6 +587,7 @@ class Profile:
 
     # --- destinations ------------------------------------------------------------------------
 
+    @api(read_only=True)
     def destinations(self) -> list[dict]:
         return list(self.settings.get("destinations", ()))
 
@@ -620,6 +633,7 @@ class Profile:
                 f"{r} already has files ({', '.join(info['sample'])}{more}). Choose an empty folder, or allow "
                 "using it: files already there are backed up to .coulomb-backup before they're replaced.")
 
+    @api
     def add_destination(self, cfg: dict) -> str:
         """Add a destination (secrets included; they are sealed). The first
         one becomes the home; `home=True` moves the home to it. With
@@ -659,6 +673,7 @@ class Profile:
             self.add_location(d["location"])
         return d["id"]
 
+    @api
     def update_destination(self, dest_id: str, changes: dict) -> None:
         """Change a destination's settings or secrets (e.g. a new token),
         `required`, or make it the home (`home: True`)."""
@@ -689,6 +704,7 @@ class Profile:
         self._save(destinations=out)
         self._set_status(dest_id, None)
 
+    @api
     def remove_destination(self, dest_id: str) -> None:
         """Stop publishing there (nothing on the host is deleted)."""
         d = self._find(dest_id)
@@ -726,6 +742,7 @@ class Profile:
         if not self.repo.is_admin:
             raise PermissionError(f"only an admin device can {what}")
 
+    @api(read_only=True)
     def locations(self) -> list[dict]:
         """The identity's site addresses (primary first), each with the
         destinations on this device that serve it, then retired addresses
@@ -747,6 +764,7 @@ class Profile:
         self.repo.set_locations(locs)  # a new authority revision: published with the next flush
         self.app.store.set_config("microblog.base_url", locs[0])  # absolute links use the primary
 
+    @api
     def add_location(self, url: str, primary: bool = False):
         """Add a site address (an admin device). It should be served by one
         of your destinations (here or on another device) before readers are
@@ -759,6 +777,7 @@ class Profile:
             raise ValueError("already one of your site addresses")
         self._set_locations([url, *canon] if primary else [*canon, url])
 
+    @api
     def remove_location(self, url: str):
         """Retire a site address. Destinations serving it keep getting
         updates (so old links still find you and learn the new addresses)
@@ -773,6 +792,7 @@ class Profile:
             raise dst.DestinationError("your home serves this address: make another destination the home first")
         self._set_locations([u for u in canon if u != url])
 
+    @api
     def set_primary_location(self, url: str):
         """Make `url` the primary address: shown first, preferred by readers,
         used for absolute links on your site."""
@@ -825,6 +845,7 @@ class Profile:
             n += len(queued(self.client.folders, d["id"]))
         return n
 
+    @api(read_only=True)
     def status(self) -> dict:
         """Where this identity's changes stand, without touching the network:
         per destination its backlog and last outcome, plus a one-line
@@ -916,24 +937,27 @@ class Profile:
 
     # --- everyday ----------------------------------------------------------------------------
 
-    def post(self, text: str, reply_to: str | None = None, quote: str | None = None,
+    @api
+    def post(self, text: str, reply_to: ObjectId | None = None, quote: ObjectId | None = None,
              images: list[dict] = (), circle: str | None = None) -> str:
         """Commit a post on this device (instant, offline-safe); `flush`
         publishes it. images: [{"data": base64, "alt"}] -- checked and
         stripped of metadata, stored in this identity's repo (published to
         its own destinations like everything else)."""
         imgs = [(_unb64(i.get("data")), "", i.get("alt") or "") for i in images]
-        return object_text(self.app.post(text, parse_object(reply_to) if reply_to else None,
-                                         parse_object(quote) if quote else None, imgs,
+        return object_text(self.app.post(text, reply_to,
+                                         quote, imgs,
                                          circle=_cid(circle) if circle else None))
 
     # --- circles (C.C) -------------------------------------------------------------------
 
+    @api(read_only=True)
     def circles(self, kind: str | None = "posts") -> list[dict]:
         """[{"id", "name", "kind", "status", "members", "admin", "locked"}]."""
         return [{**{k: v for k, v in c.items() if k != "cid"}, "id": c["cid"].hex()}
                 for c in self.repo.circles.list() if kind is None or c["kind"] == kind]
 
+    @api(read_only=True)
     def spaces(self) -> list[dict]:
         """The circles shown as spaces (circles of posts I'm in), each with
         its own chat: [{"id", "name", "unread" (in its chat)}]."""
@@ -941,6 +965,7 @@ class Profile:
         return [{"id": c["id"], "name": c["name"], "unread": cc.unread("circle-" + c["id"])}
                 for c in self.circles() if c["status"] == "in"]
 
+    @api(read_only=True)
     def circle_of(self, eid: str) -> str | None:
         """The circle a post is sealed to (None: public)."""
         try:
@@ -949,6 +974,7 @@ class Profile:
             return None
         return cid.hex() if cid else None
 
+    @api(read_only=True)
     def circle(self, cid: str) -> dict:
         """{"id", "name", "kind", "status", "rotate", "me_admin", "members": [{"identity", "name", "admin", "me"}]}."""
         r = self.repo.circles.roster(_cid(cid))
@@ -959,11 +985,13 @@ class Profile:
         return {"id": cid, "name": r["name"], "kind": r["kind"], "status": r["status"], "rotate": r["rotate"],
                 "me_admin": r["me_admin"], "members": members}
 
+    @api
     def circle_create(self, name: str, kind: str = "posts") -> str:
         if not name.strip():
             raise ValueError("give it a name")
         return self.repo.circles.create(name.strip(), kind).hex()
 
+    @api
     def circle_add(self, cid: str, identities: list[str], admin: bool = False, history: bool = True):
         iids = [parse_identity(i.strip()) for i in identities if i.strip()]
         self.repo.circles.add(_cid(cid), iids, admin, history)
@@ -981,6 +1009,7 @@ class Profile:
             except (DMError, IndexError):
                 pass  # (added all the same: it shows once they follow me)
 
+    @api(read_only=True)
     def circle_invites(self) -> list[dict]:
         """[{"id", "name", "identity", "by"}]: circles I was added to and can't see yet."""
         have = {c["id"] for c in self.circles(None)}
@@ -988,6 +1017,7 @@ class Profile:
                  "by": self.app.name(v["from"]) or ""}
                 for cid, v in self.repo.dm.st.get("circle_invites", {}).items() if cid not in have]
 
+    @api
     def circle_join(self, cid: str):
         """Accept: follow who added me (privately) and take the circle's welcome."""
         v = self.repo.dm.st.get("circle_invites", {}).get(cid)
@@ -996,18 +1026,22 @@ class Profile:
         self.app.follow(v["from"], v["loc"], public=False)
         self.sync()
 
-    def circle_remove(self, cid: str, identity: str):
-        self.repo.circles.remove(_cid(cid), [parse_identity(identity)])
+    @api
+    def circle_remove(self, cid: CircleId, identity: IdentityId):
+        self.repo.circles.remove(cid, [identity])
 
-    def circle_admin(self, cid: str, identity: str, on: bool):
-        self.repo.circles.set_admin(_cid(cid), parse_identity(identity), on)
+    @api
+    def circle_admin(self, cid: CircleId, identity: IdentityId, on: bool):
+        self.repo.circles.set_admin(cid, identity, on)
 
-    def circle_rotation(self, cid: str, ms: int):
-        self.repo.circles.set_rotation(_cid(cid), int(ms))
+    @api
+    def circle_rotation(self, cid: CircleId, ms: int):
+        self.repo.circles.set_rotation(cid, int(ms))
 
-    def circle_leave(self, cid: str):
-        self.repo.circles.leave(_cid(cid))
-        self.repo.circles.forget(_cid(cid))
+    @api
+    def circle_leave(self, cid: CircleId):
+        self.repo.circles.leave(cid)
+        self.repo.circles.forget(cid)
 
     # --- the site's views (the same data the static pages are rendered from) --------------
 
@@ -1021,44 +1055,54 @@ class Profile:
     def _withheld(self, oid: bytes) -> str | None:
         return self.withheld(oid) if self.withheld is not None else None
 
+    @api(read_only=True)
     def view(self, route: list) -> dict:
         v = self.app.view(list(route))
         return _unhidden(v, self.hidden) if self.hidden is not None else v
 
+    @api(read_only=True)
     def unseen(self) -> int:
         """Notifications that arrived since they were last looked at."""
         return self.app.unseen()
 
-    def blob(self, oid: str, fetch: bool = False) -> str | None:
+    @api(read_only=True)
+    def blob(self, oid: ObjectId, fetch: bool = False) -> str | None:
         """An image this device holds, base64 (ours, or a followed account's).
         `fetch`: if it isn't held, from its owner's site."""
         from microblog.media import IMAGE_MAX
 
-        data = self.app.blob(parse_object(oid), fetch)
+        data = self.app.blob(oid, fetch)
         if data is None or len(data) > IMAGE_MAX:  # someone else's oversized blob isn't shown
             return None
         return base64.b64encode(data).decode()
 
-    def like(self, eid: str, on: bool = True):
-        (self.app.like if on else self.app.unlike)(parse_object(eid))
+    @api
+    def like(self, eid: ObjectId, on: bool = True):
+        (self.app.like if on else self.app.unlike)(eid)
 
-    def repost(self, eid: str, on: bool = True):
-        (self.app.repost if on else self.app.unrepost)(parse_object(eid))
+    @api
+    def repost(self, eid: ObjectId, on: bool = True):
+        (self.app.repost if on else self.app.unrepost)(eid)
 
-    def delete(self, eid: str):
-        self.app.delete(parse_object(eid))
+    @api
+    def delete(self, eid: ObjectId):
+        self.app.delete(eid)
 
-    def edit_post(self, eid: str, text: str):
-        self.app.edit_post(parse_object(eid), text)
+    @api
+    def edit_post(self, eid: ObjectId, text: str):
+        self.app.edit_post(eid, text)
 
-    def react(self, eid: str, key: str, on: bool = True):
+    @api
+    def react(self, eid: ObjectId, key: str, on: bool = True):
         """React to a post with an emoji (public, like a like)."""
-        self.app.react(parse_object(eid), key, bool(on))
+        self.app.react(eid, key, bool(on))
 
+    @api(read_only=True)
     def about(self) -> dict:
         """This identity's profile (name, bio, avatar)."""
         return self.app._profile_view()
 
+    @api
     def set_profile(self, name: str | None = None, bio: str | None = None, avatar: str | None = None,
                     remove_avatar: bool = False) -> dict:
         """avatar: base64 image data (checked and stripped like any upload)."""
@@ -1070,11 +1114,13 @@ class Profile:
 
     # --- devices ---------------------------------------------------------------------------
 
+    @api(read_only=True)
     def devices(self) -> list[dict]:
         """This identity's devices (from its authority)."""
         return [{**d, "wid": b32(d["wid"]), "device": b32(d["device"]) if d["device"] else None}
                 for d in self.repo.devices()]
 
+    @api
     def set_device_box(self, wid: str, on: bool):
         """(Admin.) Trust a device with messages and circles, or stop (C.K.2):
         published with the next flush. A device trusted again gets the keys
@@ -1083,6 +1129,7 @@ class Profile:
         self._require_admin("change what devices may read")
         self.repo.set_device_box(unb32(wid), bool(on))
 
+    @api
     def revoke_device(self, wid: str):
         """(Admin.) Revoke a lost or retired device: its writer (after what it
         published: needs the network), publisher and admin keys, in one
@@ -1093,22 +1140,26 @@ class Profile:
         repo.pull(self._home_fetcher(repo))
         repo.revoke_device(unb32(wid))
 
+    @api(read_only=True)
     def box_backup(self) -> dict:
         """Whether a box backup key is set up (C.B.2)."""
         return {"set": self.repo.box_backup() is not None}
 
+    @api
     def set_box_backup(self) -> dict:
         """A new box backup key (any old one is retired): {"key"}, shown once.
         With it, a device that took over after every device was lost can
         read the box again (follows, drafts, backed-up messages)."""
         return {"key": self.repo.set_box_backup().hex()}
 
+    @api
     def restore_box(self, key: str) -> dict:
         """Open the box again with the backup key, then merge the message
         history backed up in it: {"keys", "messages"}."""
         n = self.repo.restore_box(parse_recovery_key(key, "a box backup key"))
         return {"keys": n, "messages": self.repo.dm.restore()}
 
+    @api
     def replace_controller(self, recovery_key: str):
         """With the recovery key: a new controller generation in which this
         device is the controller and the only admin and publisher, every
@@ -1120,6 +1171,7 @@ class Profile:
                              repo.keys.get("label") or "device")
         return {"recovery": [k.seed.hex() for k in new]}
 
+    @api
     def follow(self, identity: str, location: str):
         """Follow; with witnesses configured (`set_witnesses`), first check
         that enough of them saw the same identity at that location (C.B.9)."""
@@ -1135,6 +1187,7 @@ class Profile:
                       auth, loc, int(w.get("k") or 1))
         self.app.follow(iid, loc)
 
+    @api
     def set_witnesses(self, witnesses: list[dict], k: int = 1) -> dict:
         """Your own witnesses ([{"url", "key"}]), and how many must agree on
         a new account before you follow it. [] turns the check off."""
@@ -1146,6 +1199,7 @@ class Profile:
         self._save(witnesses={"list": clean, "k": int(k)})
         return self.settings["witnesses"]
 
+    @api(read_only=True)
     def services(self) -> dict:
         """The identity's live services (C.B.9), this reader's witnesses, and
         this device's push service (C.L: never needed; it wakes the device
@@ -1159,6 +1213,7 @@ class Profile:
                 if p else None,
                 "admin": self.repo.is_admin}
 
+    @api
     def set_push(self, url: str | None = None, key: str | None = None) -> dict:
         """This device's push service (anyone's: it learns only when this
         device is woken), or none: then the app polls."""
@@ -1169,6 +1224,7 @@ class Profile:
             self.repo.dm.set_push(None)
         return self.services()
 
+    @api
     def set_push_channel(self, channel: dict | None) -> dict:
         """Be woken through the phone's or browser's platform (the token or
         subscription it handed the app: {"kind": "apns"|"fcm", "token"} or
@@ -1177,10 +1233,12 @@ class Profile:
         self.repo.dm.watch()
         return self.services()
 
+    @api
     def push_info(self) -> dict | None:
         """{"url", "key" (bytes), "mailbox"} for the app's waiter, or None."""
         return self.repo.dm.push_info()
 
+    @api
     def set_services(self, services: list[dict]):
         """(Admin.) Replace the identity's service list: [{"kind": "inbox" or
         "prekeys", "url", "key" (the service's key, as it printed it)}]."""
@@ -1188,11 +1246,13 @@ class Profile:
                                 for s in services])
         return self.services()
 
-    def set_delivery(self, identity: str, mode: str):
+    @api
+    def set_delivery(self, identity: IdentityId, mode: str):
         """Per conversation: "live" (their inbox if they have one, else
         published), "required" (their inbox or nothing), "static"."""
-        self.repo.dm.set_delivery(parse_identity(identity.strip()), mode)
+        self.repo.dm.set_delivery(identity, mode)
 
+    @api(read_only=True)
     def following(self) -> list[dict]:
         """Accounts this identity follows: [{"identity", "name", "location",
         "public" (a public follow record, not just the box), "muted"}]."""
@@ -1203,9 +1263,11 @@ class Profile:
                for iid, locs in app.following().items()]
         return sorted(out, key=lambda f: (f["name"].lower(), f["identity"]))
 
-    def unfollow(self, identity: str):
-        self.app.unfollow(parse_identity(identity.strip()))
+    @api
+    def unfollow(self, identity: IdentityId):
+        self.app.unfollow(identity)
 
+    @api(read_only=True)
     def preferences(self) -> dict:
         """Identity-wide settings: {"public_follows", "message_backup",
         "rooms_in_list"} (in the personal box) and "aggregate" (in the
@@ -1213,12 +1275,14 @@ class Profile:
         this device's profile.json.)"""
         return {**self.app.settings(), **self.chat.settings(), "aggregate": self.repo.authority.aggregate}
 
+    @api
     def set_aggregate(self, level: str | None):
         """(Admin.) Consent to aggregation services: None, "index" (they may
         point to your posts) or "serve" (also serve copies of them)."""
         self.repo.set_aggregate(level or None)
         return self.preferences()
 
+    @api
     def set_syndication(self, websub: str = "", webmention: str = "", bridgy: bool = False,
                         mentions: bool = False):
         """Open-web pieces (all off by default): a WebSub hub, a webmention
@@ -1226,33 +1290,39 @@ class Profile:
         self.app.set_syndication(websub or None, webmention or None, bool(bridgy), bool(mentions))
         return self.preferences()
 
+    @api
     def set_public_follows(self, on: bool):
         """"Publish who I follow" (off: follows are sealed in the box)."""
         self.app.set_public_follows(bool(on))
         return self.preferences()
 
-    def save_draft(self, text: str, reply_to: str | None = None, quote: str | None = None,
-                   draft: str | None = None) -> str:
+    @api
+    def save_draft(self, text: str, reply_to: ObjectId | None = None, quote: ObjectId | None = None,
+                   draft: HexBytes | None = None) -> str:
         """Keep an unpublished post in the personal box (all your devices)."""
-        d = self.app.save_draft(text, parse_object(reply_to) if reply_to else None,
-                                parse_object(quote) if quote else None, bytes.fromhex(draft) if draft else None)
+        d = self.app.save_draft(text, reply_to,
+                                quote, draft)
         return d.hex()
 
+    @api(read_only=True)
     def drafts(self) -> list[dict]:
         return [{"id": d.hex(), "text": r.get("text", ""),
                  "reply_to": object_text(r["reply_to"]) if isinstance(r.get("reply_to"), bytes) else None,
                  "quote": object_text(r["quote"]) if isinstance(r.get("quote"), bytes) else None}
                 for d, r in self.app.drafts()]
 
-    def delete_draft(self, draft: str):
-        self.app.delete_draft(bytes.fromhex(draft))
+    @api
+    def delete_draft(self, draft: HexBytes):
+        self.app.delete_draft(draft)
 
+    @api
     def set_message_backup(self, on: bool):
         """Keep message history in the personal box (readable by every device
         of yours, at the cost of forward secrecy for that history)."""
         self.chat.set_message_backup(bool(on))
         return self.preferences()
 
+    @api(read_only=True)
     def conversations(self) -> list[dict]:
         """[{"identity", "name", "at", "last", "unread"}], newest first."""
         return [{"identity": identity_text(c["peer"]), "name": c["name"], "at": c["at"], "last": c["last"],
@@ -1276,6 +1346,7 @@ class Profile:
         conv = conv.strip()
         return parse_identity(conv) if conv.startswith("c1i") else conv
 
+    @api(read_only=True)
     def conversation(self, identity: str, limit: int | None = None, before: str | None = None,
                      after: str | None = None) -> list[dict]:
         """[{"id", "ref", "at", "mine", "text", "edited", "deleted", "reactions":
@@ -1284,42 +1355,47 @@ class Profile:
         `conversation_page`)."""
         return self.conversation_page(identity, limit, before, after)["messages"]
 
-    def conversation_page(self, identity: str, limit: int | None = 50, before: str | None = None,
+    @api(read_only=True)
+    def conversation_page(self, identity: IdentityId, limit: int | None = 50, before: str | None = None,
                           after: str | None = None) -> dict:
         """{"messages": the newest `limit` older than `before` (a cursor) and
         none older than `after` (one: to refresh what's shown), oldest first;
         "older": the cursor for the page before it, or None}."""
-        iid = parse_identity(identity.strip())
+        iid = identity
         got, more = self.chat.conversation_page(iid, limit, _cursor(before), _cursor(after))
         return {"messages": [self._msg(m) for m in got], "older": _cursor_of(got) if more else None,
                 "from": _cursor_of(got)}
 
-    def find_message(self, conv: str, ref: str) -> dict | None:
+    @api(read_only=True)
+    def find_message(self, conv: Conversation, ref: str) -> dict | None:
         """One message of a conversation or group, by its ref (for a reply or an edit of one not shown)."""
-        c = self._conv(conv)
         try:
-            x = self.chat._find(c, bytes.fromhex(ref))
+            x = self.chat._find(conv, bytes.fromhex(ref))
         except ValueError:
             return None
         if x is None or x.get("deleted") or "notice" in x:
             return None
         return self._msg(self.chat._shown(x))
 
+    @api(read_only=True)
     def messages_missing(self) -> bool:
         """This device was restored without its messages (`Repo.private_missing`)."""
         return self.repo.private_missing
 
+    @api
     def restart_messages(self) -> dict:
         """Start this device's messages again (`Repo.restart_private`):
         {"elsewhere": whether another device will send the box's keys}."""
         return {"elsewhere": self.repo.restart_private(self.client.private_vault_anew())}
 
+    @api
     def start_new_box(self):
         """(No device or backup key holds the box's keys.) A new box: what
         the old keys sealed stays unreadable."""
         self._require_admin("start a new box")
         self.repo.start_new_box()
 
+    @api(read_only=True)
     def search_messages(self, q: str, limit: int = 20, before: str | None = None, wait: float = 8.0) -> dict:
         """Messages, circle posts and room messages with every word of `q`,
         as they read now, newest first, from this device's own index
@@ -1365,10 +1441,12 @@ class Profile:
         out = [{k: v for k, v in r.items() if k != "place"} for r in got]
         return {"results": out, "more": f"{more[0]}.{bytes(more[1]).hex()}" if more else None, "remote": remote}
 
+    @api(read_only=True)
     def search_hosts(self) -> list[dict]:
         """Your other devices that could search for this one: [{"wid", "label"}]."""
         return self.chat.search.hosts()
 
+    @api(read_only=True)
     def search_policy(self) -> dict:
         """What this device indexes for search, and about how much room it takes:
         {"messages", "circles", "rooms" (bools), "days", "max_mb" (None: no
@@ -1376,6 +1454,7 @@ class Profile:
         u = self.chat.search.usage()
         return {**u["policy"], "bytes": u["bytes"]}
 
+    @api
     def set_search_policy(self, messages: bool, circles: bool, rooms: bool, days: int | None,
                           max_mb: int | None, remote: str | None = None, answer: bool = True) -> dict:
         """Change what this device indexes, which of your devices it also
@@ -1384,39 +1463,49 @@ class Profile:
                                     remote=remote or None, answer=answer)
         return self.search_policy()
 
-    def mark_read(self, conv: str):
-        self.chat.mark_read(self._conv(conv))
+    @api
+    def mark_read(self, conv: Conversation):
+        self.chat.mark_read(conv)
 
-    def chat_health(self, conv: str) -> dict:
+    @api(read_only=True)
+    def chat_health(self, conv: Conversation) -> dict:
         """{"state": "ok" | "catching-up" | "waiting" | "stuck", "unopened": n}: whether this
         device can read the conversation (see `Messenger.health`)."""
-        return self.chat.health(self._conv(conv))
+        return self.chat.health(conv)
 
-    def fix_chat(self, conv: str) -> str:
+    @api
+    def fix_chat(self, conv: Conversation) -> str:
         """Ask again now for messages that couldn't be opened, or to be added back to a group."""
-        return self.chat.fix(self._conv(conv))
+        return self.chat.fix(conv)
 
-    def dismiss_unopened(self, mid: str) -> bool:
+    @api
+    def dismiss_unopened(self, mid: HexBytes) -> bool:
         """Stop trying a message that couldn't be opened."""
-        return self.chat.dismiss_unopened(bytes.fromhex(mid))
+        return self.chat.dismiss_unopened(mid)
 
+    @api(read_only=True)
     def chat_away(self) -> dict | None:
         """{"from", "to"} (ms) if this device was away long enough that some messages may be gone."""
         return self.chat.away()
 
+    @api
     def dismiss_away(self):
         self.chat.dismiss_away()
 
-    def react_message(self, conv: str, ref: str, key: str, on: bool = True):
-        self.chat.react_message(self._conv(conv), bytes.fromhex(ref), key, bool(on))
+    @api
+    def react_message(self, conv: Conversation, ref: HexBytes, key: str, on: bool = True):
+        self.chat.react_message(conv, ref, key, bool(on))
 
-    def edit_message(self, conv: str, ref: str, text: str):
-        self.chat.edit_message(self._conv(conv), bytes.fromhex(ref), text)
+    @api
+    def edit_message(self, conv: Conversation, ref: HexBytes, text: str):
+        self.chat.edit_message(conv, ref, text)
 
-    def delete_message(self, conv: str, ref: str):
+    @api
+    def delete_message(self, conv: Conversation, ref: HexBytes):
         """Delete a message of yours for everyone (their devices drop it)."""
-        self.chat.delete_message(self._conv(conv), bytes.fromhex(ref))
+        self.chat.delete_message(conv, ref)
 
+    @api(read_only=True)
     def groups(self) -> dict:
         """{"groups": [{"id", "name", "members", "at", "last", "unread", "kind"}],
         "can_create", "kind"}: "kind" of a new group is "mls" with a sequencer
@@ -1425,6 +1514,7 @@ class Profile:
                 "groups": [{"id": g["id"], "name": g["name"], "members": len(g["members"]), "at": g["at"],
                             "last": g["last"], "unread": g["unread"], "kind": g["kind"]} for g in self.chat.groups()]}
 
+    @api(read_only=True)
     def group(self, gid: str, limit: int | None = None, before: str | None = None, after: str | None = None) -> dict:
         """{"id", "name", "code", "members": [{"identity", "name", "me"}],
         "messages": [{"id", "at", "mine", "text", "from", "name"} or {"id",
@@ -1446,24 +1536,30 @@ class Profile:
             members, key=lambda x: (not x["me"], x["name"].lower() or x["identity"])), "messages": msgs,
             "older": older, "from": first}
 
+    @api
     def create_group(self, name: str, identities: list[str]) -> dict:
         """An end-to-end encrypted group (MLS, C.B.9) with you and people you follow."""
         return {"id": self.chat.create_group(name, [parse_identity(i.strip()) for i in identities])}
 
-    def send_group(self, gid: str, text: str, reply: str | None = None, images: list[dict] = ()):
-        self.chat.send_group(gid, text, bytes.fromhex(reply) if reply else None, _images(images))
+    @api
+    def send_group(self, gid: str, text: str, reply: HexBytes | None = None, images: list[dict] = ()):
+        self.chat.send_group(gid, text, reply, _images(images))
 
-    def group_add(self, gid: str, identity: str):
-        self.chat.group_add(gid, parse_identity(identity.strip()))
+    @api
+    def group_add(self, gid: str, identity: IdentityId):
+        self.chat.group_add(gid, identity)
 
-    def group_remove(self, gid: str, identity: str):
-        self.chat.group_remove(gid, parse_identity(identity.strip()))
+    @api
+    def group_remove(self, gid: str, identity: IdentityId):
+        self.chat.group_remove(gid, identity)
 
+    @api
     def leave_group(self, gid: str):
         self.chat.leave_group(gid)
 
     # --- every chat in one list -------------------------------------------------------------
 
+    @api(read_only=True)
     def chats(self, kind: str | None = None) -> list[dict]:
         """Conversations, groups and rooms, most recent activity first:
         [{"kind": "person" | "group" | "room", "id" (identity, group id or
@@ -1484,6 +1580,7 @@ class Profile:
             out.append({**{k: v for k, v in c.items() if k != "last_id"}, "id": cid})
         return out
 
+    @api
     def receive(self, everyone: bool = False) -> dict:
         """What's new in chat only: the sites of the people I'm talking with
         (`everyone`: of everyone I follow too, who may start a conversation),
@@ -1494,19 +1591,23 @@ class Profile:
         self.app.sync(only=None if everyone else self.chat.peers())
         return {"changed": self.chat.mark() != before, "unread": self.unread()}
 
+    @api(read_only=True)
     def unread(self) -> int:
         """Chats with something new for me (a room: replies to me and mentions)."""
         return sum(1 for c in self.chat.chats() if (c["to_me"] if c["kind"] == "room" else c["new"]))
 
+    @api
     def set_rooms_in_list(self, mode: str) -> dict:
         self.chat.set_rooms_in_list(mode)
         return self.preferences()
 
-    def mark_room_read(self, rid: str):
-        self.chat.rooms.mark_read(parse_object(rid.strip()))
+    @api
+    def mark_room_read(self, rid: ObjectId):
+        self.chat.rooms.mark_read(rid)
 
     # --- public rooms (chat.rooms) -----------------------------------------------------------
 
+    @api(read_only=True)
     def rooms(self) -> dict:
         """{"can_create": (a sequencer among my services), "rooms": [{"id",
         "name", "about", "code", "owner"}]}: rooms not read yet have no name."""
@@ -1519,12 +1620,13 @@ class Profile:
         return {"can_create": self.repo.authority.service("sequencer") is not None,
                 "rooms": sorted(out, key=lambda x: (x["name"].lower(), x["id"]))}
 
-    def room(self, rid: str, limit: int | None = None, before: str | None = None, after: str | None = None) -> dict:
+    @api(read_only=True)
+    def room(self, rid: ObjectId, limit: int | None = None, before: str | None = None, after: str | None = None) -> dict:
         """{"id", "name", "about", "code", "owner", "ready", "messages": [{"id",
         "from", "name", "at", "text", "edited", "mine", "reply": {"id",
         "name", "text"}, "reactions": {key: {"n", "mine", "names"}}}] (all, or
         a page: as `conversation_page`), "older"}."""
-        r, room = self.chat.rooms, parse_object(rid.strip())
+        r, room = self.chat.rooms, rid
         if room not in r.joined():
             raise ValueError("you're not in that room")
         me, name = self.repo.iid, self.app.name
@@ -1575,10 +1677,11 @@ class Profile:
                 "messages": [shown(m) for m in msgs if not gone(m)],
                 "older": older, "from": first, "withheld": withheld}
 
-    def room_message(self, rid: str, mid: str) -> dict | None:
+    @api(read_only=True)
+    def room_message(self, rid: ObjectId, mid: ObjectId) -> dict | None:
         """One message of a room, by its id (for a reply to one not shown)."""
-        r, room = self.chat.rooms, parse_object(rid.strip())
-        m = r.message(room, parse_object(mid.strip()), hidden=bool(r.room(room)) and r.is_mod(room))
+        r, room = self.chat.rooms, rid
+        m = r.message(room, mid, hidden=bool(r.room(room)) and r.is_mod(room))
         if m is None or not m["mine"] and self._withheld(m["id"]) is not None:
             return None
         name = self.app.name
@@ -1587,11 +1690,13 @@ class Profile:
                 "reply": None, "hidden": m["hidden"], "images": [], "link": None,
                 "withheld": self._withheld(m["id"]) if m["mine"] else None}
 
+    @api
     def create_room(self, name: str, about: str = "", listed: bool = True) -> dict:
         """A public room (anyone can read it), ordered by your sequencer;
         `listed`: in its list of rooms (else found by its address only)."""
         return {"id": object_text(self.chat.rooms.create(name, about, bool(listed)))}
 
+    @api(read_only=True)
     def listed_rooms(self) -> list[dict]:
         """The rooms your sequencer lists (each checked against its owner's
         site): [{"id", "code", "name", "about", "owner", "at", "joined"}]."""
@@ -1600,25 +1705,32 @@ class Profile:
                  "owner": identity_text(x["owner"]), "at": x["at"], "joined": x["room"] in joined}
                 for x in self.chat.rooms.listed()]
 
-    def room_hide(self, rid: str, msg: str, on: bool = True):
-        self.chat.rooms.hide(parse_object(rid.strip()), parse_object(msg.strip()), bool(on))
+    @api
+    def room_hide(self, rid: ObjectId, msg: ObjectId, on: bool = True):
+        self.chat.rooms.hide(rid, msg, bool(on))
 
-    def room_ban(self, rid: str, identity: str, on: bool = True):
-        self.chat.rooms.ban(parse_object(rid.strip()), parse_identity(identity.strip()), bool(on))
+    @api
+    def room_ban(self, rid: ObjectId, identity: IdentityId, on: bool = True):
+        self.chat.rooms.ban(rid, identity, bool(on))
 
-    def room_mod(self, rid: str, identity: str, on: bool = True):
-        self.chat.rooms.set_mod(parse_object(rid.strip()), parse_identity(identity.strip()), bool(on))
+    @api
+    def room_mod(self, rid: ObjectId, identity: IdentityId, on: bool = True):
+        self.chat.rooms.set_mod(rid, identity, bool(on))
 
+    @api
     def join_room(self, code: str) -> dict:
         return {"id": object_text(self.chat.rooms.join(code))}
 
-    def leave_room(self, rid: str):
-        self.chat.rooms.leave(parse_object(rid.strip()))
+    @api
+    def leave_room(self, rid: ObjectId):
+        self.chat.rooms.leave(rid)
 
-    def say(self, rid: str, text: str, reply: str | None = None, images: list[dict] = ()) -> str:
-        return object_text(self.chat.rooms.say(parse_object(rid.strip()), text,
-                                               parse_object(reply.strip()) if reply else None, _images(images)))
+    @api
+    def say(self, rid: ObjectId, text: str, reply: ObjectId | None = None, images: list[dict] = ()) -> str:
+        return object_text(self.chat.rooms.say(rid, text,
+                                               reply, _images(images)))
 
+    @api(read_only=True)
     def message_image(self, conv: str, ref: str, i: int) -> dict | None:
         """{"data": base64, "mime"} of a message's `i`th image (a conversation
         or group: sealed, opened here; a room: `ref` is the message's id)."""
@@ -1634,43 +1746,52 @@ class Profile:
             return None
         return {"data": base64.b64encode(got[0]).decode(), "mime": got[1]}
 
-    def room_react(self, rid: str, msg: str, key: str, on: bool = True):
-        self.chat.rooms.react(parse_object(rid.strip()), parse_object(msg.strip()), key, bool(on))
+    @api
+    def room_react(self, rid: ObjectId, msg: ObjectId, key: str, on: bool = True):
+        self.chat.rooms.react(rid, msg, key, bool(on))
 
-    def room_edit(self, msg: str, text: str):
-        self.chat.rooms.edit(parse_object(msg.strip()), text)
+    @api
+    def room_edit(self, msg: ObjectId, text: str):
+        self.chat.rooms.edit(msg, text)
 
-    def room_delete(self, msg: str):
-        self.chat.rooms.delete(parse_object(msg.strip()))
+    @api
+    def room_delete(self, msg: ObjectId):
+        self.chat.rooms.delete(msg)
 
-    def delivery(self, identity: str) -> dict:
-        iid = parse_identity(identity.strip())
+    @api(read_only=True)
+    def delivery(self, identity: IdentityId) -> dict:
+        iid = identity
         auth = self.repo.dm.authority(iid)
         return {"mode": self.repo.dm.delivery(iid), "inbox": bool(auth and auth.service("inbox"))}
 
-    def send_message(self, identity: str, text: str, reply: str | None = None, images: list[dict] = ()):
+    @api
+    def send_message(self, identity: IdentityId, text: str, reply: str | None = None, images: list[dict] = ()):
         """End-to-end encrypted to every device of theirs and yours (C.B.7).
         `reply`: the ref of the message this answers; `images`: [{"data":
         base64, "alt"}], sealed (C.B.3)."""
-        self.chat.send_message(parse_identity(identity.strip()), text, bytes.fromhex(reply) if reply else None,
+        self.chat.send_message(identity, text, bytes.fromhex(reply) if reply else None,
                                _images(images))
 
+    @api
     def labelers(self) -> list[dict]:
         """[{"identity", "name", "location", "actions"}]: whose labels I apply."""
         app = self.app
         return [{"identity": identity_text(i), "name": app.name(i), "location": (v["locations"] or [""])[0],
                  "actions": v["actions"]} for i, v in app.labelers().items()]
 
-    def set_labeler(self, identity: str, location: str | None = None, actions: dict | None = None, on: bool = True):
+    @api
+    def set_labeler(self, identity: IdentityId, location: str | None = None, actions: dict | None = None, on: bool = True):
         """Apply a labeler's labels (C.A.5): {value: hide|warn|blur|show} over the defaults."""
-        self.app.set_labeler(parse_identity(identity.strip()), normalize_location(location) if location else None,
+        self.app.set_labeler(identity, normalize_location(location) if location else None,
                              actions, bool(on))
         return self.labelers()
 
+    @api
     def report(self, subject: str, reason: str, note: str | None = None) -> int:
         """Report a post (c1o…) or an account (c1i…) to my labelers, encrypted. Returns how many got it."""
         return len(self.app.report(_subject(subject), reason, note))
 
+    @api
     def label(self, subject: str, value: str, on: bool = True, note: str | None = None) -> list[str]:
         """Label a post or an account (for whoever applies my labels), or
         withdraw it; returns my labels on it."""
@@ -1680,14 +1801,17 @@ class Profile:
         self.app.label(_subject(subject), value, bool(on), note)
         return self.my_labels(subject)
 
+    @api
     def my_labels(self, subject: str) -> list[str]:
         return self.app.my_labels(_subject(subject))
 
+    @api
     def set_labeling(self, on: bool):
         """Offer a Label action on others' posts and accounts."""
         self.app.set_labeling(bool(on))
         return self.preferences()
 
+    @api
     def reports(self) -> list[dict]:
         """Reports sent to me: [{"from", "name", "at", "subject", "reason", "note"}], newest first."""
         from coulomb.aggregate import REPORT
@@ -1705,14 +1829,17 @@ class Profile:
                                 "note": str(inner.get("note", ""))})
         return sorted(out, key=lambda r: r["at"], reverse=True)
 
-    def mute(self, identity: str, on: bool = True):
+    @api
+    def mute(self, identity: IdentityId, on: bool = True):
         """Hide an account from Home and notifications (private, in the box)."""
-        self.app.mute(parse_identity(identity.strip()), bool(on))
+        self.app.mute(identity, bool(on))
 
-    def bookmark(self, eid: str, on: bool = True):
+    @api
+    def bookmark(self, eid: ObjectId, on: bool = True):
         """Bookmark a post (private, in the box); route ["bookmarks"] lists them."""
-        self.app.bookmark(parse_object(eid), bool(on))
+        self.app.bookmark(eid, bool(on))
 
+    @api
     def sync(self) -> int:
         """Fetch followed accounts; returns how many new entries arrived."""
         reps = self.app.sync()
@@ -1728,6 +1855,7 @@ class Profile:
             self.app.render()
         return sum(len(getattr(r, "added", ()) or ()) for r in reps.values())
 
+    @api(read_only=True)
     def timeline(self, n: int = 50) -> list[Post]:
         app = self.app
         out = []

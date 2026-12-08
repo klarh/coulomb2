@@ -14,7 +14,7 @@ One device master key (the platform keystore; in a browser, one passphrase)
 seals every identity's keys and secrets; each identity's secrets are bound
 to it (the sealing's associated data names it), so they can't be swapped.
 
-The UI calls the methods in `CLIENT_METHODS` and `PROFILE_METHODS` by name
+The UI calls the methods marked `@api` (`CLIENT_METHODS`, `PROFILE_METHODS`) by name
 (off the UI thread: a worker thread natively, a Web Worker in a browser),
 with plain JSON-able arguments and results. Identity-scoped methods take the
 identity's id first: the UI says which identity it means, so switching
@@ -37,6 +37,7 @@ from coulomb.transport import Fetcher, HttpFetcher
 from coulomb.vault import Vault, write_atomic
 
 from . import destinations as dst
+from .api import api, api_methods
 from .models import Post
 from .profile import Profile, normalize_location, now_ms, parse_iid
 from .secrets import (
@@ -47,37 +48,6 @@ from .secrets import (
 )
 
 WEB = sys.platform == "emscripten"
-
-CLIENT_METHODS = {"overview", "security", "unlock", "private_state", "unlock_private", "lock_private", "app_hidden",
-                  "app_shown", "set_private_lock",
-                  "change_passphrase", "create", "create_from_invite", "join", "join_with_code", "recover", "remove_identity",
-                  "use", "flush"}
-PROFILE_METHODS = {"whoami", "check_grant", "grant", "install_admin", "add_device_code", "cancel_device_code",
-                   "device_requests", "inspect_request", "approve_device", "set_device_box", "post", "follow", "following", "sync", "timeline",
-                   "status", "destinations", "add_destination", "update_destination", "remove_destination",
-                   "locations", "add_location", "remove_location", "set_primary_location",
-                   "view", "blob", "like", "repost", "delete", "about", "set_profile", "devices", "revoke_device",
-                   "replace_controller", "unfollow", "preferences", "set_public_follows", "set_syndication", "set_aggregate", "aggregator", "set_aggregator", "labelers", "set_labeler", "report", "label", "reports", "my_labels", "set_labeling", "mute", "bookmark",
-                   "conversations", "conversation", "conversation_page", "find_message", "room_message",
-                   "send_message", "set_message_backup", "set_push_channel",
-                   "save_draft", "drafts", "delete_draft", "set_witnesses", "services", "set_services",
-                   "set_delivery", "delivery", "box_backup", "set_box_backup", "restore_box",
-                   "groups", "group", "create_group", "send_group", "group_add", "group_remove", "leave_group",
-                   "edit_post", "react", "mark_read", "react_message", "edit_message", "delete_message",
-                   "set_push", "push_info",
-                   "rooms", "room", "create_room", "join_room", "leave_room", "say", "room_react", "room_edit",
-                   "room_delete", "listed_rooms", "room_hide", "room_ban", "room_mod",
-                   "chats", "set_rooms_in_list", "mark_room_read", "receive", "unread", "unseen", "message_image",
-                   "circles", "circle", "circle_create", "circle_add", "circle_remove", "circle_admin",
-                   "circle_rotation", "circle_leave", "spaces", "circle_of",
-                   "circle_invites", "circle_join", "chat_health", "fix_chat", "dismiss_unopened", "chat_away", "dismiss_away", "search_messages", "set_search_policy", "search_policy", "search_hosts",
-                   "messages_missing", "restart_messages", "start_new_box"}
-READ_ONLY = {"overview", "security", "private_state", "whoami", "timeline", "status", "destinations", "following", "locations",
-             "view", "blob", "about", "devices", "preferences", "conversations", "conversation", "conversation_page",
-             "find_message", "room_message", "drafts", "services", "delivery",
-             "box_backup", "groups", "group", "rooms", "room", "listed_rooms", "chats", "unread", "unseen", "message_image",
-             "circles", "circle", "spaces", "circle_of", "chat_health", "chat_away", "circle_invites",
-             "search_messages", "messages_missing", "search_policy", "search_hosts"}
 
 
 class Locked(RuntimeError):
@@ -133,6 +103,7 @@ class Client:
         p = self.base / "client.json"
         return json.loads(p.read_text()) if p.exists() else {}
 
+    @api
     def use(self, pid: str):
         """Remember `pid` as the identity shown first next time."""
         self.profile(pid)
@@ -140,6 +111,7 @@ class Client:
         write_atomic(self.base / "client.json", json.dumps({**self._client_settings, "active": pid}).encode(),
                      mode=0o644)
 
+    @api(read_only=True)
     def overview(self) -> dict:
         """Everything the UI needs to start: "new" (no identity yet),
         "locked" (a browser: passphrase needed) or "ready"; whether creating
@@ -173,6 +145,7 @@ class Client:
         self.use(p.pid)
         return p.pid, out
 
+    @api
     def create(self, name: str, location: str, destinations: list[dict] = (), bio: str | None = None,
                passphrase: str | None = None) -> dict:
         """A new identity. Returns {"id", "recovery"}: the recovery keys (hex)
@@ -185,6 +158,7 @@ class Client:
                                      list(destinations), passphrase)
         return {"id": pid, "recovery": rec}
 
+    @api
     def create_from_invite(self, name: str, invite: str, site: str = "", bio: str | None = None,
                            passphrase: str | None = None) -> dict:
         """A new identity on a content host, from an invite link
@@ -208,6 +182,7 @@ class Client:
         pid, rec = self._new_profile(lambda p: p.create_hosted(name, inv, site, bio), [], passphrase)
         return {"id": pid, "recovery": rec, "location": self.profile(pid).repo.authority.locations[0]}
 
+    @api
     def join_with_code(self, code: str, label: str = "phone", passphrase: str | None = None) -> dict:
         """Join an identity with the add-device code another device of yours
         made (Devices → Add a device): everything comes from the code. The
@@ -227,6 +202,7 @@ class Client:
         out = self.profile(pid).send_join_request(c["key"], req)
         return {"id": pid, "request": req, **out}
 
+    @api
     def join(self, identity: str, location: str, destinations: list[dict] = (), label: str = "phone",
              passphrase: str | None = None) -> dict:
         """Join an identity from another device. Returns {"id", "request"}:
@@ -240,6 +216,7 @@ class Client:
                                      list(destinations), passphrase)
         return {"id": pid, "request": req}
 
+    @api
     def recover(self, identity: str, location: str, recovery_key: str, destinations: list[dict] = (),
                 passphrase: str | None = None) -> dict:
         """Every device lost (or one stolen): set up this device for the
@@ -258,6 +235,7 @@ class Client:
                                      list(destinations), passphrase)
         return {"id": pid, "recovery": rec}
 
+    @api
     def remove_identity(self, pid: str):
         """Forget an identity on this device: its keys, store and secrets
         here are deleted (its site and other devices are untouched)."""
@@ -271,6 +249,7 @@ class Client:
                          json.dumps({**self._client_settings, "active": rest[0] if rest else None}).encode(),
                          mode=0o644)
 
+    @api
     def flush(self, pid: str | None = None) -> dict:
         """Publish what's pending, for one identity or all of them; returns
         {pid: status}. Never raises for network trouble (it's in the status)."""
@@ -321,12 +300,14 @@ class Client:
         self._private_vault = Vault(key)
         return self._private_vault
 
+    @api(read_only=True)
     def private_state(self) -> str:
         """"shared" (no separate private tier here), "open" or "locked"."""
         if self.private_master is None:
             return "shared"
         return "open" if self._private_vault is not None else "locked"
 
+    @api
     def unlock_private(self):
         """Open the private tier (messages, rooms, circles): raises Locked
         until the platform has the user (a screen unlock, Face ID)."""
@@ -337,6 +318,7 @@ class Client:
             if p._app is not None and v is not SAME:
                 p._app.repo.unlock_private(v)
 
+    @api
     def lock_private(self) -> bool:
         """Close the private tier: its keys and messages leave memory."""
         if self.private_master is None or self._private_vault is None:
@@ -347,10 +329,12 @@ class Client:
         self._private_vault = None
         return True
 
+    @api
     def app_hidden(self):
         """The app went to the background (or its window was hidden)."""
         self._hidden_at = time.monotonic()
 
+    @api
     def app_shown(self):
         """The app is in front again: the private tier closes if it was away
         longer than `private_lock_after` (C.K.4); it stays open while in use."""
@@ -362,6 +346,7 @@ class Client:
         """Seconds in the background before the private tier closes (this device's setting)."""
         return 60 * self._client_settings.get("private_lock_minutes", PRIVATE_LOCK_MINUTES)
 
+    @api
     def set_private_lock(self, minutes: int):
         if minutes not in PRIVATE_LOCK_CHOICES:
             raise ValueError(f"one of {PRIVATE_LOCK_CHOICES} minutes")
@@ -409,6 +394,7 @@ class Client:
         """(Browser.) Protect this client with a passphrase (before its first identity)."""
         self.master, self._vault = PassphraseMaster(self.base, passphrase), None
 
+    @api
     def unlock(self, passphrase: str):
         """(Browser.) Unlock with the passphrase; a wrong one raises ValueError."""
         master = PassphraseMaster(self.base, passphrase)
@@ -435,6 +421,7 @@ class Client:
         self.master, self._vault = KeyMaster(key), vault
         self._migrate()
 
+    @api
     def change_passphrase(self, old: str, new: str):
         """(Browser, web front end.) A new passphrase; the old one must be
         right. Only the wrapping of the master key changes."""
@@ -461,6 +448,7 @@ class Client:
             raise Locked("locked")
         return key
 
+    @api(read_only=True)
     def security(self) -> dict:
         m = self.master
         return {"store": m.kind if m else "locked", "secure": bool(m and m.secure),
@@ -496,11 +484,17 @@ def _delegate(name: str):
 
     method.__name__ = name
     method.__doc__ = getattr(Profile, name).__doc__
+    method.api = getattr(Profile, name).api
     return method
 
 
+# what the UI may call by name: whatever is marked `@api` (`api`), the Client's own and each
+# Profile's (called on the Client with the identity's id first)
+PROFILE_METHODS = api_methods(Profile)
 for _name in sorted(PROFILE_METHODS):
     setattr(Client, _name, _delegate(_name))
+CLIENT_METHODS = api_methods(Client) - PROFILE_METHODS
+READ_ONLY = api_methods(Client, read_only=True)
 
 
 __all__ = ["CLIENT_METHODS", "PROFILE_METHODS", "READ_ONLY", "Client", "Locked", "Post", "RepoError", "SyncError"]
