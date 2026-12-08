@@ -1651,6 +1651,14 @@ pair(A, B, nA, nB, epoch) = HKDF-SHA256(X25519(A.tag_priv_nA, B.tag_pub_nB),
   query, backup in batches of what's not yet backed up. Nothing about messaging costs in proportion
   to how much was ever said. Older state, with the history in the sealed blob, moves out on
   first read.
+- **Search is each device's own.** Messages are sealed end to end, so no service can index them;
+  every device indexes the history it holds, in the same file (`words`: a word's first 2 to 10
+  characters, folded for case and accents, as 8-byte keyed hashes; CJK as pairs of characters).
+  The index only proposes; `Messenger.search` checks each candidate against the message as it
+  reads now (edits, deletions), so collisions and stale words never show. What the file gives
+  away is how often hashed words occur together. History from before the index is added newest
+  first, a batch per sync. The web pages search whichever device holds the messages: the server's,
+  or the browser device's (C.L.7). Not indexed yet: circle posts and rooms.
 - **Chats show pages.** A chat opens on its newest 50 messages. On the web, scrolling to the top
   loads the page before (`?before=<at>.<id>`, as a fragment). A live refresh asks for everything
   from the oldest message shown (`X-From`), so what was scrolled back to stays. The apps have an
@@ -2103,8 +2111,9 @@ Every device's secrets are sealed in three tiers, each under its own master key
 - **Backups:** the `private/` directory is kept out of platform backups: macOS (Time Machine)
   and iOS by the backup-exclusion attribute; on Android a restored copy can't be opened, since
   Keystore keys are never backed up. A copy of ratchet or MLS state restored elsewhere would
-  fork it. A device restored without its private tier reports `Repo.private_missing` and is set
-  up again as a new device. Linux and Windows have no standard exclusion.
+  fork it. A device restored without its private tier reports `Repo.private_missing`; Chat offers
+  to set it up again (`restart_private`: a new delivery key, device keys published anew, the box
+  keyring delivered again by another trusted device; alone, a box backup key or `start_new_box`). Linux and Windows have no standard exclusion.
 
 ---
 
