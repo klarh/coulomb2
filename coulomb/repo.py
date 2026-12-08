@@ -19,12 +19,17 @@ from .box import (
     BACKUP_WID,
     BOX_BACKUP,
     KEYRING,
+    OWN,
     SEALED,
     Box,
     BoxError,
+    OwnBox,
     keyring_record,
     new_box_key,
+    new_own_key,
     open_keyring,
+    open_own_keyring,
+    own_keyring_record,
 )
 from .checkpoint import (
     CHECKPOINT_MAX,
@@ -260,6 +265,8 @@ class Repo:
         self.path = Path(path) if path else None
         self.vault = vault  # coulomb.vault.Vault: keys are sealed at rest (keys.sealed)
         self._box = None
+        self._own_box = None
+        self._moved = None  # (`mine_box`: the types and store change it last looked at the box for)
         self.store = store
         self.keys = keys
         self.clock = clock
@@ -311,7 +318,7 @@ class Repo:
         keys = {"identity": iid, "controller": controller.seed, "writer": writer.seed, "wid": wid,
                 "publisher": publisher.seed, "locations": list(locations), "label": label,
                 "admin_cert": make_admin_cert(iid, 0, publisher.public, label, at, controller),
-                "box": [ring_item], "dbox": hpke.xwing_generate()}
+                "box": [ring_item], "own": [new_own_key(at)], "dbox": hpke.xwing_generate()}
         repo = cls(path, store, keys, clock, vault)
         repo._save_keys()
         return repo, rec
@@ -519,6 +526,9 @@ class Repo:
         ring = self.box_keyring()
         if request.get("dbox") and ring:  # the box keys, sealed to that device (C.B.2)
             self.create(keyring_record(self.iid, wid, request["dbox"], [[n, *k] for n, k in ring.items()]))
+        own = self.own_keyring() or self.ensure_own_box()
+        if request.get("dbox") and own:  # and the own box's (C.L.7)
+            self.create(own_keyring_record(self.iid, wid, request["dbox"], [[i, *k] for i, k in own.items()]))
         if history and request.get("dbox"):
             self.dm.transfer_history(wid, request["dbox"])
         return wid
@@ -708,7 +718,7 @@ class Repo:
             return ring
         added = False
         for rec in self._keyring_records():
-            if rec["wid"] != wid or rec["n"] in ring:
+            if rec.get("box") == OWN or rec["wid"] != wid or rec["n"] in ring:
                 continue
             try:
                 items = open_keyring(self.iid, rec, dbox)
@@ -720,6 +730,86 @@ class Repo:
         if added:
             self.keys["box"] = [[n, *k] for n, k in sorted(ring.items())]
             self._save_keys()
+        return ring
+
+    @property
+    def own_box(self):
+        """This identity's own box (`coulomb.box.OwnBox`, design C.L.7)."""
+        if self._own_box is None:
+            self._own_box = OwnBox(self)
+        return self._own_box
+
+    def own_keyring(self) -> dict:
+        """{key id: (key, made at)}: the own box keys this device holds, after
+        absorbing any an admin delivered to it."""
+        ring = {k[0]: (k[1], k[2]) for k in self.keys.get("own") or []}
+        wid, dbox = self.keys.get("wid"), self.keys.get("dbox")
+        if wid is None or dbox is None:
+            return ring
+        added = False
+        for rec in self._keyring_records():
+            if rec.get("box") != OWN or rec["wid"] != wid:
+                continue
+            try:
+                items = open_own_keyring(self.iid, rec, dbox)
+            except (BoxError, CryptoError, ValueError):
+                continue
+            for kid, key, at in items:
+                if kid not in ring:
+                    ring[kid], added = (key, at), True
+        if added:
+            self._keep_own(ring)
+        return ring
+
+    def _keep_own(self, ring: dict):
+        self.keys["own"] = [[i, *k] for i, k in sorted(ring.items())]
+        self._save_keys()
+
+    def _device_dboxes(self) -> dict[bytes, bytes]:
+        """{wid: delivery key} of each other device still active."""
+        dboxes = {}
+        for rec in self._keyring_records():  # the latest delivery key of each device
+            dboxes[rec["wid"]] = rec["dbox"]
+        for wid, rec in self.dm.devkeys(self.iid).items():  # newer: from its signed device keys
+            dboxes[wid] = rec["dbox"]
+        return {wid: dboxes[wid] for wid, g in self.authority.writers.items()
+                if wid != self.keys.get("wid") and g.get("end") is None and wid in dboxes}
+
+    def ensure_own_box(self) -> dict:
+        """(An identity from before the own box.) On an admin device holding
+        no own box key: make one and deliver it to every active device."""
+        ring = self.own_keyring()
+        if ring or not self.is_admin:
+            return ring
+        return self._new_own_key()
+
+    def mine_box(self, move=()):
+        """Where an app keeps what only the identity's devices read: the own
+        box once this device holds its key (an admin device makes one if
+        there's none), else the box. On an admin device that reads the box,
+        records of the types in `move` kept there before are moved over."""
+        own = self.own_box
+        if not own.ready() and not self.ensure_own_box():
+            return self.box
+        seen = (tuple(move), self.store.change_seq())
+        if move and self._moved != seen and self.is_admin and self.authority.box is not None and self.box_keyring():
+            old = [(eid, r) for eid, r in self.box.items() if r.get("type") in move]
+            if old:
+                with self.batch():
+                    for eid, r in old:
+                        own.put(r)
+                        self.box.delete(eid)
+            self._moved = (tuple(move), self.store.change_seq())
+        return own
+
+    def _new_own_key(self) -> dict:
+        ring = self.own_keyring()
+        item = new_own_key(self.clock())
+        ring[item[0]] = (item[1], item[2])
+        self._keep_own(ring)
+        items = [[i, *k] for i, k in sorted(ring.items())]
+        for wid, dbox in self._device_dboxes().items():
+            self.create(own_keyring_record(self.iid, wid, dbox, items))
         return ring
 
     def _keyring_records(self) -> list[dict]:
@@ -744,14 +834,9 @@ class Repo:
         items = [[n, *k] for n, k in sorted(ring.items())]
         self.keys["box"] = items
         self._save_keys()
-        dboxes = {}
-        for rec in self._keyring_records():  # the latest delivery key of each device
-            dboxes[rec["wid"]] = rec["dbox"]
-        for wid, rec in self.dm.devkeys(self.iid).items():  # newer: from its signed device keys
-            dboxes[wid] = rec["dbox"]
-        for wid, g in self.authority.writers.items():
-            if wid != self.keys.get("wid") and g.get("end") is None and wid in dboxes:
-                self.create(keyring_record(self.iid, wid, dboxes[wid], items))
+        for wid, dbox in self._device_dboxes().items():
+            self.create(keyring_record(self.iid, wid, dbox, items))
+        self._new_own_key()  # (a removed device keeps the own keys it had, too: a new one, without it)
         if backup is not None:
             self._seal_backup(backup)
 

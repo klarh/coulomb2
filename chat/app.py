@@ -90,11 +90,18 @@ class Chat:
 
     # --- settings ---------------------------------------------------------------------------
 
+    def _private(self):
+        return self.repo.mine_box((SETTINGS, OLD_SETTINGS))  # (the own box: see `Repo.mine_box`)
+
     def _box(self, type_: str) -> list[tuple[bytes, dict]]:
-        """Box items of a type ([] on a device that doesn't hold the box key yet)."""
-        if self.repo.authority.box is None:
+        """Own-box items of a type ([] on a device that holds neither key yet)."""
+        box = self._private()
+        if box is self.repo.box and self.repo.authority.box is None:
             return []
-        return self.repo.box.items(type_)
+        try:
+            return box.items(type_)
+        except BoxError:
+            return []
 
     def settings(self) -> dict:
         """Identity-wide, in the box (every device sees them): {"message_backup",
@@ -113,9 +120,9 @@ class Chat:
         new = {**self.settings(), **kw, "type": SETTINGS}
         items = self._box(SETTINGS)
         if items:
-            self.repo.box.edit(items[-1][0], new)
+            self._private().edit(items[-1][0], new)
         else:
-            self.repo.box.put(new)
+            self._private().put(new)
 
     def set_message_backup(self, on: bool):
         """Keep message history in the box too (C.B.7): every device of yours

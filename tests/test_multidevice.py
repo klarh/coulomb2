@@ -194,7 +194,7 @@ def test_shallow_phone_builds_and_publishes(world):
     phone = join(world, alice, "phone")
     phone.bootstrap(world.fetcher)
     held = [phone.store.entity(x) for (x,) in phone.store.q("SELECT id FROM entities")]
-    assert [e.type for e in held] == ["coulomb.keyring@1"]  # nothing yet but the box keys delivered to it
+    assert [e.type for e in held] == ["coulomb.keyring@1"] * 2  # nothing yet but the box and own box keys delivered to it
     assert phone.box_keyring() == alice.box_keyring()
 
     new = phone.create(post("hello from the phone"))

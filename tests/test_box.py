@@ -5,7 +5,7 @@ the sealed record itself."""
 
 import pytest
 
-from coulomb.box import SEALED, BoxError, open_record
+from coulomb.box import SEALED, BoxError, open_own, open_record
 from coulomb.repo import Repo, RepoError
 from microblog.app import App
 
@@ -122,3 +122,56 @@ def test_sealing_changes_no_published_page(world):
     changed = [str(p.relative_to(world.tmp / "hosts" / "alice")) for p in after if before.get(p) != after[p]]
     assert changed and not [c for c in changed if c.endswith((".html", ".xml"))]
     assert not any(b"secret friend" in d for d in after.values())
+
+
+def test_own_box_follows_devices_without_the_box_key(world):
+    """The own box (C.L.7): every device of the identity reads it with the own
+    keys alone (a hosted server's device won't hold the box key); a revoked
+    device gets no key made after it."""
+    alice = world.identity("alice")
+    world.publish(alice, "alice")
+    first = alice.own_box.put({"type": "note", "text": "before the phone"})
+    rec = alice.get(first).record
+    assert rec["type"] == SEALED and "own" in rec["seal"] and alice.box.items() == []  # (not the box's)
+    phone = join(world, alice, "phone")
+    phone.pull(world.fetcher)
+    assert phone.own_keyring() == alice.own_keyring()
+    own_ring = {i: k for i, (k, _) in phone.own_keyring().items()}
+    assert open_own(alice.iid, rec, own_ring)["text"] == "before the phone"  # (the own keys alone open it)
+    assert [i["text"] for _, i in phone.own_box.items()] == ["before the phone"]
+    phone.own_box.put({"type": "note", "text": "from the phone"})
+    phone.build()
+    world.publish(phone, "alice")
+
+    laptop = join(world, alice, "laptop")
+    laptop.pull(world.fetcher)
+    alice.pull(world.fetcher)
+    alice.revoke_device(phone.keys["wid"])  # (the own box gets a new key too)
+    assert len(alice.own_keyring()) == 2
+    alice.own_box.put({"type": "note", "text": "after revoking"})
+    world.publish(alice, "alice")
+    laptop.refresh_identity(world.fetcher)
+    laptop.pull(world.fetcher)
+    assert {i["text"] for _, i in laptop.own_box.items()} == {"before the phone", "from the phone", "after revoking"}
+    phone.pull(world.fetcher)
+    assert len(phone.own_keyring()) == 1
+    assert {i["text"] for _, i in phone.own_box.items()} == {"before the phone", "from the phone"}
+
+
+def test_follows_and_settings_move_to_the_own_box(world):
+    """An identity from before the own box: its admin device makes one, and the
+    microblog's and chat's records move there from the box."""
+    repo = world.identity("alice")
+    repo.keys["own"] = []  # (as made before the own box)
+    bob = world.identity("bob")
+    repo.box.put({"type": "coulomb.follow@1", "follow": bob.iid, "locations": [world.url("bob")]})
+    repo.box.put({"type": "microblog.mute@1", "who": b"\x01" * 33})
+    repo.box.put({"type": "chat.settings@1", "message_backup": True})
+    note = repo.box.put({"type": "note", "text": "stays in the box"})
+    app = App(repo, world.fetcher)
+    assert app.following() == {bob.iid: [world.url("bob")]} and app.muted() == {b"\x01" * 33}
+    from chat.app import Chat
+
+    assert Chat(repo, app).settings()["message_backup"] is True
+    assert repo.own_keyring() and [e for e, _ in repo.box.items()] == [note]
+    assert {i["type"] for _, i in repo.own_box.items()} == {"coulomb.follow@1", "microblog.mute@1", "chat.settings@1"}

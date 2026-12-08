@@ -2444,25 +2444,29 @@ The derived-views rule (site HTML never on the app origin) stays either way. The
 docstring already says it is a convenience for testing, and it should keep saying so until the
 second step lands.
 
-### C.L.7 Private content in the browser (designed; not implemented)
+### C.L.7 Private content in the browser (designed; step 1 implemented)
 
 **Goal.** Under C.L.6's threat model, the hosted server keeps posting, publishing, following and
 syncing for an account, but it can't read the account's DMs, rooms, circles or message history,
 from its disk, backups or memory. The encryption is unchanged: the same PQXDH, Double Ratchet,
 MLS, X-Wing and circle keys. What changes is where they are unsealed.
 
-**Two boxes.** Today the personal box key does two jobs. Others use it to reach the identity
+**Two boxes** (implemented: `coulomb.box.OwnBox`, `Repo.own_box`, `Repo.mine_box`). The personal box key did two jobs. Others use it to reach the identity
 (circle keys and welcomes are wrapped to it; DM pair tags come from its tag key), and the
 identity's own devices keep private settings in it. A server that holds it can read circles. So:
 - the **box** (unchanged format, `authority.box`) becomes the private one. Its keyring is held by
   the app's devices and, for a web account, by the browser (below), never by the server. It keeps
   what others send to the identity and history backups: circle keys and welcomes, MLS welcomes and
   rejoins to our own devices, `coulomb.dm-history@1`;
-- a new **own box** (`authority.obox`: the same structure, its own keyring, delivered by an admin
-  in a `coulomb.keyring@1` record with `"box": "own"`) holds what only the identity's devices read,
-  the server's device included: private follows, mutes, bookmarks, settings, labelers. Nobody
-  else ever encrypts to it. The microblog's box records move there; an existing account's are
-  re-sealed once.
+- a new **own box** holds what only the identity's devices read, the server's device included:
+  private follows, mutes, bookmarks, drafts, labelers, the microblog's and chat's settings. Nobody
+  else ever encrypts to it, so it isn't in the authority and its keys are symmetric: a keyring of
+  `[key id, 32-byte key, made at]`, delivered to each device's `dbox` in a `coulomb.keyring@1`
+  record with `"box": "own"` (on grant, and a new key to the remaining devices whenever the box
+  rotates). A record is a `coulomb.sealed@1` with `"seal": {"own": key id}`, its body
+  ChaCha20-Poly1305 under `HKDF(key, nonce)`, listed under the tag `HKDF(key, "tag")`. The newest
+  key seals. An identity from before gets its first own key from an admin device, which also
+  moves the apps' records there from the box (`Repo.mine_box(move=types)`).
 
 The box's keyring is rotated and delivered by a device that holds it (the browser, or an app
 device), not by the controller: that device makes the new key, seals the keyring to each device's

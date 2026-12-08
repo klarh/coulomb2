@@ -289,3 +289,121 @@ class Box:
                     out.append((e.created, e.id, inner))
         return out
 
+
+
+# --- the own box (design C.L.7) -----------------------------------------------------------
+#
+# What only the identity's own devices read, a server's device included (private
+# follows, mutes, bookmarks, settings), apart from the box, whose key others use to
+# reach the identity (circles, welcomes) and which a hosted server mustn't hold.
+# Nobody else encrypts to it, so its keys are symmetric: a keyring of
+# [key id (16 bytes), key (32 bytes), made at (ms)], delivered to each device's dbox
+# in a `coulomb.keyring@1` record with "box": "own". The newest key seals.
+
+OWN = "own"
+OWN_INFO = b"coulomb-own-keyring/v1"
+
+
+def new_own_key(at: int) -> list:
+    return [os.urandom(16), os.urandom(32), at]
+
+
+def own_keyring_record(iid: bytes, wid: bytes, dbox: bytes, ring: list) -> dict:
+    nonce = os.urandom(16)
+    enc, ct = hpke.seal(dbox, encode(sorted(ring)), info=OWN_INFO + iid + wid + nonce)
+    return {"type": KEYRING, "box": OWN, "wid": wid, "dbox": dbox, "n": 0, "enc": enc, "ct": ct, "nonce": nonce}
+
+
+def open_own_keyring(iid: bytes, record: dict, dbox_sk: bytes) -> list:
+    pt = hpke.open(dbox_sk, record["enc"], record["ct"], info=OWN_INFO + iid + record["wid"] + record["nonce"])
+    ring = decode(pt)
+    if not (isinstance(ring, list) and all(isinstance(k, list) and len(k) == 3 and isinstance(k[0], bytes)
+                                           and len(k[0]) == 16 and isinstance(k[1], bytes) and len(k[1]) == 32
+                                           and isinstance(k[2], int) for k in ring)):
+        raise BoxError("malformed keyring")
+    return ring
+
+
+def own_tag(key: bytes) -> bytes:
+    return hpke.hkdf(key, b"coulomb-own-box/v1 tag", 16)
+
+
+def seal_own(iid: bytes, kid: bytes, key: bytes, inner: dict) -> dict:
+    if not isinstance(inner, dict) or not isinstance(inner.get("type"), str):
+        raise BoxError("a sealed record holds a record (a map with a 'type')")
+    data = encode(inner)
+    if len(data) > INNER_MAX:
+        raise BoxError("record too large to seal")
+    nonce, tag = os.urandom(16), own_tag(key)
+    k = hpke.hkdf(key, b"coulomb-own-box/v1 body" + nonce, 32)
+    body = chacha.seal(k, bytes(chacha.NONCE), _pad(data), _aad(iid, nonce, tag))
+    return {"type": SEALED, "suite": SUITE, "tag": tag, "seal": {"own": kid}, "body": body, "nonce": nonce}
+
+
+def open_own(iid: bytes, record: dict, ring: dict) -> dict:
+    """The inner record; raises BoxError if we can't. ring: {key id: key}."""
+    try:
+        key = ring.get(record["seal"]["own"])
+        if key is None:
+            raise BoxError("not a key this device holds")
+        k = hpke.hkdf(key, b"coulomb-own-box/v1 body" + record["nonce"], 32)
+        inner = decode(_unpad(chacha.open(k, bytes(chacha.NONCE), record["body"],
+                                          _aad(iid, record["nonce"], record["tag"]))))
+    except (KeyError, TypeError, CryptoError, ValueError) as e:
+        raise BoxError(f"can't open: {e}") from None
+    if not isinstance(inner, dict) or not isinstance(inner.get("type"), str):
+        raise BoxError("malformed sealed record")
+    return inner
+
+
+class OwnBox:
+    """A repo's own box: `put`, `edit`, `items`, `delete`, as `Box`'s."""
+
+    def __init__(self, repo):
+        self.repo = repo
+        self._cache: dict[bytes, dict] = {}
+        self._listed: tuple | None = None  # (key ids, store change seq, [(eid, inner)])
+
+    def ready(self) -> bool:
+        return bool(self.repo.own_keyring())
+
+    def _current(self) -> tuple[bytes, bytes]:
+        ring = self.repo.own_keyring()
+        if not ring:
+            raise BoxError("this device doesn't hold the own box key yet (an admin device delivers it)")
+        kid = max(ring, key=lambda i: (ring[i][1], i))
+        return kid, ring[kid][0]
+
+    def put(self, inner: dict) -> bytes:
+        kid, key = self._current()
+        return self.repo.create(seal_own(self.repo.iid, kid, key, inner))
+
+    def edit(self, eid: bytes, inner: dict) -> bytes:
+        kid, key = self._current()
+        return self.repo.edit(eid, seal_own(self.repo.iid, kid, key, inner))
+
+    def delete(self, eid: bytes):
+        self.repo.delete(eid)
+
+    def items(self, type_: str | None = None) -> list[tuple[bytes, dict]]:
+        """Live own-box records we can open, oldest first (by creation time)."""
+        repo = self.repo
+        ring = {i: k for i, (k, _) in repo.own_keyring().items()}
+        mark = (tuple(sorted(ring)), repo.store.change_seq())
+        if self._listed is None or self._listed[0] != mark:
+            got = []
+            for key in ring.values():
+                for k, _ in repo.store.range("time", *prefix_range(tag_prefix(own_tag(key))), owner=repo.iid):
+                    e = repo.store.entity(entity_of_key(k))
+                    if not (e and e.live and e.type == SEALED):
+                        continue
+                    oid = e.entry["v"]
+                    inner = self._cache.get(oid)
+                    if inner is None:
+                        try:
+                            inner = self._cache[oid] = open_own(repo.iid, e.record, ring)
+                        except BoxError:
+                            continue
+                    got.append((e.created, e.id, inner))
+            self._listed = (mark, [(eid, inner) for _, eid, inner in sorted(got, key=lambda x: (x[0], x[1]))])
+        return [(eid, inner) for eid, inner in self._listed[1] if type_ is None or inner.get("type") == type_]

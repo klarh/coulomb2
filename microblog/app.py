@@ -7,11 +7,11 @@
     app.build()                # fold + sign checkpoints
     app.publish(DirTarget("public/"))   # protocol files + rendered site, only changes
 
-Following records a `coulomb.follow@1` in the personal box (design C.B.6:
+Following records a `coulomb.follow@1` in the own box (design C.B.6, C.L.7:
 sealed, so who you follow stays private, yet every device of yours knows) or,
 with `set_public_follows(True)`, as a public record (others see it; it's
 what makes "X followed you" possible), and subscribes to that account.
-Mutes and bookmarks live in the box too. The
+Mutes and bookmarks live in the own box too. The
 subscription is either the account's whole current state (`ALL`, transferred in
 a few packs) or, with `recent_days`, a sliding time window of their posts plus
 everything of theirs that targets you (replies, mentions, likes, ...).
@@ -23,6 +23,7 @@ import hashlib
 from dataclasses import dataclass
 
 from coulomb import mentions as core_mentions
+from coulomb.box import BoxError
 from coulomb.ids import (
     ckey,
     entity_of_key,
@@ -48,6 +49,7 @@ PAGE_CONFIG = {"microblog.webmention", "microblog.bridgy"}  # (in every page: a 
 SETTINGS, MUTE, BOOKMARK = "microblog.settings@1", "microblog.mute@1", "microblog.bookmark@1"
 DRAFT = "microblog.draft@1"  # {"text", "reply_to"?, "quote"?} in the box
 LABELER = "microblog.labeler@1"  # {"who", "locations", "actions": {value: action}} in the box (C.A.5)
+OWN_TYPES = (SETTINGS, FOLLOW, MUTE, BOOKMARK, DRAFT, LABELER)  # (in the own box: `_mine`)
 from .render import HEART, TREE_DEPTH
 from .views import ATOM_ENTRIES, make_engine, post_path
 
@@ -240,11 +242,21 @@ class App:
 
     # --- the personal box: settings, follows, mutes, bookmarks -------------------------
 
+    def _private(self):
+        """Where settings, follows, mutes, bookmarks, labelers and drafts are
+        kept (`Repo.mine_box`: the own box, which a hosted server's device
+        reads, and not the box)."""
+        return self.repo.mine_box(OWN_TYPES)
+
     def _box(self, type_: str) -> list[tuple[bytes, dict]]:
-        """Box items of a type ([] on a device that doesn't hold the box key yet)."""
-        if self.repo.authority.box is None:
+        """Own-box items of a type ([] on a device that holds neither key yet)."""
+        box = self._private()
+        if box is self.repo.box and self.repo.authority.box is None:
             return []
-        return self.repo.box.items(type_)
+        try:
+            return box.items(type_)
+        except BoxError:
+            return []
 
     def settings(self) -> dict:
         """Identity-wide settings, in the box (every device sees them)."""
@@ -343,9 +355,9 @@ class App:
         items = self._box(SETTINGS)
         new = {**(items[-1][1] if items else {}), **kw, "type": SETTINGS}  # (keeping what others set)
         if items:
-            self.repo.box.edit(items[-1][0], new)
+            self._private().edit(items[-1][0], new)
         else:
-            self.repo.box.put(new)
+            self._private().put(new)
 
     def _private_follows(self) -> list[tuple[bytes, bytes, list[str]]]:
         out = []
@@ -384,7 +396,7 @@ class App:
             if public:
                 self.repo.create(schema.follow(iid, [location]))
             else:
-                self.repo.box.put({"type": FOLLOW, "follow": iid, "locations": [location]})
+                self._private().put({"type": FOLLOW, "follow": iid, "locations": [location]})
         self.store.set_meta("microblog.window:" + iid.hex(), recent_days)
         core_follow(self.store, iid, [location], self.selections(iid), private=iid not in self.following(public=True))
         self._note_location(iid, location)
@@ -409,7 +421,7 @@ class App:
                     self.repo.delete(eid)
             else:
                 for eid, iid, locs in self._public_follows():
-                    self.repo.box.put({"type": FOLLOW, "follow": iid, "locations": locs})
+                    self._private().put({"type": FOLLOW, "follow": iid, "locations": locs})
                     self.repo.delete(eid)
             self._set_setting(public_follows=bool(on))
 
@@ -417,10 +429,10 @@ class App:
         """Hide an account's posts from Home and its notifications (private)."""
         cur = [eid for eid, r in self._box(MUTE) if r.get("who") == iid]
         if on and not cur:
-            self.repo.box.put({"type": MUTE, "who": iid})
+            self._private().put({"type": MUTE, "who": iid})
         elif not on:
             for eid in cur:
-                self.repo.box.delete(eid)
+                self._private().delete(eid)
 
     def labelers(self) -> dict[bytes, dict]:
         """{labeler: {"locations", "actions": {value: action}}} whose labels I
@@ -441,17 +453,17 @@ class App:
         cur = [(b, r) for b, r in self._box(LABELER) if r.get("who") == iid]
         if not on:
             for b, _ in cur:
-                self.repo.box.delete(b)
+                self._private().delete(b)
             return
         acts = {str(k): v for k, v in (actions or {}).items() if v in ACTIONS}
         if cur:
             r = cur[-1][1]
-            self.repo.box.edit(cur[-1][0], {**r, "locations": [location] if location else r.get("locations", []),
+            self._private().edit(cur[-1][0], {**r, "locations": [location] if location else r.get("locations", []),
                                            "actions": {**(r.get("actions") or {}), **acts}})
         else:
             if not location:
                 raise ValueError("where does the labeler publish?")
-            self.repo.box.put({"type": LABELER, "who": iid, "locations": [location if location.endswith("/")
+            self._private().put({"type": LABELER, "who": iid, "locations": [location if location.endswith("/")
                                                                             else location + "/"], "actions": acts})
 
     def labels(self, eid: bytes) -> list[dict]:
@@ -515,10 +527,10 @@ class App:
     def bookmark(self, eid: bytes, on: bool = True):
         cur = [b for b, r in self._box(BOOKMARK) if r.get("entity") == eid]
         if on and not cur:
-            self.repo.box.put({"type": BOOKMARK, "entity": eid})
+            self._private().put({"type": BOOKMARK, "entity": eid})
         elif not on:
             for b in cur:
-                self.repo.box.delete(b)
+                self._private().delete(b)
 
     def save_draft(self, text: str, reply_to: bytes | None = None, quote: bytes | None = None,
                    draft: bytes | None = None) -> bytes:
@@ -530,9 +542,9 @@ class App:
         if quote is not None:
             rec["quote"] = quote
         if draft is not None:
-            self.repo.box.edit(draft, rec)
+            self._private().edit(draft, rec)
             return draft
-        return self.repo.box.put(rec)
+        return self._private().put(rec)
 
     def drafts(self) -> list[tuple[bytes, dict]]:
         """[(draft id, {"text", "reply_to"?, "quote"?})], newest first."""
@@ -540,7 +552,7 @@ class App:
 
     def delete_draft(self, draft: bytes):
         if any(d == draft for d, _ in self._box(DRAFT)):
-            self.repo.box.delete(draft)
+            self._private().delete(draft)
 
     def bookmarks(self) -> list[bytes]:
         """Bookmarked entities, newest bookmark first."""
