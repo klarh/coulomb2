@@ -1666,6 +1666,26 @@ pair(A, B, nA, nB, epoch) = HKDF-SHA256(X25519(A.tag_priv_nA, B.tag_pub_nB),
   browser device, whose state is uploaded). Over the limit, the oldest leave first and a floor
   keeps older ones out until the limit moves. Other schemes (per-conversation choices, an index
   shared between a person's devices through the box) can sit behind the same policy later.
+- **Searching on another of my devices.** A device can also ask one of the identity's devices
+  trusted with the box (a laptop, a home server, a fully trusted hosted device) to search for it:
+  the search goes sealed to that device's delivery key through the identity's inbox service
+  (`relay`/`collect`: notes between two of the identity's devices, two minutes at most, waking the
+  recipient), and the answer comes back sealed the same way. Only devices trusted with the box are
+  answered, and only if the answering device chose to. The service learns that two devices passed
+  notes, and their sizes. The asker waits a few seconds, then shows its own results alone.
+- **Where a search index can live, by trust** (each a per-device choice, like the rest):
+  1. only on this device (built);
+  2. on another of my devices (built, above): nothing new learnt by anyone;
+  3. on a search service, as keyed hashes (not built): it can't read words, but it sees which
+     hidden words match which records on every search, and how often each occurs. Published
+     attacks on such searchable encryption (Islam, Kuzu and Kantarcioglu; Cash et al.) recover a
+     large share of searches from that, more so with the prefixes the local index keeps. If
+     offered, it would keep whole words only, pad entries per record and result lists to fixed
+     sizes, key the index per month (so new entries can't be matched to earlier searches), and
+     point at the sealed message backups with previews sealed under the box, so a thin device can
+     open what it finds. Users would be told plainly what it learns;
+  4. on the server in the clear (not built): only where the server is already trusted fully, as
+     it can read the messages anyway.
 - **Chats show pages.** A chat opens on its newest 50 messages. On the web, scrolling to the top
   loads the page before (`?before=<at>.<id>`, as a fragment). A live refresh asks for everything
   from the oldest message shown (`X-From`), so what was scrolled back to stays. The apps have an
