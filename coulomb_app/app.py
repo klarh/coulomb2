@@ -1707,12 +1707,49 @@ class CoulombApp(toga.App):
         asyncio.ensure_future(self._chats_loaded())
         return col(card(tabs, self.chats_box, self.chats_setting))
 
+    async def on_unlock_private(self, widget):
+        """The private tier (C.K.4): on Android, the device credential first
+        if the screen wasn't unlocked lately; iOS asks by itself."""
+        try:
+            await self.call("unlock_private")
+        except Exception:  # noqa: BLE001 -- the platform wants the user first
+            if not await self._confirm_device_credential():
+                return self.set_status("Still locked", "err")
+            if await self.run("Unlocking", "unlock_private") is FAILED:
+                return
+        self.list_sig = None
+        self.go("messages")
+
+    async def _confirm_device_credential(self) -> bool:
+        """(Android.) The system's screen-lock prompt; False elsewhere or if declined."""
+        if not hasattr(sys, "getandroidapilevel"):
+            return False
+        try:
+            from java import jclass  # type: ignore[import-not-found]
+
+            activity = self._impl.native
+            km = activity.getSystemService(jclass("android.content.Context").KEYGUARD_SERVICE)
+            intent = km.createConfirmDeviceCredentialIntent(None, None)
+            if intent is None:
+                return False
+            result = await self._impl.intent_result(intent)
+            return result.get("resultCode") == -1  # RESULT_OK
+        except Exception:  # noqa: BLE001 -- no prompt to show
+            return False
+
     def _filter_chats(self, kind):
         self.chat_filter = kind
         self.go("messages")
 
     async def _chats_loaded(self):
         kind = getattr(self, "chat_filter", None)
+        if not WEB and await self.call("private_state") == "locked":
+            if self.list_sig != "locked":
+                self.list_sig = "locked"
+                self.chats_box.clear()
+                self.chats_box.add(muted("Messages are locked.", margin_bottom=8),
+                                   button("Unlock", self.on_unlock_private, "primary"))
+            return
         chats = await self.run("Loading", "chats", self.pid, kind)
         sig = repr((kind, chats))
         if sig == self.list_sig and self.chats_box.children:

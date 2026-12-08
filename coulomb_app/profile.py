@@ -38,7 +38,7 @@ from coulomb.ids import (
     parse_object,
     unb32,
 )
-from coulomb.repo import DeviceRevoked, PublishConflict, Repo
+from coulomb.repo import SAME, DeviceRevoked, PublishConflict, Repo
 from coulomb.sync import SyncError, served_by
 from coulomb.transport import (
     FetchError,
@@ -205,7 +205,36 @@ class Profile:
         return "ready" if self.settings.get("ready") else "waiting"
 
     def _open(self) -> Repo:
-        return Repo.open(self.dir, vault=self.client.vault())
+        """The repo, its private tier open if the client's is (C.K.4)."""
+        vault, private = self.client.vault(), self.client.private_vault(create=True)
+        try:
+            repo = Repo.open(self.dir, vault=vault, private_vault=private)
+        except VaultError:
+            if private is None or private is SAME:
+                raise
+            repo = Repo.open(self.dir, vault=vault, private_vault=None)  # (sealed elsewhere: `private_missing`)
+        self._keep_out_of_backups(repo)
+        return repo
+
+    def _keep_out_of_backups(self, repo: Repo):
+        """private/ stays out of platform backups (C.K.4): once per device."""
+        d = repo.private_dir
+        if d is None or (d / ".no-backup").exists():
+            return
+        from .secrets import exclude_from_backup
+
+        d.mkdir(parents=True, exist_ok=True)
+        exclude_from_backup(d)
+        write_atomic(d / ".no-backup", b"", mode=0o644)
+
+    def _tiers(self) -> dict:
+        """The vaults a new repo here is made with."""
+        private = self.client.private_vault(create=True)
+        if private is None:
+            from .controller import Locked
+
+            raise Locked("unlock this device first")
+        return {"vault": self.client.vault(create=True), "private_vault": private}
 
     @property
     def app(self) -> App:
@@ -302,7 +331,7 @@ class Profile:
     # --- setting up --------------------------------------------------------------------------
 
     def create(self, name: str, location: str, destinations: list[dict], bio: str | None = None) -> list[str]:
-        repo, rec = Repo.new(self.dir, [location], label="first device", vault=self.client.vault(create=True))
+        repo, rec = Repo.new(self.dir, [location], label="first device", **self._tiers())
         self._app = self._new_app(repo)
         self._app.set_profile(name, bio)
         self._save(name=name, identity=identity_text(repo.iid), ready=True, destinations=[])
@@ -337,7 +366,7 @@ class Profile:
         data = self.client.fetcher.get(location + "coulomb/identity.cbor", mutable=True)
         if data is None:
             raise SyncError(f"no identity published at {location}")
-        repo = Repo.join(self.dir, iid, decode(data), "recovered device", vault=self.client.vault(create=True),
+        repo = Repo.join(self.dir, iid, decode(data), "recovered device", **self._tiers(),
                          served=served_by(data, location, None, self.client.fetcher))
         signer = repo.recovery_signer(seed)  # before any network work: a wrong key fails fast
         self._save(identity=identity_text(iid), ready=False, destinations=[])
@@ -354,7 +383,7 @@ class Profile:
         data = self.client.fetcher.get(location + "coulomb/identity.cbor", mutable=True)
         if data is None:
             raise SyncError(f"no identity published at {location}")
-        repo = Repo.join(self.dir, iid, decode(data), label, vault=self.client.vault(create=True),
+        repo = Repo.join(self.dir, iid, decode(data), label, **self._tiers(),
                          served=served_by(data, location, None, self.client.fetcher))
         self._save(identity=identity_text(iid), ready=False, destinations=[])
         for d in serving(destinations, location):

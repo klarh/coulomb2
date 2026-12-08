@@ -217,3 +217,48 @@ def _check_keyring(tmp_path):
     k = m.create()
     assert secrets.KeyringMaster(tmp_path).load() == k and len(k) == 32
     assert secrets.KeyringMaster(tmp_path / "other").load() is None  # one entry per device directory
+
+
+class _PresenceMaster(secrets.FileMaster):
+    """A private-tier master that, like Android's, works only while the user is there."""
+
+    def __init__(self, base):
+        super().__init__(base)
+        self.path = base / "private.key"
+        self.present = True
+
+    def load(self):
+        if not self.present:
+            raise secrets.SecretsLocked("unlock first")
+        return super().load()
+
+
+def test_messages_lock_apart_from_the_rest(tmp_path):
+    """The private tier (C.K.4) under its own master: closed after a quiet
+    spell, while posting and syncing go on; opened again with the user."""
+    gh = FakeGitHub()
+    base = tmp_path / "phone"
+    private = _PresenceMaster(base)
+    c = Client(base, DirFetcher({}), gh, master=secrets.FileMaster(base), private_master=private)
+    a = c.create("Alice", LOC, [{"kind": "github", "repo": gh.repo, "token": "ghp_x"}])["id"]
+    assert c.private_state() == "open" and c.chats(a) == []
+    p = c.profile(a)
+    assert (p.repo.private_dir / "keys.sealed").exists() and (p.repo.private_dir / ".no-backup").exists()
+
+    c.private_lock_after = 0
+    private.present = False
+    c.sync(a)  # (a background sync after the quiet spell)
+    assert c.private_state() == "locked" and not p.repo.private_unlocked and "box" not in p.repo.keys
+    c.post(a, "still posting")
+    with pytest.raises(RepoError):
+        c.chats(a)
+    with pytest.raises(Locked):
+        c.unlock_private()
+    private.present = True
+    c.unlock_private()
+    assert c.private_state() == "open" and c.chats(a) == []
+
+    # opened again from disk while the user's away: the same
+    private.present = False
+    c2 = Client(base, DirFetcher({}), gh, master=secrets.FileMaster(base), private_master=private)
+    assert c2.private_state() == "locked" and not c2.profile(a).repo.private_unlocked

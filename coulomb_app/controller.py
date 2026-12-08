@@ -27,10 +27,11 @@ import hmac
 import json
 import os
 import sys
+import time
 from pathlib import Path
 
 from coulomb.ids import b32
-from coulomb.repo import Repo, RepoError
+from coulomb.repo import SAME, Repo, RepoError
 from coulomb.sync import SyncError
 from coulomb.transport import Fetcher, HttpFetcher
 from coulomb.vault import Vault, write_atomic
@@ -38,11 +39,17 @@ from coulomb.vault import Vault, write_atomic
 from . import destinations as dst
 from .models import Post
 from .profile import Profile, normalize_location, now_ms, parse_iid
-from .secrets import PassphraseMaster, SecretsError, platform_master
+from .secrets import (
+    PassphraseMaster,
+    SecretsError,
+    platform_master,
+    platform_private_master,
+)
 
 WEB = sys.platform == "emscripten"
 
-CLIENT_METHODS = {"overview", "security", "unlock", "change_passphrase", "create", "create_from_invite", "join", "join_with_code", "recover", "remove_identity",
+CLIENT_METHODS = {"overview", "security", "unlock", "private_state", "unlock_private", "lock_private",
+                  "change_passphrase", "create", "create_from_invite", "join", "join_with_code", "recover", "remove_identity",
                   "use", "flush"}
 PROFILE_METHODS = {"whoami", "check_grant", "grant", "install_admin", "add_device_code", "cancel_device_code",
                    "device_requests", "inspect_request", "approve_device", "post", "follow", "following", "sync", "timeline",
@@ -63,7 +70,7 @@ PROFILE_METHODS = {"whoami", "check_grant", "grant", "install_admin", "add_devic
                    "circles", "circle", "circle_create", "circle_add", "circle_remove", "circle_admin",
                    "circle_rotation", "circle_leave", "spaces", "circle_of",
                    "circle_invites", "circle_join", "chat_health", "fix_chat", "dismiss_unopened", "chat_away", "dismiss_away"}
-READ_ONLY = {"overview", "security", "whoami", "timeline", "status", "destinations", "following", "locations",
+READ_ONLY = {"overview", "security", "private_state", "whoami", "timeline", "status", "destinations", "following", "locations",
              "view", "blob", "about", "devices", "preferences", "conversations", "conversation", "conversation_page",
              "find_message", "room_message", "drafts", "services", "delivery",
              "box_backup", "groups", "group", "rooms", "room", "listed_rooms", "chats", "unread", "unseen", "message_image",
@@ -74,12 +81,16 @@ class Locked(RuntimeError):
     """The master key isn't available yet (a browser: give the passphrase)."""
 
 
+PRIVATE_LOCK_AFTER = 300  # seconds without a call from the UI before the private tier closes (C.K.4)
+
+
 def new_pid() -> str:
     return "p" + b32(os.urandom(5))
 
 
 class Client:
-    def __init__(self, base: str | Path, fetcher: Fetcher | None = None, github_request=None, master="platform"):
+    def __init__(self, base: str | Path, fetcher: Fetcher | None = None, github_request=None, master="platform",
+                 private_master=None):
         self.base = Path(base)
         self.fetcher = fetcher or HttpFetcher()
         self.github_request = github_request  # tests: an in-memory GitHub
@@ -87,6 +98,11 @@ class Client:
         self.aggregator = None  # the aggregator profiles use unless they choose one (the web: its server's)
         self.master = platform_master(self.base) if master == "platform" else master
         self._vault: Vault | None = None
+        # the private tier's own master (C.K.4), where the platform ties one to the user; None: the everyday one
+        self.private_master = platform_private_master(self.base) if master == "platform" else private_master
+        self._private_vault: Vault | None = None
+        self._private_used = 0.0
+        self.private_lock_after = PRIVATE_LOCK_AFTER
         self._profiles: dict[str, Profile] = {}
         self.folders = self.base / "folders"  # shadow copies of browser folders (webfolder)
         self._adopt_single_identity_layout()
@@ -260,6 +276,62 @@ class Client:
 
     # --- secrets -----------------------------------------------------------------------------
 
+    def private_vault(self, create: bool = False):
+        """The private tier's vault (C.K.4): SAME where it shares the everyday
+        master; None while the user hasn't unlocked it (or, without
+        `create`, before it exists)."""
+        if self.private_master is None:
+            return SAME
+        if self._private_vault is None:
+            try:
+                key = self.private_master.load()
+                if key is None and create:
+                    key = self.private_master.create()
+            except SecretsError:  # (SecretsLocked: the user first; else restored elsewhere: `private_missing`)
+                return None
+            if key is None:
+                return None
+            self._private_vault = Vault(key)
+        self._private_used = time.monotonic()
+        return self._private_vault
+
+    def private_state(self) -> str:
+        """"shared" (no separate private tier here), "open" or "locked"."""
+        if self.private_master is None:
+            return "shared"
+        return "open" if self._private_vault is not None else "locked"
+
+    def unlock_private(self):
+        """Open the private tier (messages, rooms, circles): raises Locked
+        until the platform has the user (a screen unlock, Face ID)."""
+        v = self.private_vault(create=True)
+        if v is None:
+            raise Locked("unlock this device first")
+        for p in self._profiles.values():
+            if p._app is not None and v is not SAME:
+                p._app.repo.unlock_private(v)
+
+    def lock_private(self) -> bool:
+        """Close the private tier: its keys and messages leave memory."""
+        if self.private_master is None or self._private_vault is None:
+            return False
+        for p in self._profiles.values():
+            if p._app is not None:
+                p._app.repo.lock_private()
+        self._private_vault = None
+        return True
+
+    def _private_touch(self, method: str):
+        """A call from the UI keeps the private tier open; a background sync
+        after `private_lock_after` seconds of none closes it."""
+        if self._private_vault is None:
+            return
+        if method == "sync":
+            if time.monotonic() - self._private_used > self.private_lock_after:
+                self.lock_private()
+        else:
+            self._private_used = time.monotonic()
+
     def vault(self, create: bool = False) -> Vault:
         """The device vault. Raises Locked when there is no master key here
         yet (and create is False)."""
@@ -375,6 +447,7 @@ class Client:
 
 def _delegate(name: str):
     def method(self, pid: str, *args, **kw):
+        self._private_touch(name)
         return getattr(self.profile(pid), name)(*args, **kw)
 
     method.__name__ = name

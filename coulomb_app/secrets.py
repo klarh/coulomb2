@@ -9,7 +9,17 @@ see coulomb.vault). One provider per platform:
   browser   a random master key wrapped by one derived from a passphrase
             (PBKDF2-SHA256) on every visit, so a copied browser profile
             reveals nothing and the passphrase can change
-  fallback  a 0600 file next to the data (secure=False: the UI says so)
+  fallback  a 0600 file next to the data, for tests and headless servers only
+            (COULOMB_MASTER=file); a desktop without a keyring asks for a
+            passphrase instead
+
+The private tier (design C.K.4: the box keyring, messages, rooms, circles)
+has its own master where the platform can tie one to the user's presence:
+`platform_private_master`. Android: a Keystore key usable for a few minutes
+after the user unlocks the screen; iOS: a Keychain item that asks for Face
+ID, Touch ID or the passcode. Elsewhere it shares the everyday master,
+unless the user sets a password for messages (`PassphraseMaster` on its own
+files).
 
 The Android and iOS providers use the bridges Briefcase apps ship with
 (Chaquopy's `java`, rubicon-objc); they are exercised only on devices.
@@ -20,6 +30,7 @@ from __future__ import annotations
 import hashlib
 import os
 import platform
+import subprocess
 import sys
 from pathlib import Path
 
@@ -29,6 +40,13 @@ PBKDF2_ITERATIONS = 300_000
 
 class SecretsError(RuntimeError):
     pass
+
+
+class SecretsLocked(SecretsError):
+    """The key needs the user first (a screen unlock, Face ID, the passcode)."""
+
+
+PRIVATE_UNLOCK_SECONDS = 300  # (Android: how long after a screen unlock the private tier's key works)
 
 
 class FileMaster:
@@ -244,25 +262,40 @@ class AndroidMaster:
     kind, secure = "android-keystore", True
     ALIAS = "coulomb-master"
 
-    def __init__(self, base: str | Path):
-        self.path = Path(base) / "master.wrapped"
+    def __init__(self, base: str | Path, alias: str = ALIAS, file: str = "master.wrapped",
+                 auth_seconds: int | None = None):
+        """auth_seconds: the key works only that long after the user unlocks
+        the screen or confirms their credential (the private tier's)."""
+        self.path = Path(base) / file
+        self.alias, self.auth_seconds = alias, auth_seconds
 
     def _key(self):
         from java import jclass  # type: ignore[import-not-found]  # Chaquopy
 
         ks = jclass("java.security.KeyStore").getInstance("AndroidKeyStore")
         ks.load(None)
-        if not ks.containsAlias(self.ALIAS):
+        if not ks.containsAlias(self.alias):
             kp = jclass("android.security.keystore.KeyProperties")
             builder = jclass("android.security.keystore.KeyGenParameterSpec$Builder")
-            spec = (builder(self.ALIAS, kp.PURPOSE_ENCRYPT | kp.PURPOSE_DECRYPT)
-                    .setBlockModes([kp.BLOCK_MODE_GCM])
-                    .setEncryptionPaddings([kp.ENCRYPTION_PADDING_NONE])
-                    .setKeySize(256).build())
+            b = (builder(self.alias, kp.PURPOSE_ENCRYPT | kp.PURPOSE_DECRYPT)
+                 .setBlockModes([kp.BLOCK_MODE_GCM])
+                 .setEncryptionPaddings([kp.ENCRYPTION_PADDING_NONE])
+                 .setKeySize(256))
+            if self.auth_seconds:
+                b = b.setUserAuthenticationRequired(True)
+                if sys.getandroidapilevel() >= 30:
+                    b = b.setUserAuthenticationParameters(
+                        self.auth_seconds, kp.AUTH_DEVICE_CREDENTIAL | kp.AUTH_BIOMETRIC_STRONG)
+                else:
+                    b = b.setUserAuthenticationValidityDurationSeconds(self.auth_seconds)
             gen = jclass("javax.crypto.KeyGenerator").getInstance(kp.KEY_ALGORITHM_AES, "AndroidKeyStore")
-            gen.init(spec)
+            gen.init(b.build())
             gen.generateKey()
-        return ks.getKey(self.ALIAS, None)
+        return ks.getKey(self.alias, None)
+
+    @staticmethod
+    def _locked(e: Exception) -> bool:
+        return "UserNotAuthenticated" in type(e).__name__ or "UserNotAuthenticated" in str(e)
 
     def load(self) -> bytes | None:
         if not self.path.exists():
@@ -272,9 +305,14 @@ class AndroidMaster:
         blob = self.path.read_bytes()
         iv, ct = blob[:12], blob[12:]
         cipher = jclass("javax.crypto.Cipher").getInstance("AES/GCM/NoPadding")
-        cipher.init(jclass("javax.crypto.Cipher").DECRYPT_MODE, self._key(),
-                    jclass("javax.crypto.spec.GCMParameterSpec")(128, iv))
-        return bytes(b & 0xFF for b in cipher.doFinal(ct))
+        try:
+            cipher.init(jclass("javax.crypto.Cipher").DECRYPT_MODE, self._key(),
+                        jclass("javax.crypto.spec.GCMParameterSpec")(128, iv))
+            return bytes(b & 0xFF for b in cipher.doFinal(ct))
+        except Exception as e:  # noqa: BLE001 -- (Java exceptions, by name)
+            if self._locked(e):
+                raise SecretsLocked("unlock first") from None
+            raise SecretsError(f"the Keystore can't use this key: {e}") from None
 
     def create(self) -> bytes:
         from java import jclass  # type: ignore[import-not-found]
@@ -283,8 +321,13 @@ class AndroidMaster:
 
         key = os.urandom(MASTER_LEN)
         cipher = jclass("javax.crypto.Cipher").getInstance("AES/GCM/NoPadding")
-        cipher.init(jclass("javax.crypto.Cipher").ENCRYPT_MODE, self._key())
-        ct = bytes(b & 0xFF for b in cipher.doFinal(key))
+        try:
+            cipher.init(jclass("javax.crypto.Cipher").ENCRYPT_MODE, self._key())
+            ct = bytes(b & 0xFF for b in cipher.doFinal(key))
+        except Exception as e:  # noqa: BLE001 -- (Java exceptions, by name)
+            if self._locked(e):
+                raise SecretsLocked("unlock first") from None
+            raise SecretsError(f"the Keystore can't use this key: {e}") from None
         iv = bytes(b & 0xFF for b in cipher.getIV())
         self.path.parent.mkdir(parents=True, exist_ok=True)
         write_atomic(self.path, iv + ct)
@@ -296,6 +339,11 @@ class IOSMaster:
 
     kind, secure = "ios-keychain", True
     SERVICE, ACCOUNT = "org.coulomb.app", "master"
+
+    def __init__(self, account: str = ACCOUNT, presence: bool = False):
+        """presence: reading the item asks for Face ID, Touch ID or the
+        passcode (the private tier's), and it's readable only while unlocked."""
+        self.account, self.presence = account, presence
 
     def _sec(self):
         from ctypes import POINTER, c_int32, c_void_p
@@ -311,14 +359,15 @@ class IOSMaster:
         c = {n: objc_const(sec, n) for n in (
             "kSecClass", "kSecClassGenericPassword", "kSecAttrService", "kSecAttrAccount", "kSecValueData",
             "kSecReturnData", "kSecMatchLimit", "kSecMatchLimitOne", "kSecAttrAccessible",
-            "kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly")}
+            "kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly", "kSecAttrAccessibleWhenUnlockedThisDeviceOnly",
+            "kSecAttrAccessControl")}
         return sec, c, ObjCClass("NSMutableDictionary"), ObjCClass("NSData"), ObjCClass("NSNumber")
 
     def _query(self, c, dict_cls):
         q = dict_cls.alloc().init()
         q.setObject(c["kSecClassGenericPassword"], forKey=c["kSecClass"])
         q.setObject(self.SERVICE, forKey=c["kSecAttrService"])
-        q.setObject(self.ACCOUNT, forKey=c["kSecAttrAccount"])
+        q.setObject(self.account, forKey=c["kSecAttrAccount"])
         return q
 
     def load(self) -> bytes | None:
@@ -334,6 +383,8 @@ class IOSMaster:
         status = sec.SecItemCopyMatching(q.ptr, byref(out))
         if status == -25300:  # errSecItemNotFound
             return None
+        if status in (-128, -25293, -25308):  # errSecUserCanceled, errSecAuthFailed, errSecInteractionNotAllowed
+            raise SecretsLocked("unlock first")
         if status != 0:
             raise SecretsError(f"Keychain read failed ({status})")
         d = ObjCInstance(out)
@@ -344,7 +395,20 @@ class IOSMaster:
         key = os.urandom(MASTER_LEN)
         q = self._query(c, dict_cls)
         q.setObject(data_cls.dataWithBytes(key, length=len(key)), forKey=c["kSecValueData"])
-        q.setObject(c["kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly"], forKey=c["kSecAttrAccessible"])
+        if self.presence:
+            from ctypes import c_uint64, c_void_p
+
+            sec.SecAccessControlCreateWithFlags.restype = c_void_p
+            sec.SecAccessControlCreateWithFlags.argtypes = [c_void_p, c_void_p, c_uint64, c_void_p]
+            ac = sec.SecAccessControlCreateWithFlags(None, c["kSecAttrAccessibleWhenUnlockedThisDeviceOnly"].ptr,
+                                                     1, None)  # kSecAccessControlUserPresence
+            if not ac:
+                raise SecretsError("Keychain access control failed")
+            from rubicon.objc import ObjCInstance  # type: ignore[import-not-found]
+
+            q.setObject(ObjCInstance(ac), forKey=c["kSecAttrAccessControl"])
+        else:
+            q.setObject(c["kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly"], forKey=c["kSecAttrAccessible"])
         status = sec.SecItemAdd(q.ptr, None)
         if status != 0:
             raise SecretsError(f"Keychain write failed ({status})")
@@ -372,4 +436,39 @@ def platform_master(base: str | Path):
         return IOSMaster()
     if KeyringMaster.usable():
         return KeyringMaster(base)
-    return FileMaster(base)
+    return None  # (no keyring: a passphrase, as in a browser; never a key file beside the data)
+
+
+def platform_private_master(base: str | Path):
+    """The private tier's own master (C.K.4), where the platform can tie one
+    to the user's presence; None: it shares the everyday master."""
+    if os.environ.get("COULOMB_MASTER") == "file" or sys.platform == "emscripten":
+        return None
+    if is_android():
+        return AndroidMaster(base, alias="coulomb-private", file="private.wrapped",
+                             auth_seconds=PRIVATE_UNLOCK_SECONDS)
+    if is_ios():
+        return IOSMaster(account="private", presence=True)
+    return None
+
+
+def exclude_from_backup(path: str | Path):
+    """Keep `path` (a device's private/ directory) out of platform backups
+    (C.K.4: restored ratchet or MLS state would fork). Best effort: macOS
+    Time Machine and iOS by their exclusion attribute; Android by the
+    Keystore (its keys are never backed up, so a restored copy doesn't
+    open); elsewhere there's nothing standard to set."""
+    p = Path(path)
+    if is_ios():
+        try:
+            from rubicon.objc import ObjCClass  # type: ignore[import-not-found]
+
+            url = ObjCClass("NSURL").fileURLWithPath(str(p))
+            url.setResourceValue(True, forKey="NSURLIsExcludedFromBackupKey", error=None)
+        except Exception:  # noqa: BLE001, S110 -- best effort
+            pass
+    elif sys.platform == "darwin":
+        try:
+            subprocess.run(["tmutil", "addexclusion", str(p)], capture_output=True, timeout=10, check=False)
+        except (OSError, subprocess.SubprocessError):
+            pass
