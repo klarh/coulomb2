@@ -83,6 +83,7 @@ from .sync import (
     _carried,
     _forget_selection_state,
     _sync_selection,
+    kept_subscriptions,
     fetch_catalog,
     fetch_checkpoint,
     fetch_identity,
@@ -287,6 +288,7 @@ class Repo:
         self._own_box = None
         self._moved = None  # (`mine_box`: the types and store change it last looked at the box for)
         self.store = store
+        store.vault = vault  # (its device state sealed at rest under the everyday tier's key)
         self.keys = keys
         self.clock = clock
         self.iid: bytes = keys["identity"]
@@ -2359,10 +2361,10 @@ class Repo:
         st.db.execute("DELETE FROM records_dirty")
         # imported state: re-verify from local evidence
         local = LocalEvidence(st)
-        for iid, body in decode(cache.get("subs.cbor") or encode([])):
+        for iid, body in kept_subscriptions(st):
             body = decode(body)
             sels = [Selection.from_cbor(x) for x in body["selections"]]
-            follow(st, iid, body["locations"], sels)
+            follow(st, iid, body["locations"], sels, private=bool(body.get("private")))  # (a secret still)
             local.bases[iid] = body["locations"]
             sync_source(st, iid, local)
         for m in sorted(st.rules):

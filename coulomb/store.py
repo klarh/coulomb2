@@ -21,6 +21,8 @@ leaves at worst an unreferenced file), and mutable heads last.
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import sqlite3
 from contextlib import contextmanager
 from typing import Iterable
@@ -88,7 +90,11 @@ CREATE TABLE IF NOT EXISTS held_ranges(map TEXT, lo BLOB, hi BLOB);
 WEAK_KEEP = 200_000  # changes a weak consumer of the log may hold back (`set_consumer_rev`)
 
 
+_STATE_AAD = b"coulomb/device-state/"
+
+
 def _state_path(name: str) -> str:
+    """(Without a vault: development, or from before.)"""
     from urllib.parse import quote
 
     return "device/" + quote(name, safe="")
@@ -118,6 +124,7 @@ class Store:
         self._anchors: dict[bytes, dict] = {}
         self.remote_nodes = None  # fetch(digest) for own nodes not held (set by a shallow Repo)
         self.materializer = None  # a shallow Repo's on-demand reader (ensure_range / ensure_entity)
+        self.vault = None  # (the device's everyday vault: device state sealed at rest, `state`)
         self._rejects = self.q1("SELECT 1 FROM scoped WHERE ok=0 LIMIT 1") is not None
         self._opened: dict[bytes, dict] = {}  # a few unpacked packs (history read back from them)
         # identities as last saved (`last_seen`, and the authority verified from the bytes we hold):
@@ -194,27 +201,48 @@ class Store:
     def state(self, name: str, default=None):
         """Device state an app keeps (a choice, a place in an outbox, what's
         been sent): a file of the device's own (`cache/device/`), so a
-        rebuilt index keeps it -- unlike `meta`, which is the index's. (Kept
-        in `meta` before: moved the first time it's read.)"""
-        data = self.state_raw(name)
+        rebuilt index keeps it -- unlike `meta`, which is the index's. With
+        the device's vault (`vault`), sealed, and named by a keyed hash of
+        `name`: nothing of it in the clear, an id in the name included.
+        (Before: in `meta`, or in the clear here -- moved the first time
+        it's read.)"""
+        data = self.cache.get(self._state_path(name))
         if data is not None:
-            return decode(data)
-        old = self.q1("SELECT v FROM meta WHERE k=?", name)
-        if old is None:
-            return default
-        v = decode(old[0])
+            return decode(self._state_open(name, data))
+        plain = _state_path(name)
+        if self.vault is not None and (old := self.cache.get(plain)) is not None:
+            v = decode(old)
+        else:
+            old = self.q1("SELECT v FROM meta WHERE k=?", name)
+            if old is None:
+                return default
+            v = decode(old[0])
         self.set_state(name, v)
         self.db.execute("DELETE FROM meta WHERE k=?", (name,))
+        if self.vault is not None:
+            self.cache.delete(plain)
         return default if v is None else v
 
-    def state_raw(self, name: str) -> bytes | None:
-        return self.cache.get(_state_path(name))
-
     def set_state(self, name: str, value):
+        path = self._state_path(name)
         if value is None:
-            self.cache.delete(_state_path(name))
+            self.cache.delete(path)
         else:
-            self.cache.put(_state_path(name), encode(value))
+            data = encode(value)
+            if self.vault is not None:
+                old = self.cache.get(path)
+                if old is not None and self._state_open(name, old) == data:
+                    return  # (sealing again would change the file for nothing)
+                data = self.vault.seal(data, _STATE_AAD + name.encode())
+            self.cache.put(path, data)
+
+    def _state_path(self, name: str) -> str:
+        if self.vault is None:
+            return _state_path(name)
+        return "device/" + hmac.new(self.vault.name_key(b"store-state"), name.encode(), hashlib.sha256).hexdigest()
+
+    def _state_open(self, name: str, data: bytes) -> bytes:
+        return data if self.vault is None else self.vault.unseal(data, _STATE_AAD + name.encode())
 
     # --- files and the publication journal -------------------------------------
 

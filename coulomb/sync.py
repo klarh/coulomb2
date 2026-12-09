@@ -493,10 +493,24 @@ def follow(store: Store, iid: bytes, locations: list[str], selections: list[Sele
     _mirror_subs(store)
 
 
+SUBS = "coulomb.subs"  # (device state: the subscriptions, kept beside the index)
+
+
 def _mirror_subs(store: Store):
     """Subscriptions are device configuration, not derived data: keep a copy
-    outside the index so a rebuilt index can re-import from local evidence."""
-    store.cache.put("subs.cbor", encode([[k, v] for k, v in store.q("SELECT id, body FROM subs ORDER BY id")]))
+    outside the index so a rebuilt index can re-import from local evidence.
+    Device state: sealed (whom this device reads is a secret)."""
+    store.set_state(SUBS, [[k, v] for k, v in store.q("SELECT id, body FROM subs ORDER BY id")])
+    store.cache.delete("subs.cbor")  # (kept in the clear before)
+
+
+def kept_subscriptions(store: Store) -> list:
+    """The subscriptions as kept beside the index ([iid, body]): for a rebuild."""
+    got = store.state(SUBS)
+    if got is None:
+        old = store.cache.get("subs.cbor")
+        got = decode(old) if old else []
+    return got
 
 
 def unfollow(store: Store, iid: bytes):

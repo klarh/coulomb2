@@ -58,6 +58,10 @@ class Vault:
     def _tag(self, aad: bytes, nonce: bytes, ct: bytes) -> bytes:
         return hmac.new(self._mac, MAGIC + len(aad).to_bytes(4, "big") + aad + nonce + ct, hashlib.sha256).digest()
 
+    def name_key(self, label: bytes) -> bytes:
+        """A key for keyed hashes of names (`label`: what they're for), from this vault's master."""
+        return hmac.new(self._mac, b"coulomb-vault/v1/names/" + label, hashlib.sha256).digest()
+
     def seal(self, data: bytes, aad: bytes = b"") -> bytes:
         nonce = os.urandom(NONCE)
         ct = self._xor(data, nonce)
