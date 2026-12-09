@@ -1500,7 +1500,7 @@ class CoulombApp(toga.App):
         self._add_images(files)
 
     def _add_images(self, files):
-        from microblog.media import IMAGE_MAX, IMAGES_PER_POST, sniff
+        from coulomb.media import IMAGE_MAX, IMAGES_PER_POST, sniff
 
         imgs = self.attach_to[0]
         for name, data in files:

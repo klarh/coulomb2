@@ -70,7 +70,7 @@ class Client:
         self.github_request = github_request  # tests: an in-memory GitHub
         self.service_net = None  # posts to live services (C.B.9); None: HTTP (tests: coulomb.services.LocalNet)
         self.aggregator = None  # the aggregator profiles use unless they choose one (the web: its server's)
-        self.projections: list = []  # more projections for each identity's app: callables app -> projection
+        self.parts: list = []  # more parts for each identity's app (`coulomb.app.App`): callables app -> part
         self.master = platform_master(self.base) if master == "platform" else master
         self._vault: Vault | None = None
         # the private tier's own master (C.K.4), where the platform ties one to the user; None: the everyday one

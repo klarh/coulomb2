@@ -10,7 +10,7 @@ a reaction is a record of its own. A group's id is "circle-" + the circle's.
 from __future__ import annotations
 
 from coulomb.circle import CircleError
-from microblog.schema import REACTION_MAX
+from coulomb.dm import REACTION_MAX
 
 PREFIX = "circle-"
 REACT = "chat.reaction@1"  # {"to": message entity id, "key"}

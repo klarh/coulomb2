@@ -24,7 +24,7 @@ import urllib.parse
 from typing import TYPE_CHECKING
 
 from microblog import render
-from microblog.schema import REACTION_MAX
+from coulomb.dm import REACTION_MAX
 from microblog.text import esc, render_text
 
 from . import choices
@@ -666,7 +666,7 @@ class Chat(Part):
 
     @staticmethod
     def _image(acct: Account, conv: str, ref: str, i: str):
-        from microblog.media import sniff
+        from coulomb.media import sniff
 
         try:
             got = acct.p.message_image(conv, ref, int(i))

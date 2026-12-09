@@ -172,6 +172,6 @@ def test_follows_and_settings_move_to_the_own_box(world):
     assert app.following() == {bob.iid: [world.url("bob")]} and app.muted() == {b"\x01" * 33}
     from chat.app import Chat
 
-    assert Chat(repo, app).settings()["message_backup"] is True
+    assert Chat(app.host).settings()["message_backup"] is True
     assert repo.own_keyring() and [e for e, _ in repo.box.items()] == [note]
     assert {i["type"] for _, i in repo.own_box.items()} == {"coulomb.follow@1", "microblog.mute@1", "chat.settings@1"}

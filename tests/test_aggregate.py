@@ -336,7 +336,7 @@ def test_an_app_reads_through_an_aggregator(three, net):
 
     app = App(alice, world.fetcher)
     assert app.view(["post", _ot(hello)])["more"] == []  # (no aggregator)
-    app.aggregator = {"heads": heads, "query": query, "cache": None, "net": net}
+    app.host.aggregator = {"heads": heads, "query": query, "cache": None, "net": net}
     more = app.view(["post", _ot(hello)])["more"]
     assert [c["id"] for c in more] == [_ot(reply)] and more[0]["text"] == "a stranger replies"
     assert alice.store.entity(reply) is None  # (looked up, not imported)
@@ -364,7 +364,7 @@ def test_an_app_reads_through_an_aggregator(three, net):
     # reading through the relay: dave follows carol, and syncs through it
     dave = world.identity("dave")
     dapp = App(dave, world.fetcher)
-    dapp.aggregator = {"heads": heads, "query": None, "cache": None, "net": net}
+    dapp.host.aggregator = {"heads": heads, "query": None, "cache": None, "net": net}
     dapp.follow(carol.iid, world.url("carol"))
     assert reply in dapp.sync()[carol.iid].added
 

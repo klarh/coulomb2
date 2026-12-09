@@ -214,7 +214,7 @@ class PageDevice:
         """What's new from the server, messaging's upkeep (device keys,
         sessions, groups, circles), then the change that sends it all."""
         self._catch_up()
-        for p in self.app.projections:
+        for p in self._messaging():
             p.upkeep()
         self.repo.box_upkeep()  # (with the server trusted again: its box keyring, C.K.3)
         if self.handback and not self._handed:
@@ -223,6 +223,12 @@ class PageDevice:
                 self.repo.dm.transfer_history(self.server, dbox)  # (the history it dropped)
                 self._handed = True
         return self.commit()
+
+    def _messaging(self) -> list:
+        """The app's readers but the site (the server reads and renders that): circles, chat."""
+        from microblog import Microblog
+
+        return [p for p in self.app.host.readers if not isinstance(p, Microblog)]
 
     def notify(self, endpoint: str | None):
         """Be woken through this browser's Web Push subscription (notifications
@@ -237,7 +243,7 @@ class PageDevice:
         but the site (messaging, circles) declare, of the people it follows
         and of their own (`coulomb.reading.plan`)."""
         app = self.app
-        wanted, _ = reading.plan(app.projections, also=app.following(), me=self.repo.iid)
+        wanted, _ = reading.plan(self._messaging(), also=app.following(), me=self.repo.iid)
         out = {}
         for iid, w in wanted.items():
             if w.selections and w.locations:

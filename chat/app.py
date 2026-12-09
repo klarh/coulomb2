@@ -1,18 +1,18 @@
 """Messages: one-to-one conversations and groups, end-to-end encrypted
 (design C.B.7, C.B.9, C.V), over the core's `coulomb.dm` Messenger.
 
-    chat = Chat(repo, people)     # people: the social side (follows, names)
+    chat = chat.attach(app)       # app: the identity's (`coulomb.app.App`)
     chat.send_message(bob, "hi")
-    chat.receive()                # (or as part of the social side's sync)
+    chat.receive()                # (or as part of the app's sync)
 
 Public rooms (readable by anyone, in one agreed order) are `Chat.rooms`
 (`chat.rooms`).
 
-The chat side keeps no follow graph of its own: who may message me is who
-I follow (that's how their messages reach me), and names are their
-profiles. `people` provides both (`following()`, `name(iid)`); the
-microblog App is one. Chat is a projection of that App
-(`microblog.App.add`), and a reader of the identity's sync
+The chat side keeps no follow graph of its own: who may message me one to
+one is who I follow (that's how their messages reach me), and names are
+their profiles -- another part's (`App.people`; the microblog is one).
+With none, groups, circles and rooms still work; one-to-one messages
+don't. Chat is a part of the app and a reader of its sync
 (`coulomb.reading`): what messaging needs of everyone read (`of`), plus
 group members and room participants I don't follow (`wants`); then its
 `upkeep`.
@@ -25,13 +25,13 @@ from __future__ import annotations
 
 import contextlib
 import re
-from typing import Protocol
 
+from coulomb.app import App as Host
+from coulomb.app import People
 from coulomb.box import BoxError, open_blob
 from coulomb.dm import GROUP, MLS_MEMBERS, MLS_WELCOME, RESET, UNOPENED, DMError
 from coulomb.ids import owner_of, parse_object
 from coulomb.reading import Want
-from coulomb.repo import Repo
 from coulomb.sync import Selection, fetch_object_any
 
 from .circles import circle_of
@@ -47,18 +47,14 @@ SETTINGS = "chat.settings@1"  # {"message_backup"} in the box
 OLD_SETTINGS = "microblog.settings@1"  # (where message_backup was kept before)
 
 
-class People(Protocol):
-    def following(self) -> dict[bytes, list[str]]: ...
-
-    def name(self, iid: bytes) -> str: ...
-
-
 class Chat:
-    def __init__(self, repo: Repo, people: People, fetcher=None):
+    """Chat: a part of an identity's app (`coulomb.app.App`): its conversations,
+    groups, circle chats and rooms, over the core's messaging."""
+
+    def __init__(self, host: Host):
         from .rooms import Rooms
 
-        self.repo, self.people, self.me = repo, people, repo.iid
-        self.fetcher = fetcher if fetcher is not None else getattr(people, "fetcher", None)
+        self.host, self.repo, self.me = host, host.repo, host.repo.iid
         self.rooms = Rooms(self)
         from .circles import CircleChats
 
@@ -66,6 +62,15 @@ class Chat:
         from .search import Search
 
         self.search = Search(self)  # (this device's own index: messages, circle posts, rooms)
+
+    @property
+    def people(self) -> People:
+        """Whom I follow and what they're called: another part's (`App.people`)."""
+        return self.host.people
+
+    @property
+    def fetcher(self):
+        return self.host.fetcher
 
     @property
     def history(self):
@@ -207,8 +212,8 @@ class Chat:
     @staticmethod
     def cleaned(images) -> list[tuple[bytes, str, str]]:
         """[(data, mime, alt)]: images checked and stripped of their metadata,
-        as for posts (`microblog.media`)."""
-        from microblog import media
+        as for posts (`coulomb.media`)."""
+        from coulomb import media
 
         images = list(images or ())
         if len(images) > media.IMAGES_PER_POST:
@@ -273,7 +278,7 @@ class Chat:
     def image(self, conv, ref: bytes, i: int) -> tuple[bytes, str] | None:
         """(data, mime) of a message's `i`th image: its sealed blob from the
         sender's site (kept here, still sealed), opened with the message's key."""
-        from microblog.media import IMAGE_MAX
+        from coulomb.media import IMAGE_MAX
 
         x = self._find(conv, ref)
         embeds = (x or {}).get("inner", {}).get("embeds") or []

@@ -146,7 +146,7 @@ class Social(Part):
     # --- actions (on the account's thread) ----------------------------------------------------
 
     def _do_post(self, acct: Account, form: dict, files: list):
-        from microblog.media import IMAGE_MAX, IMAGES_PER_POST, sniff
+        from coulomb.media import IMAGE_MAX, IMAGES_PER_POST, sniff
 
         text = _text(form, "text")
         images = [f for f in files if f[0] == "images"]
@@ -473,7 +473,7 @@ class Social(Part):
                 f"<p>{button(sess, 'circles/leave', 'Leave this circle', '/app/circles', 'danger', id=cid)}</p>")
 
     def _media(self, acct: Account, oid: str):
-        from microblog.media import sniff
+        from coulomb.media import sniff
 
         if acct.p.hidden is not None and acct.p.hidden(parse_object(oid)):
             return 451, {"Content-Type": "text/plain"}, b"not available on this server"

@@ -1017,7 +1017,7 @@ class Web:
     def _client(self, name: str) -> Client:
         reader = lambda path: BrowserDevice.read_file(self.base / name / "browser", path)
         c = Client(self.base / name, MirrorFetcher(self.fetcher, [self.inbox_url(name)], reader), master=None)
-        c.projections.append(lambda app: Reads(self._device(name)))  # (what its browser device reads)
+        c.parts.append(lambda app: Reads(self._device(name)))  # (what its browser device reads)
         c.service_net = self.net
         c.aggregator = self.aggregator
         return c

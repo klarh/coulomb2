@@ -718,7 +718,7 @@ class Rooms:
     def image(self, rid: bytes, msg: bytes, oid: bytes) -> tuple[bytes, str] | None:
         """(data, mime) of an image said in the room: from its author's site
         (checked against its id), as they told the room."""
-        from microblog.media import IMAGE_MAX
+        from coulomb.media import IMAGE_MAX
 
         m = self.message(rid, msg, hidden=self.is_mod(rid))
         img = next((i for i in (m or {}).get("images", []) if i["id"] == oid), None)

@@ -54,7 +54,7 @@ def test_the_store_kept_in_line(world):
         world.build_publish(r, n)
     app = App(alice, world.fetcher)
     chat = Fake({carol.iid: Want([world.url("carol")], quiet=True)}, of={bob.iid: [A]})
-    app.add(chat)
+    app.host.add(chat)
 
     # a follow is subscribed with every reader's selections at once (not at the next sync)
     app.follow(bob.iid, world.url("bob"), recent_days=30, public=True)

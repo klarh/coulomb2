@@ -18,6 +18,7 @@ engine of the microblog's own (C.X):
 
 from __future__ import annotations
 
+from coulomb import media
 from coulomb.box import BoxError, open_blob
 from coulomb.circle import APP as CIRCLE
 from coulomb.circle import _record
@@ -25,7 +26,7 @@ from coulomb.derive import Engine, Items
 from coulomb.ids import ckey, identity_text, object_text, owner_of, split_oid, unckey
 from coulomb.mentions import at_map
 
-from . import media, schema
+from . import schema
 from .render import HEART, TREE_DEPTH
 from .schema import POST, REACT, first_oid, link_targets
 

@@ -30,7 +30,7 @@ class _Client:
         self.fetcher = dev.fetcher
         self.service_net = dev.net
         self.aggregator = None
-        self.projections = []
+        self.parts = []
 
 
 class PageProfile(Profile):

@@ -247,13 +247,13 @@ class Profile:
         return self._app
 
     def _new_app(self, repo: Repo) -> App:
-        """The identity's projections: microblog (the site, follows), with chat
+        """The identity's app (`coulomb.app.App`) and its parts: microblog (the site, follows), chat
         (messages, groups) read along with it."""
         app = App(repo, self.client.fetcher)
         attach(app)
-        for make in self.client.projections:
-            app.add(make(app))
-        app.aggregator = self._aggregator_services()
+        for make in self.client.parts:
+            app.host.add(make(app.host))
+        app.host.aggregator = self._aggregator_services()
         return app
 
     def _aggregator_services(self) -> dict | None:
@@ -292,7 +292,7 @@ class Profile:
         else:
             self._save(aggregator=self._discover_aggregator(url.strip()))
         if self._app is not None:
-            self._app.aggregator = self._aggregator_services()
+            self._app.host.aggregator = self._aggregator_services()
         return self.aggregator()
 
     def _discover_aggregator(self, url: str) -> dict:
@@ -311,7 +311,7 @@ class Profile:
 
     @property
     def chat(self) -> Chat:
-        return next(p for p in self.app.projections if isinstance(p, Chat))
+        return self.app.host.part(Chat)
 
     @property
     def repo(self) -> Repo:
@@ -1069,7 +1069,7 @@ class Profile:
     def blob(self, oid: ObjectId, fetch: bool = False) -> str | None:
         """An image this device holds, base64 (ours, or a followed account's).
         `fetch`: if it isn't held, from its owner's site."""
-        from microblog.media import IMAGE_MAX
+        from coulomb.media import IMAGE_MAX
 
         data = self.app.blob(oid, fetch)
         if data is None or len(data) > IMAGE_MAX:  # someone else's oversized blob isn't shown

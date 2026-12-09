@@ -1,4 +1,4 @@
-"""Uploaded images (microblog.media): recognised by their bytes, metadata
+"""Uploaded images (coulomb.media): recognised by their bytes, metadata
 removed (EXIF with GPS, text chunks, comments, XMP) while orientation,
 colour profiles and pixels stay; SVG, damaged and oversized files refused."""
 
@@ -7,8 +7,8 @@ import zlib
 
 import pytest
 
-from microblog import media
-from microblog.media import MediaError
+from coulomb import media
+from coulomb.media import MediaError
 
 
 def png(extra_chunks=()):

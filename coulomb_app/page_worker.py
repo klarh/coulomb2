@@ -81,7 +81,7 @@ METHODS = {
     "key": lambda hexkey: _s.update(key=bytes.fromhex(hexkey), dev=None) or True,
     "forget": lambda: _s.update(key=None, dev=None) or True,
     "sync": _sync,
-    "conversations": lambda: _plain(_device().app.projections[-1].conversations()),
+    "conversations": lambda: _plain(_device().chat.conversations()),
     "render": lambda path, part="", since="", tz="": _shell().render(path, part, since, tz),
     "act": lambda route, form, files=(): _shell().act(route, form, files),
     "media": lambda path: _shell().media(path),

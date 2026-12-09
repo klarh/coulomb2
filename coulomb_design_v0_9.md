@@ -3587,3 +3587,26 @@ Chat page for its two private kinds; the server's own device keeps what its oper
   image may be gone from there by then.
 - Applied at each messaging sync (private) and after each read (public media), and at once when
   changed. Images kept before the kinds were told apart count as public.
+
+### C.X.9 The app and its parts
+
+An identity's app is the core's (`coulomb.app.App`): its repository, messaging (`repo.dm`),
+circles (`repo.circles`, the first part of every app), how it reads (fetcher, aggregator) and
+publishes. What an app adds attaches to it as a part (`microblog.attach(app)`,
+`chat.attach(app)`), and the app asks each for what it does:
+
+| A part may be | By | The app |
+|---|---|---|
+| a reader | `wants()`, `of(iid)`, `upkeep()` | plans one sync for every part (`coulomb.reading`) |
+| a renderer | `render()` | brings its files up to date before a publish |
+| told of a publish | `after_publish()` | (chat: wake-ups, room announcements; microblog: syndication) |
+| the people an identity knows | `following()`, `name(iid)` | `app.people`: the first such part |
+
+Parts don't import each other: chat finds names and follows through `app.people`, so it runs with
+no microblog (groups, circles and rooms; one-to-one messages need someone followed). Shared
+pieces are the core's (`coulomb.media`: accepted images; `coulomb.dm.REACTION_MAX`). A client
+adds its own parts (the web server: what a browser device reads, `Reads`).
+
+Open: one-to-one contacts without a follow graph (a part of the core's, or chat's own); search
+across parts (chat's index also holds the microblog's circle posts); per-part pieces of the
+native app and `Profile`, as the web front end has.

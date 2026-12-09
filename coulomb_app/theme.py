@@ -217,7 +217,7 @@ def picture(data: bytes, alt: str = "", avatar_size: int | None = None, max_widt
     the bytes: anything that isn't PNG, JPEG, GIF or WebP isn't shown.
     `on_zoom(data, alt)`: called when it's tapped (shown large); in a
     browser it opens over the page by itself."""
-    from microblog.media import sniff
+    from coulomb.media import sniff
 
     mime = sniff(data)
     if mime is None:

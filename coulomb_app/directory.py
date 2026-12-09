@@ -115,7 +115,7 @@ class Directory:
     def blob(self, oid: str) -> bytes | None:
         """An image of someone here (fetched from their site the first time)."""
         from coulomb.ids import parse_object
-        from microblog.media import IMAGE_MAX
+        from coulomb.media import IMAGE_MAX
 
         data = self.run(lambda app: app.blob(parse_object(oid), fetch=True))
         return data if data is not None and len(data) <= IMAGE_MAX else None

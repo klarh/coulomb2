@@ -1099,7 +1099,7 @@ def test_notifications_home_pages_edit_bookmark_mute(server, monkeypatch):
     bob.post("/app/mute", identity=alice_ident, on="0", back="/app/people")
 
     # older pages of Home
-    monkeypatch.setattr(mb.App, "view", _small_pages(mb.App.view))
+    monkeypatch.setattr(mb.Microblog, "view", _small_pages(mb.Microblog.view))
     _, page = alice.get("/app/")
     older = re.search(r"href='/app/\?before=([0-9a-f]+)'>older", page).group(1)
     _, page = alice.get(f"/app/?before={older}")

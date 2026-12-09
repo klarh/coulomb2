@@ -1,6 +1,8 @@
-"""Owner-side workflow for the microblog app: a thin layer over `coulomb.Repo`.
+"""Owner-side workflow for the microblog: a part of an identity's app
+(`coulomb.app.App`) -- its site, follows, posts.
 
-    app = App(Repo.open("me"))
+    host = coulomb.app.App(Repo.open("me"))
+    app = attach(host)         # (or App(repo): a host with the microblog attached)
     app.post("hello #coulomb")
     app.follow(bob_id, "https://bob.example/")
     app.sync()                 # verified, selective
@@ -22,8 +24,9 @@ from __future__ import annotations
 import hashlib
 from dataclasses import dataclass
 
+from coulomb import media
 from coulomb import mentions as core_mentions
-from coulomb import reading
+from coulomb.app import App as Host
 from coulomb.box import BoxError
 from coulomb.ids import (
     ckey,
@@ -40,9 +43,9 @@ from coulomb.mentions import at_map
 from coulomb.reading import Want
 from coulomb.repo import Repo
 from coulomb.sync import ALL, Selection, subscriptions
-from coulomb.transport import Fetcher, FetchError, HttpFetcher
+from coulomb.transport import Fetcher, FetchError
 
-from . import media, schema, syndication
+from . import schema, syndication
 from .schema import FOLLOW, LIKE, POST, PROFILE, REACT, REPOST, first_oid, link_targets
 
 PAGE_CONFIG = {"microblog.webmention", "microblog.bridgy"}  # (in every page: a change re-renders all, as a profile change does)
@@ -65,15 +68,22 @@ class Notification:
     target: bytes  # my post (or my identity, for mentions and follows)
 
 
-class App:
-    def __init__(self, repo: Repo, fetcher: Fetcher | None = None):
-        self.repo = repo
+def attach(host: Host) -> Microblog:
+    """The microblog, attached to an identity's app."""
+    return host.add(Microblog(host))
+
+
+def App(repo: Repo, fetcher: Fetcher | None = None) -> Microblog:
+    """An identity's app with the microblog attached (`attach(coulomb.app.App(...))`)."""
+    return attach(Host(repo, fetcher))
+
+
+class Microblog:
+    def __init__(self, host: Host):
+        self.host = host
+        self.repo = repo = host.repo
         self.store = repo.store
         self.me = repo.iid
-        self.fetcher = fetcher or HttpFetcher()
-        # aggregation services this reader uses (C.A.3): {"heads", "query": {"url", "key"},
-        # "cache": base url, "net": how to call them}; None: read every author directly
-        self.aggregator: dict | None = None
         self.directory = None  # (more people an @handle may mean: () -> {handle: identity}; a hosted server's)
         self._more_cache: dict[bytes, tuple[float, list]] = {}
         self._stranger_locs: dict[bytes, list[str]] = {}  # (where the query service said they live)
@@ -81,7 +91,6 @@ class App:
 
         self.lookups = LookupCache()  # (people not followed: in memory, never among my files)
         self.engine = make_engine(self.store, self.me)
-        self.projections: list = [repo.circles]  # (circles, C.C; chat: see `add`)
         from .circles import CirclePosts
 
         self.circle_posts = CirclePosts(self)
@@ -586,11 +595,29 @@ class App:
         sels = [Selection("time", time_prefix(t), ckey(t, since)) for t in (POST, REPOST)]
         return sels + [Selection("time", time_prefix(PROFILE)), *self.repo.private_selections()]
 
-    # --- what's read (C.X.4: this app is one reader among its projections) ----------------
+    # --- what's read (C.X.4: one reader among the host's parts) ----------------------------
 
     @property
-    def readers(self) -> list:
-        return [self, *self.projections]
+    def fetcher(self) -> Fetcher:
+        return self.host.fetcher
+
+    @property
+    def aggregator(self) -> dict | None:
+        return self.host.aggregator
+
+    def _fetcher(self, fetcher: Fetcher | None = None) -> Fetcher:
+        return self.host.reader(fetcher)
+
+    def subscribe(self) -> set[bytes]:
+        return self.host.subscribe()
+
+    def sync(self, fetcher: Fetcher | None = None, only=None) -> dict:
+        """(The host's: what every part reads.)"""
+        return self.host.sync(fetcher, only)
+
+    def publish(self, target) -> dict:
+        """(The host's: every part's files, then the repository.)"""
+        return self.host.publish(target)
 
     def wants(self) -> dict[bytes, Want]:
         """Whom I read: those I follow (in public or not, as I follow them),
@@ -614,51 +641,6 @@ class App:
     def upkeep(self):
         for iid, locs in self.following().items():
             self._note_location(iid, (locs or [None])[0])
-
-    def subscribe(self) -> set[bytes]:
-        """Subscriptions in line with what every reader declares (my follows
-        may come from another of my devices). Returns who was (re)subscribed."""
-        wanted, locked = reading.plan(self.readers, me=self.me)
-        return reading.reconcile(self.store, wanted, locked)
-
-    def sync(self, fetcher: Fetcher | None = None, only=None) -> dict:
-        """Read what every reader declares (`coulomb.reading`), let each keep
-        up, and read at once whoever that brought in (joining a group).
-        `only`: read just these people this time (a light check: chat's),
-        and the new ones."""
-        reps = reading.sync(self.store, self.readers, lambda skip: self._read(fetcher, skip), only, self.me)
-        try:
-            self.repo.box_upkeep()  # (a stale box key replaced, keyrings delivered: C.K.3)
-        except BoxError:
-            pass  # (the private tier locked: at the next sync)
-        return reps
-
-    def _fetcher(self, fetcher: Fetcher | None = None) -> Fetcher:
-        """Ours, trying the aggregator's cache first for immutable files (verified the same)."""
-        f = fetcher or self.fetcher
-        agg = self.aggregator or {}
-        if not agg.get("cache"):
-            return f
-        from coulomb.aggregate import CacheFetcher
-
-        owners = {loc: iid for iid, sub in subscriptions(self.store).items() for loc in sub["locations"]}
-        return CacheFetcher(f, [agg["cache"]], owners)
-
-    def _read(self, fetcher, skip) -> dict:
-        """Every source (but `skip`): through the head relay if there is one
-        (only the heads that changed, verified as if fetched), else directly."""
-        f = self._fetcher(fetcher)
-        agg = self.aggregator or {}
-        if agg.get("heads"):
-            from coulomb.aggregate import relay_sync
-            from coulomb.services import ServiceError
-            from coulomb.transport import FetchError
-
-            try:
-                return relay_sync(self.store, agg["net"], agg["heads"], f, skip=skip)
-            except (ServiceError, FetchError, OSError, ValueError):
-                pass  # (the relay is down: read everyone directly)
-        return self.repo.sync(f, skip=skip)
 
     def more_replies(self, eid: bytes, known=(), muted=(), n: int = 20) -> list[dict]:
         """Replies to `eid` from people not followed, as the aggregator's query
@@ -806,12 +788,6 @@ class App:
                 "bookmarked": eid in self.bookmarks(), "stranger": True}
         self._moderate(card, eid)
         return card
-
-    def add(self, projection):
-        """Another projection of this identity (chat.Chat), a reader along
-        with this one (`coulomb.reading`: `wants()`, `of(iid)`, `upkeep()`),
-        and `after_publish()`."""
-        self.projections.append(projection)
 
     def _note_location(self, iid: bytes, fallback: str | None):
         """Where links to `iid`'s posts point: its own canonical location once
@@ -1193,15 +1169,8 @@ class App:
             return eng.sync_outputs("microblog.site@1")
         return eng.sync_routed(mans, files, dels)
 
-    def publish(self, target) -> dict:
-        """Render what changed, then mirror changed files (protocol and site)
-        to the target: work is proportional to the change, not the site."""
-        self.render()
-        out = self.repo.publish(target)
-        for p in self.projections:
-            p.after_publish()
+    def after_publish(self):
         self.syndicate()
-        return out
 
     def local_view(self, n: int = 100) -> dict[str, bytes]:
         """Private home timeline as static HTML (never published)."""
