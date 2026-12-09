@@ -175,6 +175,35 @@ class Rooms:
         self.chat, self.repo, self.store, self.me = chat, chat.repo, chat.repo.store, chat.repo.iid
         self.problems: list[str] = []
         self._cache = None  # (`_readers`)
+        self._moved = False  # (`_kept`)
+
+    # --- what this device keeps of its rooms: private (the private tier's items, sealed) ---
+
+    def _kept(self):
+        """The private tier's items (raises `Locked` while it is). Rooms' logs,
+        read marks and outbox, from when they were the store's device state,
+        are moved there the first time."""
+        items = self.repo.items
+        if not self._moved:
+            self._moved = True
+            st = self.store
+            q = st.state("chat.rooms.outbox")
+            if q:
+                items.set_config(OUTBOX, [*(items.config(OUTBOX) or []), *q])
+            st.set_state("chat.rooms.outbox", None)
+            for rid in self.joined():
+                for old, set_ in ((_log_key(rid), LOG), (_read_key(rid), READ)):
+                    v = st.state(old)
+                    if v is not None:
+                        items.set_state(set_, rid, v)
+                        st.set_state(old, None)
+        return items
+
+    def _log_of(self, rid: bytes):
+        return self._kept().state(LOG, rid)
+
+    def _set_log(self, rid: bytes, log: dict):
+        self._kept().set_state(LOG, rid, log)
 
     # --- making, joining, leaving -----------------------------------------------------------
 
@@ -224,8 +253,9 @@ class Rooms:
         for eid, r in self._box():
             if r.get("room") == rid:
                 self.repo.box.delete(eid)
-        self.store.set_state(_log_key(rid), None)
-        self.store.set_state(_read_key(rid), None)
+        items = self._kept()
+        items.set_state(LOG, rid, None)
+        items.set_state(READ, rid, None)
 
     def _box(self) -> list[tuple[bytes, dict]]:
         return self.repo.box.items(JOINED) if self.repo.authority.box is not None else []
@@ -247,8 +277,7 @@ class Rooms:
         return rec if rec and rec.get("type") == ROOM else None
 
     def _log(self, rid: bytes) -> dict:
-        return self.store.state(_log_key(rid)) or {"seq": 0, "chain": None, "items": [], "people": [],
-                                                        "pending": []}
+        return self._log_of(rid) or {"seq": 0, "chain": None, "items": [], "people": [], "pending": []}
 
     def people(self, rid: bytes) -> dict[bytes, list[str]]:
         """Who has said something in the room (as far as this device has read), and their sites."""
@@ -424,14 +453,17 @@ class Rooms:
         return e
 
     def _queue(self, rid: bytes, eid: bytes):
-        q = self.store.state("chat.rooms.outbox") or []
-        self.store.set_state("chat.rooms.outbox", [*q, [rid, eid]])
+        items = self._kept()
+        items.set_config(OUTBOX, [*(items.config(OUTBOX) or []), [rid, eid]])
 
     def announce(self):
         """Tell each room's sequencer about what I said (after it's
         published: readers fetch it from my site). Kept for next time if
         a sequencer can't be reached."""
-        q = self.store.state("chat.rooms.outbox") or []
+        items = self._kept()
+        q = items.config(OUTBOX) or []
+        if not q:
+            return
         left = []
         loc = self.repo.authority.locations[0]
         for rid, eid in q:
@@ -443,7 +475,7 @@ class Rooms:
             except (ServiceError, FetchError, OSError) as e:
                 left.append([rid, eid])
                 self._problem(f"room {room.get('name')!r}: {e}")
-        self.store.set_state("chat.rooms.outbox", left)
+        items.set_config(OUTBOX, left)
 
     # --- reading -------------------------------------------------------------------------------
 
@@ -470,8 +502,9 @@ class Rooms:
         return got
 
     def _logs(self, rids: list[bytes]) -> list:
-        """The rooms' logs as kept (device state isn't in the store's change log)."""
-        return [self.store.state_raw(_log_key(r)) for r in rids]
+        """The rooms' logs as kept (the items' marks aren't in the store's change log)."""
+        items = self._kept()
+        return [items.mark_value(LOG, r) for r in rids]
 
     def _readable(self, rid: bytes) -> dict[bytes, list[str]]:
         """Who to read for a room: the owner, the moderators, everyone in its log but the banned."""
@@ -530,7 +563,7 @@ class Rooms:
                     if self.store.entity(i) is None and now - at < PENDING_MS and owner_of(i) != self.me]
             if left != log["pending"]:
                 log["pending"] = left
-                self.store.set_state(_log_key(rid), log)
+                self._set_log(rid, log)
         return new_people
 
     def _read_log(self, rid: bytes, room: dict) -> set[bytes]:
@@ -566,7 +599,7 @@ class Rooms:
         log["items"] = log["items"][-KEEP:]
         log["pending"] = log["pending"][-KEEP:]
         log["people"] = [[i, locs] for i, locs in people.items()]
-        self.store.set_state(_log_key(rid), log)
+        self._set_log(rid, log)
         if broken:
             raise ServiceError(broken)
         return added
@@ -620,7 +653,7 @@ class Rooms:
         return order
 
     def _mark(self, rid: bytes) -> dict:
-        m = self.store.state(_read_key(rid)) or {"seq": 0, "seen": [], "at": 0}
+        m = self._kept().state(READ, rid) or {"seq": 0, "seen": [], "at": 0}
         return {**m, "seen": set(m["seen"])}
 
     def _shown(self, m: dict, order: dict, mark: dict) -> dict:
@@ -666,10 +699,10 @@ class Rooms:
     def mark_read(self, rid: bytes):
         """Everything in the room so far is read (on this device)."""
         new, newest = self._since_read(rid)
-        old = self.store.state(_read_key(rid)) or {"seen": []}
+        old = self._kept().state(READ, rid) or {"seen": []}
         seen = [*old["seen"], *(m["id"] for m in new if m["new"])][-KEEP:]
-        self.store.set_state(_read_key(rid), {"seq": self._log(rid)["seq"], "seen": seen,
-                                             "at": newest["at"] if newest else 0})
+        self._kept().set_state(READ, rid, {"seq": self._log(rid)["seq"], "seen": seen,
+                                           "at": newest["at"] if newest else 0})
 
     def summary(self, rid: bytes) -> dict:
         """{"at", "last", "last_id", "new", "to_me"}: the latest message, and how
@@ -688,9 +721,15 @@ def _room_of(record: dict) -> bytes | None:
     return next((t for rel, t in record.get("links") or [] if rel == "room" and isinstance(t, bytes)), None)
 
 
+LOG, READ = "chat.room.log", "chat.room.read"  # (items' sets: a room's log and read mark, by the room's keyed hash)
+OUTBOX = "chat.rooms.outbox"  # (items config: what I said, for the rooms' sequencers to hear of)
+
+
 def _read_key(rid: bytes) -> str:
+    """(Older: the store's device state.)"""
     return "chat.room.read:" + rid.hex()
 
 
 def _log_key(rid: bytes) -> str:
+    """(Older: the store's device state.)"""
     return "chat.room:" + rid.hex()

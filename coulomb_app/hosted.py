@@ -956,11 +956,11 @@ class Web:
         if isinstance(req.get("mailbox"), bytes) and req["mailbox"] != dev.mailbox:
             dev.set_mailbox(req["mailbox"])  # (where its wake-ups land: they sync this account)
             self._reindex(acct)
-        if files:
-            p.flush()
+        published = bool(p.flush().get("published")) if files else False
         if req.get("handed") and self._server_trust(acct) == "full" and self._hand_back(acct, dev):
             return {"version": version, "done": True}
-        return {"version": version, "handback": self._server_trust(acct) == "full"}
+        # (published: its commits are on the site now -- what it said in rooms can be announced)
+        return {"version": version, "handback": self._server_trust(acct) == "full", "published": published}
 
     def _hand_back(self, acct: Account, dev: BrowserDevice) -> bool:
         """(Trusting the server again.) Once this device holds the box key the

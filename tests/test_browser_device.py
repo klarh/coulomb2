@@ -352,3 +352,52 @@ def test_how_much_the_server_is_trusted(web, tmp_path):
     found = alice.get("/app/messages?q=again")[1]  # (searched by the server's device, trusted again)
     assert "to the server again" in found and "to the page" not in found
     assert "to the page" in alice.get("/app/messages?q=page")[1]  # (the history handed back: indexed too)
+
+
+def test_rooms_from_the_browser_device(web, tmp_path):
+    """What the browser device says in a room reaches the room: its commits
+    published by the server, the sequencer then told by the device itself.
+    Its rooms' logs and read marks are in its private tier: sealed, and
+    back after a reload."""
+    import html
+    import re
+    import urllib.parse
+
+    from coulomb_app.page_shell import Shell
+
+    alice, bob = signed_up(web, "alice"), signed_up(web, "bob", level="full")  # (bob: his server's device)
+    alice.name, bob.name = "alice", "bob"
+    a, z = web.web.accounts["alice"], web.web.accounts["bob"]
+    _, page = bob.post("/app/rooms/new", name="Lobby", about="", back="/app/rooms/new")
+    rid = re.search(r"name=room value='([^']+)'", page).group(1)
+    bob.post("/app/rooms/say", room=rid, text="welcome", back="/app/rooms/" + rid)
+    code = html.unescape(re.search(r"<p><code>([^<]+)</code>", bob.get("/app/info/room/" + rid)[1]).group(1))
+
+    dev = page_device(web, alice, tmp_path / "page")
+    dev.start()
+    dev.sync()
+    a.run(lambda: web.web._sync(a))
+    dev.sync()
+    shell = Shell(dev, dev.web, alice.csrf)
+    assert shell.act("rooms/join", {"code": code, "back": "/app/rooms/join"})["go"].endswith(rid)
+    a.run(lambda: web.web._sync(a))
+    dev.sync()
+    assert "welcome" in shell.render("/app/rooms/" + rid)["main"]
+    shell.act("rooms/say", {"room": rid, "text": "hello from the page", "back": "/app/rooms/" + rid})
+    assert dev.repo.items.config("chat.rooms.outbox") == []  # (published by the server, then announced)
+    z.run(lambda: z.p.sync())
+    _, page = bob.get("/app/rooms/" + rid)
+    assert "hello from the page" in page
+
+    # its log and read mark: in the private tier (nothing of the room in the clear), and kept on the server
+    dev.sync()
+    shell.render("/app/rooms/" + rid)
+    room_id = dev.chat.rooms.joined()
+    assert room_id and dev.chat.rooms.summary(next(iter(room_id)))["new"] == 0
+    raw = b"".join(f.read_bytes() for f in (dev.path / "cache").rglob("*") if f.is_file())
+    assert urllib.parse.unquote(rid).encode() not in raw and not list((dev.path / "cache").rglob("*room*"))
+    again = page_device(web, alice, tmp_path / "page2")
+    again.start()
+    rooms = again.chat.rooms
+    r = next(iter(rooms.joined()))
+    assert rooms._log(r)["seq"] >= 2 and rooms.summary(r)["new"] == 0  # (read here before: still read)

@@ -258,7 +258,23 @@ class PageDevice:
         self.handback = self.handback or bool(got.get("handback"))
         self.done = bool(got.get("done"))
         self._sent, self._wrap, self._drop_next = digests, {}, False
+        if got.get("published") and not self.done:
+            self._announce()
         return {"files": len(sent.files), "blocks": len(put), "handback": self.handback, "done": self.done}
+
+    def _announce(self):
+        """What it said in rooms is on the site now (the server published its
+        commits): the rooms' sequencers are told. Its outbox is in the private
+        tier: kept on the server at once, so a reload doesn't announce again."""
+        from coulomb.repo import Locked
+
+        try:
+            self.chat.rooms.announce()
+        except Locked:
+            return
+        items = getattr(self.repo, "_items", None)
+        if items is not None and items._written:
+            self.commit()  # (only blocks: no commits, so nothing published, nothing announced)
 
     def _changed(self) -> list[str]:
         """The device's files kept on the server (keys and the private tier)

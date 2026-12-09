@@ -944,7 +944,7 @@ The app needed no app-specific index. Replies, quotes, mentions, tags, likes, re
 
 The test compares entities, emissions, roots and node refcounts before and after, and checks that the next build signs nothing new. Engine memos are a cache and are not recovered.
 
-Device state that no file of the repository says is files of the device's own, not index rows: subscriptions (`cache/subs.cbor`), and what apps keep through `Store.state` (`cache/device/`: how far posts were syndicated, a follow's time window, the rooms' outbox, logs and read marks, when notifications were last seen). `meta` holds only what a rebuild works out again. The private tier's items are files the same way (C.X.2).
+Device state that no file of the repository says is files of the device's own, not index rows: subscriptions (`cache/subs.cbor`), and what apps keep through `Store.state` (`cache/device/`: how far posts were syndicated, a follow's time window, when notifications were last seen). What's private of a device's state is in the private tier instead: `Items.state` (C.X.2). `meta` holds only what a rebuild works out again. The private tier's items are files the same way (C.X.2).
 
 **Files survive a crash before the index points at them** (`coulomb/durable.py`). A file is written beside its place, flushed, renamed over it, and its directory flushed, so a power cut leaves the old file or the new one, whole. A store transaction's files are held in memory (its own reads see them), written when it commits and before SQLite's COMMIT, and dropped if it rolls back. Many files in one transaction (Linux: 24 or more) are made durable with two flushes of the whole filesystem (`syncfs`: after the temporary files, after the renames) instead of two per file. Engine memo values are written without flushes: content-addressed, a lost or cut-short one is computed again. A private item file that doesn't open is left in place, reported (`Items.damaged`), and not indexed. Messaging's receive commits once per pass. Cost, on an SSD with btrfs: about 4 ms for a transaction of a few files, roughly what SQLite's own commit costs.
 
@@ -3426,6 +3426,14 @@ transaction writes no file. Cost: about 0.2 ms more per message; 2,000 items are
 0.2 s. The files stay on the device (and out of platform backups, C.K.4); history reaches other
 devices only through message backup to the box, as before.
 
+A set member's value is sealed too, in its file and in the index, under its set and keyed hash.
+That makes the sets the private tier's state for anything keyed by an id: `Items.state(set, key)`
+and `set_state`, any value, nothing of the key or the value in the clear (a room's id would be).
+Rooms keep their logs and read marks there, and their outbox in config, so they're sealed, out
+of the store's device state, and in the state a browser device keeps on its server (C.L.7). The
+browser device tells the rooms' sequencers about what it said once the server reports its commits
+published, and sends the emptied outbox at once (a sequencer doesn't drop a repeated pointer).
+
 The core opens circle records into items as they arrive, and again for a circle whose keys or
 roster changed (and drops a circle's when it's forgotten). Pairwise and group messages become
 items as they're received.
@@ -3530,7 +3538,8 @@ each candidate against the message as it reads now.
 - **Reads as engine rules.** Declarations are recomputed at each sync, not memoized: their inputs
   (dm's groups and pairs, the circles' keys, a room's log) are device state outside the engine's
   sources. They become rules once that state is items or config the engine reads.
-- **A room's order.** The sequencer's log and the read marks are device meta applied at query
-  time; as items, the room's order and unread counts could be built entries too.
+- **A room's order.** The sequencer's log and the read marks are sealed private state
+  (`Items.state`) applied at query time; as items, the room's order and unread counts could be
+  built entries too.
 - **Joined rooms in rules.** Room maps are built for every room-linked record held; a room left
   keeps its entries until its records go, filtered at query time.
