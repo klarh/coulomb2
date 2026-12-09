@@ -17,7 +17,7 @@ from microblog.schema import REACTION_MAX
 from microblog.text import esc
 
 from .directory import Directory
-from .profile import _unhidden
+from .profile_common import _unhidden
 from .webpage import (
     Part,
     _ago,

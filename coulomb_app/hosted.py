@@ -624,7 +624,7 @@ class Web:
 
     def _moderated(self, acct: Account):
         """What this server doesn't carry isn't shown to the account, whoever holds a copy
-        (its own posts and messages excepted, marked with the reason: profile._unhidden,
+        (its own posts and messages excepted, marked with the reason: profile_common._unhidden,
         web_social.Links.note, web_chat)."""
         host = self.host  # (and @name means a site on this host, too)
         acct.p.app.directory = lambda: {s["name"]: s["iid"] for s in host.sites() if s["published"] and s.get("iid")}

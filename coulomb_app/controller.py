@@ -39,7 +39,8 @@ from coulomb.vault import Vault, write_atomic
 from . import destinations as dst
 from .api import api, api_methods
 from .models import Post
-from .profile import Profile, normalize_location, now_ms, parse_iid
+from .profile import Profile, now_ms, parse_iid
+from .profile_common import normalize_location
 from .secrets import (
     PassphraseMaster,
     SecretsError,
