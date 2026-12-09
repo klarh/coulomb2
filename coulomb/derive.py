@@ -89,6 +89,7 @@ CREATE INDEX IF NOT EXISTS deps_memo ON deps(ns, rule, key);
 CREATE INDEX IF NOT EXISTS deps_entity ON deps(ns, lo) WHERE kind = 'entity';
 CREATE INDEX IF NOT EXISTS deps_range ON deps(ns, map, cp) WHERE kind = 'range';
 CREATE INDEX IF NOT EXISTS deps_config ON deps(ns, map) WHERE kind = 'config';
+CREATE INDEX IF NOT EXISTS deps_state ON deps(ns, map, lo) WHERE kind = 'state';
 CREATE INDEX IF NOT EXISTS deps_rev ON deps(ns, map, lo) WHERE kind = 'derived';
 CREATE TABLE IF NOT EXISTS outputs(ns TEXT, path TEXT, rule TEXT, key BLOB, hash BLOB, mrule TEXT, mkey BLOB,
     PRIMARY KEY(ns, path));
@@ -336,6 +337,15 @@ class Ctx:
         with self._store.unguarded():
             return self._engine.identities(iid)
 
+    def state(self, set_: str, key, default=None):
+        """This device's private state for `key` in `set_` (`Items.state`)."""
+        items = self._engine.items
+        if items is None:
+            raise RuntimeError("this engine has no private items")
+        with items.unguarded():
+            self._dep("state", set_, items.h(key))
+            return items.state(set_, key, default)
+
     def item(self, iid: bytes) -> dict | None:
         """A private item (None: not held, or not yet)."""
         items = self._engine.items
@@ -548,6 +558,8 @@ class Engine:
                     self._want_mk(rname, key)
         elif kind == "config":
             self._hits("SELECT rule, key FROM deps WHERE ns=? AND kind='config' AND map=?", ns, name)
+        elif kind == "state":  # (key: the state's keyed hash in its set)
+            self._hits("SELECT rule, key FROM deps WHERE ns=? AND kind='state' AND map=? AND lo=?", ns, name, key)
 
     def _mark(self, rule: str, kb: bytes, state: int):
         """Set a memo DIRTY/CHECK; newly marked memos propagate CHECK to their

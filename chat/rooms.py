@@ -40,8 +40,13 @@ every record linked to a room:
     room.banned@1 (room, iid) -> bool
     room.hidden@1 (room, message) -> bool
 
-The sequencer's order and this device's read marks are applied as a page
-is read.
+    room.order@1   (room) -> [[item, place]]   the sequencer's order, from this device's copy of the log
+    room.summary@1 (room) -> {"at", "last", "last_id", "new", "to_me"}   with this device's read mark
+
+The log and the read mark are this device's private state (`Items.state`):
+the rules read them (`Ctx.state`), so a summary is computed again only when
+the room, its log or its mark changes. Which rooms I'm in is the rules'
+input too (`JOINED_ROOMS`).
 """
 
 from __future__ import annotations
@@ -72,6 +77,7 @@ MOD, HIDE, BAN = "chat.mod@1", "chat.hide@1", "chat.ban@1"
 MENTION_RE = re.compile(r"@(c1i[a-z2-7]{20,})")
 LISTED_FOR_MS = 3_600_000  # a listed room's verified name and about, kept this long
 JOINED = "chat.joined@1"  # {"room", "location"} in the box: the owner's site
+JOINED_ROOMS = "chat.rooms.joined"  # items config: the rooms I'm in (the rules' copy of the box's), sorted
 TEXT_MAX = 4000
 KEEP = 2000  # pointers a device keeps of each room
 PENDING_MS = 86_400_000  # a pointer to what isn't on its author's site yet: read them again this long
@@ -101,11 +107,15 @@ def rules(eng: Engine, me: bytes):
     linked = Entities("links", links_prefix("room"))
 
     def record(ctx, eid, *types):
+        """A room's record of one of `types`, and its room -- of a room I'm
+        in (`JOINED_ROOMS`: leaving drops its entries, joining builds them)."""
         e = ctx.entity(eid)
         if e is None or not e.live or not e.record or e.type not in types:
             return None, None
         rid = _room_of(e.record)
-        return (e, rid) if rid is not None else (None, None)
+        if rid is None or rid not in (ctx.config(JOINED_ROOMS) or ()):
+            return None, None
+        return e, rid
 
     @eng.index("room.mod", linked)
     def mod(ctx, eid):
@@ -168,6 +178,35 @@ def rules(eng: Engine, me: bytes):
         y["reactions"] = {k: v for k, v in reactions.items() if v}
         y["hidden"] = ctx.get("room.hidden@1", (rid, eid))
         return [((rid, y["at"], eid), y)]
+
+    @eng.rule("room.order@1")
+    def order(ctx, rid):
+        """[[item, its place in the sequencer's order]] (its first: an edit is pointed at again): from my copy of the log."""
+        got: dict[bytes, int] = {}
+        for seq, item, _ in (ctx.state(LOG, rid) or {}).get("items", []):
+            got.setdefault(item, seq)
+        return [[i, n] for i, n in got.items()]
+
+    @eng.rule("room.summary@1")
+    def summary(ctx, rid):
+        """The latest message, and how many are new since this device's read
+        mark (of them, replies to me and mentions)."""
+        mark = ctx.state(READ, rid) or {"seq": 0, "seen": [], "at": 0}
+        seen, places = set(mark["seen"]), dict(ctx.get("room.order@1", rid))
+        newest, new, to_me = None, 0, 0
+        for _, m in ctx.scan("room.msg", (rid,), after=(mark.get("at", 0),), reverse=True):
+            if m["hidden"]:
+                continue
+            newest = newest or m
+            seq = places.get(m["id"])
+            if not m["mine"] and m["id"] not in seen and (seq is None or seq > mark["seq"]):
+                new += 1
+                to_me += bool(m["to_me"])
+        if newest is None:  # (nothing since the mark: the latest is older)
+            newest = next((m for _, m in ctx.scan("room.msg", (rid,), reverse=True, limit=64) if not m["hidden"]),
+                          None)
+        return {"at": newest["at"] if newest else 0, "last": newest["text"] if newest else "",
+                "last_id": newest["id"] if newest else None, "new": new, "to_me": to_me}
 
 
 class Rooms:
@@ -248,6 +287,7 @@ class Rooms:
         if self.repo.authority.box is None:
             raise RoomError("this device can't keep your rooms yet: it has no box key")
         self.repo.box.put({"type": JOINED, "room": rid, "location": loc})
+        self._note_joined()
 
     def leave(self, rid: bytes):
         for eid, r in self._box():
@@ -256,6 +296,7 @@ class Rooms:
         items = self._kept()
         items.set_state(LOG, rid, None)
         items.set_state(READ, rid, None)
+        self._note_joined()
 
     def _box(self) -> list[tuple[bytes, dict]]:
         return self.repo.box.items(JOINED) if self.repo.authority.box is not None else []
@@ -288,7 +329,12 @@ class Rooms:
     @property
     def engine(self) -> Engine:
         """Chat's engine, its indexes up to date (the room rules are among its rules)."""
+        self._note_joined()
         return self.chat.history.built()
+
+    def _note_joined(self):
+        """The rooms I'm in, for the rules (the box says: another device may have joined or left one)."""
+        self._kept().set_config(JOINED_ROOMS, sorted(self.joined()))
 
     def mods(self, rid: bytes) -> dict[bytes, str | None]:
         """The owner and the moderators the owner named: {iid: their site}."""
@@ -647,10 +693,7 @@ class Rooms:
 
     def _order(self, rid: bytes) -> dict[bytes, int]:
         """{item: its place in the room's order} (its first: an edit is pointed at again)."""
-        order: dict[bytes, int] = {}
-        for seq, item, _ in self._log(rid)["items"]:
-            order.setdefault(item, seq)
-        return order
+        return dict(self.engine.get("room.order@1", rid))
 
     def _mark(self, rid: bytes) -> dict:
         m = self._kept().state(READ, rid) or {"seq": 0, "seen": [], "at": 0}
@@ -707,10 +750,7 @@ class Rooms:
     def summary(self, rid: bytes) -> dict:
         """{"at", "last", "last_id", "new", "to_me"}: the latest message, and how
         many are new since I last read the room (of them, replies to me and mentions)."""
-        new, newest = self._since_read(rid)
-        return {"at": newest["at"] if newest else 0, "last": newest["text"] if newest else "",
-                "last_id": newest["id"] if newest else None,
-                "new": sum(1 for m in new if m["new"]), "to_me": sum(1 for m in new if m["new"] and m["to_me"])}
+        return self.engine.get("room.summary@1", rid)
 
     def _problem(self, text: str):
         self.problems = [*self.problems[-9:], text]

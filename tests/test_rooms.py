@@ -292,7 +292,8 @@ def test_a_room_is_built_incrementally(lobby):
     publish(world, people, "bob")
     alice.sync()
     assert texts(ac, rid)[-1] == "one more"
-    assert rebuilt() == ["room.hidden@1", "room.mod", "room.msg", "room.react"]  # (its own)
+    # (its own entries, and the room's order: the log has a new pointer)
+    assert rebuilt() == ["room.hidden@1", "room.mod", "room.msg", "room.order@1", "room.react"]
     target = ac.rooms.messages(rid)[0]["id"]
     rebuilt = _rebuilt(ac.rooms.engine)
     ac.rooms.react(rid, target, "👍")
@@ -302,3 +303,28 @@ def test_a_room_is_built_incrementally(lobby):
     assert ac.rooms.summary(rid)["new"] == 6
     ac.rooms.mark_read(rid)
     assert ac.rooms.summary(rid)["new"] == 0
+    rebuilt = _rebuilt(ac.rooms.engine)
+    for _ in range(3):
+        ac.rooms.summary(rid)
+    assert rebuilt() == []  # (the room, its log and its read mark unchanged: the summary as it was)
+
+
+def test_a_room_left_keeps_no_entries(lobby):
+    """The rules build only the rooms I'm in: leaving drops a room's entries
+    (and its search words); joining again builds them from what's held."""
+    world, people, _ = lobby
+    (alice, ac), (bob, bc) = people["alice"], people["bob"]
+    rid = ac.rooms.create("Lobby")
+    publish(world, people, "alice")
+    bc.rooms.join(ac.rooms.code(rid))
+    bob.sync()
+    bc.rooms.say(rid, "zebras welcome")
+    publish(world, people, "bob")
+    bob.sync()
+    eng = bc.rooms.engine
+    assert [v["text"] for _, v in eng.scan("room.msg", (rid,))] == ["zebras welcome"]
+    bc.rooms.leave(rid)
+    eng = bc.rooms.engine
+    assert eng.scan("room.msg", (rid,)) == [] and eng.scan("room.mod", (rid,)) == []
+    bc.rooms.join(ac.rooms.code(rid))
+    assert [v["text"] for _, v in bc.rooms.engine.scan("room.msg", (rid,))] == ["zebras welcome"]

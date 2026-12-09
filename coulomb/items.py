@@ -252,6 +252,7 @@ class Items:
             self._log("item", got["app"], hid)
         elif kind == "m":
             set_, _, h = rest.partition("/")
+            self._log("state", set_, bytes.fromhex(h))  # (a rule may have read it)
             if data is None:
                 self.db.execute("DELETE FROM marks WHERE set_=? AND h=?", (set_, bytes.fromhex(h)))
             else:
@@ -559,8 +560,9 @@ class Items:
 
     # --- sets (keyed hashes, with an optional value) -----------------------------------------
 
-    def mark(self, set_: str, value, v: bytes | None = None):
-        """`value` in the set (only its keyed hash is kept), with `v` (sealed) if given."""
+    def mark(self, set_: str, value, v: bytes | None = None, log: bool = False):
+        """`value` in the set (only its keyed hash is kept), with `v` (sealed) if given.
+        `log`: in the change log, for rules that read it (`state`)."""
         h = self.h(value)
         with self.tx():
             r = self.db.execute("SELECT v FROM marks WHERE set_=? AND h=?", (set_, h)).fetchone()
@@ -569,6 +571,8 @@ class Items:
             self.db.execute("INSERT OR REPLACE INTO marks(set_, h, v) VALUES(?,?,?)",
                             (set_, h, self._mark_stored(set_, h, v)))
             self._put(_mark_path(_safe(set_), h), self._mark_file(set_, h, v))
+            if log:
+                self._log("state", set_, h)
 
     def _mark_v(self, set_: str, h: bytes, stored: bytes | None) -> bytes | None:
         if stored is None or not self._marks_sealed:
@@ -613,17 +617,19 @@ class Items:
         return default if v is None else decode(v)
 
     def set_state(self, set_: str, key, value):
-        """(None: forgotten.)"""
+        """(None: forgotten.) Logged: rules may read it (`derive.Ctx.state`)."""
         if value is None:
-            self.unmark(set_, key)
+            self.unmark(set_, key, log=True)
         else:
-            self.mark(set_, key, encode(value))
+            self.mark(set_, key, encode(value), log=True)
 
-    def unmark(self, set_: str, value):
+    def unmark(self, set_: str, value, log: bool = False):
         h = self.h(value)
         with self.tx():
             if self.db.execute("DELETE FROM marks WHERE set_=? AND h=?", (set_, h)).rowcount:
                 self._put(_mark_path(_safe(set_), h), None)
+                if log:
+                    self._log("state", set_, h)
 
     def marked(self, set_: str, value) -> bool:
         self._check()

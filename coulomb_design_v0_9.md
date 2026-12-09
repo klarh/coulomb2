@@ -3554,11 +3554,11 @@ each candidate against the message as it reads now.
 - **Reads as engine rules.** Declarations are recomputed at each sync, not memoized: their inputs
   (dm's groups and pairs, the circles' keys, a room's log) are device state outside the engine's
   sources. They become rules once that state is items or config the engine reads.
-- **A room's order.** The sequencer's log and the read marks are sealed private state
-  (`Items.state`) applied at query time; as items, the room's order and unread counts could be
-  built entries too.
-- **Joined rooms in rules.** Room maps are built for every room-linked record held; a room left
-  keeps its entries until its records go, filtered at query time.
+- Done: **a room's order and summary** are rules (`room.order@1`, `room.summary@1`) over its log
+  and this device's read mark, sealed private state the rules read through `Ctx.state`
+  (`Items.set_state` logs a change; the engine marks the rules that read it). **Joined rooms** are
+  the rules' input too (items config `chat.rooms.joined`, kept from the box): leaving drops a
+  room's entries and search words, joining builds them from what's held.
 
 ### C.X.8 What a device keeps
 
