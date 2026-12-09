@@ -9,10 +9,10 @@ Public rooms (readable by anyone, in one agreed order) are `Chat.rooms`
 (`chat.rooms`).
 
 The chat side keeps no follow graph of its own: who may message me one to
-one is who I follow (that's how their messages reach me), and names are
-their profiles -- another part's (`App.people`; the microblog is one).
-With none, groups, circles and rooms still work; one-to-one messages
-don't. Chat is a part of the app and a reader of its sync
+one is who I follow (the core's: `app.follows`; that's how their messages
+reach me), and names are what another part says (`App.name`: the
+microblog's profiles). Groups, circles and rooms need no follow; one-to-one
+messages need the person followed. Chat is a part of the app and a reader of its sync
 (`coulomb.reading`): what messaging needs of everyone read (`of`), plus
 group members and room participants I don't follow (`wants`); then its
 `upkeep`.
@@ -27,7 +27,6 @@ import contextlib
 import re
 
 from coulomb.app import App as Host
-from coulomb.app import People
 from coulomb.box import BoxError, open_blob
 from coulomb.dm import GROUP, MLS_MEMBERS, MLS_WELCOME, RESET, UNOPENED, DMError
 from coulomb.ids import owner_of, parse_object
@@ -62,11 +61,6 @@ class Chat:
         from .search import Search
 
         self.search = Search(self)  # (this device's own index: messages, circle posts, rooms)
-
-    @property
-    def people(self) -> People:
-        """Whom I follow and what they're called: another part's (`App.people`)."""
-        return self.host.people
 
     @property
     def fetcher(self):
@@ -186,7 +180,7 @@ class Chat:
         """Messaging's upkeep (`Messenger.sync`): new messages from the people
         I follow (who may message me), my other devices' messages to them,
         and my groups. What it couldn't do is in `repo.dm.problems`."""
-        return self.repo.dm.sync(self.people.following(), backup=self.settings()["message_backup"])
+        return self.repo.dm.sync(self.host.follows.following(), backup=self.settings()["message_backup"])
 
     def peers(self) -> set[bytes]:
         """Everyone I'm in a conversation or a group with."""
@@ -231,7 +225,7 @@ class Chat:
         """Message someone (`reply`: the ref of a message in the conversation;
         `images`: [(bytes, alt)], sealed: only the conversation can see them)."""
         self._message(text, reply, [{}] if images else None)  # (checked before anything is stored)
-        if iid not in self.people.following():
+        if iid not in self.host.follows.following():
             raise ValueError("follow them first: that's how messages from them reach you")
         if reply:
             self.repo.dm._target(iid, reply)
@@ -305,7 +299,7 @@ class Chat:
     def link_card(self, text: str) -> dict | None:
         """The first post a message names (its id, as in a post's link), as a
         small card, when this device holds it."""
-        card = getattr(self.people, "card", None)
+        card = next((p.card for p in self.host.parts if hasattr(p, "card")), None)  # (a part that shows posts)
         m = POST_REF.search(text or "") if card else None
         if m is None:
             return None
@@ -346,7 +340,7 @@ class Chat:
         self.repo.dm.save()
 
     def _unopened(self, x: dict) -> dict:
-        who = "you" if x["from"] == self.me else (self.people.name(x["from"]) or "someone")
+        who = "you" if x["from"] == self.me else (self.host.name(x["from"]) or "someone")
         why = "couldn't be opened" if x["inner"].get("why") == "expired" else "couldn't be opened yet"
         return {"id": x["id"], "at": x["at"], "notice": f"A message from {who} {why}", "unopened": True}
 
@@ -361,12 +355,12 @@ class Chat:
                "text": text, "edited": x.get("edited"), "deleted": bool(x.get("deleted")),
                "images": [{"mime": str(e.get("mime") or ""), "alt": str(e.get("alt") or "")} for e in embeds],
                "link": None if x.get("deleted") else self.link_card(text),
-               "reactions": {k: {"n": len(v), "mine": self.me in v, "names": [self.people.name(i) or "someone" for i in v]}
+               "reactions": {k: {"n": len(v), "mine": self.me in v, "names": [self.host.name(i) or "someone" for i in v]}
                              for k, v in x["reactions"].items()},
                "reply": None}
         r = x.get("reply_to")
         if r is not None:
-            out["reply"] = {"ref": r.get("ref"), "name": "You" if r["from"] == self.me else self.people.name(r["from"]),
+            out["reply"] = {"ref": r.get("ref"), "name": "You" if r["from"] == self.me else self.host.name(r["from"]),
                             "text": preview(r)}
         elif isinstance(x["inner"].get("reply"), bytes):
             out["reply"] = {"ref": x["inner"]["reply"], "name": "", "text": "a message not on this device"}
@@ -387,9 +381,9 @@ class Chat:
         for conv, at in h.conversations():
             if not isinstance(conv, bytes):
                 continue
-            out.append({"peer": conv, "name": self.people.name(conv) or "", "at": at, "last": self._last(conv),
+            out.append({"peer": conv, "name": self.host.name(conv) or "", "at": at, "last": self._last(conv),
                         "unread": h.unread(conv),
-                        "request": conv not in self.people.following() and h.request(conv)})
+                        "request": conv not in self.host.follows.following() and h.request(conv)})
         return out
 
     def conversation(self, iid: bytes, limit: int | None = None, before: tuple | None = None) -> list[dict]:
@@ -410,19 +404,19 @@ class Chat:
             if t == MESSAGE:
                 out.append({**self._shown(x), "via": x.get("via", "published"), "request": bool(x.get("request"))})
             elif t == RESET:
-                name = self.people.name(iid)
+                name = self.host.name(iid)
                 who = ("This device" if x.get("wid") == self.repo.keys.get("wid") else "Your other device") \
                     if x["from"] == self.me else (f"{name}'s device" if name else "Their device")
                 out.append({"id": x["id"], "at": x["at"], "notice": f"{who} started a new session"})
             elif t == "coulomb.report@1":  # (C.A.6: to a labeler or moderator)
-                who = "You" if x["from"] == self.me else (self.people.name(iid) or "They")
+                who = "You" if x["from"] == self.me else (self.host.name(iid) or "They")
                 what = "an account" if len(x["inner"].get("subject") or b"") <= 33 else "a post"
                 note = f": {x['inner']['note']}" if x["inner"].get("note") else ""
                 out.append({"id": x["id"], "at": x["at"],
                             "notice": f"{who} reported {what} ({x['inner'].get('reason', '')}){note}"})
             elif t == "coulomb.dm-device@1":
                 out.append({"id": x["id"], "at": x["at"],
-                            "notice": f"{self.people.name(iid) or 'they'} added a device ({x['inner'].get('label', '')})"})
+                            "notice": f"{self.host.name(iid) or 'they'} added a device ({x['inner'].get('label', '')})"})
             elif t == UNOPENED:
                 out.append(self._unopened(x))
             elif t in (GROUP, MLS_WELCOME):
@@ -529,7 +523,7 @@ class Chat:
 
     def _members_notice(self, inner: dict) -> str:
         def names(ids):
-            return ", ".join(self.people.name(i) or "someone" for i in ids if i != self.me)
+            return ", ".join(self.host.name(i) or "someone" for i in ids if i != self.me)
 
         added, removed = inner.get("added", []), inner.get("removed", [])
         parts = []

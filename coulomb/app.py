@@ -1,7 +1,8 @@
 """An identity's app: its repository and messaging, with parts attached
-(design C.X.9). The core's own ideas -- the repository, direct messages
-(`repo.dm`), circles (`repo.circles`), the private tier -- are here for
-every part; what a part adds (a microblog, chat, ...) attaches to it:
+(design C.X.9). The core's own ideas -- the repository, whom it follows
+(`app.follows`), direct messages (`repo.dm`), circles (`repo.circles`),
+the private tier -- are here for every part; what a part adds (a
+microblog, chat, ...) attaches to it:
 
     app = App(repo, fetcher)
     blog = microblog.attach(app)      # a site, follows
@@ -16,47 +17,27 @@ A part may be:
 - a renderer: `render()`, its derived files brought up to date before a
   publish;
 - told of a publish: `after_publish()`;
-- the people an identity knows (`People`): `following()` and `name(iid)`.
-  Parts that show people ask `app.people`: the first part that is one (else
-  nobody followed, and identities named by their text).
+- what people are called: `name(iid)` (`app.name`: the first part that
+  says, else the identity's text).
 
-Parts are found by their type (`app.part(Chat)`). The core's circles are
-the first part of every app.
+Parts are found by their type (`app.part(Chat)`). The core's circles and
+follows are the first parts of every app: whom it follows is wanted at
+their locations, and each part says what it reads of them (`of`).
 """
 
 from __future__ import annotations
 
-from typing import Protocol, TypeVar, runtime_checkable
+from typing import TypeVar
 
 from . import reading
 from .box import BoxError
+from .follows import Follows
 from .ids import identity_text
 from .repo import Repo
 from .sync import subscriptions
 from .transport import Fetcher, HttpFetcher
 
 T = TypeVar("T")
-
-
-@runtime_checkable
-class People(Protocol):
-    """Whom an identity follows ({iid: locations}), and what each is called."""
-
-    def following(self) -> dict[bytes, list[str]]: ...
-
-    def name(self, iid: bytes) -> str: ...
-
-
-class _Nobody:
-    """People when no part knows any: nobody followed; identities by their text."""
-
-    @staticmethod
-    def following() -> dict[bytes, list[str]]:
-        return {}
-
-    @staticmethod
-    def name(iid: bytes) -> str:
-        return identity_text(iid)[:12]
 
 
 class App:
@@ -68,7 +49,8 @@ class App:
         # aggregation services this reader uses (C.A.3): {"heads", "query": {"url", "key"},
         # "cache": base url, "net": how to call them}; None: read every author directly
         self.aggregator: dict | None = None
-        self.parts: list = [repo.circles]
+        self.follows = Follows(self)
+        self.parts: list = [repo.circles, self.follows]
 
     # --- parts ------------------------------------------------------------------------------
 
@@ -81,9 +63,14 @@ class App:
         """The attached part of this type, if any."""
         return next((p for p in self.parts if isinstance(p, kind)), None)
 
-    @property
-    def people(self) -> People:
-        return next((p for p in self.parts if isinstance(p, People)), _Nobody())
+    def name(self, iid: bytes) -> str:
+        """What `iid` is called: the first part that says (the microblog: their profile)."""
+        for p in self.parts:
+            if hasattr(p, "name"):
+                got = p.name(iid)
+                if got:
+                    return got
+        return identity_text(iid)[:12]
 
     @property
     def readers(self) -> list:

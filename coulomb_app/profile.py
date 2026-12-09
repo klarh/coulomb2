@@ -1273,7 +1273,8 @@ class Profile:
         "rooms_in_list"} (in the personal box) and "aggregate" (in the
         authority: None, "index" or "serve", C.A.1). (Not `settings`: that's
         this device's profile.json.)"""
-        return {**self.app.settings(), **self.chat.settings(), "aggregate": self.repo.authority.aggregate}
+        return {**self.app.settings(), "public_follows": self.app.host.follows.public(), **self.chat.settings(),
+                "aggregate": self.repo.authority.aggregate}
 
     @api
     def set_aggregate(self, level: str | None):

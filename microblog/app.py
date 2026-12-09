@@ -46,13 +46,13 @@ from coulomb.sync import ALL, Selection, subscriptions
 from coulomb.transport import Fetcher, FetchError
 
 from . import schema, syndication
-from .schema import FOLLOW, LIKE, POST, PROFILE, REACT, REPOST, first_oid, link_targets
+from .schema import LIKE, POST, PROFILE, REACT, REPOST, first_oid, link_targets
 
 PAGE_CONFIG = {"microblog.webmention", "microblog.bridgy"}  # (in every page: a change re-renders all, as a profile change does)
 SETTINGS, MUTE, BOOKMARK = "microblog.settings@1", "microblog.mute@1", "microblog.bookmark@1"
 DRAFT = "microblog.draft@1"  # {"text", "reply_to"?, "quote"?} in the box
 LABELER = "microblog.labeler@1"  # {"who", "locations", "actions": {value: action}} in the box (C.A.5)
-OWN_TYPES = (SETTINGS, FOLLOW, MUTE, BOOKMARK, DRAFT, LABELER)  # (in the own box: `_mine`)
+OWN_TYPES = (SETTINGS, MUTE, BOOKMARK, DRAFT, LABELER)  # (in the own box: `_mine`)
 from .render import HEART, TREE_DEPTH
 from .views import ATOM_ENTRIES, make_engine, post_path
 
@@ -275,7 +275,7 @@ class Microblog:
             synd = syndication.clean(got.get("syndication"))
         except ValueError:  # (a device that set it in a newer way: off here)
             synd = {}
-        return {"public_follows": bool(got.get("public_follows")), "labeling": bool(got.get("labeling")),
+        return {"labeling": bool(got.get("labeling")),
                 "syndication": synd}
 
     # --- open-web syndication (optional, see `syndication`) ----------------------------------
@@ -368,70 +368,25 @@ class Microblog:
         else:
             self._private().put(new)
 
-    def _private_follows(self) -> list[tuple[bytes, bytes, list[str]]]:
-        out = []
-        for eid, r in self._box(FOLLOW):
-            if isinstance(r.get("follow"), bytes):
-                out.append((eid, r["follow"], [u for u in r.get("locations") or [] if isinstance(u, str)]))
-        return out
-
-    def _public_follows(self) -> list[tuple[bytes, bytes, list[str]]]:
-        out = []
-        for e in self._mine("links", links_prefix("follow"), FOLLOW):
-            for t in link_targets(e.record, "follow"):
-                if isinstance(t, bytes) and t != self.me:
-                    out.append((e.id, t, [u for u in e.record.get("locations") or [] if isinstance(u, str)]))
-        return out
-
     def following(self, public: bool | None = None) -> dict[bytes, list[str]]:
-        """Accounts I follow -> locations (public=True/False: only those)."""
-        out = {}
-        if public is not False:
-            out.update({iid: locs for _, iid, locs in self._public_follows()})
-        if public is not True:
-            out.update({iid: locs for _, iid, locs in self._private_follows()})
-        out.pop(self.me, None)
-        return out
+        """Accounts I follow -> locations (the core's: `coulomb.follows`)."""
+        return self.host.follows.following(public)
 
     def follow(self, iid: bytes, location: str, recent_days: int | None = None, public: bool | None = None):
-        """Follow `iid` at `location`; public: defaults to the setting
-        "publish who I follow" (off: the follow is sealed in the box)."""
+        """Follow `iid` at `location` (`coulomb.follows`), reading `recent_days` of their posts
+        (None: as this device keeps followed sites, `coulomb.keep`)."""
         if iid == self.me:
             raise ValueError("that's you")
-        if not location.endswith("/"):
-            location += "/"
-        public = self.settings()["public_follows"] if public is None else public
-        if iid not in self.following():
-            if public:
-                self.repo.create(schema.follow(iid, [location]))
-            else:
-                self._private().put({"type": FOLLOW, "follow": iid, "locations": [location]})
         self.store.set_state("microblog.window:" + iid.hex(), recent_days)
-        self.subscribe()
-        self._note_location(iid, location)
+        self.host.follows.follow(iid, location, public)
+        self._note_location(iid, location if location.endswith("/") else location + "/")
 
     def unfollow(self, iid: bytes):
-        with self.repo.batch():
-            for eid, who, _ in self._public_follows() + self._private_follows():
-                if who == iid:
-                    self.repo.delete(eid)
-        self.subscribe()  # (dropped, unless another reader still needs them: then read for that only)
+        self.host.follows.unfollow(iid)
 
     def set_public_follows(self, on: bool):
-        """"Publish who I follow": move every follow to public records (on) or
-        into the box (off), and make it the default for new follows. Turning
-        it off deletes the public records; copies others already fetched
-        can't be recalled."""
-        with self.repo.batch():
-            if on:
-                for eid, iid, locs in self._private_follows():
-                    self.repo.create(schema.follow(iid, locs))
-                    self.repo.delete(eid)
-            else:
-                for eid, iid, locs in self._public_follows():
-                    self._private().put({"type": FOLLOW, "follow": iid, "locations": locs})
-                    self.repo.delete(eid)
-            self._set_setting(public_follows=bool(on))
+        """"Publish who I follow" (`coulomb.follows.Follows.set_public`)."""
+        self.host.follows.set_public(on)
 
     def mute(self, iid: bytes, on: bool = True):
         """Hide an account's posts from Home and its notifications (private)."""
@@ -620,11 +575,10 @@ class Microblog:
         return self.host.publish(target)
 
     def wants(self) -> dict[bytes, Want]:
-        """Whom I read: those I follow (in public or not, as I follow them),
-        and the labelers whose labels I apply."""
-        follows, public = self.following(), self.following(public=True)
+        """The labelers whose labels I apply (whom I follow is the core's: `coulomb.follows`)."""
+        follows = self.following()
         self._follows = set(follows)
-        out = {iid: Want(list(locs), self.selections(iid), private=iid not in public) for iid, locs in follows.items()}
+        out = {}
         for iid, v in self.labelers().items():
             if iid not in follows and iid != self.me:
                 out[iid] = Want(v["locations"], [Selection("time", time_prefix(PROFILE)),
@@ -632,11 +586,12 @@ class Microblog:
         return out
 
     def of(self, iid: bytes) -> list[Selection]:
-        """Of anyone read who isn't followed: their profile (their name)."""
+        """Of someone followed: their posts (`selections`); of anyone else
+        read: their profile (their name)."""
         follows = getattr(self, "_follows", None)
         if follows is None:
             follows = self._follows = set(self.following())
-        return [] if iid in follows else [Selection("time", time_prefix(PROFILE))]
+        return self.selections(iid) if iid in follows else [Selection("time", time_prefix(PROFILE))]
 
     def upkeep(self):
         for iid, locs in self.following().items():

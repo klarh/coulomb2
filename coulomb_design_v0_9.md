@@ -3590,9 +3590,9 @@ Chat page for its two private kinds; the server's own device keeps what its oper
 
 ### C.X.9 The app and its parts
 
-An identity's app is the core's (`coulomb.app.App`): its repository, messaging (`repo.dm`),
-circles (`repo.circles`, the first part of every app), how it reads (fetcher, aggregator) and
-publishes. What an app adds attaches to it as a part (`microblog.attach(app)`,
+An identity's app is the core's (`coulomb.app.App`): its repository, whom it follows
+(`app.follows`), messaging (`repo.dm`), circles (`repo.circles`), how it reads (fetcher,
+aggregator) and publishes. Circles and follows are the first parts of every app. What an app adds attaches to it as a part (`microblog.attach(app)`,
 `chat.attach(app)`), and the app asks each for what it does:
 
 | A part may be | By | The app |
@@ -3600,13 +3600,19 @@ publishes. What an app adds attaches to it as a part (`microblog.attach(app)`,
 | a reader | `wants()`, `of(iid)`, `upkeep()` | plans one sync for every part (`coulomb.reading`) |
 | a renderer | `render()` | brings its files up to date before a publish |
 | told of a publish | `after_publish()` | (chat: wake-ups, room announcements; microblog: syndication) |
-| the people an identity knows | `following()`, `name(iid)` | `app.people`: the first such part |
+| what people are called | `name(iid)` | `app.name`: the first part that says (else the identity's text) |
 
-Parts don't import each other: chat finds names and follows through `app.people`, so it runs with
-no microblog (groups, circles and rooms; one-to-one messages need someone followed). Shared
+**Following** is the core's (`coulomb.follows`): a public `coulomb.follow@1` record, or the same
+sealed in the own box, and the identity's "publish who I follow" setting (`coulomb.follows@1` in
+the own box; read from the microblog's settings until changed). As a part, follows want each
+account followed at its locations and nothing of them; each part says what it reads of anyone
+read (`of`): the microblog a followed account's posts in its window, messaging their device keys
+and our tags. So an app with chat and no microblog follows, and messages one to one.
+
+Parts don't import each other: chat finds follows in the core and names through `app.name`, so it
+runs with no microblog, which isn't even imported. Shared
 pieces are the core's (`coulomb.media`: accepted images; `coulomb.dm.REACTION_MAX`). A client
 adds its own parts (the web server: what a browser device reads, `Reads`).
 
-Open: one-to-one contacts without a follow graph (a part of the core's, or chat's own); search
-across parts (chat's index also holds the microblog's circle posts); per-part pieces of the
+Open: search across parts (chat's index also holds the microblog's circle posts); per-part pieces of the
 native app and `Profile`, as the web front end has.

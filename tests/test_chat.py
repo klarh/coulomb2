@@ -12,8 +12,8 @@ def test_message_backup_setting_carries_over(world):
     chat = Chat(app.host)
     assert chat.settings()["message_backup"] is True
     app.set_public_follows(True)  # (saving microblog's settings keeps it)
-    assert chat.settings()["message_backup"] is True and app.settings() == {"public_follows": True, "labeling": False,
-                                                                       "syndication": {}}
+    assert chat.settings()["message_backup"] is True and app.settings() == {"labeling": False, "syndication": {}}
+    assert app.host.follows.public()
     chat.set_message_backup(False)  # (now in chat's own)
     assert chat.settings() == {"message_backup": False, "rooms_in_list": "all"}
     chat.set_rooms_in_list("to_me")
@@ -50,12 +50,26 @@ w = World(pathlib.Path(tempfile.mkdtemp()))
 alice, bob = w.identity("alice"), w.identity("bob")
 app = App(alice, w.fetcher)
 c = chat.attach(app)
-assert app.part(chat.Chat) is c and app.readers == [alice.circles, c]
-assert app.people.following() == {} and c.people.name(bob.iid)
+assert app.part(chat.Chat) is c and app.readers == [alice.circles, app.follows, c]
+assert app.follows.following() == {} and app.name(bob.iid)
 app.sync()
 alice.build()
 app.publish(w.host("alice"))
 assert c.conversations() == []
+
+# one to one: whom they follow is the core's (`app.follows`), so no microblog is needed
+bob_app = App(bob, w.fetcher)
+bc = chat.attach(bob_app)
+for a, other, name in ((app, bob, "bob"), (bob_app, alice, "alice")):
+    a.repo.dm.ensure_devkeys()
+    w.build_publish(a.repo, "alice" if a is app else "bob")
+for a, other, name in ((app, bob, "bob"), (bob_app, alice, "alice")):
+    a.follows.follow(other.iid, w.url(name), public=False)
+    a.sync()
+c.send_message(bob.iid, "hi, no microblog here")
+w.build_publish(alice, "alice")
+bob_app.sync()
+assert [m["text"] for m in bc.conversation(alice.iid) if m.get("text")] == ["hi, no microblog here"]
 assert not [m for m in sys.modules if m.split(".")[0] == "microblog"], "microblog was imported"
 """
     got = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=120, check=False)

@@ -37,7 +37,7 @@ def test_private_follow_reaches_my_devices_not_the_world(world):
 
     # "publish who I follow": now it's a public record (and bob can be told)
     alice.set_public_follows(True)
-    assert alice.following(public=True) == {bob.me: [world.url("bob")]} and alice.settings()["public_follows"]
+    assert alice.following(public=True) == {bob.me: [world.url("bob")]} and alice.host.follows.public()
     world.build_publish(alice_repo, "alice")
     assert bob.me in published(world, "alice")
     alice.set_public_follows(False)
