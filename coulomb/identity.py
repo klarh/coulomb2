@@ -31,7 +31,7 @@ from .crypto import (
 ENVELOPE_MAX = 256 * 1024
 WRITER_ID_LEN = 16
 POLICY_DEPTH, POLICY_LEAVES, POLICY_LOCATIONS = 4, 16, 8
-SERVICES_MAX, SERVICE_KINDS = 8, frozenset({"inbox", "prekeys", "sequencer"})  # C.B.9 (witnesses are the reader's)
+SERVICES_MAX, SERVICE_KINDS = 8, frozenset({"inbox", "prekeys", "sequencer", "release"})  # C.B.9 (witnesses are the reader's)
 PART_SERVICE = re.compile(r"[a-z][a-z0-9]*(\.[a-z][a-z0-9-]*)+")  # a part's own kind ("nearby.presence", C.X.11)
 
 

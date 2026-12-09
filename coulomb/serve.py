@@ -99,7 +99,7 @@ from .services import (
     now_ms,
 )
 
-ROLES = ("inbox", "prekeys", "sequencer", "witness", "push", "host")
+ROLES = ("inbox", "prekeys", "sequencer", "witness", "push", "host", "release")
 AGG_ROLES = ("heads", "query", "cache")  # aggregation (C.A): only when named, with a trusted set
 CORS = {"Access-Control-Allow-Origin": "*", "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
         "Access-Control-Allow-Headers": "Content-Type", "Access-Control-Max-Age": "86400"}
@@ -128,6 +128,10 @@ def make_roles(key: SigningKey, kv: KV, fetcher, roles=ROLES, tenants=(), open: 
             out["/inbox"] = Inbox(key, fetcher, kv, clock, tenants=tenants, open=open, net=net)
         elif r == "prekeys":
             out["/prekeys"] = Prekeys(key, fetcher, kv, clock, tenants=tenants, open=open, net=net)
+        elif r == "release":
+            from .release import KeyRelease
+
+            out["/release"] = KeyRelease(key, fetcher, kv, clock, tenants=tenants, open=open, net=net)
         elif r == "sequencer":
             out["/sequencer"] = Sequencer(key, kv, clock, net)
         elif r == "witness":

@@ -3661,3 +3661,20 @@ checks it against the identity, so a service can withhold statements but not mak
 a point to ~1 km) to a presence service for a few hours; the service answers, to those who've said
 where they are, the statements in their cell and the eight around it; the asker checks each and
 sees distances in whole kilometres. Nothing of it is on anyone's site.
+
+### C.X.12 Keys released only for a while
+
+For content meant to be harder to keep than an expiring record (stories, C.X.10), the key isn't in
+the record at all. `coulomb.release.seal` seals the data as one of the owner's blobs and deposits
+its key with the identity's **release** service (a core kind, normally the owner's own server),
+naming the readers and a time, at most 30 days on. The embed holds the blob and the key's id. A
+reader's device asks the service (`release`, signed by an active device of the reader's identity,
+checked against its authority); the service gives the key only to the readers named (and the
+owner's devices), only until that time, and then forgets it (the owner may `revoke` sooner).
+
+- The ciphertext is on the owner's site, and mirrors, caches and archives may keep it; without the
+  key it's noise, and after the time no one is given the key. The record expires too, so the
+  ciphertext leaves the hosts as well.
+- The service sees the keys and who may read: it's the owner's to choose, as their inbox is.
+- A reader who kept the key or what it opened can keep it: this narrows who can keep a story, it
+  can't stop a determined viewer (screenshots).
