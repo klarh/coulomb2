@@ -443,12 +443,16 @@ def serve(roles: dict[str, Service], host: str = "127.0.0.1", port: int = 8080,
 
 
 def load_key(path: str) -> SigningKey:
+    from .durable import write_atomic
+
     kp = Path(path)
     if not kp.exists():
         kp.parent.mkdir(parents=True, exist_ok=True)
-        kp.write_bytes(os.urandom(32))
-        kp.chmod(0o600)
-    return SigningKey(kp.read_bytes())
+        write_atomic(kp, os.urandom(32), 0o600)  # (never readable by others, never half written)
+    seed = kp.read_bytes()
+    if len(seed) != 32:
+        raise SystemExit(f"{kp}: not a key (cut short?) -- restore it from a backup; a new one is a new service")
+    return SigningKey(seed)
 
 
 # --- where the server's files go (the only place defaults for them are chosen) ----------
