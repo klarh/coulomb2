@@ -79,6 +79,8 @@ def App(repo: Repo, fetcher: Fetcher | None = None) -> Microblog:
 
 
 class Microblog:
+    site = ""  # (the site's root: its home page, posts, tags, feeds)
+
     def __init__(self, host: Host):
         self.host = host
         self.repo = repo = host.repo
@@ -1100,7 +1102,7 @@ class Microblog:
         what changed. Only pages whose inputs changed are re-rendered."""
         routed = self._routed()
         changes = self._render_routed() if routed else self.engine.sync_outputs("microblog.site@1")
-        self.repo.apply_outputs(changes, remote_deletes=routed)
+        self.host.write_site(self, changes, remote_deletes=routed)
         return changes
 
     def _routed(self) -> bool:

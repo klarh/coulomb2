@@ -3598,7 +3598,7 @@ aggregator) and publishes. Circles and follows are the first parts of every app.
 | A part may be | By | The app |
 |---|---|---|
 | a reader | `wants()`, `of(iid)`, `upkeep()` | plans one sync for every part (`coulomb.reading`) |
-| a renderer | `render()` | brings its files up to date before a publish |
+| a renderer | `render()`, `site` | brings its files up to date before a publish; `site` is where (`""`: the root, else a folder) |
 | told of a publish | `after_publish()` | (chat: wake-ups, room announcements; microblog: syndication) |
 | what people are called | `name(iid)` | `app.name`: the first part that says (else the identity's text) |
 
@@ -3613,6 +3613,10 @@ Parts don't import each other: chat finds follows in the core and names through 
 runs with no microblog, which isn't even imported. Shared
 pieces are the core's (`coulomb.media`: accepted images; `coulomb.dm.REACTION_MAX`). A client
 adds its own parts (the web server: what a browser device reads, `Reads`).
+
+A part writes its pages through `app.write_site(part, changes)`: a path is the part's whose `site`
+is its longest match (the microblog's is the root; a gallery's could be `gallery/`), so parts don't
+overwrite each other's pages, and none writes the protocol's (`coulomb/`).
 
 Each part searches its own (chat: its messages, circle chats and rooms; the microblog: posts, through
 an aggregator), so posts don't come up in a search of messages. Open: per-part pieces of the

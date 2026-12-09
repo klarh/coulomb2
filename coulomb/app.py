@@ -15,7 +15,11 @@ A part may be:
 - a reader (`coulomb.reading`): `wants()`, `of(iid)` and `upkeep()`, so one
   sync reads what every part declares, once;
 - a renderer: `render()`, its derived files brought up to date before a
-  publish;
+  publish. It says where in the site they go (`site`: "" for the site's
+  root, else a folder such as "gallery/") and writes them through
+  `app.write_site(part, changes)`: a path is the part's whose `site` is
+  its longest match, so parts can't overwrite each other's pages, and
+  none writes the protocol's files (`coulomb/`);
 - told of a publish: `after_publish()`;
 - what people are called: `name(iid)` (`app.name`: the first part that
   says, else the identity's text).
@@ -29,7 +33,7 @@ from __future__ import annotations
 
 from typing import TypeVar
 
-from . import reading
+from . import layout, reading
 from .box import BoxError
 from .follows import Follows
 from .ids import identity_text
@@ -56,8 +60,35 @@ class App:
 
     def add(self, part: T) -> T:
         """Attach a part (see the module's doc for what it may be)."""
+        site = getattr(part, "site", None)
+        if site is not None:
+            if not isinstance(site, str) or (site and not site.endswith("/")) or site.startswith("/") \
+                    or site.startswith(layout.ROOT) or layout.ROOT.startswith(site or "\0"):
+                raise ValueError(f"a part's site is \"\" or a folder (\"name/\"), not the protocol's: {site!r}")
+            taken = next((p for p in self.parts if getattr(p, "site", None) == site), None)
+            if taken is not None:
+                raise ValueError(f"{type(taken).__name__} already renders the site at {site or '/'}")
         self.parts.append(part)
         return part
+
+    def site_owner(self, path: str):
+        """The part whose pages `path` is (the longest `site` it starts with), or None."""
+        best = None
+        for p in self.parts:
+            site = getattr(p, "site", None)
+            if site is not None and path.startswith(site) and (best is None or len(site) > len(best.site)):
+                best = p
+        return best
+
+    def write_site(self, part, changes: dict[str, bytes | None], remote_deletes: bool = False):
+        """A part's rendered pages {path: bytes, or None: deleted}, into the site (`Repo.apply_outputs`)."""
+        for path in changes:
+            if path.startswith(layout.ROOT) or self.site_owner(path) is not part:
+                owner = self.site_owner(path)
+                raise ValueError(f"{type(part).__name__} can't write {path}: "
+                                 + ("the protocol's" if path.startswith(layout.ROOT) or owner is None
+                                    else f"{type(owner).__name__}'s"))
+        self.repo.apply_outputs(changes, remote_deletes=remote_deletes)
 
     def part(self, kind: type[T]) -> T | None:
         """The attached part of this type, if any."""

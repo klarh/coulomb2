@@ -19,3 +19,4 @@ def test_publish_who_i_follow_carries_over(world):
     assert not app.follows.following(public=True)
     assert [r.get("labeling") for _, r in app.follows._items(OLD_SETTINGS)] == [True]  # (the microblog's own, left)
     assert [r["follow"] for _, r in app.follows._items(FOLLOW)] == [bob.iid]
+
