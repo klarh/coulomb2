@@ -59,6 +59,7 @@ from coulomb.ids import (
     parse_object,
 )
 from coulomb.index import links_prefix, time_prefix
+from coulomb.reading import Want
 from coulomb.services import ServiceError, call, check_room_entry
 from coulomb.sync import Selection, fetch_object_any, subscriptions, sync_source
 from coulomb.transport import FetchError
@@ -173,6 +174,7 @@ class Rooms:
     def __init__(self, chat: Chat):
         self.chat, self.repo, self.store, self.me = chat, chat.repo, chat.repo.store, chat.repo.iid
         self.problems: list[str] = []
+        self._cache = None  # (`_readers`)
 
     # --- making, joining, leaving -----------------------------------------------------------
 
@@ -448,14 +450,28 @@ class Rooms:
     def selections(self, iid: bytes) -> list[Selection]:
         """What to read of someone: the rooms they're in (as far as I know),
         and, of a room's owner, their rooms' records."""
-        out = []
+        owners, readable = self._readers()
+        out = [Selection("time", time_prefix(ROOM))] if iid in owners else []
+        return out + [Selection("links", links_prefix("room", rid)) for rid in readable.get(iid, ())]
+
+    def _readers(self) -> tuple[set[bytes], dict[bytes, list[bytes]]]:
+        """(the owners of my rooms, {iid: the rooms to read them for}), as of
+        the store's last change (asked of everyone read, each sync)."""
+        seq = self.store.change_seq()  # (the joined rooms are box records: a change is in the log)
+        if self._cache is not None and self._cache[0] == seq and self._cache[1] == self._logs(self._cache[2]):
+            return self._cache[3]
         joined = self.joined()
-        if iid in {owner_of(r) for r in joined}:
-            out.append(Selection("time", time_prefix(ROOM)))
+        readable: dict[bytes, list[bytes]] = {}
         for rid in joined:
-            if iid in self._readable(rid):
-                out.append(Selection("links", links_prefix("room", rid)))
-        return out
+            for i in self._readable(rid):
+                readable.setdefault(i, []).append(rid)
+        got = ({owner_of(r) for r in joined}, readable)
+        self._cache = (seq, self._logs(list(joined)), list(joined), got)
+        return got
+
+    def _logs(self, rids: list[bytes]) -> list:
+        """The rooms' logs as kept (meta isn't in the store's change log)."""
+        return [self.store.q1("SELECT v FROM meta WHERE k=?", _log_key(r)) for r in rids]
 
     def _readable(self, rid: bytes) -> dict[bytes, list[str]]:
         """Who to read for a room: the owner, the moderators, everyone in its log but the banned."""
@@ -466,23 +482,21 @@ class Rooms:
             out.setdefault(i, [loc] if loc else [])
         return out
 
-    def people_to_read(self) -> dict[bytes, list[str]]:
-        out: dict[bytes, list[str]] = {}
+    def wants(self) -> dict[bytes, Want]:
+        """Whom to read for my rooms: owners and moderators always (what
+        they say about a room counts however old it is), everyone else in a
+        room's log only when the log says they said something (`quiet`)."""
+        out: dict[bytes, Want] = {}
         for rid, loc in self.joined().items():
-            out.setdefault(owner_of(rid), [loc])
+            loud = set(self.mods(rid))
+            out.setdefault(owner_of(rid), Want([loc]))
             for iid, locs in self._readable(rid).items():
-                if locs:
-                    out.setdefault(iid, list(locs))
+                if not locs:
+                    continue
+                w = out.setdefault(iid, Want(list(locs), quiet=iid not in loud))
+                w.quiet = w.quiet and iid not in loud
         out.pop(self.me, None)
         return out
-
-    def quiet(self) -> set[bytes]:
-        """People read for rooms only when the log says they said something
-        (not the owners and moderators: what they say about the room counts
-        however old it is)."""
-        joined = self.joined()
-        loud = {i for rid in joined for i in self.mods(rid)}
-        return {i for rid in joined for i in self.people(rid)} - loud
 
     def read_logs(self, fetcher) -> set[bytes]:
         """New pointers of every joined room; reads the authors who have

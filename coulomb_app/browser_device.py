@@ -37,6 +37,7 @@ from coulomb import layout
 from coulomb.box import BOX_PROPOSAL, KEYRING, SEALED
 from coulomb.codec import decode, encode
 from coulomb.ids import b32, unb32
+from coulomb.reading import Want
 from coulomb.sync import Selection
 from coulomb.transport import MirrorFetcher
 
@@ -282,23 +283,19 @@ class BrowserDevice:
 
 
 class Reads:
-    """A projection of the server's app: the people and selections the
-    browser device asked for, read along with follows (C.L.7)."""
+    """A reader of the server's app (`coulomb.reading`): the people and
+    selections the browser device asked for, read along with follows (C.L.7)."""
 
     def __init__(self, device: BrowserDevice):
         self.device = device
 
-    def people_to_read(self) -> dict[bytes, list[str]]:
-        return {i: locs for i, (locs, _) in self.device.reads().items()}
+    def wants(self) -> dict[bytes, Want]:
+        return {i: Want(list(locs), list(sels)) for i, (locs, sels) in self.device.reads().items()}
 
-    def selections(self, iid: bytes) -> list[Selection]:
-        got = self.device.reads().get(iid)
-        return list(got[1]) if got else []
+    def of(self, iid: bytes) -> list[Selection]:
+        return []
 
-    def quiet(self) -> set:
-        return set()
-
-    def after_sync(self):
+    def upkeep(self):
         pass
 
     def after_publish(self):

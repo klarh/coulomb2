@@ -27,6 +27,7 @@ import hashlib
 import os
 from pathlib import Path
 
+from coulomb import reading
 from coulomb.codec import decode
 from coulomb.identity import EVERY_LOCATION, verify_identity
 from coulomb.ids import b32, unb32
@@ -207,7 +208,7 @@ class PageDevice:
         sessions, groups, circles), then the change that sends it all."""
         self._catch_up()
         for p in self.app.projections:
-            p.after_sync()
+            p.upkeep()
         self.repo.box_upkeep()  # (with the server trusted again: its box keyring, C.K.3)
         if self.handback and not self._handed:
             dbox = self.repo._device_dboxes(trusted=True).get(self.server)
@@ -225,19 +226,15 @@ class PageDevice:
             self.commit()
 
     def reads(self) -> dict:
-        """What the server should read for this device: messaging's
-        selections of the people it follows and of its contacts."""
+        """What the server should read for this device: what its readers
+        but the site (messaging, circles) declare, of the people it follows
+        and of their own (`coulomb.reading.plan`)."""
         app = self.app
-        people = dict(app.following())
-        for p in app.projections:
-            people.update(p.people_to_read())
+        wanted, _ = reading.plan(app.projections, also=app.following(), me=self.repo.iid)
         out = {}
-        for iid, locs in people.items():
-            if iid == self.repo.iid:
-                continue
-            sels = [s.to_cbor() for p in app.projections for s in p.selections(iid)]
-            if sels and locs:
-                out[b32(iid)] = {"locations": list(locs), "selections": sels}
+        for iid, w in wanted.items():
+            if w.selections and w.locations:
+                out[b32(iid)] = {"locations": list(w.locations), "selections": [s.to_cbor() for s in w.selections]}
         return out
 
     def commit(self) -> dict:

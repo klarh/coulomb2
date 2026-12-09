@@ -23,6 +23,7 @@ import hashlib
 from dataclasses import dataclass
 
 from coulomb import mentions as core_mentions
+from coulomb import reading
 from coulomb.box import BoxError
 from coulomb.ids import (
     ckey,
@@ -36,10 +37,9 @@ from coulomb.ids import (
 )
 from coulomb.index import Entity, links_prefix, time_prefix
 from coulomb.mentions import at_map
+from coulomb.reading import Want
 from coulomb.repo import Repo
 from coulomb.sync import ALL, Selection, subscriptions
-from coulomb.sync import follow as core_follow
-from coulomb.sync import unfollow as core_unfollow
 from coulomb.transport import Fetcher, FetchError, HttpFetcher
 
 from . import media, schema, syndication
@@ -398,7 +398,7 @@ class App:
             else:
                 self._private().put({"type": FOLLOW, "follow": iid, "locations": [location]})
         self.store.set_meta("microblog.window:" + iid.hex(), recent_days)
-        core_follow(self.store, iid, [location], self.selections(iid), private=iid not in self.following(public=True))
+        self.subscribe()
         self._note_location(iid, location)
 
     def unfollow(self, iid: bytes):
@@ -406,8 +406,7 @@ class App:
             for eid, who, _ in self._public_follows() + self._private_follows():
                 if who == iid:
                     self.repo.delete(eid)
-        if iid in subscriptions(self.store):
-            core_unfollow(self.store, iid)
+        self.subscribe()  # (dropped, unless another reader still needs them: then read for that only)
 
     def set_public_follows(self, on: bool):
         """"Publish who I follow": move every follow to public records (on) or
@@ -494,7 +493,7 @@ class App:
         if unread:  # (a labeler just added: read it first, for its keys)
             from coulomb.sync import sync_source
 
-            self._subscribe()
+            self.subscribe()
             for who in unread:
                 if who in subscriptions(self.store):
                     sync_source(self.store, who, self._fetcher())
@@ -572,12 +571,7 @@ class App:
         sels = [Selection("time", time_prefix(t), ckey(t, since)) for t in (POST, REPOST)]
         sels.append(Selection("time", time_prefix(PROFILE)))
         sels += [Selection("links", links_prefix(rel, self.me)) for rel in NOTIFY_RELS]
-        return sels + self._more(iid)
-
-    def _more(self, iid: bytes) -> list[Selection]:
-        """What the other projections (chat) read of `iid` (while the private
-        tier is locked, what they can work out: the rest at unlock)."""
-        return [s for p in self.projections for s in _unless_locked(lambda p=p: p.selections(iid), [])]
+        return sels
 
     def own_selections(self, days: int = 90) -> list[Selection]:
         """What a device starting from a checkpoint (shallow) reads of its own
@@ -588,62 +582,47 @@ class App:
         sels = [Selection("time", time_prefix(t), ckey(t, since)) for t in (POST, REPOST)]
         return sels + [Selection("time", time_prefix(PROFILE)), *self.repo.private_selections()]
 
-    def _subscribe(self) -> set[bytes]:
-        """Subscriptions in line with my follow records (they may come from
-        another of my devices) and what the other projections need: people
-        they need read whom I don't follow (a group's members, for chat) are
-        read privately, for that only, and their profile (their name).
-        Returns who's read for the projections only."""
-        follows, subs, public = self.following(), subscriptions(self.store), self.following(public=True)
-        locked = not self.repo.private_unlocked  # (what the projections read is private: kept as it is)
-        if locked:
-            contacts = {i: s["locations"] for i, s in subs.items() if s["private"] and i not in follows}
-        else:
-            contacts = {i: w for p in self.projections for i, w in p.people_to_read().items()
-                        if i not in follows and i != self.me}
-        labelers = {i: v["locations"] for i, v in self.labelers().items() if i not in follows and i != self.me}
-        for i, locs in labelers.items():
-            contacts.setdefault(i, locs)
-        want = {iid: (locs, self.selections(iid), iid not in public) for iid, locs in follows.items()}
-        want.update({iid: (w, [Selection("time", time_prefix(PROFILE)), *self._more(iid),
-                               *([Selection("links", links_prefix("label"))] if iid in labelers else [])], True)
-                     for iid, w in contacts.items()})
-        self._resubscribed = set()
-        for iid, (locs, sels, private) in want.items():
-            cur = subs.get(iid)
-            if locked and cur is not None:
-                continue
-            if locs and (cur is None or [s.to_cbor() for s in cur["selections"]] != [s.to_cbor() for s in sels]
-                         or cur["private"] != private):
-                core_follow(self.store, iid, cur["locations"] if cur else locs, sels, private=private)
-                self._resubscribed.add(iid)
-        for iid in set(subs) - set(want) if not locked else ():
-            core_unfollow(self.store, iid)
-        return set(contacts)
+    # --- what's read (C.X.4: this app is one reader among its projections) ----------------
 
-    def sync(self, fetcher: Fetcher | None = None, only=None) -> dict:
-        """Bring subscriptions in line with my follows (and the projections'
-        needs), slide time windows, sync every source, then let each
-        projection do its upkeep. That can bring people to read (joining a
-        group): they're read in the same call. `only`: read just these
-        people this time (a light check: chat's), and the new ones."""
-        contacts = self._subscribe()
-        follows = set(self.following())
-        quiet = {i for p in self.projections for i in _unless_locked(getattr(p, "quiet", set), set())} - follows
-        if only is not None:
-            quiet |= {row[0] for row in self.store.q("SELECT id FROM subs")} - set(only)
-        reps = self._read(fetcher, quiet)
+    @property
+    def readers(self) -> list:
+        return [self, *self.projections]
+
+    def wants(self) -> dict[bytes, Want]:
+        """Whom I read: those I follow (in public or not, as I follow them),
+        and the labelers whose labels I apply."""
+        follows, public = self.following(), self.following(public=True)
+        self._follows = set(follows)
+        out = {iid: Want(list(locs), self.selections(iid), private=iid not in public) for iid, locs in follows.items()}
+        for iid, v in self.labelers().items():
+            if iid not in follows and iid != self.me:
+                out[iid] = Want(v["locations"], [Selection("time", time_prefix(PROFILE)),
+                                                 Selection("links", links_prefix("label"))])
+        return out
+
+    def of(self, iid: bytes) -> list[Selection]:
+        """Of anyone read who isn't followed: their profile (their name)."""
+        follows = getattr(self, "_follows", None)
+        if follows is None:
+            follows = self._follows = set(self.following())
+        return [] if iid in follows else [Selection("time", time_prefix(PROFILE))]
+
+    def upkeep(self):
         for iid, locs in self.following().items():
             self._note_location(iid, (locs or [None])[0])
-        for p in self.projections:
-            _unless_locked(p.after_sync)
-        new = self._subscribe() - contacts
-        again = new | self._resubscribed  # (joined something: a circle's tags, a group's members)
-        if again:
-            everyone = {row[0] for row in self.store.q("SELECT id FROM subs")}
-            reps.update(self.repo.sync(self._fetcher(fetcher), skip=everyone - again))
-            for p in self.projections:
-                _unless_locked(p.after_sync)
+
+    def subscribe(self) -> set[bytes]:
+        """Subscriptions in line with what every reader declares (my follows
+        may come from another of my devices). Returns who was (re)subscribed."""
+        wanted, locked = reading.plan(self.readers, me=self.me)
+        return reading.reconcile(self.store, wanted, locked)
+
+    def sync(self, fetcher: Fetcher | None = None, only=None) -> dict:
+        """Read what every reader declares (`coulomb.reading`), let each keep
+        up, and read at once whoever that brought in (joining a group).
+        `only`: read just these people this time (a light check: chat's),
+        and the new ones."""
+        reps = reading.sync(self.store, self.readers, lambda skip: self._read(fetcher, skip), only, self.me)
         try:
             self.repo.box_upkeep()  # (a stale box key replaced, keyrings delivered: C.K.3)
         except BoxError:
@@ -825,10 +804,9 @@ class App:
         return card
 
     def add(self, projection):
-        """Another projection of this identity (chat.Chat) read along with
-        this one: its `selections(iid)` of everyone read, `people_to_read()`
-        beyond my follows, `quiet()` (of those, who it reads itself, only
-        when there's something new), `after_sync()`, `after_publish()`."""
+        """Another projection of this identity (chat.Chat), a reader along
+        with this one (`coulomb.reading`: `wants()`, `of(iid)`, `upkeep()`),
+        and `after_publish()`."""
         self.projections.append(projection)
 
     def _note_location(self, iid: bytes, fallback: str | None):
@@ -1226,13 +1204,3 @@ class App:
         self.engine.refresh()
         return {"index.html": self.engine.get("microblog.timeline@1", n).encode(),
                 "style.css": self.engine.get("microblog.static@1", "style.css").encode()}
-
-
-def _unless_locked(fn, default=None):
-    """fn(), or `default` while the device's private tier is locked (C.K.4)."""
-    from coulomb.repo import Locked
-
-    try:
-        return fn()
-    except Locked:
-        return default

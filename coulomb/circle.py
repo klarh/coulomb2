@@ -189,8 +189,8 @@ def pick(cands: list[_Step]) -> _Step | None:
 
 
 class Circles:
-    """`repo.circles`. Also a projection for an app's sync (`selections`,
-    `people_to_read`, `quiet`, `after_sync`, `after_publish`)."""
+    """`repo.circles`. Also a reader of an app's sync (`coulomb.reading`:
+    `wants`, `of`, `upkeep`), and `after_publish`."""
 
     def __init__(self, repo):
         self.repo = repo
@@ -520,10 +520,12 @@ class Circles:
         seq = changes[-1][0] if changes else store.change_seq()
         circles = {c["cid"]: c for c in self.st["circles"].values()}
         threads = set(items.config(THREADS) or [])
+        again = set(circles) | threads if lost else {
+            cid for cid in set(circles) | threads
+            if cid not in circles or items.mark_value(OPENED, cid) != _keys_digest(circles[cid])}
+        if not (lost or changes or again or set(circles) != threads):
+            return  # (nothing new: nothing written)
         with items.tx():
-            again = set(circles) | threads if lost else {
-                cid for cid in set(circles) | threads
-                if cid not in circles or items.mark_value(OPENED, cid) != _keys_digest(circles[cid])}
             for cid in again:
                 self._reopen(cid, circles.get(cid))
             todo = [k for _, kind, _, k in changes if kind == "entity"]
@@ -631,7 +633,9 @@ class Circles:
 
     # --- as a projection ---------------------------------------------------------------
 
-    def selections(self, iid: bytes) -> list:
+    def of(self, iid: bytes) -> list:
+        """What to read of anyone read: welcomes they may have sealed to me,
+        and my circles' records and steps of theirs."""
         from .sync import Selection
 
         tags = []
@@ -651,22 +655,22 @@ class Circles:
                     tags.append(content_tag(tb, iid))
         return [Selection("time", tag_prefix(t)) for t in sorted(set(tags))]
 
-    def people_to_read(self) -> dict[bytes, list[str]]:
+    def wants(self) -> dict:
+        """The members of my circles (and where they are)."""
+        from .reading import Want
+
         out = {}
         for c in self.st["circles"].values():
             if c["status"] == "in":
                 for m in self._roster(c)["members"]:
                     if m["iid"] != self.repo.iid:
-                        out.setdefault(m["iid"], list(m.get("loc") or []))
+                        out.setdefault(m["iid"], Want(list(m.get("loc") or [])))
         return out
-
-    def quiet(self) -> set:
-        return set()
 
     def after_publish(self):
         pass
 
-    def after_sync(self):
+    def upkeep(self):
         self.refresh()
 
     def refresh(self, peers=None) -> bool:

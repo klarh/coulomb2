@@ -207,7 +207,7 @@ def test_keys_change_on_schedule_and_tags_only_with_membership(world, fam):
     a.circles.add(cid, [b.iid, c.iid])
     a.circles.seal(cid, note("day one"))
     sync(world, ["alice"], fam)
-    tags_before = {s.prefix for s in b.circles.selections(a.iid)}
+    tags_before = {s.prefix for s in b.circles.of(a.iid)}
     world.clock.t += 2 * circle.DAY_MS  # due for everyone: whoever syncs first changes it
     sync(world, [], fam)
     sync(world, [], fam)
@@ -216,8 +216,8 @@ def test_keys_change_on_schedule_and_tags_only_with_membership(world, fam):
     b.circles.seal(cid, note("day three"))
     sync(world, ["bob"], fam)
     assert texts(a, cid) == texts(c, cid) == ["day one", "day three"]
-    assert tags_before <= {s.prefix for s in b.circles.selections(a.iid)}
-    content = lambda r: {s.prefix for s in r.circles.selections(a.iid)}
+    assert tags_before <= {s.prefix for s in b.circles.of(a.iid)}
+    content = lambda r: {s.prefix for s in r.circles.of(a.iid)}
     n = len(content(b))
     a.circles.set_rotation(cid, 0)  # an admin turns it off (a change: new tags)
     sync(world, ["alice"], fam)

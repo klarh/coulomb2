@@ -12,9 +12,10 @@ The chat side keeps no follow graph of its own: who may message me is who
 I follow (that's how their messages reach me), and names are their
 profiles. `people` provides both (`following()`, `name(iid)`); the
 microblog App is one. Chat is a projection of that App
-(`microblog.App.add`): each sync reads what messaging needs of everyone
-(`selections`), plus group members I don't follow (`people_to_read`), then
-calls `after_sync`.
+(`microblog.App.add`), and a reader of the identity's sync
+(`coulomb.reading`): what messaging needs of everyone read (`of`), plus
+group members and room participants I don't follow (`wants`); then its
+`upkeep`.
 
 Groups work with no live service (static tier, C.L.0) and, with a
 sequencer among my services, as MLS groups.
@@ -29,6 +30,7 @@ from typing import Protocol
 from coulomb.box import BoxError, open_blob
 from coulomb.dm import GROUP, MLS_MEMBERS, MLS_WELCOME, RESET, UNOPENED, DMError
 from coulomb.ids import owner_of, parse_object
+from coulomb.reading import Want
 from coulomb.repo import Repo
 from coulomb.sync import Selection, fetch_object_any
 
@@ -72,25 +74,21 @@ class Chat:
 
         return of(self.repo)
 
-    # --- as a projection (what the social side's sync asks) ---------------------------------
+    # --- as a reader (`coulomb.reading`: what the identity's sync reads for chat) ----------
 
-    def selections(self, iid: bytes) -> list[Selection]:
-        """What to read of someone for messaging (their device keys, our
+    def wants(self) -> dict[bytes, Want]:
+        """Group members and people in my rooms (and where they are); those
+        read for a room only when its log says they said something."""
+        out = self.rooms.wants()
+        out.update({i: Want(w) for i, w in self.repo.dm.contacts().items() if i != self.me})
+        return out
+
+    def of(self, iid: bytes) -> list[Selection]:
+        """What to read of anyone read for messaging (their device keys, our
         pairs' and groups' tags) and for the public rooms I'm in."""
         return self.repo.dm.selections(iid) + self.rooms.selections(iid)
 
-    def people_to_read(self) -> dict[bytes, list[str]]:
-        """Group members and people in my rooms (and where they are), read
-        privately for that only when I don't follow them."""
-        out = self.rooms.people_to_read()
-        out.update({i: w for i, w in self.repo.dm.contacts().items() if i != self.me})
-        return out
-
-    def quiet(self) -> set[bytes]:
-        """People read only when there's something new of theirs (a room's log says so)."""
-        return self.rooms.quiet()
-
-    def after_sync(self):
+    def upkeep(self):
         self.receive()
         self.search.upkeep()  # (what's new, and some of what was held before: indexed)
         with contextlib.suppress(Exception):  # (the inbox unreachable: at the next sync)

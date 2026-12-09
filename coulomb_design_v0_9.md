@@ -3347,7 +3347,7 @@ server can't see it, so it acts on reports with the content attached by the repo
 
 ## C.X — Apps as build rules
 
-**Status: in progress.** This section is the target; C.X.6 says what's done.
+**Status: done** (C.X.6), but for what C.X.7 leaves open.
 
 **The thesis.** The core gives the bare primitives: storage, federation (sync, delivery,
 subscriptions) and encryption. An app is declarations plus build rules over them, in the same
@@ -3449,8 +3449,13 @@ moves, so a crash at worst marks twice; it never misses a change.
 An app is a module that registers, at startup:
 - **record types** and their schemas (as microblog's `schema.py`);
 - **rules** on the public engine (what it publishes) and the private engine (what it shows);
-- **subscriptions**: who and what to read, as a view rule over its state, read by the core's sync
-  in place of the `people_to_read`/`quiet` hooks;
+- **reads** (`coulomb/reading.py`): whom it needs read (`wants() -> {iid: Want(locations,
+  selections, private, quiet)}`) and what it reads of anyone read for any reason (`of(iid)`: a
+  pair's message tags exist for every peer), then its `upkeep()` after a read. The core merges
+  every app's declarations into one subscription per person (the union of selections, the whole
+  archive covering the rest; private unless some app reads them in public; quiet only if every
+  app that wants them says so), keeps the store's subscriptions in line, and runs the read: the
+  site's follows are one reader among chat, circles and a browser device's requests;
 - **actions**: the writes the UI may call, each a core call (`repo.put`, a sealed record to an
   audience, a message to a thread).
 
@@ -3501,4 +3506,16 @@ each candidate against the message as it reads now.
 6. Done: search as index rules of chat's engine for messages, circle records and rooms, with
    the device's policy applied by dropping and touching entries (`set_search`); `wordindex`,
    `search.sqlite` (its policy carried over) and `chat/search.py`'s own indexing are gone.
-7. Subscriptions as a rule; the projection hooks go.
+7. Done: reads declared (`coulomb/reading.py`, C.X.4); the `people_to_read`/`quiet` hooks and
+   microblog's own subscription code are gone. A follow or unfollow reconciles every reader's
+   needs at once (unfollowing a group's member keeps them read privately, for the group).
+
+### C.X.7 Open
+
+- **Reads as engine rules.** Declarations are recomputed at each sync, not memoized: their inputs
+  (dm's groups and pairs, the circles' keys, a room's log) are device state outside the engine's
+  sources. They become rules once that state is items or config the engine reads.
+- **A room's order.** The sequencer's log and the read marks are device meta applied at query
+  time; as items, the room's order and unread counts could be built entries too.
+- **Joined rooms in rules.** Room maps are built for every room-linked record held; a room left
+  keeps its entries until its records go, filtered at query time.

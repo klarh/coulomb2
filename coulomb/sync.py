@@ -482,7 +482,8 @@ def follow(store: Store, iid: bytes, locations: list[str], selections: list[Sele
         if private:
             body["private"] = True
         store.db.execute("INSERT OR REPLACE INTO subs VALUES(?,?)", (iid, encode(body)))
-        if old is not None and decode(old[0])["selections"] != [s.to_cbor() for s in selections]:
+        if old is not None and sorted(map(encode, decode(old[0])["selections"])) != \
+                sorted(encode(s.to_cbor()) for s in selections):  # (as a set: an order alone isn't a change)
             # selection changed: forget per-selection state so the next sync
             # recomputes it, and re-evaluate everything held under the old one
             held = {e for (e,) in store.q("SELECT DISTINCT entity FROM sub_keys WHERE source=?", iid)}
