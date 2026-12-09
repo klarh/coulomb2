@@ -3614,5 +3614,6 @@ runs with no microblog, which isn't even imported. Shared
 pieces are the core's (`coulomb.media`: accepted images; `coulomb.dm.REACTION_MAX`). A client
 adds its own parts (the web server: what a browser device reads, `Reads`).
 
-Open: search across parts (chat's index also holds the microblog's circle posts); per-part pieces of the
+Each part searches its own (chat: its messages, circle chats and rooms; the microblog: posts, through
+an aggregator), so posts don't come up in a search of messages. Open: per-part pieces of the
 native app and `Profile`, as the web front end has.

@@ -1,5 +1,5 @@
-"""Search on the device beyond messages (chat.search): circle posts only
-members can open, and the rooms it's in, indexed by rules of chat's engine
+"""Search on the device beyond messages (chat.search): circle chats only
+members can open (chat's own: not the microblog's circle posts), and the rooms it's in, indexed by rules of chat's engine
 as they arrive; and what each device chooses to index (which, how far back, how
 much room), with the oldest leaving first."""
 
@@ -14,23 +14,26 @@ def found(chat, q):
     return [(x["source"], x["text"]) for x in chat.search.find(q)[0]]
 
 
-def test_circle_posts(four):  # noqa: F811
+def test_circle_chats(four):  # noqa: F811
     world, apps = four
     a, b, _, d = apps.values()
-    chats = {n: attach(x) for n, x in (("bob", b), ("dave", d))}
-    cid = a.repo.circles.create("Family")
+    chats = {n: attach(x) for n, x in (("alice", a), ("bob", b), ("dave", d))}
+    cid = a.repo.circles.create("Family", kind="chat")
     a.repo.circles.add(cid, [b.me])
-    pid = a.post("family dinner sunday", circle=cid)
+    world.rounds(apps)
+    gid = "circle-" + cid.hex()
+    ref = chats["alice"].send_group(gid, "family dinner sunday")
+    a.post("dinner, as a circle post", circle=cid)  # (the microblog's: not chat's to find)
     a.post("public dinner plans")
     world.rounds(apps)
 
     bc = chats["bob"]
-    assert found(bc, "dinner sun") == [("circle", "family dinner sunday")]
+    assert found(bc, "dinner") == [("circle", "family dinner sunday")]
     got = bc.search.find("family")[0][0]
     assert got["circle"] == cid and got["circle_name"] == "Family" and got["from"] == a.me
     assert found(chats["dave"], "dinner") == []  # (not a member: nothing to open, nothing indexed)
 
-    a.delete(pid)
+    chats["alice"].delete_message(gid, ref)
     world.rounds(apps)
     assert found(bc, "dinner") == []
     assert bc.history.engine.rows("circle.words") == 0  # (it left the index too)
@@ -103,13 +106,13 @@ def test_one_order_across_sources(lobby):  # noqa: F811
     bob.follow(alice.me, world.url("alice"))
     alice.sync()
     bob.sync()
-    cid = alice.repo.circles.create("Family")
+    cid = alice.repo.circles.create("Family", kind="chat")
     alice.repo.circles.add(cid, [bob.me])
     for i in range(3):
         world.clock.t += 1000
         ac.rooms.say(rid, f"picnic room {i}")
         world.clock.t += 1000
-        alice.post(f"picnic circle {i}", circle=cid)
+        ac.send_group("circle-" + cid.hex(), f"picnic circle {i}")
     publish(world, people, "alice")
     bob.sync()
     bob.repo.circles.refresh()

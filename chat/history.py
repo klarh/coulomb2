@@ -20,7 +20,7 @@ and of circle chats (C.C.6), over the circle records the core opened (app "circl
     circle.react  (circle, target, at, id)   reactions
     circle.msg    (circle, at, id) -> shown  each message, with its reactions and what it replies to
     circle.unread (circle, at, id)           others' messages
-    circle.words  (word prefix, at, id)      search: circle records' text
+    circle.words  (word prefix, at, id)      search: circle chats' messages (chat's own: not other parts' circle records)
 
 and the search of rooms (their rules: `chat.rooms`):
 
@@ -229,11 +229,11 @@ def _policy(p: dict | None) -> dict:
 
 
 def search_rules(eng: Engine):
-    @eng.index("circle.words", Items(CIRCLE), background=True)
+    @eng.index("circle.words", Items(CIRCLE), revision=1, background=True)  # (1: chat's messages only)
     def circle_words(ctx, iid):
         p = _policy(ctx.config(SEARCH, None, lazy=True))
         x = ctx.item(iid)
-        text = x["inner"].get("text") if x is not None else None
+        text = x["inner"].get("text") if x is not None and x["inner"].get("type") == MESSAGE else None
         if not p["circles"] or not isinstance(text, str) or x["at"] < p["floor"]:
             return []
         return [((k, x["at"], iid), None) for k in sorted(word_keys(text))]

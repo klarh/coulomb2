@@ -27,7 +27,7 @@ KEEP_SPACE = tuple((m, "No limit" if m is None else f"Up to {m:,} MB") for m in 
 
 # --- what a device indexes for search (chat.search) ---
 
-SEARCH_KINDS = (("messages", "Messages"), ("circles", "Circle posts"), ("rooms", "Rooms"))
+SEARCH_KINDS = (("messages", "Messages"), ("circles", "Circle chats"), ("rooms", "Rooms"))
 SEARCH_DAYS = tuple((d, "Everything" if d is None else f"Last {d} days") for d in DAYS)
 SEARCH_SPACE = tuple((m, "No limit" if m is None else f"Up to {m} MB") for m in MAX_MB)
 SEARCH_ANSWER = "Search for my other devices"

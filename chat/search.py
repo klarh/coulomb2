@@ -207,10 +207,8 @@ class Search:
                 conv = x["conv"]
                 r |= {"kind": "person" if isinstance(conv, bytes) else "group",
                       "id": identity_text(conv) if isinstance(conv, bytes) else conv, "name": names.get(conv, "")}
-            elif x["source"] == "circle" and x["circle_kind"] == "chat":
-                r |= {"kind": "group", "id": "circle-" + x["circle"].hex(), "name": x["circle_name"]}
             elif x["source"] == "circle":
-                r |= {"kind": "circle", "id": x["circle"].hex(), "name": x["circle_name"], "open": None}
+                r |= {"kind": "group", "id": "circle-" + x["circle"].hex(), "name": x["circle_name"]}
             else:
                 r |= {"kind": "room", "id": object_text(x["room"]), "name": x["room_name"]}
             out.append(r)
