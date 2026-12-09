@@ -3493,7 +3493,11 @@ each candidate against the message as it reads now.
    circle again when its keys change); circle chats (`chat/history.py`) and the microblog's
    circle feed (`microblog/circles.py`, a sealed engine of its own) as rules, so a circle's
    page, unread count or thread costs what it shows.
-5. Rooms as rules.
+5. Done: rooms as rules in chat's sealed engine (`chat/rooms.py`), over every record linked to
+   a room: moderation records, reactions and messages are maps; who moderates, who's banned and
+   what's hidden are views over them. A new message or reaction rebuilds its own entries and the
+   one message it's aimed at; a ban rebuilds that person's messages. The sequencer's order and
+   the device's read marks are applied as a page is read.
 6. Search as index rules, with the device's storage policy; `wordindex` and `chat/search.py`'s
    indexing go.
 7. Subscriptions as a rule; the projection hooks go.

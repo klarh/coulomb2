@@ -258,3 +258,47 @@ def test_whats_new_and_one_list(lobby):
     bc.rooms.mark_read(rid)
     assert bc.chats() == [] and [c["name"] for c in bc.chats("room")] == ["Lobby"]
     assert hello in {m["id"] for m in bc.rooms.messages(rid)}
+
+
+def _rebuilt(eng):
+    """Every rule the engine recomputes from now on, sorted (`recomputed` is per refresh)."""
+    seen, refresh = [], eng.refresh
+
+    def counting():
+        seen.extend(eng.recomputed)
+        refresh()
+
+    eng.refresh = counting
+    return lambda: sorted(r for r, _ in seen + eng.recomputed if r.startswith("room."))
+
+
+def test_a_room_is_built_incrementally(lobby):
+    """What a room shows is built by rules (C.X.5): a new message, or a
+    reaction to one, rebuilds its own entries and nothing else of the room."""
+    world, people, _ = lobby
+    (alice, ac), (bob, bc) = people["alice"], people["bob"]
+    rid = ac.rooms.create("Lobby")
+    publish(world, people, "alice")
+    bc.rooms.join(ac.rooms.code(rid))
+    bob.sync()
+    for i in range(5):
+        bc.rooms.say(rid, f"m{i}")
+    publish(world, people, "bob")
+    alice.sync()
+    assert texts(ac, rid) == [f"m{i}" for i in range(5)]
+
+    rebuilt = _rebuilt(ac.rooms.engine)
+    bc.rooms.say(rid, "one more")
+    publish(world, people, "bob")
+    alice.sync()
+    assert texts(ac, rid)[-1] == "one more"
+    assert rebuilt() == ["room.hidden@1", "room.mod", "room.msg", "room.react"]  # (its own)
+    target = ac.rooms.messages(rid)[0]["id"]
+    rebuilt = _rebuilt(ac.rooms.engine)
+    ac.rooms.react(rid, target, "👍")
+    assert ac.rooms.messages(rid)[0]["reactions"] == {"👍": [alice.me]}
+    # the reaction's own entries, the one message it's aimed at, and whether its author is banned (new here)
+    assert rebuilt() == ["room.banned@1", "room.mod", "room.msg", "room.msg", "room.react"]
+    assert ac.rooms.summary(rid)["new"] == 6
+    ac.rooms.mark_read(rid)
+    assert ac.rooms.summary(rid)["new"] == 0

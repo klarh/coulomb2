@@ -62,6 +62,7 @@ from coulomb.words import PREFIX, checked, matches, query_terms, word_keys
 
 from .app import MESSAGE
 from .circles import REACT as CIRCLE_REACT
+from .rooms import rules as room_rules
 
 NS = "chat"
 NOT_LISTED = (RESET, RESEND, MLS_REJOIN, GROUP, MLS_WELCOME, CIRCLE_INVITE, *CONTROL)
@@ -286,6 +287,7 @@ class History:
             eng = Engine(self.repo.store, ns=NS, book=items.book(), items=items)
             rules(eng, self.repo.iid)
             circle_rules(eng, self.repo.iid)
+            room_rules(eng, self.repo.iid)
             self._eng, self._items = eng, items
             self._move_reads()
         return self._eng
