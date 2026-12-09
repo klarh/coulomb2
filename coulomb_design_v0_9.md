@@ -3625,3 +3625,19 @@ overwrite each other's pages, and none writes the protocol's (`coulomb/`).
 Each part searches its own (chat: its messages, circle chats and rooms; the microblog: posts, through
 an aggregator), so posts don't come up in a search of messages. Open: per-part pieces of the
 native app and `Profile`, as the web front end has.
+
+### C.X.10 Records that expire
+
+A record may say when it expires (`"expires"`: ms, after its creation). Past that time:
+
+- **Every device** treats it as gone: `Store.entity` reports it `expired` (not live, no record),
+  whatever the author has done. At the next sync (`Store.expire`) the rules that read it are told,
+  and others' copies of the record and its images are dropped from the device (not from any site).
+- **The author's devices** delete it at the next build (`Repo.expire`): an ordinary deletion, so
+  its record and images are erased from the hosts once a checkpoint covers it, and caches purged.
+  If none of the author's devices runs, the hosts keep it until one does (a web account's server
+  device does it on time); readers hide it all the same.
+
+This holds for honest software. A copy made before then -- a screenshot, a modified client, an
+archive that ignores `expires` -- can't be recalled. Content meant to be harder to keep is sealed
+and its key released only until it expires (C.X.12).

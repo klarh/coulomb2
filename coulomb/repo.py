@@ -1478,6 +1478,9 @@ class Repo:
         bad = mentions.check(record)
         if bad:
             raise RepoError(bad)
+        if "expires" in record and (not isinstance(record["expires"], int) or isinstance(record["expires"], bool)
+                                    or record["expires"] <= self.clock()):
+            raise RepoError("expires: a time (ms) after now")
         record = {**record}
         record.setdefault("nonce", os.urandom(16))
         data = encode(record)
@@ -2453,7 +2456,19 @@ class Repo:
 
     def sync(self, fetcher: Fetcher, skip=()) -> dict:
         """Read every source subscribed to (but `skip`)."""
-        return {iid: sync_source(self.store, iid, fetcher) for iid in subscriptions(self.store) if iid not in skip}
+        out = {iid: sync_source(self.store, iid, fetcher) for iid in subscriptions(self.store) if iid not in skip}
+        self.expire()
+        return out
+
+    def expire(self) -> int:
+        """Records past their `expires` (C.X.10): others' gone from here; ours
+        deleted (erased from hosts once a checkpoint covers it). Returns how many of ours."""
+        own = self.store.expire(self.clock())  # (a deletion takes them off the list)
+        if own:
+            with self.batch():
+                for eid in own:
+                    self.delete(eid)
+        return len(own)
 
     # --- build ---------------------------------------------------------------------------------
 
@@ -2467,6 +2482,7 @@ class Repo:
         `new_nodes` / `records_dirty`, and retention moves pins."""
         st = self.store
         auth = self.authority
+        self.expire()  # (our records past their time: deleted, then erased as any deletion)
         self._seal()  # a checkpoint may cover it
         self.fold()
         changed = set(st.get_meta("unbuilt", []))

@@ -56,6 +56,8 @@ CREATE INDEX IF NOT EXISTS entities_owner ON entities(owner);
 CREATE INDEX IF NOT EXISTS entities_values ON entities(owner, v) WHERE src IS NULL AND v IS NOT NULL;
 CREATE INDEX IF NOT EXISTS entities_vbounds ON entities(owner, v) WHERE src IS NULL AND vb = 1;
 CREATE TABLE IF NOT EXISTS refs(obj BLOB, entity BLOB, PRIMARY KEY(obj, entity));
+CREATE TABLE IF NOT EXISTS expiries(entity BLOB PRIMARY KEY, at INT, done INT DEFAULT 0);
+CREATE INDEX IF NOT EXISTS expiries_due ON expiries(at) WHERE done = 0;
 CREATE INDEX IF NOT EXISTS refs_entity ON refs(entity);
 CREATE TABLE IF NOT EXISTS emissions(map TEXT, key BLOB, value BLOB, entity BLOB, owner BLOB, own INT, mark INT,
     PRIMARY KEY(map, key));
@@ -103,6 +105,12 @@ def _state_path(name: str) -> str:
 class PurityError(RuntimeError):
     """A derivation rule read the store directly instead of through its ctx."""
 
+
+
+def expires(record) -> int | None:
+    """When a record expires (ms; its "expires", C.X.10), if it does."""
+    v = record.get("expires") if isinstance(record, dict) else None
+    return v if isinstance(v, int) and not isinstance(v, bool) else None
 
 class Store:
     def __init__(self, path: str = ":memory:", rules: Iterable[IndexRule] = (), files: Files | None = None,
@@ -836,7 +844,37 @@ class Store:
             return None
         entry = decode(r[1])
         rec = self.record(entry["v"]) if entry["s"] == "live" else None
+        if entry["s"] == "live":
+            at = self.q1("SELECT at FROM expiries WHERE entity=?", eid)
+            if at is not None and at[0] <= self._now():
+                entry, rec = {**entry, "s": "expired"}, None  # (gone, as far as anything here shows)
         return Entity(eid, r[0], entry, rec, r[2])
+
+    def expire(self, now: int) -> list[bytes]:
+        """Entities past their record's `expires` (C.X.10): rules that read them
+        are told (they're no longer live), and others' records and images are
+        dropped from this device (not journaled: no site's). Returns our own
+        expired entities, still live (for the author's device to delete)."""
+        due = self.q("SELECT entity FROM expiries WHERE at <= ? AND done = 0", now)
+        own = []
+        with self.tx():
+            for (eid,) in due:
+                if owner_of(eid) == self.owner:
+                    own.append(eid)
+                    continue
+                self.db.execute("UPDATE expiries SET done=1 WHERE entity=?", (eid,))
+                r = self.q1("SELECT v FROM entities WHERE id=?", eid)
+                rec = self.record(r[0]) if r and r[0] else None
+                gone = [r[0]] if r and r[0] else []
+                gone += [m["id"] for m in (rec or {}).get("embeds") or []
+                         if isinstance(m, dict) and isinstance(m.get("id"), bytes)]
+                for oid in gone:
+                    if owner_of(oid) == self.owner:
+                        continue
+                    self.db.execute("DELETE FROM objects WHERE id=?", (oid,))
+                    self.drop_file(self.obj_path(oid))
+                self.log("entity", None, eid)
+        return own
 
     def set_entity(self, eid: bytes, entry: dict | None, src: bytes | None, silent: bool = False,
                    log: bool = True) -> bool:
@@ -868,6 +906,9 @@ class Store:
                 for emb in (rec or {}).get("embeds") or []:
                     if isinstance(emb, dict) and isinstance(emb.get("id"), bytes):
                         self.db.execute("INSERT OR IGNORE INTO refs VALUES(?,?)", (emb["id"], eid))
+            self.db.execute("DELETE FROM expiries WHERE entity=?", (eid,))
+            if v is not None and expires(rec) is not None:
+                self.db.execute("INSERT INTO expiries(entity, at) VALUES(?,?)", (eid, expires(rec)))
             if owner == self.owner and src is None and log:
                 for o in old_refs:
                     self.db.execute("INSERT OR IGNORE INTO erase_queue VALUES(?)", (o,))
