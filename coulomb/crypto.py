@@ -35,6 +35,7 @@ DOMAINS = frozenset(
         "box-proposal",
         "onetime-prekey",
         "service-request",
+        "ephemeral",
         "service-response",
         "mls-commit",
         "mls-group-info",

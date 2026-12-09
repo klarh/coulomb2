@@ -1702,6 +1702,10 @@ class Repo:
             self.resolve([entity])
         return self.store.entity(entity)
 
+    def signer(self) -> tuple:
+        """This device, as a service request's signer (`coulomb.services.call`)."""
+        return SigningKey(self.keys["publisher"]), self.iid, self.keys["wid"], self.clock()
+
     def delete(self, entity: bytes, at: int | None = None):
         self._emit(op_delete(entity, self.clock() if at is None else at))
 

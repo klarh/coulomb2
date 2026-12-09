@@ -110,6 +110,15 @@ class App:
     def readers(self) -> list:
         return [p for p in self.parts if hasattr(p, "wants")]
 
+    @property
+    def net(self):
+        """How parts call live services (messaging's: in-process in tests, HTTP otherwise)."""
+        if self.repo.dm.net is None:
+            from .services import HttpNet
+
+            self.repo.dm.net = HttpNet()
+        return self.repo.dm.net
+
     # --- reading ----------------------------------------------------------------------------
 
     def subscribe(self) -> set[bytes]:

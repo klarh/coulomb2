@@ -146,7 +146,12 @@ def make_roles(key: SigningKey, kv: KV, fetcher, roles=ROLES, tenants=(), open: 
             cls = {"heads": aggregate.Heads, "query": aggregate.Query, "cache": aggregate.Cache}[r]
             out["/" + r] = cls(key, agg, kv, clock, net)
         else:
-            raise ValueError(f"unknown role {r!r} (roles: {', '.join(ROLES + AGG_ROLES)})")
+            from .services import RoleContext, role
+
+            make = role(r)
+            if make is None:
+                raise ValueError(f"unknown role {r!r} (roles: {', '.join(ROLES + AGG_ROLES)}, or a part's)")
+            out["/" + r] = make(RoleContext(key, kv, clock, net, fetcher, public_url))
     # this server's decisions, enforced by each role that carries content (coulomb.moderation)
     for svc in out.values():
         if isinstance(svc, Host):

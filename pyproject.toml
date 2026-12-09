@@ -16,12 +16,15 @@ coulomb = "coulomb.launch:main"
 mb = "microblog.cli:main"
 coulomb-serve = "coulomb.serve:main"
 
+[project.entry-points."coulomb.roles"]  # (parts' live services: `coulomb-serve --roles all,nearby.presence`)
+"nearby.presence" = "nearby.service:role"
+
 [build-system]
 requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
-packages = ["coulomb", "microblog", "chat", "coulomb_app"]
+packages = ["coulomb", "microblog", "chat", "nearby", "coulomb_app"]
 
 [tool.hatch.build.targets.wheel.hooks.mypyc]
 # Off by default: the plain wheel stays pure Python (phones, browsers). On
@@ -34,7 +37,7 @@ require-runtime-dependencies = false
 
 [tool.hatch.build.targets.sdist]
 # Only these: whatever else lies in the folder (keys, environments) never ships.
-only-include = ["coulomb", "microblog", "chat", "coulomb_app", "tests", "examples", "scripts", "README.md"]
+only-include = ["coulomb", "microblog", "chat", "nearby", "coulomb_app", "tests", "examples", "scripts", "README.md"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
@@ -58,7 +61,7 @@ formal_name = "Coulomb"
 description = "Post from your phone to your own static site"
 long_description = """A microblog whose every device is a writer and a publisher: posting
 renders the affected pages and pushes them to your static host (GitHub Pages)."""
-sources = ["coulomb", "microblog", "chat", "coulomb_app"]
+sources = ["coulomb", "microblog", "chat", "nearby", "coulomb_app"]
 test_sources = ["tests"]
 requires = []
 test_requires = ["pytest"]

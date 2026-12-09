@@ -33,6 +33,7 @@ import hashlib
 import os
 import time
 from collections.abc import Callable
+from dataclasses import dataclass
 from typing import ClassVar
 
 from . import chacha
@@ -235,6 +236,78 @@ class Service:
             raise ServiceError("request time is off (check the device clock)")
         if not isinstance(nonce, bytes) or not self.kv.add("nonces", nonce.hex(), b"", 2 * CLOCK_SKEW_MS):
             raise ServiceError("replayed request")
+
+
+class Visitors:
+    """For a service anyone may use: a device-signed request from any
+    identity, checked against its authority, fetched from the locations the
+    request names (`args["locations"]`) and kept a while (C.X.11)."""
+
+    VISITOR_TTL_MS = 600_000
+
+    def visitor(self, req: dict) -> tuple[bytes, bytes, VerifiedAuthority]:
+        """(identity, wid, its authority) of the active device that signed `req`."""
+        from .sync import SyncError, fetch_identity
+
+        iid, locs = req.get("iid"), req["args"].get("locations")
+        if not (isinstance(iid, bytes) and isinstance(locs, list) and 0 < len(locs) <= 4
+                and all(isinstance(u, str) and len(u) < 400 for u in locs)):
+            raise ServiceError("say who you are: your identity and its locations")
+        cache = self.__dict__.setdefault("_visitors", {})
+        got = cache.get(iid)
+        if got is None or self.clock() - got[1] > self.VISITOR_TTL_MS or req.get("wid") not in got[0].writers:
+            try:
+                auth, _ = fetch_identity(Store(":memory:", owner=iid), iid, locs, self.fetcher, keep_file=False)
+            except SyncError as e:
+                raise ServiceError(f"can't verify the identity: {e}") from None
+            if len(cache) > 10_000:
+                cache.clear()
+            cache[iid] = got = (auth, self.clock())
+        grant = got[0].writers.get(req.get("wid")) or {}
+        key = grant.get("device") if grant.get("end") is None else None
+        if key is None or not verify_struct(key, "service-request", req):
+            raise ServiceError("not signed by an active device of this identity")
+        self._fresh(req)
+        return iid, req["wid"], got[0]
+
+
+@dataclass
+class RoleContext:
+    """What a role is made with (`make_roles`): the server's key, the store
+    its roles share, its clock, how to call other services, how to fetch
+    sites, and its public address."""
+
+    key: SigningKey
+    kv: KV
+    clock: Callable[[], int]
+    net: object
+    fetcher: object
+    public_url: str
+
+
+_ROLES: dict[str, Callable[[RoleContext], Service]] = {}
+
+
+def register_role(name: str, factory: Callable[[RoleContext], Service]):
+    """A part's own live service, served at /<name> by a server that names it
+    (`coulomb-serve --roles all,<name>`). Its name is a part's service kind
+    ("nearby.presence"), as identities list it (C.X.11)."""
+    from .identity import PART_SERVICE
+
+    if not PART_SERVICE.fullmatch(name):
+        raise ValueError(f"a part's role is named part.service: {name!r}")
+    _ROLES[name] = factory
+
+
+def role(name: str) -> Callable[[RoleContext], Service] | None:
+    """A registered role, or one a part's package declares (entry points, group "coulomb.roles")."""
+    if name not in _ROLES:
+        from importlib.metadata import entry_points
+
+        for ep in entry_points(group="coulomb.roles"):
+            if ep.name == name:
+                register_role(name, ep.load())
+    return _ROLES.get(name)
 
 
 class IdentityService(Service):

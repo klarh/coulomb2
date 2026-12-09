@@ -13,6 +13,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import os
+import re
 from dataclasses import dataclass, field
 from itertools import combinations
 
@@ -31,6 +32,11 @@ ENVELOPE_MAX = 256 * 1024
 WRITER_ID_LEN = 16
 POLICY_DEPTH, POLICY_LEAVES, POLICY_LOCATIONS = 4, 16, 8
 SERVICES_MAX, SERVICE_KINDS = 8, frozenset({"inbox", "prekeys", "sequencer"})  # C.B.9 (witnesses are the reader's)
+PART_SERVICE = re.compile(r"[a-z][a-z0-9]*(\.[a-z][a-z0-9-]*)+")  # a part's own kind ("nearby.presence", C.X.11)
+
+
+def service_kind_ok(kind) -> bool:
+    return isinstance(kind, str) and (kind in SERVICE_KINDS or (len(kind) <= 40 and PART_SERVICE.fullmatch(kind)))
 AGGREGATE = ("index", "serve")  # C.A.1: what aggregation services may do (absent: nothing)
 RECOVERY_MAX = 64  # recovery events per identity (each needs the owner's own factors)
 
@@ -562,7 +568,7 @@ def verify_identity(env, expected_id: bytes, last_seen=None, served=None) -> Ver
     services = auth.get("services") or []
     _require(isinstance(services, list) and len(services) <= SERVICES_MAX, "bad services")
     for s in services:
-        _require(isinstance(s, dict) and set(s) == {"kind", "url", "key"} and s["kind"] in SERVICE_KINDS
+        _require(isinstance(s, dict) and set(s) == {"kind", "url", "key"} and service_kind_ok(s["kind"])
                  and valid_location(s["url"]), "bad service")
         check_pubkey(s["key"])
     aggregate = auth.get("aggregate")

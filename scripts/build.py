@@ -24,7 +24,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 DIST, WORK = ROOT / "dist", ROOT / "build"
-PACKAGES = ("coulomb", "microblog", "chat", "coulomb_app")
+PACKAGES = ("coulomb", "microblog", "chat", "nearby", "coulomb_app")
 
 
 def run(*cmd, **env):
@@ -64,7 +64,7 @@ def nuitka():
     run("uv", "run", "--no-project", "--python", "3.13", "--with", "nuitka[onefile]", "--with", "pynacl",
         "--with", "cryptography", *(["--with", "patchelf"] if sys.platform == "linux" else []),
         "python", "-m", "nuitka", "--onefile", "--assume-yes-for-downloads",
-        *(f"--include-package={p}" for p in ("coulomb", "microblog", "chat")),
+        *(f"--include-package={p}" for p in ("coulomb", "microblog", "chat", "nearby")),
         "--include-module=coulomb_app.hosted", "--include-package-data=coulomb_app",
         "--nofollow-import-to=toga",  # (the GUI app is Briefcase's)
         f"--output-dir={WORK / 'nuitka'}", f"--output-filename={name}", str(entry), PYTHONPATH=str(ROOT))

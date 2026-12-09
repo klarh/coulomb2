@@ -3641,3 +3641,23 @@ A record may say when it expires (`"expires"`: ms, after its creation). Past tha
 This holds for honest software. A copy made before then -- a screenshot, a modified client, an
 archive that ignores `expires` -- can't be recalled. Content meant to be harder to keep is sealed
 and its key released only until it expires (C.X.12).
+
+### C.X.11 Parts' live services; short-lived statements
+
+A part may bring its own live service. Its kind is the part's (`part.service`, e.g.
+`nearby.presence`): identities may list it among their services, and a server serves it when named
+(`coulomb-serve --roles all,nearby.presence`), found through `coulomb.services.register_role` or a
+package's entry point (group `coulomb.roles`). A role is made from a `RoleContext` (the server's
+key, its store, clock, network, fetcher and address). A service anyone may use (not only the
+identities enrolled) checks each request with `Visitors.visitor`: the identity's authority, fetched
+from the locations the request names, the device active, the signature good, the request fresh.
+
+What a device says for a while and never writes to its site is a **statement**
+(`coulomb.ephemeral`): signed by one of the identity's devices, with its kind, a body and when it
+stops being true (at most a day). A service keeps it until then and hands it on; whoever gets it
+checks it against the identity, so a service can withhold statements but not make or change one.
+
+**Nearby** (`nearby/`) is a part built this way: a device says where it is (a map cell, ~5 km, and
+a point to ~1 km) to a presence service for a few hours; the service answers, to those who've said
+where they are, the statements in their cell and the eight around it; the asker checks each and
+sees distances in whole kilometres. Nothing of it is on anyone's site.
