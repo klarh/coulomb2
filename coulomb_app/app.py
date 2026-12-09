@@ -2478,10 +2478,12 @@ class CoulombApp(toga.App):
         self.cert_in = toga.TextInput(placeholder="admin certificate")
         self.recovery_in = toga.PasswordInput(placeholder="64 hexadecimal characters")
         self.device_box = col()
+        self.storage_box = col()
         self.services_box = col()
         self.backup_box = col()
         self.backup_in = toga.PasswordInput(placeholder="64 hexadecimal characters")
         asyncio.ensure_future(self._devices_loaded())
+        asyncio.ensure_future(self._storage_loaded())
         asyncio.ensure_future(self._services_loaded())
         asyncio.ensure_future(self._backup_loaded())
         self.pair_box = col()
@@ -2499,6 +2501,7 @@ class CoulombApp(toga.App):
                        margin_bottom=10),
                  self.cert_in, button("Install", self.on_install, margin_top=M)),
             card(h2("Your devices"), self.device_box),
+            card(h2("Kept on this device"), self.storage_box),
             card(h2("Live services"), self.services_box),
             card(h2("Box backup key"),
                  muted("Your follows, mutes, drafts and backed-up messages are sealed so only your devices can "
@@ -2635,6 +2638,40 @@ class CoulombApp(toga.App):
             self.device_box.add(line)
         if not who["admin"]:
             self.device_box.add(hint("Only an admin device can revoke devices."))
+
+    async def _storage_loaded(self):
+        """What this device keeps, by kind (`coulomb.keep`): its own choice."""
+        got = await self.run("Loading", "storage", self.pid)
+        if got is FAILED:
+            return
+        self.storage_box.clear()
+        for kind, label in choices.KEEP_KINDS:
+            lim, used = got["policy"][kind], got["bytes"][kind]
+            days = {lab: v for v, lab in choices.KEEP_DAYS}
+            pick_days = theme.selection(list(days))
+            pick_days.value = next((lab for v, lab in choices.KEEP_DAYS if v == lim["days"]), choices.KEEP_DAYS[0][1])
+            line = row(muted(label + (f" · {choices.size(used)}" if used is not None else ""), flex=1),
+                       pick_days, align_items="center", margin_bottom=M)
+            space = None
+            if kind != "public_text":  # (read as a window of days)
+                space = {lab: v for v, lab in choices.KEEP_SPACE}
+                pick_space = theme.selection(list(space))
+                pick_space.value = next((lab for v, lab in choices.KEEP_SPACE if v == lim["mb"]),
+                                        choices.KEEP_SPACE[0][1])
+                line.add(pick_space)
+            else:
+                pick_space = None
+
+            async def save(w, kind=kind, pick_days=pick_days, pick_space=pick_space, days=days, space=space):
+                mb = space[str(pick_space.value)] if pick_space is not None else None
+                if await self.run("Saving", "set_storage", self.pid, kind, days[str(pick_days.value)], mb) \
+                        is not FAILED:
+                    await self._storage_loaded()
+
+            pick_days.on_change = lambda w, save=save: asyncio.ensure_future(save(w))
+            if pick_space is not None:
+                pick_space.on_change = lambda w, save=save: asyncio.ensure_future(save(w))
+            self.storage_box.add(line)
 
     def _trust(self, d):
         async def change(widget):

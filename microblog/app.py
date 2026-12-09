@@ -558,7 +558,11 @@ class App:
         return [r["entity"] for _, r in reversed(self._box(BOOKMARK)) if isinstance(r.get("entity"), bytes)]
 
     def selections(self, iid: bytes) -> list[Selection]:
+        from coulomb.keep import public_days
+
         days = self.store.state("microblog.window:" + iid.hex())
+        if days is None:
+            days = public_days(self.store)  # (what this device keeps of followed sites, `coulomb.keep`)
         if days is None:
             return [ALL]
         if iid in self.labelers():

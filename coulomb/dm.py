@@ -2237,6 +2237,7 @@ class Messenger:
             # (what was missed up to now has been looked for; kept to the hour, so an idle
             # sync leaves the state, and what's saved of it, unchanged)
             self.st["synced_at"] = now
+        step("what this device keeps", self.keep)
         step("history from our other devices", self.fill_gaps)
         step("waiting messages", self.retry_outbox)
         step("groups", self.maintain_groups)
@@ -2305,6 +2306,12 @@ class Messenger:
 
     # --- history between our own devices -----------------------------------------------------
 
+    def keep(self) -> tuple[int, int]:
+        """The private tier's items and images as this device's policy says (`coulomb.keep`). (items, images) dropped"""
+        from .keep import keep_private
+
+        return keep_private(self.repo.store, self.items, self.repo.clock())
+
     def want_history(self, lo: int, hi: int):
         """This device lacks history from [lo, hi) (it was away longer than
         messages wait for it; it's new, and its transfer held only the newest):
@@ -2365,7 +2372,7 @@ class Messenger:
             repo._save_keys()
             self.ensure_devkeys(force=True)
         if ask is not None and others and {w.hex() for w in others} <= set(ask["done"]):
-            self.st["gaps"] = [g for g in self.st.get("gaps", []) if g != [ask["lo"], ask["hi"]]]
+            self.st["gaps"] = [g for g in self.st.get("gaps", []) if g[1] != ask["hi"]]
             ask["finished"] = True  # (every other device sent all it had of it)
         return got
 
@@ -2427,14 +2434,24 @@ class Messenger:
         repo, ask = self.repo, self.st.get("ask")
         if not others:
             self.st.pop("gaps", None)  # (nothing holds what this device lacks)
-        gaps = self.st.get("gaps") or []
+        floor = self.items.floor()  # (nothing older than this device keeps is asked for)
+        gaps = [[max(lo, floor), hi] for lo, hi in self.st.get("gaps") or []]
+        gaps = [g for g in gaps if g[0] < g[1]]
+        self.st["gaps"] = gaps
         want = None
         if gaps:
             lo, hi = gaps[0]
-            same = ask is not None and not ask.get("finished") and [ask["lo"], ask["hi"]] == [lo, hi]
+            same = ask is not None and not ask.get("finished") and ask["hi"] == hi  # (lo may have moved up)
+            done = set(ask["done"]) if same else set()
+            nxt = {w: n for w, n in ask["next"].items() if n > lo} if same else {}
+            done |= {w for w, n in ask["next"].items() if n <= lo} if same else set()  # (nothing it'd send is kept)
+            if same and {w.hex() for w in others} <= done:
+                self.st["gaps"] = gaps[1:]
+                ask["finished"] = True
+                return self._keep_ask(wid, others)
             want = {"type": GAP_ASK, "wid": wid, "dbox": hpke.xwing_public(repo.keys["dbox"]), "lo": lo, "hi": hi,
-                    "next": dict(ask["next"]) if same else {}, "done": list(ask["done"]) if same else []}
-            if same and all(ask.get(k) == want[k] for k in ("dbox", "next", "done")):
+                    "next": nxt, "done": sorted(done)}
+            if same and all(ask.get(k) == want[k] for k in ("lo", "dbox", "next", "done")):
                 return  # (unchanged: the devices that answered it don't again)
         if ask is not None and ask.get("eid") is not None:
             repo.box.delete(ask["eid"])

@@ -127,4 +127,7 @@ def sync(store: Store, readers: list, read: Callable[[set], dict], only: Iterabl
         reps.update(read(set(subscriptions(store)) - again))
         for r in readers:
             _locked(r.upkeep, None)
+    from .keep import keep_public
+
+    keep_public(store, store._now())  # (others' images past what this device keeps: dropped)
     return reps

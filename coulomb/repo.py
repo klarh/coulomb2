@@ -289,6 +289,7 @@ class Repo:
         self._moved = None  # (`mine_box`: the types and store change it last looked at the box for)
         self.store = store
         store.vault = vault  # (its device state sealed at rest under the everyday tier's key)
+        store.clock = clock
         self.keys = keys
         self.clock = clock
         self.iid: bytes = keys["identity"]
@@ -2336,7 +2337,7 @@ class Repo:
                                 st.put_object(emb["id"], "blob", blob)
                 elif w is not None and sq <= signed.get(w, 0):
                     # we signed coverage of it, so it was held and since erased
-                    st.db.execute("INSERT OR IGNORE INTO objects VALUES(?,?,0)", (v, "record"))
+                    st.db.execute("INSERT OR IGNORE INTO objects(id, kind, held) VALUES(?,?,0)", (v, "record"))
             wid = self.keys.get("wid")
             for (v,) in st.q("SELECT v FROM ops WHERE owner=? AND writer=? AND v IS NOT NULL", self.iid, wid):
                 st.db.execute("INSERT OR IGNORE INTO authored VALUES(?)", (layout.obj(v),))

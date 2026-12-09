@@ -78,9 +78,10 @@ CREATE TABLE IF NOT EXISTS items(
   seq INTEGER PRIMARY KEY AUTOINCREMENT,
   id BLOB NOT NULL UNIQUE, app TEXT NOT NULL, thread BLOB NOT NULL, at INTEGER NOT NULL,
   ref BLOB, tgt BLOB, sender BLOB, deleted INTEGER NOT NULL DEFAULT 0, backed INTEGER NOT NULL DEFAULT 0,
-  data BLOB NOT NULL);
+  data BLOB NOT NULL, n INTEGER NOT NULL DEFAULT 0);
 CREATE INDEX IF NOT EXISTS items_thread ON items(thread, at, id);
 CREATE INDEX IF NOT EXISTS items_app ON items(app, at);
+CREATE INDEX IF NOT EXISTS items_at ON items(at);
 CREATE INDEX IF NOT EXISTS items_ref ON items(ref);
 CREATE INDEX IF NOT EXISTS items_sender ON items(sender);
 CREATE INDEX IF NOT EXISTS items_unbacked ON items(backed) WHERE backed=0;
@@ -90,6 +91,9 @@ CREATE TABLE IF NOT EXISTS changes(rev INTEGER PRIMARY KEY AUTOINCREMENT, kind T
 CREATE TABLE IF NOT EXISTS consumers(name TEXT PRIMARY KEY, rev INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v BLOB NOT NULL);
 """
+
+
+FLOOR = "coulomb.keep.floor"  # (config: the time this device's items start from, `coulomb.keep`)
 
 
 def scrub(x: dict, at: int):
@@ -111,6 +115,8 @@ class Items:
             self.db.execute("PRAGMA journal_mode=WAL")
             self.db.execute("PRAGMA journal_size_limit=1048576")
         self.db.executescript(SCHEMA)
+        self._floor = None  # (`floor`, as kept in config)
+        sized = {r[1] for r in self.db.execute("PRAGMA table_info(items)")}
         self._depth = 0
         self._guard = 0  # >0 while a derivation rule runs (see derive.Ctx)
         self._ops: dict[str, bytes | None] = {}  # (this transaction's files: path -> content, None: gone)
@@ -138,6 +144,8 @@ class Items:
             if self.dir:  # (kept before the files were the truth: written out once)
                 self._export()
         self._seal_marks()
+        if "n" not in sized:
+            self._add_sizes()
 
     def close(self):
         self.db.close()
@@ -261,13 +269,53 @@ class Items:
 
     def _index_item(self, hid: bytes, app: str, th: bytes, seq: int | None, backed: bool, x: dict) -> int:
         to = x["inner"].get("to")
+        data = self._seal(encode(x))
         cur = self.db.execute(
-            "INSERT INTO items(seq, id, app, thread, at, ref, tgt, sender, deleted, backed, data) "
-            "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+            "INSERT INTO items(seq, id, app, thread, at, ref, tgt, sender, deleted, backed, data, n) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
             (seq, hid, app, th, int(x["at"]), self.h(x["ref"]) if x.get("ref") is not None else None,
              self.h(to) if isinstance(to, bytes) else None, self.h(x["from"]) if x.get("from") else None,
-             int(bool(x.get("deleted"))), int(bool(backed)), self._seal(encode(x))))
+             int(bool(x.get("deleted"))), int(bool(backed)), data, len(data)))
         return cur.lastrowid
+
+    def _add_sizes(self):
+        """(An index from before items' sizes were kept.) Each item's size, once."""
+        self.db.execute("ALTER TABLE items ADD COLUMN n INTEGER NOT NULL DEFAULT 0")
+        self.db.execute("UPDATE items SET n=length(data)")
+
+    # --- what this device keeps (`coulomb.keep`) -------------------------------------------------
+
+    def floor(self) -> int:
+        """The time this device's items start from: older ones aren't kept
+        here, nor taken in again (`add` refuses them). 0: everything."""
+        if self._floor is None:
+            self._floor = self.config(FLOOR) or 0
+        return self._floor
+
+    def cutoff(self, budget: int) -> int:
+        """The time from which the newest items fit in `budget` bytes: 0 if they all do."""
+        self._check()
+        r = self.db.execute("SELECT at FROM (SELECT at, SUM(n) OVER (ORDER BY at DESC, seq DESC) AS s "
+                            "FROM items) WHERE s > ? LIMIT 1", (budget,)).fetchone()
+        return 0 if r is None else r[0] + 1
+
+    def bytes(self) -> int:
+        """About how much room the items take (sealed)."""
+        self._check()
+        return self.db.execute("SELECT IFNULL(SUM(n), 0) FROM items").fetchone()[0]
+
+    def keep_from(self, at: int) -> int:
+        """Items older than `at` dropped from this device; `at` the floor from now on. Returns how many."""
+        dropped = 0
+        with self.tx():
+            self.set_config(FLOOR, at)
+            self._floor = None
+            for hid, app in self.db.execute("SELECT id, app FROM items WHERE at<?", (at,)).fetchall():
+                self.db.execute("DELETE FROM items WHERE id=?", (hid,))
+                self._put(_item_path(hid), None)
+                self._log("item", app, hid)
+                dropped += 1
+        return dropped
 
     def _reset_index(self):
         """An index that isn't these files': emptied (engines' books too), and the key taken from the files."""
@@ -350,6 +398,8 @@ class Items:
     def add(self, x: dict, app: str, thread, backed: bool = False) -> bool:
         """Keep a new item (False if its id is here already)."""
         hid = self.h(x["id"])
+        if x["at"] < self.floor():
+            return False  # (older than this device keeps)
         with self.tx():
             if self.db.execute("SELECT 1 FROM items WHERE id=?", (hid,)).fetchone() is not None:
                 return False
@@ -372,8 +422,9 @@ class Items:
             if held is None:
                 return
             app, seq, backed, th = held
-            self.db.execute("UPDATE items SET data=?, deleted=? WHERE id=?",
-                            (self._seal(encode(x)), int(bool(x.get("deleted"))), hid))
+            data = self._seal(encode(x))
+            self.db.execute("UPDATE items SET data=?, deleted=?, n=? WHERE id=?",
+                            (data, int(bool(x.get("deleted"))), len(data), hid))
             self._put(_item_path(hid), self._item_file(hid, app, th, seq, backed, x))
             self._log("item", app, hid)
 

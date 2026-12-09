@@ -3559,3 +3559,29 @@ each candidate against the message as it reads now.
   built entries too.
 - **Joined rooms in rules.** Room maps are built for every room-linked record held; a room left
   keeps its entries until its records go, filtered at query time.
+
+### C.X.8 What a device keeps
+
+Each device chooses how much it keeps (`coulomb.keep`, a sealed `Store.state`; set in the app under
+Devices). Four kinds, each limited by days, size, both or neither:
+
+| Kind | What | Limited by |
+|---|---|---|
+| private text | the private tier's items: messages, circle and room history | a floor time (`Items.floor`): days, or the newest that fit the size |
+| private media | messages' and circles' images, kept still sealed (objects of kind `sealed`) | age kept, then oldest past the size |
+| public text | followed sites' posts | days: the window a follow without its own reads (a selection) |
+| public media | followed sites' images (objects of kind `blob`) | age kept, then oldest past the size |
+
+- Our own site isn't limited here: a shallow device (C.D) holds only what it reads of it, and gap
+  fill and transfers concern the private tier, not the repository's history, so they leave
+  shallow sync as it is.
+- The private floor is the one rule for every way an item arrives: `Items.add` refuses anything
+  older, so receiving, a backup, a transfer or a gap fill can't bring it back, and a device asks its
+  other devices only for history above its floor. Raising a limit lowers the floor; what's older
+  comes in again only when something sends it.
+- Sizes come from the index (each item's sealed size, each object's size), so a size limit is one
+  query, nothing opened. Dropped images go from this device only (not journaled: no site loses
+  them) and are fetched again when shown, while their author's site has them; a message's sealed
+  image may be gone from there by then.
+- Applied at each messaging sync (private) and after each read (public media), and at once when
+  changed. Images kept before the kinds were told apart count as public.

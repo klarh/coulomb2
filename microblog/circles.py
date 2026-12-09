@@ -335,7 +335,7 @@ class CirclePosts:
             ct = fetch_object_any(self.app._fetcher(), bases, oid, "blob", media.IMAGE_MAX + BLOB_SLACK) \
                 if bases else None
             if ct is not None:
-                self.app.store.put_object(oid, "blob", ct)
+                self.app.store.put_object(oid, "sealed", ct)  # (private media, `coulomb.keep`)
         if ct is None:
             return None
         try:

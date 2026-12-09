@@ -1447,6 +1447,33 @@ class Profile:
         return self.chat.search.hosts()
 
     @api(read_only=True)
+    def storage(self) -> dict:
+        """What this device keeps (`coulomb.keep`): {"policy": {kind: {"days",
+        "mb"}}, "bytes": {kind: bytes, or None}}."""
+        from coulomb import keep
+        from coulomb.repo import Locked
+
+        try:
+            items = self.repo.items
+        except Locked:
+            items = None
+        return {"policy": keep.policy(self.repo.store), "bytes": keep.usage(self.repo.store, items)}
+
+    @api
+    def set_storage(self, kind: str, days: int | None, mb: int | None) -> dict:
+        """Limit what this device keeps of one kind (`coulomb.keep.KINDS`); applied at once."""
+        from coulomb import keep
+        from coulomb.repo import Locked
+
+        keep.set_policy(self.repo.store, **{kind: {"days": days, "mb": mb}})
+        keep.keep_public(self.repo.store, self.repo.clock())
+        try:
+            keep.keep_private(self.repo.store, self.repo.items, self.repo.clock())
+        except Locked:
+            pass  # (at the next sync once it's unlocked)
+        return self.storage()
+
+    @api(read_only=True)
     def search_policy(self) -> dict:
         """What this device indexes for search, and about how much room it takes:
         {"messages", "circles", "rooms" (bools), "days", "max_mb" (None: no

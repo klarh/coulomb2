@@ -48,7 +48,7 @@ CREATE TABLE IF NOT EXISTS ops(op_id BLOB, owner BLOB, writer BLOB, seq INT, ent
 CREATE INDEX IF NOT EXISTS ops_entity ON ops(entity);
 CREATE INDEX IF NOT EXISTS ops_pos ON ops(owner, writer, seq);
 CREATE TABLE IF NOT EXISTS covered(owner BLOB, writer BLOB, seq INT, PRIMARY KEY(owner, writer));
-CREATE TABLE IF NOT EXISTS objects(id BLOB PRIMARY KEY, kind TEXT, held INT);
+CREATE TABLE IF NOT EXISTS objects(id BLOB PRIMARY KEY, kind TEXT, held INT, at INT, n INT);
 CREATE TABLE IF NOT EXISTS nodes(digest BLOB PRIMARY KEY, refs INT);
 CREATE INDEX IF NOT EXISTS nodes_garbage ON nodes(refs) WHERE refs <= 0;
 CREATE TABLE IF NOT EXISTS entities(id BLOB PRIMARY KEY, owner BLOB, entry BLOB, src BLOB, v BLOB, vb INT);
@@ -116,11 +116,19 @@ class Store:
             self.db.execute("ALTER TABLE consumers ADD COLUMN weak INT NOT NULL DEFAULT 0")
         self.files: Files = files if files is not None else MemFiles()
         self.cache: Files = cache if cache is not None else MemFiles()  # device-private (engine values etc.)
+        self.clock = None  # (the repo's: when an object was kept)
         self._depth = 0
         self._guard = 0  # >0 while a derivation rule runs (see derive.Ctx)
         if owner is not None and self.get_meta("owner") is None:
             self.set_meta("owner", owner)
         self.owner: bytes | None = self.get_meta("owner")
+        if "at" not in {r[1] for r in self.db.execute("PRAGMA table_info(objects)")}:
+            self.db.execute("ALTER TABLE objects ADD COLUMN at INT")  # (when it was kept: older ones count as oldest)
+            self.db.execute("ALTER TABLE objects ADD COLUMN n INT")
+            for (oid,) in self.db.execute("SELECT id FROM objects WHERE kind IN ('blob', 'sealed') AND held=1").fetchall():
+                data = self.files.get(self.obj_path(oid))
+                self.db.execute("UPDATE objects SET n=? WHERE id=?", (len(data) if data else 0, oid))
+        self.db.execute("CREATE INDEX IF NOT EXISTS objects_kept ON objects(kind, at)")
         self._anchors: dict[bytes, dict] = {}
         self.remote_nodes = None  # fetch(digest) for own nodes not held (set by a shallow Repo)
         self.materializer = None  # a shallow Repo's on-demand reader (ensure_range / ensure_entity)
@@ -398,7 +406,41 @@ class Store:
 
     def put_object(self, oid: bytes, kind: str, data: bytes):
         self.write_file(self.obj_path(oid), data)
-        self.db.execute("INSERT OR REPLACE INTO objects VALUES(?,?,1)", (oid, kind))
+        self.db.execute("INSERT OR REPLACE INTO objects VALUES(?,?,1,?,?)", (oid, kind, self._now(), len(data)))
+
+    def _now(self) -> int:
+        import time
+
+        return self.clock() if self.clock is not None else int(time.time() * 1000)
+
+    def media_bytes(self, kind: str) -> int:
+        """How much room others' images of `kind` ("blob", "sealed") take here."""
+        own = self.owner or b""
+        return self.q1("SELECT IFNULL(SUM(n), 0) FROM objects WHERE kind=? AND held=1 AND substr(id, 1, ?) != ?",
+                       kind, len(own), own)[0]
+
+    def forget_media(self, kind: str, before: int | None, budget: int | None) -> int:
+        """Others' images held here ("blob": followed sites'; "sealed":
+        messages' and circles', still sealed), dropped from this device only
+        -- not journaled, so not from any site: those kept before `before`,
+        then the oldest past `budget` bytes. Shown again, they're fetched
+        again (while their sites have them). Returns how many."""
+        own = self.owner or b""
+        theirs = "kind=? AND held=1 AND substr(id, 1, ?) != ?"
+        args = (kind, len(own), own)
+        gone = set()
+        if before is not None:
+            gone |= {r[0] for r in self.q(f"SELECT id FROM objects WHERE {theirs} AND IFNULL(at, 0) < ?",  # noqa: S608
+                                          *args, before)}
+        if budget is not None:
+            gone |= {r[0] for r in self.q(
+                f"SELECT id FROM (SELECT id, SUM(IFNULL(n, 0)) OVER (ORDER BY IFNULL(at, 0) DESC, id DESC) AS s "  # noqa: S608
+                f"FROM objects WHERE {theirs}) WHERE s > ?", *args, budget)}
+        with self.tx():
+            for oid in gone:
+                self.db.execute("DELETE FROM objects WHERE id=?", (oid,))
+                self.drop_file(self.obj_path(oid))
+        return len(gone)
 
     def get_object(self, oid: bytes) -> bytes | None:
         r = self.q1("SELECT held FROM objects WHERE id=?", oid)

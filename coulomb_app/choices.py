@@ -18,6 +18,13 @@ DEVICE_TRUST_DEFAULT = "With messages"
 SERVER_TRUST = (("full", "Fully: it can read your messages and circles"),
                 ("posts", "With posts only: messages and circles open in your browser"))
 
+# --- what a device keeps (coulomb.keep) ---
+
+KEEP_KINDS = (("private_text", "Messages"), ("private_media", "Images in messages and circles"),
+              ("public_text", "Posts you follow"), ("public_media", "Images in posts you follow"))
+KEEP_DAYS = tuple((d, "Everything" if d is None else f"Last {d} days") for d in (None, 30, 90, 365, 730))
+KEEP_SPACE = tuple((m, "No limit" if m is None else f"Up to {m:,} MB") for m in (None, 100, 500, 1000, 5000, 20000))
+
 # --- what a device indexes for search (chat.search) ---
 
 SEARCH_KINDS = (("messages", "Messages"), ("circles", "Circle posts"), ("rooms", "Rooms"))

@@ -289,7 +289,7 @@ class Chat:
             ct = fetch_object_any(self.fetcher, list(auth.locations) if auth else [], oid, "blob",
                                   IMAGE_MAX + BLOB_SLACK)
             if ct is not None:
-                self.repo.store.put_object(oid, "blob", ct)
+                self.repo.store.put_object(oid, "sealed", ct)  # (private media, `coulomb.keep`)
         if ct is None:
             return None
         try:
