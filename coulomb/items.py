@@ -116,6 +116,8 @@ class Items:
         self._ops: dict[str, bytes | None] = {}  # (this transaction's files: path -> content, None: gone)
         self._written: set[str] = set()  # (files committed since `take_written`)
         self.damaged: list[str] = []  # (files that didn't open when indexed: left as they are, not indexed)
+        # (whether the index's mark values are sealed: before, in the clear -- one way or the other, never both)
+        self._marks_sealed = self.db.execute("SELECT 1 FROM meta WHERE k='marks'").fetchone() is not None
         r = self.db.execute("SELECT v FROM meta WHERE k='key'").fetchone()
         kf = self.dir / "key" if self.dir else None
         if kf is not None and kf.exists():
@@ -128,12 +130,14 @@ class Items:
         elif r is None:
             self._k = key or os.urandom(32)
             self.db.execute("INSERT INTO meta VALUES('key', ?)", (self._seal(self._k, KEY_AAD),))
+            self._sealed_marks_from_now()
             if self.dir:
                 self._write_key()
         else:
             self._k = self._open(r[0], KEY_AAD)
             if self.dir:  # (kept before the files were the truth: written out once)
                 self._export()
+        self._seal_marks()
 
     def close(self):
         self.db.close()
@@ -243,8 +247,10 @@ class Items:
             if data is None:
                 self.db.execute("DELETE FROM marks WHERE set_=? AND h=?", (set_, bytes.fromhex(h)))
             else:
+                h = bytes.fromhex(h)
+                v = self._mark_from_file(set_, h, data)
                 self.db.execute("INSERT OR REPLACE INTO marks(set_, h, v) VALUES(?,?,?)",
-                                (set_, bytes.fromhex(h), _mark_value(data)))
+                                (set_, h, self._mark_stored(set_, h, v)))
         elif kind == "c":
             if data is None:
                 self.db.execute("DELETE FROM config WHERE name=?", (rest,))
@@ -273,6 +279,7 @@ class Items:
                     self.db.execute(f"DELETE FROM {t}")
             self.db.execute("DELETE FROM consumers")
             self.db.execute("INSERT INTO meta VALUES('key', ?)", (self._seal(self._k, KEY_AAD),))
+            self._sealed_marks_from_now()
 
     def rebuild(self):
         """The index built again from the files (O(all), only when it's gone).
@@ -298,7 +305,7 @@ class Items:
                     "SELECT seq, id, app, thread, backed, data FROM items").fetchall():
                 self._put(_item_path(hid), self._item_file(hid, app, th, seq, backed, decode(self._open(d))))
             for set_, h, v in self.db.execute("SELECT set_, h, v FROM marks").fetchall():
-                self._put(_mark_path(set_, h), _mark_file(v))
+                self._put(_mark_path(set_, h), self._mark_file(set_, h, self._mark_v(set_, h, v)))
             for name, v in self.db.execute("SELECT name, v FROM config").fetchall():
                 self._put(_config_path(name), self._seal(self._open(v), AAD + b"c/" + name.encode()))
             self._write_key()
@@ -494,13 +501,64 @@ class Items:
     # --- sets (keyed hashes, with an optional value) -----------------------------------------
 
     def mark(self, set_: str, value, v: bytes | None = None):
+        """`value` in the set (only its keyed hash is kept), with `v` (sealed) if given."""
         h = self.h(value)
         with self.tx():
             r = self.db.execute("SELECT v FROM marks WHERE set_=? AND h=?", (set_, h)).fetchone()
-            if r is not None and r[0] == v:
+            if r is not None and self._mark_v(set_, h, r[0]) == v:
                 return
-            self.db.execute("INSERT OR REPLACE INTO marks(set_, h, v) VALUES(?,?,?)", (set_, h, v))
-            self._put(_mark_path(_safe(set_), h), _mark_file(v))
+            self.db.execute("INSERT OR REPLACE INTO marks(set_, h, v) VALUES(?,?,?)",
+                            (set_, h, self._mark_stored(set_, h, v)))
+            self._put(_mark_path(_safe(set_), h), self._mark_file(set_, h, v))
+
+    def _mark_v(self, set_: str, h: bytes, stored: bytes | None) -> bytes | None:
+        if stored is None or not self._marks_sealed:
+            return stored
+        return self._open(stored, _mark_aad(set_, h))
+
+    def _mark_stored(self, set_: str, h: bytes, v: bytes | None) -> bytes | None:
+        if v is None or not self._marks_sealed:
+            return v
+        return self._seal(v, _mark_aad(set_, h))
+
+    def _sealed_marks_from_now(self):
+        """(An empty index.) Its mark values are sealed."""
+        self.db.execute("INSERT OR REPLACE INTO meta VALUES('marks', 'sealed')")
+        self._marks_sealed = True
+
+    def _mark_file(self, set_: str, h: bytes, v: bytes | None) -> bytes:
+        return b"" if v is None else b"+" + self._seal(v, _mark_aad(set_, h))
+
+    def _mark_from_file(self, set_: str, h: bytes, data: bytes) -> bytes | None:
+        if not data:
+            return None
+        if data[:1] == b"=":  # (older: the value in the clear -- sealed when the marks are next looked over)
+            return data[1:]
+        return self._open(data[1:], _mark_aad(set_, h))
+
+    def _seal_marks(self):
+        """(Once, from before mark values were sealed.) Each value sealed, in the index and in its file."""
+        if self._marks_sealed:
+            return
+        with self.tx():
+            rows = self.db.execute("SELECT set_, h, v FROM marks WHERE v IS NOT NULL").fetchall()
+            self._sealed_marks_from_now()
+            for set_, h, v in rows:
+                self.db.execute("UPDATE marks SET v=? WHERE set_=? AND h=?", (self._mark_stored(set_, h, v), set_, h))
+                self._put(_mark_path(set_, h), self._mark_file(set_, h, v))
+
+    def state(self, set_: str, key, default=None):
+        """This device's private state for `key` in `set_` (any value; `set_state`):
+        sealed, and named by the keyed hash of `key` alone, in the index and its file."""
+        v = self.mark_value(set_, key)
+        return default if v is None else decode(v)
+
+    def set_state(self, set_: str, key, value):
+        """(None: forgotten.)"""
+        if value is None:
+            self.unmark(set_, key)
+        else:
+            self.mark(set_, key, encode(value))
 
     def unmark(self, set_: str, value):
         h = self.h(value)
@@ -515,8 +573,9 @@ class Items:
 
     def mark_value(self, set_: str, value) -> bytes | None:
         self._check()
-        r = self.db.execute("SELECT v FROM marks WHERE set_=? AND h=?", (set_, self.h(value))).fetchone()
-        return r[0] if r else None
+        h = self.h(value)
+        r = self.db.execute("SELECT v FROM marks WHERE set_=? AND h=?", (set_, h)).fetchone()
+        return self._mark_v(set_, h, r[0]) if r else None
 
     def marks(self, set_: str) -> int:
         self._check()
@@ -569,12 +628,8 @@ class _None:
     pass
 
 
-def _mark_file(v: bytes | None) -> bytes:
-    return b"" if v is None else b"=" + v
-
-
-def _mark_value(data: bytes) -> bytes | None:
-    return data[1:] if data else None
+def _mark_aad(set_: str, h: bytes) -> bytes:
+    return AAD + b"m/" + set_.encode() + b"/" + h
 
 
 
@@ -599,6 +654,9 @@ def reseal(path: Path, old, new):
             db.execute("UPDATE items SET data=? WHERE seq=?", (re(d, AAD), seq))
         for name, v in db.execute("SELECT name, v FROM config").fetchall():
             db.execute("UPDATE config SET v=? WHERE name=?", (re(v, AAD), name))
+        if db.execute("SELECT 1 FROM meta WHERE k='marks'").fetchone():  # (values sealed: else in the clear still)
+            for set_, h, v in db.execute("SELECT set_, h, v FROM marks WHERE v IS NOT NULL").fetchall():
+                db.execute("UPDATE marks SET v=? WHERE set_=? AND h=?", (re(v, _mark_aad(set_, h)), set_, h))
         r = db.execute("SELECT v FROM meta WHERE k='key'").fetchone()
         if r:
             db.execute("UPDATE meta SET v=? WHERE k='key'", (re(r[0], KEY_AAD),))
@@ -632,6 +690,11 @@ def _reseal_files(d: Path, re):
     for f in (d / "c").iterdir() if (d / "c").is_dir() else ():
         if f.is_file() and not f.name.endswith(".tmp"):
             write_atomic(f, re(f.read_bytes(), AAD + b"c/" + f.name.encode()))
+    for f in (d / "m").rglob("*") if (d / "m").is_dir() else ():
+        if f.is_file() and not f.name.endswith(".tmp"):
+            data = f.read_bytes()
+            if data[:1] == b"+":  # (a sealed value: b"", none; b"=", older, in the clear)
+                write_atomic(f, b"+" + re(data[1:], _mark_aad(f.parent.name, bytes.fromhex(f.name))))
 
 
 def drop(path: Path):
@@ -656,8 +719,8 @@ def migrate_dm_log(items: Items, path: Path, vault, app: str, thread_of):
                 x = opened(d)
                 items.add(x, app, thread_of(x), backed=bool(backed))
             for set_, h, v in old.execute("SELECT set_, h, v FROM marks WHERE set_ NOT IN ('request', 'index')"):
-                items.db.execute("INSERT OR REPLACE INTO marks VALUES(?,?,?)", (set_, h, v))
-                items._put(_mark_path(set_, h), _mark_file(v))
+                items.db.execute("INSERT OR REPLACE INTO marks VALUES(?,?,?)", (set_, h, items._mark_stored(set_, h, v)))
+                items._put(_mark_path(set_, h), items._mark_file(set_, h, v))
     finally:
         old.close()
     for suffix in ("", "-wal", "-shm"):

@@ -197,3 +197,54 @@ def test_a_lost_memo_value_is_computed_again(world):
     eng3 = Engine(store, ns="t")
     eng3.rule("big@1")(big)
     assert eng3.get("big@1", 1) == "x" * 5000 and calls == [1, 1]  # (kept again)
+
+
+def test_state_is_sealed_and_named_by_a_keyed_hash(tmp_path, vault):
+    """Items.state: a device's private state (a room's log, its read mark),
+    nothing of it in the clear -- not the value, not the key."""
+    path = tmp_path / "items.sqlite"
+    items = Items(path, vault)
+    items.set_state("chat.room", b"room-id-" + SECRET.encode(), {"seen": [SECRET]})
+    items.mark("chat.read", "with bob", f"{SECRET} at".encode())
+    assert items.state("chat.room", b"room-id-" + SECRET.encode()) == {"seen": [SECRET]}
+    items.checkpoint()
+    items.close()
+    raw = b"".join(f.read_bytes() for f in tmp_path.rglob("*") if f.is_file())
+    assert SECRET.encode() not in raw and b"room-id-" not in raw
+    for suffix in ("", "-wal", "-shm"):
+        (tmp_path / f"items.sqlite{suffix}").unlink(missing_ok=True)
+    items = Items(path, vault)  # (from the files)
+    assert items.state("chat.room", b"room-id-" + SECRET.encode()) == {"seen": [SECRET]}
+    assert items.mark_value("chat.read", "with bob") == f"{SECRET} at".encode()
+    items.set_state("chat.room", b"room-id-" + SECRET.encode(), None)
+    assert items.state("chat.room", b"room-id-" + SECRET.encode(), "gone") == "gone"
+
+
+def test_mark_values_from_before_are_sealed(tmp_path, vault):
+    path = tmp_path / "items.sqlite"
+    items = Items(path, vault)
+    items.mark("chat.read", "t", b"clear value")
+    items.mark("seen", b"e")
+    h = items.h("t")
+    items.close()
+    # as kept before: the value in the clear, in the index and in its file
+    import sqlite3
+
+    db = sqlite3.connect(path)
+    db.execute("DELETE FROM meta WHERE k='marks'")
+    db.execute("UPDATE marks SET v=? WHERE h=?", (b"clear value", h))
+    db.commit()
+    db.close()
+    f = files_of(path) / "m" / "chat.read" / h.hex()
+    f.write_bytes(b"=clear value")
+    items = Items(path, vault)
+    assert items.mark_value("chat.read", "t") == b"clear value" and items.marked("seen", b"e")
+    items.checkpoint()
+    items.close()
+    raw = b"".join(p.read_bytes() for p in tmp_path.rglob("*") if p.is_file())
+    assert b"clear value" not in raw
+    new = Vault(os.urandom(32))
+    reseal(path, vault, new)
+    for suffix in ("", "-wal", "-shm"):
+        (tmp_path / f"items.sqlite{suffix}").unlink(missing_ok=True)
+    assert Items(path, new).mark_value("chat.read", "t") == b"clear value"
