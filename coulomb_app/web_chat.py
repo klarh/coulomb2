@@ -23,8 +23,8 @@ import time
 import urllib.parse
 from typing import TYPE_CHECKING
 
-from microblog import render
 from coulomb.dm import REACTION_MAX
+from microblog import render
 from microblog.text import esc, render_text
 
 from . import choices

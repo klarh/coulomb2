@@ -3565,7 +3565,11 @@ each candidate against the message as it reads now.
 Each device chooses how much it keeps (`coulomb.keep`, a sealed `Store.state`; set in the app under
 Devices). New devices keep everything. A web account's browser device (C.L.7) keeps only its private
 tier on the server, so its policy is the private tier's config (`Store.settings_in`), set on its
-Chat page for its two private kinds; the server's own device keeps what its operator chooses. Four kinds, each limited by days, size, both or neither:
+Chat page for its private kinds; the server's own device keeps what its operator chooses. The core
+has three kinds and each part may declare more (`keep_kinds()`: a `Kind` with its label, whether
+it's private, whether a size applies, and the kind of stored objects it is, if any -- those the
+core drops by age and size); the microblog declares public text. Each is limited by days, size,
+both or neither:
 
 | Kind | What | Limited by |
 |---|---|---|
