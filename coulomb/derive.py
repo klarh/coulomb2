@@ -103,7 +103,6 @@ CREATE TABLE IF NOT EXISTS imap(ns TEXT, map TEXT, key BLOB, value BLOB, dkey BL
 CREATE INDEX IF NOT EXISTS imap_memo ON imap(ns, map, dkey);
 CREATE TABLE IF NOT EXISTS dirty_indexes(ns TEXT, rule TEXT, key BLOB, PRIMARY KEY(ns, rule, key));
 CREATE TABLE IF NOT EXISTS index_revs(ns TEXT, rule TEXT, rev INT, PRIMARY KEY(ns, rule));
-CREATE TABLE IF NOT EXISTS cursors(ns TEXT PRIMARY KEY, rev INT);
 """
 # columns added since the first schema (ALTERed into older databases)
 COLUMNS = {"memo": [("ks", "BLOB")], "deps": [("sb", "BLOB"), ("cpl", "INT")]}
@@ -415,16 +414,12 @@ class Engine:
         self._stack: list[tuple] = []
         self.recomputed: list[tuple] = []  # (rule, key) recomputed since the last refresh (tests/metrics)
         self.visited = 0  # memos looked at since the last refresh (tests/metrics)
-        # Where this engine's place in the public store's change log is kept: a
-        # plain book registers as the store's consumer (holding back its
-        # pruning); a sealed book keeps it itself -- so a device whose private
-        # tier stays locked holds nothing back -- and catches up from its
-        # dependencies if the store pruned past it (`_rescan`).
-        if not self.book.sealed:
-            if store.consumer_rev(ns) is None:
-                store.set_consumer_rev(ns, store.change_rev())
-        elif self._cursor() is None:
-            self._x("INSERT INTO cursors VALUES(?,?)", ns, store.change_seq())
+        # This engine's place in the public store's change log: a sealed
+        # engine's (private: its tier may stay locked for long) is a weak
+        # consumer, holding back pruning only so far; if the store pruned past
+        # it, what read the store is checked again (`_rescan`).
+        if store.consumer_rev(ns) is None:
+            store.set_consumer_rev(ns, store.change_seq(), weak=self.book.sealed)
         if items is not None and items.consumer_rev(ns) is None:
             items.set_consumer_rev(ns, items.change_rev())
 
@@ -463,8 +458,8 @@ class Engine:
         self.visited = 0
         self._new_index_revs()
         st, ns, sealed = self.store, self.ns, self.book.sealed
-        cur = (self._cursor() if sealed else st.consumer_rev(ns)) or 0
-        lost = sealed and st.change_seq() > cur and (st.oldest_change() or st.change_seq() + 1) > cur + 1
+        cur = st.consumer_rev(ns) or 0
+        lost = sealed and st.lost_changes(cur)
         changes = [] if lost else st.changes_since(cur)
         ichanges = self.items.changes_since(self.items.consumer_rev(ns) or 0) if self.items is not None else []
         if not changes and not ichanges and not lost:
@@ -476,20 +471,14 @@ class Engine:
                 self._store_change(kind, map_, key)
             for _rev, kind, name, key in ichanges:
                 self._items_change(kind, name, key)
-            if sealed and (changes or lost):
-                self._x("UPDATE cursors SET rev=? WHERE ns=?", changes[-1][0] if changes else st.change_seq(), ns)
             if ichanges:  # (the items' file is the sealed book's: one transaction)
                 with self.items.tx():
                     self.items.set_consumer_rev(ns, ichanges[-1][0])
                     self.items.prune_changes()
-        if changes and not sealed:
+        if changes or lost:  # (after the marks are kept: a crash marks again, never misses)
             with st.tx():
-                st.set_consumer_rev(ns, changes[-1][0])
+                st.set_consumer_rev(ns, changes[-1][0] if changes else st.change_seq(), weak=sealed)
                 st.prune_changes()
-
-    def _cursor(self) -> int | None:
-        r = self._x("SELECT rev FROM cursors WHERE ns=?", self.ns).fetchone()
-        return r[0] if r else None
 
     def _rescan(self):
         """The store pruned changes this engine hadn't read: everything that

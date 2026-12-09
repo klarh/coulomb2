@@ -15,6 +15,12 @@ engine keeps in the items' own file.
     chat.requests (conv, at, id)             messages from people not followed
     chat.words    (word prefix, at, id)      search: each message's text as it reads now
 
+and of circle chats (C.C.6), over the circle records the core opened (app "circle"):
+
+    circle.react  (circle, target, at, id)   reactions
+    circle.msg    (circle, at, id) -> shown  each message, with its reactions and what it replies to
+    circle.unread (circle, at, id)           others' messages
+
 What a view shows comes from queries of these maps (`page`, `unread`,
 `conversations`, `search`): each reads what it returns, however long the
 history. Read marks are this device's, kept as a set in the items file.
@@ -28,6 +34,7 @@ from __future__ import annotations
 
 import weakref
 
+from coulomb.circle import APP as CIRCLE
 from coulomb.derive import Engine, Groups, Items
 from coulomb.dm import (
     APP,
@@ -52,6 +59,9 @@ from coulomb.dm import (
 from coulomb.ids import ckey, unckey
 from coulomb.items import scrub
 from coulomb.words import PREFIX, checked, matches, query_terms, word_keys
+
+from .app import MESSAGE
+from .circles import REACT as CIRCLE_REACT
 
 NS = "chat"
 NOT_LISTED = (RESET, RESEND, MLS_REJOIN, GROUP, MLS_WELCOME, CIRCLE_INVITE, *CONTROL)
@@ -201,6 +211,50 @@ def rules(eng: Engine, me: bytes):
         return [((k, x["at"], iid), None) for k in sorted(word_keys(item_text(y)))]
 
 
+def circle_shown(x: dict) -> dict:
+    """An opened circle record as a chat shows it (folded as `page`'s items)."""
+    return {"id": x["id"], "ref": x["id"], "from": x["from"], "at": x["at"], "inner": x["inner"],
+            "edited": x.get("edited") if x.get("edited") != x["at"] else None, "deleted": False, "reactions": {}}
+
+
+def circle_rules(eng: Engine, me: bytes):
+    circle = Items(CIRCLE)
+
+    @eng.index("circle.react", circle)
+    def react(ctx, iid):
+        x = ctx.item(iid)
+        if x is None or x["inner"]["type"] != CIRCLE_REACT:
+            return []
+        to, key = x["inner"].get("to"), x["inner"].get("key")
+        if not isinstance(to, bytes) or not (isinstance(key, str) and 0 < len(key) <= REACTION_MAX):
+            return []
+        return [((x["circle"], to, x["at"], iid), {"id": iid, "from": x["from"], "key": key})]
+
+    @eng.index("circle.msg", circle)
+    def msg(ctx, iid):
+        x = ctx.item(iid)
+        if x is None or x["inner"]["type"] != MESSAGE:
+            return []
+        y = circle_shown(x)
+        for _, r in ctx.scan("circle.react", (x["circle"], iid)):
+            who = y["reactions"].setdefault(r["key"], [])
+            if r["from"] not in who:
+                who.append(r["from"])
+        rp = x["inner"].get("reply")
+        if isinstance(rp, bytes):
+            t = ctx.item(rp)
+            if t is not None and t.get("circle") == x["circle"]:
+                y["reply_to"] = circle_shown(t)
+        return [((x["circle"], x["at"], iid), y)]
+
+    @eng.index("circle.unread", circle)
+    def unread(ctx, iid):
+        x = ctx.item(iid)
+        if x is None or x["inner"]["type"] != MESSAGE or x["from"] == me:
+            return []
+        return [((x["circle"], x["at"], iid), None)]
+
+
 # --- one per repository -------------------------------------------------------------------------
 
 _HISTORIES: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
@@ -231,13 +285,16 @@ class History:
         if self._eng is None or self._items is not items:
             eng = Engine(self.repo.store, ns=NS, book=items.book(), items=items)
             rules(eng, self.repo.iid)
+            circle_rules(eng, self.repo.iid)
             self._eng, self._items = eng, items
             self._move_reads()
         return self._eng
 
     def built(self, budget: int = 0) -> Engine:
-        """The engine, its indexes up to date (background ones: `budget` memos of them)."""
+        """The engine, its indexes up to date (background ones: `budget` memos of them):
+        circle records opened first (the core's, `Circles.opened`)."""
         eng = self.engine
+        self.repo.circles.opened()
         eng.build(budget)
         return eng
 
@@ -320,6 +377,40 @@ class History:
     def request(self, conv) -> bool:
         """Did a message of `conv` come as a request (from someone not followed)?"""
         return bool(self.built().scan("chat.requests", (conv,), limit=1))
+
+    # --- circle chats ----------------------------------------------------------------------
+
+    def circle_page(self, cid: bytes, limit: int | None = 50, before: tuple | None = None,
+                    after: tuple | None = None) -> tuple[list[dict], bool]:
+        """`page`, of a circle's chat."""
+        eng = self.built()
+        rows = eng.scan("circle.msg", (cid,), after=tuple(after) if after else None,
+                        before=tuple(before) if before else None, reverse=True,
+                        limit=None if limit is None else limit + 1)
+        more = limit is not None and len(rows) > limit
+        rows = rows[:limit] if limit is not None else rows
+        if after is not None and not more:
+            more = bool(eng.scan("circle.msg", (cid,), before=tuple(after), limit=1))
+        return [v for _, v in reversed(rows)], more
+
+    def circle_latest(self, cid: bytes) -> dict | None:
+        rows = self.built().scan("circle.msg", (cid,), reverse=True, limit=1)
+        return rows[0][1] if rows else None
+
+    def circle_find(self, cid: bytes, eid: bytes) -> dict | None:
+        """One record of a circle by its id (its reactions too, if it's a message)."""
+        eng = self.built()
+        x = self.items.get(eid, CIRCLE)
+        if x is None or x["circle"] != cid:
+            return None
+        return eng.lookup("circle.msg", (cid, x["at"], eid)) or circle_shown(x)
+
+    def circle_unread(self, cid: bytes, key) -> int:
+        return self.built().count("circle.unread", (cid,), after=(self.read_mark(key) + 1,))
+
+    def circle_reactions(self, cid: bytes, eid: bytes) -> list[dict]:
+        """[{"id", "from", "key"}] aimed at a record of the circle."""
+        return [v for _, v in self.built().scan("circle.react", (cid, eid))]
 
     # --- read marks (this device's) ------------------------------------------------------------
 

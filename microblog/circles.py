@@ -5,13 +5,24 @@ A circle post is an ordinary post record (text, links, embeds) inside a
 circle record; its images are sealed blobs whose keys ride in the embeds.
 Replies, reactions and quotes of a circle post stay in its circle, and it
 can't be reposted. Nothing here enters the derived site: cards are built
-from the opened records, in memory, in the same shape `App.card` gives.
+from the circle records the core opened (`coulomb.items`, app "circle"),
+in the same shape `App.card` gives, through these build rules of a sealed
+engine of the microblog's own (C.X):
+
+    mb.cpost    (created, id)            top-level posts, every circle's
+    mb.cpost.by (circle, created, id)    ... and one circle's
+    mb.creply   (parent, created, id)    replies
+    mb.creact   (target, id)             reactions
+    mb.cblob    (image, id)              the keys of posts' sealed images
 """
 
 from __future__ import annotations
 
 from coulomb.box import BoxError, open_blob
-from coulomb.ids import ckey, identity_text, object_text, owner_of, split_oid
+from coulomb.circle import APP as CIRCLE
+from coulomb.circle import _record
+from coulomb.derive import Engine, Items
+from coulomb.ids import ckey, identity_text, object_text, owner_of, split_oid, unckey
 from coulomb.mentions import at_map
 
 from . import media, schema
@@ -19,12 +30,132 @@ from .render import HEART, TREE_DEPTH
 from .schema import POST, REACT, first_oid, link_targets
 
 BLOB_SLACK = 1 << 20  # (a sealed image is a little larger than the image: padding and the tag)
+NS = "microblog"
+
+
+def rules(eng: Engine):
+    circle = Items(CIRCLE)
+
+    def post(ctx, iid):
+        x = ctx.item(iid)
+        return x if x is not None and x["inner"]["type"] == POST else None
+
+    @eng.index("mb.cpost", circle)
+    def top(ctx, iid):
+        x = post(ctx, iid)
+        if x is None or first_oid(x["inner"], "reply") is not None:
+            return []
+        return [((x["at"], iid), {"id": iid, "cid": x["circle"], "created": x["at"]})]
+
+    @eng.index("mb.cpost.by", circle)
+    def top_by(ctx, iid):
+        x = post(ctx, iid)
+        if x is None or first_oid(x["inner"], "reply") is not None:
+            return []
+        return [((x["circle"], x["at"], iid), {"id": iid, "cid": x["circle"], "created": x["at"]})]
+
+    @eng.index("mb.creply", circle)
+    def reply(ctx, iid):
+        x = post(ctx, iid)
+        parent = first_oid(x["inner"], "reply") if x is not None else None
+        return [((parent, x["at"], iid), {"id": iid})] if parent is not None else []
+
+    @eng.index("mb.creact", circle)
+    def react(ctx, iid):
+        x = ctx.item(iid)
+        if x is None or x["inner"]["type"] != REACT:
+            return []
+        return [((t, iid), {"id": iid}) for t in dict.fromkeys(link_targets(x["inner"], "react"))]
+
+    @eng.index("mb.cblob", circle)
+    def blob(ctx, iid):
+        x = post(ctx, iid)
+        out = {}
+        for emb in (x["inner"].get("embeds") or []) if x is not None else ():
+            if isinstance(emb, dict) and isinstance(emb.get("id"), bytes) and isinstance(emb.get("key"), bytes):
+                out[emb["id"]] = emb["key"]
+        return [((oid, iid), {"key": k}) for oid, k in out.items()]
+
+
+class _Posts:
+    """idx["posts"]: a circle post (in a posts circle) by its id, as `Circles.records` gives it, plus "cid"."""
+
+    def __init__(self, items, names):
+        self.items, self.names, self._seen = items, names, {}
+
+    def get(self, eid, default=None):
+        if eid not in self._seen:
+            x = self.items.get(eid, CIRCLE)
+            self._seen[eid] = {**_record(x), "cid": x["circle"]} if (
+                x is not None and x["inner"]["type"] == POST and x["circle"] in self.names) else None
+        got = self._seen[eid]
+        return default if got is None else got
+
+    def __getitem__(self, eid):
+        got = self.get(eid)
+        if got is None:
+            raise KeyError(eid)
+        return got
+
+    def __contains__(self, eid) -> bool:
+        return self.get(eid) is not None
+
+
+class _Replies:
+    def __init__(self, eng, posts):
+        self.eng, self.posts = eng, posts
+
+    def get(self, eid, default=None):
+        got = [v["id"] for _, v in self.eng.scan("mb.creply", (eid,)) if v["id"] in self.posts]
+        return got or default
+
+
+class _Reacts:
+    def __init__(self, eng, items, names):
+        self.eng, self.items, self.names = eng, items, names
+
+    def get(self, eid, default=None):
+        out = []
+        for _, v in self.eng.scan("mb.creact", (eid,)):
+            x = self.items.get(v["id"], CIRCLE)
+            if x is not None and x["circle"] in self.names:
+                out.append({**_record(x), "cid": x["circle"]})
+        return out or default
+
+
+class Index(dict):
+    """What `card`, `thread` and `rows` read: {"posts", "replies", "reacts",
+    "names"}, each looked up in the built maps as it's asked (a page costs
+    what it shows)."""
+
+    def __init__(self, eng, items, names: dict):
+        posts = _Posts(items, names)
+        super().__init__(posts=posts, replies=_Replies(eng, posts), reacts=_Reacts(eng, items, names), names=names)
+        self.eng = eng
 
 
 class CirclePosts:
     def __init__(self, app):
         self.app = app
-        self._keys: dict[bytes, bytes] = {}  # sealed image blob id -> key (from posts seen)
+        self._keys: dict[bytes, bytes] = {}  # sealed image blob id -> key (of posts written here)
+        self._eng: Engine | None = None
+        self._items = None
+
+    @property
+    def engine(self) -> Engine:
+        """The microblog's sealed engine over circle records (made again when the items are)."""
+        items = self.app.repo.items
+        if self._eng is None or self._items is not items:
+            eng = Engine(self.app.store, ns=NS, book=items.book(), items=items)
+            rules(eng)
+            self._eng, self._items = eng, items
+        return self._eng
+
+    def built(self) -> Engine:
+        self.app.repo.circles.opened()
+        eng = self.engine
+        eng.build()
+        return eng
 
     @property
     def circles(self):
@@ -75,9 +206,8 @@ class CirclePosts:
 
     def react(self, cid: bytes, target: bytes, key: str, on: bool) -> bytes | None:
         rec = schema.react(target, key)
-        mine = [r["id"] for r in self.circles.records(cid, REACT)
-                if r["author"] == self.app.me and target in link_targets(r["inner"], "react")
-                and r["inner"].get("key") == rec["key"]]
+        mine = [r["id"] for r in self.index()["reacts"].get(target, [])
+                if r["cid"] == cid and r["author"] == self.app.me and r["inner"].get("key") == rec["key"]]
         if on:
             return mine[0] if mine else self.circles.seal(cid, rec)
         with self.app.repo.batch():
@@ -86,35 +216,17 @@ class CirclePosts:
         return None
 
     def _record(self, cid: bytes, eid: bytes) -> dict | None:
-        return next((r for r in self.circles.records(cid) if r["id"] == eid), None)
+        got = self.circles.find(eid)
+        return got[1] if got is not None and got[0] == cid else None
 
     # --- reading -------------------------------------------------------------------------
 
-    def index(self) -> dict:
-        """Every circle post and reaction I can read: {"posts": {eid: rec},
-        "replies": {parent: [eid]}, "reacts": {target: [rec]}, "names": {cid: name}}
-        (rec: `Circles.records`' item plus "cid")."""
-        posts, replies, reacts, names = {}, {}, {}, {}
-        for c in self.circles.list():
-            if c["kind"] != "posts":
-                continue
-            names[c["cid"]] = c["name"]
-            for r in self.circles.records(c["cid"]):
-                r = {**r, "cid": c["cid"]}
-                t = r["inner"]["type"]
-                if t == POST:
-                    posts[r["id"]] = r
-                    for emb in r["inner"].get("embeds") or []:
-                        if isinstance(emb.get("id"), bytes) and isinstance(emb.get("key"), bytes):
-                            self._keys[emb["id"]] = emb["key"]
-                elif t == REACT:
-                    for tgt in link_targets(r["inner"], "react"):
-                        reacts.setdefault(tgt, []).append(r)
-        for eid, r in posts.items():
-            parent = first_oid(r["inner"], "reply")
-            if parent is not None:
-                replies.setdefault(parent, []).append(eid)
-        return {"posts": posts, "replies": replies, "reacts": reacts, "names": names}
+    def index(self) -> Index:
+        """Every circle post and reaction I can read, looked up as asked:
+        {"posts": {eid: rec}, "replies": {parent: [eid]}, "reacts": {target:
+        [rec]}, "names": {cid: name}} (rec: `Circles.records`' item plus "cid")."""
+        names = {c["cid"]: c["name"] for c in self.circles.list() if c["kind"] == "posts"}
+        return Index(self.built(), self.app.repo.items, names)
 
     def card(self, eid: bytes, idx: dict, nested: bool = False, viewer: bytes | None = None) -> dict:
         app, me = self.app, viewer or self.app.me
@@ -161,13 +273,19 @@ class CirclePosts:
              n: int = 50) -> list[tuple[bytes, bytes]]:
         """Top-level posts (of one circle, or all), newest first, as (key, eid)
         rows that sort with Home's: the key is (created, owner, digest)."""
+        eng, names = idx.eng, idx["names"]
+        m, prefix = ("mb.cpost.by", (cid,)) if cid is not None else ("mb.cpost", ())
+        bound = (unckey(before)[0] + 1,) if before is not None else None
         out = []
-        for eid, r in idx["posts"].items():
-            if first_oid(r["inner"], "reply") is not None or (cid is not None and r["cid"] != cid):
-                continue
-            k = ckey(r["created"] or 0, *split_oid(eid))
-            if before is None or k < before:
-                out.append((k, eid))
+        while len(out) <= n:
+            got = eng.scan(m, prefix, before=bound, reverse=True, limit=2 * n + 2)
+            for _, v in got:
+                k = ckey(v["created"] or 0, *split_oid(v["id"]))
+                if v["cid"] in names and (before is None or k < before):
+                    out.append((k, v["id"]))
+            if len(got) < 2 * n + 2:
+                break
+            bound = got[-1][0]
         return sorted(out, reverse=True)[:n + 1]
 
     def thread(self, eid: bytes, idx: dict, viewer=None, muted=frozenset()) -> dict:
@@ -204,10 +322,10 @@ class CirclePosts:
         """A sealed image of a circle post, opened (None: not one we know)."""
         key = self._keys.get(oid)
         if key is None:
-            self.index()
-            key = self._keys.get(oid)
-            if key is None:
+            got = self.built().scan("mb.cblob", (oid,), limit=1)
+            if not got:
                 return None
+            key = got[0][1]["key"]
         ct = self.app.store.get_object(oid)
         if ct is None and fetch:
             from coulomb.sync import fetch_object_any, subscriptions

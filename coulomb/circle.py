@@ -17,9 +17,12 @@ to it: one AEAD under the circle's current epoch key, whatever its size.
   alike for everyone: a roster change beats a key rotation, a step that
   removes the other's author beats it, else the lower hash.
 
-Opened records live in memory only; device state (keys, rosters) is in a
-vault-sealed file beside the repository, and can be rebuilt from published
-welcomes and steps (they're sealed to the box key every device holds).
+Device state (keys, rosters) is in a vault-sealed file beside the
+repository, and can be rebuilt from published welcomes and steps (they're
+sealed to the box key every device holds). Records are opened into the
+device's private items (`coulomb.items`, app "circle", thread: the circle)
+as they arrive, and a circle's again when its keys change (`opened`): what
+they mean is apps' build rules over them (C.X.2).
 """
 
 from __future__ import annotations
@@ -44,7 +47,7 @@ from .box import (
 from .codec import decode, encode
 from .crypto import CryptoError
 from .dm import DMError
-from .ids import ckey, entity_of_key, prefix_range
+from .ids import entity_of_key, prefix_range
 from .index import tag_prefix
 from .sealed_state import SealedState
 
@@ -61,6 +64,10 @@ LATE_MS = DAY_MS  # records under a replaced key are read up to a day after the 
 WATCH = 3  # how far back up the chain a later-seen competing step can still win
 WRAP_CT_LEN = 32 + 16
 ROTATE = {"posts": WEEK_MS, "chat": DAY_MS}  # default key change period by kind (0: only on changes)
+APP = "circle"  # the app of opened circle records in the private items
+OPENER = "coulomb.circles"  # the opener's place in the store's change log (a weak consumer)
+OPENED = "circle.opened"  # items set: circle -> digest of the keys its records were opened with
+THREADS = "circle.threads"  # items config: the circles with opened records
 
 
 class CircleError(ValueError):
@@ -498,74 +505,129 @@ class Circles:
                 return kd, inner
         return None
 
+    # --- opened into items -------------------------------------------------------------
+
+    def opened(self):
+        """The private items (app "circle") brought up to date: records that
+        changed since the last time, opened; circles whose keys changed (or
+        that are gone), opened again (or dropped). O(what changed); after a
+        gap in the store's log (`Store.lost_changes`), everything again."""
+        repo = self.repo
+        items, store = repo.items, repo.store
+        cur = store.consumer_rev(OPENER)
+        lost = cur is None or store.lost_changes(cur)
+        changes = [] if lost else store.changes_since(cur)
+        seq = changes[-1][0] if changes else store.change_seq()
+        circles = {c["cid"]: c for c in self.st["circles"].values()}
+        threads = set(items.config(THREADS) or [])
+        with items.tx():
+            again = set(circles) | threads if lost else {
+                cid for cid in set(circles) | threads
+                if cid not in circles or items.mark_value(OPENED, cid) != _keys_digest(circles[cid])}
+            for cid in again:
+                self._reopen(cid, circles.get(cid))
+            todo = [k for _, kind, _, k in changes if kind == "entity"]
+            if todo:
+                tags = self._tags(circles)  # (every circle's: a record of one opened again may have changed too)
+                for eid in dict.fromkeys(todo):
+                    self._open_into(eid, tags)
+            if set(circles) != threads:
+                items.set_config(THREADS, sorted(circles))
+        with store.tx():
+            store.set_consumer_rev(OPENER, seq, weak=True)
+            store.prune_changes()
+
+    def _tags(self, circles: dict) -> dict:
+        """{(author, content tag): (circle, {key id: [epoch]})} of these circles."""
+        out = {}
+        for cid, c in circles.items():
+            for tb, (kids, members) in self._groups(c).items():
+                for author in members:
+                    out[(author, content_tag(tb, author))] = (cid, kids)
+        return out
+
+    def _item(self, cid: bytes, e, kd: dict, inner: dict) -> dict:
+        return {"id": e.id, "circle": cid, "from": e.owner, "at": e.created or 0, "edited": e.entry.get("m"),
+                "inner": inner, "epoch": kd["e"]}
+
+    def _put(self, x: dict) -> bool:
+        """Keep an opened record (written again only if it changed)."""
+        items = self.repo.items
+        if items.add(x, APP, x["circle"]):
+            return True
+        old = items.get(x["id"], APP)
+        if old != x:
+            items.update(x)
+            return True
+        return False
+
+    def _open_into(self, eid: bytes, tags: dict):
+        e = self.repo.store.entity(eid)
+        got = None
+        if e and e.live and e.type == SEALED and "circle" in (e.record.get("seal") or {}):
+            hit = tags.get((e.owner, e.record.get("tag")))
+            if hit is not None:
+                opened = self._open_member(e, hit[1])
+                if opened is not None:
+                    got = self._item(hit[0], e, *opened)
+        if got is not None:
+            self._put(got)
+        elif self.repo.items.get(eid, APP) is not None:  # (deleted, or no longer opens)
+            self.repo.items.remove(eid)
+
+    def _reopen(self, cid: bytes, c: dict | None):
+        """Every record of a circle opened again (its keys changed), or all dropped (it's gone)."""
+        items = self.repo.items
+        keep = set()
+        if c is not None:
+            seen = set()
+            for tb, (kids, members) in self._groups(c).items():
+                for author in members:
+                    for e in self._records(author, content_tag(tb, author)):
+                        got = None if e.id in seen else self._open_member(e, kids)
+                        if got is None:
+                            continue
+                        seen.add(e.id)
+                        self._put(self._item(cid, e, *got))
+                        keep.add(items.h(e.id))
+            items.mark(OPENED, cid, _keys_digest(c))
+        else:
+            items.unmark(OPENED, cid)
+        for h in items.thread_ids(cid):
+            if h not in keep:
+                x = items.get_hashed(h, APP)
+                if x is not None:
+                    items.remove(x["id"])
+
+    # --- reading (what's opened) -------------------------------------------------------------
+
     def records(self, cid: bytes, type_: str | None = None) -> list[dict]:
         """Live records of every member, opened and checked, oldest first:
         {"id", "author", "created", "edited", "inner", "epoch"}."""
-        c = self._c(cid, need="")
-        out, seen = [], set()
-        for tb, (kids, members) in self._groups(c).items():
-            for author in members:
-                for e in self._records(author, content_tag(tb, author)):
-                    got = None if e.id in seen else self._open_member(e, kids)
-                    if got is None or (type_ is not None and got[1]["type"] != type_):
-                        continue
-                    seen.add(e.id)
-                    out.append({"id": e.id, "author": author, "created": e.created, "edited": e.entry.get("m"),
-                                "inner": got[1], "epoch": got[0]["e"]})
-        return sorted(out, key=lambda x: (x["created"], x["id"]))
+        self._c(cid, need="")
+        self.opened()
+        out = [_record(x) for x in reversed(self.repo.items.in_thread(cid, 1 << 30))]
+        return [r for r in out if type_ is None or r["inner"]["type"] == type_]
 
     def newest(self, cid: bytes, before: tuple[int, bytes] | None = None):
         """Live records of every member, opened and checked, newest first
-        (older than `before`: (created, id)), read lazily: a page costs what
-        it holds (and the records it passes), however long the circle's history."""
-        import heapq
-
-        c = self._c(cid, need="")
-        store, streams = self.repo.store, []
-
-        def member(author, tag, kids):
-            lo, hi = prefix_range(tag_prefix(tag))
-            if before is not None:
-                hi = min(hi, ckey(SEALED, tag, before[0] + 1))
-            while True:
-                got = store.range("time", lo, hi, owner=author, limit=64, reverse=True)
-                for k, _ in got:
-                    e = store.entity(entity_of_key(k))
-                    if not (e and e.live and e.type == SEALED) or (
-                            before is not None and (e.created, e.id) >= before):
-                        continue
-                    yield (-e.created, _neg(e.id), e, kids, author)
-                if len(got) < 64:
-                    return
-                hi = got[-1][0]
-
-        for tb, (kids, members) in self._groups(c).items():
-            for author in members:
-                streams.append(member(author, content_tag(tb, author), kids))
-        seen = set()
-        for _, _, e, kids, author in heapq.merge(*streams):
-            if e.id in seen:
-                continue
-            got = self._open_member(e, kids)
-            if got is None:
-                continue
-            seen.add(e.id)
-            yield {"id": e.id, "author": author, "created": e.created, "edited": e.entry.get("m"),
-                   "inner": got[1], "epoch": got[0]["e"]}
+        (older than `before`: (created, id)), read a page at a time."""
+        self._c(cid, need="")
+        self.opened()
+        items = self.repo.items
+        while True:
+            page = items.in_thread(cid, 64, before)
+            for x in page:
+                yield _record(x)
+            if len(page) < 64:
+                return
+            before = (page[-1]["at"], page[-1]["id"])
 
     def find(self, eid: bytes) -> tuple[bytes, dict] | None:
         """(circle id, record) of a sealed circle record we can open."""
-        e = self.repo.store.entity(eid)
-        if not (e and e.live and e.type == SEALED and "circle" in (e.record.get("seal") or {})):
-            return None
-        tag = e.record.get("tag")
-        for c in self.st["circles"].values():
-            for tb, (kids, members) in self._groups(c).items():
-                if e.owner in members and content_tag(tb, e.owner) == tag:
-                    got = self._open_member(e, kids)
-                    if got is not None:
-                        return c["cid"], {"id": e.id, "author": e.owner, "created": e.created, "inner": got[1]}
-        return None
+        self.opened()
+        x = self.repo.items.get(eid, APP)
+        return (x["circle"], _record(x)) if x is not None else None
 
     # --- as a projection ---------------------------------------------------------------
 
@@ -825,6 +887,13 @@ class Circles:
         return changed
 
 
-def _neg(b: bytes) -> bytes:
-    """Bytes that sort the other way round (for merging newest first)."""
-    return bytes(255 - x for x in b)
+def _record(x: dict) -> dict:
+    """An opened circle item, as `Circles.records` gives it."""
+    return {"id": x["id"], "author": x["from"], "created": x["at"], "edited": x.get("edited"), "inner": x["inner"],
+            "epoch": x.get("epoch")}
+
+
+def _keys_digest(c: dict) -> bytes:
+    """What opening a circle's records depends on: each epoch's key, members and end."""
+    return hashlib.sha256(encode(sorted(
+        [hh, kd["k"], kd.get("until"), _iids(kd["roster"])] for hh, kd in c["keys"].items()))).digest()[:16]

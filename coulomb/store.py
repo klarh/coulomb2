@@ -85,6 +85,9 @@ CREATE TABLE IF NOT EXISTS held_ranges(map TEXT, lo BLOB, hi BLOB);
 """
 
 
+WEAK_KEEP = 200_000  # changes a weak consumer of the log may hold back (`set_consumer_rev`)
+
+
 class PurityError(RuntimeError):
     """A derivation rule read the store directly instead of through its ctx."""
 
@@ -97,6 +100,8 @@ class Store:
         if path != ":memory:":
             self.db.execute("PRAGMA journal_mode=WAL")
         self.db.executescript(SCHEMA)
+        if "weak" not in {r[1] for r in self.db.execute("PRAGMA table_info(consumers)")}:
+            self.db.execute("ALTER TABLE consumers ADD COLUMN weak INT NOT NULL DEFAULT 0")
         self.files: Files = files if files is not None else MemFiles()
         self.cache: Files = cache if cache is not None else MemFiles()  # device-private (engine values etc.)
         self._depth = 0
@@ -966,19 +971,32 @@ class Store:
         r = self.q1("SELECT rev FROM consumers WHERE name=?", name)
         return r[0] if r else None
 
-    def set_consumer_rev(self, name: str, rev: int):
-        self.db.execute("INSERT OR REPLACE INTO consumers VALUES(?,?)", (name, rev))
+    def set_consumer_rev(self, name: str, rev: int, weak: bool = False):
+        """A reader's place in the log. A weak one (private readers, which
+        may be locked for long) holds back pruning by at most `WEAK_KEEP`
+        changes: further behind, it finds the gap and reads everything again."""
+        self.db.execute("INSERT OR REPLACE INTO consumers(name, rev, weak) VALUES(?,?,?)", (name, rev, int(weak)))
 
     def drop_consumer(self, name: str):
         self.db.execute("DELETE FROM consumers WHERE name=?", (name,))
 
+    def lost_changes(self, rev: int) -> bool:
+        """Were changes after `rev` pruned (so a reader there missed some)?"""
+        seq = self.change_seq()
+        return seq > rev and (self.oldest_change() or seq + 1) > rev + 1
+
     def prune_changes(self):
-        """Drop log entries every registered consumer has seen (all, if none)."""
-        low = self.q1("SELECT MIN(rev) FROM consumers")[0]
-        if low is None:
+        """Drop log entries every consumer has seen (all, if none): weak
+        consumers count only within `WEAK_KEEP` of the newest."""
+        strong = self.q1("SELECT MIN(rev) FROM consumers WHERE weak=0")[0]
+        weak = self.q1("SELECT MIN(rev) FROM consumers WHERE weak=1")[0]
+        if weak is not None:
+            weak = max(weak, self.change_seq() - WEAK_KEEP)
+        lows = [x for x in (strong, weak) if x is not None]
+        if not lows:
             self.db.execute("DELETE FROM changes")
         else:
-            self.db.execute("DELETE FROM changes WHERE rev<=?", (low,))
+            self.db.execute("DELETE FROM changes WHERE rev<=?", (min(lows),))
 
     def set_config(self, name: str, value):
         if self.get_meta("config:" + name) != value:

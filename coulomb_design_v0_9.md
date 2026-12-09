@@ -3411,8 +3411,9 @@ by id, ref, sender and thread, the dedupe and retraction sets, and the backup st
 retraction by the sender scrubs the target's content on disk; that's storage, so it's the core's.
 Edits, reactions, replies, pages, unread counts, lists and search are an app's rules.
 
-The core opens circle posts into items as they arrive, and again for a circle whose keys or
-roster changed. Pairwise and group messages become items as they're received, as before.
+The core opens circle records into items as they arrive, and again for a circle whose keys or
+roster changed (and drops a circle's when it's forgotten). Pairwise and group messages become
+items as they're received.
 
 ### C.X.3 Books: where the engine keeps its work
 
@@ -3477,9 +3478,10 @@ each candidate against the message as it reads now.
 ### C.X.6 Order of work
 
 1. Done: the engine (`coulomb/derive.py`): books, index rules and their domains, scans,
-   identity dependencies. A sealed engine keeps its place in the public store's change log in
-   its own book, so a locked private tier holds back nothing; if the store pruned past it,
-   whatever read the store is checked again.
+   identity dependencies. Private readers of the public store's change log (a sealed engine,
+   the circle opener) are *weak* consumers: they hold back pruning by at most 200,000 changes,
+   so a private tier locked for long can't grow the log without bound; one that falls further
+   behind finds the gap and reads again everything that depended on the store.
 2. Done: private items in the core (`coulomb/items.py`), and the sealed engine over them.
    `dm.sqlite` moves into `items.sqlite` the first time it's opened, keeping its key, so its
    sets carry over.
@@ -3487,7 +3489,10 @@ each candidate against the message as it reads now.
    protocol, `dmlog` is gone, and message search is an index rule following the device's
    policy. Cost: about 1 ms a message to build everything once (the move from `dm.sqlite`, or
    a new rule revision), and a few ms per message after; pages cost what they hold.
-4. Circle posts opened into items by the core; circle chats and circle feeds as rules.
+4. Done: circle records opened into items by the core (`Circles.opened`: what changed, and a
+   circle again when its keys change); circle chats (`chat/history.py`) and the microblog's
+   circle feed (`microblog/circles.py`, a sealed engine of its own) as rules, so a circle's
+   page, unread count or thread costs what it shows.
 5. Rooms as rules.
 6. Search as index rules, with the device's storage policy; `wordindex` and `chat/search.py`'s
    indexing go.

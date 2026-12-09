@@ -156,12 +156,24 @@ def test_order_by_time_inside_sealed_maps(world, tmp_path):
 
 
 def test_a_sealed_engine_holds_nothing_back_and_catches_up(world):
-    """Its place in the public store's log is its own: the store prunes past
-    it freely, and what read the store is checked again after such a gap."""
+    """Its place in the public store's log holds back pruning only so far:
+    past that, what read the store is checked again."""
+    from coulomb import store as store_mod
+
     alice = world.identity("alice")
     items = Items(None)
     eng = _engine(alice.store, items)
-    assert alice.store.consumer_rev("priv") is None
+    assert alice.store.q1("SELECT weak FROM consumers WHERE name='priv'") == (1,)
+    seq = alice.store.change_seq()
+    alice.create({"type": POST, "text": "held"})
+    alice.store.prune_changes()
+    assert alice.store.oldest_change() is not None and alice.store.oldest_change() <= seq + 1  # (held back)
+    old, store_mod.WEAK_KEEP = store_mod.WEAK_KEEP, 0
+    try:
+        alice.store.prune_changes()
+        assert alice.store.oldest_change() is None  # (but only so far)
+    finally:
+        store_mod.WEAK_KEEP = old
     alice.create({"type": POST, "text": "first"})
     eng.refresh()
     assert eng.get("notes.latest_public@1", 1) == ["first"]

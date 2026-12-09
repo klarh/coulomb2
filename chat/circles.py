@@ -52,20 +52,14 @@ class CircleChats:
                 "space": r["kind"] == "posts"}  # (a circle's own chat, shown in its space)
 
     def groups(self) -> list[dict]:
-        out = []
+        out, h = [], self.chat.history
         for c in self.joined():
             gid = PREFIX + c["cid"].hex()
-            x = self._newest_message(c["cid"])
+            x = h.circle_latest(c["cid"])
             last = "" if x is None else str(x["inner"].get("text", "")) or (
                 "an image" if x["inner"].get("embeds") else "")
-            out.append({**self.group(gid), "at": x["created"] or 0 if x else 0, "last": last,
-                        "unread": self.unread(gid)})
+            out.append({**self.group(gid), "at": x["at"] if x else 0, "last": last, "unread": self.unread(gid)})
         return out
-
-    def _newest_message(self, cid: bytes) -> dict | None:
-        from .app import MESSAGE
-
-        return next((r for r in self.circles.newest(cid) if r["inner"]["type"] == MESSAGE), None)
 
     def create(self, name: str, iids: list[bytes]) -> str:
         cid = self.circles.create(name, kind="chat")
@@ -98,69 +92,19 @@ class CircleChats:
     # --- messages ---------------------------------------------------------------------------
 
     def items(self, gid: str) -> list[dict]:
-        """Every message, folded as `Messenger.messages` folds a conversation's
-        (what a view shows comes from `page`)."""
+        """Every message, folded as `chat.history` folds a conversation's."""
         return [x for x in self.page(gid, None)[0] if "notice" not in x]
 
     def page(self, gid: str, limit: int | None = 50, before: tuple | None = None,
              after: tuple | None = None) -> tuple[list[dict], bool]:
         """(the newest `limit` messages older than `before` ((at, id)), with
         their reactions and the joins and leaves in their span, oldest first;
-        whether older messages exist). Read from the newest record down: a
-        reaction is newer than what it's aimed at."""
-        from .app import MESSAGE
-
-        cid = self._c(gid)
-        out, reacts, older = [], [], False
-        for r in self.circles.newest(cid):
-            t = r["inner"]["type"]
-            if after is not None and (r["created"] or 0, r["id"]) < tuple(after):
-                older = t == MESSAGE or any(
-                    x["inner"]["type"] == MESSAGE for x in self.circles.newest(cid, (r["created"] or 0, r["id"])))
-                break
-            if t == REACT:
-                reacts.append(r)
-            elif t == MESSAGE and (before is None or (r["created"] or 0, r["id"]) < tuple(before)):
-                out.append(r)
-                if limit is not None and len(out) > limit:
-                    break
-        more = older or (limit is not None and len(out) > limit)
-        out = out[:limit] if limit is not None else out
-        by_ref, shown = {}, []
-        for r in reversed(out):
-            y = self._shown_record(r)
-            shown.append(y)
-            by_ref[r["id"]] = y
-        for r in reversed(reacts):
-            y, key = by_ref.get(r["inner"].get("to")), r["inner"].get("key")
-            if y and isinstance(key, str) and 0 < len(key) <= REACTION_MAX:
-                who = y["reactions"].setdefault(key, [])
-                if r["author"] not in who:
-                    who.append(r["author"])
-        for y in shown:
-            rp = y["inner"].get("reply")
-            if isinstance(rp, bytes):
-                t = by_ref.get(rp) or self._record(cid, rp)
-                if t is not None:
-                    y["reply_to"] = t
+        whether older messages exist)."""
+        shown, more = self.chat.history.circle_page(self._c(gid), limit, before, after)
         if shown:
             lo, hi = (shown[0]["at"] if more else 0), (before[0] if before else None)
             shown += [n for n in self.notices(gid) if n["at"] >= lo and (hi is None or n["at"] < hi)]
         return sorted(shown, key=lambda x: x["at"]), more
-
-    @staticmethod
-    def _shown_record(r: dict) -> dict:
-        return {"id": r["id"], "ref": r["id"], "from": r["author"], "at": r["created"] or 0, "inner": r["inner"],
-                "edited": r["edited"] if r["edited"] != r["created"] else None, "deleted": False, "reactions": {}}
-
-    def _record(self, cid: bytes, eid: bytes) -> dict | None:
-        """One message of the circle, by its id (without its reactions)."""
-        got = self.circles.find(eid)
-        if got is None or got[0] != cid:
-            return None
-        r = got[1]
-        e = self.chat.repo.store.entity(eid)
-        return self._shown_record({**r, "edited": e.entry.get("m") if e else None})
 
     def notices(self, gid: str) -> list[dict]:
         """Who joined and left, as the other groups' notices."""
@@ -168,7 +112,7 @@ class CircleChats:
                 for i, x in enumerate(self.circles.changes(self._c(gid)))]
 
     def find(self, gid: str, ref: bytes) -> dict | None:
-        return self._record(self._c(gid), ref)
+        return self.chat.history.circle_find(self._c(gid), ref)
 
     def send(self, gid: str, message: dict) -> bytes:
         return self.circles.seal(self._c(gid), message)
@@ -192,8 +136,8 @@ class CircleChats:
         cid = self._c(gid)
         if not (isinstance(key, str) and 0 < len(key) <= REACTION_MAX):
             raise ValueError("not a reaction")
-        mine = [r["id"] for r in self.circles.records(cid, REACT)
-                if r["author"] == self.chat.me and r["inner"].get("to") == ref and r["inner"].get("key") == key]
+        mine = [r["id"] for r in self.chat.history.circle_reactions(cid, ref)
+                if r["from"] == self.chat.me and r["key"] == key]
         if on:
             return mine[0] if mine else self.circles.seal(cid, {"type": REACT, "to": ref, "key": key})
         for eid in mine:
@@ -203,18 +147,11 @@ class CircleChats:
     # --- read marks (this device's) -----------------------------------------------------------
 
     def mark_read(self, gid: str):
-        x = self._newest_message(self._c(gid))
-        self.chat.history.set_read_mark(gid, x["created"] or 0 if x else 0)
+        x = self.chat.history.circle_latest(self._c(gid))
+        self.chat.history.set_read_mark(gid, x["at"] if x else 0)
 
     def unread(self, gid: str) -> int:
-        from .app import MESSAGE
-
-        mark, n = self.chat.history.read_mark(gid), 0
-        for r in self.circles.newest(self._c(gid)):
-            if (r["created"] or 0) <= mark:
-                break
-            n += r["inner"]["type"] == MESSAGE and r["author"] != self.chat.me
-        return n
+        return self.chat.history.circle_unread(self._c(gid), gid)
 
     def mark(self) -> tuple:
         # (any change to the store: a circle's records, or their edits; cheap, if sometimes early)

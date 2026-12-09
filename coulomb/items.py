@@ -221,6 +221,11 @@ class Items:
             args += [before[0], before[0], self.h(before[1])]
         return self._rows(sql + " ORDER BY at DESC, id DESC LIMIT ?", *args, limit)
 
+    def thread_ids(self, thread) -> list[bytes]:
+        """The keyed hashes of a thread's items."""
+        self._check()
+        return [h for (h,) in self.db.execute("SELECT id FROM items WHERE thread=?", (self.h(thread),))]
+
     def last(self) -> dict | None:
         """The item kept most recently."""
         got = self._rows("SELECT data FROM items ORDER BY seq DESC LIMIT 1")
