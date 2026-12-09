@@ -1652,16 +1652,16 @@ pair(A, B, nA, nB, epoch) = HKDF-SHA256(X25519(A.tag_priv_nA, B.tag_pub_nB),
   to how much was ever said. Older state, with the history in the sealed blob, moves out on
   first read.
 - **Search is each device's own.** Messages are sealed end to end, so no service can index them;
-  every device indexes the history it holds, in the same file (`words`: a word's first 2 to 10
-  characters, folded for case and accents, as 8-byte keyed hashes; CJK as pairs of characters).
-  The index only proposes; `Messenger.search` checks each candidate against the message as it
-  reads now (edits, deletions), so collisions and stale words never show. What the file gives
-  away is how often hashed words occur together. History from before the index is added newest
-  first, a batch per sync. The web pages search whichever device holds the messages: the server's,
-  or the browser device's (C.L.7). Circle posts and the rooms a device is in are indexed the same
-  way in `private/search.sqlite` (`wordindex`: record ids sealed under the private vault), fed from
-  the store's change log; `chat.search` merges the three by (time, key).
-- **What a device indexes is its own choice** (`chat.search` policy, kept in that file): messages,
+  every device indexes what it holds, as background index rules of chat's sealed engine in the
+  items file (C.X): `chat.words` (messages), `circle.words` (circle records), `room.words` (the
+  rooms' messages), each keyed by a word's first 2 to 10 characters, folded for case and accents
+  (CJK as pairs of characters), blinded by the book. The index only proposes; each candidate is
+  checked against what it is now (edits, deletions, moderation, a circle left), so collisions and
+  stale words never show. What the file gives away is how often hashed words occur together.
+  What was held before is added a batch per sync. One query reads the rarest term of each map and
+  merges them by (time, key). The web pages search whichever device holds the messages: the
+  server's, or the browser device's (C.L.7).
+- **What a device indexes is its own choice** (`chat.search` policy, kept in the items file): messages,
   circle posts, rooms; how far back (`days`); how much room (`max_mb`: 200 by default, 50 for the
   browser device, whose state is uploaded). Over the limit, the oldest leave first and a floor
   keeps older ones out until the limit moves. Other schemes (per-conversation choices, an index
@@ -3498,6 +3498,7 @@ each candidate against the message as it reads now.
    what's hidden are views over them. A new message or reaction rebuilds its own entries and the
    one message it's aimed at; a ban rebuilds that person's messages. The sequencer's order and
    the device's read marks are applied as a page is read.
-6. Search as index rules, with the device's storage policy; `wordindex` and `chat/search.py`'s
-   indexing go.
+6. Done: search as index rules of chat's engine for messages, circle records and rooms, with
+   the device's policy applied by dropping and touching entries (`set_search`); `wordindex`,
+   `search.sqlite` (its policy carried over) and `chat/search.py`'s own indexing are gone.
 7. Subscriptions as a rule; the projection hooks go.

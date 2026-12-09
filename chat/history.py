@@ -20,14 +20,20 @@ and of circle chats (C.C.6), over the circle records the core opened (app "circl
     circle.react  (circle, target, at, id)   reactions
     circle.msg    (circle, at, id) -> shown  each message, with its reactions and what it replies to
     circle.unread (circle, at, id)           others' messages
+    circle.words  (word prefix, at, id)      search: circle records' text
+
+and the search of rooms (their rules: `chat.rooms`):
+
+    room.words    (word prefix, at, id) -> id   each message's text, as the room shows it
 
 What a view shows comes from queries of these maps (`page`, `unread`,
 `conversations`, `search`): each reads what it returns, however long the
 history. Read marks are this device's, kept as a set in the items file.
 
-Search (C.B.7) follows the device's policy (`set_search`): whether
-messages are indexed, and the time below which they aren't (`floor`). The
-rule reads it lazily, so a change moves only the entries it concerns.
+Search (C.B.7) follows the device's policy (`set_search`): which of
+messages, circle records and rooms are indexed, and the time below which
+nothing is (`floor`). The word rules read it lazily, so a change moves only
+the entries it concerns.
 """
 
 from __future__ import annotations
@@ -35,7 +41,7 @@ from __future__ import annotations
 import weakref
 
 from coulomb.circle import APP as CIRCLE
-from coulomb.derive import Engine, Groups, Items
+from coulomb.derive import Engine, Entities, Groups, Items
 from coulomb.dm import (
     APP,
     CIRCLE_INVITE,
@@ -56,18 +62,21 @@ from coulomb.dm import (
     SILENT,
     item_kind,
 )
-from coulomb.ids import ckey, unckey
+from coulomb.ids import ckey, entity_of_key, prefix_range, unckey
+from coulomb.index import links_prefix, time_prefix
 from coulomb.items import scrub
 from coulomb.words import PREFIX, checked, matches, query_terms, word_keys
 
 from .app import MESSAGE
 from .circles import REACT as CIRCLE_REACT
+from .rooms import SAY, _room_of
 from .rooms import rules as room_rules
 
 NS = "chat"
 NOT_LISTED = (RESET, RESEND, MLS_REJOIN, GROUP, MLS_WELCOME, CIRCLE_INVITE, *CONTROL)
 READ = "chat.read"  # the set of read marks: conversation -> at (8 bytes)
-SEARCH = "chat.search"  # config: {"on", "floor"}
+SEARCH = "chat.search"  # config: {"messages", "circles", "rooms": indexed?, "floor"}
+WORDS = {"messages": "chat.words", "circles": "circle.words", "rooms": "room.words"}  # (search: each source's map)
 BUILD = 500  # background index memos a query builds at most first (search: new messages)
 
 
@@ -202,14 +211,44 @@ def rules(eng: Engine, me: bytes):
 
     @eng.index("chat.words", dm, background=True)
     def words(ctx, iid):
-        p = ctx.config(SEARCH, None, lazy=True) or {}
+        p = _policy(ctx.config(SEARCH, None, lazy=True))
         x = item(ctx, iid)
-        if not p.get("on", True) or not content(x) or x.get("deleted") or x["at"] < p.get("floor", 0):
+        if not p["messages"] or not content(x) or x.get("deleted") or x["at"] < p.get("floor", 0):
             return []
         y = ctx.lookup("chat.msg", (x["conv"], x["at"], iid))
         if y is None or y.get("deleted"):
             return []
         return [((k, x["at"], iid), None) for k in sorted(word_keys(item_text(y)))]
+
+
+def _policy(p: dict | None) -> dict:
+    """The search policy as kept (an older one said only "on", of messages)."""
+    p = p or {}
+    return {"messages": bool(p.get("messages", p.get("on", True))), "circles": bool(p.get("circles", True)),
+            "rooms": bool(p.get("rooms", True)), "floor": int(p.get("floor", 0))}
+
+
+def search_rules(eng: Engine):
+    @eng.index("circle.words", Items(CIRCLE), background=True)
+    def circle_words(ctx, iid):
+        p = _policy(ctx.config(SEARCH, None, lazy=True))
+        x = ctx.item(iid)
+        text = x["inner"].get("text") if x is not None else None
+        if not p["circles"] or not isinstance(text, str) or x["at"] < p["floor"]:
+            return []
+        return [((k, x["at"], iid), None) for k in sorted(word_keys(text))]
+
+    @eng.index("room.words", Entities("links", links_prefix("room")), background=True)
+    def room_words(ctx, eid):
+        p = _policy(ctx.config(SEARCH, None, lazy=True))
+        e = ctx.entity(eid)
+        if not p["rooms"] or e is None or not e.live or e.type != SAY or not e.record or (e.created or 0) < p["floor"]:
+            return []
+        rid = _room_of(e.record)
+        y = ctx.lookup("room.msg", (rid, e.created or 0, eid)) if rid is not None else None
+        if y is None:
+            return []
+        return [((k, y["at"], eid), eid) for k in sorted(word_keys(y["text"]))]
 
 
 def circle_shown(x: dict) -> dict:
@@ -288,6 +327,7 @@ class History:
             rules(eng, self.repo.iid)
             circle_rules(eng, self.repo.iid)
             room_rules(eng, self.repo.iid)
+            search_rules(eng)
             self._eng, self._items = eng, items
             self._move_reads()
         return self._eng
@@ -449,38 +489,110 @@ class History:
     # --- search ---------------------------------------------------------------------------
 
     def search_policy(self) -> dict:
-        return {"on": True, "floor": 0, **(self.items.config(SEARCH) or {})}
+        return _policy(self.items.config(SEARCH))
 
-    def set_search(self, on: bool, floor: int):
-        """What's indexed: messages at or after `floor`, if `on`. Entries no
-        longer wanted leave now; those wanted again are built a batch at a
-        time (`upkeep`)."""
-        eng, items = self.engine, self.items
+    def _ids(self, source: str, lo: int | None = None, hi: int | None = None) -> tuple[list, bool]:
+        """(the domain keys of a source's words at times in [lo, hi), whether they're keyed hashes)."""
+        if source == "rooms":
+            lo_k = ckey(SAY, lo) if lo else prefix_range(time_prefix(SAY))[0]
+            hi_k = ckey(SAY, hi) if hi is not None else prefix_range(time_prefix(SAY))[1]
+            return [entity_of_key(k) for k, _ in self.repo.store.range("time", lo_k, hi_k)], False
+        return self.items.hashed_ids(APP if source == "messages" else CIRCLE, lo=lo, hi=hi), True
+
+    def set_search(self, floor: int, **sources: bool):
+        """What's indexed: `sources` (messages, circles, rooms: each on or
+        off) at or after `floor`. Entries no longer wanted leave now; those
+        wanted again are built a batch at a time (`upkeep`)."""
+        eng = self.engine
         old = self.search_policy()
-        new = {"on": bool(on), "floor": int(floor)}
+        new = {**old, **{k: bool(v) for k, v in sources.items() if k in WORDS}, "floor": int(floor)}
         if new == old:
             return
-        items.set_config(SEARCH, new)
-        if not new["on"]:
-            eng.drop_entries("chat.words", items.hashed_ids(APP), hashed=True)
-        elif not old["on"]:
-            eng.touch("chat.words", items.hashed_ids(APP, lo=new["floor"]), hashed=True)
-        elif new["floor"] > old["floor"]:
-            eng.drop_entries("chat.words", items.hashed_ids(APP, lo=old["floor"], hi=new["floor"]), hashed=True)
-        elif new["floor"] < old["floor"]:
-            eng.touch("chat.words", items.hashed_ids(APP, lo=new["floor"], hi=old["floor"]), hashed=True)
+        self.items.set_config(SEARCH, new)
+        for source, map_ in WORDS.items():
+            if not new[source]:
+                if old[source]:
+                    eng.clear_index(map_)
+                continue
+            if not old[source]:
+                keys, hashed = self._ids(source, lo=new["floor"])
+                eng.touch(map_, keys, hashed=hashed)
+            elif new["floor"] > old["floor"]:
+                keys, hashed = self._ids(source, lo=old["floor"], hi=new["floor"])
+                eng.drop_entries(map_, keys, hashed=hashed)
+            elif new["floor"] < old["floor"]:
+                keys, hashed = self._ids(source, lo=new["floor"], hi=old["floor"])
+                eng.touch(map_, keys, hashed=hashed)
 
     def upkeep(self, budget: int = BUILD) -> int:
-        """Build up to `budget` of the search index's waiting entries; how many wait still."""
+        """Build up to `budget` of the search indexes' waiting entries; how many wait still."""
         eng = self.built(budget)
-        return eng.pending("chat.words")
+        return sum(eng.pending(m) for m in WORDS.values())
 
     def index_rows(self) -> int:
-        return self.engine.rows("chat.words")
+        eng = self.engine
+        return sum(eng.rows(m) for m in WORDS.values())
 
     def nth_oldest(self, n: int) -> int | None:
-        """The time of the `n`th oldest message indexed (about: of those at or after the floor)."""
-        return self.items.nth_at(APP, n, self.search_policy()["floor"])
+        """About the time of the `n`th oldest record indexed (of each source
+        indexed, at or after the floor: the earliest of those)."""
+        p = self.search_policy()
+        got = []
+        if p["messages"]:
+            got.append(self.items.nth_at(APP, n, p["floor"]))
+        if p["circles"]:
+            got.append(self.items.nth_at(CIRCLE, n, p["floor"]))
+        if p["rooms"]:
+            rows = self.repo.store.range("time", ckey(SAY, p["floor"]), prefix_range(time_prefix(SAY))[1],
+                                         limit=n + 1)
+            got.append(unckey(rows[n][0])[1] if len(rows) > n else None)
+        got = [a for a in got if a is not None]
+        return min(got) if got else None
+
+    def search_words(self, terms: list[str], checks: dict, limit: int = 20, before: tuple | None = None) \
+            -> tuple[list[dict], tuple | None]:
+        """What the word maps propose for every term, checked, newest first.
+        `checks`: {map: check(at, hid, value, has) -> dict to show or None}
+        (hid: the entry's id element as kept; has(id): whether the other
+        terms' entries are there for that id). Returns (up to `limit`, each
+        with "place"; the `before` for more, or None)."""
+        if not terms or not checks:
+            return [], None
+        eng = self.built(BUILD)
+        keys = list(dict.fromkeys(t[:PREFIX] for t in terms))
+        plans = []
+        for map_, check in checks.items():
+            rare = min(keys, key=lambda k, m=map_: eng.count(m, (k,)))
+            plans.append((map_, rare, [k for k in keys if k != rare], eng.key((rare,)), check))
+
+        def fetch(n, cursor):
+            rows = []
+            for map_, rare, others, base, check in plans:
+                bound = base + ckey(*cursor) if cursor is not None else None
+                for place, v in eng.scan(map_, (rare,), before=bound, reverse=True, limit=n):
+                    _, at, hid = unckey(place)
+                    rows.append(((at, hid), (map_, others, check, at, hid, v)))
+            rows.sort(key=lambda r: r[0], reverse=True)
+            return rows[:n]
+
+        def check(cand):
+            map_, others, fn, at, hid, v = cand
+            return fn(at, hid, v, lambda id_: all(eng.has(map_, (k, at, id_)) for k in others))
+
+        return checked(fetch, check, limit, before)
+
+    def message_hit(self, terms: list[str]):
+        """A `search_words` check of messages: the message as it reads now."""
+        eng = self.engine
+
+        def check(at, hid, _v, has):
+            x = self.items.get_hashed(hid, APP)
+            if x is None or not has(x["id"]):
+                return None
+            y = eng.lookup("chat.msg", (x["conv"], at, x["id"]))
+            return y if y is not None and not y.get("deleted") and matches(terms, item_text(y)) else None
+
+        return check
 
     def search(self, q: str, limit: int = 20, before: tuple[int, bytes] | None = None) \
             -> tuple[list[dict], tuple[int, bytes] | None]:
@@ -489,28 +601,6 @@ class History:
         Returns (items folded as in `page`, each with "conv" and "place" (its
         (at, key) in this order); the `before` for more, or None)."""
         terms = query_terms(q)
-        if not terms or not self.search_policy()["on"]:
+        if not terms or not self.search_policy()["messages"]:
             return [], None
-        eng = self.built(BUILD)
-        keys = list(dict.fromkeys(t[:PREFIX] for t in terms))
-        rare = min(keys, key=lambda k: eng.count("chat.words", (k,)))
-        others = [k for k in keys if k != rare]
-        base = eng.key((rare,))
-
-        def fetch(n, cursor):
-            bound = base + ckey(*cursor) if cursor is not None else None
-            out = []
-            for place, _ in eng.scan("chat.words", (rare,), before=bound, reverse=True, limit=n):
-                _, at, hid = unckey(place)
-                out.append(((at, hid), (at, hid)))
-            return out
-
-        def check(cand):
-            at, hid = cand
-            x = self.items.get_hashed(hid, APP)
-            if x is None or not all(eng.has("chat.words", (k, at, x["id"])) for k in others):
-                return None
-            y = eng.lookup("chat.msg", (x["conv"], at, x["id"]))
-            return y if y is not None and not y.get("deleted") and matches(terms, item_text(y)) else None
-
-        return checked(fetch, check, limit, before)
+        return self.search_words(terms, {WORDS["messages"]: self.message_hit(terms)}, limit, before)
