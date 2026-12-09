@@ -279,7 +279,7 @@ class App:
         new = syndication.clean({"websub": websub, "webmention": webmention, "bridgy": bridgy, "mentions": mentions})
         was = self.settings()["syndication"]
         if (new.get("bridgy") or new.get("mentions")) and not (was.get("bridgy") or was.get("mentions")):
-            self.store.set_meta("syndication.sent_upto", self._newest_post_ms())  # (from now on, not the past)
+            self.store.set_state("syndication.sent_upto", self._newest_post_ms())  # (from now on, not the past)
         self._set_setting(syndication=new)
         self._syndication_config(new)
 
@@ -309,16 +309,16 @@ class App:
         if s.get("websub"):
             self.engine.refresh()
             digest = hashlib.sha256(self.engine.get("microblog.atom@1", None).encode()).hexdigest()
-            if self.store.get_meta("syndication.feed") != digest:
+            if self.store.state("syndication.feed") != digest:
                 try:
                     syndication.ping_hub(s["websub"], [base + "feed.xml", base + "feed.json"], allow)
-                    self.store.set_meta("syndication.feed", digest)
+                    self.store.set_state("syndication.feed", digest)
                     out["pinged"] = True
                 except FetchError as e:
                     log(f"hub: {e}")
         if not (s.get("bridgy") or s.get("mentions")):
             return out
-        upto = self.store.get_meta("syndication.sent_upto", 0)
+        upto = self.store.state("syndication.sent_upto", 0)
         new = []
         for k, _ in self.store.range("time", *prefix_range(time_prefix(POST)), owner=self.me, reverse=True,
                                      limit=ATOM_ENTRIES):
@@ -344,7 +344,7 @@ class App:
                 except FetchError as ex:
                     out["failed"] += 1
                     log(f"webmention to {target}: {ex}")
-            self.store.set_meta("syndication.sent_upto", e.entry["m"])
+            self.store.set_state("syndication.sent_upto", e.entry["m"])
         return out
 
     def set_labeling(self, on: bool):
@@ -397,7 +397,7 @@ class App:
                 self.repo.create(schema.follow(iid, [location]))
             else:
                 self._private().put({"type": FOLLOW, "follow": iid, "locations": [location]})
-        self.store.set_meta("microblog.window:" + iid.hex(), recent_days)
+        self.store.set_state("microblog.window:" + iid.hex(), recent_days)
         self.subscribe()
         self._note_location(iid, location)
 
@@ -558,7 +558,7 @@ class App:
         return [r["entity"] for _, r in reversed(self._box(BOOKMARK)) if isinstance(r.get("entity"), bytes)]
 
     def selections(self, iid: bytes) -> list[Selection]:
-        days = self.store.get_meta("microblog.window:" + iid.hex())
+        days = self.store.state("microblog.window:" + iid.hex())
         if days is None:
             return [ALL]
         if iid in self.labelers():
@@ -871,11 +871,11 @@ class App:
     def unseen(self) -> int:
         """How many notifications arrived since they were last looked at
         (`mark_seen`), by when they were made."""
-        seen = self.store.get_meta(self.SEEN, 0)
+        seen = self.store.state(self.SEEN, 0)
         return sum(1 for x in self.notifications(None) if (x.entity.created or 0) > seen)
 
     def mark_seen(self):
-        self.store.set_meta(self.SEEN, self.repo.clock())
+        self.store.set_state(self.SEEN, self.repo.clock())
 
     def _note(self, x: Notification) -> dict:
         """A notification for an app: who did what, with the post it's

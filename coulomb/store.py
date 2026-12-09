@@ -88,6 +88,12 @@ CREATE TABLE IF NOT EXISTS held_ranges(map TEXT, lo BLOB, hi BLOB);
 WEAK_KEEP = 200_000  # changes a weak consumer of the log may hold back (`set_consumer_rev`)
 
 
+def _state_path(name: str) -> str:
+    from urllib.parse import quote
+
+    return "device/" + quote(name, safe="")
+
+
 class PurityError(RuntimeError):
     """A derivation rule read the store directly instead of through its ctx."""
 
@@ -176,6 +182,33 @@ class Store:
 
     def set_meta(self, k, v):
         self.db.execute("INSERT OR REPLACE INTO meta VALUES(?,?)", (k, encode(v)))
+
+    # --- device state (files: what a rebuilt index can't work out) ----------------
+
+    def state(self, name: str, default=None):
+        """Device state an app keeps (a choice, a place in an outbox, what's
+        been sent): a file of the device's own (`cache/device/`), so a
+        rebuilt index keeps it -- unlike `meta`, which is the index's. (Kept
+        in `meta` before: moved the first time it's read.)"""
+        data = self.state_raw(name)
+        if data is not None:
+            return decode(data)
+        old = self.q1("SELECT v FROM meta WHERE k=?", name)
+        if old is None:
+            return default
+        v = decode(old[0])
+        self.set_state(name, v)
+        self.db.execute("DELETE FROM meta WHERE k=?", (name,))
+        return default if v is None else v
+
+    def state_raw(self, name: str) -> bytes | None:
+        return self.cache.get(_state_path(name))
+
+    def set_state(self, name: str, value):
+        if value is None:
+            self.cache.delete(_state_path(name))
+        else:
+            self.cache.put(_state_path(name), encode(value))
 
     # --- files and the publication journal -------------------------------------
 

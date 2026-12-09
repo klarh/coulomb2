@@ -944,6 +944,8 @@ The app needed no app-specific index. Replies, quotes, mentions, tags, likes, re
 
 The test compares entities, emissions, roots and node refcounts before and after, and checks that the next build signs nothing new. Engine memos are a cache and are not recovered.
 
+Device state that no file of the repository says is files of the device's own, not index rows: subscriptions (`cache/subs.cbor`), and what apps keep through `Store.state` (`cache/device/`: how far posts were syndicated, a follow's time window, the rooms' outbox, logs and read marks, when notifications were last seen). `meta` holds only what a rebuild works out again. The private tier's items are files the same way (C.X.2).
+
 **Publish journal.** Every file write or delete appends to a journal. Each target has a cursor, so `publish` sends exactly the paths changed since that target's last publish (a new target gets a full listing once). Order: immutable content, then mutable heads with `mine` last, then deletes. Nothing hashes or enumerates the whole file set.
 
 **Build is incremental end to end.**
