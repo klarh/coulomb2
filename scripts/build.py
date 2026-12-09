@@ -11,6 +11,13 @@
                               an old C library (glibc 2.28: RHEL 8, Debian 11, Ubuntu 20.04 on)
     scripts/build.py android  the Android app (a debug APK), built by Briefcase in a podman
                               container that holds the JDK and the Android SDK
+    scripts/build.py android-release [aab|apk]   the same, a release build signed with your
+                              key (default aab, for Google Play; apk to install directly):
+                                COULOMB_ANDROID_KEYSTORE   the keystore file (.jks or .keystore)
+                                COULOMB_ANDROID_KEY_ALIAS  the key in it (default "upload")
+                                COULOMB_ANDROID_KEYSTORE_PASS  its password (else you're asked)
+                              Only the keystore file goes into the container, read-only; the
+                              password is passed in the environment, never on a command line.
 
 Needs uv. Nuitka also needs a C compiler; it doesn't cross-compile.
 """
@@ -103,8 +110,8 @@ BRIEFCASE = "0.4.8"
 ANDROID_IMAGE = "localhost/coulomb-android-builder"
 ANDROID_TOOLS = "15641748"  # (the SDK's command-line tools: the one Briefcase downloads)
 ANDROID_TOOLS_SHA256 = "a66d5ef0238fc0162e9c1446602ce0dd41702d4dd7a94d2ce42d12b7f80baf7e"
-ANDROID_PACKAGES = ("cmdline-tools;21.0", "platform-tools", "platforms;android-37.0",
-                    "build-tools;36.0.0",  # (the Android Gradle plugin's)
+BUILD_TOOLS = "36.0.0"  # (the Android Gradle plugin's)
+ANDROID_PACKAGES = ("cmdline-tools;21.0", "platform-tools", "platforms;android-37.0", f"build-tools;{BUILD_TOOLS}",
                     "emulator")  # (Briefcase installs it before any build)
 ANDROID_CONTAINERFILE = f"""FROM docker.io/library/eclipse-temurin:17-jdk-noble
 RUN apt-get update -qq && apt-get install -y -qq --no-install-recommends git unzip curl ca-certificates \\
@@ -125,21 +132,58 @@ ENV BRIEFCASE_HOME=/cache/briefcase GRADLE_USER_HOME=/cache/gradle UV_CACHE_DIR=
 """
 
 
-def android():
-    """A debug APK into dist/. Only the sources go into the container (not keys or
-    environments); the build is kept in the volume, so later ones are quicker."""
+ANDROID_OUT = "build/coulomb_app/android/gradle/app/build/outputs"
+
+
+def _android_run(then: str, mounts=(), env=()):
+    """Build the image, bring the app in the volume up to date with the sources
+    (only they go into the container: not keys or environments), then `then`."""
     subprocess.run(["podman", "build", "-t", ANDROID_IMAGE, "-f", "-"], input=ANDROID_CONTAINERFILE, text=True,
                    check=True)
     DIST.mkdir(exist_ok=True)
     sources = " ".join((*PACKAGES, "tests", "pyproject.toml", "README.md"))
-    apk = "build/coulomb_app/android/gradle/app/build/outputs/apk/debug/app-debug.apk"
     run("podman", "run", "--rm", "-v", f"{ROOT}:/src:ro", "-v", f"{DIST}:/out", "-v", "coulomb-android:/cache",
+        *mounts, *(a for name in env for a in ("-e", name)),  # (`-e NAME`: its value from our environment)
         "--security-opt", "label=disable", ANDROID_IMAGE, "sh", "-ec",
         "mkdir -p /cache/briefcase /cache/work && cd /cache/work && "
         f"rm -rf {sources} && (cd /src && cp -r {sources} /cache/work) && "
         "if [ -d build/coulomb_app/android ]; then u='--update --update-requirements'; else u=; fi && "
-        "briefcase build android --no-input $u && "
-        f"cp {apk} /out/coulomb-debug.apk")
+        "briefcase build android --no-input $u && " + then)
+
+
+def android():
+    """A debug APK into dist/ (the build is kept in the volume, so later ones are quicker)."""
+    _android_run(f"cp {ANDROID_OUT}/apk/debug/app-debug.apk /out/coulomb-debug.apk")
+
+
+def android_release(fmt: str = "aab"):
+    """A release AAB (or APK) into dist/, signed with your key: Briefcase builds
+    it unsigned; jarsigner signs an AAB, zipalign and apksigner an APK."""
+    import getpass
+
+    if fmt not in ("aab", "apk"):
+        sys.exit("android-release: aab or apk")
+    ks = os.environ.get("COULOMB_ANDROID_KEYSTORE")
+    if not ks or not Path(ks).is_file():
+        sys.exit("android-release: set COULOMB_ANDROID_KEYSTORE to your keystore file")
+    alias = os.environ.get("COULOMB_ANDROID_KEY_ALIAS", "upload")
+    if not os.environ.get("COULOMB_ANDROID_KEYSTORE_PASS"):
+        os.environ["COULOMB_ANDROID_KEYSTORE_PASS"] = getpass.getpass(f"Password for {ks}: ")
+    os.environ["COULOMB_ANDROID_KEY_ALIAS"] = alias
+    out = f"/out/coulomb-release.{fmt}"
+    made = f"dist/Coulomb-*.{fmt}"  # (Briefcase's, unsigned: one, as the folder is emptied first)
+    if fmt == "aab":
+        sign = (f"cp {made} {out} && "
+                f"jarsigner -keystore /keys/release.keystore -storepass:env COULOMB_ANDROID_KEYSTORE_PASS {out} "
+                '"$COULOMB_ANDROID_KEY_ALIAS" > /dev/null && jarsigner -verify ' + out + " > /dev/null")
+    else:
+        tools = f"$ANDROID_HOME/build-tools/{BUILD_TOOLS}"
+        sign = (f"{tools}/zipalign -f -p 4 {made} {out} && "
+                f"{tools}/apksigner sign --ks /keys/release.keystore --ks-pass env:COULOMB_ANDROID_KEYSTORE_PASS "
+                f'--ks-key-alias "$COULOMB_ANDROID_KEY_ALIAS" {out} && {tools}/apksigner verify {out}')
+    _android_run(f"rm -rf dist && briefcase package android -p {fmt} --no-input && {sign} && echo signed: {out}",
+                 mounts=("-v", f"{Path(ks).resolve()}:/keys/release.keystore:ro"),
+                 env=("COULOMB_ANDROID_KEYSTORE_PASS", "COULOMB_ANDROID_KEY_ALIAS"))
 
 
 if __name__ == "__main__":
@@ -148,5 +192,8 @@ if __name__ == "__main__":
     targets["nuitka-portable"] = nuitka_portable
     targets["wheel-fast"] = wheel_fast
     targets["android"] = android
+    if chosen[:1] == ["android-release"]:
+        android_release(*chosen[1:2])
+        sys.exit()
     for t in chosen:
         targets[t]()
