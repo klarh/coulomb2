@@ -1,6 +1,5 @@
-"""Private items (design C.X.2): what this device opened, kept sealed, one
-row each -- the core's output of encryption, and the private engine's
-source.
+"""Private items (design C.X.2): what this device opened, kept sealed --
+the core's output of encryption, and the private engine's source.
 
 An item is a dict with at least "id", "at" and "inner" (the opened
 record), and usually "from" and "ref"; it belongs to an app ("dm", ...)
@@ -17,6 +16,21 @@ sealed config, and a change log read by engines through cursors, as the
 public store's is. What items mean -- folding edits and reactions, pages,
 unread counts, search -- is an app's build rules over them (C.X.5), kept in
 an engine's sealed book in this same file (`book`).
+
+Files are the truth; the database is an index. Each item, each set member
+and each config value is a file of its own under `items/` beside the
+database (`private/items/`): items and config sealed, paths named only by
+what the database shows in the clear anyway (keyed hashes, app and set
+names). The database can be deleted: it's built again from the files
+(`rebuild`; engines rebuild their maps by their rules). A transaction's
+files are written at its commit, after an intent file that names them,
+so a crash leaves nothing the next open can't reconcile (`_recover`).
+
+    items/key                    the keyed hashes' key (sealed)
+    items/i/<hh>/<item hash>     {"app", "th": the thread's hash, "seq", "backed", "x": item} (sealed)
+    items/m/<set>/<hash>         a set's member: its value, if any
+    items/c/<name>               a config value (sealed)
+    items/pending                (while a commit is under way) the paths it writes
 """
 
 from __future__ import annotations
@@ -24,6 +38,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import os
+import shutil
 import sqlite3
 from contextlib import contextmanager
 from pathlib import Path
@@ -33,6 +48,30 @@ from .store import PurityError
 
 AAD = b"coulomb/items"
 KEY_AAD = b"coulomb/items-key"
+FILES = "items"  # the directory of the truth, beside the database (`files_of`)
+
+
+def files_of(path: Path) -> Path:
+    """Where the files of the items database at `path` are."""
+    return path.parent / FILES
+
+
+def _item_path(hid: bytes) -> str:
+    return f"i/{hid[:1].hex()}/{hid.hex()}"
+
+
+def _mark_path(set_: str, h: bytes) -> str:
+    return f"m/{set_}/{h.hex()}"
+
+
+def _config_path(name: str) -> str:
+    return f"c/{name}"
+
+
+def _safe(name: str) -> str:
+    if not name or "/" in name or name.startswith(".") or "\\" in name:
+        raise ValueError(f"not a name for a file: {name!r}")
+    return name
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS items(
@@ -66,6 +105,7 @@ class Items:
 
     def __init__(self, path: Path | None, vault=None, key: bytes | None = None):
         self.path, self.vault = path, vault
+        self.dir = files_of(Path(path)) if path else None
         self.db = sqlite3.connect(str(path) if path else ":memory:", isolation_level=None)
         if path:
             self.db.execute("PRAGMA journal_mode=WAL")
@@ -73,12 +113,25 @@ class Items:
         self.db.executescript(SCHEMA)
         self._depth = 0
         self._guard = 0  # >0 while a derivation rule runs (see derive.Ctx)
+        self._ops: dict[str, bytes | None] = {}  # (this transaction's files: path -> content, None: gone)
         r = self.db.execute("SELECT v FROM meta WHERE k='key'").fetchone()
-        if r is None:
+        kf = self.dir / "key" if self.dir else None
+        if kf is not None and kf.exists():
+            self._k = self._open(kf.read_bytes(), KEY_AAD)
+            if r is None or self._open(r[0], KEY_AAD) != self._k:  # (the index is gone, or isn't these files')
+                self._reset_index()
+                self.rebuild()
+            else:
+                self._recover()
+        elif r is None:
             self._k = key or os.urandom(32)
             self.db.execute("INSERT INTO meta VALUES('key', ?)", (self._seal(self._k, KEY_AAD),))
+            if self.dir:
+                self._write_key()
         else:
             self._k = self._open(r[0], KEY_AAD)
+            if self.dir:  # (kept before the files were the truth: written out once)
+                self._export()
 
     def close(self):
         self.db.close()
@@ -94,17 +147,151 @@ class Items:
     def tx(self):
         if self._depth == 0:
             self.db.execute("BEGIN IMMEDIATE")
+            self._ops = {}
         self._depth += 1
         try:
             yield
         except BaseException:
             self._depth -= 1
             if self._depth == 0:
+                self._ops = {}
                 self.db.execute("ROLLBACK")
             raise
         self._depth -= 1
         if self._depth == 0:
+            ops, self._ops = self._ops, {}
+            self._commit(ops)
+
+    # --- the files (the truth) --------------------------------------------------------------
+
+    def _put(self, rel: str, data: bytes | None):
+        """A file this transaction writes (None: removes), at its commit."""
+        if self._depth == 0:
+            raise RuntimeError("items' files are written inside a transaction")
+        if self.dir is not None:
+            self._ops[rel] = data
+
+    def _commit(self, ops: dict[str, bytes | None]):
+        """The files first (named in an intent file before), then the index."""
+        from .vault import write_atomic
+
+        if not ops:
             self.db.execute("COMMIT")
+            return
+        pending = self.dir / "pending"
+        self.dir.mkdir(parents=True, exist_ok=True)
+        write_atomic(pending, encode(sorted(ops)))
+        for rel, data in ops.items():
+            f = self.dir / rel
+            if data is None:
+                f.unlink(missing_ok=True)
+            else:
+                f.parent.mkdir(parents=True, exist_ok=True)
+                write_atomic(f, data)
+        self.db.execute("COMMIT")
+        pending.unlink()
+
+    def _write_key(self):
+        from .vault import write_atomic
+
+        self.dir.mkdir(parents=True, exist_ok=True)
+        write_atomic(self.dir / "key", self._seal(self._k, KEY_AAD))
+
+    def _item_file(self, hid: bytes, app: str, th: bytes, seq: int, backed: bool, x: dict) -> bytes:
+        return self._seal(encode({"app": app, "th": th, "seq": seq, "backed": bool(backed), "x": x}), AAD + hid)
+
+    def _recover(self):
+        """(At open.) A commit cut short: the index brought in line with the files it named."""
+        pending = self.dir / "pending"
+        if not pending.exists():
+            return
+        rels = decode(pending.read_bytes())
+        with self.tx():
+            for rel in rels:
+                self._reindex(rel)
+        pending.unlink()
+
+    def _reindex(self, rel: str):
+        """One path's index rows as its file says (gone: no rows)."""
+        f = self.dir / rel
+        data = f.read_bytes() if f.exists() else None
+        kind, _, rest = rel.partition("/")
+        if kind == "i":
+            hid = bytes.fromhex(rest.split("/")[1])
+            r = self.db.execute("SELECT app FROM items WHERE id=?", (hid,)).fetchone()
+            if data is None:
+                if r is not None:
+                    self.db.execute("DELETE FROM items WHERE id=?", (hid,))
+                    self._log("item", r[0], hid)
+                return
+            got = decode(self._open(data, AAD + hid))
+            self.db.execute("DELETE FROM items WHERE id=?", (hid,))
+            self._index_item(hid, got["app"], got["th"], got["seq"], got["backed"], got["x"])
+            self._log("item", got["app"], hid)
+        elif kind == "m":
+            set_, _, h = rest.partition("/")
+            if data is None:
+                self.db.execute("DELETE FROM marks WHERE set_=? AND h=?", (set_, bytes.fromhex(h)))
+            else:
+                self.db.execute("INSERT OR REPLACE INTO marks(set_, h, v) VALUES(?,?,?)",
+                                (set_, bytes.fromhex(h), _mark_value(data)))
+        elif kind == "c":
+            if data is None:
+                self.db.execute("DELETE FROM config WHERE name=?", (rest,))
+            else:
+                self.db.execute("INSERT OR REPLACE INTO config VALUES(?,?)",
+                                (rest, self._seal(self._open(data, AAD + b"c/" + rest.encode()))))
+            self._log("config", rest, None)
+
+    def _index_item(self, hid: bytes, app: str, th: bytes, seq: int | None, backed: bool, x: dict) -> int:
+        to = x["inner"].get("to")
+        cur = self.db.execute(
+            "INSERT INTO items(seq, id, app, thread, at, ref, tgt, sender, deleted, backed, data) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+            (seq, hid, app, th, int(x["at"]), self.h(x["ref"]) if x.get("ref") is not None else None,
+             self.h(to) if isinstance(to, bytes) else None, self.h(x["from"]) if x.get("from") else None,
+             int(bool(x.get("deleted"))), int(bool(backed)), self._seal(encode(x))))
+        return cur.lastrowid
+
+    def _reset_index(self):
+        """An index that isn't these files': emptied (engines' books too), and the key taken from the files."""
+        have = [r[0] for r in self.db.execute("SELECT name FROM sqlite_master WHERE type='table' "
+                                               "AND name NOT LIKE 'sqlite_%'")]
+        with self.tx():
+            for t in have:
+                if t not in ("consumers",):
+                    self.db.execute(f"DELETE FROM {t}")
+            self.db.execute("DELETE FROM consumers")
+            self.db.execute("INSERT INTO meta VALUES('key', ?)", (self._seal(self._k, KEY_AAD),))
+
+    def rebuild(self):
+        """The index built again from the files (O(all), only when it's gone).
+        Every item is logged as changed, so engines over them rebuild."""
+        if self.dir is None:
+            return
+        with self.tx():
+            self.db.execute("DELETE FROM items")
+            self.db.execute("DELETE FROM marks")
+            self.db.execute("DELETE FROM config")
+            for kind in ("i", "m", "c"):
+                base = self.dir / kind
+                if base.is_dir():
+                    for f in sorted(base.rglob("*")):
+                        if f.is_file() and not f.name.endswith(".tmp"):
+                            self._reindex(f.relative_to(self.dir).as_posix())
+        (self.dir / "pending").unlink(missing_ok=True)
+
+    def _export(self):
+        """(Once, for an index kept before the files.) Every row written out as its file."""
+        with self.tx():
+            for seq, hid, app, th, backed, d in self.db.execute(
+                    "SELECT seq, id, app, thread, backed, data FROM items").fetchall():
+                self._put(_item_path(hid), self._item_file(hid, app, th, seq, backed, decode(self._open(d))))
+            for set_, h, v in self.db.execute("SELECT set_, h, v FROM marks").fetchall():
+                self._put(_mark_path(set_, h), _mark_file(v))
+            for name, v in self.db.execute("SELECT name, v FROM config").fetchall():
+                self._put(_config_path(name), self._seal(self._open(v), AAD + b"c/" + name.encode()))
+            self._write_key()
 
     def _check(self):
         if self._guard:
@@ -145,31 +332,33 @@ class Items:
 
     def add(self, x: dict, app: str, thread, backed: bool = False) -> bool:
         """Keep a new item (False if its id is here already)."""
-        to = x["inner"].get("to")
         hid = self.h(x["id"])
-        try:
-            with self.tx():
-                self.db.execute(
-                    "INSERT INTO items(id, app, thread, at, ref, tgt, sender, deleted, backed, data) "
-                    "VALUES(?,?,?,?,?,?,?,?,?,?)",
-                    (hid, app, self.h(thread), int(x["at"]), self.h(x["ref"]) if x.get("ref") is not None else None,
-                     self.h(to) if isinstance(to, bytes) else None, self.h(x["from"]) if x.get("from") else None,
-                     int(bool(x.get("deleted"))), int(backed), self._seal(encode(x))))
-                self._log("item", app, hid)
-        except sqlite3.IntegrityError:
-            return False
+        with self.tx():
+            if self.db.execute("SELECT 1 FROM items WHERE id=?", (hid,)).fetchone() is not None:
+                return False
+            th = self.h(thread)
+            seq = self._index_item(hid, app, th, None, backed, x)
+            self._put(_item_path(hid), self._item_file(hid, app, th, seq, backed, x))
+            self._log("item", app, hid)
         return True
+
+    def _held(self, hid: bytes):
+        """(app, seq, backed, thread hash) of a kept item (None if there's none)."""
+        r = self.db.execute("SELECT app, seq, backed, thread FROM items WHERE id=?", (hid,)).fetchone()
+        return None if r is None else (r[0], r[1], bool(r[2]), r[3])
 
     def update(self, x: dict):
         """Write back an item changed in place (scrubbed, delivered...)."""
         hid = self.h(x["id"])
         with self.tx():
-            r = self.db.execute("SELECT app FROM items WHERE id=?", (hid,)).fetchone()
-            if r is None:
+            held = self._held(hid)
+            if held is None:
                 return
+            app, seq, backed, th = held
             self.db.execute("UPDATE items SET data=?, deleted=? WHERE id=?",
                             (self._seal(encode(x)), int(bool(x.get("deleted"))), hid))
-            self._log("item", r[0], hid)
+            self._put(_item_path(hid), self._item_file(hid, app, th, seq, backed, x))
+            self._log("item", app, hid)
 
     def remove(self, iid: bytes) -> bool:
         hid = self.h(iid)
@@ -178,6 +367,7 @@ class Items:
             if r is None:
                 return False
             self.db.execute("DELETE FROM items WHERE id=?", (hid,))
+            self._put(_item_path(hid), None)
             self._log("item", r[0], hid)
         return True
 
@@ -282,15 +472,31 @@ class Items:
 
     def set_backed(self, ids: list[bytes]):
         with self.tx():
-            self.db.executemany("UPDATE items SET backed=1 WHERE id=?", [(self.h(i),) for i in ids])
+            for i in ids:
+                hid = self.h(i)
+                held = self._held(hid)
+                if held is None or held[2]:
+                    continue
+                app, seq, _, th = held
+                self.db.execute("UPDATE items SET backed=1 WHERE id=?", (hid,))
+                self._put(_item_path(hid), self._item_file(hid, app, th, seq, True, self.get_hashed(hid)))
 
     # --- sets (keyed hashes, with an optional value) -----------------------------------------
 
     def mark(self, set_: str, value, v: bytes | None = None):
-        self.db.execute("INSERT OR REPLACE INTO marks(set_, h, v) VALUES(?,?,?)", (set_, self.h(value), v))
+        h = self.h(value)
+        with self.tx():
+            r = self.db.execute("SELECT v FROM marks WHERE set_=? AND h=?", (set_, h)).fetchone()
+            if r is not None and r[0] == v:
+                return
+            self.db.execute("INSERT OR REPLACE INTO marks(set_, h, v) VALUES(?,?,?)", (set_, h, v))
+            self._put(_mark_path(_safe(set_), h), _mark_file(v))
 
     def unmark(self, set_: str, value):
-        self.db.execute("DELETE FROM marks WHERE set_=? AND h=?", (set_, self.h(value)))
+        h = self.h(value)
+        with self.tx():
+            if self.db.execute("DELETE FROM marks WHERE set_=? AND h=?", (set_, h)).rowcount:
+                self._put(_mark_path(_safe(set_), h), None)
 
     def marked(self, set_: str, value) -> bool:
         self._check()
@@ -318,6 +524,7 @@ class Items:
             if self.config(name, _NONE) == value:
                 return
             self.db.execute("INSERT OR REPLACE INTO config VALUES(?,?)", (name, self._seal(encode(value))))
+            self._put(_config_path(_safe(name)), self._seal(encode(value), AAD + b"c/" + name.encode()))
             self._log("config", name, None)
 
     # --- change log (read by engines through cursors) ---------------------------------------
@@ -350,6 +557,15 @@ class Items:
 
 class _None:
     pass
+
+
+def _mark_file(v: bytes | None) -> bytes:
+    return b"" if v is None else b"=" + v
+
+
+def _mark_value(data: bytes) -> bytes | None:
+    return data[1:] if data else None
+
 
 
 _NONE = _None()
@@ -386,9 +602,33 @@ def reseal(path: Path, old, new):
         if "imap" in have:
             for rid, v in db.execute("SELECT rowid, value FROM imap").fetchall():
                 db.execute("UPDATE imap SET value=? WHERE rowid=?", (re(v, aad), rid))
+        _reseal_files(files_of(Path(path)), re)
         db.execute("COMMIT")
     finally:
         db.close()
+
+
+def _reseal_files(d: Path, re):
+    """The files' sealed parts under a new vault (each file replaced whole: a crash leaves each old or new)."""
+    from .vault import write_atomic
+
+    if not d.is_dir():
+        return
+    if (d / "key").exists():
+        write_atomic(d / "key", re((d / "key").read_bytes(), KEY_AAD))
+    for f in (d / "i").rglob("*") if (d / "i").is_dir() else ():
+        if f.is_file() and not f.name.endswith(".tmp"):
+            write_atomic(f, re(f.read_bytes(), AAD + bytes.fromhex(f.name)))
+    for f in (d / "c").iterdir() if (d / "c").is_dir() else ():
+        if f.is_file() and not f.name.endswith(".tmp"):
+            write_atomic(f, re(f.read_bytes(), AAD + b"c/" + f.name.encode()))
+
+
+def drop(path: Path):
+    """The items database at `path` and its files, gone (the tier dropped: C.K.2)."""
+    for suffix in ("", "-wal", "-shm"):
+        Path(str(path) + suffix).unlink(missing_ok=True)
+    shutil.rmtree(files_of(Path(path)), ignore_errors=True)
 
 
 def migrate_dm_log(items: Items, path: Path, vault, app: str, thread_of):
@@ -407,6 +647,7 @@ def migrate_dm_log(items: Items, path: Path, vault, app: str, thread_of):
                 items.add(x, app, thread_of(x), backed=bool(backed))
             for set_, h, v in old.execute("SELECT set_, h, v FROM marks WHERE set_ NOT IN ('request', 'index')"):
                 items.db.execute("INSERT OR REPLACE INTO marks VALUES(?,?,?)", (set_, h, v))
+                items._put(_mark_path(set_, h), _mark_file(v))
     finally:
         old.close()
     for suffix in ("", "-wal", "-shm"):

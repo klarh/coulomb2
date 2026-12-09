@@ -223,8 +223,9 @@ def test_history_from_a_dm_log_file(world):
 
     vault = b.private_vault
     b._forget_items()
-    for f in b.private_dir.glob("items.sqlite*"):
-        f.unlink()
+    from coulomb.items import drop
+
+    drop(b.private_dir / "items.sqlite")  # (its files too: as before `items`)
     db = sqlite3.connect(str(b.private_dir / "dm.sqlite"))
     db.executescript("""
     CREATE TABLE items(seq INTEGER PRIMARY KEY AUTOINCREMENT, id BLOB NOT NULL UNIQUE, conv BLOB NOT NULL,

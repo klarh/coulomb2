@@ -1175,6 +1175,9 @@ class Repo:
             if part is not None:
                 part.forget_private()
         self._forget_items()
+        from .items import drop
+
+        drop(self.private_dir / "items.sqlite")
         for name in PRIVATE_FILES:
             for f in (self.private_dir / name, self.path / name):
                 for g in (f, f.with_name(f.name + "-wal"), f.with_name(f.name + "-shm")):

@@ -3411,6 +3411,17 @@ by id, ref, sender and thread, the dedupe and retraction sets, and the backup st
 retraction by the sender scrubs the target's content on disk; that's storage, so it's the core's.
 Edits, reactions, replies, pages, unread counts, lists and search are an app's rules.
 
+**Files are the truth here too.** For messages, the items are the device's only plaintext: the
+ratchet keeps no key to open a message twice. So each item, each set member and each config value
+is a file of its own in the private tier (`private/items/`: items and config sealed, paths named
+only by keyed hashes and app or set names), and `items.sqlite` is an index of them, with the
+engines' books beside it. Delete the database and it's built again from the files, and the
+engines rebuild their maps by their rules. A transaction's files are written at its commit, after
+an intent file naming them, so a crash leaves nothing the next open can't reconcile; a rolled-back
+transaction writes no file. Cost: about 0.2 ms more per message; 2,000 items are indexed again in
+0.2 s. The files stay on the device (and out of platform backups, C.K.4); history reaches other
+devices only through message backup to the box, as before.
+
 The core opens circle records into items as they arrive, and again for a circle whose keys or
 roster changed (and drops a circle's when it's forgotten). Pairwise and group messages become
 items as they're received.
