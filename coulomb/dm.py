@@ -1206,21 +1206,22 @@ class Messenger:
         them); returns the new history items."""
         self.ensure_devkeys()
         store, me, new = self.repo.store, self.repo.iid, []
-        for peer in peers:
-            if peer == me:
-                continue
-            for tag, secret in self._tag_secrets(peer):
-                ikey = self._init_key(secret, tag)
-                for owner in (peer, me):
-                    for k, _ in store.range("time", *prefix_range(tag_prefix(tag)), owner=owner):
-                        e = store.entity(entity_of_key(k))
-                        if not (e and e.live and e.type == SEALED) or self._seen(e.id):
-                            continue
-                        item = self._process(e, peer, ikey)
-                        if item:
-                            new.append(item)
-        new += self._receive_groups()
-        new += self.receive_mls()
+        with self.items.tx():  # (one commit, flushed once, for everything read here: nothing here waits on the network)
+            for peer in peers:
+                if peer == me:
+                    continue
+                for tag, secret in self._tag_secrets(peer):
+                    ikey = self._init_key(secret, tag)
+                    for owner in (peer, me):
+                        for k, _ in store.range("time", *prefix_range(tag_prefix(tag)), owner=owner):
+                            e = store.entity(entity_of_key(k))
+                            if not (e and e.live and e.type == SEALED) or self._seen(e.id):
+                                continue
+                            item = self._process(e, peer, ikey)
+                            if item:
+                                new.append(item)
+            new += self._receive_groups()
+            new += self.receive_mls()
         new += self.fetch_inbox(peers)
         self.save()
         return new

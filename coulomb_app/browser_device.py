@@ -188,13 +188,12 @@ class BrowserDevice:
         return path.startswith(layout.ROOT + "o/")
 
     def _flush_pending(self):
-        for p, data in self.db.execute("SELECT path, data FROM pending").fetchall():
-            f = self.inbox / p
-            f.parent.mkdir(parents=True, exist_ok=True)
-            tmp = f.with_name(f.name + ".tmp")
-            tmp.write_bytes(data)
-            tmp.replace(f)
-            self.db.execute("DELETE FROM pending WHERE path=?", (p,))
+        from coulomb.durable import write_all
+
+        rows = self.db.execute("SELECT path, data FROM pending").fetchall()
+        if rows:
+            write_all({self.inbox / p: data for p, data in rows}, 0o644)  # (on the disk: then forgotten here)
+            self.db.executemany("DELETE FROM pending WHERE path=?", [(p,) for p, _ in rows])
 
     def read_inbox(self, path: str) -> bytes | None:
         return self.read_file(self.dir, path)

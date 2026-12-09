@@ -193,11 +193,11 @@ class DirTarget:
         self.deletes: list[str] = []
 
     def put(self, path: str, data: bytes) -> None:
+        from .durable import write_atomic
+
         p = self.root / path
         p.parent.mkdir(parents=True, exist_ok=True)
-        tmp = p.with_name(p.name + ".tmp")
-        tmp.write_bytes(data)
-        os.replace(tmp, p)
+        write_atomic(p, data, 0o644)  # (published: anyone may read it; whole and durable)
         self.writes.append(path)
 
     def delete(self, path: str) -> None:
@@ -324,10 +324,9 @@ class FolderTarget(DirTarget):
         return mark
 
     def _write_mark(self):
-        p = self.root / self.MARK
-        tmp = p.with_name(p.name + ".tmp")
-        tmp.write_text(json.dumps(self._mark))
-        os.replace(tmp, p)
+        from .durable import write_atomic
+
+        write_atomic(self.root / self.MARK, json.dumps(self._mark).encode(), 0o644)
         self._dirty = False
 
     def _check(self, path: str):

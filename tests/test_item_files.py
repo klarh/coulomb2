@@ -156,3 +156,44 @@ def test_resealed_files_rebuild(tmp_path, vault):
     items.close()
     drop(path)
     assert not path.exists() and not files_of(path).exists()
+
+
+def test_a_damaged_file_doesnt_stop_the_rest(tmp_path, vault):
+    path = tmp_path / "items.sqlite"
+    items = Items(path, vault)
+    note(items, "t", "fine", 10)
+    bad = note(items, "t", "cut short", 20)
+    hid = items.h(bad)
+    items.close()
+    f = files_of(path) / f"i/{hid[:1].hex()}/{hid.hex()}"
+    f.write_bytes(b"")  # (as a disk that kept the rename and lost the data would)
+    for suffix in ("", "-wal", "-shm"):
+        (tmp_path / f"items.sqlite{suffix}").unlink(missing_ok=True)
+    items = Items(path, vault)
+    assert texts(items, "t") == ["fine"] and items.damaged == [f.relative_to(files_of(path)).as_posix()]
+    assert f.exists()  # (left as it is)
+
+
+def test_a_lost_memo_value_is_computed_again(world):
+    """Memo values are derived, so not flushed to the disk: one lost (or cut short) is computed again."""
+
+    store = world.identity("alice").store
+    eng = Engine(store, ns="t")
+    calls = []
+
+    @eng.rule("big@1")
+    def big(ctx, n):
+        calls.append(n)
+        return "x" * 5000 * n  # (big enough to be kept as a file)
+
+    assert eng.get("big@1", 1) == "x" * 5000
+    paths = list(store.cache.list("memo/"))
+    assert paths
+    for p in paths:
+        store.cache.put(p, b"", derived=True)  # (as a crash would have left it)
+    eng2 = Engine(store, ns="t")
+    eng2.rule("big@1")(big)
+    assert eng2.get("big@1", 1) == "x" * 5000 and calls == [1, 1]
+    eng3 = Engine(store, ns="t")
+    eng3.rule("big@1")(big)
+    assert eng3.get("big@1", 1) == "x" * 5000 and calls == [1, 1]  # (kept again)

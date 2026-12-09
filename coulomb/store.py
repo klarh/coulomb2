@@ -140,6 +140,8 @@ class Store:
         """Nested-safe transaction: only the outermost level commits."""
         if self._depth == 0:
             self.db.execute("BEGIN IMMEDIATE")
+            self.files.hold()
+            self.cache.hold()
         self._depth += 1
         try:
             yield
@@ -149,9 +151,13 @@ class Store:
                 self.db.execute("ROLLBACK")
                 self._seen.clear()
                 self._verified.clear()
+                self.files.release(commit=False)  # (nothing of it written)
+                self.cache.release(commit=False)
             raise
         self._depth -= 1
         if self._depth == 0:
+            self.files.release()  # (the files on disk first: then the index that points at them)
+            self.cache.release()
             self.db.execute("COMMIT")
 
     def _check(self):

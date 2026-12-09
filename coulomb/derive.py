@@ -413,6 +413,7 @@ class Engine:
         self._fresh: dict[tuple, tuple] = {}
         self._stack: list[tuple] = []
         self.recomputed: list[tuple] = []  # (rule, key) recomputed since the last refresh (tests/metrics)
+        self._lost: set[bytes] = set()  # (memo values whose files were lost: written again when computed)
         self.visited = 0  # memos looked at since the last refresh (tests/metrics)
         # This engine's place in the public store's change log: a sealed
         # engine's (private: its tier may stay locked for long) is a weak
@@ -609,9 +610,11 @@ class Engine:
         if row is not None and (row[2] == CLEAN or (row[2] == CHECK and self._inputs_same(rule, mk))):
             if row[2] != CLEAN:
                 self._x("UPDATE memo SET state=0 WHERE ns=? AND rule=? AND key=?", self.ns, rule, mk)
-            out = (self._load(row[0], row[1]), row[1])
-            self._fresh[mkey] = out
-            return out
+            value = self._load(row[0], row[1])
+            if value is not _MISSING:
+                out = (value, row[1])
+                self._fresh[mkey] = out
+                return out
         out = self._compute(rule, key, kb, mk, row)
         self._fresh[mkey] = out
         return out
@@ -681,6 +684,9 @@ class Engine:
             if not self.book.sealed and len(vb) > INLINE_MAX:
                 if old_row is None or old_row[0] is not None or old_row[1] != h:
                     self._cas_ref(h, vb)
+                elif h in self._lost:  # (the same value, its file lost: kept again, the count as it was)
+                    self.book.cache.put(self._cas_path(h), vb, derived=True)
+                    self._lost.discard(h)
                 stored = None
             self._x("INSERT OR REPLACE INTO memo(ns, rule, key, value, hash, state, rev, ks) VALUES(?,?,?,?,?,0,?,?)",
                     ns, rule, mk, stored, h, rev, self.book.ks(kb))
@@ -708,22 +714,27 @@ class Engine:
 
     def _cas_ref(self, h: bytes, vb: bytes):
         cur = self._x("UPDATE cas SET refs=refs+1 WHERE hash=?", h)
+        if cur.rowcount == 0 or h in self._lost:
+            self.book.cache.put(self._cas_path(h), vb, derived=True)  # (lost in a crash: computed again)
+            self._lost.discard(h)
         if cur.rowcount == 0:
-            self.book.cache.put(self._cas_path(h), vb)
             self._x("INSERT INTO cas VALUES(?,1)", h)
 
     def _cas_deref(self, h: bytes):
         self._x("UPDATE cas SET refs=refs-1 WHERE hash=?", h)
         if self._x("SELECT 1 FROM cas WHERE hash=? AND refs<=0", h).fetchone():
             self._x("DELETE FROM cas WHERE hash=?", h)
-            self.book.cache.delete(self._cas_path(h))
+            self.book.cache.delete(self._cas_path(h), derived=True)
 
     def _load(self, stored: bytes | None, h: bytes):
+        """A memo's value; _MISSING if its file was lost (not flushed: it's
+        derived) or doesn't match its hash -- computed again, and kept again."""
         if stored is not None:
             return decode(self.book.unseal(stored))
         data = self.book.cache.get(self._cas_path(h))
         if data is None or _h(data) != h:
-            raise KeyError("memo value missing from cache")
+            self._lost.add(h)
+            return _MISSING
         return decode(data)
 
     # --- built maps (index rules) -------------------------------------------------------------

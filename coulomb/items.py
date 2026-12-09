@@ -115,6 +115,7 @@ class Items:
         self._guard = 0  # >0 while a derivation rule runs (see derive.Ctx)
         self._ops: dict[str, bytes | None] = {}  # (this transaction's files: path -> content, None: gone)
         self._written: set[str] = set()  # (files committed since `take_written`)
+        self.damaged: list[str] = []  # (files that didn't open when indexed: left as they are, not indexed)
         r = self.db.execute("SELECT v FROM meta WHERE k='key'").fetchone()
         kf = self.dir / "key" if self.dir else None
         if kf is not None and kf.exists():
@@ -174,7 +175,7 @@ class Items:
 
     def _commit(self, ops: dict[str, bytes | None]):
         """The files first (named in an intent file before), then the index."""
-        from .vault import write_atomic
+        from .durable import write_all, write_atomic
 
         if not ops:
             self.db.execute("COMMIT")
@@ -182,13 +183,7 @@ class Items:
         pending = self.dir / "pending"
         self.dir.mkdir(parents=True, exist_ok=True)
         write_atomic(pending, encode(sorted(ops)))
-        for rel, data in ops.items():
-            f = self.dir / rel
-            if data is None:
-                f.unlink(missing_ok=True)
-            else:
-                f.parent.mkdir(parents=True, exist_ok=True)
-                write_atomic(f, data)
+        write_all({self.dir / rel: data for rel, data in ops.items()})  # (on the disk before the index says so)
         self.db.execute("COMMIT")
         pending.unlink()
         self._written.update(ops)
@@ -219,7 +214,15 @@ class Items:
         pending.unlink()
 
     def _reindex(self, rel: str):
-        """One path's index rows as its file says (gone: no rows)."""
+        """One path's index rows as its file says (gone: no rows). A file that
+        doesn't open (cut short by a disk that lost it, or tampered with) is
+        left where it is, reported in `damaged`, and not indexed."""
+        try:
+            self._reindex_file(rel)
+        except Exception:  # noqa: BLE001 -- (anything a damaged file can raise: the rest still opens)
+            self.damaged.append(rel)
+
+    def _reindex_file(self, rel: str):
         f = self.dir / rel
         data = f.read_bytes() if f.exists() else None
         kind, _, rest = rel.partition("/")

@@ -305,7 +305,7 @@ class Repo:
             return Store(":memory:", rules, owner=owner)
         p = Path(path)
         p.mkdir(parents=True, exist_ok=True)
-        return Store(str(p / "index.sqlite"), rules, files=DirFiles(p / "files"), cache=DirFiles(p / "cache"),
+        return Store(str(p / "index.sqlite"), rules, files=DirFiles(p / "files"), cache=DirFiles(p / "cache", 0o600),
                      owner=owner)
 
     @classmethod

@@ -78,14 +78,10 @@ def same_key(a: Vault, b: Vault) -> bool:
 
 
 def write_atomic(path, data: bytes, mode: int = 0o600):
-    """Write via a temporary file and rename, so a crash never leaves half a secret."""
-    from pathlib import Path
+    """Write a file whole and durably, so a crash never leaves half a secret (`coulomb.durable`)."""
+    from .durable import write_atomic as durable
 
-    p = Path(path)
-    tmp = p.with_name(p.name + ".tmp")
-    tmp.write_bytes(data)
-    os.chmod(tmp, mode)
-    os.replace(tmp, p)
+    durable(path, data, mode)
 
 
 # --- the command line's vault: device keys sealed under a passphrase ------------------------
