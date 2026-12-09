@@ -44,11 +44,14 @@ class Want:
     quiet: bool = False  # (read only when something says there's news, or when asked)
 
 
+_ALL = encode(ALL.to_cbor())
+
+
 def canonical(sels: Iterable[Selection]) -> list[Selection]:
     """Selections without repeats, in one order (so the same set compares
     equal however it was declared); everything (`ALL`) covers the rest."""
     seen = {encode(s.to_cbor()): s for s in sels}
-    if encode(ALL.to_cbor()) in seen:
+    if _ALL in seen:
         return [ALL]
     return [seen[k] for k in sorted(seen)]
 

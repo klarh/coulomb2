@@ -146,6 +146,7 @@ class Messenger:
         self._state = SealedState(repo, "dm", lambda: {"ik": x25519.generate(), "spk": [], "pq": [], "devkeys": None,
                                                         "since": None, "sessions": {}, "resets": {}, "groups": {}})
         self._last_kept: dict | None = None  # (the item `_remember` kept last)
+        self._shared: dict[tuple[bytes, bytes], bytes] = {}  # (pair secrets: (our tag key, their pub) -> secret)
         self._auths: dict[bytes, tuple] = {}
         self._extra: dict[bytes, tuple] = {}  # strangers: (authority, {wid: devkeys}) carried in inbox items
         self.problems: list[str] = []  # what the last `sync` couldn't do
@@ -292,9 +293,20 @@ class Messenger:
             raise DMError("this device doesn't hold the box key yet")
         if theirs is None:
             raise DMError("they haven't set up a box (an older client)")
-        shared = x25519.shared(ring[mine["n"]][1], theirs["tag"])
+        shared = self.pair_secret(ring[mine["n"]][1], theirs["tag"])
         ns = (mine["n"], theirs["n"]) if me < peer else (theirs["n"], mine["n"])
         return shared, ns
+
+    def pair_secret(self, sk: bytes, their_pub: bytes) -> bytes:
+        """X25519 of one of our box keys and one of theirs, remembered (in memory only:
+        every sync looks under each contact's tags)."""
+        key = (sk, their_pub)
+        got = self._shared.get(key)
+        if got is None:
+            if len(self._shared) > 4096:
+                self._shared.clear()
+            got = self._shared[key] = x25519.shared(sk, their_pub)
+        return got
 
     def tag(self, peer: bytes, ep: int) -> bytes:
         shared, ns = self._pair(peer)
@@ -329,7 +341,7 @@ class Messenger:
             if mn not in ring:
                 continue
             for tn, tpub in theirs:
-                shared = x25519.shared(ring[mn][1], tpub)
+                shared = self.pair_secret(ring[mn][1], tpub)
                 ns = (mn, tn) if self.repo.iid < peer else (tn, mn)
                 out += [(tag_from_shared(shared, ns, e), shared) for e in range(ep - self._weeks(), ep + 2)]
         return out

@@ -248,7 +248,7 @@ class Circles:
                 box, ring = repo.authority.box, repo.box_keyring()
                 if box is None or box["n"] not in ring:
                     return None
-                shared, ns = x25519.shared(ring[box["n"]][1], box["tag"]), (box["n"], box["n"])
+                shared, ns = repo.dm.pair_secret(ring[box["n"]][1], box["tag"]), (box["n"], box["n"])
             else:
                 shared, ns = repo.dm._pair(peer)
         except (DMError, CryptoError, KeyError, TypeError):  # (no box yet, either side)
