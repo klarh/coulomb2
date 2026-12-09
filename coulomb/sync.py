@@ -27,7 +27,14 @@ from .identity import (
     retired_digest,
     verify_identity,
 )
-from .ids import entity_key, entity_of_key, object_id, prefix_range, record_objects, split_oid
+from .ids import (
+    entity_key,
+    entity_of_key,
+    object_id,
+    prefix_range,
+    record_objects,
+    split_oid,
+)
 from .index import EntryError, parse_entry
 from .pack import CATALOG, open_pack, pack_path, read_catalog, view_chain
 from .store import Store
