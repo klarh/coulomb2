@@ -302,6 +302,23 @@ class Store:
         data = self.read_file(self.prefix(iid) + layout.IDENTITY)
         return decode(data) if data else None
 
+    def authority(self, iid):
+        """The verified authority of the identity file held for `iid` (None: none held, or it doesn't verify)."""
+        from .identity import EVERY_LOCATION, IdentityError, verify_identity
+
+        data = self.read_file(self.prefix(iid) + layout.IDENTITY)
+        if not data:
+            return None
+        hit = self.verified_authority(iid, data)
+        if hit is not None:
+            return hit
+        try:
+            auth = verify_identity(decode(data), iid, served=EVERY_LOCATION)
+        except (IdentityError, ValueError):
+            return None
+        self.remember_authority(iid, data, auth)
+        return auth
+
     # --- objects ----------------------------------------------------------------
 
     def obj_path(self, oid: bytes) -> str:
@@ -935,6 +952,10 @@ class Store:
 
     def change_rev(self) -> int:
         return self.q1("SELECT MAX(rev) FROM changes")[0] or 0
+
+    def oldest_change(self) -> int | None:
+        """The oldest change still in the log (None: it's empty)."""
+        return self.q1("SELECT MIN(rev) FROM changes")[0]
 
     def change_seq(self) -> int:
         """The last change ever logged (pruning the log doesn't lower it)."""

@@ -65,6 +65,13 @@ class Chat:
 
         self.search = Search(self)  # (this device's own index: messages, circle posts, rooms)
 
+    @property
+    def history(self):
+        """Messages, as chat's rules build them (`chat.history`)."""
+        from .history import of
+
+        return of(self.repo)
+
     # --- as a projection (what the social side's sync asks) ---------------------------------
 
     def selections(self, iid: bytes) -> list[Selection]:
@@ -181,15 +188,14 @@ class Chat:
     def peers(self) -> set[bytes]:
         """Everyone I'm in a conversation or a group with."""
         dm = self.repo.dm
-        out = {c for c, _ in dm.conversations() if isinstance(c, bytes)}
+        out = {c for c, _ in self.history.conversations() if isinstance(c, bytes)}
         for g in dm.all_groups():
             out |= {m for m in g["members"] if isinstance(m, bytes)}
         return (out | self.circle_chats.peers()) - {self.repo.iid}
 
     def mark(self) -> tuple:
         """Changes when anything arrives (a message, a reaction, an edit, a room's pointer)."""
-        dm = self.repo.dm
-        return (dm.log.version,
+        return (self.history.version(),
                 tuple(self.rooms._log(rid)["seq"] for rid in sorted(self.rooms.joined())), self.circle_chats.mark())
 
     @staticmethod
@@ -264,7 +270,7 @@ class Chat:
     def _find(self, conv, ref: bytes) -> dict | None:
         if circle_of(conv):
             return self.circle_chats.find(conv, ref)
-        return self.repo.dm.find(conv, ref)
+        return self.history.find(conv, ref)
 
     def image(self, conv, ref: bytes, i: int) -> tuple[bytes, str] | None:
         """(data, mime) of a message's `i`th image: its sealed blob from the
@@ -309,7 +315,7 @@ class Chat:
     def mark_read(self, conv):
         if circle_of(conv):
             return self.circle_chats.mark_read(conv)
-        self.repo.dm.mark_read(conv)
+        self.history.mark_read(conv)
 
     # --- encryption health (messages not opened, groups this device can't follow) ----------
 
@@ -365,10 +371,7 @@ class Chat:
 
     def _last(self, conv) -> str:
         """The newest message of `conv`, as the list of chats shows it."""
-        dm = self.repo.dm
-        x = dm.log.latest(conv)
-        if x is not None and x.get("ref") is not None:
-            x = dm.find(conv, x["ref"]) or x
+        x = self.history.latest(conv)
         if x is None or x["inner"]["type"] != MESSAGE:
             return ""
         if x.get("deleted"):
@@ -377,13 +380,13 @@ class Chat:
 
     def conversations(self) -> list[dict]:
         """[{"peer", "name", "at", "last", "unread"}], newest first (1:1 conversations)."""
-        out, dm = [], self.repo.dm
-        for conv, at in dm.conversations():
+        out, h = [], self.history
+        for conv, at in h.conversations():
             if not isinstance(conv, bytes):
                 continue
             out.append({"peer": conv, "name": self.people.name(conv) or "", "at": at, "last": self._last(conv),
-                        "unread": dm.unread(conv),
-                        "request": dm.log.marked("request", conv) and conv not in self.people.following()})
+                        "unread": h.unread(conv),
+                        "request": conv not in self.people.following() and h.request(conv)})
         return out
 
     def conversation(self, iid: bytes, limit: int | None = None, before: tuple | None = None) -> list[dict]:
@@ -395,9 +398,9 @@ class Chat:
     def conversation_page(self, iid: bytes, limit: int | None = 50, before: tuple | None = None,
                           after: tuple | None = None) -> tuple[list[dict], bool]:
         """(a page of `conversation`, whether older messages exist)."""
-        dm = self.repo.dm
-        items, more = dm.page(iid, limit, before, after) if limit is not None or after is not None else \
-            (dm.messages(iid), False)
+        h = self.history
+        items, more = h.page(iid, limit, before, after) if limit is not None or after is not None else \
+            (h.messages(iid), False)
         out = []
         for x in items:
             t = x["inner"]["type"]
@@ -438,10 +441,10 @@ class Chat:
     def groups(self) -> list[dict]:
         """[{"id", "name", "members": [iid], "at", "last", "unread", "code"}], newest first."""
         out = []
-        dm = self.repo.dm
-        for g in dm.all_groups():
-            out.append({**g, "at": dm.log.latest_at(g["id"]), "last": self._last(g["id"]),
-                        "unread": dm.unread(g["id"])})
+        h = self.history
+        for g in self.repo.dm.all_groups():
+            out.append({**g, "at": h.latest_at(g["id"]), "last": self._last(g["id"]),
+                        "unread": h.unread(g["id"])})
         out += self.circle_chats.groups()
         return sorted(out, key=lambda g: -g["at"])
 
@@ -507,9 +510,9 @@ class Chat:
         if circle_of(gid):
             got, more = self.circle_chats.page(gid, limit, before, after)
             return [self._shown(x) if "notice" not in x else x for x in got], more
-        dm = self.repo.dm
-        items, more = dm.page(gid, limit, before, after) if limit is not None or after is not None else \
-            (dm.messages(gid), False)
+        h = self.history
+        items, more = h.page(gid, limit, before, after) if limit is not None or after is not None else \
+            (h.messages(gid), False)
         out = []
         for x in items:
             t = x["inner"]["type"]

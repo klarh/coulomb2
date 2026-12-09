@@ -511,11 +511,14 @@ class Repo:
                 f = self.private_dir / (name + ".sealed")
                 if f.exists():
                     write_atomic(f, new.seal(old.unseal(f.read_bytes(), aad), aad))
-            db = self.private_dir / "dm.sqlite"
+            db = self.private_dir / "items.sqlite"
             if db.exists():
-                from .dmlog import reseal
+                from .items import reseal
 
                 reseal(db, old, new)
+            db = self.private_dir / "dm.sqlite"  # (from before `items`: moved into it when next opened)
+            if db.exists():
+                _reseal_dm_log(db, old, new)
             for f in self.private_dir.glob("search.sqlite*"):  # (its sealed refs: indexed again)
                 f.unlink()
         self._legacy = False
@@ -548,7 +551,13 @@ class Repo:
         for part in (getattr(self, "_dm", None), getattr(self, "_circles", None), self._box):
             if part is not None:
                 part.forget_private()
+        self._forget_items()
         return True
+
+    def _forget_items(self):
+        items, self._items = getattr(self, "_items", None), None
+        if items is not None:
+            items.close()
 
     def _tier_vault(self, tier):
         v = self._controller if tier == "controller" else self._private_vault
@@ -917,6 +926,28 @@ class Repo:
         return self._dm
 
     @property
+    def items(self):
+        """What this device opened, kept sealed (`coulomb.items.Items`, C.X.2):
+        in the private tier, or in memory on a device that keeps no private
+        state. Raises `Locked` while the private tier is."""
+        if getattr(self, "_items", None) is None:
+            from .items import Items, migrate_dm_log
+
+            vault = self.private_vault
+            keep = self.path is not None and not self.box_refused()
+            path = self.private_path("items.sqlite") if keep else None
+            old = self.private_path("dm.sqlite") if keep else None
+            key = None
+            if old is not None and old.exists() and not path.exists():  # (the history's key: its sets carry over)
+                dm = getattr(self, "_dm", None)
+                key = ((dm._st if dm is not None and dm._st else None) or self.dm._state.load()).get("hk")
+            items = Items(path, vault, key)
+            if old is not None and old.exists():
+                migrate_dm_log(items, old, vault, "dm", lambda x: x["conv"])
+            self._items = items
+        return self._items
+
+    @property
     def circles(self):
         """This identity's circles (`coulomb.circle.Circles`, C.C)."""
         if getattr(self, "_circles", None) is None:
@@ -1143,6 +1174,7 @@ class Repo:
         for part in (getattr(self, "_dm", None), getattr(self, "_circles", None), self._box):
             if part is not None:
                 part.forget_private()
+        self._forget_items()
         for name in PRIVATE_FILES:
             for f in (self.private_dir / name, self.path / name):
                 for g in (f, f.with_name(f.name + "-wal"), f.with_name(f.name + "-shm")):
@@ -2843,3 +2875,19 @@ def publish_journal(store: Store, target: Target, publishable=lambda p: True, *,
         with store.tx():
             store.set_target_cursor(target.name, top)
     return {"written": written, "deleted": sorted(dels) if deletes else []}
+
+
+def _reseal_dm_log(path, old, new):
+    """(A history file from before `items`.) Its rows from vault `old` to `new`."""
+    import sqlite3
+
+    db = sqlite3.connect(str(path), isolation_level=None)
+    try:
+        db.execute("BEGIN IMMEDIATE")
+        for table, key in (("items", "seq"), ("convs", "conv")):
+            for k, d in db.execute(f"SELECT {key}, data FROM {table}").fetchall():  # (fixed names)
+                db.execute(f"UPDATE {table} SET data=? WHERE {key}=?",
+                           (new.seal(old.unseal(d, b"coulomb/dm-log"), b"coulomb/dm-log"), k))
+        db.execute("COMMIT")
+    finally:
+        db.close()

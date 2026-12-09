@@ -202,20 +202,14 @@ class CircleChats:
 
     # --- read marks (this device's) -----------------------------------------------------------
 
-    def _reads(self) -> dict:
-        return self.chat.repo.dm.st.setdefault("read", {})
-
     def mark_read(self, gid: str):
         x = self._newest_message(self._c(gid))
-        at = x["created"] or 0 if x else 0
-        if at > self._reads().get("g:" + gid, 0):
-            self._reads()["g:" + gid] = at
-            self.chat.repo.dm.save()
+        self.chat.history.set_read_mark(gid, x["created"] or 0 if x else 0)
 
     def unread(self, gid: str) -> int:
         from .app import MESSAGE
 
-        mark, n = self._reads().get("g:" + gid, 0), 0
+        mark, n = self.chat.history.read_mark(gid), 0
         for r in self.circles.newest(self._c(gid)):
             if (r["created"] or 0) <= mark:
                 break

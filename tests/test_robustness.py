@@ -8,6 +8,7 @@ away a long time looks back to its last sync."""
 
 import copy
 
+from chat.history import of as history
 from coulomb import mls
 from coulomb.dm import MLS_REJOIN, REJOIN_GRACE_MS, RESET, UNOPENED, WEEK_MS
 
@@ -16,7 +17,7 @@ from .test_mls_groups import got, setup
 
 
 def kinds(repo, conv):
-    return [x["inner"]["type"] for x in repo.dm.messages(conv)]
+    return [x["inner"]["type"] for x in history(repo).messages(conv)]
 
 
 def talk(world, a, b):
@@ -94,7 +95,7 @@ def test_a_device_restored_from_an_old_state_is_added_again(world):
     # what alice sent while bob was stuck is sent again, and kept as the original
     deliver(world, a, "alice", b)
     b.dm.sync([a.iid])
-    texts = [x["inner"]["text"] for x in b.dm.messages(gid) if x["inner"]["type"] == "note"]
+    texts = [x["inner"]["text"] for x in history(b).messages(gid) if x["inner"]["type"] == "note"]
     assert texts == ["before", "while stuck"]
     a.dm.send_mls(gid, note("after"))
     deliver(world, a, "alice", b)
@@ -150,8 +151,8 @@ def test_resets_that_cross(world):
         b.dm.receive([a.iid])
         world.build_publish(a, "alice")
         world.build_publish(b, "bob")
-    ta = [x["inner"].get("text") for x in a.dm.messages(b.iid) if x["inner"]["type"] == "note"]
-    tb = [x["inner"].get("text") for x in b.dm.messages(a.iid) if x["inner"]["type"] == "note"]
+    ta = [x["inner"].get("text") for x in history(a).messages(b.iid) if x["inner"]["type"] == "note"]
+    tb = [x["inner"].get("text") for x in history(b).messages(a.iid) if x["inner"]["type"] == "note"]
     assert sorted(ta) == sorted(tb) == ["from alice", "from bob", "one", "two"]
     assert a.dm.unopened() == b.dm.unopened() == []
     assert RESET in kinds(a, b.iid) and RESET in kinds(b, a.iid)
@@ -216,7 +217,7 @@ def test_one_re_add_for_a_stuck_device_in_a_bigger_group(world):
     a.dm.sync([b.iid, c.iid])  # the group's first device re-adds bob's at once
     after = a.dm.mls_groups()[0]["epoch"]
     c.dm.sync([a.iid, b.iid])
-    assert any(x["inner"]["type"] == MLS_REJOIN for x in c.dm.log.newest(50))  # (she has the request too)
+    assert any(x["inner"]["type"] == MLS_REJOIN for x in c.items.newest(50))  # (she has the request too)
     world.clock.t += 2 * 60 * 60 * 1000  # past carol's grace: she sees it was done, and doesn't repeat it
     c.dm.sync([a.iid, b.iid])
     a.dm.sync([b.iid, c.iid])

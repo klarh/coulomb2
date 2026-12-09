@@ -103,6 +103,7 @@ CREATE TABLE IF NOT EXISTS imap(ns TEXT, map TEXT, key BLOB, value BLOB, dkey BL
 CREATE INDEX IF NOT EXISTS imap_memo ON imap(ns, map, dkey);
 CREATE TABLE IF NOT EXISTS dirty_indexes(ns TEXT, rule TEXT, key BLOB, PRIMARY KEY(ns, rule, key));
 CREATE TABLE IF NOT EXISTS index_revs(ns TEXT, rule TEXT, rev INT, PRIMARY KEY(ns, rule));
+CREATE TABLE IF NOT EXISTS cursors(ns TEXT PRIMARY KEY, rev INT);
 """
 # columns added since the first schema (ALTERed into older databases)
 COLUMNS = {"memo": [("ks", "BLOB")], "deps": [("sb", "BLOB"), ("cpl", "INT")]}
@@ -116,6 +117,7 @@ CLEAN, CHECK, DIRTY = 0, 1, 2
 INLINE_MAX = 1024  # (plain book) larger values are stored as content-addressed cache files
 CP_MAX = 48  # range-dep bucket prefix length
 ROUNDS_MAX = 64  # times one index memo may be rebuilt in one build before it's called a cycle
+CHUNK = 256  # index memos built in one transaction
 
 ViewFn = Callable[["Ctx", object], object]
 
@@ -332,8 +334,6 @@ class Ctx:
     def identity(self, iid: bytes):
         """The identity's authority, as the engine's `identities` reads it (None: unknown)."""
         self._dep("identity", lo=self._book.ref(iid))
-        if self._engine.identities is None:
-            return None
         with self._store.unguarded():
             return self._engine.identities(iid)
 
@@ -342,9 +342,9 @@ class Ctx:
         items = self._engine.items
         if items is None:
             raise RuntimeError("this engine has no private items")
-        self._dep("item", lo=self._book.ref(iid))
-        with items.unguarded():
-            return items.get(iid)
+        h = self._book.ref(iid)  # (= the items' own keyed hash of it: the book shares their key)
+        self._dep("item", lo=h)
+        return self._engine._item(h)
 
     def scan(self, map_: str, prefix=(), *, after=None, before=None, limit: int | None = None,
              reverse: bool = False) -> list[tuple[bytes, object]]:
@@ -389,12 +389,15 @@ class Engine:
     """`store`: the public store (its entities, maps and change log). `book`:
     where this engine keeps its work (default: plainly, in the store).
     `items`: a private items store (with a sealed book). `identities`: iid ->
-    authority, for `ctx.identity`."""
+    authority, for `ctx.identity` (default: the store's identity files, verified)."""
 
     def __init__(self, store: Store, rules: dict[str, ViewFn] | None = None, ns: str = "default", *,
                  book: Book | None = None, items=None, identities=None):
-        self.store, self.ns, self.items, self.identities = store, ns, items, identities
+        self.store, self.ns, self.items = store, ns, items
+        self.identities = identities if identities is not None else store.authority
         self.book = book if book is not None else Book(store.db, store.tx, store.cache)
+        if items is not None and not self.book.sealed:
+            raise ValueError("an engine over private items keeps a sealed book (`items.book()`)")
         db = self.book.db
         db.executescript(SCHEMA)
         for table, cols in COLUMNS.items():
@@ -407,12 +410,21 @@ class Engine:
             k: (v if isinstance(v, tuple) else (v, 0)) for k, v in (rules or {}).items()}
         self.indexes: dict[str, IndexRule] = {}
         self._shared: set[tuple[str, bytes]] = set()  # entry keys two domain keys held during a build
+        self._icache: dict[tuple, dict | None] = {}  # items opened since the last refresh
         self._fresh: dict[tuple, tuple] = {}
         self._stack: list[tuple] = []
         self.recomputed: list[tuple] = []  # (rule, key) recomputed since the last refresh (tests/metrics)
         self.visited = 0  # memos looked at since the last refresh (tests/metrics)
-        if store.consumer_rev(ns) is None:
-            store.set_consumer_rev(ns, store.change_rev())
+        # Where this engine's place in the public store's change log is kept: a
+        # plain book registers as the store's consumer (holding back its
+        # pruning); a sealed book keeps it itself -- so a device whose private
+        # tier stays locked holds nothing back -- and catches up from its
+        # dependencies if the store pruned past it (`_rescan`).
+        if not self.book.sealed:
+            if store.consumer_rev(ns) is None:
+                store.set_consumer_rev(ns, store.change_rev())
+        elif self._cursor() is None:
+            self._x("INSERT INTO cursors VALUES(?,?)", ns, store.change_seq())
         if items is not None and items.consumer_rev(ns) is None:
             items.set_consumer_rev(ns, items.change_rev())
 
@@ -428,8 +440,8 @@ class Engine:
         dkey) -> [(key tuple, value)]` for each key of `domain`. Every key it
         emits must be unique in the map (include the domain key in it)."""
         def deco(fn):
-            if isinstance(domain, Items) and self.items is None:
-                raise ValueError("an items domain needs an engine over private items")
+            if isinstance(domain, Items) and (self.items is None or not self.book.sealed):
+                raise ValueError("an items domain needs an engine over private items, with a sealed book")
             self.rules[map_] = (fn, revision)
             self.indexes[map_] = IndexRule(fn, revision, domain, background)
             return fn
@@ -446,27 +458,51 @@ class Engine:
         affect. Cost: O(changes × matching deps + transitively marked memos).
         Marks are kept before the cursors move: a crash marks twice, never misses."""
         self._fresh.clear()
+        self._icache.clear()
         self.recomputed = []
         self.visited = 0
         self._new_index_revs()
-        st, ns = self.store, self.ns
-        changes = st.changes_since(st.consumer_rev(ns) or 0)
+        st, ns, sealed = self.store, self.ns, self.book.sealed
+        cur = (self._cursor() if sealed else st.consumer_rev(ns)) or 0
+        lost = sealed and st.change_seq() > cur and (st.oldest_change() or st.change_seq() + 1) > cur + 1
+        changes = [] if lost else st.changes_since(cur)
         ichanges = self.items.changes_since(self.items.consumer_rev(ns) or 0) if self.items is not None else []
-        if not changes and not ichanges:
+        if not changes and not ichanges and not lost:
             return
         with self.book.tx():
+            if lost:
+                self._rescan()
             for _rev, kind, map_, key in changes:
                 self._store_change(kind, map_, key)
             for _rev, kind, name, key in ichanges:
                 self._items_change(kind, name, key)
-        if changes:
+            if sealed and (changes or lost):
+                self._x("UPDATE cursors SET rev=? WHERE ns=?", changes[-1][0] if changes else st.change_seq(), ns)
+            if ichanges:  # (the items' file is the sealed book's: one transaction)
+                with self.items.tx():
+                    self.items.set_consumer_rev(ns, ichanges[-1][0])
+                    self.items.prune_changes()
+        if changes and not sealed:
             with st.tx():
                 st.set_consumer_rev(ns, changes[-1][0])
                 st.prune_changes()
-        if ichanges:
-            with self.items.tx():
-                self.items.set_consumer_rev(ns, ichanges[-1][0])
-                self.items.prune_changes()
+
+    def _cursor(self) -> int | None:
+        r = self._x("SELECT rev FROM cursors WHERE ns=?", self.ns).fetchone()
+        return r[0] if r else None
+
+    def _rescan(self):
+        """The store pruned changes this engine hadn't read: everything that
+        read the store is checked again (O(those memos), only after such a gap)."""
+        ns = self.ns
+        for rule, kb in self._x("SELECT DISTINCT rule, key FROM deps WHERE ns=? AND kind IN "
+                                "('entity', 'range', 'identity')", ns).fetchall():
+            self._mark(rule, kb, DIRTY)
+        for name, ix in self.indexes.items():
+            if isinstance(ix.domain, Entities):
+                for (kb,) in self._x("SELECT key FROM memo WHERE ns=? AND rule=?", ns, name).fetchall():
+                    self._mark(name, kb, DIRTY)
+                self._want_all(name)
 
     def _hits(self, sql: str, *args):
         for rule, kb in self._x(sql, *args).fetchall():
@@ -519,7 +555,7 @@ class Engine:
             for rname, ix in self.indexes.items():
                 d = ix.domain
                 if isinstance(d, Items) and (d.app is None or d.app == app):
-                    self._want_hashed(rname, key)
+                    self._want_mk(rname, key)
         elif kind == "config":
             self._hits("SELECT rule, key FROM deps WHERE ns=? AND kind='config' AND map=?", ns, name)
 
@@ -602,13 +638,27 @@ class Engine:
         return True
 
     def _key_of(self, rule: str, mk: bytes):
-        """The key of memo (rule, mk): the encoded key itself (plain), or the sealed one beside it."""
+        """The key of memo (rule, mk): the encoded key itself (plain), or the
+        sealed one beside it -- or, for an items domain, the item's id (its
+        memos are keyed by the item's keyed hash alone)."""
         if not self.book.sealed:
             return decode(mk)
+        ix = self.indexes.get(rule)
+        if ix is not None and isinstance(ix.domain, Items):
+            x = self._item(mk, ix.domain.app)
+            return _MISSING if x is None else x["id"]
         row = self._x("SELECT ks FROM memo WHERE ns=? AND rule=? AND key=?", self.ns, rule, mk).fetchone()
         if row is None or row[0] is None:
             return _MISSING
         return decode(self.book.unseal(row[0]))
+
+    def _item(self, h: bytes, app: str | None = None) -> dict | None:
+        """An item by its keyed hash: opened once per refresh (items don't change while rules run)."""
+        k = (h, app)
+        if k not in self._icache:
+            with self.items.unguarded():
+                self._icache[k] = self.items.get_hashed(h, app)
+        return self._icache[k]
 
     def _run(self, rule, key):
         """Call a rule under purity guards; returns (value, ctx)."""
@@ -728,7 +778,19 @@ class Engine:
         return self._imap_count(map_, lo, hi)
 
     def lookup(self, map_: str, key):
-        return self._imap_get(map_, self.book.key(key))
+        """One entry by its whole key: a tuple, or a place (bytes) as a scan returned it."""
+        return self._imap_get(map_, key if isinstance(key, bytes) else self.book.key(key))
+
+    def has(self, map_: str, key) -> bool:
+        """Is there an entry with this whole key (a tuple, or a place)? (`lookup` can't tell a None value.)"""
+        k = key if isinstance(key, bytes) else self.book.key(key)
+        return self._x("SELECT 1 FROM imap WHERE ns=? AND map=? AND key=? LIMIT 1", self.ns, map_, k).fetchone() \
+            is not None
+
+    def key(self, t) -> bytes:
+        """A built map's key (or key prefix) for tuple `t`, as kept: with a
+        place's further elements (as kept) appended, a scan bound."""
+        return self.book.key(tuple(t))
 
     def rows(self, map_: str) -> int:
         """Entries in a built map (what its size goes by)."""
@@ -737,31 +799,34 @@ class Engine:
     def _want(self, rule: str, dkey):
         """Domain key `dkey` of index rule `rule` changed: (re)build it."""
         kb = encode(dkey)
-        mk = self.book.mk(kb)
+        items = isinstance(self.indexes[rule].domain, Items)
+        self._want_mk(rule, self.book.mk(kb), None if items else self.book.ks(kb))
+
+    def _want_mk(self, rule: str, mk: bytes, ks: bytes | None = None):
+        """(Re)build memo `mk` of index rule `rule` (`ks`: its sealed key, but
+        for an items domain, whose memos are keyed by the item's keyed hash)."""
         if self._x("SELECT 1 FROM memo WHERE ns=? AND rule=? AND key=?", self.ns, rule, mk).fetchone() is None:
             self._x("INSERT INTO memo(ns, rule, key, value, hash, state, rev, ks) VALUES(?,?,?,NULL,NULL,?,?,?)",
-                    self.ns, rule, mk, DIRTY, self.rules[rule][1], self.book.ks(kb))
+                    self.ns, rule, mk, DIRTY, self.rules[rule][1], ks)
             self._x("INSERT OR IGNORE INTO dirty_indexes VALUES(?,?,?)", self.ns, rule, mk)
         else:
             self._mark(rule, mk, DIRTY)
 
-    def _want_hashed(self, rule: str, mk: bytes):
-        """An item changed (known by its keyed hash, the memo key of its
-        index memos): rebuild its memo, or create one from the item."""
-        if self._x("SELECT 1 FROM memo WHERE ns=? AND rule=? AND key=?", self.ns, rule, mk).fetchone() is not None:
-            self._mark(rule, mk, DIRTY)
+    def _want_all(self, rule: str):
+        """Every key of an index rule's domain, (re)built."""
+        d = self.indexes[rule].domain
+        if isinstance(d, Items):
+            with self.items.unguarded():
+                for h in self.items.hashed_ids(d.app):
+                    self._want_mk(rule, h)
             return
-        with self.items.unguarded():
-            x = self.items.get_hashed(mk)
-        if x is not None:
-            self._want(rule, x["id"])
+        for key in self._domain_keys(d):
+            self._want(rule, key)
 
     def _domain_has(self, rule: str, dkey) -> bool:
         d = self.indexes[rule].domain
         if isinstance(d, Items):
-            with self.items.unguarded():
-                x = self.items.get(dkey)
-            return x is not None and (d.app is None or x.get("app") == d.app)
+            return self._item(self.book.mk(encode(dkey)), d.app) is not None
         if isinstance(d, Entities):
             lo, hi = prefix_range(d.prefix) if d.prefix else (b"", b"\xff")
             return self.store.q1("SELECT 1 FROM emissions WHERE entity=? AND map=? AND key>=? AND key<? LIMIT 1",
@@ -796,15 +861,13 @@ class Engine:
             if r is not None and r[0] == ix.rev:
                 continue
             with self.book.tx():
-                for key in self._domain_keys(ix.domain):
-                    self._want(name, key)
+                self._want_all(name)
                 self._x("INSERT OR REPLACE INTO index_revs VALUES(?,?,?)", ns, name, ix.rev)
 
     def _domain_keys(self, d) -> Iterable:
         if isinstance(d, Items):
-            with self.items.unguarded():
-                yield from self.items.ids(d.app)
-        elif isinstance(d, Entities):
+            raise ValueError("an items domain is listed by keyed hash (`_want_all`)")
+        if isinstance(d, Entities):
             lo, hi = prefix_range(d.prefix) if d.prefix else (b"", b"\xff")
             seen = set()
             for (eid,) in self.store.q("SELECT entity FROM emissions WHERE map=? AND key>=? AND key<?", d.map, lo, hi):
@@ -824,28 +887,29 @@ class Engine:
         (`index(background=True)`) at most `budget` domain keys this time
         (None: all). Returns how many index memos were rebuilt."""
         self.refresh()
-        ns, done, rounds = self.ns, 0, {}
+        ns, done, rounds, spent = self.ns, 0, {}, 0
         self._shared = set()
-        background = {n for n, ix in self.indexes.items() if ix.background}
-        order = {n: i for i, n in enumerate(self.indexes)}
-        spent = 0
-        while True:
-            rows = self._x("SELECT rule, key FROM dirty_indexes WHERE ns=?", ns).fetchall()
-            rows = [r for r in rows if r[0] in self.indexes and (
-                r[0] not in background or budget is None or spent < budget)]
-            if not rows:
+        while True:  # (passes: each builds what's dirty, rule by rule in registration order -- what's
+            busy = False  # read first is built first -- then the next takes what that work dirtied)
+            for rule, ix in self.indexes.items():
+                if ix.background and budget is not None and spent >= budget:
+                    continue
+                limit = budget - spent if ix.background and budget is not None else -1
+                keys = [k for (k,) in self._x("SELECT key FROM dirty_indexes WHERE ns=? AND rule=? LIMIT ?",
+                                              ns, rule, limit).fetchall()]
+                for i in range(0, len(keys), CHUNK):
+                    with self.book.tx():
+                        for mk in keys[i:i + CHUNK]:
+                            n = rounds[(rule, mk)] = rounds.get((rule, mk), 0) + 1
+                            if n > ROUNDS_MAX:
+                                raise CycleError(f"index {rule} keeps changing what it reads")
+                            self._x("DELETE FROM dirty_indexes WHERE ns=? AND rule=? AND key=?", ns, rule, mk)
+                            busy = True
+                            if self._build_one(rule, mk):
+                                done += 1
+                                spent += ix.background
+            if not busy:
                 break
-            rows.sort(key=lambda r: order[r[0]])  # (registration order: what's read first is built first)
-            rule, mk = rows[0]
-            n = rounds[(rule, mk)] = rounds.get((rule, mk), 0) + 1
-            if n > ROUNDS_MAX:
-                raise CycleError(f"index {rule} keeps changing what it reads")
-            with self.book.tx():
-                self._x("DELETE FROM dirty_indexes WHERE ns=? AND rule=? AND key=?", ns, rule, mk)
-                if self._build_one(rule, mk):
-                    done += 1
-                    if rule in background:
-                        spent += 1
         for rule, k in self._shared:
             if self._x("SELECT COUNT(*) FROM imap WHERE ns=? AND map=? AND key=?", ns, rule, k).fetchone()[0] > 1:
                 raise ValueError(f"{rule}: two domain keys emit the same key")
@@ -911,24 +975,31 @@ class Engine:
         self._x("DELETE FROM deps WHERE ns=? AND rule=? AND key=?", ns, rule, mk)
         self._x("DELETE FROM memo WHERE ns=? AND rule=? AND key=?", ns, rule, mk)
 
-    def drop_entries(self, rule: str, keys: Iterable):
+    def drop_entries(self, rule: str, keys: Iterable, hashed: bool = False):
         """(Storage policy, C.X.1) Drop the entries of these domain keys
-        without rebuilding them; they stay built-as-empty until something
-        they read changes, or `touch`."""
+        (`hashed`: as kept, e.g. items' keyed hashes) without rebuilding
+        them; they stay built-as-empty until something they read changes,
+        or `touch`."""
         ns, b = self.ns, self.book
         with b.tx():
             for key in keys:
-                mk = b.mk(encode(key))
+                mk = key if hashed else b.mk(encode(key))
                 for k, v in self._x("SELECT key, value FROM imap WHERE ns=? AND map=? AND dkey=?", ns, rule, mk).fetchall():
                     self._x("DELETE FROM imap WHERE ns=? AND map=? AND key=? AND dkey=?", ns, rule, k, mk)
                     self._entry_changed(rule, k, decode(b.unseal(v)), None)
                 self._x("UPDATE memo SET hash=NULL, state=0 WHERE ns=? AND rule=? AND key=?", ns, rule, mk)
 
-    def touch(self, rule: str, keys: Iterable):
-        """Rebuild these domain keys of an index rule at the next `build`."""
+    def touch(self, rule: str, keys: Iterable, hashed: bool = False):
+        """Rebuild these domain keys of an index rule at the next `build`
+        (`hashed`: as kept; only for an items domain, whose memos need nothing more)."""
+        if hashed and not isinstance(self.indexes[rule].domain, Items):
+            raise ValueError("only an items domain's keys can be given hashed")
         with self.book.tx():
             for key in keys:
-                self._want(rule, key)
+                if hashed:
+                    self._want_mk(rule, key)
+                else:
+                    self._want(rule, key)
 
     def clear_index(self, rule: str):
         """Every entry of an index rule gone, and its memos (built again from its whole domain on demand: `rebuild`)."""
@@ -941,8 +1012,7 @@ class Engine:
     def rebuild(self, rule: str):
         """Every key of an index rule's domain is built again at the next `build`."""
         with self.book.tx():
-            for key in self._domain_keys(self.indexes[rule].domain):
-                self._want(rule, key)
+            self._want_all(rule)
 
     # --- outputs ---------------------------------------------------------------------------
 

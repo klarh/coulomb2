@@ -1816,12 +1816,13 @@ class Profile:
         """Reports sent to me: [{"from", "name", "at", "subject", "reason", "note"}], newest first."""
         from coulomb.aggregate import REPORT
 
-        out = []
-        dm = self.repo.dm
-        for conv, _ in dm.conversations():
+        from chat.history import of
+
+        out, h = [], of(self.repo)
+        for conv, _ in h.conversations():
             if not isinstance(conv, bytes):
                 continue
-            for x in dm.messages(conv):
+            for x in h.messages(conv):
                 inner = x["inner"]
                 if inner.get("type") == REPORT and x["from"] != self.app.me and isinstance(inner.get("subject"), bytes):
                     out.append({"from": identity_text(x["from"]), "name": self.app.name(x["from"]), "at": x["at"],

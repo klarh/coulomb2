@@ -18,7 +18,7 @@ from collections.abc import Callable
 from .codec import decode, encode
 
 STATES = {"dm": b"coulomb/dm", "circles": b"coulomb/circles"}  # name -> the seal's associated data
-DATABASES = ("dm.sqlite", "search.sqlite")  # (each row sealed by its owner; moved with -wal and -shm)
+DATABASES = ("items.sqlite", "dm.sqlite", "search.sqlite")  # (each row sealed by its owner; moved with -wal and -shm)
 PRIVATE_FILES = (*(f"{n}.{x}" for n in STATES for x in ("sealed", "cbor")), *DATABASES)
 
 

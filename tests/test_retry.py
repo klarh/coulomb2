@@ -3,6 +3,7 @@ and is tried again at each sync; "live preferred" publishes it after 10
 minutes (marked), "live required" keeps waiting. Each try keeps the
 message's ref, so one that got through after all is read once."""
 
+from chat.history import of as history
 from coulomb.dm import RETRY_EVERY_MS, RETRY_MS, WAITING
 
 from .test_dm import note
@@ -15,12 +16,12 @@ def test_delivered_when_the_inbox_is_back(world):
     net.services[INBOX] = None
     before = sealed_count(a)
     mid = a.dm.send(b.iid, note("hold on"))
-    assert a.dm.log.last()["via"] == WAITING and [w["id"] for w in a.dm.waiting()] == [mid]
+    assert a.items.last()["via"] == WAITING and [w["id"] for w in a.dm.waiting()] == [mid]
     assert a.dm.retry_outbox() == {"sent": 0, "published": 0, "waiting": 1}  # (too soon to try again)
     net.services[INBOX] = inbox
     world.clock.t += RETRY_EVERY_MS
     a.dm.sync([b.iid])  # the sync's upkeep tries again
-    assert a.dm.waiting() == [] and a.dm.log.last()["via"] == "inbox"
+    assert a.dm.waiting() == [] and a.items.last()["via"] == "inbox"
     assert sealed_count(a) == before  # never published
     assert [x["inner"]["text"] for x in b.dm.receive([a.iid])] == ["hold on"]
     assert a.dm.unsend(mid) is False  # (already fetched)
@@ -35,7 +36,7 @@ def test_published_after_ten_minutes(world):
     assert a.dm.retry_outbox()["waiting"] == 1
     world.clock.t += 1000
     assert a.dm.retry_outbox()["published"] == 1
-    x = a.dm.log.last()
+    x = a.items.last()
     assert x["id"] == mid and "unreachable" in x["via"]
     world.build_publish(a, "alice")
     b.sync(world.fetcher)

@@ -5,6 +5,7 @@ import os
 
 import pytest
 
+from chat.history import of as history
 from coulomb.dm import EDIT, RETRACT, DMError
 from microblog.app import App
 from microblog.views import post_path
@@ -20,7 +21,7 @@ def card(app, eid):
 
 
 def notes(repo, conv):
-    return [x for x in repo.dm.messages(conv) if x["inner"]["type"] == "note"]
+    return [x for x in history(repo).messages(conv) if x["inner"]["type"] == "note"]
 
 
 def test_replies_reactions_edits_and_deletions(world):
@@ -31,9 +32,9 @@ def test_replies_reactions_edits_and_deletions(world):
     b.dm.receive([a.iid])
     ref = notes(b, a.iid)[0]["ref"]
     assert ref == notes(a, b.iid)[0]["ref"]  # one reference on both sides
-    assert b.dm.unread(a.iid) == 1
-    b.dm.mark_read(a.iid)
-    assert b.dm.unread(a.iid) == 0
+    assert history(b).unread(a.iid) == 1
+    history(b).mark_read(a.iid)
+    assert history(b).unread(a.iid) == 0
 
     b.dm.react(a.iid, ref, "👍")
     b.dm.send(a.iid, {**note("hello"), "reply": ref})
@@ -47,8 +48,8 @@ def test_replies_reactions_edits_and_deletions(world):
     assert first["inner"]["text"] == "hi bob" and not first.get("deleted") and not first.get("edited")
     assert first["reactions"] == {"👍": [b.iid]}
     assert reply["reply_to"]["ref"] == ref and reply["inner"]["text"] == "hello"
-    assert a.dm.unread(b.iid) == 1  # the reply; reactions and edits aren't messages
-    assert [c for c, _ in a.dm.conversations()] == [b.iid]
+    assert history(a).unread(b.iid) == 1  # the reply; reactions and edits aren't messages
+    assert [c for c, _ in history(a).conversations()] == [b.iid]
 
     a.dm.edit(b.iid, ref, {"text": "hi Bob!", "type": "evil"})
     b.dm.react(a.iid, ref, "👍", on=False)
@@ -65,9 +66,9 @@ def test_replies_reactions_edits_and_deletions(world):
     a.dm.retract(b.iid, ref)
     deliver(world, a, "alice", b)
     b.dm.receive([a.iid])
-    gone = next(x for x in b.dm.messages(a.iid) if x.get("ref") == ref)
+    gone = next(x for x in history(b).messages(a.iid) if x.get("ref") == ref)
     assert gone["deleted"] and "text" not in gone["inner"] and gone["reactions"] == {}
-    assert "hi Bob" not in repr(b.dm.log.newest(10_000)) and "hi bob" not in repr(b.dm.log.newest(10_000))
+    assert "hi Bob" not in repr(b.items.newest(10_000)) and "hi bob" not in repr(b.items.newest(10_000))
     assert notes(b, a.iid)[1]["reply_to"]["deleted"]  # the reply now quotes a deleted message
     with pytest.raises(DMError, match="deleted"):
         b.dm.react(a.iid, ref, "👍")
@@ -80,13 +81,13 @@ def test_a_deletion_that_arrives_first_and_duplicates(world):
     dm = b.dm
     dm._remember(b"r" * 16, a.iid, a.iid, b"w", 10, {"type": RETRACT, "to": ref}, ref=os.urandom(32))
     dm._remember(b"m" * 16, a.iid, a.iid, b"w", 5, note("secret"), ref=ref)
-    x = next(x for x in dm.log.newest(10_000) if x.get("ref") == ref)
+    x = next(x for x in b.items.newest(10_000) if x.get("ref") == ref)
     assert x["deleted"] and "text" not in x["inner"]
     # someone else's deletion of it doesn't count
     other = os.urandom(32)
     dm._remember(b"s" * 16, a.iid, b.iid, b"w", 11, {"type": RETRACT, "to": other}, ref=os.urandom(32))
     dm._remember(b"n" * 16, a.iid, a.iid, b"w", 6, note("kept"), ref=other)
-    assert next(x for x in dm.log.newest(10_000) if x.get("ref") == other)["inner"]["text"] == "kept"
+    assert next(x for x in b.items.newest(10_000) if x.get("ref") == other)["inner"]["text"] == "kept"
     # the same message by another path (another id, the same ref) is kept once
     assert not dm._remember(b"o" * 16, a.iid, a.iid, b"w", 6, note("kept"), ref=other)
 
@@ -115,7 +116,7 @@ def test_in_mls_groups(world):
     deliver(world, a, "alice", b)
     b.dm.sync([a.iid])
     ref = notes(b, gid)[0]["ref"]
-    assert b.dm.unread(gid) == 1
+    assert history(b).unread(gid) == 1
     b.dm.react(gid, ref, "🎉")
     b.dm.send_to(gid, {**note("indeed"), "reply": ref})
     deliver(world, b, "bob", a)

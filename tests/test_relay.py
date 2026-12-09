@@ -2,6 +2,7 @@
 group's sequencer, read without fetching every member's site; published too
 by default (an archive, and the fallback), deduplicated on reading."""
 
+from chat.history import of as history
 from coulomb.box import SEALED
 from coulomb.ids import prefix_range
 from coulomb.index import time_prefix
@@ -16,7 +17,7 @@ def sealed(repo):
 
 
 def texts(repo, gid):
-    return [x["inner"]["text"] for x in repo.dm.messages(gid) if x["inner"]["type"] == "note"]
+    return [x["inner"]["text"] for x in history(repo).messages(gid) if x["inner"]["type"] == "note"]
 
 
 def group(world, *names):
@@ -41,7 +42,7 @@ def test_relayed_without_publishing(world):
     assert [(x["inner"]["text"], x["via"], x["from"]) for x in got] == [("straight through", "relay", a.iid)]
     raw = repr(seq.kv.data).encode()
     assert a.iid not in raw and b.iid not in raw and b"straight through" not in raw  # never who, never what
-    assert a.dm.log.last()["via"] == "relay"
+    assert a.items.last()["via"] == "relay"
 
 
 def test_relayed_and_archived_read_once(world):
@@ -59,7 +60,7 @@ def test_without_a_relay_it_publishes(world, monkeypatch):
     a, b = r["alice"], r["bob"]
     a.dm.set_group_archive(False)  # (no relay: it's published anyway)
     a.dm.send_mls(gid, note("the old way"))
-    assert a.dm.st["mls"][gid]["relay"] is False and a.dm.log.last()["via"] == "published"
+    assert a.dm.st["mls"][gid]["relay"] is False and a.items.last()["via"] == "published"
     deliver(world, a, "alice", b)
     assert [x["inner"]["text"] for x in b.dm.sync([a.iid])] == ["the old way"]
 

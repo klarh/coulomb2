@@ -5,6 +5,7 @@ without it devices poll (C.L.0)."""
 
 import pytest
 
+from chat.history import of as history
 from coulomb.crypto import SigningKey
 from coulomb.services import WAKE_EVERY_MS, LocalNet, Push, ServiceError, call
 
@@ -72,7 +73,7 @@ def test_contacts_wake_each_other_on_static_hosting(world):
     world.build_publish(b, "bob")
     a.sync(world.fetcher)
     a.dm.receive([b.iid])
-    assert b.iid.hex() in a.dm.st["wakes"] and "_wake" not in repr(a.dm.log.newest(10_000))
+    assert b.iid.hex() in a.dm.st["wakes"] and "_wake" not in repr(a.items.newest(10_000))
     a.dm.send(b.iid, note("answered"))
     assert not b.dm.wait(0)  # not yet: alice hasn't published
     world.build_publish(a, "alice")

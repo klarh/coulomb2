@@ -3347,7 +3347,7 @@ server can't see it, so it acts on reports with the content attached by the repo
 
 ## C.X — Apps as build rules
 
-**Status: in progress.** This section is the target, with what's done marked at the end.
+**Status: in progress.** This section is the target; C.X.6 says what's done.
 
 **The thesis.** The core gives the bare primitives: storage, federation (sync, delivery,
 subscriptions) and encryption. An app is declarations plus build rules over them, in the same
@@ -3476,9 +3476,17 @@ each candidate against the message as it reads now.
 
 ### C.X.6 Order of work
 
-1. The engine: books, index rules and their domains, scans, identity dependencies.
-2. Private items in the core; the sealed engine over them.
-3. Chat's messages and groups as rules; the semantics leave `dm.py`; `dmlog` goes.
+1. Done: the engine (`coulomb/derive.py`): books, index rules and their domains, scans,
+   identity dependencies. A sealed engine keeps its place in the public store's change log in
+   its own book, so a locked private tier holds back nothing; if the store pruned past it,
+   whatever read the store is checked again.
+2. Done: private items in the core (`coulomb/items.py`), and the sealed engine over them.
+   `dm.sqlite` moves into `items.sqlite` the first time it's opened, keeping its key, so its
+   sets carry over.
+3. Done for pairwise and group messages: `chat/history.py`'s rules (C.X.5); `dm.py` keeps the
+   protocol, `dmlog` is gone, and message search is an index rule following the device's
+   policy. Cost: about 1 ms a message to build everything once (the move from `dm.sqlite`, or
+   a new rule revision), and a few ms per message after; pages cost what they hold.
 4. Circle posts opened into items by the core; circle chats and circle feeds as rules.
 5. Rooms as rules.
 6. Search as index rules, with the device's storage policy; `wordindex` and `chat/search.py`'s

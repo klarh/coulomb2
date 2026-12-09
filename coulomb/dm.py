@@ -42,6 +42,7 @@ from .crypto import CryptoError, SigningKey, verify_struct
 from .identity import EVERY_LOCATION, verify_identity
 from .ids import entity_of_key, owner_of, prefix_range
 from .index import tag_prefix, time_prefix
+from .items import scrub
 from .sealed_state import SealedState
 
 DEVKEYS = "coulomb.devkeys@1"
@@ -99,20 +100,19 @@ def message_id(sender: bytes, nonce: bytes) -> bytes:
     return hpke.hkdf(sender + nonce, b"coulomb-message-id/v1", 32)
 
 
-_FIXED = ("type", "group", "reply")  # fields an edit can't change
+FIXED = ("type", "group", "reply")  # fields an edit can't change
+APP = "dm"  # the app of messaging's private items (`coulomb.items`)
+SHOWN, CONTROL_ROW, SILENT = 0, 1, 2  # `item_kind`
 
 
-def _scrub(x: dict, at: int):
-    """Drop a deleted message's content (or an edit's), keeping its place."""
-    x["inner"] = {"type": x["inner"]["type"]} | ({"to": x["inner"]["to"]} if "to" in x["inner"] else {})
-    x["deleted"] = at
+def _conv_key(conv) -> str:
+    """A conversation as a key of the sealed state (a peer's identity, or "g:" and a group id)."""
+    return conv.hex() if isinstance(conv, bytes) else "g:" + conv
 
 
-def _kind(x: dict) -> int:
-    """How the history keeps an item (`dmlog`): shown in its conversation's
-    pages, folded into them (a reaction, an edit, a deletion), or kept only."""
-    from .dmlog import CONTROL_ROW, SHOWN, SILENT
-
+def item_kind(x: dict) -> int:
+    """What a history item is: SHOWN in its conversation, a CONTROL aimed at
+    a message there (a reaction, an edit, a deletion), or SILENT (kept only)."""
     t = x["inner"]["type"]
     if t in CONTROL:
         return CONTROL_ROW if isinstance(x["inner"].get("to"), bytes) else SILENT
@@ -141,7 +141,6 @@ class Messenger:
         self._st: dict | None = None
         self._state = SealedState(repo, "dm", lambda: {"ik": x25519.generate(), "spk": [], "pq": [], "devkeys": None,
                                                         "since": None, "sessions": {}, "resets": {}, "groups": {}})
-        self._log = None
         self._last_kept: dict | None = None  # (the item `_remember` kept last)
         self._auths: dict[bytes, tuple] = {}
         self._extra: dict[bytes, tuple] = {}  # strangers: (authority, {wid: devkeys}) carried in inbox items
@@ -151,9 +150,7 @@ class Messenger:
 
     def forget_private(self):
         """(The private tier locked.) State and history leave memory."""
-        if self._log is not None:
-            self._log.close()
-        self._st, self._log, self._last_kept = None, None, None
+        self._st, self._last_kept = None, None
         self._state.forget()
 
     @property
@@ -162,32 +159,26 @@ class Messenger:
             self._st = self._state.load()
             self._st.setdefault("groups", {})
             if "hk" not in self._st:
-                self._st["hk"] = os.urandom(32)  # (the history's keyed hashes, `dmlog`)
+                self._st["hk"] = os.urandom(32)  # (keyed hashes: the history's before `items`, and search's)
             if "history" in self._st:
                 self._migrate()
         return self._st
 
     @property
-    def log(self):
-        """The history (`dmlog.DmLog`): read and written by the page or the item."""
-        if self._log is None:
-            from .dmlog import DmLog
+    def items(self):
+        """The history: this device's private items of app "dm" (`coulomb.items`),
+        each with "conv" (its thread). What they mean is chat's (`chat.history`)."""
+        return self.repo.items
 
-            st = self.st
-            keep = self.repo.path is not None and not self.repo.box_refused()  # (without the box: in memory, empty)
-            self._log = DmLog(self.repo.private_path("dm.sqlite") if keep else None, st["hk"], self.repo.private_vault,
-                              kind=_kind, content=lambda x: x["inner"]["type"] not in NOT_CONTENT,
-                              listed=lambda x: x["inner"]["type"] not in (RESET, RESEND, MLS_REJOIN, GROUP,
-                                                                          MLS_WELCOME, CIRCLE_INVITE, *CONTROL),
-                              me=self.repo.iid)
-        return self._log
+    def _add(self, x: dict, backed: bool = False) -> bool:
+        return self.items.add(x, APP, x["conv"], backed=backed)
 
     def _migrate(self):
         """(State from before `dmlog`.) Move the history and its sets out of the sealed state."""
-        st, log = self._st, self.log
+        st, log = self._st, self.items
         backed = st.pop("backed_up", {}) or {}
         for x in st.pop("history", []):
-            log.add(x, backed=x["id"].hex() in backed)
+            self._add(x, backed=x["id"].hex() in backed)
         for k in st.pop("seen", {}) or {}:
             log.mark("seen", bytes.fromhex(k))
         for k in st.pop("refs", {}) or {}:
@@ -197,10 +188,10 @@ class Messenger:
         self.save()
 
     def _seen(self, eid: bytes) -> bool:
-        return self.log.marked("seen", eid)
+        return self.items.marked("seen", eid)
 
     def _see(self, eid: bytes):
-        self.log.mark("seen", eid)
+        self.items.mark("seen", eid)
 
     def save(self):
         self._state.save(self.st)  # (not on a device without the box: C.K.2)
@@ -602,7 +593,7 @@ class Messenger:
         box, out = self.st.get("outbox") or {}, {"sent": 0, "published": 0, "waiting": 0}
         now, changed = self.repo.clock(), False
         for h, w in list(box.items()):
-            x = self.log.get(bytes.fromhex(h))
+            x = self.items.get(bytes.fromhex(h))
             if x is None:  # (deleted meanwhile)
                 del box[h]
                 changed = True
@@ -620,7 +611,7 @@ class Messenger:
                     w["error"] = str(e)
                 else:
                     x.update(via="inbox", **extra)
-                    self.log.update(x)
+                    self.items.update(x)
                     del box[h]
                     out["sent"] += 1
                     continue
@@ -629,7 +620,7 @@ class Messenger:
                 eid, _ = self._seal([peer], self.tag(peer, epoch(now)), secret, w["inner"], w["nonce"])
                 self._see(eid)
                 x["via"] = "published (their inbox was unreachable)" if inbox is not None else "published"
-                self.log.update(x)
+                self.items.update(x)
                 del box[h]
                 self._to_wake([peer])
                 out["published"] += 1
@@ -654,10 +645,10 @@ class Messenger:
 
         if mid.hex() in (self.st.get("outbox") or {}):
             del self.st["outbox"][mid.hex()]
-            self.log.remove(mid)
+            self.items.remove(mid)
             self.save()
             return True
-        x = self.log.get(mid)
+        x = self.items.get(mid)
         u = x and x.get("unsend")
         if not u:
             return False
@@ -667,7 +658,7 @@ class Messenger:
         except (ServiceError, FetchError, OSError):
             return False
         if ok:
-            self.log.remove(mid)
+            self.items.remove(mid)
         return ok
 
     def replenish_prekeys(self, low: int = 10, batch: int = 20) -> int:
@@ -702,7 +693,7 @@ class Messenger:
         """Add a message to the history (once: by id, and by ref, since the
         same message can reach a device by two paths, e.g. a backup). A
         deletion by its sender scrubs the target, whichever arrives first."""
-        log = self.log
+        log = self.items
         ref = extra.get("ref")
         if self.st.get("unopened", {}).pop(eid.hex(), None) is not None or \
                 (inner["type"] != UNOPENED and (old := log.get(eid)) is not None and old["inner"]["type"] == UNOPENED):
@@ -716,8 +707,8 @@ class Messenger:
         if inner["type"] != RETRACT and who is not None and (
                 (ref is not None and log.mark_value("retracted", ref) == who)
                 or (inner["type"] == EDIT and isinstance(to, bytes) and log.mark_value("retracted", to) == who)):
-            _scrub(x, at)  # (its deletion came first)
-        log.add(x)
+            scrub(x, at)  # (its deletion came first)
+        self._add(x)
         self._last_kept = x
         self._see(eid)
         if ref is not None:
@@ -726,7 +717,7 @@ class Messenger:
             log.mark("retracted", to, who)
             for y in log.from_sender(sender, to):
                 if y.get("ref") == to or (y["inner"]["type"] == EDIT and y["inner"].get("to") == to):
-                    _scrub(y, at)
+                    scrub(y, at)
                     log.update(y)
         return True
 
@@ -824,7 +815,7 @@ class Messenger:
             ref = self.wake_ref()
         except Exception:  # noqa: BLE001 -- the push service is out of reach: the message goes without it
             return inner
-        out, k = self.st.setdefault("wake_out", {}), self._read_key(conv)
+        out, k = self.st.setdefault("wake_out", {}), _conv_key(conv)
         if ref is None or out.get(k) == ref["token"]:
             return inner
         out[k] = ref["token"]
@@ -871,7 +862,7 @@ class Messenger:
         return self.send_group(conv, inner)
 
     def _target(self, conv, ref: bytes, mine: bool = False) -> dict:
-        x = self.log.by_ref(ref, conv)
+        x = self.items.by_ref(ref, conv)
         if x is None or x["inner"]["type"] in NOT_CONTENT:
             raise DMError("no such message in this conversation")
         if mine and x["from"] != self.repo.iid:
@@ -888,7 +879,7 @@ class Messenger:
 
     def edit(self, conv, ref: bytes, fields: dict) -> bytes:
         self._target(conv, ref, mine=True)
-        fields = {k: v for k, v in fields.items() if k not in _FIXED}
+        fields = {k: v for k, v in fields.items() if k not in FIXED}
         if not fields:
             raise DMError("nothing to change")
         return self.send_to(conv, {"type": EDIT, "to": ref, "set": fields})
@@ -898,112 +889,6 @@ class Messenger:
         can't be forced to; to stop delivery itself, see `unsend`)."""
         self._target(conv, ref, mine=True)
         return self.send_to(conv, {"type": RETRACT, "to": ref})
-
-    def messages(self, conv) -> list[dict]:
-        """The whole conversation with replies, reactions, edits and deletions
-        applied: its items (notices included), oldest first, each with
-        "edited" (time of the last edit), "deleted", "reactions" ({key:
-        [identity]}) and "reply_to" (the item replied to, if we have it).
-        What a view shows comes from `page` instead: one page at a time."""
-        return self._fold(conv, self._items(conv, None, None, True)[0])
-
-    def page(self, conv, limit: int | None = 50, before: tuple[int, bytes] | None = None,
-             after: tuple[int, bytes] | None = None) -> tuple[list[dict], bool]:
-        """(`messages`, but only the newest `limit` items older than `before`
-        ((at, id) of an item: the oldest one shown so far), and none older
-        than `after` (to refresh what's shown); whether there are older ones).
-        Costs what the page holds, however long the conversation."""
-        items, more = self._items(conv, limit, before, False, after)
-        return self._fold(conv, items), more
-
-    def _items(self, conv, limit, before, silent, after=None) -> tuple[list[dict], bool]:
-        """A page of the history, with notices of devices the peer added in its span."""
-        items, more = self.log.page(conv, limit, before, silent, after)
-        if isinstance(conv, bytes) and items:
-            auth = self.authority(conv)
-            lo, hi = items[0]["at"], before[0] if before is not None else None
-            for wid, g in (auth.writers.items() if auth else ()):
-                at = g.get("at", 0)
-                if at > lo and (hi is None or at <= hi):
-                    items.append({"id": wid, "conv": conv, "from": conv, "wid": wid, "at": at,
-                                  "inner": {"type": "coulomb.dm-device@1", "label": g.get("label", "")}})
-            items.sort(key=lambda x: (x["at"], x["id"]))
-        return items, more
-
-    def _fold(self, conv, items: list[dict], replies: bool = True) -> list[dict]:
-        """Apply to these items the reactions, edits and deletions aimed at them."""
-        out, by_ref, reacts, edits, gone = [], {}, {}, [], []
-        for x in items:
-            if x["inner"]["type"] in CONTROL:
-                continue
-            y = {**x, "reactions": {}}
-            out.append(y)
-            if x.get("ref") is not None:
-                by_ref[x["ref"]] = y
-        for x in self.log.controls(conv, list(by_ref)) if by_ref else ():
-            t, inner = x["inner"]["type"], x["inner"]
-            if t == REACT:
-                key = inner.get("key")
-                if isinstance(key, str) and 0 < len(key) <= REACTION_MAX:
-                    k = (inner["to"], x["from"], key)
-                    if k not in reacts or (x["at"], x["id"]) > reacts[k][:2]:
-                        reacts[k] = (x["at"], x["id"], inner.get("on", True) is not False)
-            elif t == EDIT:
-                edits.append(x)
-            elif t == RETRACT:
-                gone.append(x)
-        for x in edits:  # (in time order)
-            y = by_ref.get(x["inner"]["to"])
-            fields = x["inner"].get("set")
-            if y and y["from"] == x["from"] and not y.get("deleted") and isinstance(fields, dict):
-                y["inner"] = {**y["inner"], **{k: v for k, v in fields.items() if k not in _FIXED}}
-                y["edited"] = x["at"]
-        for x in gone:
-            y = by_ref.get(x["inner"]["to"])
-            if y and y["from"] == x["from"]:
-                _scrub(y, x["at"])
-        for (to, who, key), (_, _, on) in sorted(reacts.items(), key=lambda kv: kv[1][:2]):
-            y = by_ref.get(to)
-            if on and y and not y.get("deleted"):
-                y["reactions"].setdefault(key, []).append(who)
-        if replies:
-            for y in out:
-                r = y["inner"].get("reply")
-                if not isinstance(r, bytes):
-                    continue
-                t = by_ref.get(r)
-                if t is None:  # (on an older page: looked up by itself)
-                    got = self.log.by_ref(r, conv)
-                    t = self._fold(conv, [got], False)[0] if got and _kind(got) == 0 and \
-                        got["inner"]["type"] not in CONTROL else None
-                if t is not None:
-                    y["reply_to"] = t
-        return out
-
-    def find(self, conv, ref: bytes) -> dict | None:
-        """One item of `conv` by its ref, folded (its edits, deletion, reactions)."""
-        got = self.log.by_ref(ref, conv)
-        if got is None or got["inner"]["type"] in CONTROL:
-            return None
-        return self._fold(conv, [got])[0]
-
-    def _read_key(self, conv) -> str:
-        return conv.hex() if isinstance(conv, bytes) else "g:" + conv
-
-    def mark_read(self, conv, at: int | None = None):
-        """Everything in `conv` up to `at` (default: all of it) is read, on this device."""
-        if at is None:
-            at = self.log.latest_at(conv)
-        reads = self.st.setdefault("read", {})
-        k = self._read_key(conv)
-        if at > reads.get(k, 0):
-            reads[k] = at
-            self.save()
-
-    def unread(self, conv) -> int:
-        """Messages from others in `conv` newer than this device's read mark."""
-        mark = self.st.get("read", {}).get(self._read_key(conv), 0)
-        return self.log.unread(conv, mark)
 
     def _open_slots(self, owner: bytes, rec: dict, ikey: bytes) -> bytes | None:
         """K, if one of the slots is ours; None otherwise (or retry later)."""
@@ -1136,13 +1021,13 @@ class Messenger:
         return min(MAX_LOOKBACK_WEEKS, max(WINDOW_WEEKS, (self.repo.clock() - last) // WEEK_MS + 1))
 
     def _unopened(self, eid: bytes, conv, owner: bytes, wid: bytes, at: int, why: str = "keys"):
-        old = self.log.get(eid)
-        if (old is not None and old["inner"]["type"] != UNOPENED) or self.log.marked("gave-up", eid):
+        old = self.items.get(eid)
+        if (old is not None and old["inner"]["type"] != UNOPENED) or self.items.marked("gave-up", eid):
             self._see(eid)  # (opened another way since: resent, a backup; or given up on)
             return
         if old is None:
-            self.log.add({"id": eid, "conv": conv, "from": owner, "wid": wid, "at": at,
-                          "inner": {"type": UNOPENED, "why": why}})
+            self._add({"id": eid, "conv": conv, "from": owner, "wid": wid, "at": at,
+                       "inner": {"type": UNOPENED, "why": why}})
         idx = self.st.setdefault("unopened", {})
         idx[eid.hex()] = {"conv": conv, "from": owner, "wid": wid, "at": at}
         if len(idx) > UNOPENED_MAX:
@@ -1187,13 +1072,13 @@ class Messenger:
 
     def dismiss_unopened(self, eid: bytes) -> bool:
         """Give up on a message that couldn't be opened: it's no longer tried or shown."""
-        x = self.log.get(eid)
+        x = self.items.get(eid)
         if x is None or x["inner"]["type"] != UNOPENED:
             return False
-        self.log.remove(eid)
+        self.items.remove(eid)
         self.st.get("unopened", {}).pop(eid.hex(), None)
         self._see(eid)
-        self.log.mark("gave-up", eid)
+        self.items.mark("gave-up", eid)
         self.save()
         return True
 
@@ -1222,13 +1107,13 @@ class Messenger:
             return
         me, wid = self.repo.iid, self.repo.keys["wid"]
         for mid in want[:RESEND_MAX]:
-            x = self.log.get(mid) if isinstance(mid, bytes) else None
+            x = self.items.get(mid) if isinstance(mid, bytes) else None
             if x is None or x["from"] != me or x.get("wid") != wid:
                 continue
             if x["inner"]["type"] == MLS_WELCOME and isinstance(device, bytes):
                 if not x.get("readded"):  # (once: asked again, it only gets the stand-in)
                     self._rejoin_asked({"group": x["inner"].get("group"), "since": x["at"]}, requester, device)
-                    self.log.update({**x, "readded": True})
+                    self.items.update({**x, "readded": True})
                 # a stand-in without the secrets takes the placeholder's place; the new Welcome follows
                 self._resend({**x, "inner": {"type": MLS_WELCOME, "group": x["inner"].get("group"),
                                              "name": x["inner"].get("name")}})
@@ -1415,40 +1300,6 @@ class Messenger:
             return False
         self._extra[iid] = (auth, {dk["wid"]: dk})
         return True
-
-    def conversation(self, conv) -> list[dict]:
-        """History of one conversation (a peer's identity, or a group id),
-        oldest first, with notices of devices the peer added."""
-        return self._items(conv, None, None, True)[0]
-
-    def conversations(self) -> list[tuple[object, int]]:
-        """[(peer or group id, latest at)], newest first."""
-        return self.log.conversations()
-
-    def search(self, q: str, limit: int = 20, before: tuple[int, bytes] | None = None) \
-            -> tuple[list[dict], tuple[int, bytes] | None]:
-        """Messages whose text (as it reads now: edited, not deleted) has
-        every word of `q` (or a word beginning with it), newest first, from
-        this device's own index (`dmlog`). Returns (items folded as in
-        `page`, each with "conv" and "place" (its (at, key) in this order);
-        the `before` for more, or None)."""
-        from .dmlog import item_text
-        from .words import checked, matches, query_terms
-
-        terms = query_terms(q)
-        seen: set[bytes] = set()
-
-        def check(x):
-            if x["inner"]["type"] == EDIT:  # (found by its new text: the message it edits)
-                to = x["inner"].get("to")
-                x = self.log.by_ref(to, x["conv"]) if isinstance(to, bytes) else None
-            if x is None or _kind(x) != 0 or x["inner"]["type"] in CONTROL or x["id"] in seen:
-                return None
-            seen.add(x["id"])
-            y = self._fold(x["conv"], [x])[0]
-            return y if not y.get("deleted") and matches(terms, item_text(y)) else None
-
-        return checked(lambda n, c: self.log.search(terms, n, c), check, limit, before)
 
     # --- groups (pairwise slots; tags from the group secret) ---------------------------
 
@@ -1875,7 +1726,7 @@ class Messenger:
             "chain": inner["chain"], "at": self.repo.clock(),
             **({"last_at": cur["last_at"]} if cur is not None and "last_at" in cur else {}),
             "fresh": True}  # our leaf key is our key package: the first upkeep replaces it
-        if not self.log.has_conv(gid):
+        if not self.items.has_thread(gid):
             self._note_members(gid, set(), st, self.repo.clock())
 
     def sync_mls(self, gid: str) -> int:
@@ -2101,16 +1952,18 @@ class Messenger:
             return
         mine, before = [], None
         while len(mine) < RESEND_MAX:
-            page, more = self.log.page(gid, 100, before)
-            for x in reversed(page):
+            page = self.items.in_thread(gid, 100, before)
+            more = len(page) == 100
+            for x in page:
                 if x["at"] <= since:
                     more = False
                     break
-                if x["from"] == me and x.get("wid") == wid and x["inner"]["type"] not in NOT_RESENT:
+                if x["from"] == me and x.get("wid") == wid and item_kind(x) == SHOWN and \
+                        x["inner"]["type"] not in NOT_RESENT:
                     mine.append(x)
-            if not more or not page:
+            if not more:
                 break
-            before = (page[0]["at"], page[0]["id"])
+            before = (page[-1]["at"], page[-1]["id"])
         for x in reversed(mine[:RESEND_MAX]):
             self._resend(x)
 
@@ -2272,7 +2125,7 @@ class Messenger:
         msg, nonce, tag = (rec.get("seal") or {}).get("mls"), rec.get("nonce"), rec.get("tag")
         if not (isinstance(msg, dict) and isinstance(nonce, bytes) and isinstance(tag, bytes)):
             return None
-        if owner is not None and self.log.marked("refs", message_id(owner, nonce)):
+        if owner is not None and self.items.marked("refs", message_id(owner, nonce)):
             self._see(eid)  # the relay brought it already
             return None
         aads = [_aad(g["state"]["gid"], nonce, tag)] + ([_aad(owner, nonce, tag)] if owner else [])  # (older: by sender)
@@ -2399,7 +2252,7 @@ class Messenger:
         """(At grant time.) Seal our message history to a new device's delivery
         key, newest first up to a size limit."""
         items, size = [], 0
-        for x in self.log.newest(5000):
+        for x in self.items.newest(5000, APP):
             if x["inner"]["type"] in (RESEND, MLS_REJOIN, UNOPENED):
                 continue
             n = len(encode(x))
@@ -2445,28 +2298,28 @@ class Messenger:
         ours can read it; that trades away forward secrecy for history)."""
         n = 0
         while True:
-            batch = self.log.unbacked(100)
+            batch = self.items.unbacked(100, APP)
             if not batch:
                 return n
             todo = [x for x in batch if x["inner"]["type"] not in (RESET, RESEND, MLS_REJOIN, UNOPENED)]
             if todo:
                 eid = self.repo.box.put({"type": HISTORY, "items": todo})
-                self.log.mark("merged", eid)  # (ours: nothing to merge back)
-            self.log.set_backed([x["id"] for x in batch])
+                self.items.mark("merged", eid)  # (ours: nothing to merge back)
+            self.items.set_backed([x["id"] for x in batch])
             n += len(todo)
 
     def restore(self) -> int:
         """Merge history backed up in the box."""
         got = 0
         for eid, r in self.repo.box.items(HISTORY):
-            if self.log.marked("merged", eid):
+            if self.items.marked("merged", eid):
                 continue
             for x in r.get("items") or []:
                 if isinstance(x, dict) and isinstance(x.get("id"), bytes) and \
                         self._remember(x["id"], x["conv"], x["from"], x["wid"], x["at"], x["inner"], **_kept(x)):
                     got += 1
-            self.log.set_backed([x["id"] for x in r.get("items") or [] if isinstance(x, dict)
+            self.items.set_backed([x["id"] for x in r.get("items") or [] if isinstance(x, dict)
                                  and isinstance(x.get("id"), bytes)])
-            self.log.mark("merged", eid)
+            self.items.mark("merged", eid)
         return got
 

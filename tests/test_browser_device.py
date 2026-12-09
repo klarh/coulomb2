@@ -4,6 +4,7 @@ The browser device is played here by an ordinary Repo."""
 
 import pytest
 
+from chat.history import of as history
 from coulomb.box import SEALED
 from coulomb.codec import decode, encode
 from coulomb.ids import b32
@@ -149,7 +150,7 @@ def test_a_message_reaches_the_browser_device(web, tmp_path):
     assert a.woken and a.versions["chat"] > seen  # (Bob's delivery woke the page's device: open pages look)
     a.run(lambda: web.web._sync(a))
     dev.sync()
-    texts = [x["inner"].get("text") for x in dev.repo.dm.log.newest(20)]
+    texts = [x["inner"].get("text") for x in dev.repo.items.newest(20)]
     assert "hello, page" in texts
     dev.sync()
     assert dev.sync() == {"files": 0, "blocks": 0, "handback": False, "done": False}  # (an idle sync changes nothing: sends nothing)
@@ -220,7 +221,7 @@ def test_a_message_reaches_the_browser_device(web, tmp_path):
     assert shell.act("chat/rooms-in-list", {"mode": "to_me", "back": "/app/messages"}) == {"go": "/app/messages"}
     again = page_device(web, alice, tmp_path / "page2")
     again.start()  # (restored from the sealed blocks; the first page's lease is over)
-    assert "hello, page" in [x["inner"].get("text") for x in again.repo.dm.log.newest(20)]
+    assert "hello, page" in [x["inner"].get("text") for x in again.repo.items.newest(20)]
     assert again.repo.keys["wid"] == dev.repo.keys["wid"]
     assert Shell(again, again.web, alice.csrf).p.preferences()["rooms_in_list"] == "to_me"  # (kept: the own box)
     with pytest.raises(Stale):
@@ -235,7 +236,7 @@ def test_a_message_reaches_the_browser_device(web, tmp_path):
     moved = page_device(web, alice, tmp_path / "page3", key=b"\x08" * 32)
     moved.start()
     moved.commit()
-    assert "hello, page" in [x["inner"].get("text") for x in moved.repo.dm.log.newest(20)]
+    assert "hello, page" in [x["inner"].get("text") for x in moved.repo.items.newest(20)]
     with pytest.raises(Stale):
         page_device(web, alice, tmp_path / "page4").start()  # (the old password's key: no longer)
 
@@ -320,7 +321,7 @@ def test_how_much_the_server_is_trusted(web, tmp_path):
     z.run(lambda: (z.p.sync(), z.p.send_message(alice_id, "to the page"), z.p.flush()))
     a.run(lambda: web.web._sync(a))
     dev.sync()
-    assert "to the page" in [x["inner"].get("text") for x in dev.repo.dm.log.newest(20)]
+    assert "to the page" in [x["inner"].get("text") for x in dev.repo.items.newest(20)]
 
     n = dev.repo.authority.box["n"]
     alice.post("/app/devices/trust", level="full", back="/app/devices")
@@ -335,7 +336,7 @@ def test_how_much_the_server_is_trusted(web, tmp_path):
     assert "<meta name=csrf" not in alice.get("/app/messages")[1]
     a.run(lambda: web.web._sync(a))
     assert a.run(lambda: a.p.repo.authority.box["n"]) > n  # (a box key the page's device never held)
-    texts = a.run(lambda: [x["inner"].get("text") for x in a.p.repo.dm.log.newest(20)])
+    texts = a.run(lambda: [x["inner"].get("text") for x in a.p.repo.items.newest(20)])
     assert "to the page" in texts  # (the history came back with it)
     z.run(lambda: (z.p.sync(), z.p.send_message(alice_id, "to the server again"), z.p.flush()))
     for _ in range(2):  # (sealed to the page's device, which Bob still knew: a reset, then sent again)

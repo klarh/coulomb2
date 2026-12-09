@@ -260,9 +260,11 @@ class PageDevice:
     def _persisted(self) -> dict[str, bytes]:
         """The device's files kept on the server: keys and the private tier."""
         search = self.chat.search._ix if self.chat is not None else None
-        for db in (getattr(self.repo.dm, "_log", None), search):
-            if db is not None and db._db is not None:
-                db._db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        if search is not None and search._db is not None:
+            search._db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        items = getattr(self.repo, "_items", None)
+        if items is not None:
+            items.checkpoint()
         out = {}
         for f in [self.path / "keys.sealed", *sorted((self.path / "private").rglob("*"))]:
             rel = f.relative_to(self.path).as_posix()

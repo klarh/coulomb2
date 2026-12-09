@@ -3,7 +3,8 @@ rooms it's in, each from an index this device keeps of what it holds
 (nothing it holds is searchable anywhere else: messages and circles are
 sealed end to end).
 
-  * messages: the history's own index (`coulomb.dmlog`);
+  * messages: an index rule of chat's history (`chat.history`), in the
+    items' file;
   * circle posts and rooms: `coulomb.wordindex`, fed from the store's
     change log (a consumer: what changed since the last round), and from
     what was there before, a batch a round.
@@ -113,15 +114,11 @@ class Search:
                 new[k] = int(new[k])
                 if new[k] <= 0:
                     raise ValueError(f"{k}: a positive number, or none")
-        ix, log = self.ix, self.repo.dm.log
+        ix = self.ix
         ix.set("policy", new)
         if (new["max_mb"] or 0) > (old["max_mb"] or 0) or new["max_mb"] is None or \
                 (new["days"] or 10**9) > (old["days"] or 10**9):
             ix.set("size_floor", 0)  # (room again: index back down to the new limit)
-            self._rewalk()
-        if not new["messages"]:
-            log.unindex_all()
-        elif not old["messages"]:
             self._rewalk()
         for name, kind in KINDS.items():
             if not new[name]:
@@ -134,8 +131,6 @@ class Search:
     def _rewalk(self):
         """Walk what's held again (for what's wanted now and wasn't)."""
         self.ix.set("back", {})
-        log = self.repo.dm.log
-        log._set_below(log.db.execute("SELECT COALESCE(MAX(seq), 0) + 1 FROM items").fetchone()[0])
 
     def floor(self, policy: dict | None = None) -> int:
         """The time below which nothing is indexed: `days` back, or what the size limit left."""
@@ -147,7 +142,7 @@ class Search:
         """{"bytes" (about), "policy"}."""
         if not self.usable:
             return {"bytes": 0, "policy": self.policy()}
-        return {"bytes": (self.ix.rows() + self.repo.dm.log.index_rows()) * ROW_BYTES, "policy": self.policy()}
+        return {"bytes": (self.ix.rows() + self.chat.history.index_rows()) * ROW_BYTES, "policy": self.policy()}
 
     # --- keeping it -----------------------------------------------------------------------
 
@@ -157,16 +152,14 @@ class Search:
         if not self.usable:
             return
         p = self.policy()
-        log, floor = self.repo.dm.log, self.floor(p)
-        log.indexing, log.floor = p["messages"], floor
+        history, floor = self.chat.history, self.floor(p)
+        history.set_search(p["messages"], floor)
         if floor:
-            log.unindex_before(floor)
             self.ix.drop_before(floor)
         self._feed(p, floor)
         deadline = time.monotonic() + budget_s
-        if p["messages"]:
-            while log.index_backlog(BACKLOG) and time.monotonic() < deadline:
-                pass
+        while history.upkeep(BACKLOG) and time.monotonic() < deadline:
+            pass
         while self._backlog(p, floor) and time.monotonic() < deadline:
             pass
         self._limit(p)
@@ -234,19 +227,19 @@ class Search:
         """Over `max_mb`: the oldest leave (both indexes, by time) until it fits."""
         if not p["max_mb"]:
             return
-        log, ix = self.repo.dm.log, self.ix
+        history, ix = self.chat.history, self.ix
         budget = p["max_mb"] * 1_000_000
         for _ in range(64):
-            if (ix.rows() + log.index_rows()) * ROW_BYTES <= budget:
+            if (ix.rows() + history.index_rows()) * ROW_BYTES <= budget:
                 return
-            cands = [a for a in (log.oldest_indexed(BACKLOG), ix.oldest(BACKLOG)) if a is not None]
+            cands = [a for a in (history.nth_oldest(BACKLOG) if p["messages"] else None, ix.oldest(BACKLOG))
+                     if a is not None]
             if not cands:
                 return
             floor = min(cands) + 1
             ix.set("size_floor", max(floor, ix.get("size_floor", 0)))
-            log.unindex_before(floor)
             ix.drop_before(floor)
-            log.floor = max(log.floor, floor)
+            history.set_search(p["messages"], self.floor(p))
 
     # --- searching ------------------------------------------------------------------------
 
@@ -365,7 +358,7 @@ class Search:
         out: list[dict] = []
         more = False
         if p["messages"]:
-            got, nxt = self.repo.dm.search(q, limit, before)
+            got, nxt = self.chat.history.search(q, limit, before)
             out += [{**x, "source": "message", "text": _text(x["inner"])} for x in got]
             more = nxt is not None
         kinds = [k for name, k in KINDS.items() if p[name]]

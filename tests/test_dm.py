@@ -7,6 +7,7 @@ import random
 
 import pytest
 
+from chat.history import of as history
 from coulomb import hpke, mlkem, ratchet, x25519
 from coulomb.dm import DEVKEYS, RESET, UNOPENED, WEEK_MS, DMError, Messenger
 from coulomb.sync import ALL
@@ -116,7 +117,7 @@ def deliver(world, sender, name, *readers):
 
 
 def texts(repo, conv):
-    return [x["inner"].get("text") for x in repo.dm.conversation(conv) if x["inner"]["type"] == "note"]
+    return [x["inner"].get("text") for x in history(repo).messages(conv) if x["inner"]["type"] == "note"]
 
 
 def note(text):
@@ -144,7 +145,7 @@ def test_conversation_between_two_identities(world):
     b.dm.receive([a.iid])
     assert texts(a, b.iid) == texts(b, a.iid) == ["hi bob", "hi alice", "how are you?"]
     # the init stops once the reply arrived; the tag is the pair's, nothing names bob or says a word
-    last = a.get(a.dm.log.last()["id"]).record
+    last = a.get(a.items.last()["id"]).record
     assert "i" not in last["seal"]["ratchet"][0]
     assert last["tag"] == b.dm.tag(a.iid, a.clock() // WEEK_MS) and last["tag"] != a.box.self_tag()
     blob = published(world, "alice")
@@ -169,30 +170,87 @@ def test_history_reads_by_the_page(world):
     def words(items):
         return [x["inner"]["text"] for x in items if x["inner"]["type"] == "note"]
 
-    got, more = b.dm.page(a.iid, 3)
+    got, more = history(b).page(a.iid, 3)
     assert words(got) == ["m4", "m5", "m6"] and more
     first = (got[0]["at"], got[0]["id"])
-    older, more = b.dm.page(a.iid, 3, before=first)
+    older, more = history(b).page(a.iid, 3, before=first)
     assert words(older) == ["m1", "m2", "m3"] and more
-    oldest, more = b.dm.page(a.iid, 3, before=(older[0]["at"], older[0]["id"]))
+    oldest, more = history(b).page(a.iid, 3, before=(older[0]["at"], older[0]["id"]))
     assert words(oldest) == ["m0"] and not more
     # what's shown, refreshed: from the oldest shown up, and whether there's more before it
-    shown, more = b.dm.page(a.iid, 100, after=(older[0]["at"], older[0]["id"]))
+    shown, more = history(b).page(a.iid, 100, after=(older[0]["at"], older[0]["id"]))
     assert words(shown) == [f"m{i}" for i in range(1, 7)] and more
     # the history as it was kept before: in the sealed state, moved out on first read
-    items = list(reversed(b.dm.log.newest(10_000)))
+    items = list(reversed(b.items.newest(10_000)))
     old = {**b.dm.st, "history": items, "seen": {}, "refs": {x["ref"].hex(): 1 for x in items if x.get("ref")}}
-    b.dm.log.close()
-    path = b.private_dir / "dm.sqlite"
-    for f in b.private_dir.glob("dm.sqlite*"):
+    b._forget_items()
+    path = b.private_dir / "items.sqlite"
+    for f in b.private_dir.glob("items.sqlite*"):
         f.unlink()
     if (b.private_dir / "dm.sealed").exists():
         (b.private_dir / "dm.sealed").write_bytes(b.vault.seal(encode(old), b"coulomb/dm"))
     else:
         (b.private_dir / "dm.cbor").write_bytes(encode(old))
-    m = Messenger(b)
-    assert words(m.page(a.iid, 3)[0]) == ["m4", "m5", "m6"] and "history" not in m.st and path.exists()
-    assert words(m.messages(a.iid)) == [f"m{i}" for i in range(7)]
+    b._dm = m = Messenger(b)
+    assert "history" not in m.st and path.exists()
+    assert words(history(b).page(a.iid, 3)[0]) == ["m4", "m5", "m6"]
+    assert words(history(b).messages(a.iid)) == [f"m{i}" for i in range(7)]
+    assert all(b.items.marked("refs", x["ref"]) for x in items if x.get("ref"))
+
+
+def test_history_from_a_dm_log_file(world):
+    """History kept in `dm.sqlite` (before `items`) moves into the items
+    file, with its sets (kept under the same key), and is shown as before."""
+    import hashlib
+    import hmac
+    import sqlite3
+
+    from coulomb.codec import encode
+
+    r = friends(world, "alice", "bob")
+    a, b = r["alice"], r["bob"]
+    for i in range(4):
+        a.dm.send(b.iid, note(f"m{i}"))
+    deliver(world, a, "alice", b)
+    b.dm.receive([a.iid])
+    history(b).mark_read(a.iid)
+    items = list(reversed(b.items.newest(10_000)))
+    assert len(items) >= 4
+    hk = b.dm.st["hk"]
+
+    def h(v):
+        return hmac.new(hk, encode(v), hashlib.sha256).digest()[:16]
+
+    vault = b.private_vault
+    b._forget_items()
+    for f in b.private_dir.glob("items.sqlite*"):
+        f.unlink()
+    db = sqlite3.connect(str(b.private_dir / "dm.sqlite"))
+    db.executescript("""
+    CREATE TABLE items(seq INTEGER PRIMARY KEY AUTOINCREMENT, id BLOB NOT NULL UNIQUE, conv BLOB NOT NULL,
+      at INTEGER NOT NULL, kind INTEGER NOT NULL, content INTEGER NOT NULL, mine INTEGER NOT NULL, ref BLOB,
+      tgt BLOB, sender BLOB, deleted INTEGER NOT NULL DEFAULT 0, backed INTEGER NOT NULL DEFAULT 0,
+      data BLOB NOT NULL);
+    CREATE TABLE convs(conv BLOB PRIMARY KEY, at INTEGER NOT NULL, data BLOB NOT NULL);
+    CREATE TABLE marks(set_ TEXT NOT NULL, h BLOB NOT NULL, v BLOB, PRIMARY KEY(set_, h)) WITHOUT ROWID;
+    """)
+    for x in items:
+        data = encode(x)
+        db.execute("INSERT INTO items(id, conv, at, kind, content, mine, ref, deleted, backed, data) "
+                   "VALUES(?,?,?,0,1,0,?,0,1,?)", (h(x["id"]), h(x["conv"]), x["at"], h(x.get("ref")),
+                                                   vault.seal(data, b"coulomb/dm-log") if vault else data))
+        if x.get("ref"):
+            db.execute("INSERT INTO marks VALUES('refs', ?, NULL)", (h(x["ref"]),))
+    db.execute("INSERT INTO marks VALUES('index', ?, ?)", (b"below", (1).to_bytes(8, "big")))
+    db.commit()
+    db.close()
+
+    assert [x["inner"]["text"] for x in history(b).page(a.iid, 10)[0]] == [f"m{i}" for i in range(4)]
+    assert not (b.private_dir / "dm.sqlite").exists() and b.items.marks("index") == 0
+    assert all(b.items.marked("refs", x["ref"]) for x in items if x.get("ref"))
+    assert b.items.unbacked(10) == []
+    # (a message that arrives again by another path is still kept once)
+    assert not b.dm._remember(b"x" * 16, a.iid, a.iid, b"w", 1, note("again"), ref=items[-1]["ref"])
 
 
 def test_every_device_of_both_identities(world):
@@ -248,10 +306,10 @@ def test_a_device_that_lost_its_sessions_resets(world):
     a.dm.send(b.iid, note("lost"))
     deliver(world, a, "alice", b)
     assert b.dm.receive([a.iid]) == []  # unreadable: bob starts a new session with a reset
-    assert b.dm.log.last()["inner"]["type"] == RESET
+    assert b.items.last()["inner"]["type"] == RESET
     lost = b.dm.unopened(a.iid)
     assert len(lost) == 1  # shown as not opened, not dropped
-    assert UNOPENED in [x["inner"]["type"] for x in b.dm.messages(a.iid)]
+    assert UNOPENED in [x["inner"]["type"] for x in history(b).messages(a.iid)]
     deliver(world, b, "bob", a)
     got = a.dm.receive([b.iid])
     assert [x["inner"]["type"] for x in got] == [RESET]  # it names "lost": alice's device sends it again
@@ -261,7 +319,7 @@ def test_a_device_that_lost_its_sessions_resets(world):
     assert [x["inner"]["text"] for x in got] == ["lost", "again"]
     assert got[0]["id"] == lost[0]["id"]  # kept as the original, in its place
     assert b.dm.unopened() == []
-    assert UNOPENED not in [x["inner"]["type"] for x in b.dm.messages(a.iid)]
+    assert UNOPENED not in [x["inner"]["type"] for x in history(b).messages(a.iid)]
     b.dm.receive([a.iid])  # (the first copy still doesn't open: it's passed over, not shown again)
     assert b.dm.unopened() == [] and b.dm.health(a.iid)["state"] == "ok"
 
@@ -308,7 +366,7 @@ def test_groups(world):
     c.dm.receive([a.iid, b.iid])
     assert texts(b, gid)[-1] == "without carol" and "without carol" not in texts(c, gid)
     assert c.dm.static_groups() == []  # carol was told she's out
-    assert [x["inner"]["removed"] for x in c.dm.conversation(gid) if x["inner"]["type"] == "coulomb.mls-members@1"
+    assert [x["inner"]["removed"] for x in history(c).messages(gid) if x["inner"]["type"] == "coulomb.mls-members@1"
             and x["inner"]["removed"]] == [[c.iid]]
 
     # bob adds carol back; then leaves, telling the others

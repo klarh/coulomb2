@@ -1,8 +1,8 @@
 """A device's word index over records in its store (design C.B.7): circle
 posts, which only members can open, and the rooms it's in.
 
-The message history (`dmlog`) uses the same index, in tables of its own
-file. Words are kept as keyed hashes of their beginnings (`words`). Each indexed record is a row: its kind, its
+(Messages are indexed by a rule of chat's history instead, `chat.history`.)
+Words are kept as keyed hashes of their beginnings (`words`). Each indexed record is a row: its kind, its
 time, a keyed hash of its id (to replace or drop it) and its id sealed
 under the device's vault. The file alone says how often hashed words occur
 together, not the words or which records hold them. It's in the private
