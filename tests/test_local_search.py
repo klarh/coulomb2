@@ -141,6 +141,7 @@ def test_the_policy_of_an_older_device(world):
     db.execute("INSERT INTO meta VALUES('policy', ?)", (encode({"rooms": False, "days": 90}),))
     db.commit()
     db.close()
+    repo.store.set_consumer_rev("search", 0)
     p = chat.search.policy()
     assert p["rooms"] is False and p["days"] == 90 and p["circles"] is True
-    assert not path.exists()
+    assert not path.exists() and repo.store.consumer_rev("search") is None  # (nothing held back any more)

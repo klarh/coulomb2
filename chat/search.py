@@ -76,6 +76,10 @@ class Search:
         if got is None:
             got = self._carried() or {}
             items.set_config(POLICY, got)
+            st = self.repo.store
+            if st.consumer_rev("search") is not None:  # (the older index's place in the log: it held back pruning)
+                with st.tx():
+                    st.drop_consumer("search")
         return got
 
     def _carried(self) -> dict | None:
