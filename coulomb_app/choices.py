@@ -1,18 +1,12 @@
-"""The choices the user is offered, as (value, label): one wording for the
-app (app.py) and the web (hosted.py, web_chat.py).
-
-Each front end draws them its own way (a selection, radio buttons, a
-<select>); what's offered and what it's called is decided here."""
+"""The choices the user is offered, as (value, label): what's offered and
+what it's called is decided here, apart from the pages (hosted.py,
+web_chat.py) that draw them."""
 
 from __future__ import annotations
 
 from chat.search import DAYS, MAX_MB
 
 # --- how much a device is trusted (C.K.2, C.L.7) ---
-
-# a new device: (admin, trusted with the box)
-DEVICE_TRUST = {"Fully": (True, True), "With messages": (False, True), "With posts only": (False, False)}
-DEVICE_TRUST_DEFAULT = "With messages"
 
 # this server, for a web account (its own device)
 SERVER_TRUST = (("full", "Fully: it can read your messages and circles"),

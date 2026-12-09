@@ -21,7 +21,7 @@ ID, Touch ID or the passcode. Elsewhere it shares the everyday master,
 unless the user sets a password for messages (`PassphraseMaster` on its own
 files).
 
-The Android and iOS providers use the bridges Briefcase apps ship with
+The Android and iOS providers use the bridges a native build ships with
 (Chaquopy's `java`, rubicon-objc); they are exercised only on devices.
 """
 

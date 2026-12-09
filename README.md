@@ -145,39 +145,22 @@ factor are kept in `keys.kdf` (PBKDF2-SHA256), never the passphrase. `--plaintex
 sealing, for development only. Recovery key files are written with mode 0600; move them
 offline.
 
-## Phones and the browser
+## The web app
 
-`coulomb_app/` is the microblog as an app for Android, iOS, desktop and the web,
-packaged with [Briefcase](https://briefcase.readthedocs.io/) (Toga UI; config in
-`pyproject.toml`). Each device is a writer and a publisher. Pushes to GitHub Pages go
-through the GitHub API (`GitHubTarget`), so no `git` binary is needed, and the API
-sends CORS headers. Nothing native is required: without PyNaCl, signing uses
-`cryptography` or pure Python.
+`coulomb_app/` is the front end: HTML pages (`hosted.py`, `web_social.py`, `web_chat.py`)
+with a small script (`app.js`) that makes them feel like an app. They run two ways:
 
-**The UI.** A header shows who you are and whether your posts are published. Below it
-are six views: Home (write, timeline), Site, People (follow, share yourself), Devices
-(grant, revoke, recover), Publish (destinations) and You (profile, identities on this
-device). The look lives
-in `coulomb_app/theme.py`. Layout and accents come from Pack styles, which every backend
-honors. In a browser, an injected stylesheet adds cards, status pills, wrapping text and
-dark mode, and WebAwesome button variants are used. toga-web lacks a multi-line input,
-so `theme.py` supplies a `wa-textarea` backend. Every label goes through `theme.Text`,
-which escapes HTML, and every button and switch through `theme.button` and `theme.switch`.
-toga-web's `Label`, `Button` and `Switch` set `innerHTML`. Without the escaping, a post
-or a profile name from someone you follow could run script in the page, and that script
-could drive the client: post as you, or change where you publish. A reply's "replying to
-<name>" button is one such place.
+- **On a Coulomb server** (`coulomb-serve`, under `/app/`), for accounts it hosts.
+- **With no server** (design C.L.8): `scripts/build.py web [BASE]` writes a folder of static
+  files (dist/web/) to put on any static host, GitHub Pages included. A worker in the
+  browser runs Pyodide and the same Python, holds every key behind a passphrase, keeps the
+  device in IndexedDB, and publishes the site itself: to a GitHub repository through the
+  GitHub API (`GitHubTarget`, which sends CORS headers, so no `git` binary is needed), or to
+  a Coulomb host from an invite. `static.js` answers the page's requests through the worker
+  as a server would, so the pages are the same in both.
 
-**The site's views, in the app.** Your site (index.html and its older pages), a post
-with its thread (post/<id>.html), tags.html and tag/<t>.html are the same views in the app.
-Each is a derived data rule (`card-data`, `counts`, `list`, `thread`, `home`, `tags` in
-`microblog/views.py`). The static pages render that data as HTML, and the app shows the same
-data as native widgets (`App.view(route)`), with what only you know added: whether you
-liked or reposted a post. Every card can be replied to (on the post's page), reposted,
-liked and quoted, and deleted if it's yours. Home is the private timeline (yours and
-everyone you follow, never published). A device that started from a checkpoint (shallow)
-reads its own last 90 days when it starts, so its views aren't empty; older pages show what
-it holds.
+Each device is a writer and a publisher. Nothing native is required: without PyNaCl,
+signing uses `cryptography` or pure Python.
 
 **Images.** Posts take up to four images, and the profile takes a picture. They're stored as
 the identity's own blobs: content-addressed files in its repository, published to its own
@@ -186,8 +169,7 @@ destinations with everything else. No separate media host is involved. Before an
 SVG, which can carry script) and strips metadata. Phone photos carry EXIF with the GPS
 position and the camera's serial number. JPEGs keep only the orientation, PNGs lose text and
 time chunks, and WebP and GIF lose EXIF, XMP and comments. Pixels are never re-encoded, so
-it runs everywhere, Pyodide included. The app shows images from bytes whose type it checks
-(`theme.picture`): an `<img>` from a data URL in a browser, `ImageView` natively.
+it runs everywhere, Pyodide included.
 
 **Devices and recovery.** Devices lists the identity's devices from its authority. Each
 writer grant now records its device key (`device`), so **Revoke** ends a lost device's
@@ -209,8 +191,7 @@ published checkpoint.
 **Local first.** **Post** commits on the device and returns at once. In a browser
 that means IndexedDB, so the post is in the timeline even offline. A background
 flusher then publishes it: it renders the pages the post affects and pushes them.
-When a destination is unreachable it retries with backoff (5 s up to 5 min). In a
-browser it also retries the moment the page goes back online. What's still pending
+When a destination is unreachable it retries with backoff (5 s up to 5 min). What's still pending
 is each destination's journal backlog (one cursor per target in the store), so it
 survives restarts without a separate outbox.
 
@@ -222,33 +203,20 @@ or a folder natively; `coulomb_app/destinations.py`):
   unconfirmed head. A *required* mirror must be caught up before a change counts as
   published. An *optional* one is best effort and retried quietly.
 
-**Local folders.** A destination can be a folder on the device (`FolderTarget`).
-That can be a local-only identity whose home is a folder with a
-`file://` address, or a mirror into a folder another tool serves or syncs. The
-safeguards:
-- **Claiming:** the folder is claimed with `.coulomb-site.json`, naming the identity.
-  A folder claimed by another identity is refused.
-- **Existing files:** a folder that already has files (hidden entries like `.git`
-  don't count) is refused unless you choose "Use it even if it already has files".
-  Then every file that was there is copied to `.coulomb-backup/<time>/` before the
-  site first replaces or deletes it. Files the site never touches stay as they are.
-- **Paths:** they can't escape the folder or touch the marker and backups.
-- **Dangerous folders:** your whole drive, your home folder itself, and folders
-  holding the app's own data are refused.
-- **Later conflicts:** if the folder is taken over after you add it, the status says
-  so and it isn't retried until you act.
+**Destinations.** An identity publishes to any number of destinations (GitHub, S3, a
+Coulomb host, or a folder; `coulomb_app/destinations.py`):
+- **The home** is the host that serves the site address. Publish rounds run against
+  it: pull the other devices, merge, build, swap the head (compare-and-swap), confirm.
+- **Mirrors** get a copy only after a home round is confirmed, so they never see an
+  unconfirmed head. A *required* mirror must be caught up before a change counts as
+  published. An *optional* one is best effort and retried quietly.
 
-In a browser (Chrome and Edge, through the File System Access API) you pick the folder,
-and the browser remembers it. Publish rounds can't wait on the browser's asynchronous
-file API, so the worker publishes into a copy kept in IndexedDB and records each changed
-file in an outbox (`coulomb_app/webfolder.py`). After every flush it copies the outbox
-into the real folder, under the same safeguards. When the browser wants permission again
-on a later visit, the destination shows "Allow folder access" and keeps the changes
-pending until you click Allow. Firefox and Safari can't write to folders, and the app
-says so when you try.
-
-Setup offers "Folder on this device" too. Natively, leaving the site address empty makes
-a local-only identity whose address is the folder's `file://` URL.
+A folder destination (`FolderTarget`) claims its folder with `.coulomb-site.json`, refuses
+one claimed by another identity, backs up files it replaces to `.coulomb-backup/<time>/`,
+and refuses your drive, your home folder and the app's own data. In a browser
+(`coulomb_app/webfolder.py`, the File System Access API) the worker publishes into a copy
+in IndexedDB and copies each change into the picked folder; the web app doesn't offer
+it yet.
 
 **Site addresses.** An identity can have several site addresses (its canonical
 locations), and they can change over time. Each destination may name the address it
@@ -271,41 +239,15 @@ refused" and "not found" (they wait until you fix the settings). One limit: a mi
 gets what *this* device publishes, so for a multi-device identity, set the mirror up
 on every device that posts.
 
-**Several identities.** One installation holds any number of identities, each in
-`profiles/<id>/` with its own repo, destinations and sealed secrets. One device
-master key (one passphrase in a browser) unlocks them all. Each identity's secrets
-are bound to it, so they can't be swapped between identities. The UI has a switcher
-and "Add identity". Identity-scoped calls take the identity's id, so switching never
-races a publish in flight. A device from the single-identity layout is moved into
-`profiles/` on first start.
-
 **Secrets at rest.** Each identity's signing keys (`keys.sealed`) and destination secrets
-(`secrets.sealed`) are encrypted (`coulomb.vault`) under a device master key. That key lives in
-the Android Keystore, the iOS Keychain, or the desktop keyring (`coulomb_app/secrets.py`).
-In a browser it is derived from a passphrase asked on each visit, so only a salt is stored.
-Plaintext files from older versions are sealed the first time the app opens them. Where no
-keystore exists, the key falls back to a 0600 file and the app shows a warning. The command
-line seals keys too, under a passphrase (see CLI).
+(`secrets.sealed`) are encrypted (`coulomb.vault`) under a device master key: the desktop
+keyring natively (`coulomb_app/secrets.py`), and in a browser a key derived from a passphrase
+asked on each visit, so only a salt is stored. Where no keystore exists, the key falls back
+to a 0600 file with a warning. The command line seals keys too, under a passphrase (see CLI).
 
-**Off the UI thread.** Controller calls never run on the UI thread. Natively they run on one
-worker thread. In a browser they run in a Web Worker that loads its own Pyodide (`webclient.py`
-and `webworker.py`; no cross-origin isolation needed, so it works on GitHub Pages). HTTP there
-is synchronous XHR (`coulomb/webio.py`), and the device directory is kept in IndexedDB. During
-a publish round the page's longest stall is about 20 ms.
-
-```
-briefcase dev                     # desktop, from the source tree
-briefcase run web                 # http://localhost:8080 (Pyodide via PyScript)
-briefcase run android             # emulator or device (downloads the Android SDK)
-briefcase run iOS                 # macOS only
-```
-
-The first device creates the identity: a name, the site address, the GitHub repository and branch,
-and a fine-grained token with *contents: read and write*. Another device chooses
-"Join", shows a request, and the first device grants it under "Add a device".
-The logic is in `coulomb_app/controller.py`, tested headless (`tests/test_app_controller.py`,
-and `tests/test_app_ui.py` on Toga's dummy backend). `scripts/web_e2e.py` drives the real
-web build in headless Chromium against a local GitHub stand-in.
+The logic is in `coulomb_app/controller.py`, tested headless (`tests/test_app_controller.py`);
+the pages are tested through their handlers (`tests/test_hosted.py`,
+`tests/test_static_web.py`).
 
 ## The microblog app
 
