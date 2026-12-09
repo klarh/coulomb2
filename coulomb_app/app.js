@@ -34,15 +34,19 @@
 "use strict";
 (() => {
   const H = {"X-Requested-With": "fetch"};
-  const FULL = /^\/app\/(login|signup|logout|join\/|events)/;  // (pages that load the usual way)
-  const FEEDS = new Set(["/app/", "/app/everyone"]);
+  // (the app's folder: /app/ on a server; the static app's own, wherever its files are: static.js)
+  const A = window.coulombBase || "/app/";
+  const esc = s => s.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&");
+  const at = re => new RegExp("^" + esc(A) + re);
+  const FULL = at("(login|signup|logout|join/|events)");  // (pages that load the usual way)
+  const FEEDS = new Set([A, A + "everyone"]);
   const touch = matchMedia("(pointer: coarse)").matches;
   const $ = (s, r = document) => r.querySelector(s);
   const $$ = (s, r = document) => [...r.querySelectorAll(s)];
   const busy = new WeakSet();
   let inflight = 0, stale = false;
 
-  const ours = u => u.origin === location.origin && u.pathname.startsWith("/app/") && !FULL.test(u.pathname);
+  const ours = u => u.origin === location.origin && u.pathname.startsWith(A) && !FULL.test(u.pathname);
 
   // --- times ----------------------------------------------------------------------------------
 
@@ -79,7 +83,7 @@
     const f = el.form, action = f && f.getAttribute("action") || "";
     if (!f || (f.getAttribute("method") || "").toLowerCase() !== "post" || !el.name) return null;
     if (!el.matches("textarea, input[type=text], input:not([type])") || el.matches("[data-emoji-search]")) return null;
-    if (/^\/app\/(login|signup|password|devices)/.test(action)) return null;
+    if (at("(login|signup|password|devices|passphrase|setup/)").test(action)) return null;
     const ctx = [...f.querySelectorAll("input[type=hidden]")]
       .filter(h => h.name !== "csrf" && h.name !== "back").map(h => `${h.name}=${h.value}`).join("&");
     return `${action}?${ctx}#${el.name}`;
@@ -328,7 +332,7 @@
   function part(pieces) {
     const chat = $(".chat-main");
     if (chat && chat.dataset.chat) return `${chat.dataset.chat}|${pieces}`;
-    if (location.pathname === "/app/messages" && $(".chat-rows")) return "list|rows";
+    if (location.pathname === A + "messages" && $(".chat-rows")) return "list|rows";
     return null;
   }
 
@@ -551,7 +555,7 @@
     // (the attributes: a field named "action" or "method" would shadow form.action and form.method)
     if (ev.defaultPrevented || (form.getAttribute("method") || "").toLowerCase() !== "post") return;
     const url = new URL(form.getAttribute("action") || location.href, location.href);
-    if (url.pathname === "/app/logout") try { sessionStorage.removeItem(DRAFTS); } catch { /* (off) */ }
+    if (url.pathname === A + "logout") try { sessionStorage.removeItem(DRAFTS); } catch { /* (off) */ }
     if (!ours(url)) return;
     ev.preventDefault();
     if (busy.has(form)) return;
@@ -562,7 +566,7 @@
     const composer = form.classList.contains("chat-compose");
     const sent = composer ? (form.text && form.text.value) || "" : "";
     // a reaction or a bookmark changes its post only: ask for that, and put it in
-    const card = !composer && /^\/app\/(react|bookmark)$/.test(url.pathname) && form.closest("article.card[id]");
+    const card = !composer && at("(react|bookmark)$").test(url.pathname) && form.closest("article.card[id]");
     if (composer && !form.hasAttribute("data-edit") && sent.trim()) {
       pending(form, sent.trim());
       form.text.value = "";
@@ -696,12 +700,12 @@
   }
 
   function badge(n) {
-    dot("/app/messages", n);
+    dot(A + "messages", n);
   }
 
   // Pages that take in what's new by themselves (a feed holds its new posts back).
-  const isFeed = p => FEEDS.has(p) || /^\/app\/circle\/[0-9a-f]{32}$/.test(p);
-  const LIVE = /^\/app\/(post\/|notifications|circle\/|people\/)/;
+  const isFeed = p => FEEDS.has(p) || at("circle/[0-9a-f]{32}$").test(p);
+  const LIVE = at("(post/|notifications|circle/|people/)");
   let fresh = [];  // a feed's new posts, fetched and not shown yet
 
   // The posts of a page (not the ones quoted inside them).
@@ -769,7 +773,7 @@
         if (seen) { q.set("chat", seen.chat); q.set("posts", seen.posts); }
         let got;
         try {
-          const res = await fetch("/app/events?" + q, {headers: H, credentials: "same-origin"});
+          const res = await fetch(A + "events?" + q, {headers: H, credentials: "same-origin"});
           if (!res.ok || !(res.headers.get("content-type") || "").startsWith("application/json")) throw 0;
           got = await res.json();
           fails = 0;
@@ -779,7 +783,7 @@
         }
         if (me !== run) return;
         if (!(window.coulombPage && coulombPage.active())) badge(got.unread);  // (else the page's device counts)
-        if ("unseen" in got) dot("/app/notifications", got.unseen);
+        if ("unseen" in got) dot(A + "notifications", got.unseen);
         if (seen && got.chat !== seen.chat && ($(".chat-main") || $(".chat-rows"))) refresh();
         else if (seen && got.posts !== seen.posts && (isFeed(location.pathname) || LIVE.test(location.pathname)))
           refresh();

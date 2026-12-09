@@ -18,7 +18,7 @@
 
   function load() {
     if (data) return Promise.resolve(data);
-    loading = loading || fetch("/app/emoji.json").then(r => r.json()).then(d => (data = d));
+    loading = loading || fetch((window.coulombBase || "/app/") + "emoji.json").then(r => r.json()).then(d => (data = d));
     return loading;
   }
 

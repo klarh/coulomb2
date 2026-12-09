@@ -1,0 +1,155 @@
+// The static app's page side (design C.L.8). The files are on a static
+// host, in a folder (window.coulombBase, ending in /); the pages are drawn
+// by this browser's device in a worker (static_worker.js). Requests under
+// the folder are answered by it, as a server would answer /app/...: app.js
+// fetches pages, sends forms and long-polls events as it does anywhere.
+// Images in pages are opened by the device too (blob: URLs).
+"use strict";
+(() => {
+  const A = window.coulombBase || "/";
+  const ASSETS = new Set(["index.html", "404.html", "app.js", "emoji.js", "emoji.json", "style.css", "static.js",
+                          "worker.js", ".nojekyll"]);
+  const tz = (() => { try { return Intl.DateTimeFormat().resolvedOptions().timeZone || ""; } catch { return ""; } })();
+  const b64 = (u) => { let s = ""; for (let i = 0; i < u.length; i += 0x8000) s += String.fromCharCode(...u.subarray(i, i + 0x8000)); return btoa(s); };
+  const unb64 = (s) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+  // --- the device --------------------------------------------------------------------------
+
+  let worker = null, n = 0, wake = null;
+  const waiting = new Map();
+  function connect() {
+    if (worker) return worker;
+    worker = window.SharedWorker ? new SharedWorker(A + "worker.js", {name: "coulomb-device"})
+      : {port: new Worker(A + "worker.js")};
+    worker.port.onmessage = (m) => {
+      const d = m.data || {};
+      if (d.event) { if (wake) wake(); return; }
+      const w = waiting.get(d.id);
+      if (w) { waiting.delete(d.id); "error" in d ? w[1](new Error(d.error)) : w[0](d.ok); }
+    };
+    if (worker.port.start) worker.port.start();
+    addEventListener("pagehide", () => worker.port.postMessage({method: "bye"}));
+    return worker;
+  }
+  function call(method, ...args) {
+    connect();
+    const id = ++n;
+    return new Promise((ok, fail) => {
+      waiting.set(id, [ok, fail]);
+      worker.port.postMessage({id, method, args});
+    });
+  }
+
+  // --- requests under the folder: the device's --------------------------------------------
+
+  const toApp = (u) => "/app/" + u.pathname.slice(A.length) + u.search;
+  const toPage = (p) => new URL(A + p.slice("/app/".length), location.href).href;
+  const asset = (u) => ASSETS.has(u.pathname.slice(A.length)) || u.pathname.endsWith(".zip");
+  const mine = (u) => u.origin === location.origin && u.pathname.startsWith(A) && !asset(u);
+
+  // (links and forms to our folder; images and links to them, opened by the device: data-app-*)
+  const MEDIA = /^\/app\/(?:chat-)?media\//;
+  function rewrite(html) {
+    return html
+      .replace(/(<img\b[^>]*?)\ssrc=(['"]?)(\/app\/[^'"\s>]+)\2/g, "$1 data-app-src=$2$3$2")
+      .replace(/(<a\b[^>]*?)\shref=(['"]?)(\/app\/(?:chat-)?media\/[^'"\s>]+)\2/g, "$1 data-app-href=$2$3$2")
+      .replace(/(\s(?:href|action|formaction)=)(['"]?)\/app\//g, `$1$2${A}`);
+  }
+
+  async function ask(method, path, body, headers) {
+    const r = await call("handle", method, path, body, JSON.stringify(headers));
+    return {...r, path};
+  }
+
+  async function answer(method, path, body, headers) {
+    let r = await ask(method, path, body, headers);
+    for (let hops = 0; (r.status === 302 || r.status === 303) && hops < 5; hops++) {
+      const {"content-type": _, ...rest} = headers;  // (after a form: the page it went to, asked for as before)
+      r = await ask("GET", r.headers.Location, "", rest);
+    }
+    const type = r.headers["Content-Type"] || "";
+    const bytes = unb64(r.body);
+    const out = type.startsWith("text/html") ? rewrite(new TextDecoder().decode(bytes)) : bytes;
+    const res = new Response(out, {status: r.status, headers: r.headers});
+    Object.defineProperty(res, "url", {value: toPage(r.path)});
+    return res;
+  }
+
+  async function events(path, headers) {  // (a long poll, here: asked again until something's new)
+    const q = new URL(path, location.href).searchParams;
+    const seen = q.has("chat") ? {chat: q.get("chat"), posts: q.get("posts")} : null;
+    const until = Date.now() + (q.get("c") === "devices" ? 5000 : 25000);
+    for (;;) {
+      const r = await ask("GET", path, "", headers);
+      const got = JSON.parse(new TextDecoder().decode(unb64(r.body)));
+      if (!seen || String(got.chat) !== seen.chat || String(got.posts) !== seen.posts || got.devices ||
+          Date.now() >= until) {
+        return new Response(JSON.stringify(got), {headers: {"Content-Type": "application/json"}});
+      }
+      await Promise.race([sleep(2000), new Promise((r) => { wake = r; })]);
+    }
+  }
+
+  const realFetch = window.fetch.bind(window);
+  window.fetch = async (input, init = {}) => {
+    const req = input instanceof Request ? input : null;
+    const u = new URL(req ? req.url : String(input), location.href);
+    if (!mine(u)) return realFetch(input, init);
+    const method = (init.method || (req && req.method) || "GET").toUpperCase();
+    const headers = {"x-tz": tz};
+    new Headers(init.headers || (req && req.headers) || {}).forEach((v, k) => { headers[k] = v; });
+    let body = "";
+    if (init.body != null) {
+      const r = new Request(location.href, {method: "POST", body: init.body});
+      headers["content-type"] = r.headers.get("content-type") || "";
+      body = b64(new Uint8Array(await r.arrayBuffer()));
+    }
+    const path = toApp(u);
+    if (path.startsWith("/app/events")) return events(path, headers);
+    return answer(method, path, body, headers);
+  };
+
+  // images (and links to them) in pages: blob: URLs, kept for the page
+  const blobs = new Map();
+  async function blob(path) {
+    if (!blobs.has(path)) {
+      blobs.set(path, ask("GET", path, "", {"x-tz": tz}).then((r) => r.status !== 200 ? null :
+        URL.createObjectURL(new Blob([unb64(r.body)], {type: r.headers["Content-Type"]}))));
+    }
+    return blobs.get(path);
+  }
+  async function fill() {
+    for (const el of document.querySelectorAll("[data-app-src],[data-app-href]")) {
+      const src = el.dataset.appSrc, href = el.dataset.appHref;
+      el.removeAttribute("data-app-src");
+      el.removeAttribute("data-app-href");
+      const url = await blob(src || href);
+      if (url && src) el.src = url;
+      if (url && href) { el.href = url; el.target = "_blank"; }
+    }
+  }
+
+  // --- starting ---------------------------------------------------------------------------
+
+  async function start() {
+    new MutationObserver(fill).observe(document.body, {childList: true, subtree: true});
+    const main = document.querySelector("main");
+    try {
+      const at = new URL(location.href);
+      const r = await ask("GET", mine(at) ? toApp(at) : "/app/", "", {"x-tz": tz});
+      if (!(r.headers["Content-Type"] || "").startsWith("text/html") && r.status === 200) {
+        history.replaceState(null, "", A);  // (an image's address: the app instead)
+      }
+    } catch (e) {
+      main.innerHTML = "<p class=err></p>";
+      main.firstChild.textContent = e.message || String(e);
+      return;
+    }
+    while (!window.coulombApp) await sleep(20);
+    coulombApp.redraw();
+  }
+  connect();
+  if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", start);
+  else start();
+})();

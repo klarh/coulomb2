@@ -2746,6 +2746,32 @@ the log's newest entry, which pruning resets, and resent everything each time).
 
 ---
 
+### C.L.8 The web app with no server (implemented)
+
+The web front end's pages (`hosted`'s shell, `web_social`, `web_chat`) also run with no
+server at all: a folder of static files (`python -m coulomb_app.static_build OUT --base
+/path/`, or `scripts/build.py web`) put on any static host, GitHub Pages included.
+
+- **The device is the browser's.** A worker (a SharedWorker for the app's tabs; elsewhere a
+  plain worker, one tab at a time by a Web Lock) runs Pyodide, our Python and an ordinary
+  `Client` over IndexedDB (`static_worker`). It holds every key, locked by a passphrase
+  (`PassphraseMaster`), and publishes the site itself (`GitHubTarget`, or a Coulomb host
+  from an invite).
+- **The pages are the server's pages.** `StaticWeb` is `hosted.Web` for one local account,
+  without sessions, passwords, the content host or moderation; its own pages are setup
+  (start, add this browser with a code, recover), unlocking and Publish (destinations).
+  The page's script (`static.js`) answers requests under the app's folder through the
+  worker, as a server would answer /app/..., so `app.js` works unchanged (it takes the
+  folder from `window.coulombBase`). Images in pages are opened by the worker (blob: URLs).
+  The events long poll is asked again every few seconds until something changes.
+- **Addresses.** Every page has its own address under the folder; `404.html` is the app too,
+  so opening one (or reloading) works on hosts that serve 404.html for missing paths.
+- **Background.** The worker's `tick` (every 5 s) fetches what's new when due (20 s with
+  a page open) and retries publishing with backoff.
+- **Not yet:** a folder on this device as a destination (`webfolder`: needs a picker),
+  Web Push wake-ups, and the server's directory of everyone (here what's read is what's
+  followed).
+
 ## C.A — Aggregation: head relays, queries, caches, lists and labels (implemented)
 
 **Status:** core implemented (2026-12): `coulomb/aggregate.py`, the `heads`, `query` and `cache`

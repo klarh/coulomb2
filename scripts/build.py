@@ -9,6 +9,8 @@
     scripts/build.py          all three
     scripts/build.py nuitka-portable   the executable, built in a podman container against
                               an old C library (glibc 2.28: RHEL 8, Debian 11, Ubuntu 20.04 on)
+    scripts/build.py web [BASE]   the web app with no server, into dist/web/: put the folder
+                              on a static host at BASE (default "/", e.g. "/coulomb/")
     scripts/build.py android  the Android app (a debug APK), built by Briefcase in a podman
                               container that holds the JDK and the Android SDK
     scripts/build.py android-release [aab|apk]   the same, a release build signed with your
@@ -192,6 +194,12 @@ if __name__ == "__main__":
     targets["nuitka-portable"] = nuitka_portable
     targets["wheel-fast"] = wheel_fast
     targets["android"] = android
+    if chosen[:1] == ["web"]:
+        sys.path.insert(0, str(ROOT))
+        from coulomb_app.static_build import build
+
+        print(build(DIST / "web", *chosen[1:2]))
+        sys.exit()
     if chosen[:1] == ["android-release"]:
         android_release(*chosen[1:2])
         sys.exit()

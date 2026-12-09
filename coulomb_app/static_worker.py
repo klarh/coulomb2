@@ -1,0 +1,41 @@
+"""Inside the static app's worker (static_worker.js, design C.L.8): this
+browser's device and the pages it draws (`static_web.StaticWeb`), over
+IndexedDB. Calls come as JSON strings and leave as JSON strings."""
+
+from __future__ import annotations
+
+import base64
+import json
+
+_web = None
+
+
+async def start() -> str:
+    global _web
+    from coulomb.webio import load
+
+    base = await load()
+    from .controller import Client
+    from .static_web import StaticWeb
+
+    _web = StaticWeb(Client(base))
+    return json.dumps({"ok": True})
+
+
+async def handle(method: str, path: str, body: str, headers: str) -> str:
+    """A request of the page's (static.js): {"status", "headers", "body" (base64)}."""
+    from coulomb.webio import persist
+
+    status, out_headers, data = _web.handle(method, path, base64.b64decode(body), json.loads(headers))
+    if method == "POST":
+        await persist()
+    return json.dumps({"status": status, "headers": out_headers, "body": base64.b64encode(data).decode()})
+
+
+async def tick() -> str:
+    from coulomb.webio import persist
+
+    got = _web.tick()
+    if got["wrote"]:
+        await persist()
+    return json.dumps(got)

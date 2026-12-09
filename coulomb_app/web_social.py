@@ -72,8 +72,8 @@ class Social(Part):
 
     def nav(self, acct, sess) -> list[str]:
         dot = f" <b class=dot>{acct.unseen}</b>" if acct.unseen else ""
-        return ["<a href=/app/>Home</a>", f"<a href=/app/notifications>Notifications{dot}</a>",
-                "<a href=/app/everyone>Everyone</a>"]
+        return ["<a href=/app/>Home</a>", f"<a href=/app/notifications>Notifications{dot}</a>"] + \
+            (["<a href=/app/everyone>Everyone</a>"] if self.engine or self.directory else [])  # (a server's)
 
     def synced(self, acct):
         acct.unseen = acct.p.unseen()
@@ -104,7 +104,7 @@ class Social(Part):
             return page(sess, "Members", acct.run(self._members, acct, sess, arg[:-len("/members")]))
         if parts[0] == "circle" and arg:
             return page(sess, "Circle", acct.run(self._circle, acct, sess, arg, query))
-        if route == "everyone":
+        if route == "everyone" and (self.engine or self.directory):
             return page(sess, "Everyone", acct.run(self._everyone, acct, sess, query))
         if parts[0] == "people" and arg:
             return page(sess, "People", acct.run(self._person, acct, sess, arg, query))
@@ -140,7 +140,7 @@ class Social(Part):
         if acct.identity:  # (so Everyone shows it soon)
             if self.engine:
                 self.engine.hint(_iid(acct.identity))
-            else:
+            elif self.directory:
                 self.directory.sync_soon(_iid(acct.identity))
 
     # --- actions (on the account's thread) ----------------------------------------------------

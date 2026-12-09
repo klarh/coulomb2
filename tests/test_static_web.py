@@ -1,0 +1,150 @@
+"""The web front end with no server (static_web): one browser's own device
+draws the pages, holds the keys behind a passphrase, and publishes."""
+
+import re
+import typing
+import urllib.parse
+
+from coulomb.crypto import SigningKey
+from coulomb.kv import MemoryKV
+from coulomb.serve import invite_for, make_roles, respond
+from coulomb.services import LocalNet, now_ms
+from coulomb_app.controller import Client
+from coulomb_app.static_web import StaticWeb
+from tests.fake_github import FakeGitHub
+from tests.test_app_controller import Net
+
+BASE = "https://svc.example/"
+PASS = "correct horse battery"
+
+
+def server():
+    class Web:
+        log: typing.ClassVar[list] = []
+
+        def get(self, url, mutable=False):
+            if not url.startswith(BASE):
+                return None
+            status, _, out = respond(roles, "GET", "/" + url[len(BASE):])
+            return out if status == 200 else None
+
+    roles = make_roles(SigningKey.generate(), MemoryKV(now_ms), Web(), open=True, public_url=BASE)
+    net = LocalNet({BASE + p.strip("/") + "/": s for p, s in roles.items()})
+    return roles, net, Web()
+
+
+def browser(path, fetcher, net=None, github=None) -> StaticWeb:
+    c = Client(path, fetcher, github, master=None)  # (a browser: the passphrase is the master)
+    if net is not None:
+        c.service_net = net
+    return StaticWeb(c)
+
+
+def get(w: StaticWeb, path: str, **headers) -> str:
+    status, h, body = w.handle("GET", path, b"", headers)
+    if status == 303:
+        return get(w, h["Location"], **headers)
+    assert status == 200, (path, status, body[:300])
+    return body.decode()
+
+
+def post(w: StaticWeb, route: str, **form) -> str:
+    """A form sent, its redirect followed: the page it lands on."""
+    body = urllib.parse.urlencode({"csrf": w.sess.csrf, "back": "/app/", **form}).encode()
+    status, h, out = w.handle("POST", "/app/" + route, body, {"Content-Type": "application/x-www-form-urlencoded"})
+    assert status == 303, (route, status, out[:300])
+    return get(w, h["Location"])
+
+
+def test_set_up_post_lock_unlock(tmp_path):
+    roles, net, web = server()
+    w = browser(tmp_path / "b", web, net)
+    assert "Start" in get(w, "/app/") and w.state() == "new"
+    page = post(w, "setup/create", name="Alice", invite=invite_for(roles, BASE, "alice"),
+                passphrase=PASS, again=PASS)
+    assert "Your recovery key" in page and w.state() == "ready"
+    assert "Your recovery key" not in get(w, "/app/recovery")  # (shown once)
+    post(w, "post", text="hello from a static page")
+    assert "hello from a static page" in web.get(BASE + "s/alice/index.html").decode()  # (published)
+    assert "hello from a static page" in get(w, "/app/")
+    assert ">Publish</a>" in get(w, "/app/") and "Everyone" not in get(w, "/app/")
+
+    assert "Unlock" in post(w, "lock") and w.state() == "locked"
+    assert w.handle("GET", "/app/messages", b"", {})[0] == 303  # (nothing but the passphrase while locked)
+    assert "isn't right" in post(w, "setup/unlock", passphrase="wrong guess") or w.state() == "locked"
+    post(w, "setup/unlock", passphrase=PASS)
+    assert w.state() == "ready" and "hello from a static page" in get(w, "/app/")
+
+
+def test_another_browser_joins_and_they_message(tmp_path):
+    roles, net, web = server()
+    a = browser(tmp_path / "a", web, net)
+    post(a, "setup/create", name="Alice", invite=invite_for(roles, BASE, "alice"), passphrase=PASS, again=PASS)
+    b = browser(tmp_path / "b", web, net)
+    post(b, "setup/create", name="Bob", invite=invite_for(roles, BASE, "bob"), passphrase=PASS, again=PASS)
+
+    # Alice's second browser, with a code from her first
+    post(a, "devices/code", back="/app/devices")
+    code = a.sess.pairing["code"]
+    a2 = browser(tmp_path / "a2", web, net)
+    page = post(a2, "setup/join", code=code, label="laptop", passphrase=PASS, again=PASS)
+    assert "Waiting for your other device" in page and a2.state() == "waiting"
+    req = a.accounts["me"].p.device_requests()[0]
+    assert req["words"] in page
+    post(a, "devices/approve", pair_id=req["id"], request=req["request"], back="/app/devices")
+    a2.tick()
+    assert a2.state() == "ready"
+    post(a2, "post", text="from the second browser")
+    assert "from the second browser" in web.get(BASE + "s/alice/index.html").decode()
+
+    # Bob follows Alice and they message
+    alice = a.accounts["me"].identity
+    post(b, "follow", identity=alice, location=BASE + "s/alice/", back="/app/people")
+    b.tick(now=10**10)  # (her name comes with the first sync)
+    assert "Alice" in get(b, "/app/people")
+    chat = get(b, f"/app/messages/{urllib.parse.quote(alice)}")
+    action = re.search(r"<form[^>]*chat-compose[^>]*>", chat).group(0)
+    route = re.search(r"action=['\"]?/app/([^'\" >]+)", action).group(1)
+    fields = dict(re.findall(r"<input type=hidden name=(\w+) value='([^']*)'",
+                             chat[chat.index(action):chat.index("</form>", chat.index(action))]))
+    post(b, route, **{**fields, "text": "hi Alice"})
+    a.tick(now=10**10)
+    assert "hi Alice" in get(a, f"/app/messages/{urllib.parse.quote(b.accounts['me'].identity)}")
+
+
+def test_github_destination(tmp_path):
+    gh = FakeGitHub(repo="alice/alice.github.io")
+    loc = "https://alice.github.io/"
+
+    class Web:
+        log: typing.ClassVar[list] = []
+
+        def get(self, url, mutable=False):
+            return gh.files().get(url[len(loc):]) if url.startswith(loc) else None
+
+    w = browser(tmp_path / "b", Web(), github=Net(gh))
+    post(w, "setup/create", name="Alice", repo=gh.repo, branch="gh-pages", token="t", location=loc,
+         passphrase=PASS, again=PASS)
+    post(w, "post", text="on GitHub Pages")
+    assert b"on GitHub Pages" in gh.files()["index.html"]
+    page = get(w, "/app/publish")
+    assert "GitHub alice/alice.github.io" in page and "Published" in page
+
+
+def test_the_files_for_a_folder(tmp_path):
+    import json
+    import zipfile
+
+    from coulomb_app.static_build import build
+
+    out = build(tmp_path / "web", base="/coulomb/")
+    names = {p.name for p in out.iterdir()}
+    assert {"index.html", "404.html", "app.js", "static.js", "worker.js", "style.css", ".nojekyll"} <= names
+    page = (out / "index.html").read_text()
+    assert page == (out / "404.html").read_text() and 'window.coulombBase = "/coulomb/"' in page
+    assert "src='/coulomb/static.js'" in page
+    config = json.loads((out / "worker.js").read_text().split("\n", 1)[0][len("const CONFIG = "):-1])
+    zipped = config["bundle"][len("/coulomb/"):]
+    assert zipped in names
+    with zipfile.ZipFile(out / zipped) as z:
+        assert "coulomb_app/static_worker.py" in z.namelist() and "coulomb/repo.py" in z.namelist()

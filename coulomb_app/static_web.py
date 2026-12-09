@@ -1,0 +1,444 @@
+"""The web front end with no server (design C.L.8): the same pages as
+`hosted` (its shell, `web_social`, `web_chat`), drawn in the browser by
+this browser's own device, which holds every key and publishes the site
+itself. A static host (GitHub Pages) serves the files; nothing else runs
+anywhere.
+
+    web = StaticWeb(Client(base))           # in a worker (static_worker), over IndexedDB
+    status, headers, body = web.handle("GET", "/app/", b"", {})
+    web.tick()                               # every few seconds: sync, publish what's pending
+
+The page's script (static.js) answers its own requests under the app's
+folder with `handle`, as if a server had: the paths are /app/... here
+whatever folder the files are in. One account: the identity this browser
+was set up with (create, join from another device, recover), locked by a
+passphrase until it's given.
+"""
+
+from __future__ import annotations
+
+import time
+import urllib.parse
+from concurrent.futures import Future
+
+from .controller import Client, Locked
+from .hosted import STATIC, Account, Session, Web, current_part, current_path
+from .page_shell import _Host
+from .web_chat import Chat
+from .web_social import Social
+from .webpage import Part, _back, _e, _multipart, _when, button, csrf, reader_zone, zone
+
+SYNC_EVERY_S = 20  # a page open: fetch what's new this often
+IDLE_SYNC_S = 120  # (the tab hidden: the browser slows the worker anyway)
+RETRY_S = (5, 300)  # publishing that failed: tried again after this, doubling
+
+
+class _InlinePool:
+    """An account's "thread": a browser worker has one, so things run in place."""
+
+    @staticmethod
+    def submit(fn, *a, **kw) -> Future:
+        f: Future = Future()
+        try:
+            f.set_result(fn(*a, **kw))
+        except BaseException as e:  # noqa: BLE001 -- handed to whoever waits
+            f.set_exception(e)
+        return f
+
+    def shutdown(self, wait: bool = False):
+        pass
+
+
+class _Account(Account):
+    def __init__(self, client: Client, pid: str):
+        super().__init__("me")
+        self.pool.shutdown(wait=False)
+        self.pool = _InlinePool()
+        self.client, self.pid = client, pid
+
+    @staticmethod
+    def run(fn, *args):
+        return fn(*args)
+
+
+class _NoAdmin:
+    """No server, no moderators: nothing withheld, no notices."""
+
+    def page(self, *a):
+        return None
+
+    def actions(self, *a) -> dict:
+        return {}
+
+    def notices(self, *a) -> list:
+        return []
+
+    def staff(self, *a) -> bool:
+        return False
+
+    def unseen(self, *a) -> int:
+        return 0
+
+    def suspension(self, *a):
+        return None
+
+
+class Publish(Part):
+    """Where the site goes (the destinations) and how publishing stands."""
+
+    name = "publish"
+
+    def nav(self, acct, sess) -> list[str]:
+        return ["<a href=/app/publish>Publish</a>"]
+
+    def page(self, parts, arg, acct, sess, query):
+        if parts[0] != "publish":
+            return None
+        return self.web._page(sess, "Publish", self._page(acct, sess))
+
+    def actions(self, acct, sess, form, files) -> dict:
+        p = acct.p
+        return {
+            "publish/now": (lambda: p.flush()["summary"], None),
+            "publish/add": (lambda: p.add_destination(_github(form)) and None, "Added."),
+            "publish/remove": (lambda: p.remove_destination(form["id"]), "Removed."),
+            "publish/home": (lambda: p.update_destination(form["id"], {"home": True}), "Saved."),
+        }
+
+    def _page(self, acct, sess) -> str:
+        st = acct.p.status()
+        rows = "".join(
+            f"<tr><td>{_e(r['label'])}{' <span class=muted>· home</span>' if r['home'] else ''}<br>"
+            f"<span class=muted>{_e(r['error']) if r['error'] else 'published ' + _when(r['last_ok']) if r['last_ok'] else ''}"
+            f"</span></td><td>"
+            + ("" if r["home"] else button(sess, "publish/home", "Make home", "/app/publish", id=r["id"])
+               + button(sess, "publish/remove", "Remove", "/app/publish", id=r["id"]))
+            + "</td></tr>" for r in st["destinations"])
+        return (f"<h2>Publishing</h2><p>{_e(st['summary'])}</p>"
+                + (f"<table>{rows}</table>" if rows else "")
+                + button(sess, "publish/now", "Publish now", "/app/publish", "primary")
+                + _github_form(sess, "/app/publish/add", "Add a GitHub repository", "Add", list_it=True))
+
+
+def _github(form: dict) -> dict:
+    """A GitHub destination from a form (repo, branch, token, site address)."""
+    return {"kind": "github", "repo": form.get("repo", ""), "branch": form.get("branch") or "gh-pages",
+            "token": form.get("token", ""), "location": form.get("location", ""),
+            "list": form.get("list") == "1"}
+
+
+def _github_form(sess, action: str, title: str, label: str, list_it: bool = False, inner: bool = False) -> str:
+    req = "" if inner else " required"  # (setup: an invite may be given instead)
+    fields = (f"<label>Repository <input name=repo placeholder=you/you.github.io{req}></label>"
+              "<label>Branch <input name=branch placeholder=gh-pages></label>"
+              f"<label>Token <input name=token type=password autocomplete=off{req}></label>"
+              "<label>Site address <input name=location placeholder=https://you.github.io/></label>"
+              + ("<label class=check><input type=checkbox name=list value=1> Also one of my site's addresses"
+                 "</label>" if list_it else ""))
+    if inner:
+        return f"<fieldset><legend>{title}</legend>{fields}</fieldset>"
+    return (f"<h2>{title}</h2><form method=post action={action}>{csrf(sess)}"
+            f"<input type=hidden name=back value=/app/publish>{fields}<button>{label}</button></form>")
+
+
+class StaticWeb(Web):
+    def __init__(self, client: Client):
+        # (none of the server's: no accounts directory, sessions, content host, moderation)
+        self.client, self.base, self.public = client, client.base, "/"
+        self.roles, self.devices, self.sessions, self.failures = {}, {}, {}, {}
+        self.browser_device, self.aggregator, self._local, self.secure = False, None, (), True
+        self.host = _Host("")
+        self.fetcher, self.net = client.fetcher, client.service_net
+        self.admin = _NoAdmin()
+        import threading
+
+        self.lock = threading.Lock()
+        social = Social.__new__(Social)  # (no directory of everyone here: what's followed is what's read)
+        Part.__init__(social, self)
+        social.engine, social.directory = None, None
+        self.parts = [social, Chat(self), Publish(self)]
+        self.sync_every, self.idle_every = SYNC_EVERY_S, IDLE_SYNC_S
+        self.accounts: dict[str, Account] = {}
+        self.sess = Session("me", "static")
+        self.joining: dict | None = None  # (join_with_code's answer, shown until the grant comes)
+        self.retry_at, self.backoff = 0.0, RETRY_S[0]
+
+    # --- the account ------------------------------------------------------------------------
+
+    def state(self) -> str:
+        """"new" (no identity here), "locked" (the passphrase first), "waiting" (joined, the grant
+        not here yet) or "ready"."""
+        st = self.client.overview()
+        if st["state"] != "ready":
+            return st["state"]
+        acct = self._account(st["active"])
+        return "ready" if acct.p.state() == "ready" else "waiting"
+
+    def _account(self, pid: str) -> Account:
+        acct = self.accounts.get("me")
+        if acct is None or acct.pid != pid:
+            acct = self.accounts["me"] = _Account(self.client, pid)
+            if acct.p.state() == "ready":
+                self._about(acct)
+        return acct
+
+    def _about(self, acct: Account):
+        me = acct.p.whoami()
+        acct.identity, acct.site = me["identity"], me["location"]
+        acct.about = acct.p.about()
+
+    def _reindex(self, acct: Account):
+        pass  # (the server's index of mailboxes and sites; none here)
+
+    def tick(self, now: float | None = None) -> dict:
+        """Background work, every few seconds: fetch what's new when it's due,
+        publish what's pending (retrying with backoff). {"wrote": something
+        changed on disk, "synced": how many new}."""
+        now = time.time() if now is None else now
+        st = self.state()
+        if st == "waiting":  # (the grant arrives with a sync: then the device is set up)
+            acct = self.accounts["me"]
+            try:
+                acct.p.check_grant()
+            except Exception as e:  # noqa: BLE001 -- shown on the page, tried again
+                acct.sync_error = str(e)
+            if acct.p.state() == "ready":
+                self.joining = None
+                self._about(acct)
+            return {"wrote": True, "synced": 0}
+        if st != "ready":
+            return {"wrote": False, "synced": 0}
+        acct = self.accounts["me"]
+        every = self.sync_every if now - acct.seen < 60 else self.idle_every
+        if now - acct.synced >= every:
+            return {"wrote": True, "synced": self._sync(acct)}
+        if now >= self.retry_at and acct.p.status()["pending"]:
+            got = acct.p.flush()
+            if got["pending"] and got["retry"]:
+                self.retry_at, self.backoff = now + self.backoff, min(RETRY_S[1], self.backoff * 2)
+            else:
+                self.retry_at, self.backoff = 0.0, RETRY_S[0]
+            return {"wrote": True, "synced": 0}
+        return {"wrote": False, "synced": 0}
+
+    # --- requests ---------------------------------------------------------------------------
+
+    def handle(self, method: str, path: str, body: bytes, headers: dict) -> tuple[int, dict, bytes]:
+        headers = {k.lower(): v for k, v in headers.items()}
+        path, _, qs = path.partition("?")
+        query = {k: v[0] for k, v in urllib.parse.parse_qs(qs).items() if not k.startswith("_")}
+        if headers.get("x-part"):
+            query["_part"] = headers["x-part"]
+            if headers.get("x-from"):
+                query["_from"] = headers["x-from"]
+        current_part.set(query.get("_part") or "")
+        current_path.set(path)
+        reader_zone.set(zone(headers.get("x-tz")))
+        if path in STATIC and method in ("GET", "HEAD"):
+            ctype, data = STATIC[path]()
+            return 200, {"Content-Type": ctype}, data
+        if not path.startswith("/app"):
+            return 404, {"Content-Type": "text/plain"}, b"not found"
+        route = path[len("/app/"):].strip("/")
+        form: dict = {}
+        files: list = []
+        sess = self.sess
+        if method == "POST":
+            ctype = headers.get("content-type", "")
+            if ctype.startswith("multipart/form-data"):
+                form, files = _multipart(ctype, body)
+            else:
+                form = {k: v[0] for k, v in urllib.parse.parse_qs(body.decode("utf-8", "replace"),
+                                                                   keep_blank_values=True).items()}
+            if form.get("csrf") != sess.csrf:
+                return 403, {"Content-Type": "text/plain"}, b"stale form: reload the page"
+        elif method not in ("GET", "HEAD"):
+            return 405, {"Allow": "GET, POST"}, b""
+        try:
+            st = self.state()
+            if route.startswith("setup/") and method == "POST":
+                return self._setup(route, form, st)
+            if st != "ready":
+                if method == "POST" or route:
+                    return 303, {"Location": "/app/"}, b""
+                return self._page(None, {"locked": "Unlock", "waiting": "Joining"}.get(st, "Start"),
+                                  self._welcome_static(st))
+            acct = self.accounts["me"]
+            acct.seen = time.time()
+            if method == "POST":
+                return self._post(route, form, files, sess)
+            if route == "recovery":
+                keys, sess.recovery = sess.recovery, None
+                if not keys:
+                    return 303, {"Location": "/app/"}, b""
+                return self._page(sess, "Your recovery key", (
+                    "<h2>Your recovery key</h2><p>It takes your identity back if you lose this browser and "
+                    "every other device. Write it down and keep it offline: it can't be shown again.</p>"
+                    f"<pre class=key>{_e(' '.join(keys))}</pre><p><a href=/app/>I've written it down</a></p>"))
+            return self._get(route, acct, sess, query)
+        except Locked:
+            return 303, {"Location": "/app/"}, b""
+        except Exception as e:  # noqa: BLE001 -- shown, as a server would
+            if method == "POST":
+                sess.flash = ("err", str(e) or type(e).__name__)
+                return 303, {"Location": _back(form)}, b""
+            return 500, {"Content-Type": "text/plain; charset=utf-8"}, (str(e) or type(e).__name__).encode()
+
+    def _events(self, acct: Account, query: dict):
+        """At once (no thread here to wait on): the page's script asks again
+        until something differs (static.js)."""
+        import json
+
+        for part in self.parts:
+            part.watching(acct, query)
+        out = {**acct.versions, "unread": acct.unread, "unseen": acct.unseen}
+        if query.get("c") == "devices":
+            out["devices"] = len(acct.p.device_requests())
+        return 200, {"Content-Type": "application/json"}, json.dumps(out).encode()
+
+    def _page(self, sess, title, body, refresh=None, wide=False):
+        status, headers, page = super()._page(sess, title, body, refresh, wide)
+        # (signing out is locking: the keys leave memory until the passphrase is given again)
+        return status, headers, page.replace(b"action=/app/logout", b"action=/app/lock").replace(
+            b">Sign out<", b">Lock<")
+
+    def _post(self, route, form, files, sess):
+        if route == "lock":
+            self._lock()
+            return 303, {"Location": "/app/"}, b""
+        if route == "passphrase":
+            self.client.change_passphrase(form.get("old", ""), form.get("new", ""))
+            sess.flash = ("ok", "Passphrase changed.")
+            return 303, {"Location": _back(form)}, b""
+        return super()._post(route, form, files, sess)
+
+    def _lock(self):
+        for acct in self.accounts.values():
+            if acct.client is not None and acct.pid:
+                acct.p.close()
+        self.accounts.clear()
+        self.client._profiles.clear()
+        self.client.master, self.client._vault = None, None
+
+    def _followable(self, location: str) -> str:
+        from .profile_common import normalize_location
+
+        return normalize_location(location)
+
+    def local_names(self) -> dict[str, str]:
+        return {}
+
+    def _trust_form(self, acct, sess) -> str:
+        return ""
+
+    def _password_form(self, sess) -> str:
+        return ("<h2>Passphrase</h2><form method=post action=/app/passphrase>"
+                f"{csrf(sess)}<input type=hidden name=back value=/app/devices>"
+                "<label>Current passphrase <input name=old type=password autocomplete=current-password required>"
+                "</label><label>New passphrase <input name=new type=password minlength=8 "
+                "autocomplete=new-password required></label><button>Change</button></form>"
+                f"<p class=sign-out>{button(sess, 'lock', 'Lock', '/app/')}</p>")
+
+    def _people(self, acct: Account, sess: Session) -> str:
+        p = acct.p
+        mine = p.whoami()
+        msg = (lambda f: f" <a href='/app/messages/{urllib.parse.quote(f['identity'])}'>Message</a>")
+        rows = "".join(
+            f"<tr><td><a href='/app/people/{urllib.parse.quote(f['identity'])}'>"
+            f"{_e(f['name'] or f['identity'][:16] + '…')}</a><br><span class=muted>{_e(f['location'])}</span></td>"
+            f"<td>{button(sess, 'unfollow', 'Unfollow', '/app/people', identity=f['identity'])}{msg(f)}</td></tr>"
+            for f in p.following())
+        return ((f"<h2>Following</h2><table>{rows}</table>" if rows else "")
+                + f"<h2>Follow someone</h2><form method=post action=/app/follow>{csrf(sess)}"
+                "<input type=hidden name=back value=/app/people>"
+                "<label>Their identity <input name=identity required></label>"
+                "<label>Their site address <input name=location required placeholder=https://…></label>"
+                "<button>Follow</button></form>"
+                + self._labelers(acct, sess) + self._open_web(acct, sess)
+                + f"<h2>You</h2><p class=muted>Your identity is <code>{_e(mine['identity'])}</code> and your "
+                f"site is <code>{_e(mine['location'])}</code>.</p>")
+
+    # --- setting up -------------------------------------------------------------------------
+
+    def _setup(self, route: str, form: dict, st: str):
+        c, sess = self.client, self.sess
+        what = route[len("setup/"):]
+        if what == "unlock":
+            c.unlock(form.get("passphrase", ""))
+            return 303, {"Location": "/app/"}, b""
+        if st != "new":
+            return 303, {"Location": "/app/"}, b""
+        passphrase = form.get("passphrase", "")
+        if len(passphrase) < 8:
+            raise ValueError("The passphrase needs at least 8 characters.")
+        if form.get("again") is not None and form.get("again") != passphrase:
+            raise ValueError("The passphrases don't match.")
+        if what == "create":
+            name = form.get("name", "")
+            if form.get("invite", "").strip():
+                got = c.create_from_invite(name, form["invite"].strip(), form.get("site", ""),
+                                           passphrase=passphrase)
+            else:
+                d = _github(form)
+                if not d["location"]:
+                    raise ValueError("Give the site address the repository is served at.")
+                d.pop("list")
+                got = c.create(name, d["location"], [{**d, "home": True}], passphrase=passphrase)
+            sess.recovery = got["recovery"]
+            c.flush()  # (the site exists at once; trouble is in the status, and retried)
+            return 303, {"Location": "/app/recovery"}, b""
+        if what == "join":
+            self.joining = c.join_with_code(form.get("code", "").strip(), form.get("label") or "browser",
+                                            passphrase=passphrase)
+            return 303, {"Location": "/app/"}, b""
+        if what == "recover":
+            d = _github(form)
+            d.pop("list")
+            got = c.recover(form.get("identity", ""), form.get("location") or d["location"],
+                            form.get("recovery", ""), [{**d, "home": True}], passphrase=passphrase)
+            sess.recovery = got["recovery"]
+            c.flush()
+            return 303, {"Location": "/app/recovery"}, b""
+        return 404, {"Content-Type": "text/plain"}, b"not found"
+
+    def _welcome_static(self, st: str) -> str:
+        sess = self.sess
+        flash = ""
+        if sess.flash:
+            kind, msg = sess.flash
+            sess.flash = None
+            flash = f"<p class='flash {kind}'>{_e(msg)}</p>"
+        if st == "locked":
+            return (flash + f"<form method=post action=/app/setup/unlock>{csrf(sess)}<input type=hidden name=back "
+                    "value=/app/><label>Passphrase <input name=passphrase type=password autocomplete=current-password "
+                    "required autofocus></label><button>Unlock</button></form>")
+        if st == "waiting":
+            j = self.joining or {}
+            words = f"<p class=check-words>{_e(j['words'])}</p>" if j.get("words") else ""
+            req = ("" if j.get("sent", True) else
+                   f"<p>Paste this on your other device:</p><textarea readonly rows=4>{_e(j.get('request', ''))}"
+                   "</textarea>")
+            return (flash + "<h2>Waiting for your other device</h2><p>Approve this browser there; check it shows "
+                    f"the same:</p>{words}{req}<p class=muted data-wait=device>Waiting…</p>")
+        pw = ("<label>Passphrase <input name=passphrase type=password minlength=8 autocomplete=new-password "
+              "required></label><label>Again <input name=again type=password minlength=8 "
+              "autocomplete=new-password required></label>")
+        hidden = f"{csrf(sess)}<input type=hidden name=back value=/app/>"
+        return (flash + "<p>Your own site and messages, from this browser: it holds your keys and publishes your "
+                "site itself. The passphrase locks them here.</p>"
+                f"<form method=post action=/app/setup/create><h2>Start</h2>{hidden}"
+                "<label>Your name <input name=name required></label>"
+                + _github_form(sess, "", "Where your site goes", "", inner=True)
+                + "<details><summary>Or a Coulomb host's invite</summary><label>Invite link <input name=invite>"
+                "</label><label>Site name <input name=site autocapitalize=none></label></details>"
+                + pw + "<button class=primary>Start</button></form>"
+                f"<form method=post action=/app/setup/join><h2>Add this browser to my identity</h2>{hidden}"
+                "<label>The code from your other device (Devices → Make a code) <textarea name=code rows=3 required>"
+                "</textarea></label><label>Name this browser <input name=label value=browser></label>"
+                + pw + "<button>Join</button></form>"
+                f"<form method=post action=/app/setup/recover><h2>Recover my identity</h2>{hidden}"
+                "<label>Identity <input name=identity required></label>"
+                "<label>Recovery key <input name=recovery required autocomplete=off></label>"
+                + _github_form(sess, "", "Where your site goes", "", inner=True)
+                + pw + "<button>Recover</button></form>")
+
