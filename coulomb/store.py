@@ -31,7 +31,7 @@ from . import layout
 from .codec import decode, encode
 from .files import Files, MemFiles
 from .fold import AcceptedOp, fold
-from .ids import entity_of_key, owner_of
+from .ids import entity_of_key, owner_of, record_objects
 from .index import CORE_RULES, Entity, IndexRule
 from .pages import is_boundary, mark_level
 from .tree import MISSING, MissingNode, build, decode_node, node_digest, update
@@ -866,8 +866,7 @@ class Store:
                 r = self.q1("SELECT v FROM entities WHERE id=?", eid)
                 rec = self.record(r[0]) if r and r[0] else None
                 gone = [r[0]] if r and r[0] else []
-                gone += [m["id"] for m in (rec or {}).get("embeds") or []
-                         if isinstance(m, dict) and isinstance(m.get("id"), bytes)]
+                gone += record_objects(rec)
                 for oid in gone:
                     if owner_of(oid) == self.owner:
                         continue
@@ -903,9 +902,8 @@ class Store:
             if v is not None:
                 self.db.execute("INSERT OR IGNORE INTO refs VALUES(?,?)", (v, eid))
                 rec = self.record(v)
-                for emb in (rec or {}).get("embeds") or []:
-                    if isinstance(emb, dict) and isinstance(emb.get("id"), bytes):
-                        self.db.execute("INSERT OR IGNORE INTO refs VALUES(?,?)", (emb["id"], eid))
+                for o in record_objects(rec):
+                    self.db.execute("INSERT OR IGNORE INTO refs VALUES(?,?)", (o, eid))
             self.db.execute("DELETE FROM expiries WHERE entity=?", (eid,))
             if v is not None and expires(rec) is not None:
                 self.db.execute("INSERT INTO expiries(entity, at) VALUES(?,?)", (eid, expires(rec)))

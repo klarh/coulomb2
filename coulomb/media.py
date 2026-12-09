@@ -213,3 +213,62 @@ def _gif(d: bytes) -> bytes:
         else:
             raise ValueError("unknown block")
         i = j
+
+
+# --- video (MP4, QuickTime) -------------------------------------------------------------------
+
+VIDEO_MAX = 256 * 1024 * 1024
+VIDEO_MIMES = ("video/mp4", "video/quicktime")
+_CONTAINERS = {b"moov", b"trak", b"mdia", b"minf", b"stbl", b"edts", b"dinf", b"moof", b"traf"}
+_DROP = {b"udta", b"meta"}  # (user data and metadata: where a phone writes its position, the device, the time)
+_XMP = bytes.fromhex("be7acfcb97a942e89c71999491e3afac")
+
+
+def sniff_video(data: bytes) -> str | None:
+    if data[4:8] != b"ftyp":
+        return None
+    return "video/quicktime" if data[8:12] == b"qt  " else "video/mp4"
+
+
+def clean_video(data: bytes) -> tuple[bytes, str]:
+    """(the video without its metadata, its type). Raises MediaError.
+
+    MP4 and QuickTime keep a phone's position, model and times in "udta" and
+    "meta" boxes (and XMP in a "uuid" box). Each is turned into a "free" box
+    of the same size, its bytes zeroed: nothing moves, so the offsets into
+    the media data stay right. Frames are never decoded."""
+    if not isinstance(data, (bytes, bytearray)):
+        raise MediaError("a video is bytes")
+    if len(data) > VIDEO_MAX:
+        raise MediaError(f"videos can be at most {VIDEO_MAX // (1024 * 1024)} MB")
+    mime = sniff_video(bytes(data[:16]))
+    if mime is None:
+        raise MediaError("only MP4 and QuickTime videos can be posted")
+    out = bytearray(data)
+    try:
+        _boxes(out, 0, len(out), 0)
+    except (IndexError, struct.error, ValueError) as e:
+        raise MediaError(f"that video file is damaged ({e})") from None
+    return bytes(out), mime
+
+
+def _boxes(d: bytearray, i: int, end: int, depth: int):
+    if depth > 8:
+        raise ValueError("boxes nested too deep")
+    while i < end:
+        if end - i < 8:
+            raise ValueError("a box is cut short")
+        size, kind = struct.unpack(">I4s", d[i:i + 8])
+        head = 8
+        if size == 1:
+            size, head = struct.unpack(">Q", d[i + 8:i + 16])[0], 16
+        elif size == 0:
+            size = end - i
+        if size < head or i + size > end:
+            raise ValueError("a box's size is wrong")
+        if kind in _DROP or (kind == b"uuid" and bytes(d[i + head:i + head + 16]) == _XMP):
+            d[i + 4:i + 8] = b"free"
+            d[i + head:i + size] = bytes(size - head)
+        elif kind in _CONTAINERS:
+            _boxes(d, i + head, i + size, depth + 1)
+        i += size

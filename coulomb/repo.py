@@ -71,7 +71,7 @@ from .identity import (
 from .identity import (
     threshold as threshold_policy,
 )
-from .ids import b32, entity_key, entity_of_key, object_id, owner_of, prefix_range
+from .ids import b32, entity_key, entity_of_key, object_id, owner_of, prefix_range, record_objects
 from .index import CORE_RULES, EntryError, IndexRule, parse_entry, time_prefix
 from .pack import CATALOG, COMMIT_BLOCK, make_catalog, make_pack, pack_path
 from .pages import mark_level
@@ -109,6 +109,9 @@ from .writer import (
 )
 
 RECORD_MAX = 256 * 1024
+CHUNK = 4 * 1024 * 1024  # (a large file's chunks: each one blob)
+LARGE_MAX = 256 * 1024 * 1024
+EMBED_PARTS_MAX = 64  # (chunks, or smaller versions, of one embed)
 CORE_RULE_NAMES = {r.name for r in CORE_RULES}
 NODE_RETAIN = 3  # checkpoints per view whose tree nodes stay hosted
 RECORD_CHUNK = 64  # target records per record pack
@@ -1456,6 +1459,19 @@ class Repo:
         self.store.db.execute("INSERT OR IGNORE INTO authored VALUES(?)", (layout.obj(oid),))
         return oid
 
+    def put_large(self, data: bytes) -> dict:
+        """A file of any size (up to LARGE_MAX), as one blob or, past CHUNK, in
+        chunks, each a blob of mine: the embed's fields ({"id"}, or {"id": the
+        first chunk, "chunks": all of them in order, "size"}). Readers fetch
+        the chunks as they need them (`sync.fetch_large`), C.X.13."""
+        data = bytes(data)
+        if len(data) > LARGE_MAX:
+            raise RepoError(f"files can be at most {LARGE_MAX // (1024 * 1024)} MB")
+        if len(data) <= CHUNK:
+            return {"id": self.put_blob(data)}
+        chunks = [self.put_blob(data[i:i + CHUNK]) for i in range(0, len(data), CHUNK)]
+        return {"id": chunks[0], "chunks": chunks, "size": len(data)}
+
     def put_sealed_blob(self, data: bytes) -> tuple[bytes, bytes]:
         """(blob id, key): `data` sealed under a fresh key and stored as one of
         my blobs (published like any, readable only with the key)."""
@@ -1487,7 +1503,19 @@ class Repo:
         if len(data) > RECORD_MAX:
             raise RepoError("record too large")
         for emb in record.get("embeds") or []:
-            if not self.store.get_object(emb["id"]) or owner_of(emb["id"]) != self.iid:
+            if not isinstance(emb, dict) or not isinstance(emb.get("id"), bytes):
+                raise RepoError("an embed is a map with the id of a blob")
+            ch, var = emb.get("chunks"), emb.get("variants")
+            if ch is not None and not (isinstance(ch, list) and 1 < len(ch) <= EMBED_PARTS_MAX and ch[0] == emb["id"]
+                                       and all(isinstance(c, bytes) for c in ch)
+                                       and isinstance(emb.get("size"), int) and 0 < emb["size"] <= LARGE_MAX):
+                raise RepoError("an embed's chunks: its blobs in order, the first its id, with its size")
+            if var is not None and not (isinstance(var, list) and len(var) <= 8 and all(
+                    isinstance(v, dict) and isinstance(v.get("id"), bytes) and isinstance(v.get("mime"), str)
+                    and all(isinstance(v.get(k), int) and 0 < v[k] <= 1 << 16 for k in ("w", "h")) for v in var)):
+                raise RepoError("an embed's variants: smaller versions, each {\"id\", \"mime\", \"w\", \"h\"}")
+        for oid in record_objects(record):
+            if not self.store.get_object(oid) or owner_of(oid) != self.iid:
                 raise RepoError("embeds must reference this identity's stored blobs")
         oid = object_id(self.iid, "record", data)
         self.store.put_object(oid, "record", data)
@@ -1737,9 +1765,8 @@ class Repo:
                     for (v,) in st.q("SELECT v FROM ops WHERE owner=? AND writer=? AND seq>? AND v IS NOT NULL",
                                      self.iid, wid, before):
                         st.db.execute("INSERT OR IGNORE INTO authored VALUES(?)", (layout.obj(v),))
-                        for emb in (st.record(v) or {}).get("embeds") or []:
-                            if isinstance(emb, dict) and isinstance(emb.get("id"), bytes):
-                                st.db.execute("INSERT OR IGNORE INTO authored VALUES(?)", (layout.obj(emb["id"]),))
+                        for o in record_objects(st.record(v)):
+                            st.db.execute("INSERT OR IGNORE INTO authored VALUES(?)", (layout.obj(o),))
         self.fold()
         return out
 
@@ -1831,9 +1858,8 @@ class Repo:
                 if data is None:
                     raise SyncError("a live record of our own checkpoint is not served")
                 st.put_object(entry["v"], "record", data)
-                for emb in decode(data).get("embeds") or []:
-                    bid = emb.get("id") if isinstance(emb, dict) else None
-                    if isinstance(bid, bytes) and not st.has_object(bid):
+                for bid in record_objects(decode(data)):
+                    if not st.has_object(bid):
                         blob = fetch_object(fetcher, base, bid, "blob", 64 * 1024 * 1024)
                         if blob is not None:
                             st.put_object(bid, "blob", blob)
@@ -2255,9 +2281,7 @@ class Repo:
                                      self.iid, wid, seq):
                 paths.append(layout.obj(v))
                 rec = self.store.record(v)
-                for emb in (rec or {}).get("embeds") or []:
-                    if isinstance(emb, dict) and isinstance(emb.get("id"), bytes):
-                        paths.append(layout.obj(emb["id"]))
+                paths += [layout.obj(o) for o in record_objects(rec)]
             for p in paths:
                 target.delete(p)
                 n += 1
@@ -2337,20 +2361,18 @@ class Repo:
                 data = files.get(layout.obj(v)) or st.packed_record(v)
                 if data is not None:
                     st.put_object(v, "record", data)
-                    for emb in decode(data).get("embeds") or []:
-                        if isinstance(emb, dict) and isinstance(emb.get("id"), bytes):
-                            blob = files.get(layout.obj(emb["id"]))
-                            if blob is not None:
-                                st.put_object(emb["id"], "blob", blob)
+                    for o in record_objects(decode(data)):
+                        blob = files.get(layout.obj(o))
+                        if blob is not None:
+                            st.put_object(o, "blob", blob)
                 elif w is not None and sq <= signed.get(w, 0):
                     # we signed coverage of it, so it was held and since erased
                     st.db.execute("INSERT OR IGNORE INTO objects(id, kind, held) VALUES(?,?,0)", (v, "record"))
             wid = self.keys.get("wid")
             for (v,) in st.q("SELECT v FROM ops WHERE owner=? AND writer=? AND v IS NOT NULL", self.iid, wid):
                 st.db.execute("INSERT OR IGNORE INTO authored VALUES(?)", (layout.obj(v),))
-                for emb in (st.record(v) or {}).get("embeds") or []:
-                    if isinstance(emb, dict) and isinstance(emb.get("id"), bytes):
-                        st.db.execute("INSERT OR IGNORE INTO authored VALUES(?)", (layout.obj(emb["id"]),))
+                for o in record_objects(st.record(v)):
+                    st.db.execute("INSERT OR IGNORE INTO authored VALUES(?)", (layout.obj(o),))
             for d, m in st.packs():  # loose copies of sealed history still around: as before, they go
                 if "writer" in m:
                     self._fold_loose(m["writer"], m["from"])
@@ -2737,9 +2759,8 @@ class Repo:
                         continue  # a blob: other records may embed it
                     data = st.get_object(oid)
                     if pending:  # a record: its embeds may now be unreferenced too
-                        for emb in decode(data).get("embeds") or []:
-                            if isinstance(emb, dict) and isinstance(emb.get("id"), bytes):
-                                st.db.execute("INSERT OR IGNORE INTO erase_queue VALUES(?)", (emb["id"],))
+                        for o in record_objects(decode(data)):
+                            st.db.execute("INSERT OR IGNORE INTO erase_queue VALUES(?)", (o,))
                     st.erase_object(oid)
                     erased.append(oid)
         return erased

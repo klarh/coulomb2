@@ -27,7 +27,7 @@ from .identity import (
     retired_digest,
     verify_identity,
 )
-from .ids import entity_key, entity_of_key, object_id, prefix_range, split_oid
+from .ids import entity_key, entity_of_key, object_id, prefix_range, record_objects, split_oid
 from .index import EntryError, parse_entry
 from .pack import CATALOG, open_pack, pack_path, read_catalog, view_chain
 from .store import Store
@@ -385,13 +385,30 @@ def pull_writer(store: Store, auth: VerifiedAuthority, wid: bytes, base: str | l
                 report["missing_values"] += 1
                 continue
             store.put_object(v, "record", data)
-            for emb in decode(data).get("embeds") or []:
-                bid = emb.get("id") if isinstance(emb, dict) else None
-                if isinstance(bid, bytes) and not store.has_object(bid):
+            for bid in record_objects(decode(data)):
+                if not store.has_object(bid):
                     blob = fetch_object_any(fetcher, bases, bid, "blob", 64 * 1024 * 1024)
                     if blob is not None:
                         store.put_object(bid, "blob", blob)
     return report
+
+
+def fetch_large(fetcher: Fetcher, bases: list[str], emb: dict, max_size: int) -> bytes | None:
+    """A large file an embed names (`Repo.put_large`): its chunks, each fetched
+    and checked, in order (or its one blob). None if any can't be had."""
+    chunks = emb.get("chunks") if isinstance(emb.get("chunks"), list) else [emb.get("id")]
+    size = emb.get("size") if isinstance(emb.get("size"), int) else None
+    if size is not None and size > max_size:
+        return None
+    out = bytearray()
+    for c in chunks:
+        if not isinstance(c, bytes):
+            return None
+        part = fetch_object_any(fetcher, bases, c, "blob", min(max_size - len(out), 64 * 1024 * 1024))
+        if part is None:
+            return None
+        out += part
+    return bytes(out) if size is None or len(out) == size else None
 
 
 def fetch_object_any(fetcher: Fetcher, bases: list[str], oid: bytes, kind: str, max_size: int) -> bytes | None:
@@ -704,12 +721,10 @@ def sync_source(store: Store, iid: bytes, fetcher: Fetcher, fetch_embeds: bool =
                     continue
                 store.put_object(entry["v"], "record", data)
                 if fetch_embeds:
-                    for emb in decode(data).get("embeds") or []:
-                        bid = emb.get("id") if isinstance(emb, dict) else None
-                        if isinstance(bid, bytes):
-                            blob = fetch_object(fetcher, base, bid, "blob", 64 * 1024 * 1024)
-                            if blob is not None:
-                                store.put_object(bid, "blob", blob)
+                    for bid in record_objects(decode(data)):
+                        blob = fetch_object(fetcher, base, bid, "blob", 64 * 1024 * 1024)
+                        if blob is not None:
+                            store.put_object(bid, "blob", blob)
             if cur is not None and cur.live and cur.entry["v"] != entry["v"]:
                 store.forget_object(cur.entry["v"])
             (report.updated if cur is not None else report.added).append(eid)

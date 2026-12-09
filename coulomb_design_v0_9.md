@@ -3678,3 +3678,19 @@ owner's devices), only until that time, and then forgets it (the owner may `revo
 - The service sees the keys and who may read: it's the owner's to choose, as their inbox is.
 - A reader who kept the key or what it opened can keep it: this narrows who can keep a story, it
   can't stop a determined viewer (screenshots).
+
+### C.X.13 Large files, smaller versions, video
+
+- **Large files** (`Repo.put_large`, up to 256 MB): past 4 MB, a file is kept as chunks, each one
+  of the identity's blobs. The embed is `{"id": the first chunk, "chunks": [every chunk, in order],
+  "size"}`; readers fetch the chunks they need, each checked like any object
+  (`sync.fetch_large`). A record names at most 64 chunks.
+- **Smaller versions** (`"variants"`: `[{"id", "mime", "w", "h"}]`, at most 8): thumbnails a device
+  made (the core decodes no pixels: the browser's canvas or the platform's image API does), each
+  one of the identity's blobs, cleaned as any image.
+- Every object an embed uses (`ids.embed_ids`: its id, chunks and versions) is referenced by the
+  record, published, withheld, erased and expired with it.
+- **Video** (`media.clean_video`: MP4 and QuickTime): a phone writes its position, model and times
+  in `udta` and `meta` boxes (and XMP in a `uuid` box). Each becomes a `free` box of the same size,
+  zeroed, so nothing moves and the offsets into the media data stay right. Frames aren't decoded.
+  WebM isn't taken yet.

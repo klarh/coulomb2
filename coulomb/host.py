@@ -33,7 +33,7 @@ from typing import ClassVar
 
 from . import layout
 from .crypto import SigningKey, verify_struct
-from .ids import b32, unb32
+from .ids import b32, record_objects, unb32
 from .kv import KV
 from .services import Service, ServiceError, call, now_ms, op
 
@@ -623,11 +623,7 @@ class Host(Service):
             rec = decode(data) if data else None
         except ValueError:
             return []
-        out = []
-        for e in (rec or {}).get("embeds") or [] if isinstance(rec, dict) else []:
-            if isinstance(e, dict) and is_oid(e.get("id")):
-                out.append(e["id"])
-        return out
+        return [o for o in record_objects(rec) if is_oid(o)]
 
     def _changed_all(self, d: dict):
         got = self._site_of(d["owner"]) if d.get("owner") else None

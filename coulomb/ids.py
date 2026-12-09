@@ -198,3 +198,22 @@ def prefix_range(prefix: bytes) -> tuple[bytes, bytes]:
     """[lo, hi) covering every key that starts with `prefix` (a whole number of
     ckey elements). 0xff never begins an element, so prefix+0xff bounds them."""
     return prefix, prefix + b"\xff"
+
+
+def embed_ids(emb) -> list[bytes]:
+    """Every object an embed uses: its blob ("id"), a large file's other
+    chunks ("chunks", in order, the first being "id"), and its smaller
+    versions ("variants": thumbnails a device made), C.X.13."""
+    if not isinstance(emb, dict):
+        return []
+    out = [emb.get("id")]
+    out += emb.get("chunks") or [] if isinstance(emb.get("chunks"), list) else []
+    out += [v.get("id") for v in emb.get("variants") or [] if isinstance(v, dict)] \
+        if isinstance(emb.get("variants"), list) else []
+    return list(dict.fromkeys(o for o in out if isinstance(o, bytes)))
+
+
+def record_objects(record) -> list[bytes]:
+    """Every object a record's embeds use (`embed_ids`)."""
+    embs = record.get("embeds") if isinstance(record, dict) else None
+    return list(dict.fromkeys(o for e in (embs if isinstance(embs, list) else []) for o in embed_ids(e)))
