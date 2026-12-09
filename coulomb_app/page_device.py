@@ -35,6 +35,11 @@ from coulomb.repo import Repo
 from coulomb.vault import Vault
 
 BLOCK = 64 * 1024
+
+
+def _kept(f) -> bool:
+    """A file of the device's that the server keeps (not SQLite's side files, nor half-written ones)."""
+    return f.is_file() and not f.name.endswith(("-wal", "-shm", ".tmp")) and f.name != "pending"
 WRAP_AAD = b"coulomb-page/state-key"
 MIRROR = b"mirror"  # (`src` of entities the feed brought: not this device's own)
 
@@ -80,6 +85,7 @@ class PageDevice:
         self._handed = False
         self.done = False
         self._sent: dict[str, bytes] = {}  # block name -> digest of what the server holds
+        self._listed = False  # (every file looked at once this session: then only what changed)
 
     def call(self, op: str, **req) -> dict:
         got = self._call(op, req)
@@ -254,27 +260,50 @@ class PageDevice:
         self._sent, self._wrap, self._drop_next = digests, {}, False
         return {"files": len(sent.files), "blocks": len(put), "handback": self.handback, "done": self.done}
 
-    def _persisted(self) -> dict[str, bytes]:
-        """The device's files kept on the server: keys and the private tier."""
+    def _changed(self) -> list[str]:
+        """The device's files kept on the server (keys and the private tier)
+        that may have changed: every one, the first time in a session; after
+        that the few files beside the items, and the items' files their
+        commits wrote (`Items.take_written`)."""
         items = getattr(self.repo, "_items", None)
         if items is not None:
             items.checkpoint()
-        out = {}
-        for f in [self.path / "keys.sealed", *sorted((self.path / "private").rglob("*"))]:
-            rel = f.relative_to(self.path).as_posix()
-            if f.is_file() and not rel.endswith(("-wal", "-shm", ".tmp")):
-                out[rel] = f.read_bytes()
-        return out
+        written = items.take_written() if items is not None and items.dir is not None else set()
+        private = self.path / "private"
+        if not self._listed:
+            self._listed = True
+            known = {n.rpartition("#")[0] for n in self._sent}
+            files = [self.path / "keys.sealed", *sorted(private.rglob("*"))]
+            return sorted(known | {f.relative_to(self.path).as_posix() for f in files if _kept(f)})
+        out = {"keys.sealed"} | {f.relative_to(self.path).as_posix() for f in private.glob("*") if _kept(f)}
+        out |= {n.rpartition("#")[0] for n in self._sent if not n.startswith("private/items/")}  # (gone since?)
+        if items is not None and items.dir is not None:
+            base = items.dir.relative_to(self.path).as_posix()
+            out |= {f"{base}/{rel}" for rel in written}
+        return sorted(out)
 
     def _blocks(self) -> tuple[dict[str, bytes], list[str], dict[str, bytes]]:
-        put, digests = {}, {}
-        for rel, data in self._persisted().items():
-            for i in range(0, max(len(data), 1), BLOCK):
-                name = f"{rel}#{i // BLOCK}"
-                part = data[i:i + BLOCK]
-                d = hashlib.sha256(part).digest()
-                digests[name] = d
-                if self._sent.get(name) != d:
-                    put[name] = self.vault.seal(part, b"coulomb-page/block " + name.encode())
-        drop = sorted(set(self._sent) - set(digests))
-        return put, drop, digests
+        """(blocks to send, blocks to drop, what the server holds after): of the files that may have changed."""
+        put, sent = {}, dict(self._sent)
+        held: dict[str, list[str]] = {}
+        for name in sent:
+            held.setdefault(name.rpartition("#")[0], []).append(name)
+        drop = []
+        for rel in self._changed():
+            f = self.path / rel
+            data = f.read_bytes() if f.is_file() else None
+            now = set()
+            if data is not None:
+                for i in range(0, max(len(data), 1), BLOCK):
+                    name = f"{rel}#{i // BLOCK}"
+                    part = data[i:i + BLOCK]
+                    d = hashlib.sha256(part).digest()
+                    now.add(name)
+                    if sent.get(name) != d:
+                        put[name] = self.vault.seal(part, b"coulomb-page/block " + name.encode())
+                        sent[name] = d
+            for name in held.get(rel, ()):
+                if name not in now:
+                    drop.append(name)
+                    sent.pop(name, None)
+        return put, sorted(drop), sent

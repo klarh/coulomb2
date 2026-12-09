@@ -114,6 +114,7 @@ class Items:
         self._depth = 0
         self._guard = 0  # >0 while a derivation rule runs (see derive.Ctx)
         self._ops: dict[str, bytes | None] = {}  # (this transaction's files: path -> content, None: gone)
+        self._written: set[str] = set()  # (files committed since `take_written`)
         r = self.db.execute("SELECT v FROM meta WHERE k='key'").fetchone()
         kf = self.dir / "key" if self.dir else None
         if kf is not None and kf.exists():
@@ -190,6 +191,12 @@ class Items:
                 write_atomic(f, data)
         self.db.execute("COMMIT")
         pending.unlink()
+        self._written.update(ops)
+
+    def take_written(self) -> set[str]:
+        """The files (paths under `dir`) committed since the last call: what a copy elsewhere must take."""
+        got, self._written = self._written, set()
+        return got
 
     def _write_key(self):
         from .vault import write_atomic

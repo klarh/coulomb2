@@ -149,11 +149,16 @@ def test_a_message_reaches_the_browser_device(web, tmp_path):
     z.run(lambda: (z.p.sync(), z.p.send_message(alice_id, "hello, page"), z.p.flush()))
     assert a.woken and a.versions["chat"] > seen  # (Bob's delivery woke the page's device: open pages look)
     a.run(lambda: web.web._sync(a))
+    looked, changed = [], dev._changed
+    dev._changed = lambda: looked.append(changed()) or looked[-1]
     dev.sync()
     texts = [x["inner"].get("text") for x in dev.repo.items.newest(20)]
     assert "hello, page" in texts
+    assert any(r.startswith("private/items/i/") for r in looked[-1])  # (the new item's file: sent)
     dev.sync()
     assert dev.sync() == {"files": 0, "blocks": 0, "handback": False, "done": False}  # (an idle sync changes nothing: sends nothing)
+    assert not any(r.startswith("private/items/") for r in looked[-1])  # (... and looks at no item's file)
+    del dev._changed
     assert not dev.call("feed", token=dev.token, since=dev.cursor)["reset"]  # (the feed: only what's new)
 
     # the message pages, drawn by the device; a reply sent from it reaches Bob
