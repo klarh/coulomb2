@@ -444,6 +444,14 @@ class Items:
             return self._rows("SELECT data FROM items ORDER BY seq DESC LIMIT ?", n)
         return self._rows("SELECT data FROM items WHERE app=? ORDER BY seq DESC LIMIT ?", app, n)
 
+    def span(self, app: str, lo: int, hi: int):
+        """An app's items with `at` in [lo, hi), newest first (read as they're taken)."""
+        self._check()
+        cur = self.db.execute("SELECT data FROM items WHERE app=? AND at>=? AND at<? ORDER BY at DESC, seq DESC",
+                              (app, lo, hi))
+        for (d,) in cur:
+            yield decode(self._open(d))
+
     def ids(self, app: str | None = None, lo: int | None = None, hi: int | None = None):
         """The ids of an app's items (with `at` in [lo, hi), when given), newest first."""
         self._check()

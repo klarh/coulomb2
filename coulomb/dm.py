@@ -49,6 +49,8 @@ DEVKEYS = "coulomb.devkeys@1"
 RESET = "coulomb.dm-reset@1"
 TRANSFER = "coulomb.dm-transfer@1"
 HISTORY = "coulomb.dm-history@1"
+GAP_ASK = "coulomb.dm-gap-ask@1"  # (in the box) history this device lacks: {"wid", "dbox", "id", "lo", "hi", "next", "done"}
+GAP_FILL = "coulomb.dm-gap-fill@1"  # (a record) some of it, sealed to the asking device: {"wid", "ask", "enc", "ct", "nonce"}
 GROUP = "coulomb.dm-group@1"  # a group's state, sent to each member over the pairwise sessions
 MLS_WELCOME = "coulomb.mls-welcome@1"  # an MLS Welcome, sent over the pairwise sessions
 MLS_MEMBERS = "coulomb.mls-members@1"  # (history only) who joined or left a group: {"added", "removed"}
@@ -82,6 +84,8 @@ SYNCED_GRAIN_MS = 3600 * 1000  # `synced_at` moves on only this often (it's read
 AWAY_MS = 7 * 86400 * 1000  # away longer than this: some live-only messages may be gone (a relay keeps 7 days)
 GROUP_GRACE_MS = 86400 * 1000  # how long other members wait before doing a group's upkeep themselves
 TRANSFER_MAX = 200 * 1024
+GAP_CHUNKS = 4  # (fills, of up to TRANSFER_MAX each, one device sends for one ask: the rest at the next)
+GAP_MARGIN_MS = 3600 * 1000  # (an away device asks from a little before it went)
 
 
 class DMError(ValueError):
@@ -2221,6 +2225,7 @@ class Messenger:
             # away a long time: the look-back reaches back to then (`_weeks`), but what was
             # only relayed (kept a week) or only in an inbox (30 days) may be gone. Said once.
             self.st["away"] = {"from": last, "to": now}
+            self.want_history(last - GAP_MARGIN_MS, now)  # (what's gone from relays and inboxes: our other devices have it)
         step("device keys", self.ensure_devkeys)
         step("history transfer", self.import_transfer)
         step("history backup", self.restore)
@@ -2232,6 +2237,7 @@ class Messenger:
             # (what was missed up to now has been looked for; kept to the hour, so an idle
             # sync leaves the state, and what's saved of it, unchanged)
             self.st["synced_at"] = now
+        step("history from our other devices", self.fill_gaps)
         step("waiting messages", self.retry_outbox)
         step("groups", self.maintain_groups)
         step("wake-ups", self.watch)
@@ -2285,6 +2291,9 @@ class Messenger:
             for x in items:
                 if isinstance(x, dict) and isinstance(x.get("id"), bytes):
                     got += self._remember(x["id"], x["conv"], x["from"], x["wid"], x["at"], x["inner"], **_kept(x))
+            ats = [x["at"] for x in items if isinstance(x, dict) and isinstance(x.get("at"), int)]
+            if ats:
+                self.want_history(0, min(ats))  # (a transfer holds only the newest: the rest from our devices)
             repo.box_keyring()  # absorb any keyring sealed to the old delivery key first
             repo.delete(e.id)
             repo.keys["dbox"] = hpke.xwing_generate()
@@ -2293,6 +2302,148 @@ class Messenger:
         if opened:
             self.save()
         return got
+
+    # --- history between our own devices -----------------------------------------------------
+
+    def want_history(self, lo: int, hi: int):
+        """This device lacks history from [lo, hi) (it was away longer than
+        messages wait for it; it's new, and its transfer held only the newest):
+        asked of our other devices, which fill it in sealed to this device alone."""
+        if hi <= lo:
+            return
+        merged: list[list[int]] = []
+        for a, b in sorted([*self.st.get("gaps", []), [lo, hi]]):
+            if merged and a <= merged[-1][1]:
+                merged[-1][1] = max(merged[-1][1], b)
+            else:
+                merged.append([a, b])
+        self.st["gaps"] = sorted(merged, key=lambda g: -g[1])  # (the newest first)
+
+    def fill_gaps(self) -> int:
+        """Our devices' history, between them: fills sealed to this device
+        read (then deleted, and its delivery key rotated, so they can't be
+        opened again); what other devices asked of this one sent; this
+        device's own ask kept up to date. Returns the items it gained."""
+        repo, me, wid = self.repo, self.repo.iid, self.repo.keys.get("wid")
+        if wid is None or repo.authority.box is None:
+            return 0
+        others = {w for w in self.devkeys(me) if w != wid}
+        got = self._take_fills(wid, others)
+        self._answer_asks(wid, others)
+        self._keep_ask(wid, others)
+        self.save()
+        return got
+
+    def _take_fills(self, wid: bytes, others: set[bytes]) -> int:
+        repo, got, opened = self.repo, 0, False
+        ask = self.st.get("ask")
+        for k, _ in repo.store.range("time", *prefix_range(time_prefix(GAP_FILL)), owner=repo.iid):
+            e = repo.store.entity(entity_of_key(k))
+            if not (e and e.live and e.record.get("wid") == wid):
+                continue
+            opened = True
+            try:
+                fill = open_on_device("gap", repo.iid, wid, repo.keys["dbox"], e.record)
+            except (CryptoError, ValueError, KeyError):
+                fill = None  # (sealed to a delivery key rotated since: what it held came in another fill)
+            if isinstance(fill, dict):
+                for x in fill.get("items") or []:
+                    if isinstance(x, dict) and isinstance(x.get("id"), bytes):
+                        got += self._remember(x["id"], x["conv"], x["from"], x["wid"], x["at"], x["inner"],
+                                              **_kept(x))
+                frm, more = fill.get("from"), fill.get("more")
+                if ask is not None and e.record.get("ask") == ask["id"] and isinstance(frm, bytes):
+                    if isinstance(more, int):
+                        cur = ask["next"].get(frm.hex())
+                        ask["next"][frm.hex()] = more if cur is None else min(cur, more)
+                    elif fill.get("last"):
+                        ask["done"] = sorted({*ask["done"], frm.hex()})
+            repo.delete(e.id)
+        if opened:
+            repo.box_keyring()  # (a keyring sealed to the old delivery key: taken first)
+            repo.keys["dbox"] = hpke.xwing_generate()
+            repo._save_keys()
+            self.ensure_devkeys(force=True)
+        if ask is not None and others and {w.hex() for w in others} <= set(ask["done"]):
+            self.st["gaps"] = [g for g in self.st.get("gaps", []) if g != [ask["lo"], ask["hi"]]]
+            ask["finished"] = True  # (every other device sent all it had of it)
+        return got
+
+    def _answer_asks(self, wid: bytes, others: set[bytes]):
+        """What our other devices asked: this device's history in the range,
+        newest first, sealed to the asking device's delivery key -- a few
+        fills at most, the rest at its next ask. Asks of devices no longer
+        ours, and fills for them, are deleted (by whichever device sees them)."""
+        repo = self.repo
+        for eid, a in repo.box.items(GAP_ASK):
+            asker = a.get("wid")
+            if asker == wid:
+                continue
+            if asker not in others:
+                repo.box.delete(eid)
+                continue
+            aid, lo, hi, dbox = a.get("id"), a.get("lo"), a.get("hi"), a.get("dbox")
+            nxt = a.get("next") if isinstance(a.get("next"), dict) else {}
+            if not (isinstance(aid, bytes) and isinstance(lo, int) and isinstance(hi, int)
+                    and isinstance(dbox, bytes)):
+                continue
+            if self.items.marked("gap-answered", aid) or wid.hex() in (a.get("done") or []):
+                continue
+            mine = nxt.get(wid.hex())
+            for fill in self._fills(lo, mine if isinstance(mine, int) else hi):
+                fill["from"] = wid
+                repo.create({"type": GAP_FILL, "wid": asker, "ask": aid,
+                             **seal_to_device("gap", repo.iid, asker, dbox, fill)})
+            self.items.mark("gap-answered", aid)
+        for k, _ in repo.store.range("time", *prefix_range(time_prefix(GAP_FILL)), owner=repo.iid):
+            e = repo.store.entity(entity_of_key(k))
+            if e and e.live and e.record.get("wid") not in others | {wid}:
+                repo.delete(e.id)
+
+    def _fills(self, lo: int, hi: int) -> list[dict]:
+        """History in [lo, hi), newest first, in fills of up to TRANSFER_MAX
+        (items of one `at` never split): {"items", "more": where the next
+        starts} or {"items", "last": nothing older}. At least one."""
+        skip = (RESET, RESEND, MLS_REJOIN, UNOPENED)
+        fills, cur, size, at = [], [], 0, None
+        for x in self.items.span(APP, lo, hi):
+            if x["inner"]["type"] in skip:
+                continue
+            n = len(encode(x))
+            if cur and size + n > TRANSFER_MAX and x["at"] != at:
+                fills.append({"items": cur, "more": at})
+                if len(fills) == GAP_CHUNKS:
+                    return fills
+                cur, size = [], 0
+            cur.append(x)
+            size, at = size + n, x["at"]
+        fills.append({"items": cur, "last": True})
+        return fills
+
+    def _keep_ask(self, wid: bytes, others: set[bytes]):
+        """This device's ask in the box, as things stand: its first gap, its
+        current delivery key, where each device goes on from; none when
+        there's nothing to ask (or no other device to ask it of)."""
+        repo, ask = self.repo, self.st.get("ask")
+        if not others:
+            self.st.pop("gaps", None)  # (nothing holds what this device lacks)
+        gaps = self.st.get("gaps") or []
+        want = None
+        if gaps:
+            lo, hi = gaps[0]
+            same = ask is not None and not ask.get("finished") and [ask["lo"], ask["hi"]] == [lo, hi]
+            want = {"type": GAP_ASK, "wid": wid, "dbox": hpke.xwing_public(repo.keys["dbox"]), "lo": lo, "hi": hi,
+                    "next": dict(ask["next"]) if same else {}, "done": list(ask["done"]) if same else []}
+            if same and all(ask.get(k) == want[k] for k in ("dbox", "next", "done")):
+                return  # (unchanged: the devices that answered it don't again)
+        if ask is not None and ask.get("eid") is not None:
+            repo.box.delete(ask["eid"])
+        if want is None:
+            self.st.pop("ask", None)
+            return
+        want["id"] = os.urandom(16)
+        eid = repo.box.put(want)
+        self.st["ask"] = {k: want[k] for k in ("id", "lo", "hi", "dbox", "next", "done")} | {"eid": eid}
 
     def backup(self) -> int:
         """Write history not yet backed up to the box (C.B.7: any device of

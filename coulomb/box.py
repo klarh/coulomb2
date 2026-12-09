@@ -79,7 +79,7 @@ def tag_from_shared(shared: bytes, ns: tuple[int, int], epoch: int) -> bytes:
 # fresh nonce, so it opens only as what it was sealed as, for that device.
 
 TO_DEVICE = {"keyring": b"coulomb-keyring/v1", "own": b"coulomb-own-keyring/v1",
-             "transfer": b"coulomb-dm-transfer/v1", "search": b"coulomb-search/v1"}
+             "transfer": b"coulomb-dm-transfer/v1", "search": b"coulomb-search/v1", "gap": b"coulomb-dm-gap/v1"}
 
 
 def seal_to_device(use: str, iid: bytes, wid: bytes, dbox: bytes, value) -> dict:

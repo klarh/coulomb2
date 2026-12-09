@@ -1813,6 +1813,22 @@ sends the named messages again (see "Nothing is dropped silently" above).
   This is Matrix's key-backup trade-off: history on any device in exchange for forward
   secrecy. The app says so when it's turned on.
 
+**Gaps between our own devices.** Every message is sealed to each device, so each holds the
+history from when it joined. Two things leave a device short: a transfer holds only the newest
+(`TRANSFER_MAX`), and a device away longer than a relay (7 days) or an inbox (30 days) keeps
+messages misses some. Our other devices fill such gaps, with no shared key:
+- The device asks in the box (`coulomb.dm-gap-ask@1`, own devices only): the range, its current
+  `dbox`, and per answering device where it goes on from. A transfer asks for everything older than
+  it; coming back after `AWAY_MS` asks from just before it went.
+- Each other device answers once per ask with its history in the range, newest first, in up to
+  `GAP_CHUNKS` records (`coulomb.dm-gap-fill@1`, each up to `TRANSFER_MAX`, one `at` never split)
+  sealed to the asking device's `dbox`. The last says there is nothing older.
+- The asking device reads them (duplicates fall away by id), deletes them, rotates its `dbox`, and
+  updates its ask. The range is done once every other device has sent its last fill.
+- An ask or fill of a device that's no longer ours is deleted by whichever device sees it.
+Only history items go (not placeholders, resets or resend requests); a third device can't open a
+fill, and the box shows only the range.
+
 ### C.B.8 What the static tier gives, and what it doesn't
 
 **Gives:**

@@ -411,6 +411,7 @@ def test_history_transfer_and_backup(world):
     old_dbox = phone.keys["dbox"]
     assert phone.dm.import_transfer() == 1 and texts(phone, b.iid) == ["before the phone"]
     assert phone.keys["dbox"] != old_dbox  # rotated: the transfer can't be opened again
+    assert phone.dm.st["gaps"][0][0] == 0  # (and what's older than the transfer: asked of our devices)
     assert phone.dm.devkeys(phone.iid)[phone.keys["wid"]]["dbox"] == hpke.xwing_public(phone.keys["dbox"])
 
     # backup in the box: any device of ours reads it
@@ -503,3 +504,72 @@ def test_microblog_messages_over_windowed_follows(world):
     carol.follow(alice.me, world.url("alice"))
     carol.sync()
     assert attach(carol).conversations() == []
+
+
+def _gap_round(world, a, phone):
+    phone.dm.fill_gaps()
+    world.build_publish(phone, "alice")
+    a.pull(world.fetcher)
+    a.dm.fill_gaps()
+    world.build_publish(a, "alice")
+    phone.pull(world.fetcher)
+
+
+def test_history_between_our_devices(world, monkeypatch):
+    """A device that lacks history (new, or away past what relays and inboxes
+    keep) asks our other devices in the box; they fill it in, sealed to that
+    device alone, a few fills at a time; it deletes them and rotates its key."""
+    import coulomb.dm as dm
+    from coulomb.dm import GAP_ASK, GAP_FILL
+
+    monkeypatch.setattr(dm, "TRANSFER_MAX", 1500)
+    monkeypatch.setattr(dm, "GAP_CHUNKS", 2)
+    r = friends(world, "alice", "bob")
+    a, b = r["alice"], r["bob"]
+    for i in range(12):
+        world.clock.t += 1000
+        b.dm.send(a.iid, note(f"zebra {i} " + "x" * 300))
+    deliver(world, b, "bob", a)
+    a.dm.receive([b.iid])
+    assert len(texts(a, b.iid)) == 12
+
+    phone = join(world, a, "phone")  # (after those were sent: none of them sealed to it)
+    phone.pull(world.fetcher)
+    phone.dm.ensure_devkeys()
+    world.build_publish(phone, "alice")
+    a.pull(world.fetcher)
+    old_dbox = phone.keys["dbox"]
+    phone.dm.want_history(0, world.clock.t + 1)
+    rounds = 0
+    while phone.dm.st.get("gaps") or phone.dm.st.get("ask"):
+        _gap_round(world, a, phone)
+        rounds += 1
+        assert b"zebra" not in published(world, "alice")  # (the asks in the box, the fills to the phone: sealed)
+        assert rounds < 10
+    assert texts(phone, b.iid) == texts(a, b.iid) and rounds > 2  # (a few fills at a time)
+    assert phone.keys["dbox"] != old_dbox  # (rotated: the fills can't be opened again)
+    world.build_publish(phone, "alice")
+    a.pull(world.fetcher)
+    assert not a.box.items(GAP_ASK)  # (its ask gone once every device sent all it had)
+    left = [k for k, _ in a.store.range("time", *dm.prefix_range(dm.time_prefix(GAP_FILL)), owner=a.iid)
+            if a.store.entity(dm.entity_of_key(k)).live]
+    assert left == []
+
+
+def test_away_asks_for_what_it_missed(world):
+    from coulomb.dm import AWAY_MS, GAP_MARGIN_MS
+
+    r = friends(world, "alice", "bob")
+    a, b = r["alice"], r["bob"]
+    phone = join(world, a, "phone")
+    phone.pull(world.fetcher)
+    phone.dm.ensure_devkeys()
+    world.build_publish(phone, "alice")
+    a.pull(world.fetcher)
+    phone.dm.st["synced_at"] = last = world.clock.t
+    world.clock.t += AWAY_MS + 1
+    phone.dm.sync([b.iid])
+    back = phone.dm.st["away"]["to"]
+    assert phone.dm.st["gaps"] == [[last - GAP_MARGIN_MS, back]] and phone.dm.st["ask"]
+    phone.dm.want_history(last - 5 * GAP_MARGIN_MS, last)  # (overlapping: one range)
+    assert phone.dm.st["gaps"] == [[last - 5 * GAP_MARGIN_MS, back]]
