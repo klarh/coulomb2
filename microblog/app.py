@@ -24,7 +24,7 @@ from __future__ import annotations
 import hashlib
 from dataclasses import dataclass
 
-from coulomb import media
+from coulomb import keep, media
 from coulomb import mentions as core_mentions
 from coulomb.app import App as Host
 from coulomb.box import BoxError
@@ -57,6 +57,7 @@ from .render import HEART, TREE_DEPTH
 from .views import ATOM_ENTRIES, make_engine, post_path
 
 DAY_MS = 86_400_000
+KEPT = keep.Kind("public_text", "Posts you follow", False, sizes=False)  # (a time window read of each follow)
 MORE_TTL_S = 300  # replies from people not followed (an aggregator's): kept this long
 NOTIFY_RELS = ("reply", "quote", "mention", "like", "repost", "react", "follow")
 
@@ -80,6 +81,10 @@ def App(repo: Repo, fetcher: Fetcher | None = None) -> Microblog:
 
 class Microblog:
     site = ""  # (the site's root: its home page, posts, tags, feeds)
+
+    @staticmethod
+    def keep_kinds() -> list:
+        return [KEPT]
 
     def __init__(self, host: Host):
         self.host = host
@@ -524,11 +529,9 @@ class Microblog:
         return [r["entity"] for _, r in reversed(self._box(BOOKMARK)) if isinstance(r.get("entity"), bytes)]
 
     def selections(self, iid: bytes) -> list[Selection]:
-        from coulomb.keep import public_days
-
         days = self.store.state("microblog.window:" + iid.hex())
         if days is None:
-            days = public_days(self.store)  # (what this device keeps of followed sites, `coulomb.keep`)
+            days = keep.limit(self.store, KEPT.name)["days"]  # (what this device keeps of followed sites)
         if days is None:
             return [ALL]
         if iid in self.labelers():

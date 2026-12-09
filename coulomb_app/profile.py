@@ -1449,8 +1449,9 @@ class Profile:
 
     @api(read_only=True)
     def storage(self) -> dict:
-        """What this device keeps (`coulomb.keep`): {"policy": {kind: {"days",
-        "mb"}}, "bytes": {kind: bytes, or None}}."""
+        """What this device keeps (`coulomb.keep`): {"kinds": [{"name",
+        "label", "private", "sizes"}] (the core's and the parts'), "policy":
+        {kind: {"days", "mb"}}, "bytes": {kind: bytes, or None}}."""
         from coulomb import keep
         from coulomb.repo import Locked
 
@@ -1458,11 +1459,14 @@ class Profile:
             items = self.repo.items
         except Locked:
             items = None
-        return {"policy": keep.policy(self.repo.store), "bytes": keep.usage(self.repo.store, items)}
+        st = self.repo.store
+        return {"kinds": [{"name": k.name, "label": k.label, "private": k.private, "sizes": k.sizes}
+                          for k in keep.kinds(st)],
+                "policy": keep.policy(st), "bytes": keep.usage(st, items)}
 
     @api
     def set_storage(self, kind: str, days: int | None, mb: int | None) -> dict:
-        """Limit what this device keeps of one kind (`coulomb.keep.KINDS`); applied at once."""
+        """Limit what this device keeps of one kind (`storage()["kinds"]`); applied at once."""
         from coulomb import keep
         from coulomb.repo import Locked
 

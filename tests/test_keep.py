@@ -137,7 +137,40 @@ def test_set_on_the_device(tmp_path):
     a = c.create("Alice", loc, [github(gh)])["id"]
     got = c.storage(a)
     assert got["policy"]["private_text"] == {"days": None, "mb": None}
-    assert set(got["bytes"]) == set(keep.KINDS) and got["bytes"]["public_text"] is None
+    names = [k["name"] for k in got["kinds"]]
+    assert set(got["bytes"]) == set(names) and got["bytes"]["public_text"] is None
+    assert {"private_text", "private_media", "public_media", "public_text"} <= set(names)  # (the core's; the microblog's)
     got = c.set_storage(a, "private_text", 90, 500)
     assert got["policy"]["private_text"] == {"days": 90, "mb": 500}
     assert c.storage(a)["policy"]["private_text"] == {"days": 90, "mb": 500}  # (kept: device state)
+
+
+def test_a_part_declares_its_own_kind(world):
+    """A part's kind of stored objects (stories' videos, say) is limited
+    like the core's: by age, then size, the oldest dropped first."""
+    import pytest
+
+    from coulomb.app import App as Host
+
+    app = Host(world.identity("alice"), world.fetcher)
+
+    class Stories:
+        @staticmethod
+        def keep_kinds():
+            return [keep.Kind("story_media", "Stories", False, objects="story")]
+
+    app.add(Stories())
+    st, t0 = app.store, 100 * DAY_MS
+    bob = world.identity("bob")
+    old, new = object_id(bob.iid, "blob", os.urandom(16)), object_id(bob.iid, "blob", os.urandom(16))
+    st.clock = lambda: t0 - 40 * DAY_MS
+    st.put_object(old, "story", b"o" * 1000)
+    st.clock = lambda: t0
+    st.put_object(new, "story", b"n" * 1000)
+    assert keep.usage(st, None)["story_media"] == 2000
+    keep.set_policy(st, story_media={"days": 30})
+    assert keep.keep_public(st, t0) == 1 and st.get_object(old) is None and st.get_object(new) is not None
+    with pytest.raises(ValueError):
+        keep.set_policy(st, nonsense={"days": 1})
+    with pytest.raises(ValueError):
+        keep.register(st, keep.Kind("private_text", "Mine now", False))  # (the core's)

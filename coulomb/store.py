@@ -133,6 +133,7 @@ class Store:
         self.remote_nodes = None  # fetch(digest) for own nodes not held (set by a shallow Repo)
         self.materializer = None  # a shallow Repo's on-demand reader (ensure_range / ensure_entity)
         self.vault = None  # (the device's everyday vault: device state sealed at rest, `state`)
+        self.keep_kinds: dict = {}  # (the app's parts' kinds of content: `coulomb.keep.register`)
         self.settings_in = None  # (() -> Items: where this device's settings are kept, when its own state isn't -- the browser device's)
         self._rejects = self.q1("SELECT 1 FROM scoped WHERE ok=0 LIMIT 1") is not None
         self._opened: dict[bytes, dict] = {}  # a few unpacked packs (history read back from them)

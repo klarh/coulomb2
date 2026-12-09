@@ -21,6 +21,8 @@ A part may be:
   its longest match, so parts can't overwrite each other's pages, and
   none writes the protocol's files (`coulomb/`);
 - told of a publish: `after_publish()`;
+- a keeper of content a device may limit: `keep_kinds()`, [`coulomb.keep.Kind`]
+  (what a device keeps, by age and size: the core's kinds and these);
 - what people are called: `name(iid)` (`app.name`: the first part that
   says, else the identity's text).
 
@@ -33,7 +35,7 @@ from __future__ import annotations
 
 from typing import TypeVar
 
-from . import layout, reading
+from . import keep, layout, reading
 from .box import BoxError
 from .follows import Follows
 from .ids import identity_text
@@ -62,12 +64,13 @@ class App:
         """Attach a part (see the module's doc for what it may be)."""
         site = getattr(part, "site", None)
         if site is not None:
-            if not isinstance(site, str) or (site and not site.endswith("/")) or site.startswith("/") \
-                    or site.startswith(layout.ROOT) or layout.ROOT.startswith(site or "\0"):
+            if not isinstance(site, str) or (site and not site.endswith("/")) or site.startswith(("/", layout.ROOT)) or layout.ROOT.startswith(site or "\0"):
                 raise ValueError(f"a part's site is \"\" or a folder (\"name/\"), not the protocol's: {site!r}")
             taken = next((p for p in self.parts if getattr(p, "site", None) == site), None)
             if taken is not None:
                 raise ValueError(f"{type(taken).__name__} already renders the site at {site or '/'}")
+        for kind in part.keep_kinds() if hasattr(part, "keep_kinds") else ():
+            keep.register(self.store, kind)
         self.parts.append(part)
         return part
 

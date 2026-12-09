@@ -301,14 +301,15 @@ class Chat(Part):
             return f"<option value='{'' if v is None else v}'{' selected' if v == cur else ''}>{label}</option>"
 
         rows = ""
-        for kind, label in choices.KEEP_KINDS:
-            if not kind.startswith("private_"):
+        for k in got["kinds"]:
+            if not k["private"]:
                 continue  # (followed sites are the server's to read)
-            lim = got["policy"][kind]
+            kind, lim = k["name"], got["policy"][k["name"]]
             days = "".join(opt(d, lab, lim["days"]) for d, lab in choices.KEEP_DAYS)
-            mb = "".join(opt(m, lab, lim["mb"]) for m, lab in choices.KEEP_SPACE)
-            rows += (f"<fieldset><legend>{label} ({choices.size(got['bytes'][kind] or 0)})</legend>"
-                     f"<select name={kind}.days>{days}</select><select name={kind}.mb>{mb}</select></fieldset>")
+            mb = "".join(opt(m, lab, lim["mb"]) for m, lab in choices.KEEP_SPACE) if k["sizes"] else ""
+            rows += (f"<fieldset><legend>{_e(k['label'])} ({choices.size(got['bytes'][kind] or 0)})</legend>"
+                     f"<select name={kind}.days>{days}</select>"
+                     + (f"<select name={kind}.mb>{mb}</select>" if mb else "") + "</fieldset>")
         return (f"<details class=search-index><summary>Kept on this device</summary>"
                 f"<form method=post action=/app/chat/storage>{csrf(sess)}"
                 f"<input type=hidden name=back value=/app/messages>{rows}<button class=quiet>Save</button>"
@@ -319,7 +320,8 @@ class Chat(Part):
         def num(v):
             return int(v) if str(v or "").strip() else None
 
-        for kind, _ in choices.KEEP_KINDS:
+        for k in p.storage()["kinds"]:
+            kind = k["name"]
             if f"{kind}.days" in form:
                 p.set_storage(kind, num(form[f"{kind}.days"]), num(form.get(f"{kind}.mb")))
 

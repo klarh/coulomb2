@@ -2645,7 +2645,8 @@ class CoulombApp(toga.App):
         if got is FAILED:
             return
         self.storage_box.clear()
-        for kind, label in choices.KEEP_KINDS:
+        for k in got["kinds"]:
+            kind, label = k["name"], k["label"]
             lim, used = got["policy"][kind], got["bytes"][kind]
             days = {lab: v for v, lab in choices.KEEP_DAYS}
             pick_days = theme.selection(list(days))
@@ -2653,7 +2654,7 @@ class CoulombApp(toga.App):
             line = row(muted(label + (f" · {choices.size(used)}" if used is not None else ""), flex=1),
                        pick_days, align_items="center", margin_bottom=M)
             space = None
-            if kind != "public_text":  # (read as a window of days)
+            if k["sizes"]:
                 space = {lab: v for v, lab in choices.KEEP_SPACE}
                 pick_space = theme.selection(list(space))
                 pick_space.value = next((lab for v, lab in choices.KEEP_SPACE if v == lim["mb"]),

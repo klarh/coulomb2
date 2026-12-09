@@ -1,16 +1,19 @@
 """What a device keeps: one policy per device, chosen on it (design C.X.8).
 
-Four kinds of content, each limited by age (`days`), size (`mb`), both, or
-neither (None: everything):
+Kinds of content, each limited by age (`days`), size (`mb`), both, or
+neither (None: everything). The core's:
 
-  private text    the private tier's items: messages, circle and room
+  private_text    the private tier's items: messages, circle and room
                   history (`coulomb.items`)
-  private media   messages' and circles' images, kept here still sealed
+  private_media   messages' and circles' images, kept here still sealed
                   (objects of kind "sealed")
-  public text     what's read of followed sites: the time window a follow
-                  without one of its own reads (a selection, so the read
-                  itself is limited; not by size: posts are small)
-  public media    followed sites' images (objects of kind "blob")
+  public_media    followed sites' images (objects of kind "blob")
+
+and those the app's parts declare (`App.add`: a part's `keep_kinds()`,
+registered with the store), e.g. the microblog's "public_text" (the posts
+of followed sites: a time window it reads, not a size). A kind of stored
+objects (`Kind.objects`) is applied here, the oldest dropped first; any
+other is the part's to apply as it reads.
 
 Images are fetched when shown and then kept; past the policy the oldest
 kept are dropped from this device (not from any site), and fetched again
@@ -26,15 +29,46 @@ private tier is), the private tier's config (`Store.settings_in`).
 
 from __future__ import annotations
 
-KINDS = ("private_text", "private_media", "public_text", "public_media")
+from dataclasses import dataclass
+
 POLICY = "coulomb.keep"  # (Store.state)
 DAY_MS = 86_400_000
 MB = 1_000_000
-_OBJECTS = {"private_media": "sealed", "public_media": "blob"}
 
 
-def default() -> dict:
-    return {k: {"days": None, "mb": None} for k in KINDS}
+@dataclass(frozen=True)
+class Kind:
+    name: str
+    label: str
+    private: bool  # (its content is the private tier's: applied with it unlocked)
+    sizes: bool = True  # (limited by size too, not only by age)
+    objects: str | None = None  # (stored objects of this kind: dropped here by age, then size)
+
+
+CORE = (Kind("private_text", "Messages", True),
+        Kind("private_media", "Images in messages and circles", True, objects="sealed"),
+        Kind("public_media", "Images in posts you follow", False, objects="blob"))
+
+
+def kinds(store) -> list[Kind]:
+    """The core's kinds and the parts' (`Store.keep_kinds`)."""
+    return [*CORE, *store.keep_kinds.values()]
+
+
+def register(store, kind: Kind):
+    """A part's kind (`App.add`)."""
+    if any(k.name == kind.name for k in CORE) or store.keep_kinds.get(kind.name, kind) != kind:
+        raise ValueError(f"another kind is called {kind.name}")
+    store.keep_kinds[kind.name] = kind
+
+
+def default(store) -> dict:
+    return {k.name: {"days": None, "mb": None} for k in kinds(store)}
+
+
+def limit(store, name: str) -> dict:
+    """{"days", "mb"} of one kind (None each: no limit)."""
+    return policy(store).get(name) or {"days": None, "mb": None}
 
 
 def _home(store):
@@ -52,22 +86,22 @@ def _home(store):
 def policy(store) -> dict:
     home = _home(store)
     got = (home.config(POLICY) if home is not None else store.state(POLICY)) or {}
-    out = default()
-    for k in KINDS:
+    out = default(store)
+    for k in out:
         if isinstance(got.get(k), dict):
             out[k].update({f: v for f, v in got[k].items() if f in ("days", "mb")})
     return out
 
 
-def set_policy(store, **kinds) -> dict:
+def set_policy(store, **limits) -> dict:
     """Change some kinds' limits ({"days": int or None, "mb": int or None};
     a field left out stays as it is). Returns the policy."""
-    cur = policy(store)
-    for k, lim in kinds.items():
-        if k not in KINDS or not isinstance(lim, dict):
+    cur, known = policy(store), {k.name: k for k in kinds(store)}
+    for k, lim in limits.items():
+        if k not in known or not isinstance(lim, dict):
             raise ValueError(f"not a kind of content: {k}")
-        if k == "public_text" and lim.get("mb") is not None:
-            raise ValueError("public text is limited by days only")
+        if not known[k].sizes and lim.get("mb") is not None:
+            raise ValueError(f"{known[k].label} is limited by days only")
         for f in ("days", "mb"):
             v = lim.get(f, cur[k][f])
             if v is not None and (not isinstance(v, int) or isinstance(v, bool) or v <= 0):
@@ -94,33 +128,34 @@ def floor(pol: dict, items, now: int) -> int:
 
 
 def keep_private(store, items, now: int) -> tuple[int, int]:
-    """The private tier's items and images as the policy says. Returns (items, images) dropped."""
+    """The private tier's items and its kinds of objects as the policy says.
+    Returns (items, objects) dropped."""
     pol = policy(store)
     at = floor(pol, items, now)
     dropped = items.keep_from(at) if at or items.floor() else 0
-    return dropped, _media(store, pol, "private_media", now)
-
-
-def usage(store, items) -> dict:
-    """{kind: bytes kept here} (None: not counted -- public text, read as a window)."""
-    return {"private_text": items.bytes() if items is not None else 0,
-            "private_media": store.media_bytes("sealed"), "public_text": None,
-            "public_media": store.media_bytes("blob")}
-
-
-def public_days(store) -> int | None:
-    """The window a follow without one of its own reads (None: everything)."""
-    return policy(store)["public_text"]["days"]
+    return dropped, sum(_objects(store, pol, k, now) for k in kinds(store) if k.private and k.objects)
 
 
 def keep_public(store, now: int) -> int:
-    """Followed sites' images as the policy says. Returns how many were dropped."""
-    return _media(store, policy(store), "public_media", now)
+    """The public kinds of objects (followed sites' images, ...) as the policy says. Returns how many were dropped."""
+    pol = policy(store)
+    return sum(_objects(store, pol, k, now) for k in kinds(store) if not k.private and k.objects)
 
 
-def _media(store, pol: dict, kind: str, now: int) -> int:
-    lim = pol[kind]
+def usage(store, items) -> dict:
+    """{kind: bytes kept here} (None: not counted here -- a part's window)."""
+    out = {}
+    for k in kinds(store):
+        if k.name == "private_text":
+            out[k.name] = items.bytes() if items is not None else 0
+        else:
+            out[k.name] = store.media_bytes(k.objects) if k.objects else None
+    return out
+
+
+def _objects(store, pol: dict, kind: Kind, now: int) -> int:
+    lim = pol[kind.name]
     if not (lim["days"] or lim["mb"]):
         return 0
-    return store.forget_media(_OBJECTS[kind], now - lim["days"] * DAY_MS if lim["days"] else None,
+    return store.forget_media(kind.objects, now - lim["days"] * DAY_MS if lim["days"] else None,
                               lim["mb"] * MB if lim["mb"] else None)
