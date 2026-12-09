@@ -224,11 +224,17 @@ def test_a_message_reaches_the_browser_device(web, tmp_path):
     dev.sync()
     assert "from bob, in the circle" in shell.render(went["go"])["main"]
     assert shell.act("chat/rooms-in-list", {"mode": "to_me", "back": "/app/messages"}) == {"go": "/app/messages"}
+    assert "Kept on this device" in shell.render("/app/messages")["main"]
+    assert shell.act("chat/storage", {"private_text.days": "90", "private_text.mb": "",
+                                      "private_media.days": "", "private_media.mb": "500",
+                                      "back": "/app/messages"}) == {"go": "/app/messages"}
     again = page_device(web, alice, tmp_path / "page2")
     again.start()  # (restored from the sealed blocks; the first page's lease is over)
     assert "hello, page" in [x["inner"].get("text") for x in again.repo.items.newest(20)]
     assert again.repo.keys["wid"] == dev.repo.keys["wid"]
     assert Shell(again, again.web, alice.csrf).p.preferences()["rooms_in_list"] == "to_me"  # (kept: the own box)
+    kept = Shell(again, again.web, alice.csrf).p.storage()["policy"]  # (kept: the private tier)
+    assert kept["private_text"] == {"days": 90, "mb": None} and kept["private_media"] == {"days": None, "mb": 500}
     with pytest.raises(Stale):
         dev.commit()
 

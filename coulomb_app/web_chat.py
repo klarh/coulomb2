@@ -117,6 +117,7 @@ class Chat(Part):
             "chat/away-seen": (lambda: p.dismiss_away(), None),
             "chat/rooms-in-list": (lambda: p.set_rooms_in_list(form.get("mode", "all")) and None, "Saved."),
             "chat/search-index": (lambda: p.set_search_policy(**_policy_form(form)) and None, "Saved."),
+            "chat/storage": (lambda: self._set_storage(p, form), "Saved."),
             "groups/new": (lambda: self._create(acct, form), None),
             "groups/send": (lambda: _quietly(p.send_group(gid, _text(form, "text"), reply, imgs)), None),
             "groups/add": (lambda: p.group_add(gid, form["identity"]), "Added."),
@@ -226,7 +227,9 @@ class Chat(Part):
                    f"<option value=all{' selected' if mode == 'all' else ''}>All of them</option>"
                    f"<option value=to_me{' selected' if mode == 'to_me' else ''}>Only with replies to me</option>"
                    "</select><button class=quiet>Save</button></form>"
-                   + self._index_form(sess, p.search_policy(), p.search_hosts())) if not kind else ""
+                   + self._index_form(sess, p.search_policy(), p.search_hosts())
+                   + (self._storage_form(sess, p.storage()) if getattr(acct, "device", False) else "")) \
+            if not kind else ""
         away = p.chat_away()
         if away:
             away = (f"<div class=chat-health>This device was away from {stamp(away['from'], 'date')} to "
@@ -290,6 +293,35 @@ class Chat(Part):
                 f"<label>Space <select name=max_mb>{mb}</select></label>{remote}{answer}"
                 "<button class=quiet>Save</button>"
                 "</form></details>")
+
+    @staticmethod
+    def _storage_form(sess: Session, got: dict) -> str:
+        """What the browser device keeps of messages and circles (`coulomb.keep`: its own choice)."""
+        def opt(v, label, cur):
+            return f"<option value='{'' if v is None else v}'{' selected' if v == cur else ''}>{label}</option>"
+
+        rows = ""
+        for kind, label in choices.KEEP_KINDS:
+            if not kind.startswith("private_"):
+                continue  # (followed sites are the server's to read)
+            lim = got["policy"][kind]
+            days = "".join(opt(d, lab, lim["days"]) for d, lab in choices.KEEP_DAYS)
+            mb = "".join(opt(m, lab, lim["mb"]) for m, lab in choices.KEEP_SPACE)
+            rows += (f"<fieldset><legend>{label} ({choices.size(got['bytes'][kind] or 0)})</legend>"
+                     f"<select name={kind}.days>{days}</select><select name={kind}.mb>{mb}</select></fieldset>")
+        return (f"<details class=search-index><summary>Kept on this device</summary>"
+                f"<form method=post action=/app/chat/storage>{csrf(sess)}"
+                f"<input type=hidden name=back value=/app/messages>{rows}<button class=quiet>Save</button>"
+                "</form></details>")
+
+    @staticmethod
+    def _set_storage(p, form: dict):
+        def num(v):
+            return int(v) if str(v or "").strip() else None
+
+        for kind, _ in choices.KEEP_KINDS:
+            if f"{kind}.days" in form:
+                p.set_storage(kind, num(form[f"{kind}.days"]), num(form.get(f"{kind}.mb")))
 
     def _new_chat(self, acct: Account, sess: Session) -> str:
         p = acct.p

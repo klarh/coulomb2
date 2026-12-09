@@ -72,6 +72,7 @@ class _Account:
         self.last_group = None
         self.chat_mark = None
         self.client, self.pool = p.client, None
+        self.device = True  # (the browser device's: its own settings shown, as what it keeps)
 
     def changed(self, what: str):
         self.versions[what] = self.versions.get(what, 0) + 1

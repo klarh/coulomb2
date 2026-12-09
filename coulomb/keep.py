@@ -19,7 +19,9 @@ text is a time from which the items start (`Items.floor`): older ones are
 dropped, and nothing older is taken in again -- not a backup, a transfer,
 or what our other devices fill in (they're asked only for what's within
 it). Our own site isn't limited here: a shallow device (C.D) holds only
-what it reads of it. The policy is device state (`Store.state`, sealed).
+what it reads of it. The policy is device state (`Store.state`, sealed),
+or, on a device whose state isn't kept (the browser device's: only its
+private tier is), the private tier's config (`Store.settings_in`).
 """
 
 from __future__ import annotations
@@ -35,8 +37,21 @@ def default() -> dict:
     return {k: {"days": None, "mb": None} for k in KINDS}
 
 
+def _home(store):
+    """The private tier, if the device keeps its settings there (else None: `Store.state`)."""
+    from .repo import Locked
+
+    if store.settings_in is None:
+        return None
+    try:
+        return store.settings_in()
+    except Locked:
+        return None
+
+
 def policy(store) -> dict:
-    got = store.state(POLICY) or {}
+    home = _home(store)
+    got = (home.config(POLICY) if home is not None else store.state(POLICY)) or {}
     out = default()
     for k in KINDS:
         if isinstance(got.get(k), dict):
@@ -58,7 +73,13 @@ def set_policy(store, **kinds) -> dict:
             if v is not None and (not isinstance(v, int) or isinstance(v, bool) or v <= 0):
                 raise ValueError(f"{k} {f}: a whole number above 0, or none")
             cur[k][f] = v
-    store.set_state(POLICY, cur)
+    home = _home(store)
+    if home is not None:
+        home.set_config(POLICY, cur)
+    elif store.settings_in is not None:
+        raise ValueError("unlock this device first")
+    else:
+        store.set_state(POLICY, cur)
     return cur
 
 

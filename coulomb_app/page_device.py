@@ -118,6 +118,7 @@ class PageDevice:
             self._restore(sorted(n for n in got["chunks"] if not n.startswith("wrap")))
             repo = Repo.open(self.path, vault=self.vault)
         self.repo = repo
+        repo.store.settings_in = lambda: repo.items  # (its own state isn't kept: settings go with its private tier)
         if self.net is not None:
             repo.dm.net = self.net
         self._apply(feed)

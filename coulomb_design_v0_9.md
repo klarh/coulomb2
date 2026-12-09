@@ -3563,7 +3563,9 @@ each candidate against the message as it reads now.
 ### C.X.8 What a device keeps
 
 Each device chooses how much it keeps (`coulomb.keep`, a sealed `Store.state`; set in the app under
-Devices). Four kinds, each limited by days, size, both or neither:
+Devices). New devices keep everything. A web account's browser device (C.L.7) keeps only its private
+tier on the server, so its policy is the private tier's config (`Store.settings_in`), set on its
+Chat page for its two private kinds; the server's own device keeps what its operator chooses. Four kinds, each limited by days, size, both or neither:
 
 | Kind | What | Limited by |
 |---|---|---|
