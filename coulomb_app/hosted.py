@@ -68,7 +68,7 @@ from coulomb.transport import MirrorFetcher
 from coulomb.vault import Vault, VaultError, write_atomic
 from microblog import render
 
-from . import choices
+from . import choices, pwa
 from .browser_device import BrowserDevice, LeaseError, Reads
 from .controller import Client
 from .secrets import (
@@ -472,8 +472,8 @@ class Web:
             return self._join(path[len("/app/join/"):].strip("/"))
         if path.startswith("/app/inbox/") and method in ("GET", "HEAD"):
             return self._inbox_file(path[len("/app/inbox/"):])
-        if self.browser_device and path in ("/app/page.js", "/app/page-worker.js", "/app/page-py.zip", "/app/sw.js") \
-                and method in ("GET", "HEAD"):
+        if (path == "/app/sw.js" or self.browser_device and path in ("/app/page.js", "/app/page-worker.js",
+                                                                      "/app/page-py.zip")) and method in ("GET", "HEAD"):
             return self._page_asset(path)
         sess = self._session(headers)
         if path.startswith("/app/private/") and method == "POST":
@@ -834,10 +834,14 @@ class Web:
         return 200, {"Content-Type": "application/octet-stream", "Cache-Control": "no-cache"}, data
 
     def _page_asset(self, path: str):
-        """The browser device's code: the page's script, the SharedWorker
+        """The service worker; the browser device's code: the page's script, the SharedWorker
         (CONFIG first: where Pyodide and our Python are), and our Python."""
         cache = {"Cache-Control": "no-cache", "X-Content-Type-Options": "nosniff"}
-        if path in ("/app/page.js", "/app/sw.js"):
+        if path == "/app/sw.js":  # (and what it keeps for when there's no network: pwa)
+            first = json.dumps(["/app/offline", _v("/app/style.css")]).encode()
+            return 200, {"Content-Type": "text/javascript; charset=utf-8", **cache}, \
+                b"const PRECACHE = " + first + b";\n" + _asset("sw.js")
+        if path == "/app/page.js":
             return 200, {"Content-Type": "text/javascript; charset=utf-8", **cache}, _asset(path[len("/app/"):])
         if path == "/app/page-worker.js":
             config = {"pyodide": self.pyodide, "bundle": self._bundle_url(),
@@ -1523,24 +1527,29 @@ class Web:
         from . import archive
 
         waiting = sum(len(r.get("pending") or []) for _, r in acct.p.repo.box.items(archive.MOVED))
-        rename = ("<h2>Name</h2>"
+        rename = ("<h2>Rename <small class=muted>on this server</small></h2>"
+                  "<p class=muted>Same account at a new address. The old name keeps working.</p>"
                   f"<form method=post action=/app/move/rename>{csrf(sess)}"
                   "<input type=hidden name=back value=/app/settings/archive>"
                   f"<label>New name <input name=name value='{_e(sess.name)}' pattern='[a-z0-9\\-]{{1,32}}' "
                   "autocapitalize=none required></label><button>Rename</button></form>") \
             if not self.host.separate else ""
-        away = ("<h2>Another server</h2>"
+        away = ("<h2>Move <small class=muted>to another server</small></h2>"
+                "<p class=muted>Downloads the whole account and stops it here. On the new server, choose "
+                "Moving here? and give it the file.</p>"
                 f"<form method=post action=/app/move/away>{csrf(sess)}"
                 "<input type=hidden name=back value=/app/settings/archive>"
-                "<label><input type=checkbox required> Stop using it here</label>"
+                "<label class=check><input type=checkbox required> Stop using it here</label>"
                 "<button>Download and move</button></form>") if acct.trust == "full" and not acct.page_device else ""
         return (rename + away
-                + "<h2>Export</h2>"
+                + "<h2>Export <small class=muted>a copy</small></h2>"
+                "<p class=muted>Posts, follows, circles and messages, for another account to import. "
+                "This one stays as it is.</p>"
                 f"<form method=post action=/app/archive/export>{csrf(sess)}"
                 "<input type=hidden name=back value=/app/settings/archive>"
                 "<label>Passphrase for the file <input name=passphrase type=password minlength=8 "
                 "autocomplete=new-password required></label><button>Download archive</button></form>"
-                "<h2>Import</h2>"
+                "<h2>Import <small class=muted>an export</small></h2>"
                 f"<form method=post action=/app/archive/import enctype=multipart/form-data>{csrf(sess)}"
                 "<input type=hidden name=back value=/app/settings/archive>"
                 "<input type=file name=archive required>"
@@ -1647,8 +1656,9 @@ class Web:
                if self.browser_device else "")
             + "<button>Sign up</button></form>"
             "<form method=post action=/app/move-in enctype=multipart/form-data><h2>Moving here?</h2>"
+            "<p class=muted>From another server: the file its Move gave you.</p>"
             + (f"<input type=hidden name=code value='{_e(code)}'>" if code else "") + name_in
-            + "<label>Its file <input type=file name=account required></label><button>Continue</button></form>"
+            + "<label>Account file <input type=file name=account required></label><button>Continue</button></form>"
         ) if signup_form else ""
         return ((f"<p class=err>{_e(error)}</p>" if error else "")
                 + "<p>A Coulomb server for trying things out: your own site, posts and messages, from the "
@@ -1726,7 +1736,7 @@ class Web:
                 meta += f"<meta name=csrf content='{_e(sess.csrf)}'>"
         page = (f"<!doctype html><html lang=en><head><meta charset=utf-8>{meta}"
                 f"<meta name=viewport content='width=device-width,initial-scale=1,interactive-widget=resizes-content'><title>{_e(title)} · Coulomb"
-                f"</title><link rel=stylesheet href={_v('/app/style.css')}><script src={_v('/app/emoji.js')} defer></script><script src={_v('/app/kdf.js')} defer></script><script src={_v('/app/app.js')} defer></script></head><body{f" class='app{body_class}'" if acct is not None else ''}>{header}<main{' class=wide' if wide else ''}>{flash}{body}</main>"
+                f"</title>{pwa.head()}<link rel=stylesheet href={_v('/app/style.css')}><script src={_v('/app/emoji.js')} defer></script><script src={_v('/app/kdf.js')} defer></script><script src={_v('/app/app.js')} defer></script></head><body{f" class='app{body_class}'" if acct is not None else ''}>{header}<main{' class=wide' if wide else ''}>{flash}{body}</main>"
                 f"</body></html>")
         return 200, dict(HTML_HEADERS), page.encode()
 
@@ -1793,7 +1803,8 @@ def _emoji_json() -> bytes:
 HTML_HEADERS = {"Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store",
                 "X-Frame-Options": "DENY", "X-Content-Type-Options": "nosniff", "Referrer-Policy": "same-origin",
                 "Content-Security-Policy": "default-src 'none'; style-src 'self'; script-src 'self'; "
-                "connect-src 'self'; img-src 'self' data:; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"}
+                "connect-src 'self'; img-src 'self' data:; form-action 'self'; frame-ancestors 'none'; base-uri 'none'; "
+                "manifest-src 'self'; worker-src 'self'"}
 
 NAV_CSS = (  # (the account and where to go: a bar on top; on a wide screen, a sidebar)
     "header.app{max-width:none;margin:0;padding:.45rem .75rem;display:flex;align-items:center;gap:.9rem}"
@@ -1885,6 +1896,9 @@ STATIC = {  # (public: needs no session)
     "/app/emoji.json": lambda: ("application/json", _emoji_json()),
     "/app/app.js": lambda: ("text/javascript; charset=utf-8", _asset("app.js")),
     "/app/kdf.js": lambda: ("text/javascript; charset=utf-8", _asset("kdf.js")),
+    "/app/manifest.webmanifest": lambda: ("application/manifest+json", pwa.manifest()),
+    "/app/offline": lambda: ("text/html; charset=utf-8", pwa.offline(_v("/app/style.css"))),
+    **{p: (lambda n=n: ("image/png", pwa.icon(n))) for p, n in pwa.ICONS.items()},
 }
 SCRIPT = _asset("emoji.js")
 

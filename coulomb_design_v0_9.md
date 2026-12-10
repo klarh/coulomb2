@@ -2792,7 +2792,10 @@ open pages to look (their device syncs first: DMs come from its inbox, which it 
 Chat badge counts from the device. With notifications turned on (a button on the chat list, where
 the browser can), the device's wake channel is this browser's Web Push subscription: the service
 worker (`/app/sw.js`) has open pages sync, or with none in view shows "New message" and nothing
-more. Later: previews, by a service worker that takes the lease.
+more. Later: previews, by a service worker that takes the lease. The same worker is registered on every server, with or without
+browser devices: it makes the front end installable (manifest, icons: `coulomb_app/pwa.py`), and
+it caches only hashed files (`?v=`) and an offline page, never a page. Offline reading would need
+the browser device's state, which is leased from the server, so it isn't offered.
 
 The feed is a consumer of the store's change log, with a cursor that never goes back (it had used
 the log's newest entry, which pruning resets, and resent everything each time).

@@ -219,6 +219,12 @@ with a small script (`app.js`) that makes them feel like an app. They run two wa
   a Coulomb host from an invite. `static.js` answers the page's requests through the worker
   as a server would, so the pages are the same in both.
 
+**Installing it.** On a server the front end is an installable app (`pwa.py`): a manifest,
+icons drawn in code, and a service worker (`sw.js`) on every server. The worker keeps only
+files whose URL carries their content's hash, plus an offline page. Pages are never cached,
+because they hold an account's posts and messages. On iOS, installing it to the Home Screen
+is what lets Web Push work.
+
 Each device is a writer and a publisher. Nothing native is required: without PyNaCl,
 signing uses `cryptography` or pure Python.
 

@@ -920,6 +920,8 @@
   }).observe(document.body, {childList: true, subtree: true});
   restore(document);
   settle(location.hash);
+  // (installable, and the offline page: sw.js; the static app has its own worker)
+  if (!window.coulombBase && "serviceWorker" in navigator) navigator.serviceWorker.register("/app/sw.js", {scope: "/app/"});
   if ($("header.site nav")) listen.start();  // (signed in)
   new MutationObserver(() => listen.check()).observe(document.body, {childList: true, subtree: true});
   if (!hadTz && $("main .day, main time") && ours(new URL(location.href))) go(new URL(location.href), false);

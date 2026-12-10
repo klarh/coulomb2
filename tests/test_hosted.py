@@ -1655,3 +1655,30 @@ def test_a_renamed_site_answers_to_every_name_it_had(server):
     host.rename("ali", "alice")  # (back to the first)
     assert {s["name"] for s in host.sites()} == {"alice"} and host.resolve("ali") == "alice"
     assert host.drop("ali") and not host.taken("alicia") and not host.taken("alice")
+
+
+def test_the_front_end_installs_as_an_app(server):
+    """A manifest, icons, a service worker on every server, and an offline
+    page: what it keeps is hashed files and that page, never a page itself."""
+    import json as _json
+    import struct
+
+    a = Browser(server)
+    _, page = a.get("/app/")
+    assert "<link rel=manifest href=/app/manifest.webmanifest>" in page and "apple-touch-icon" in page
+    _, headers, _ = respond(server.roles, "GET", "/app/", b"", {}, server.web)
+    assert "manifest-src 'self'" in headers.get("Content-Security-Policy", "")
+    status, data = a.get("/app/manifest.webmanifest")
+    m = _json.loads(data)
+    assert status == 200 and m["start_url"] == "/app/" and m["display"] == "standalone"
+    assert {"maskable", "any"} <= {i["purpose"] for i in m["icons"]}
+    for i in m["icons"] + [{"src": "/app/icon-180.png", "sizes": "180x180"}]:
+        status, png = a.get(i["src"])
+        side = int(i["sizes"].split("x")[0])
+        assert status == 200 and png[:8] == b"\x89PNG\r\n\x1a\n" and struct.unpack(">II", png[16:24]) == (side, side)
+    status, sw = a.get("/app/sw.js")  # (without browser devices too)
+    sw = sw.decode() if isinstance(sw, bytes) else sw
+    style = re.search(r"/app/style\.css\?v=\w+", page).group(0)
+    assert status == 200 and sw.startswith(f'const PRECACHE = ["/app/offline", "{style}"];')
+    status, off = a.get("/app/offline")
+    assert status == 200 and "You're offline" in (off.decode() if isinstance(off, bytes) else off) and style in str(off)
