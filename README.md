@@ -237,6 +237,9 @@ SVG, which can carry script) and strips metadata. Phone photos carry EXIF with t
 position and the camera's serial number. JPEGs keep only the orientation, PNGs lose text and
 time chunks, and WebP and GIF lose EXIF, XMP and comments. Pixels are never re-encoded, so
 it runs everywhere, Pyodide included.
+In the compose forms (posts and messages), chosen images show as thumbnails, each with its
+own alt text and a button to take it out. Images can also be pasted or dropped. One over
+8 MB is drawn smaller in the browser before it's sent, as a JPEG at most 2560 pixels across.
 
 **Devices and recovery.** Devices lists the identity's devices from its authority. Each
 writer grant now records its device key (`device`), so **Revoke** ends a lost device's

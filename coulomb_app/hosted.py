@@ -1803,7 +1803,7 @@ def _emoji_json() -> bytes:
 HTML_HEADERS = {"Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store",
                 "X-Frame-Options": "DENY", "X-Content-Type-Options": "nosniff", "Referrer-Policy": "same-origin",
                 "Content-Security-Policy": "default-src 'none'; style-src 'self'; script-src 'self'; "
-                "connect-src 'self'; img-src 'self' data:; form-action 'self'; frame-ancestors 'none'; base-uri 'none'; "
+                "connect-src 'self'; img-src 'self' data: blob:; form-action 'self'; frame-ancestors 'none'; base-uri 'none'; "
                 "manifest-src 'self'; worker-src 'self'"}
 
 NAV_CSS = (  # (the account and where to go: a bar on top; on a wide screen, a sidebar)

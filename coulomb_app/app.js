@@ -351,10 +351,15 @@
       }
       if (!$(".chat-main")) return mergeIn(".chat-rows", oldMain, newMain);
       const composer = how === "compose" || !!opts.composer;
+      const pics = picked.get($("form.chat-compose"));
       swapChat(oldMain, newMain, composer, how === "compose" ? !opts.edit : false);
       const ta = $(".chat-compose textarea");
       if (ta && composer) {
         if (flash && flash.err && opts.sent) ta.value = opts.sent;
+        if (flash && flash.err && pics && pics.length && !picked.get(ta.form)) {  // (not sent: still chosen)
+          picked.set(ta.form, pics);
+          drawPics(ta.form);
+        }
         ta.focus();
         ta.setSelectionRange(ta.value.length, ta.value.length);
       }
@@ -656,13 +661,122 @@
     if (ta.value.trim() || (pics && pics.files.length)) ta.form.requestSubmit();
   });
 
-  // Images chosen for a message: say how many, and ask what they show.
+  // --- images for a post or a message ---------------------------------------------------------
+  // Each chosen one shows as a thumbnail with its alt text and a button that takes it out; more
+  // can be added (chosen again, pasted, dropped on the form) up to the limit. The form's file
+  // field holds them all, so the form sends as it would without this. One too big to send is
+  // drawn smaller here (not a GIF: it may move).
+  const PICS = 4, PIC_BYTES = 8 * 1024 * 1024, PIC_SIDE = 2560;
+  const PIC_TYPES = ["image/png", "image/jpeg", "image/gif", "image/webp"];
+  const picked = new WeakMap();  // (form: [{file, url, alt}])
+  const picsOf = form => form && form.querySelector && form.querySelector("label.add-pics input[type=file]");
+
+  async function fitted(file) {
+    if (file.size <= PIC_BYTES || file.type === "image/gif") return file;
+    try {
+      const img = await createImageBitmap(file);
+      let k = Math.min(1, PIC_SIDE / Math.max(img.width, img.height));
+      while (k > 0.05) {
+        const c = document.createElement("canvas");
+        c.width = Math.round(img.width * k);
+        c.height = Math.round(img.height * k);
+        c.getContext("2d").drawImage(img, 0, 0, c.width, c.height);
+        const blob = await new Promise(r => c.toBlob(r, "image/jpeg", 0.85));
+        if (blob && blob.size <= PIC_BYTES) return new File([blob], file.name.replace(/\.\w+$/, "") + ".jpg", {type: "image/jpeg"});
+        k *= 0.75;
+      }
+    } catch { /* (one the browser can't read: sent as it is, and the server says) */ }
+    return file;
+  }
+
+  function drawPics(form) {
+    const list = picked.get(form) || [], input = picsOf(form), box = $(".pic-list", form);
+    if (!input || !box) return;
+    const dt = new DataTransfer();
+    for (const p of list) dt.items.add(p.file);
+    input.files = dt.files;
+    box.replaceChildren(...list.map((p, i) => {
+      const row = document.createElement("figure"), img = document.createElement("img");
+      const alt = document.createElement("input"), x = document.createElement("button");
+      row.className = "pic";
+      img.src = p.url;
+      img.alt = "";
+      alt.name = "alt" + i;
+      alt.maxLength = 1000;
+      alt.placeholder = "Alt text";
+      alt.setAttribute("aria-label", "Describe image " + (i + 1));
+      alt.value = p.alt;
+      alt.addEventListener("input", () => { p.alt = alt.value; });
+      x.type = "button";
+      x.className = "pic-x";
+      x.textContent = "×";
+      x.title = "Remove";
+      x.setAttribute("aria-label", "Remove image " + (i + 1));
+      x.addEventListener("click", () => {
+        URL.revokeObjectURL(p.url);
+        list.splice(list.indexOf(p), 1);
+        drawPics(form);
+        input.focus();
+      });
+      row.append(img, alt, x);
+      return row;
+    }));
+    input.closest("label").classList.toggle("full", list.length >= PICS);
+  }
+
+  async function addPics(form, files) {
+    const list = picked.get(form) || [];
+    picked.set(form, list);
+    for (const f of files) {
+      if (list.length >= PICS) break;
+      if (!PIC_TYPES.includes(f.type)) continue;
+      const file = await fitted(f);
+      list.push({file, url: URL.createObjectURL(file), alt: ""});
+    }
+    drawPics(form);
+  }
+
   document.addEventListener("change", ev => {
     const f = ev.target;
-    if (!f.matches || !f.matches(".chat-compose input[type=file]")) return;
-    const alt = f.form.querySelector("input.alt"), label = f.closest(".attach");
-    if (alt) alt.hidden = !f.files.length;
-    if (label) label.dataset.n = f.files.length || "";
+    if (f !== picsOf(f.form)) return;
+    addPics(f.form, [...f.files]);  // (the field holds only what was just chosen: drawPics puts back the rest)
+  });
+  document.addEventListener("reset", ev => {
+    const list = picked.get(ev.target);
+    if (!list) return;
+    for (const p of list) URL.revokeObjectURL(p.url);
+    picked.delete(ev.target);
+    const box = $(".pic-list", ev.target), input = picsOf(ev.target);
+    if (box) box.replaceChildren();
+    if (input) input.closest("label").classList.remove("full");
+  });
+  document.addEventListener("paste", ev => {
+    const form = ev.target.closest && ev.target.closest("form");
+    const files = [...((ev.clipboardData && ev.clipboardData.files) || [])].filter(f => PIC_TYPES.includes(f.type));
+    if (!picsOf(form) || !files.length) return;
+    ev.preventDefault();
+    addPics(form, files);
+  });
+  const dropOn = ev => {
+    const form = ev.target.closest && ev.target.closest("form");
+    return picsOf(form) && ev.dataTransfer && [...ev.dataTransfer.types].includes("Files") ? form : null;
+  };
+  document.addEventListener("dragover", ev => {
+    const form = dropOn(ev);
+    if (!form) return;
+    ev.preventDefault();
+    form.classList.add("dropping");
+  });
+  document.addEventListener("dragleave", ev => {
+    const form = ev.target.closest && ev.target.closest("form.dropping");
+    if (form && !form.contains(ev.relatedTarget)) form.classList.remove("dropping");
+  });
+  document.addEventListener("drop", ev => {
+    const form = dropOn(ev);
+    if (!form) return;
+    ev.preventDefault();
+    form.classList.remove("dropping");
+    addPics(form, [...ev.dataTransfer.files]);
   });
 
   // A profile picture: scaled down here (it's shown small, and every follower fetches it),

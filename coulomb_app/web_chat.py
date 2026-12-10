@@ -43,6 +43,9 @@ from .webpage import (
     day_label,
     day_of,
     gear,
+    pics_alts,
+    pics_button,
+    pics_list,
     settings_page,
     stamp,
     withheld_note,
@@ -116,8 +119,8 @@ class Chat(Part):
     def actions(self, acct, sess, form, files):
         p, gid, conv, ref = acct.p, form.get("group", ""), form.get("conv", ""), form.get("ref", "")
         reply = form.get("reply") or None
-        alt = form.get("alt", "").strip()
-        imgs = [{"data": base64.b64encode(d).decode(), "alt": alt} for f, _, d in files if f == "images" and d]
+        datas = [d for f, _, d in files if f == "images" and d]
+        imgs = [{"data": base64.b64encode(d).decode(), "alt": a} for d, a in zip(datas, pics_alts(form, len(datas)), strict=True)]
         return {
             "send": (lambda: _quietly(p.send_message(form["identity"], _text(form, "text"), reply, imgs)), None),
             "messages/react": (lambda: self._react(acct, form), None),
@@ -680,12 +683,10 @@ class Chat(Part):
                 + f"<form method=post action=/app/{action} class='compose chat-compose' id=compose "
                 "enctype=multipart/form-data"
                 f"{' data-edit' if editing is not None else ''}>{csrf(sess)}"
-                f"{hidden}<textarea name=text rows=2 placeholder='{_e(placeholder)}'"
+                f"{hidden}{'' if editing is not None else pics_list()}<textarea name=text rows=2 placeholder='{_e(placeholder)}'"
                 f"{' autofocus' if banner else ''}>{_e(text)}</textarea>"
                 + ("" if editing is not None else
-                   "<label class=attach title='Add images'>🖼<input type=file name=images multiple "
-                   "accept='image/png,image/jpeg,image/gif,image/webp'></label>"
-                   "<input name=alt class=alt maxlength=1000 placeholder='Describe them' hidden>")
+                   pics_button(label=False))
                 + f"<button>{'Save' if editing is not None else 'Send'}</button></form></div>")
 
     @staticmethod
@@ -980,11 +981,8 @@ CSS = (".chat-health{margin:.2rem 0 .6rem;font-size:.9rem;color:var(--muted)}.ch
        ".msg-images{display:flex;flex-wrap:wrap;gap:.25rem;margin-top:.25rem}.msg-images img{max-width:min(16rem,100%);"
        "max-height:16rem;border-radius:.4rem;display:block}.msg-link{display:block;margin-top:.3rem;padding:.3rem .5rem;"
        "border:1px solid var(--line);border-radius:.4rem;color:inherit;text-decoration:none;font-size:.9rem}"
-       ".chat-compose .attach{cursor:pointer;align-self:center;padding:0 .3rem;font-size:1.2rem}"
        "img.embed,.msg-images img{cursor:zoom-in}"
-       ".chat-compose .attach input{display:none}.chat-compose .attach[data-n]:not([data-n=''])::after{content:attr(data-n);"
-       "font-size:.75rem;vertical-align:super}.chat-compose .alt{flex-basis:100%;order:9}"
-       ".chat-compose .alt[hidden]{display:none}form.chat-compose{flex-wrap:wrap}form.chat-compose textarea{min-width:0}"
+       "form.chat-compose{flex-wrap:wrap}form.chat-compose textarea{min-width:0}"
        ".msg-reply{border-left:2px solid var(--accent);padding-left:.4rem;margin-bottom:.2rem;font-size:.85rem;"
        "color:var(--muted)}.msg .chips{display:flex;flex-wrap:wrap;gap:.25rem;margin-top:.25rem}"
        ".msg-menu{margin-top:.4rem;border-top:1px solid var(--line);padding-top:.3rem}"

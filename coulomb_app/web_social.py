@@ -29,6 +29,9 @@ from .webpage import (
     _text,
     button,
     csrf,
+    pics_alts,
+    pics_button,
+    pics_list,
     stamp,
     withheld_note,
 )
@@ -157,9 +160,9 @@ class Social(Part):
             if sniff(data) is None or len(data) > IMAGE_MAX:
                 raise ValueError(f"{fname}: only PNG, JPEG, GIF and WebP images up to "
                                  f"{IMAGE_MAX // (1024 * 1024)} MB")
-        alt = form.get("alt", "").strip()
+        alts = pics_alts(form, len(images))
         acct.p.post(text, form.get("reply_to") or None, form.get("quote") or None,
-                    [{"data": base64.b64encode(d).decode(), "alt": alt} for _, _, d in images],
+                    [{"data": base64.b64encode(d).decode(), "alt": a} for (_, _, d), a in zip(images, alts, strict=True)],
                     circle=form.get("circle") or None)
 
     def _react(self, acct: Account, form: dict):
@@ -286,10 +289,8 @@ class Social(Part):
         return (f"<form method=post action=/app/post enctype=multipart/form-data class=compose id=compose>"
                 f"{csrf(sess)}{hidden}"
                 f"<textarea name=text rows=3 maxlength=5000 placeholder=\"{_e(placeholder)}\"></textarea>"
-                f"<details><summary>Images</summary><input type=file name=images multiple "
-                f"accept='image/png,image/jpeg,image/gif,image/webp'>"
-                f"<input name=alt maxlength=1000 placeholder='Alt text'></details>"
-                f"<button>{'Reply' if reply_to else 'Post'}</button></form>")
+                f"{pics_list()}<div class=compose-bar>{pics_button()}"
+                f"<button>{'Reply' if reply_to else 'Post'}</button></div></form>")
 
     def _card(self, c: dict, sess: Session, back: str, nested: bool = False, acct: Account | None = None) -> str:
         if acct is not None and acct.p.hidden is not None and _unhidden({"cards": [c]}, acct.p.hidden)["cards"] == []:

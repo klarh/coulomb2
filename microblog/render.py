@@ -313,6 +313,26 @@ button.quiet:hover{text-decoration:underline}
 button.chip{cursor:pointer;font:inherit;font-size:.85rem}button.chip:hover{border-color:var(--accent)}
 form.inline{display:inline}
 .compose{margin:.6rem 0}.compose button{margin-top:.4rem}
+.compose-bar{display:flex;align-items:center;justify-content:space-between;gap:.5rem;margin-top:.4rem}
+.compose-bar button{margin:0;min-height:2.5rem}
+label.add-pics{position:relative;display:inline-flex;align-items:center;gap:.4rem;margin:0;min-height:2.5rem;
+min-width:2.5rem;justify-content:center;padding:0 .8rem;border:1px solid var(--line);border-radius:1.25rem;
+color:var(--accent);cursor:pointer;user-select:none}
+label.add-pics:hover,label.add-pics:focus-within{border-color:var(--accent)}
+label.add-pics .icon{width:1.2rem;height:1.2rem}
+label.add-pics input{position:absolute;inset:0;width:100%;height:100%;opacity:0;cursor:pointer;margin:0;padding:0}
+label.add-pics.full{display:none}.sr{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
+.pic-list{display:flex;flex-direction:column;gap:.4rem;margin-top:.4rem}.pic-list:empty{display:none}
+.pic{display:flex;align-items:center;gap:.5rem;margin:0}
+.pic img{width:4rem;height:4rem;object-fit:cover;border-radius:.4rem;border:1px solid var(--line);flex:none}
+.pic input{flex:1;min-width:0;margin:0}
+.pic button.pic-x{flex:none;width:2.5rem;height:2.5rem;margin:0;padding:0;border-radius:50%;font-size:1.3rem;
+line-height:1;background:none;border-color:var(--line);color:var(--muted)}
+.pic button.pic-x:hover{color:var(--err);border-color:var(--err)}
+form.dropping{outline:2px dashed var(--accent);outline-offset:4px;border-radius:.4rem}
+.chat-compose .pic-list{flex-basis:100%;margin:0 0 .2rem}.chat-compose .pic img{width:3rem;height:3rem}
+.chat-compose label.add-pics{border:none;padding:0 .3rem;align-self:flex-end}
+.chat-compose label.add-pics .icon{width:1.4rem;height:1.4rem}
 details>summary{cursor:pointer;color:var(--accent)}
 .acts details.reply-box>summary{list-style:none}
 .acts details.reply-box>summary::-webkit-details-marker{display:none}

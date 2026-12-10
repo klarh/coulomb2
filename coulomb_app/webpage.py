@@ -97,7 +97,28 @@ ICON = {  # (drawn, not emoji: the same everywhere)
                         "L14 21.8L10 21.8L9.8 19.3L8.5 18.7L6.5 20.3L3.7 17.5L5.3 15.5L4.7 14.2L2.2 14L2.2 10L4.7 9.8"
                         "L5.3 8.5L3.7 6.5L6.5 3.7L8.5 5.3L9.8 4.7L10 2.2L14 2.2L14.2 4.7L15.5 5.3L17.5 3.7L20.3 6.5"
                         "L18.7 8.5Z'/><circle cx=12 cy=12 r=3 />"),  # (a cog: 8 teeth)
+    "image": _SVG.format("<rect x=3 y=4 width=18 height=16 rx=2 /><circle cx=8.5 cy=9.5 r=1.5 />"
+                         "<path d='M21 16l-5-5-9 9'/>"),
 }
+PICS_ACCEPT = "image/png,image/jpeg,image/gif,image/webp"
+
+
+def pics_list() -> str:
+    """Where a compose form's chosen images show, each with its alt text (app.js fills it)."""
+    return "<div class=pic-list></div>"
+
+
+def pics_button(label: bool = True) -> str:
+    """A compose form's button for adding images (its file field, out of sight, holds them)."""
+    return (f"<label class=add-pics title='Add images'>{ICON['image']}"
+            + ("<span>Images</span>" if label else "<span class=sr>Add images</span>")
+            + f"<input type=file name=images multiple accept='{PICS_ACCEPT}'></label>")
+
+
+def pics_alts(form: dict, n: int) -> list[str]:
+    """Each chosen image's alt text (alt0, alt1, ...; or one `alt` for them all)."""
+    every = form.get("alt", "").strip()
+    return [form.get(f"alt{i}", "").strip() or every for i in range(n)]
 
 # Settings (`/app/settings/<tab>`): the core's tabs; a part adds its own (`Part.settings`)
 SETTINGS = (("profile", "Profile"), ("devices", "Devices"), ("labels", "Labels"), ("sign-in", "Sign-in"),

@@ -1682,3 +1682,14 @@ def test_the_front_end_installs_as_an_app(server):
     assert status == 200 and sw.startswith(f'const PRECACHE = ["/app/offline", "{style}"];')
     status, off = a.get("/app/offline")
     assert status == 200 and "You're offline" in (off.decode() if isinstance(off, bytes) else off) and style in str(off)
+
+
+def test_each_image_has_its_own_alt_text(server):
+    """The compose forms' picker (app.js): a button, a list it fills, and alt0, alt1, ... per image."""
+    alice = Browser(server)
+    alice.post("/app/signup", name="alice", password="correct horse")
+    _, page = alice.get("/app/")
+    assert "class=add-pics" in page and "class=pic-list" in page and "<summary>Images" not in page
+    _, page = alice.post("/app/post", text="two pictures", alt0="first dot", alt1="second dot",
+                         files=[("a.png", PNG), ("b.png", PNG)])
+    assert 'alt="first dot"' in page and 'alt="second dot"' in page
