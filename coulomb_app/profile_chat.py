@@ -250,7 +250,7 @@ class ChatAPI:
         [{"kind": "person" | "group" | "room", "id" (identity, group id or
         room id, as text), "name", "at", "last", "new" (how many new),
         "to_me" (of them, for me: in a room, replies to me and mentions),
-        "private"}]; `kind`: only those. Rooms follow the preference
+        "private", and of a person "avatar" (their picture)}]; `kind`: only those. Rooms follow the preference
         "rooms_in_list" ("all", or "to_me": only with something new for me)."""
         out = []
         for c in self.chat.chats(kind or None):
@@ -262,7 +262,11 @@ class ChatAPI:
                     c = {**c, "last": ""}
             cid = identity_text(c["id"]) if c["kind"] == "person" else \
                 object_text(c["id"]) if c["kind"] == "room" else c["id"]
-            out.append({**{k: v for k, v in c.items() if k != "last_id"}, "id": cid})
+            row = {**{k: v for k, v in c.items() if k != "last_id"}, "id": cid}
+            if c["kind"] == "person":
+                pic = self.app.host.profiles.get(c["id"])["picture"]
+                row["avatar"] = object_text(pic) if pic else None
+            out.append(row)
         return out
 
     @api

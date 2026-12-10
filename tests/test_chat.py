@@ -32,7 +32,7 @@ def test_chat_reads_along_with_follows(world):
     assert len(subscriptions(alice.store)[bob.me]["selections"]) > without  # (bob's device keys, our tags)
 
 
-def test_chat_without_the_microblog(world):
+def test_chat_without_the_microblog(tmp_path):
     """Chat is a part of the identity's app (`coulomb.app.App`), as the
     microblog is: with no microblog it reads, publishes and names people
     without it (not even imported)."""
@@ -40,17 +40,17 @@ def test_chat_without_the_microblog(world):
     import sys
 
     code = """
-import sys, tempfile, pathlib
+import sys, pathlib
 sys.path.insert(0, "tests")
 from conftest import World
 from coulomb.app import App
 import chat
 
-w = World(pathlib.Path(tempfile.mkdtemp()))
+w = World(pathlib.Path(sys.argv[1]))
 alice, bob = w.identity("alice"), w.identity("bob")
 app = App(alice, w.fetcher)
 c = chat.attach(app)
-assert app.part(chat.Chat) is c and app.readers == [alice.circles, app.follows, c]
+assert app.part(chat.Chat) is c and app.readers == [alice.circles, app.follows, app.profiles, c]
 assert app.follows.following() == {} and app.name(bob.iid)
 app.sync()
 alice.build()
@@ -66,11 +66,13 @@ for a, other, name in ((app, bob, "bob"), (bob_app, alice, "alice")):
 for a, other, name in ((app, bob, "bob"), (bob_app, alice, "alice")):
     a.follows.follow(other.iid, w.url(name), public=False)
     a.sync()
+app.profiles.set("Alice")  # (what people are called is the core's too)
 c.send_message(bob.iid, "hi, no microblog here")
 w.build_publish(alice, "alice")
 bob_app.sync()
+assert bob_app.name(alice.iid) == "Alice"
 assert [m["text"] for m in bc.conversation(alice.iid) if m.get("text")] == ["hi, no microblog here"]
 assert not [m for m in sys.modules if m.split(".")[0] == "microblog"], "microblog was imported"
 """
-    got = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=120, check=False)
+    got = subprocess.run([sys.executable, "-c", code, str(tmp_path)], capture_output=True, text=True, timeout=120, check=False)
     assert got.returncode == 0, got.stderr[-2000:]

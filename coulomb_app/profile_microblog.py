@@ -74,21 +74,6 @@ class MicroblogAPI:
         """React to a post with an emoji (public, like a like)."""
         self.app.react(eid, key, bool(on))
 
-    @api(read_only=True)
-    def about(self) -> dict:
-        """This identity's profile (name, bio, avatar)."""
-        return self.app._profile_view()
-
-    @api
-    def set_profile(self, name: str | None = None, bio: str | None = None, avatar: str | None = None,
-                    remove_avatar: bool = False) -> dict:
-        """avatar: base64 image data (checked and stripped like any upload)."""
-        self.app.set_profile(name.strip() if name is not None else None, bio,
-                             _unb64(avatar) if avatar else None, remove_avatar=remove_avatar)
-        if name is not None:
-            self._save(name=name.strip())
-        return self.about()
-
     @api
     def set_syndication(self, websub: str = "", webmention: str = "", bridgy: bool = False,
                         mentions: bool = False):

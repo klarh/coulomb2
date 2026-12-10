@@ -162,7 +162,8 @@ with a small script (`app.js`) that makes them feel like an app. They run two wa
 Each device is a writer and a publisher. Nothing native is required: without PyNaCl,
 signing uses `cryptography` or pure Python.
 
-**Images.** Posts take up to four images, and the profile takes a picture. They're stored as
+**Images.** Posts take up to four images, and the profile (`coulomb/profiles.py`, shared by every
+part: the site, chat, the header) takes a picture. They're stored as
 the identity's own blobs: content-addressed files in its repository, published to its own
 destinations with everything else. No separate media host is involved. Before an image is stored,
 `microblog/media.py` recognises it by its bytes (PNG, JPEG, GIF or WebP, up to 8 MB; never

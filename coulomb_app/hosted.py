@@ -519,6 +519,8 @@ class Web:
                                                f" to open this here.</div>", wide=True)
         if route == "people":
             return self._page(sess, "People", acct.run(self._people, acct, sess))
+        if route == "profile":
+            return self._page(sess, "Profile", acct.run(self._profile_form, acct, sess))
         if route == "recovery":
             keys, sess.recovery = sess.recovery, None  # (once: this server keeps no copy)
             if not keys:
@@ -582,7 +584,7 @@ class Web:
             sess.flash = ("ok", msg)
             return 303, {"Location": _back(form)}, b""
         p = lambda: acct.p
-        own = {  # (the shell's; none of them publishes anything but follows)
+        own = {  # (the shell's; none of them publishes anything but follows and the profile)
             "refresh": (lambda: self._refresh(acct), None),
             "follow": (lambda: p().follow(form["identity"], self._followable(form["location"])), "Following."),
             "unfollow": (lambda: p().unfollow(form["identity"]), "Unfollowed."),
@@ -591,6 +593,7 @@ class Web:
             "devices/cancel": (lambda: self._cancel_code(acct, sess), "Code cancelled."),
             "devices/approve": (lambda: self._approve(acct, sess, form), None),
             "password": (lambda: self._change_password(acct, sess, form), None),
+            "profile": (lambda: self._set_profile(acct, form, files), "Saved."),
             "aggregate": (lambda: p().set_aggregate(form.get("level") or None), "Saved."),
             "labeler": (lambda: p().set_labeler(form["identity"], self._followable(form["location"])), "Added."),
             "unlabeler": (lambda: p().set_labeler(form["identity"], on=False), "Removed."),
@@ -1337,6 +1340,28 @@ class Web:
         return (f"<h2>Aggregators</h2><form method=post action=/app/aggregate>{csrf(sess)}"
                 f"<input type=hidden name=back value=/app/devices><select name=level>{opts}</select>"
                 "<button>Save</button></form>")
+
+    def _profile_form(self, acct: Account, sess: Session) -> str:
+        from coulomb.media import MIMES
+        from coulomb.profiles import BIO_MAX, NAME_MAX
+
+        me = acct.p.about()
+        remove = ("<label class=check><input type=checkbox name=remove value=1> Remove the picture</label>"
+                  if me["avatar"] else "")
+        return (f"<h2>Profile</h2><form method=post action=/app/profile enctype=multipart/form-data "
+                f"class=profile-form>{csrf(sess)}<input type=hidden name=back value=/app/profile>"
+                f"<div class=who>{_avatar(me, me['identity'], 96)}<label>Picture "
+                f"<input type=file name=picture accept='{','.join(MIMES)}' data-picture></label></div>{remove}"
+                f"<label>Name <input name=name value='{_e(me['name'])}' maxlength={NAME_MAX} required></label>"
+                f"<label>Bio <textarea name=bio maxlength={BIO_MAX} rows=3>{_e(me['bio'])}</textarea></label>"
+                "<button class=primary>Save</button></form>")
+
+    def _set_profile(self, acct: Account, form: dict, files: list):
+        pic = next((d for n, _, d in files if n == "picture" and d), None)
+        acct.p.set_profile(form.get("name", ""), form.get("bio", ""),
+                           base64.b64encode(pic).decode() if pic else None,
+                           remove_avatar=form.get("remove") == "1" and pic is None)
+        self._about(acct)  # (the header's name and picture)
 
     def _password_form(self, sess: Session) -> str:
         cur = WebMaster.kdf(self.base / sess.name) or {"kdf": "password"}

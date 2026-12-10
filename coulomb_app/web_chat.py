@@ -31,6 +31,7 @@ from . import choices
 from .webpage import (
     Fragment,
     Part,
+    _avatar,
     _e,
     _short,
     _text,
@@ -202,9 +203,11 @@ class Chat(Part):
             else:
                 badge = f" <b class=count>{c['new']}</b>" if c["new"] else ""
             request = " <span class=muted>(request)</span>" if c.get("request") else ""
+            kind = (f"<span class=pic>{_avatar(c, c['id'], 32)}</span>" if c["kind"] == "person" else
+                    f"<span class=kind title='{'end-to-end encrypted' if c['private'] else 'anyone can read it'}'>"
+                    f"{LOCK if c['private'] else GLOBE}</span>")
             rows.append(f"<a class='chat-row{' on' if c['id'] == current else ''}' href='{href}'>"
-                        f"<span class=kind title='{'end-to-end encrypted' if c['private'] else 'anyone can read it'}'>"
-                        f"{LOCK if c['private'] else GLOBE}</span><span class=chat-name>{name}{request}{badge}"
+                        f"{kind}<span class=chat-name>{name}{request}{badge}"
                         f"<span class=last>{_e(_short(c['last'], 70))}</span></span>"
                         f"<span class=when>{at_label(c['at']) if c['at'] else ''}</span></a>")
         return "".join(rows)
@@ -370,8 +373,8 @@ class Chat(Part):
                 f"<section class=chat-main data-chat='{_e(kind)}/{_e(current)}'>{chat()}{compose()}</section></div>")
 
     @staticmethod
-    def _head(title: str, private: bool, sub: str, info: str, back: str = "/app/messages") -> str:
-        return (f"<div class=chat-head><a class=back href={back} title='Back'>←</a>"
+    def _head(title: str, private: bool, sub: str, info: str, back: str = "/app/messages", pic: str = "") -> str:
+        return (f"<div class=chat-head><a class=back href={back} title='Back'>←</a>{pic}"
                 f"<div><h2>{_e(title)} <span title='{'end-to-end encrypted' if private else 'anyone can read it'}'>"
                 f"{LOCK if private else GLOBE}</span></h2><p class=muted>{sub}</p></div>"
                 f"<a class=info href='{info}' title='About'>ⓘ</a></div>")
@@ -521,7 +524,8 @@ class Chat(Part):
             return {"kind": kind, "cid": cid, "msgs": msgs, "older": got["older"], "from": got["from"],
                     "find": find_person,
                     "here": here, "names": False, "extra": self._health(acct, sess, cid, here) + extra,
-                    "head": self._head(name, True, "end-to-end encrypted", "/app/info/person/" + q),
+                    "head": self._head(name, True, "end-to-end encrypted", "/app/info/person/" + q,
+                                       pic=_avatar(p.profile_of(cid), cid, 40)),
                     "how": lambda m: {"ref": m.get("ref"), "react": "messages/react", "delete": "messages/delete",
                                       "fields": {"conv": cid, "ref": m.get("ref")}},
                     "compose": lambda query: self._composer(
@@ -982,7 +986,7 @@ CSS = (".chat-health{margin:.2rem 0 .6rem;font-size:.9rem;color:var(--muted)}.ch
        ".chat-rows{display:flex;flex-direction:column;border-top:1px solid var(--line)}"
        ".chat-row{display:flex;gap:.6rem;align-items:baseline;padding:.55rem .3rem;border-bottom:1px solid var(--line);"
        "color:var(--fg);text-decoration:none}.chat-row:hover{background:var(--card)}.chat-row.on{background:var(--chip)}"
-       ".chat-row .chat-name{flex:1;min-width:0}.chat-row .last{display:block;color:var(--muted);font-size:.85rem;"
+       ".chat-row .chat-name{flex:1;min-width:0}.chat-row .pic{align-self:center;display:flex}.chat-row .last{display:block;color:var(--muted);font-size:.85rem;"
        "white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.chat-row .when{color:var(--muted);font-size:.8rem;"
        "white-space:nowrap}.count{background:var(--accent);color:var(--bg);border-radius:.7rem;padding:0 .4rem;"
        "font-size:.75rem}"

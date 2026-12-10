@@ -31,6 +31,7 @@ from coulomb.identity import valid_location
 from coulomb.ids import (
     b32,
     identity_text,
+    object_text,
     parse_identity,
     parse_object,
     unb32,
@@ -52,6 +53,7 @@ from .api import CircleId, IdentityId, api
 from .profile_chat import ChatAPI
 from .profile_common import (
     _cid,
+    _unb64,
     normalize_location,
 )
 from .profile_microblog import MicroblogAPI
@@ -316,6 +318,32 @@ class Profile(ChatAPI, MicroblogAPI):
         s = self.settings
         return {"id": self.pid, "name": s.get("name", ""), "identity": s.get("identity", ""),
                 "state": self.state()}
+
+    @api(read_only=True)
+    def about(self) -> dict:
+        """This identity's profile (`coulomb.profiles`): name, bio, picture."""
+        p = self.app.host.profiles.get()
+        return {"name": p["name"] or self.settings.get("name", ""), "bio": p["bio"],
+                "identity": identity_text(self.repo.iid),
+                "avatar": object_text(p["picture"]) if p["picture"] else None}
+
+    @api(read_only=True)
+    def profile_of(self, identity: IdentityId) -> dict:
+        """Anyone's profile, as far as it's known here: {"name" (None if
+        unknown), "bio", "identity", "avatar" (their picture, if it's held or
+        can be fetched)}."""
+        p = self.app.host.profiles.get(identity)
+        return {"name": p["name"], "bio": p["bio"], "identity": identity_text(identity),
+                "avatar": object_text(p["picture"]) if p["picture"] else None}
+
+    @api
+    def set_profile(self, name: str | None = None, bio: str | None = None, avatar: str | None = None,
+                    remove_avatar: bool = False) -> dict:
+        """avatar: base64 image data (checked and stripped like any upload)."""
+        self.app.host.profiles.set(name, bio, _unb64(avatar) if avatar else None, remove_avatar)
+        if name is not None:
+            self._save(name=name.strip())
+        return self.about()
 
     @api(read_only=True)
     def whoami(self) -> dict:

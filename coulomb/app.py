@@ -1,6 +1,6 @@
 """An identity's app: its repository and messaging, with parts attached
 (design C.X.9). The core's own ideas -- the repository, whom it follows
-(`app.follows`), direct messages (`repo.dm`), circles (`repo.circles`),
+(`app.follows`), what people are called (`app.profiles`), direct messages (`repo.dm`), circles (`repo.circles`),
 the private tier -- are here for every part; what a part adds (a
 microblog, chat, ...) attaches to it:
 
@@ -39,6 +39,7 @@ from . import keep, layout, reading
 from .box import BoxError
 from .follows import Follows
 from .ids import identity_text
+from .profiles import Profiles
 from .repo import Repo
 from .sync import subscriptions
 from .transport import Fetcher, HttpFetcher
@@ -56,7 +57,8 @@ class App:
         # "cache": base url, "net": how to call them}; None: read every author directly
         self.aggregator: dict | None = None
         self.follows = Follows(self)
-        self.parts: list = [repo.circles, self.follows]
+        self.profiles = Profiles(self)
+        self.parts: list = [repo.circles, self.follows, self.profiles]
 
     # --- parts ------------------------------------------------------------------------------
 
@@ -98,7 +100,7 @@ class App:
         return next((p for p in self.parts if isinstance(p, kind)), None)
 
     def name(self, iid: bytes) -> str:
-        """What `iid` is called: the first part that says (the microblog: their profile)."""
+        """What `iid` is called: the first part that says (their profile: `profiles`)."""
         for p in self.parts:
             if hasattr(p, "name"):
                 got = p.name(iid)

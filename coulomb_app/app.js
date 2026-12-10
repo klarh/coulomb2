@@ -634,6 +634,42 @@
     if (label) label.dataset.n = f.files.length || "";
   });
 
+  // A profile picture: scaled down here (it's shown small, and every follower fetches it),
+  // and shown in place of the current one. (A GIF is sent as it is: it may move.)
+  const PICTURE_SIDE = 512;
+  document.addEventListener("change", async ev => {
+    const f = ev.target;
+    if (!f.matches || !f.matches("input[type=file][data-picture]") || !f.files.length) return;
+    let file = f.files[0];
+    if (file.type !== "image/gif") {
+      try {
+        const img = await createImageBitmap(file);
+        const k = Math.min(1, PICTURE_SIDE / Math.max(img.width, img.height));
+        const c = document.createElement("canvas");
+        c.width = Math.round(img.width * k);
+        c.height = Math.round(img.height * k);
+        c.getContext("2d").drawImage(img, 0, 0, c.width, c.height);
+        let blob = await new Promise(r => c.toBlob(r, "image/webp", 0.9));
+        if (!blob || blob.type !== "image/webp") blob = await new Promise(r => c.toBlob(r, "image/jpeg", 0.9));
+        if (blob && blob.size < file.size) {
+          file = new File([blob], "picture." + blob.type.split("/")[1], {type: blob.type});
+          const dt = new DataTransfer();
+          dt.items.add(file);
+          f.files = dt.files;
+        }
+      } catch { /* (one the browser can't read: sent as it is, and the server says) */ }
+    }
+    const shown = f.form.querySelector(".who .avatar");
+    if (shown) {
+      const img = document.createElement("img");
+      img.className = "avatar";
+      img.width = img.height = shown.getAttribute("width") || 96;
+      img.alt = "";
+      img.src = URL.createObjectURL(file);
+      shown.replaceWith(img);
+    }
+  });
+
   // The box grows with what's typed (up to a point).
   document.addEventListener("input", ev => {
     const ta = ev.target;

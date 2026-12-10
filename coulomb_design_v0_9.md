@@ -3639,6 +3639,13 @@ account followed at its locations and nothing of them; each part says what it re
 read (`of`): the microblog a followed account's posts in its window, messaging their device keys
 and our tags. So an app with chat and no microblog follows, and messages one to one.
 
+**Profiles** are the core's too (`coulomb.profiles`): one public `coulomb.profile@1` per identity
+(name, bio, picture: a blob of its own), edited in place, read of anyone read (`of`), and what
+`app.name` asks first. Every part shows the same name and picture: the microblog's site and cards,
+chat's list and conversations, the app's header. A picture is at most 1 MB (the page scales a
+chosen one down to 512 px before sending it) and is fetched from its owner's site the first time
+it's shown, not by sync.
+
 Parts don't import each other: chat finds follows in the core and names through `app.name`, so it
 runs with no microblog, which isn't even imported. Shared
 pieces are the core's (`coulomb.media`: accepted images; `coulomb.dm.REACTION_MAX`). A client

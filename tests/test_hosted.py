@@ -35,8 +35,9 @@ class Browser:
             bound = "xXbOuNdXx"
             parts = [f'--{bound}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'.encode()
                      for k, v in fields.items()]
-            parts += [f'--{bound}\r\nContent-Disposition: form-data; name="images"; filename="{n}"\r\n'
-                      f"Content-Type: image/png\r\n\r\n".encode() + d + b"\r\n" for n, d in files]
+            parts += [f'--{bound}\r\nContent-Disposition: form-data; name="{(f[2:] or ["images"])[0]}"; '
+                      f'filename="{f[0]}"\r\nContent-Type: image/png\r\n\r\n'.encode() + f[1] + b"\r\n"
+                      for f in files]  # ((name, data) for images, or (name, data, field))
             body = b"".join(parts) + f"--{bound}--\r\n".encode()
             headers["content-type"] = f"multipart/form-data; boundary={bound}"
         else:
@@ -142,6 +143,34 @@ def test_sign_up_post_follow_message(server):
     _, page = alice.get("/app/messages/" + bob_ident)
     assert "hi alice" in page and "Send" in page and "Follow bob" in page
     assert "<b class=dot>" not in alice.get("/app/")[1]  # read now
+
+
+def test_a_profile_picture_shows_everywhere(server):
+    alice, bob = Browser(server), Browser(server)
+    alice.post("/app/signup", name="alice", password="correct horse")
+    _, page = alice.get("/app/profile")
+    assert "Remove the picture" not in page and "name=picture" in page
+    _, page = alice.post("/app/profile", name="Alice A.", bio="sails", files=[("me.png", PNG, "picture")],
+                         back="/app/profile")
+    assert "Remove the picture" in page and "sails</textarea>" in page
+    pic = re.search(r"<a class=me[^>]*><img class=avatar src='(/app/media/[^']+)'", page).group(1)  # (the header)
+    assert alice.get(pic) == (200, PNG) and "<b>Alice A.</b>" in page
+    _, page = alice.post("/app/profile", name="Alice A.", bio="sails", remove="1", back="/app/profile")
+    assert "Remove the picture" not in page and "<svg class=avatar" in page.split("</header>")[0]
+    alice.post("/app/profile", name="Alice A.", bio="sails", files=[("me.png", PNG, "picture")],
+               back="/app/profile")
+    assert "Edit profile" in alice.get(re.search(r"<a class=me href='([^']+)'", page).group(1))[1]
+
+    bob.post("/app/signup", name="bob", password="battery staple")
+    ident = follow_by_name(bob, "alice")
+    server.web.sync_all(wait=True)
+    bob.post("/app/send", identity=ident, text="hi alice", back="/app/messages")
+    _, page = bob.get("/app/messages")
+    row = re.search(r"<a class='chat-row[^>]*>.*?</a>", page, re.DOTALL).group(0)
+    src = re.search(r"<span class=pic><img class=avatar src='(/app/media/[^']+)'", row).group(1)
+    assert "Alice A." in row and bob.get(src) == (200, PNG)  # (fetched from her site, the first time)
+    _, page = bob.get("/app/messages/" + ident)
+    assert re.search(r"<div class=chat-head>.*?<img class=avatar src='/app/media/", page, re.DOTALL)
 
 
 def test_reply_tree_reactions_repost_quote_and_images(server):

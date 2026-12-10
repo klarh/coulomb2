@@ -23,6 +23,7 @@ from coulomb import mentions as core_mentions
 from coulomb.codec import encode
 from coulomb.follows import FOLLOW  # noqa: F401 (the microblog's views read follows; following is the core's)
 from coulomb.ids import is_oid
+from coulomb.profiles import PROFILE  # noqa: F401 (profiles are the core's)
 
 NS = "coulomb.microblog"
 POST = f"{NS}.post@1"
@@ -30,7 +31,6 @@ REPOST = f"{NS}.repost@1"
 LIKE = f"{NS}.like@1"
 REACT = f"{NS}.react@1"
 REACTION_MAX = 16  # characters in a reaction key: any emoji (the longest is 10), or a word or two (a poll)
-PROFILE = "coulomb.profile@1"
 
 TEXT_MAX = 4000
 TAG_RE = re.compile(r"(?<![\w&#])#([\w][\w-]{0,63})", re.UNICODE)
@@ -106,12 +106,9 @@ def follow(identity: bytes, locations: list[str]) -> dict:
 
 
 def profile(name: str, bio: str | None = None, avatar: bytes | None = None) -> dict:
-    rec = {"type": PROFILE, "name": name}
-    if bio:
-        rec["bio"] = bio
-    if avatar is not None:
-        rec["avatar"] = avatar
-    return rec
+    from coulomb.profiles import record
+
+    return record(name, bio, avatar)
 
 
 def link_targets(record: dict | None, rel: str) -> list:

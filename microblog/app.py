@@ -116,29 +116,12 @@ class Microblog:
         return out
 
     def profile_entity(self) -> Entity | None:
-        mine = self._mine("time", time_prefix(PROFILE))
-        return mine[-1] if mine else None
+        return self.host.profiles.entity()
 
     def set_profile(self, name: str | None = None, bio: str | None = None, avatar: bytes | None = None,
                     avatar_mime: str | None = None, remove_avatar: bool = False) -> bytes:
-        """Create or edit (in place: one stable profile entity) the profile.
-        Fields left as None keep their current values. The avatar is checked
-        and stripped of metadata like any upload (`media`); its type comes
-        from its bytes (`avatar_mime` is ignored)."""
-        cur = self.profile_entity()
-        old = cur.record if cur else {}
-        if name is not None and not name.strip():
-            raise ValueError("a name can't be empty")
-        if avatar is not None:
-            av = self.repo.put_blob(media.clean(avatar)[0])
-        else:
-            av = None if remove_avatar else old.get("avatar")
-        rec = schema.profile(name if name is not None else old.get("name", "anonymous"),
-                             bio if bio is not None else old.get("bio"), av)
-        if cur is None:
-            return self.repo.create(rec)
-        self.repo.edit(cur.id, rec)
-        return cur.id
+        """(The core's: `coulomb.profiles`; `avatar_mime` is ignored.)"""
+        return self.host.profiles.set(name, bio, avatar, remove_avatar)
 
     def post(self, text: str, reply_to: bytes | None = None, quote: bytes | None = None,
              images: list[tuple[bytes, str, str]] = (), circle: bytes | None = None) -> bytes:
@@ -981,7 +964,7 @@ class Microblog:
             lo = prefix_range(links_prefix("tag", t))[1]
 
     def profile_of(self, owner: bytes) -> dict:
-        """{"name", "bio", "identity", "avatar" (if held)} of any account here."""
+        """{"name", "bio", "identity", "avatar" (if held or fetchable)} of any account here."""
         self.engine.refresh()
         p = self.engine.get("microblog.profile@1", owner)
         av = self._avatar_id(owner)
@@ -989,12 +972,7 @@ class Microblog:
                 "avatar": object_text(av) if av else None}
 
     def _profile_view(self) -> dict:
-        self.engine.refresh()
-        p = self.engine.get("microblog.profile@1", self.me)
-        e = self.profile_entity()
-        av = e.record.get("avatar") if e and e.record else None
-        return {"name": p["name"], "bio": p["bio"] or "", "identity": identity_text(self.me),
-                "avatar": object_text(av) if isinstance(av, bytes) else None}
+        return self.profile_of(self.me)
 
     def card(self, eid: bytes, nested: bool = False, viewer: bytes | None = None) -> dict:
         """One card's data for an app (see `view`). `viewer`: whose card it
@@ -1043,14 +1021,8 @@ class Microblog:
             out["moderation"] = strongest(lb["action"] for lb in labels)
 
     def _avatar_id(self, owner: bytes) -> bytes | None:
-        """An avatar blob we hold (ours, or a followed account's, synced)."""
-        rows = self.store.range("time", *prefix_range(time_prefix(PROFILE)), owner=owner)
-        for k, _ in reversed(rows):
-            e = self.store.entity(entity_of_key(k))
-            if e and e.live and e.record:
-                av = e.record.get("avatar")
-                return av if isinstance(av, bytes) and self.store.get_object(av) is not None else None
-        return None
+        """Their picture's blob id, if it's held or can be fetched (`coulomb.profiles`)."""
+        return self.host.profiles.get(owner)["picture"]
 
     def _url(self, eid: bytes) -> str | None:
         """The post's public address (at its owner's site)."""
