@@ -9,11 +9,11 @@ from coulomb_app.api import CircleId, IdentityId, ObjectId, api, api_methods
 
 
 class Thing:
-    @api
+    @api(needs="post")
     def who(self, identity: IdentityId, reply: ObjectId | None = None, many: list[IdentityId] | None = None):
         return identity, reply, many
 
-    @api(read_only=True)
+    @api(read_only=True, needs="read")
     def circle(self, cid: CircleId):
         return cid
 
@@ -23,6 +23,7 @@ class Thing:
 
 def test_marks_and_ids(world):
     assert api_methods(Thing) == {"who", "circle"} and api_methods(Thing, read_only=True) == {"circle"}
+    assert api_methods(Thing, needs={"read"}) == {"circle"}
     iid = world.identity("alice").iid
     text = identity_text(iid)
     assert Thing().who(f" {text} ", "") == (iid, None, None)  # (blank optional: none)

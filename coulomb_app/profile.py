@@ -264,7 +264,7 @@ class Profile(ChatAPI, MicroblogAPI):
                 "cache": a.get("cache"), "search": bool(a.get("search")),
                 "net": self.client.service_net or HttpNet(timeout=20)}
 
-    @api
+    @api(needs="read")
     def aggregator(self) -> dict | None:
         """The aggregator this device reads through: {"url", "heads", "query",
         "cache", "own"} (own: chosen here, not the default), or None."""
@@ -272,7 +272,7 @@ class Profile(ChatAPI, MicroblogAPI):
         a = self.client.aggregator if own == "default" else own
         return {**a, "own": own != "default"} if a else None
 
-    @api
+    @api(needs="settings")
     def set_aggregator(self, url: str | None):
         """Read through the aggregator at `url` (its /.well-known/coulomb.json
         says what it offers); "" turns aggregators off; None goes back to the
@@ -319,7 +319,7 @@ class Profile(ChatAPI, MicroblogAPI):
         return {"id": self.pid, "name": s.get("name", ""), "identity": s.get("identity", ""),
                 "state": self.state()}
 
-    @api(read_only=True)
+    @api(read_only=True, needs="read")
     def about(self) -> dict:
         """This identity's profile (`coulomb.profiles`): name, bio, picture."""
         p = self.app.host.profiles.get()
@@ -327,7 +327,7 @@ class Profile(ChatAPI, MicroblogAPI):
                 "identity": identity_text(self.repo.iid),
                 "avatar": object_text(p["picture"]) if p["picture"] else None}
 
-    @api(read_only=True)
+    @api(read_only=True, needs="read")
     def profile_of(self, identity: IdentityId) -> dict:
         """Anyone's profile, as far as it's known here: {"name" (None if
         unknown), "bio", "identity", "avatar" (their picture, if it's held or
@@ -336,7 +336,7 @@ class Profile(ChatAPI, MicroblogAPI):
         return {"name": p["name"], "bio": p["bio"], "identity": identity_text(identity),
                 "avatar": object_text(p["picture"]) if p["picture"] else None}
 
-    @api
+    @api(needs="post")
     def set_profile(self, name: str | None = None, bio: str | None = None, avatar: str | None = None,
                     remove_avatar: bool = False) -> dict:
         """avatar: base64 image data (checked and stripped like any upload)."""
@@ -345,7 +345,7 @@ class Profile(ChatAPI, MicroblogAPI):
             self._save(name=name.strip())
         return self.about()
 
-    @api(read_only=True)
+    @api(read_only=True, needs="read")
     def whoami(self) -> dict:
         r = self.repo
         return {"id": self.pid, "name": self.settings.get("name", ""), "identity": identity_text(r.iid),
@@ -422,7 +422,7 @@ class Profile(ChatAPI, MicroblogAPI):
         return round_fetcher(self.target(home), repo.keys.get("locations") or repo.authority.locations,
                              self.client.fetcher)
 
-    @api
+    @api(needs="sync")
     def check_grant(self) -> bool:
         """Joined devices: once granted (and published by the admin), start
         from the latest checkpoint. True when ready."""
@@ -444,7 +444,7 @@ class Profile(ChatAPI, MicroblogAPI):
             pass
         return True
 
-    @api
+    @api(needs="devices")
     def grant(self, request: str, admin: bool = False, history: bool = False, box: bool = True) -> str | None:
         """(Admin device.) Grant a joining device; it is published with the
         next flush. With admin=True also returns an admin cert for it.
@@ -454,7 +454,7 @@ class Profile(ChatAPI, MicroblogAPI):
         self.repo.grant_device(req, history=history and box, box=box)
         return b32(encode(self.repo.issue_admin(req))) if admin else None
 
-    @api
+    @api(needs="devices")
     def install_admin(self, cert: str):
         self.repo.install_admin(decode(unb32(cert.strip())))
 
@@ -471,7 +471,7 @@ class Profile(ChatAPI, MicroblogAPI):
         s["_pairings"] = pend
         self._save_secrets(s)
 
-    @api
+    @api(needs="secret")
     def add_device_code(self, admin: bool = False, history: bool = False, box: bool = True) -> dict:
         """(Admin device.) A one-time code for a new device: it holds the
         identity, the site address, the home destination with its
@@ -498,11 +498,11 @@ class Profile(ChatAPI, MicroblogAPI):
                                           [{**cfg, **secret}], key),
                 "id": pid, "inbox": inbox is not None}
 
-    @api
+    @api(needs="devices")
     def cancel_device_code(self, pair_id: str):
         self._set_pairings({i: p for i, p in self._pairings().items() if i != pair_id})
 
-    @api
+    @api(needs="devices")
     def device_requests(self) -> list[dict]:
         """(Admin device.) Requests that came back through the inbox for an
         open code: [{"id", "label", "words", "request"}]. Granting is
@@ -524,7 +524,7 @@ class Profile(ChatAPI, MicroblogAPI):
             out.append({"id": keys[pairing.kid(got[0])][0], **self.inspect_request(b32(req)), "request": b32(req)})
         return out
 
-    @api
+    @api(needs="devices")
     def inspect_request(self, request: str) -> dict:
         """{"label", "words"} of a device request (pasted, or from the inbox)."""
         raw = unb32(request.strip())
@@ -534,7 +534,7 @@ class Profile(ChatAPI, MicroblogAPI):
         return {"label": str(req.get("label") or "device"), "words": pairing.check_words(raw),
                 "emoji": pairing.check_emoji(raw)}
 
-    @api
+    @api(needs="devices")
     def approve_device(self, pair_id: str, request: str) -> dict:
         """(Admin device.) Grant the device whose request came back for code
         `pair_id`, with what the code was made for (admin, history). An
@@ -605,7 +605,7 @@ class Profile(ChatAPI, MicroblogAPI):
 
     # --- destinations ------------------------------------------------------------------------
 
-    @api(read_only=True)
+    @api(read_only=True, needs="read")
     def destinations(self) -> list[dict]:
         return list(self.settings.get("destinations", ()))
 
@@ -651,7 +651,7 @@ class Profile(ChatAPI, MicroblogAPI):
                 f"{r} already has files ({', '.join(info['sample'])}{more}). Choose an empty folder, or allow "
                 "using it: files already there are backed up to .coulomb-backup before they're replaced.")
 
-    @api
+    @api(needs="secret")
     def add_destination(self, cfg: dict) -> str:
         """Add a destination (secrets included; they are sealed). The first
         one becomes the home; `home=True` moves the home to it. With
@@ -691,7 +691,7 @@ class Profile(ChatAPI, MicroblogAPI):
             self.add_location(d["location"])
         return d["id"]
 
-    @api
+    @api(needs="secret")
     def update_destination(self, dest_id: str, changes: dict) -> None:
         """Change a destination's settings or secrets (e.g. a new token),
         `required`, or make it the home (`home: True`)."""
@@ -722,7 +722,7 @@ class Profile(ChatAPI, MicroblogAPI):
         self._save(destinations=out)
         self._set_status(dest_id, None)
 
-    @api
+    @api(needs="settings")
     def remove_destination(self, dest_id: str) -> None:
         """Stop publishing there (nothing on the host is deleted)."""
         d = self._find(dest_id)
@@ -760,7 +760,7 @@ class Profile(ChatAPI, MicroblogAPI):
         if not self.repo.is_admin:
             raise PermissionError(f"only an admin device can {what}")
 
-    @api(read_only=True)
+    @api(read_only=True, needs="read")
     def locations(self) -> list[dict]:
         """The identity's site addresses (primary first), each with the
         destinations on this device that serve it, then retired addresses
@@ -782,7 +782,7 @@ class Profile(ChatAPI, MicroblogAPI):
         self.repo.set_locations(locs)  # a new authority revision: published with the next flush
         self.app.store.set_config("microblog.base_url", locs[0])  # absolute links use the primary
 
-    @api
+    @api(needs="settings")
     def add_location(self, url: str, primary: bool = False):
         """Add a site address (an admin device). It should be served by one
         of your destinations (here or on another device) before readers are
@@ -795,7 +795,7 @@ class Profile(ChatAPI, MicroblogAPI):
             raise ValueError("already one of your site addresses")
         self._set_locations([url, *canon] if primary else [*canon, url])
 
-    @api
+    @api(needs="settings")
     def remove_location(self, url: str):
         """Retire a site address. Destinations serving it keep getting
         updates (so old links still find you and learn the new addresses)
@@ -810,7 +810,7 @@ class Profile(ChatAPI, MicroblogAPI):
             raise dst.DestinationError("your home serves this address: make another destination the home first")
         self._set_locations([u for u in canon if u != url])
 
-    @api
+    @api(needs="settings")
     def set_primary_location(self, url: str):
         """Make `url` the primary address: shown first, preferred by readers,
         used for absolute links on your site."""
@@ -863,7 +863,7 @@ class Profile(ChatAPI, MicroblogAPI):
             n += len(queued(self.client.folders, d["id"]))
         return n
 
-    @api(read_only=True)
+    @api(read_only=True, needs="read")
     def status(self) -> dict:
         """Where this identity's changes stand, without touching the network:
         per destination its backlog and last outcome, plus a one-line
@@ -957,13 +957,13 @@ class Profile(ChatAPI, MicroblogAPI):
 
     # --- circles (C.C) -------------------------------------------------------------------
 
-    @api(read_only=True)
+    @api(read_only=True, needs="read-private")
     def circles(self, kind: str | None = "posts") -> list[dict]:
         """[{"id", "name", "kind", "status", "members", "admin", "locked"}]."""
         return [{**{k: v for k, v in c.items() if k != "cid"}, "id": c["cid"].hex()}
                 for c in self.repo.circles.list() if kind is None or c["kind"] == kind]
 
-    @api(read_only=True)
+    @api(read_only=True, needs="read-private")
     def spaces(self) -> list[dict]:
         """The circles shown as spaces (circles of posts I'm in), each with
         its own chat: [{"id", "name", "unread" (in its chat)}]."""
@@ -971,7 +971,7 @@ class Profile(ChatAPI, MicroblogAPI):
         return [{"id": c["id"], "name": c["name"], "unread": cc.unread("circle-" + c["id"])}
                 for c in self.circles() if c["status"] == "in"]
 
-    @api(read_only=True)
+    @api(read_only=True, needs="read-private")
     def circle_of(self, eid: str) -> str | None:
         """The circle a post is sealed to (None: public)."""
         try:
@@ -980,7 +980,7 @@ class Profile(ChatAPI, MicroblogAPI):
             return None
         return cid.hex() if cid else None
 
-    @api(read_only=True)
+    @api(read_only=True, needs="read-private")
     def circle(self, cid: str) -> dict:
         """{"id", "name", "kind", "status", "rotate", "me_admin", "members": [{"identity", "name", "admin", "me"}]}."""
         r = self.repo.circles.roster(_cid(cid))
@@ -991,13 +991,13 @@ class Profile(ChatAPI, MicroblogAPI):
         return {"id": cid, "name": r["name"], "kind": r["kind"], "status": r["status"], "rotate": r["rotate"],
                 "me_admin": r["me_admin"], "members": members}
 
-    @api
+    @api(needs="message")
     def circle_create(self, name: str, kind: str = "posts") -> str:
         if not name.strip():
             raise ValueError("give it a name")
         return self.repo.circles.create(name.strip(), kind).hex()
 
-    @api
+    @api(needs="message")
     def circle_add(self, cid: str, identities: list[str], admin: bool = False, history: bool = True):
         iids = [parse_identity(i.strip()) for i in identities if i.strip()]
         self.repo.circles.add(_cid(cid), iids, admin, history)
@@ -1015,7 +1015,7 @@ class Profile(ChatAPI, MicroblogAPI):
             except (DMError, IndexError):
                 pass  # (added all the same: it shows once they follow me)
 
-    @api(read_only=True)
+    @api(read_only=True, needs="read-private")
     def circle_invites(self) -> list[dict]:
         """[{"id", "name", "identity", "by"}]: circles I was added to and can't see yet."""
         have = {c["id"] for c in self.circles(None)}
@@ -1023,7 +1023,7 @@ class Profile(ChatAPI, MicroblogAPI):
                  "by": self.app.name(v["from"]) or ""}
                 for cid, v in self.repo.dm.st.get("circle_invites", {}).items() if cid not in have]
 
-    @api
+    @api(needs="message")
     def circle_join(self, cid: str):
         """Accept: follow who added me (privately) and take the circle's welcome."""
         v = self.repo.dm.st.get("circle_invites", {}).get(cid)
@@ -1032,19 +1032,19 @@ class Profile(ChatAPI, MicroblogAPI):
         self.app.follow(v["from"], v["loc"], public=False)
         self.sync()
 
-    @api
+    @api(needs="message")
     def circle_remove(self, cid: CircleId, identity: IdentityId):
         self.repo.circles.remove(cid, [identity])
 
-    @api
+    @api(needs="message")
     def circle_admin(self, cid: CircleId, identity: IdentityId, on: bool):
         self.repo.circles.set_admin(cid, identity, on)
 
-    @api
+    @api(needs="message")
     def circle_rotation(self, cid: CircleId, ms: int):
         self.repo.circles.set_rotation(cid, int(ms))
 
-    @api
+    @api(needs="message")
     def circle_leave(self, cid: CircleId):
         self.repo.circles.leave(cid)
         self.repo.circles.forget(cid)
@@ -1063,13 +1063,13 @@ class Profile(ChatAPI, MicroblogAPI):
 
     # --- devices ---------------------------------------------------------------------------
 
-    @api(read_only=True)
+    @api(read_only=True, needs="read")
     def devices(self) -> list[dict]:
         """This identity's devices (from its authority)."""
         return [{**d, "wid": b32(d["wid"]), "device": b32(d["device"]) if d["device"] else None}
                 for d in self.repo.devices()]
 
-    @api
+    @api(needs="devices")
     def set_device_box(self, wid: str, on: bool):
         """(Admin.) Trust a device with messages and circles, or stop (C.K.2):
         published with the next flush. A device trusted again gets the keys
@@ -1078,7 +1078,7 @@ class Profile(ChatAPI, MicroblogAPI):
         self._require_admin("change what devices may read")
         self.repo.set_device_box(unb32(wid), bool(on))
 
-    @api
+    @api(needs="devices")
     def revoke_device(self, wid: str):
         """(Admin.) Revoke a lost or retired device: its writer (after what it
         published: needs the network), publisher and admin keys, in one
@@ -1089,26 +1089,26 @@ class Profile(ChatAPI, MicroblogAPI):
         repo.pull(self._home_fetcher(repo))
         repo.revoke_device(unb32(wid))
 
-    @api(read_only=True)
+    @api(read_only=True, needs="read")
     def box_backup(self) -> dict:
         """Whether a box backup key is set up (C.B.2)."""
         return {"set": self.repo.box_backup() is not None}
 
-    @api
+    @api(needs="secret")
     def set_box_backup(self) -> dict:
         """A new box backup key (any old one is retired): {"key"}, shown once.
         With it, a device that took over after every device was lost can
         read the box again (follows, drafts, backed-up messages)."""
         return {"key": self.repo.set_box_backup().hex()}
 
-    @api
+    @api(needs="secret")
     def restore_box(self, key: str) -> dict:
         """Open the box again with the backup key, then merge the message
         history backed up in it: {"keys", "messages"}."""
         n = self.repo.restore_box(parse_recovery_key(key, "a box backup key"))
         return {"keys": n, "messages": self.repo.dm.restore()}
 
-    @api
+    @api(needs="secret")
     def replace_controller(self, recovery_key: str):
         """With the recovery key: a new controller generation in which this
         device is the controller and the only admin and publisher, every
@@ -1120,7 +1120,7 @@ class Profile(ChatAPI, MicroblogAPI):
                              repo.keys.get("label") or "device")
         return {"recovery": [k.seed.hex() for k in new]}
 
-    @api
+    @api(needs="follow")
     def follow(self, identity: str, location: str):
         """Follow; with witnesses configured (`set_witnesses`), first check
         that enough of them saw the same identity at that location (C.B.9)."""
@@ -1136,7 +1136,7 @@ class Profile(ChatAPI, MicroblogAPI):
                       auth, loc, int(w.get("k") or 1))
         self.app.follow(iid, loc)
 
-    @api
+    @api(needs="settings")
     def set_witnesses(self, witnesses: list[dict], k: int = 1) -> dict:
         """Your own witnesses ([{"url", "key"}]), and how many must agree on
         a new account before you follow it. [] turns the check off."""
@@ -1148,7 +1148,7 @@ class Profile(ChatAPI, MicroblogAPI):
         self._save(witnesses={"list": clean, "k": int(k)})
         return self.settings["witnesses"]
 
-    @api(read_only=True)
+    @api(read_only=True, needs="read")
     def services(self) -> dict:
         """The identity's live services (C.B.9), this reader's witnesses, and
         this device's push service (C.L: never needed; it wakes the device
@@ -1162,7 +1162,7 @@ class Profile(ChatAPI, MicroblogAPI):
                 if p else None,
                 "admin": self.repo.is_admin}
 
-    @api
+    @api(needs="settings")
     def set_push(self, url: str | None = None, key: str | None = None) -> dict:
         """This device's push service (anyone's: it learns only when this
         device is woken), or none: then the app polls."""
@@ -1173,7 +1173,7 @@ class Profile(ChatAPI, MicroblogAPI):
             self.repo.dm.set_push(None)
         return self.services()
 
-    @api
+    @api(needs="settings")
     def set_push_channel(self, channel: dict | None) -> dict:
         """Be woken through the phone's or browser's platform (the token or
         subscription it handed the app: {"kind": "apns"|"fcm", "token"} or
@@ -1182,12 +1182,12 @@ class Profile(ChatAPI, MicroblogAPI):
         self.repo.dm.watch()
         return self.services()
 
-    @api
+    @api(needs="secret")
     def push_info(self) -> dict | None:
         """{"url", "key" (bytes), "mailbox"} for the app's waiter, or None."""
         return self.repo.dm.push_info()
 
-    @api
+    @api(needs="settings")
     def set_services(self, services: list[dict]):
         """(Admin.) Replace the identity's service list: [{"kind": "inbox" or
         "prekeys", "url", "key" (the service's key, as it printed it)}]."""
@@ -1195,13 +1195,13 @@ class Profile(ChatAPI, MicroblogAPI):
                                 for s in services])
         return self.services()
 
-    @api
+    @api(needs="settings")
     def set_delivery(self, identity: IdentityId, mode: str):
         """Per conversation: "live" (their inbox if they have one, else
         published), "required" (their inbox or nothing), "static"."""
         self.repo.dm.set_delivery(identity, mode)
 
-    @api(read_only=True)
+    @api(read_only=True, needs="read-private")
     def following(self) -> list[dict]:
         """Accounts this identity follows: [{"identity", "name", "location",
         "public" (a public follow record, not just the box), "muted"}]."""
@@ -1212,11 +1212,11 @@ class Profile(ChatAPI, MicroblogAPI):
                for iid, locs in app.following().items()]
         return sorted(out, key=lambda f: (f["name"].lower(), f["identity"]))
 
-    @api
+    @api(needs="follow")
     def unfollow(self, identity: IdentityId):
         self.app.unfollow(identity)
 
-    @api(read_only=True)
+    @api(read_only=True, needs="read")
     def preferences(self) -> dict:
         """Identity-wide settings: {"public_follows", "message_backup",
         "rooms_in_list"} (in the personal box) and "aggregate" (in the
@@ -1225,38 +1225,38 @@ class Profile(ChatAPI, MicroblogAPI):
         return {**self.app.settings(), "public_follows": self.app.host.follows.public(), **self.chat.settings(),
                 "aggregate": self.repo.authority.aggregate}
 
-    @api
+    @api(needs="settings")
     def set_aggregate(self, level: str | None):
         """(Admin.) Consent to aggregation services: None, "index" (they may
         point to your posts) or "serve" (also serve copies of them)."""
         self.repo.set_aggregate(level or None)
         return self.preferences()
 
-    @api
+    @api(needs="settings")
     def set_public_follows(self, on: bool):
         """"Publish who I follow" (off: follows are sealed in the box)."""
         self.app.set_public_follows(bool(on))
         return self.preferences()
 
-    @api(read_only=True)
+    @api(read_only=True, needs="read-private")
     def messages_missing(self) -> bool:
         """This device was restored without its messages (`Repo.private_missing`)."""
         return self.repo.private_missing
 
-    @api
+    @api(needs="message")
     def restart_messages(self) -> dict:
         """Start this device's messages again (`Repo.restart_private`):
         {"elsewhere": whether another device will send the box's keys}."""
         return {"elsewhere": self.repo.restart_private(self.client.private_vault_anew())}
 
-    @api
+    @api(needs="devices")
     def start_new_box(self):
         """(No device or backup key holds the box's keys.) A new box: what
         the old keys sealed stays unreadable."""
         self._require_admin("start a new box")
         self.repo.start_new_box()
 
-    @api(read_only=True)
+    @api(read_only=True, needs="read")
     def storage(self) -> dict:
         """What this device keeps (`coulomb.keep`): {"kinds": [{"name",
         "label", "private", "sizes"}] (the core's and the parts'), "policy":
@@ -1273,7 +1273,7 @@ class Profile(ChatAPI, MicroblogAPI):
                           for k in keep.kinds(st)],
                 "policy": keep.policy(st), "bytes": keep.usage(st, items)}
 
-    @api
+    @api(needs="settings")
     def set_storage(self, kind: str, days: int | None, mb: int | None) -> dict:
         """Limit what this device keeps of one kind (`storage()["kinds"]`); applied at once."""
         from coulomb import keep
@@ -1291,13 +1291,13 @@ class Profile(ChatAPI, MicroblogAPI):
 
     # --- public rooms (chat.rooms) -----------------------------------------------------------
 
-    @api(read_only=True)
+    @api(read_only=True, needs="read-private")
     def delivery(self, identity: IdentityId) -> dict:
         iid = identity
         auth = self.repo.dm.authority(iid)
         return {"mode": self.repo.dm.delivery(iid), "inbox": bool(auth and auth.service("inbox"))}
 
-    @api
+    @api(needs="sync")
     def sync(self) -> int:
         """Fetch followed accounts; returns how many new entries arrived."""
         reps = self.app.sync()

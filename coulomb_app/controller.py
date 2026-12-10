@@ -104,7 +104,7 @@ class Client:
         p = self.base / "client.json"
         return json.loads(p.read_text()) if p.exists() else {}
 
-    @api
+    @api(needs="sync")
     def use(self, pid: str):
         """Remember `pid` as the identity shown first next time."""
         self.profile(pid)
@@ -112,7 +112,7 @@ class Client:
         write_atomic(self.base / "client.json", json.dumps({**self._client_settings, "active": pid}).encode(),
                      mode=0o644)
 
-    @api(read_only=True)
+    @api(read_only=True, needs="read")
     def overview(self) -> dict:
         """Everything the UI needs to start: "new" (no identity yet),
         "locked" (a browser: passphrase needed) or "ready"; whether creating
@@ -146,7 +146,7 @@ class Client:
         self.use(p.pid)
         return p.pid, out
 
-    @api
+    @api(needs="secret")
     def create(self, name: str, location: str, destinations: list[dict] = (), bio: str | None = None,
                passphrase: str | None = None) -> dict:
         """A new identity. Returns {"id", "recovery"}: the recovery keys (hex)
@@ -159,7 +159,7 @@ class Client:
                                      list(destinations), passphrase)
         return {"id": pid, "recovery": rec}
 
-    @api
+    @api(needs="secret")
     def create_from_invite(self, name: str, invite: str, site: str = "", bio: str | None = None,
                            passphrase: str | None = None) -> dict:
         """A new identity on a content host, from an invite link
@@ -183,7 +183,7 @@ class Client:
         pid, rec = self._new_profile(lambda p: p.create_hosted(name, inv, site, bio), [], passphrase)
         return {"id": pid, "recovery": rec, "location": self.profile(pid).repo.authority.locations[0]}
 
-    @api
+    @api(needs="secret")
     def join_with_code(self, code: str, label: str = "phone", passphrase: str | None = None) -> dict:
         """Join an identity with the add-device code another device of yours
         made (Devices → Add a device): everything comes from the code. The
@@ -203,7 +203,7 @@ class Client:
         out = self.profile(pid).send_join_request(c["key"], req)
         return {"id": pid, "request": req, **out}
 
-    @api
+    @api(needs="secret")
     def join(self, identity: str, location: str, destinations: list[dict] = (), label: str = "phone",
              passphrase: str | None = None) -> dict:
         """Join an identity from another device. Returns {"id", "request"}:
@@ -217,7 +217,7 @@ class Client:
                                      list(destinations), passphrase)
         return {"id": pid, "request": req}
 
-    @api
+    @api(needs="secret")
     def recover(self, identity: str, location: str, recovery_key: str, destinations: list[dict] = (),
                 passphrase: str | None = None) -> dict:
         """Every device lost (or one stolen): set up this device for the
@@ -236,7 +236,7 @@ class Client:
                                      list(destinations), passphrase)
         return {"id": pid, "recovery": rec}
 
-    @api
+    @api(needs="devices")
     def remove_identity(self, pid: str):
         """Forget an identity on this device: its keys, store and secrets
         here are deleted (its site and other devices are untouched)."""
@@ -250,7 +250,7 @@ class Client:
                          json.dumps({**self._client_settings, "active": rest[0] if rest else None}).encode(),
                          mode=0o644)
 
-    @api
+    @api(needs="sync")
     def flush(self, pid: str | None = None) -> dict:
         """Publish what's pending, for one identity or all of them; returns
         {pid: status}. Never raises for network trouble (it's in the status)."""
@@ -301,14 +301,14 @@ class Client:
         self._private_vault = Vault(key)
         return self._private_vault
 
-    @api(read_only=True)
+    @api(read_only=True, needs="read")
     def private_state(self) -> str:
         """"shared" (no separate private tier here), "open" or "locked"."""
         if self.private_master is None:
             return "shared"
         return "open" if self._private_vault is not None else "locked"
 
-    @api
+    @api(needs="settings")
     def unlock_private(self):
         """Open the private tier (messages, rooms, circles): raises Locked
         until the platform has the user (a screen unlock, Face ID)."""
@@ -319,7 +319,7 @@ class Client:
             if p._app is not None and v is not SAME:
                 p._app.repo.unlock_private(v)
 
-    @api
+    @api(needs="sync")
     def lock_private(self) -> bool:
         """Close the private tier: its keys and messages leave memory."""
         if self.private_master is None or self._private_vault is None:
@@ -330,12 +330,12 @@ class Client:
         self._private_vault = None
         return True
 
-    @api
+    @api(needs="sync")
     def app_hidden(self):
         """The app went to the background (or its window was hidden)."""
         self._hidden_at = time.monotonic()
 
-    @api
+    @api(needs="sync")
     def app_shown(self):
         """The app is in front again: the private tier closes if it was away
         longer than `private_lock_after` (C.K.4); it stays open while in use."""
@@ -347,7 +347,7 @@ class Client:
         """Seconds in the background before the private tier closes (this device's setting)."""
         return 60 * self._client_settings.get("private_lock_minutes", PRIVATE_LOCK_MINUTES)
 
-    @api
+    @api(needs="settings")
     def set_private_lock(self, minutes: int):
         if minutes not in PRIVATE_LOCK_CHOICES:
             raise ValueError(f"one of {PRIVATE_LOCK_CHOICES} minutes")
@@ -395,7 +395,7 @@ class Client:
         """(Browser.) Protect this client with a passphrase (before its first identity)."""
         self.master, self._vault = PassphraseMaster(self.base, passphrase), None
 
-    @api
+    @api(needs="secret")
     def unlock(self, passphrase: str):
         """(Browser.) Unlock with the passphrase; a wrong one raises ValueError."""
         master = PassphraseMaster(self.base, passphrase)
@@ -422,7 +422,7 @@ class Client:
         self.master, self._vault = KeyMaster(key), vault
         self._migrate()
 
-    @api
+    @api(needs="secret")
     def change_passphrase(self, old: str, new: str):
         """(Browser, web front end.) A new passphrase; the old one must be
         right. Only the wrapping of the master key changes."""
@@ -449,7 +449,7 @@ class Client:
             raise Locked("locked")
         return key
 
-    @api(read_only=True)
+    @api(read_only=True, needs="read")
     def security(self) -> dict:
         m = self.master
         return {"store": m.kind if m else "locked", "secure": bool(m and m.secure),

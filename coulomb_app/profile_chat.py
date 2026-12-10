@@ -20,14 +20,14 @@ from .profile_common import _cursor, _cursor_of, _images
 
 
 class ChatAPI:
-    @api
+    @api(needs="settings")
     def set_message_backup(self, on: bool):
         """Keep message history in the personal box (readable by every device
         of yours, at the cost of forward secrecy for that history)."""
         self.chat.set_message_backup(bool(on))
         return self.preferences()
 
-    @api(read_only=True)
+    @api(read_only=True, needs="read-private")
     def conversations(self) -> list[dict]:
         """[{"identity", "name", "at", "last", "unread"}], newest first."""
         return [{"identity": identity_text(c["peer"]), "name": c["name"], "at": c["at"], "last": c["last"],
@@ -51,7 +51,7 @@ class ChatAPI:
         conv = conv.strip()
         return parse_identity(conv) if conv.startswith("c1i") else conv
 
-    @api(read_only=True)
+    @api(read_only=True, needs="read-private")
     def conversation(self, identity: str, limit: int | None = None, before: str | None = None,
                      after: str | None = None) -> list[dict]:
         """[{"id", "ref", "at", "mine", "text", "edited", "deleted", "reactions":
@@ -60,7 +60,7 @@ class ChatAPI:
         `conversation_page`)."""
         return self.conversation_page(identity, limit, before, after)["messages"]
 
-    @api(read_only=True)
+    @api(read_only=True, needs="read-private")
     def conversation_page(self, identity: IdentityId, limit: int | None = 50, before: str | None = None,
                           after: str | None = None) -> dict:
         """{"messages": the newest `limit` older than `before` (a cursor) and
@@ -71,7 +71,7 @@ class ChatAPI:
         return {"messages": [self._msg(m) for m in got], "older": _cursor_of(got) if more else None,
                 "from": _cursor_of(got)}
 
-    @api(read_only=True)
+    @api(read_only=True, needs="read-private")
     def find_message(self, conv: Conversation, ref: str) -> dict | None:
         """One message of a conversation or group, by its ref (for a reply or an edit of one not shown)."""
         try:
@@ -82,7 +82,7 @@ class ChatAPI:
             return None
         return self._msg(self.chat._shown(x))
 
-    @api(read_only=True)
+    @api(read_only=True, needs="read-private")
     def search_messages(self, q: str, limit: int = 20, before: str | None = None, wait: float = 8.0) -> dict:
         """Messages, circle posts and room messages with every word of `q`,
         as they read now, newest first, from this device's own index
@@ -128,12 +128,12 @@ class ChatAPI:
         out = [{k: v for k, v in r.items() if k != "place"} for r in got]
         return {"results": out, "more": f"{more[0]}.{bytes(more[1]).hex()}" if more else None, "remote": remote}
 
-    @api(read_only=True)
+    @api(read_only=True, needs="read")
     def search_hosts(self) -> list[dict]:
         """Your other devices that could search for this one: [{"wid", "label"}]."""
         return self.chat.search.hosts()
 
-    @api(read_only=True)
+    @api(read_only=True, needs="read")
     def search_policy(self) -> dict:
         """What this device indexes for search, and about how much room it takes:
         {"messages", "circles", "rooms" (bools), "days", "max_mb" (None: no
@@ -141,7 +141,7 @@ class ChatAPI:
         u = self.chat.search.usage()
         return {**u["policy"], "bytes": u["bytes"]}
 
-    @api
+    @api(needs="settings")
     def set_search_policy(self, messages: bool, circles: bool, rooms: bool, days: int | None,
                           max_mb: int | None, remote: str | None = None, answer: bool = True) -> dict:
         """Change what this device indexes, which of your devices it also
@@ -150,49 +150,49 @@ class ChatAPI:
                                     remote=remote or None, answer=answer)
         return self.search_policy()
 
-    @api
+    @api(needs="message")
     def mark_read(self, conv: Conversation):
         self.chat.mark_read(conv)
 
-    @api(read_only=True)
+    @api(read_only=True, needs="read-private")
     def chat_health(self, conv: Conversation) -> dict:
         """{"state": "ok" | "catching-up" | "waiting" | "stuck", "unopened": n}: whether this
         device can read the conversation (see `Messenger.health`)."""
         return self.chat.health(conv)
 
-    @api
+    @api(needs="message")
     def fix_chat(self, conv: Conversation) -> str:
         """Ask again now for messages that couldn't be opened, or to be added back to a group."""
         return self.chat.fix(conv)
 
-    @api
+    @api(needs="message")
     def dismiss_unopened(self, mid: HexBytes) -> bool:
         """Stop trying a message that couldn't be opened."""
         return self.chat.dismiss_unopened(mid)
 
-    @api(read_only=True)
+    @api(read_only=True, needs="read-private")
     def chat_away(self) -> dict | None:
         """{"from", "to"} (ms) if this device was away long enough that some messages may be gone."""
         return self.chat.away()
 
-    @api
+    @api(needs="message")
     def dismiss_away(self):
         self.chat.dismiss_away()
 
-    @api
+    @api(needs="message")
     def react_message(self, conv: Conversation, ref: HexBytes, key: str, on: bool = True):
         self.chat.react_message(conv, ref, key, bool(on))
 
-    @api
+    @api(needs="message")
     def edit_message(self, conv: Conversation, ref: HexBytes, text: str):
         self.chat.edit_message(conv, ref, text)
 
-    @api
+    @api(needs="message")
     def delete_message(self, conv: Conversation, ref: HexBytes):
         """Delete a message of yours for everyone (their devices drop it)."""
         self.chat.delete_message(conv, ref)
 
-    @api(read_only=True)
+    @api(read_only=True, needs="read-private")
     def groups(self) -> dict:
         """{"groups": [{"id", "name", "members", "at", "last", "unread", "kind"}],
         "can_create", "kind"}: "kind" of a new group is "mls" with a sequencer
@@ -201,7 +201,7 @@ class ChatAPI:
                 "groups": [{"id": g["id"], "name": g["name"], "members": len(g["members"]), "at": g["at"],
                             "last": g["last"], "unread": g["unread"], "kind": g["kind"]} for g in self.chat.groups()]}
 
-    @api(read_only=True)
+    @api(read_only=True, needs="read-private")
     def group(self, gid: str, limit: int | None = None, before: str | None = None, after: str | None = None) -> dict:
         """{"id", "name", "code", "members": [{"identity", "name", "me"}],
         "messages": [{"id", "at", "mine", "text", "from", "name"} or {"id",
@@ -223,28 +223,28 @@ class ChatAPI:
             members, key=lambda x: (not x["me"], x["name"].lower() or x["identity"])), "messages": msgs,
             "older": older, "from": first}
 
-    @api
+    @api(needs="message")
     def create_group(self, name: str, identities: list[str]) -> dict:
         """An end-to-end encrypted group (MLS, C.B.9) with you and people you follow."""
         return {"id": self.chat.create_group(name, [parse_identity(i.strip()) for i in identities])}
 
-    @api
+    @api(needs="message")
     def send_group(self, gid: str, text: str, reply: HexBytes | None = None, images: list[dict] = ()):
         self.chat.send_group(gid, text, reply, _images(images))
 
-    @api
+    @api(needs="message")
     def group_add(self, gid: str, identity: IdentityId):
         self.chat.group_add(gid, identity)
 
-    @api
+    @api(needs="message")
     def group_remove(self, gid: str, identity: IdentityId):
         self.chat.group_remove(gid, identity)
 
-    @api
+    @api(needs="message")
     def leave_group(self, gid: str):
         self.chat.leave_group(gid)
 
-    @api(read_only=True)
+    @api(read_only=True, needs="read-private")
     def chats(self, kind: str | None = None) -> list[dict]:
         """Conversations, groups and rooms, most recent activity first:
         [{"kind": "person" | "group" | "room", "id" (identity, group id or
@@ -269,7 +269,7 @@ class ChatAPI:
             out.append(row)
         return out
 
-    @api
+    @api(needs="sync")
     def receive(self, everyone: bool = False) -> dict:
         """What's new in chat only: the sites of the people I'm talking with
         (`everyone`: of everyone I follow too, who may start a conversation),
@@ -280,21 +280,21 @@ class ChatAPI:
         self.app.sync(only=None if everyone else self.chat.peers())
         return {"changed": self.chat.mark() != before, "unread": self.unread()}
 
-    @api(read_only=True)
+    @api(read_only=True, needs="read-private")
     def unread(self) -> int:
         """Chats with something new for me (a room: replies to me and mentions)."""
         return sum(1 for c in self.chat.chats() if (c["to_me"] if c["kind"] == "room" else c["new"]))
 
-    @api
+    @api(needs="settings")
     def set_rooms_in_list(self, mode: str) -> dict:
         self.chat.set_rooms_in_list(mode)
         return self.preferences()
 
-    @api
+    @api(needs="message")
     def mark_room_read(self, rid: ObjectId):
         self.chat.rooms.mark_read(rid)
 
-    @api(read_only=True)
+    @api(read_only=True, needs="read")
     def rooms(self) -> dict:
         """{"can_create": (a sequencer among my services), "rooms": [{"id",
         "name", "about", "code", "owner"}]}: rooms not read yet have no name."""
@@ -307,7 +307,7 @@ class ChatAPI:
         return {"can_create": self.repo.authority.service("sequencer") is not None,
                 "rooms": sorted(out, key=lambda x: (x["name"].lower(), x["id"]))}
 
-    @api(read_only=True)
+    @api(read_only=True, needs="read")
     def room(self, rid: ObjectId, limit: int | None = None, before: str | None = None, after: str | None = None) -> dict:
         """{"id", "name", "about", "code", "owner", "ready", "messages": [{"id",
         "from", "name", "at", "text", "edited", "mine", "reply": {"id",
@@ -364,7 +364,7 @@ class ChatAPI:
                 "messages": [shown(m) for m in msgs if not gone(m)],
                 "older": older, "from": first, "withheld": withheld}
 
-    @api(read_only=True)
+    @api(read_only=True, needs="read")
     def room_message(self, rid: ObjectId, mid: ObjectId) -> dict | None:
         """One message of a room, by its id (for a reply to one not shown)."""
         r, room = self.chat.rooms, rid
@@ -377,13 +377,13 @@ class ChatAPI:
                 "reply": None, "hidden": m["hidden"], "images": [], "link": None,
                 "withheld": self._withheld(m["id"]) if m["mine"] else None}
 
-    @api
+    @api(needs="message")
     def create_room(self, name: str, about: str = "", listed: bool = True) -> dict:
         """A public room (anyone can read it), ordered by your sequencer;
         `listed`: in its list of rooms (else found by its address only)."""
         return {"id": object_text(self.chat.rooms.create(name, about, bool(listed)))}
 
-    @api(read_only=True)
+    @api(read_only=True, needs="read")
     def listed_rooms(self) -> list[dict]:
         """The rooms your sequencer lists (each checked against its owner's
         site): [{"id", "code", "name", "about", "owner", "at", "joined"}]."""
@@ -392,32 +392,32 @@ class ChatAPI:
                  "owner": identity_text(x["owner"]), "at": x["at"], "joined": x["room"] in joined}
                 for x in self.chat.rooms.listed()]
 
-    @api
+    @api(needs="message")
     def room_hide(self, rid: ObjectId, msg: ObjectId, on: bool = True):
         self.chat.rooms.hide(rid, msg, bool(on))
 
-    @api
+    @api(needs="message")
     def room_ban(self, rid: ObjectId, identity: IdentityId, on: bool = True):
         self.chat.rooms.ban(rid, identity, bool(on))
 
-    @api
+    @api(needs="message")
     def room_mod(self, rid: ObjectId, identity: IdentityId, on: bool = True):
         self.chat.rooms.set_mod(rid, identity, bool(on))
 
-    @api
+    @api(needs="message")
     def join_room(self, code: str) -> dict:
         return {"id": object_text(self.chat.rooms.join(code))}
 
-    @api
+    @api(needs="message")
     def leave_room(self, rid: ObjectId):
         self.chat.rooms.leave(rid)
 
-    @api
+    @api(needs="message")
     def say(self, rid: ObjectId, text: str, reply: ObjectId | None = None, images: list[dict] = ()) -> str:
         return object_text(self.chat.rooms.say(rid, text,
                                                reply, _images(images)))
 
-    @api(read_only=True)
+    @api(read_only=True, needs="read-private")
     def message_image(self, conv: str, ref: str, i: int) -> dict | None:
         """{"data": base64, "mime"} of a message's `i`th image (a conversation
         or group: sealed, opened here; a room: `ref` is the message's id)."""
@@ -433,19 +433,19 @@ class ChatAPI:
             return None
         return {"data": base64.b64encode(got[0]).decode(), "mime": got[1]}
 
-    @api
+    @api(needs="message")
     def room_react(self, rid: ObjectId, msg: ObjectId, key: str, on: bool = True):
         self.chat.rooms.react(rid, msg, key, bool(on))
 
-    @api
+    @api(needs="message")
     def room_edit(self, msg: ObjectId, text: str):
         self.chat.rooms.edit(msg, text)
 
-    @api
+    @api(needs="message")
     def room_delete(self, msg: ObjectId):
         self.chat.rooms.delete(msg)
 
-    @api
+    @api(needs="message")
     def send_message(self, identity: IdentityId, text: str, reply: str | None = None, images: list[dict] = ()):
         """End-to-end encrypted to every device of theirs and yours (C.B.7).
         `reply`: the ref of the message this answers; `images`: [{"data":

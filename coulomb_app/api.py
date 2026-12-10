@@ -1,10 +1,15 @@
 """The UI's API (`controller`): which methods it may call by name, and ids
 as text at the boundary.
 
-A method the UI calls is marked `@api` (or `@api(read_only=True)`: safe to
-run while another call is writing). That mark is the whole registry: the
-controller and the browser's worker list what's marked, so a method can't
-be callable in one place and missing from another.
+A method the UI calls is marked `@api(needs=...)` (and `read_only=True`
+when it's safe to run while another call is writing). That mark is the
+whole registry: the controller, the browser's worker and the command line
+(`coulomb-app`) list what's marked, so a method can't be callable in one
+place and missing from another.
+
+`needs` says what a caller must be allowed, so a script or a bot can be
+given less than everything (`NEEDS`); there's no default, so nothing is
+callable without saying.
 
 The UI passes ids as text. A parameter annotated with one of the id types
 here arrives converted (`IdentityId`: "c1i…" → bytes; `ObjectId`: an
@@ -95,8 +100,24 @@ def _converters(fn) -> dict:
     return {name: c for name, h in hints.items() if name != "return" and (c := _converter(h)) is not None}
 
 
-def api(fn=None, *, read_only: bool = False):
+NEEDS = {
+    "read": "public things and this device's own state (profiles, status, devices, settings)",
+    "read-private": "what only you can read: messages, circles, timelines, bookmarks, drafts, follows",
+    "post": "post, edit, delete, react, repost, label, report, the profile",
+    "message": "send and manage messages, groups, rooms and circles",
+    "follow": "follow, unfollow, mute, choose labelers",
+    "sync": "fetch what's new, publish what's pending",
+    "settings": "change settings, services and site addresses",
+    "devices": "approve, trust and revoke devices",
+    "secret": "make or use keys, codes and credentials (recovery, backup, add-device, destinations, setup)",
+}
+
+
+def api(fn=None, *, needs: str, read_only: bool = False):
     """Mark a method the UI may call (see the module's docstring)."""
+    if needs not in NEEDS:
+        raise ValueError(f"@api needs one of {', '.join(NEEDS)}, not {needs!r}")
+
     def mark(f):
         state: dict = {}
 
@@ -114,17 +135,19 @@ def api(fn=None, *, read_only: bool = False):
                 return f(*bound.args, **bound.kwargs)
             return f(self, *args, **kw)
 
-        method.api = {"read_only": read_only}
+        method.api = {"read_only": read_only, "needs": needs}
         return method
 
     return mark(fn) if fn is not None else mark
 
 
-def api_methods(cls, read_only: bool | None = None) -> set[str]:
-    """Names of `cls`'s methods marked `@api` (only those `read_only`, if given)."""
+def api_methods(cls, read_only: bool | None = None, needs: set[str] | None = None) -> set[str]:
+    """Names of `cls`'s methods marked `@api` (only those `read_only`, or
+    whose `needs` is among these, if given)."""
     out = set()
     for name in dir(cls):
         meta = getattr(getattr(cls, name, None), "api", None)
-        if isinstance(meta, dict) and (read_only is None or meta["read_only"] == read_only):
+        if isinstance(meta, dict) and (read_only is None or meta["read_only"] == read_only) \
+                and (needs is None or meta["needs"] in needs):
             out.add(name)
     return out

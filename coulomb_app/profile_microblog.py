@@ -20,7 +20,7 @@ from .profile_common import (
 
 
 class MicroblogAPI:
-    @api
+    @api(needs="post")
     def post(self, text: str, reply_to: ObjectId | None = None, quote: ObjectId | None = None,
              images: list[dict] = (), circle: str | None = None) -> str:
         """Commit a post on this device (instant, offline-safe); `flush`
@@ -32,17 +32,17 @@ class MicroblogAPI:
                                          quote, imgs,
                                          circle=_cid(circle) if circle else None))
 
-    @api(read_only=True)
+    @api(read_only=True, needs="read-private")
     def view(self, route: list) -> dict:
         v = self.app.view(list(route))
         return _unhidden(v, self.hidden) if self.hidden is not None else v
 
-    @api(read_only=True)
+    @api(read_only=True, needs="read")
     def unseen(self) -> int:
         """Notifications that arrived since they were last looked at."""
         return self.app.unseen()
 
-    @api(read_only=True)
+    @api(read_only=True, needs="read-private")
     def blob(self, oid: ObjectId, fetch: bool = False) -> str | None:
         """An image this device holds, base64 (ours, or a followed account's).
         `fetch`: if it isn't held, from its owner's site."""
@@ -53,28 +53,28 @@ class MicroblogAPI:
             return None
         return base64.b64encode(data).decode()
 
-    @api
+    @api(needs="post")
     def like(self, eid: ObjectId, on: bool = True):
         (self.app.like if on else self.app.unlike)(eid)
 
-    @api
+    @api(needs="post")
     def repost(self, eid: ObjectId, on: bool = True):
         (self.app.repost if on else self.app.unrepost)(eid)
 
-    @api
+    @api(needs="post")
     def delete(self, eid: ObjectId):
         self.app.delete(eid)
 
-    @api
+    @api(needs="post")
     def edit_post(self, eid: ObjectId, text: str):
         self.app.edit_post(eid, text)
 
-    @api
+    @api(needs="post")
     def react(self, eid: ObjectId, key: str, on: bool = True):
         """React to a post with an emoji (public, like a like)."""
         self.app.react(eid, key, bool(on))
 
-    @api
+    @api(needs="settings")
     def set_syndication(self, websub: str = "", webmention: str = "", bridgy: bool = False,
                         mentions: bool = False):
         """Open-web pieces (all off by default): a WebSub hub, a webmention
@@ -82,7 +82,7 @@ class MicroblogAPI:
         self.app.set_syndication(websub or None, webmention or None, bool(bridgy), bool(mentions))
         return self.preferences()
 
-    @api
+    @api(needs="post")
     def save_draft(self, text: str, reply_to: ObjectId | None = None, quote: ObjectId | None = None,
                    draft: HexBytes | None = None) -> str:
         """Keep an unpublished post in the personal box (all your devices)."""
@@ -90,37 +90,37 @@ class MicroblogAPI:
                                 quote, draft)
         return d.hex()
 
-    @api(read_only=True)
+    @api(read_only=True, needs="read-private")
     def drafts(self) -> list[dict]:
         return [{"id": d.hex(), "text": r.get("text", ""),
                  "reply_to": object_text(r["reply_to"]) if isinstance(r.get("reply_to"), bytes) else None,
                  "quote": object_text(r["quote"]) if isinstance(r.get("quote"), bytes) else None}
                 for d, r in self.app.drafts()]
 
-    @api
+    @api(needs="post")
     def delete_draft(self, draft: HexBytes):
         self.app.delete_draft(draft)
 
-    @api
+    @api(needs="read-private")
     def labelers(self) -> list[dict]:
         """[{"identity", "name", "location", "actions"}]: whose labels I apply."""
         app = self.app
         return [{"identity": identity_text(i), "name": app.name(i), "location": (v["locations"] or [""])[0],
                  "actions": v["actions"]} for i, v in app.labelers().items()]
 
-    @api
+    @api(needs="follow")
     def set_labeler(self, identity: IdentityId, location: str | None = None, actions: dict | None = None, on: bool = True):
         """Apply a labeler's labels (C.A.5): {value: hide|warn|blur|show} over the defaults."""
         self.app.set_labeler(identity, normalize_location(location) if location else None,
                              actions, bool(on))
         return self.labelers()
 
-    @api
+    @api(needs="post")
     def report(self, subject: str, reason: str, note: str | None = None) -> int:
         """Report a post (c1o…) or an account (c1i…) to my labelers, encrypted. Returns how many got it."""
         return len(self.app.report(_subject(subject), reason, note))
 
-    @api
+    @api(needs="post")
     def label(self, subject: str, value: str, on: bool = True, note: str | None = None) -> list[str]:
         """Label a post or an account (for whoever applies my labels), or
         withdraw it; returns my labels on it."""
@@ -130,17 +130,17 @@ class MicroblogAPI:
         self.app.label(_subject(subject), value, bool(on), note)
         return self.my_labels(subject)
 
-    @api
+    @api(needs="read-private")
     def my_labels(self, subject: str) -> list[str]:
         return self.app.my_labels(_subject(subject))
 
-    @api
+    @api(needs="settings")
     def set_labeling(self, on: bool):
         """Offer a Label action on others' posts and accounts."""
         self.app.set_labeling(bool(on))
         return self.preferences()
 
-    @api
+    @api(needs="read-private")
     def reports(self) -> list[dict]:
         """Reports sent to me: [{"from", "name", "at", "subject", "reason", "note"}], newest first."""
         from chat.history import of
@@ -158,17 +158,17 @@ class MicroblogAPI:
                                 "note": str(inner.get("note", ""))})
         return sorted(out, key=lambda r: r["at"], reverse=True)
 
-    @api
+    @api(needs="follow")
     def mute(self, identity: IdentityId, on: bool = True):
         """Hide an account from Home and notifications (private, in the box)."""
         self.app.mute(identity, bool(on))
 
-    @api
+    @api(needs="post")
     def bookmark(self, eid: ObjectId, on: bool = True):
         """Bookmark a post (private, in the box); route ["bookmarks"] lists them."""
         self.app.bookmark(eid, bool(on))
 
-    @api(read_only=True)
+    @api(read_only=True, needs="read-private")
     def timeline(self, n: int = 50) -> list[Post]:
         app = self.app
         out = []
