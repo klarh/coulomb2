@@ -135,11 +135,14 @@ def csrf(sess) -> str:
     return f"<input type=hidden name=csrf value='{sess.csrf}'>"
 
 
-def button(sess, action: str, label: str, back: str, cls: str = "quiet", tip: str = "", **fields) -> str:
-    """A one-button form. `label` is HTML (escape what's not yours)."""
+def button(sess, action: str, label: str, back: str, cls: str = "quiet", tip: str = "", confirm: str = "",
+           **fields) -> str:
+    """A one-button form. `label` is HTML (escape what's not yours). `confirm`:
+    asked first (app.js), for what can't be undone."""
     title = f" title='{_e(tip)}'" if tip else ""
+    ask = f" data-confirm='{_e(confirm)}'" if confirm else ""
     hidden = "".join(f"<input type=hidden name={k} value='{_e(v)}'>" for k, v in fields.items())
-    return (f"<form method=post action=/app/{action} class=inline>{csrf(sess)}{hidden}"
+    return (f"<form method=post action=/app/{action} class=inline{ask}>{csrf(sess)}{hidden}"
             f"<input type=hidden name=back value='{_e(back)}'><button class='{cls}'{title}>{label}</button></form>")
 
 

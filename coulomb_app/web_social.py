@@ -448,7 +448,8 @@ class Social(Part):
             if admin and not m["me"]:
                 tools = (button(sess, "circles/admin", "Remove admin" if m["admin"] else "Make admin", here,
                                 id=cid, identity=m["identity"], on="" if m["admin"] else "1")
-                         + button(sess, "circles/remove", "Remove", here, "danger", id=cid, identity=m["identity"]))
+                         + button(sess, "circles/remove", "Remove", here, "danger", id=cid, identity=m["identity"],
+                                  confirm=f"Remove {m['name'] or 'them'} from the circle?"))
             people.append(f"<li>{who}{' <span class=muted>admin</span>' if m['admin'] else ''} {tools}</li>")
         manage = ""
         if admin:
@@ -470,7 +471,7 @@ class Social(Part):
                       f"<input type=hidden name=id value='{cid}'><input type=hidden name=back value='{here}'>"
                       f"<label>A new key <select name=ms>{opts}</select></label><button>Save</button></form>")
         return (f"<h2>{len(info['members'])} members</h2><ul class=members>{''.join(people)}</ul>{manage}"
-                f"<p>{button(sess, 'circles/leave', 'Leave this circle', '/app/circles', 'danger', id=cid)}</p>")
+                f"<p>{button(sess, 'circles/leave', 'Leave this circle', '/app/circles', 'danger', id=cid, confirm='Leave this circle?')}</p>")
 
     def _media(self, acct: Account, oid: str):
         from coulomb.media import sniff
@@ -700,7 +701,7 @@ class Links(render.Links):
             if c.get("kind") != "repost":
                 q = f"{urllib.parse.quote(cid)}?back={urllib.parse.quote(here)}"
                 acts.append(f"<a href='/app/edit/{q}'>Edit</a>")
-            acts.append(button(sess, "delete", "Delete", self.back, id=cid))
+            acts.append(button(sess, "delete", "Delete", self.back, id=cid, confirm="Delete this post?"))
         elif not sealed:
             q = f"{urllib.parse.quote(cid)}?back={urllib.parse.quote(here)}"
             can = self._can()

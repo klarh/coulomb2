@@ -550,6 +550,37 @@
     t.scrollTop = t.scrollHeight;
   }
 
+  // What can't be undone (a form's data-confirm) is asked first, in the page (not window.confirm,
+  // which stops everything else): the button says what it does again, Cancel has the focus.
+  let asking = null;
+  function ask(form, submitter) {
+    if (!asking) {
+      asking = document.createElement("dialog");
+      asking.className = "confirm";
+      asking.innerHTML = "<form method=dialog><p></p><div class=acts><button value=no class=quiet autofocus>Cancel</button>"
+        + "<button value=yes class=danger></button></div></form>";
+      document.body.append(asking);
+    }
+    asking.querySelector("p").textContent = form.dataset.confirm;
+    asking.querySelector("button[value=yes]").textContent =
+      ((submitter || form.querySelector("button")) || {}).textContent || "OK";
+    asking.returnValue = "";
+    asking.onclose = () => {
+      if (asking.returnValue !== "yes" || !form.isConnected) return;
+      form.dataset.asked = "1";
+      form.requestSubmit(submitter && submitter.form === form ? submitter : undefined);
+    };
+    asking.showModal();
+  }
+  document.addEventListener("submit", ev => {
+    const form = ev.target;
+    if (!form.dataset || !form.dataset.confirm) return;
+    if (form.dataset.asked) { delete form.dataset.asked; return; }
+    ev.preventDefault();
+    ev.stopImmediatePropagation();
+    ask(form, ev.submitter);
+  }, true);
+
   document.addEventListener("submit", async ev => {
     const form = ev.target;
     // (the attributes: a field named "action" or "method" would shadow form.action and form.method)

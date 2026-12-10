@@ -162,7 +162,8 @@ class Admin:
             if src:
                 n = counts[src]
                 who += f" · from <code>{src[:8]}</code>" + (f" ({n} open)" if n > 1 else "")
-                who += (f"<form method=post action=/app/admin/purge-source class=inline>{csrf(sess)}"
+                ask = _e(f"Delete {n} open report{'s' if n > 1 else ''} from this source?")
+                who += (f"<form method=post action=/app/admin/purge-source class=inline data-confirm='{ask}'>{csrf(sess)}"
                         f"<input type=hidden name=source value='{src}'><input type=hidden name=back value=/app/admin>"
                         f"<button class=quiet>Delete {'all ' if n > 1 else ''}from it</button>"
                         "<button class=quiet name=block value=1>… and block it</button></form>")
@@ -213,7 +214,8 @@ class Admin:
         rows = "".join(
             f"<tr><td><a href='/app/people/{urllib.parse.quote(identity_text(s['iid']))}'>"
             f"<code>{identity_text(s['iid'])[:24]}…</code></a></td><td>{s['role']}</td><td>"
-            + (button(sess, "admin/revoke", "Remove", "/app/admin/staff", identity=identity_text(s["iid"]))
+            + (button(sess, "admin/revoke", "Remove", "/app/admin/staff", identity=identity_text(s["iid"]),
+                      confirm="Remove them from the staff?")
                if admin and s["role"] != "owner" else "") + "</td></tr>" for s in self.mod.staff())
         grant = ""
         if admin:

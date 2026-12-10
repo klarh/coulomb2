@@ -468,7 +468,7 @@ class Chat(Part):
         acts = [f"<a href='{here}?reply={q}#compose'>Reply</a>"]
         if m.get("mine"):
             acts += [f"<a href='{here}?edit={q}#compose'>Edit</a>",
-                     button(sess, how["delete"], "Delete for everyone", here, **fields)]
+                     button(sess, how["delete"], "Delete for everyone", here, confirm="Delete this message for everyone?", **fields)]
         return (f"<div class=msg-menu><div class=menu>{' '.join(acts)}</div>"
                 f"<form method=post action=/app/{how['react']} class=picks>{csrf(sess)}{hidden}{picks}</form>"
                 f"<form method=post action=/app/{how['react']} class='custom bar-form'>{csrf(sess)}{hidden}"
@@ -573,7 +573,7 @@ class Chat(Part):
         if not r["ready"]:
             return {"kind": kind, "cid": cid, "msgs": [], "older": None, "find": lambda ref: None, "here": here,
                     "names": True, "extra": "", "head": "", "waiting": True, "how": lambda m: {},
-                    "compose": lambda query: button(sess, "rooms/leave", "Leave", here, room=cid),
+                    "compose": lambda query: button(sess, "rooms/leave", "Leave", here, room=cid, confirm="Leave this room?"),
                     "mark": lambda: None}
         mods = {x["identity"] for x in r["mods"]} | {r["owner"]}
         for m in r["messages"]:
@@ -587,7 +587,7 @@ class Chat(Part):
                               on="" if m["hidden"] else "1")
                 if not m["mine"] and m["from"] not in mods | {acct.identity} or r["mine"] and m["from"] != r["owner"]:
                     more += " " + button(sess, "rooms/ban", f"Ban {_e(m['name'] or 'them')}", here, room=cid,
-                                         identity=m["from"], on="1")
+                                         identity=m["from"], on="1", confirm=f"Ban {m['name'] or 'them'} from this room?")
             return {"ref": m["id"], "react": "rooms/react", "delete": "rooms/delete",
                     "fields": {"room": cid, "msg": m["id"]}, "more": f"<div class=mod-acts>{more}</div>" if more else ""}
 
@@ -828,7 +828,8 @@ class Chat(Part):
                 return top + f"<p class=err>{_e(e)}</p>"
             rows = "".join(
                 f"<tr><td>{'You' if m['me'] else _e(_who(m['name'], m['identity'], local))}</td><td>"
-                + ("" if m["me"] else button(sess, "groups/remove", "Remove", here, group=cid, identity=m["identity"]))
+                + ("" if m["me"] else button(sess, "groups/remove", "Remove", here, group=cid, identity=m["identity"],
+                                                confirm=f"Remove {_who(m['name'], m['identity'], local)} from the group?"))
                 + "</td></tr>" for m in g["members"])
             inside = {m["identity"] for m in g["members"]}
             others = [f for f in p.following() if f["identity"] not in inside]
@@ -841,7 +842,7 @@ class Chat(Part):
                     if g.get("code") else "")
             return (top + f"<h2>{_e(g['name'] or 'Unnamed group')} {LOCK}</h2>"
                     f"<h3>{len(g['members'])} in the group</h3><table>{rows}</table>{add}{code}"
-                    + button(sess, "groups/leave", "Leave the group", "/app/messages", group=cid))
+                    + button(sess, "groups/leave", "Leave the group", "/app/messages", group=cid, confirm="Leave this group?"))
         try:
             r = p.room(cid, limit=1)  # (what it is: no need for its messages)
         except ValueError as e:
@@ -852,7 +853,7 @@ class Chat(Part):
                 + f"<h3>Its address</h3><p><code>{_e(r['code'])}</code></p>"
                 f"<p class=muted>On this server: <a href='{_e(join)}'>{_e(join)}</a></p>"
                 + (self._moderating(r, sess, here) if r["mod"] else "")
-                + button(sess, "rooms/leave", "Leave the room", "/app/messages", room=cid))
+                + button(sess, "rooms/leave", "Leave the room", "/app/messages", room=cid, confirm="Leave this room?"))
 
     @staticmethod
     def _moderating(r: dict, sess: Session, here: str) -> str:

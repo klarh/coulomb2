@@ -112,7 +112,8 @@ class Publish(Part):
             f"<span class=muted>{_e(r['error']) if r['error'] else 'published ' + _when(r['last_ok']) if r['last_ok'] else ''}"
             f"</span></td><td>"
             + ("" if r["home"] else button(sess, "publish/home", "Make home", "/app/publish", id=r["id"])
-               + button(sess, "publish/remove", "Remove", "/app/publish", id=r["id"]))
+               + button(sess, "publish/remove", "Remove", "/app/publish", id=r["id"],
+                        confirm="Stop publishing here?"))
             + "</td></tr>" for r in st["destinations"])
         return (f"<h2>Publishing</h2><p>{_e(st['summary'])}</p>"
                 + (f"<table>{rows}</table>" if rows else "")

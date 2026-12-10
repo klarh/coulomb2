@@ -1407,3 +1407,27 @@ def test_mention_someone_on_this_server(server):
     _, page = bob.get("/app/")
     ident = server.web.accounts["alice"].identity
     assert f'<a class="mention h-card u-url" href="/app/people/{ident}">@alice</a>' in page
+
+
+def test_what_cant_be_undone_is_asked_first(server):
+    """A form with data-confirm is asked about first (app.js); reversible ones aren't."""
+    alice, bob = Browser(server), Browser(server)
+    alice.post("/app/signup", name="alice", password="correct horse")
+    _, page = alice.post("/app/post", text="to be deleted")
+    card = card_of(page, first_id(page))
+    assert re.search(r"<form method=post action=/app/delete class=inline data-confirm='Delete this post\?'>", card)
+    assert not re.search(r"action=/app/(repost|react|bookmark)[^>]*data-confirm", card)
+
+    bob.post("/app/signup", name="bob", password="battery staple")
+    ident = follow_by_name(bob, "alice")
+    _, page = bob.get("/app/people/" + ident)
+    assert "action=/app/unfollow class=inline>" in page  # (following again is one click)
+    server.web.sync_all(wait=True)
+    bob.post("/app/send", identity=ident, text="oops", back="/app/messages")
+    _, page = bob.get("/app/messages/" + ident)
+    menu = re.search(r"<a class=more href='(/app/menu/[^']+)'", page).group(1).replace("&amp;", "&")
+    assert "data-confirm='Delete this message for everyone?'" in bob.get(menu)[1]
+    bob.post("/app/groups/new", name="g", **{"who-1": ident}, back="/app/messages")
+    gid = server.web.accounts["bob"].last_group
+    _, page = bob.get("/app/info/group/" + urllib.parse.quote(gid))
+    assert "data-confirm='Leave this group?'" in page and "data-confirm='Remove alice from the group?'" in page
