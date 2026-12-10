@@ -6,9 +6,13 @@ browser's worker call (`@api`), on a device directory of its own.
     coulomb-app help METHOD                   its parameters and what it does
     coulomb-app call METHOD [ARG ...]         call it; the result is printed as JSON
     coulomb-app status                        this device: its identities, locked or not
-    coulomb-app join CODE|- --label L [--inbox FILE] [--wait]
+    coulomb-app join CODE|- [--label L] [--wait S]
                                               this device joins an identity with a code
-                                              (from Devices: a device's, or a bot's)
+                                              from its Devices page (which can limit what
+                                              the device may do)
+
+A script or a bot is either an identity of its own (`call create_from_invite`,
+`call create`) or one of your devices, perhaps limited (`join`).
 
 Arguments to `call`: `name=text` (a string), `name:=json` (a number, true,
 a list...), `name@=FILE` (the file's contents, stripped: `-` is stdin).
@@ -37,6 +41,7 @@ import getpass
 import inspect
 import json
 import os
+import socket
 import stat
 import sys
 import time
@@ -270,10 +275,9 @@ def cmd_status(args) -> int:
 
 def cmd_join(args) -> int:
     code = sys.stdin.read() if args.code == "-" else args.code
-    inbox = json.loads(_private_file(Path(args.inbox))) if args.inbox else None
     with device_lock(Path(args.dir)):
         client = open_client(args, new_ok=True)
-        got = client.join_with_code(code.strip(), args.label, inbox=inbox)
+        got = client.join_with_code(code.strip(), args.label)
     print(f"Check that your other device shows: {got['words']}", file=sys.stderr)
     if not got.get("sent"):
         print("Its request didn't go back by itself: paste this on the other device (Devices):", file=sys.stderr)
@@ -327,8 +331,7 @@ def main(argv=None) -> int:
     s.set_defaults(fn=cmd_status)
     s = sub.add_parser("join", help="join an identity with a code from its Devices page")
     s.add_argument("code", help="the code, or - to read it from stdin")
-    s.add_argument("--label", default="bot", help="what this device is called there")
-    s.add_argument("--inbox", help="a bot's own upload place: a JSON file with a destination (mode 600)")
+    s.add_argument("--label", default=socket.gethostname(), help="what this device is called there")
     s.add_argument("--wait", type=float, default=0, help="seconds to wait for approval")
     s.set_defaults(fn=cmd_join)
     args = ap.parse_args(argv)

@@ -404,29 +404,16 @@ class Profile(ChatAPI, MicroblogAPI):
         self._save(ready=True, name=self._app.name(repo.iid))
         return [k.seed.hex() for k in new]
 
-    def join(self, iid: bytes, location: str, destinations: list[dict], label: str,
-             inbox: dict | None = None) -> str:
-        """`inbox` (a bot's, C.L.9): the destination it uploads its own
-        writer's files to, read by the identity's publishing devices; it
-        gets no credentials for the site."""
+    def join(self, iid: bytes, location: str, destinations: list[dict], label: str) -> str:
         data = self.client.fetcher.get(location + "coulomb/identity.cbor", mutable=True)
         if data is None:
             raise SyncError(f"no identity published at {location}")
         repo = Repo.join(self.dir, iid, decode(data), label, **self._tiers(),
                          served=served_by(data, location, None, self.client.fetcher))
         self._save(identity=identity_text(iid), ready=False, destinations=[])
-        if inbox is not None:
-            pub, secret = dst.split(inbox)
-            if secret:
-                self._save_secrets({**self.secrets(), pub["id"]: secret})
-            self._save(inbox=pub)
         for d in serving(destinations, location):
             self.add_destination(d)
-        return b32(encode(repo.device_request([inbox["location"]] if inbox else None)))
-
-    def _inbox(self) -> dict | None:
-        """A bot's upload place (`join`), or None."""
-        return self.settings.get("inbox")
+        return b32(encode(repo.device_request()))
 
     def _home_fetcher(self, repo: Repo):
         home = self._home()
@@ -440,11 +427,10 @@ class Profile(ChatAPI, MicroblogAPI):
         """Joined devices: once granted (and published by the admin), start
         from the latest checkpoint. True when ready."""
         repo = self._open()
-        bot = self._inbox() is not None
-        f = self.client.fetcher if bot else self._home_fetcher(repo)  # (a bot reads the site as anyone does)
+        f = self._home_fetcher(repo)
         repo.refresh_identity(f)
-        granted = repo.keys.get("wid") in repo.authority.writers if bot else repo.is_publisher()
-        if not (repo.keys.get("wid") and granted):
+        g = repo.authority.writers.get(repo.keys.get("wid")) or {}
+        if not (g and (repo.is_publisher() or "scope" in g)):
             repo.store.close()
             return False
         app = self._new_app(repo)
@@ -488,19 +474,22 @@ class Profile(ChatAPI, MicroblogAPI):
 
     @api(needs="secret")
     def add_device_code(self, admin: bool = False, history: bool = False, box: bool = True,
-                        bot: str = "") -> dict:
+                        may: list[str] | None = None) -> dict:
         """(Admin device.) A one-time code for a new device: it holds the
         identity, the site address, the home destination with its
-        credentials, and a pairing key. `bot` (a key of `BOT_SCOPES`): a
-        code for a bot instead, without any credentials; it's granted a
-        writer that may write only that (enforced by every reader), never
-        admin, publishing or messages, and it uploads to an inbox of its
-        own. Returns {"code", "id", "inbox" (whether the new device's
-        request comes back by itself)}."""
+        credentials, and a pairing key. `may` (keys of `MAY`; None: it may
+        do everything): a limited device, which may write only that (no
+        deleting, never admin; messages only if "messages" is among them).
+        Returns {"code", "id", "inbox" (whether the new device's request
+        comes back by itself)}."""
         if not self.repo.is_admin:
             raise ValueError("only an admin device can add devices")
-        if bot and bot not in BOT_SCOPES:
-            raise ValueError(f"bot: one of {', '.join(BOT_SCOPES)}")
+        if may is not None:
+            bad = set(may) - set(MAY)
+            if bad or not may:
+                raise ValueError(f"may: some of {', '.join(MAY)}")
+            box, admin = "messages" in may, False
+            scope = {"types": [t for k in MAY if k in may for t in MAY[k]], "delete": False}
         home = self._home()
         if home is None:
             raise dst.DestinationError("publish your site somewhere first (Publish): a new device needs a home")
@@ -508,11 +497,9 @@ class Profile(ChatAPI, MicroblogAPI):
         cfg = {k: v for k, v in home.items() if k != "id"}
         key = os.urandom(32)
         pid = b32(pairing.kid(key))
-        grant = {"admin": bool(admin), "box": bool(box), "history": bool(history)}
-        if bot:
-            grant = {"admin": False, "box": False, "history": False,
-                     "scope": {"types": BOT_SCOPES[bot][1], "delete": False}}
-        self._set_pairings({**self._pairings(), pid: {"key": b32(key), **grant, "at": int(time.time() * 1000)}})
+        self._set_pairings({**self._pairings(), pid: {"key": b32(key), "admin": bool(admin), "box": bool(box),
+                                                      "history": bool(history), "at": int(time.time() * 1000),
+                                                      **({"scope": scope} if may is not None else {})}})
         inbox = self.repo.authority.service("inbox")
         if inbox is not None:  # (enrolled now, if it wasn't: the new device's request goes there)
             try:
@@ -520,7 +507,7 @@ class Profile(ChatAPI, MicroblogAPI):
             except Exception:  # noqa: BLE001 -- unreachable or not published yet: pasting works anyway
                 inbox = None
         return {"code": pairing.make_code(self.repo.iid, home.get("location") or self.repo.authority.locations[0],
-                                          [] if bot else [{**cfg, **secret}], key),
+                                          [{**cfg, **secret}], key),
                 "id": pid, "inbox": inbox is not None}
 
     @api(needs="devices")
@@ -569,11 +556,9 @@ class Profile(ChatAPI, MicroblogAPI):
         if p is None:
             raise ValueError("that code expired or was cancelled: make a new one")
         info = self.inspect_request(request)
-        if p.get("scope"):  # (a bot: its own writer, limited, uploading to its inbox: no publisher grant)
-            req = decode(unb32(request.strip()))
-            if not req.get("inbox"):
-                raise ValueError("a bot needs an upload place of its own (coulomb-app join --inbox)")
-            self.repo.grant_device(req, scope=p["scope"], box=False)
+        if p.get("scope"):
+            self.repo.grant_device(decode(unb32(request.strip())), scope=p["scope"],
+                                   history=p["history"] and p["box"], box=p["box"])
             cert = None
         else:
             cert = self.grant(request, p["admin"], p["history"], p.get("box", True))
@@ -906,8 +891,7 @@ class Profile(ChatAPI, MicroblogAPI):
                     "summary": "Waiting for a grant from another device"}
         last = self._status_file()
         rows = []
-        inbox = self._inbox()
-        for d in self.destinations() or ([{**inbox, "home": True, "required": True}] if inbox else []):
+        for d in self.destinations():
             n = self._pending(d)
             rows.append({"id": d["id"], "kind": d["kind"], "label": dst.describe(d), "home": d["home"],
                          "required": d["required"], "pending": n is None or n > 0, "backlog": n,
@@ -940,15 +924,14 @@ class Profile(ChatAPI, MicroblogAPI):
         recorded per destination, never raised; returns `status()`."""
         if self.state() != "ready":
             return self.status()
-        inbox = self._inbox()
-        if inbox is not None:  # (a bot: its own writer's files, to its inbox; a publishing device pulls them)
-            if self._pending(inbox) != 0:
-                self._attempt(inbox, browser_offline(), lambda: self.repo.publish(self.target(inbox)))
-            return self.status()
         home = self._home()
         if home is None:
             return self.status()
         offline = browser_offline()
+        if not self.repo.is_publisher():  # (a limited device: only its own writer's files; publishing
+            if self._pending(home) != 0:  # devices pull them and build the site)
+                self._attempt(home, offline, lambda: self.repo.publish(self.target(home)))
+            return self.status()
         home_ok = True
         if self._pending(home) != 0:
             home_ok = self._attempt(home, offline, lambda: self._round(home))
@@ -1335,21 +1318,19 @@ class Profile(ChatAPI, MicroblogAPI):
         auth = self.repo.dm.authority(iid)
         return {"mode": self.repo.dm.delivery(iid), "inbox": bool(auth and auth.service("inbox"))}
 
-    def _pull_bots(self) -> bool:
-        """(A publishing device.) What the identity's bots uploaded to their
-        inboxes since (C.L.9): pulled, so the next flush publishes it. True
-        if anything arrived."""
-        if self.state() != "ready" or self._inbox() is not None:
+    def _pull_limited(self) -> bool:
+        """(A publishing device.) What the identity's limited devices wrote
+        (they don't build the site): pulled, so the next flush publishes it.
+        True if anything arrived."""
+        if self.state() != "ready" or not self.repo.is_publisher():
             return False
-        repo = self.repo
-        if not repo.is_publisher():
-            return False
-        own = repo.keys.get("wid")
-        bots = [w for w, g in repo.authority.writers.items() if g.get("inbox") and w != own and g.get("end") is None]
-        if not bots:
+        repo, own = self.repo, self.repo.keys.get("wid")
+        ws = [w for w, g in repo.authority.writers.items()
+              if w != own and g.get("end") is None and ("scope" in g or g.get("inbox"))]
+        if not ws:
             return False
         try:
-            got = repo.pull(self._home_fetcher(repo), writers=bots)
+            got = repo.pull(self._home_fetcher(repo), writers=ws)
         except Exception:  # noqa: BLE001 -- unreachable: at the next sync
             return False
         return any((r or {}).get("new") for r in got.values())
@@ -1364,8 +1345,8 @@ class Profile(ChatAPI, MicroblogAPI):
             except Exception:  # noqa: BLE001, S110 -- tried again at the next sync
                 pass
         changed = any(getattr(r, k, None) for r in reps.values() for k in ("added", "updated", "deleted"))
-        changed = self._pull_bots() or changed
-        if changed and self.state() == "ready" and self._inbox() is None:  # (a bot publishes no pages)
+        changed = self._pull_limited() or changed
+        if changed and self.state() == "ready" and self.repo.is_publisher():  # (limited devices build no pages)
             # what arrived can change my pages (replies to my posts, reactions): render them, so the next
             # flush publishes them -- else they'd wait for my next change of my own
             self.app.render()
@@ -1389,11 +1370,11 @@ def parse_recovery_key(text: str, what: str = "a recovery key") -> bytes:
     return seed
 
 
-# what a bot may write (C.L.9: a scoped writer, enforced by every reader): never follows, the
-# profile, devices or anything else of the identity's; never deletions
-BOT_SCOPES = {
-    "posts": ("Posts", ["coulomb.microblog.post@1"]),
-    "microblog": ("Posts, reposts, likes and reactions", ["coulomb.microblog.*"]),
+# what a limited device may write (C.L.9: a scoped writer grant, enforced by every reader); never
+# follows, the profile, settings or devices, and never deleting
+MAY = {
+    "posts": ["coulomb.microblog.*"],
+    "messages": ["coulomb.sealed@1", "coulomb.devkeys@1", "coulomb.dm-*", "coulomb.mls-*"],
 }
 
 

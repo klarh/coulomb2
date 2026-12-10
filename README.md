@@ -162,18 +162,17 @@ It uses the device in `$XDG_DATA_HOME/coulomb` (`--dir`, `COULOMB_HOME`). Unlock
 keyring. Without one, the passphrase comes from `--passphrase-file` or `COULOMB_PASSPHRASE_FILE`
 (mode 600), from systemd's `LoadCredential=coulomb-passphrase`, or from a prompt.
 
-A bot is better off as its own limited device. On Devices, choose *What it is: A bot*. Then, on the
-bot's machine:
+A bot with an account of its own is just another identity (`coulomb-app call --allow all
+create_from_invite name=Newsbot invite@=invite.txt`). One that acts for you joins as one of your
+devices, and on Devices you can choose that it may only post, only message, or both:
 
 ```
-echo '{"kind": "s3", "endpoint": "…", "bucket": "bot-inbox", "access_key": "…", "secret_key": "…",
-       "location": "https://bot-inbox.example/"}' > upload.json && chmod 600 upload.json
-coulomb-app join - --inbox upload.json --label newsbot --wait 600 < code.txt
+coulomb-app join - --wait 600 < code.txt      # then approve it on the Devices page
 coulomb-app call post 'text=…'
 ```
 
-It may only post (no deleting, nothing else of yours). Its posts appear when one of your
-devices next syncs.
+A limited device can't delete or change anything else of yours. Its posts appear on your site
+when one of your other devices next syncs.
 
 ## The web app
 

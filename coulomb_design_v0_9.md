@@ -2798,17 +2798,18 @@ default everything but `secret`). Arguments that hold secrets come from files or
 passphrase comes from a file only its owner can read (`COULOMB_PASSPHRASE_FILE`), from systemd's
 credentials, or from a terminal prompt; never from an argument or an environment variable's value.
 
-**A bot is a device of its own.** A script running as one of your devices can do whatever that
-device can. A bot instead joins with a bot code (Devices → *A bot: posts*), and the code carries
-no credentials. The bot is granted a **scoped writer** (C.D): only the listed record types, no
-deletions, no admin, no publisher grant and no box. Every reader enforces that, not the bot's own
-honesty. The bot uploads its writer's files to an inbox of its own (`coulomb-app join --inbox`:
-any destination, plus the address it's read at). Each publishing device pulls the identity's bot
-inboxes when it syncs and republishes what it finds, so a bot's post goes live with the next sync
-of any of your publishing devices. Revoking it is the same as revoking any other device.
-
-Open: a chat bot needs the box, and the box reads every conversation. Rooms (public) work without
-it.
+**Scripts and bots aren't special.** One with its own account is an identity like any other
+(`call create_from_invite`), and it posts, follows and messages through the same methods. One
+that acts for you is one of your devices (`coulomb-app join` with a code from Devices). It may be
+limited when it's added: "only post", "only message" or both. A limited device gets a **scoped
+writer** (C.D) for those record types: the microblog's, or the messaging ones (sealed records,
+device keys, `dm-*`, `mls-*`). It can't delete, it's never an admin, and it gets the box only for
+messages. Every reader enforces those limits, not the device. A scoped writer gets no publisher
+grant, since a publisher's builds could carry anything. So a limited device uploads only its own
+writer's files to the home, and the identity's publishing devices pull those when they sync and
+build them into the site. It holds the site's credentials like any device. With them it could
+overwrite or delete site files, but it couldn't forge anything a reader accepts. Revoking it is
+like revoking any device.
 
 Later, for a bot that runs elsewhere and has no device of its own: `POST /api/v1/<method>` on
 `coulomb-serve`, with bearer tokens limited to a set of `needs` kinds. The tokens would be

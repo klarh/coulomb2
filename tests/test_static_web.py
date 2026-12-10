@@ -200,21 +200,17 @@ def test_devices(tmp_path):
     page = post(a, "devices/revoke", wid=wid, back="/app/devices")
     assert "Revoked." in page and "revoked" in re.search(r"<tr><td><b>laptop</b>.*?</tr>", page).group(0)
 
-    # a bot: its code holds no credentials, and it can't be trusted with messages
-    page = post(a, "devices/code", bot="posts", back="/app/devices")
-    assert "coulomb-app join" in page
-    from coulomb.pairing import parse_code
+    # a limited device: shown as such, and its limits aren't changed by a button
+    post(a, "devices/code", may="posts", back="/app/devices")
     from coulomb_app.controller import Client
 
-    assert parse_code(a.sess.pairing["code"])["destinations"] == []
-    bot = Client(tmp_path / "bot", web)
-    bot.service_net = net
-    bot.join_with_code(a.sess.pairing["code"], "bot",
-                       inbox={"kind": "dir", "path": str(tmp_path / "up"), "location": "https://bot.example/"})
+    script = Client(tmp_path / "script", web)
+    script.service_net = net
+    script.join_with_code(a.sess.pairing["code"], "script")
     req = a.accounts["me"].p.device_requests()[0]
     page = post(a, "devices/approve", pair_id=req["id"], request=req["request"], back="/app/devices")
-    row = re.search(r"<tr><td><b>bot</b>.*?</tr>", page).group(0)
-    assert "bot" in re.search(r"class=muted>([^<]*)", row).group(1) and "devices/box" not in row
+    row = re.search(r"<tr><td><b>script</b>.*?</tr>", page).group(0)
+    assert "limited" in row and "devices/box" not in row
 
     # a box backup key: shown once, and it opens the box
     page = post(a, "devices/backup", back="/app/devices")

@@ -71,7 +71,6 @@ from microblog import render
 from . import choices
 from .browser_device import BrowserDevice, LeaseError, Reads
 from .controller import Client
-from .profile import BOT_SCOPES
 from .secrets import (
     WEB_KDF,
     KeyMaster,
@@ -1209,9 +1208,10 @@ class Web:
         return f"Up to date ({n} new)."
 
     def _make_code(self, acct: Account, sess: Session, form: dict):
-        bot = form.get("bot") or ""
-        got = acct.p.add_device_code(admin=bool(form.get("admin")), history=bool(form.get("history")), bot=bot)
-        sess.pairing = {"id": got["id"], "code": got["code"], "bot": bot}
+        may = form.get("may") or ""
+        got = acct.p.add_device_code(admin=bool(form.get("admin")), history=bool(form.get("history")),
+                                     may=may.split(",") if may else None)
+        sess.pairing = {"id": got["id"], "code": got["code"]}
 
     def _cancel_code(self, acct: Account, sess: Session):
         if sess.pairing:
@@ -1315,13 +1315,14 @@ class Web:
         out = "<h2>Your devices</h2>" + self._device_rows(p, sess) + self._trust_form(acct, sess) \
             + "<h2>Add a device</h2>"
         if sess.pairing is None:
-            bots = "".join(f"<option value={k}>A bot: {_e(v[0].lower())}" for k, v in BOT_SCOPES.items())
             return out + (
                 "<p>On the other device choose <i>Add this browser to my identity</i>, then paste the code or "
                 "take a picture of it.</p>"
                 f"<form method=post action=/app/devices/code>{csrf(sess)}"
                 "<input type=hidden name=back value=/app/devices>"
-                f"<label>What it is <select name=bot><option value=''>A device of mine{bots}</select></label>"
+                "<label>It may <select name=may><option value=''>do everything<option value=posts>only post"
+                "<option value=messages>only message<option value=posts,messages>only post and message"
+                "</select></label>"
                 "<label class=check><input type=checkbox name=admin value=1> It may manage devices too (admin)"
                 "</label><label class=check><input type=checkbox name=history value=1> It may read message history "
                 "from before</label><button>Make a code</button></form>") + self._consent_form(acct, sess) \
@@ -1329,13 +1330,9 @@ class Web:
         code = sess.pairing["code"]
         reqs = [r for r in p.device_requests() if r["id"] == sess.pairing["id"]]
         png = base64.b64encode(qr.png(qr.encode(code.upper()), scale=4)).decode()
-        if sess.pairing.get("bot"):
-            out += ("<p>The code works once, for an hour. On the bot's machine:</p>"
-                    "<pre>coulomb-app join - --inbox UPLOAD.json --label bot</pre>")
-        else:
-            out += ("<p>The code works once, for an hour; it holds what's needed to publish your site, so show "
-                    "it only to your own devices.</p>")
-        out += (f"<img class=qr src='data:image/png;base64,{png}' alt='add-device code'>"
+        out += ("<p>The code works once, for an hour; it holds what's needed to publish your site, so show it "
+                "only to your own devices.</p>"
+                f"<img class=qr src='data:image/png;base64,{png}' alt='add-device code'>"
                 f"<details><summary>The code as text</summary><textarea readonly rows=4>{_e(code)}</textarea>"
                 "</details>")
         if not reqs:
@@ -1363,7 +1360,7 @@ class Web:
             else:
                 what = ["publishes" if d["publisher"] else ""]
             if d["scoped"]:
-                what.append("bot")
+                what.append("limited")
             elif d["active"] and not d["box"]:
                 what.append("posts only")
             acts = ""

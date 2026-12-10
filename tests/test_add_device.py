@@ -10,7 +10,6 @@ import pytest
 
 from coulomb.crypto import SigningKey
 from coulomb.kv import MemoryKV
-from coulomb.pairing import parse_code
 from coulomb.serve import invite_for, make_roles, respond
 from coulomb.services import LocalNet, now_ms
 from coulomb_app.controller import Client
@@ -154,52 +153,81 @@ def test_how_much_a_device_is_trusted(tmp_path):
         laptop.set_device_box(a, me, False)
 
 
-def test_a_bot_posts_through_its_own_inbox(tmp_path):
-    """A bot's code carries no credentials; the bot gets a writer limited to
-    posts (no deleting, no publishing, no messages) and uploads to a place
-    of its own, which the identity's devices read on their next sync (C.L.9)."""
+
+def test_a_limited_device(tmp_path):
+    """A device added with limits (a script, say) writes only what it may --
+    every reader drops the rest -- and builds nothing: the identity's
+    publishing devices pick up what it wrote when they sync (C.L.9)."""
     roles, net, web = server()
-    box = tmp_path / "bot-inbox"
-    BOT = "https://bot.example/"
-
-    class Web2(type(web)):
-        def get(self, url, mutable=False):
-            if url.startswith(BOT):
-                f = box / url[len(BOT):]
-                return f.read_bytes() if f.is_file() else None
-            return super().get(url, mutable)
-
-    web = Web2()
     laptop = client(tmp_path / "laptop", web, net)
     a = laptop.create_from_invite("Alice", invite_for(roles, BASE, "alice"))["id"]
     laptop.sync(a)
     laptop.flush()
-    made = laptop.add_device_code(a, bot="posts")
-    assert parse_code(made["code"])["destinations"] == []  # nothing to publish the site with
-    bot = client(tmp_path / "bot", web, net)
-    with pytest.raises(ValueError, match="for a bot"):
-        bot.join_with_code(made["code"], "bot")
-    joined = bot.join_with_code(made["code"], "bot", inbox={"kind": "dir", "path": str(box), "location": BOT})
-    reqs = laptop.device_requests(a)
-    assert [r["label"] for r in reqs] == ["bot"]
-    laptop.approve_device(a, reqs[0]["id"], reqs[0]["request"])
+    with pytest.raises(ValueError):
+        laptop.add_device_code(a, may=["everything"])
+    made = laptop.add_device_code(a, admin=True, may=["posts"])
+    script = client(tmp_path / "script", web, net)
+    joined = script.join_with_code(made["code"], "script")
+    req = laptop.device_requests(a)[0]
+    laptop.approve_device(a, req["id"], req["request"])
     laptop.flush()
 
-    b = joined["id"]
-    assert bot.check_grant(b) is True
-    who = bot.whoami(b)
-    assert not who["admin"]
-    beep = bot.post(b, "beep from the bot")
-    assert bot.flush()[b]["published"]
-    assert not any("s/alice" in str(p) for p in box.rglob("*"))
+    s = joined["id"]
+    assert script.check_grant(s) is True
+    assert not script.whoami(s)["admin"]
+    row = next(d for d in laptop.devices(a) if d["label"] == "script")
+    assert row["scoped"] and not row["box"] and not row["publisher"]
+    beep = script.post(s, "beep from a script")
+    assert script.flush()[s]["published"]
+    assert "beep" not in web.get(BASE + "s/alice/index.html").decode()  # (it builds no pages)
     laptop.sync(a)
     laptop.flush()
-    assert "beep from the bot" in web.get(BASE + "s/alice/index.html").decode()
+    assert "beep from a script" in web.get(BASE + "s/alice/index.html").decode()
+
     # what it may not write is dropped by every reader: its profile, deleting
-    bot.set_profile(b, name="Mallory")
-    bot.delete(b, beep)
-    bot.flush()
+    script.set_profile(s, name="Mallory")
+    script.delete(s, beep)
+    script.flush()
     laptop.sync(a)
     laptop.flush()
-    assert laptop.profile_of(a, laptop.whoami(a)["identity"])["name"] == "Alice"
-    assert "beep from the bot" in web.get(BASE + "s/alice/index.html").decode()
+    assert laptop.about(a)["name"] == "Alice"
+    assert "beep from a script" in web.get(BASE + "s/alice/index.html").decode()
+
+
+def test_a_device_for_messages_only(tmp_path):
+    roles, net, web = server()
+    laptop = client(tmp_path / "laptop", web, net)
+    a = laptop.create_from_invite("Alice", invite_for(roles, BASE, "alice"))["id"]
+    bob = client(tmp_path / "bob", web, net)
+    b = bob.create_from_invite("Bob", invite_for(roles, BASE, "bob"))["id"]
+    for c, p in ((laptop, a), (bob, b)):
+        c.sync(p)
+        c.flush()
+    alice_id, bob_id = laptop.whoami(a)["identity"], bob.whoami(b)["identity"]
+    laptop.follow(a, bob_id, BASE + "s/bob/")
+    bob.follow(b, alice_id, BASE + "s/alice/")
+    laptop.flush()
+    bob.flush()
+
+    made = laptop.add_device_code(a, may=["messages"])
+    script = client(tmp_path / "script", web, net)
+    s = script.join_with_code(made["code"], "script")["id"]
+    req = laptop.device_requests(a)[0]
+    laptop.approve_device(a, req["id"], req["request"])
+    laptop.flush()
+    assert script.check_grant(s) is True
+    script.sync(s)
+    script.flush()
+    laptop.sync(a)  # (its message keys, published)
+    laptop.flush()
+    bob.sync(b)
+
+    script.send_message(s, bob_id, "hello from a script")
+    script.post(s, "not allowed to post")
+    script.flush()
+    laptop.sync(a)
+    laptop.flush()
+    bob.receive(b, True)
+    bob.sync(b)
+    assert [m["text"] for m in bob.conversation(b, alice_id)] == ["hello from a script"]
+    assert "not allowed" not in web.get(BASE + "s/alice/index.html").decode()
