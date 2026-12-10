@@ -701,6 +701,30 @@
     }
   });
 
+  // A picture of an add-device code: read here where the browser can (BarcodeDetector),
+  // else sent as a PNG at most 1000 pixels across, which the device reads (scan.py).
+  document.addEventListener("change", async ev => {
+    const f = ev.target;
+    if (!f.matches || !f.matches("input[type=file][data-qr]") || !f.files.length) return;
+    const file = f.files[0], code = f.form.querySelector("textarea[name=code]");
+    try {
+      const img = await createImageBitmap(file);
+      if (window.BarcodeDetector && code) {
+        const got = await new BarcodeDetector({formats: ["qr_code"]}).detect(img).catch(() => []);
+        if (got.length) { code.value = got[0].rawValue; f.value = ""; return; }
+      }
+      const k = Math.min(1, 1000 / Math.max(img.width, img.height));
+      const c = document.createElement("canvas");
+      c.width = Math.round(img.width * k);
+      c.height = Math.round(img.height * k);
+      c.getContext("2d").drawImage(img, 0, 0, c.width, c.height);
+      const blob = await new Promise(r => c.toBlob(r, "image/png"));
+      const dt = new DataTransfer();
+      dt.items.add(new File([blob], "code.png", {type: "image/png"}));
+      f.files = dt.files;
+    } catch { /* (sent as it is: the device says if it can't read it) */ }
+  });
+
   // The box grows with what's typed (up to a point).
   document.addEventListener("input", ev => {
     const ta = ev.target;

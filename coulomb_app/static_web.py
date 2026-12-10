@@ -258,12 +258,14 @@ class StaticWeb(Web):
         try:
             st = self.state()
             if route.startswith("setup/") and method == "POST":
-                return self._setup(route, form, st)
+                return self._setup(route, form, st, files)
             if st != "ready":
                 if method == "POST" or route:
                     return 303, {"Location": "/app/"}, b""
+                flash, sess.flash = sess.flash, None  # (what went wrong, before there's an account to show it)
+                said = f"<p class='flash {flash[0]}'>{_e(flash[1])}</p>" if flash else ""
                 return self._page(None, {"locked": "Unlock", "waiting": "Joining"}.get(st, "Start"),
-                                  self._welcome_static(st))
+                                  said + self._welcome_static(st))
             acct = self.accounts["me"]
             acct.seen = time.time()
             if method == "POST":
@@ -361,7 +363,7 @@ class StaticWeb(Web):
 
     # --- setting up -------------------------------------------------------------------------
 
-    def _setup(self, route: str, form: dict, st: str):
+    def _setup(self, route: str, form: dict, st: str, files: list = ()):
         c, sess = self.client, self.sess
         what = route[len("setup/"):]
         if what == "unlock":
@@ -389,8 +391,17 @@ class StaticWeb(Web):
             c.flush()  # (the site exists at once; trouble is in the status, and retried)
             return 303, {"Location": "/app/recovery"}, b""
         if what == "join":
-            self.joining = c.join_with_code(form.get("code", "").strip(), form.get("label") or "browser",
-                                            passphrase=passphrase)
+            code = form.get("code", "").strip()
+            pic = next((d for n, _, d in files if n == "picture" and d), None)
+            if not code and pic is not None:
+                from .scan import from_picture
+
+                code = from_picture(pic) or ""
+                if not code:
+                    raise ValueError("No code found in that picture.")
+            if not code:
+                raise ValueError("Paste the code, or take a picture of it.")
+            self.joining = c.join_with_code(code, form.get("label") or "browser", passphrase=passphrase)
             return 303, {"Location": "/app/"}, b""
         if what == "recover":
             d = _github(form)
@@ -433,9 +444,11 @@ class StaticWeb(Web):
                 + "<details><summary>Or a Coulomb host's invite</summary><label>Invite link <input name=invite>"
                 "</label><label>Site name <input name=site autocapitalize=none></label></details>"
                 + pw + "<button class=primary>Start</button></form>"
-                f"<form method=post action=/app/setup/join><h2>Add this browser to my identity</h2>{hidden}"
-                "<label>The code from your other device (Devices → Make a code) <textarea name=code rows=3 required>"
-                "</textarea></label><label>Name this browser <input name=label value=browser></label>"
+                f"<form method=post action=/app/setup/join enctype=multipart/form-data>"
+                f"<h2>Add this browser to my identity</h2>{hidden}"
+                "<label>The code from your other device (Devices → Make a code) <textarea name=code rows=3>"
+                "</textarea></label><label>Or a picture of it <input type=file name=picture accept=image/* "
+                "capture=environment data-qr></label><label>Name this browser <input name=label value=browser></label>"
                 + pw + "<button>Join</button></form>"
                 f"<form method=post action=/app/setup/recover><h2>Recover my identity</h2>{hidden}"
                 "<label>Identity <input name=identity required></label>"

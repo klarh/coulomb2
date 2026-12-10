@@ -212,6 +212,7 @@ class Session:
         self.flash: tuple[str, str] | None = None
         self.pairing: dict | None = None  # an add-device code being shown
         self.recovery: list[str] | None = None  # (shown once after signing up; never stored here)
+        self.box_key: str | None = None  # (a new box backup key: shown once)
 
 
 class Web:
@@ -529,6 +530,13 @@ class Web:
                 "<h2>Your recovery key</h2><p>It takes your identity back from this server, or anywhere else, "
                 "if you lose access. Write it down and keep it offline. It isn't kept here and can't be shown again."
                 f"</p><pre class=key>{_e(' '.join(keys))}</pre><p><a href=/app/>I've written it down</a></p>"))
+        if route == "box-key":
+            key, sess.box_key = sess.box_key, None  # (once: no copy is kept)
+            if not key:
+                return 303, {"Location": "/app/devices"}, b""
+            return self._page(sess, "Your box backup key", (
+                "<h2>Your box backup key</h2><p>Keep it offline, apart from your recovery key. It can't be shown "
+                f"again.</p><pre class=key>{_e(key)}</pre><p><a href=/app/devices>I've written it down</a></p>"))
         if route == "devices":
             body, waiting = acct.run(self._devices, acct, sess)
             return self._page(sess, "Devices", body, refresh=5 if waiting else None)
@@ -592,6 +600,11 @@ class Web:
             "devices/trust": (lambda: self.set_server_trust(acct, form.get("level", "")), "Saved."),
             "devices/cancel": (lambda: self._cancel_code(acct, sess), "Code cancelled."),
             "devices/approve": (lambda: self._approve(acct, sess, form), None),
+            "devices/box": (lambda: p().set_device_box(form["wid"], form.get("on") == "1"), "Saved."),
+            "devices/revoke": (lambda: p().revoke_device(form["wid"]), "Revoked."),
+            "devices/backup": (lambda: self._box_backup(acct, sess), None),
+            "devices/restore": (lambda: self._restore_box(acct, form), None),
+            "devices/controller": (lambda: self._take_over(acct, sess, form), None),
             "password": (lambda: self._change_password(acct, sess, form), None),
             "profile": (lambda: self._set_profile(acct, form, files), "Saved."),
             "aggregate": (lambda: p().set_aggregate(form.get("level") or None), "Saved."),
@@ -1297,26 +1310,23 @@ class Web:
         from . import qr
 
         p = acct.p
-        rows = "".join(
-            f"<tr><td>{_e(d['label'] or 'device')}{' <span class=muted>· this one</span>' if d['this'] else ''}"
-            f"</td><td class=muted>{'publishes' if d['publisher'] else ''}{'' if d['active'] else ' · removed'}</td>"
-            f"<td class=muted>{_when(d['at'])}</td></tr>" for d in p.devices())
-        out = f"<h2>Your devices</h2><table>{rows}</table>" + self._trust_form(acct, sess) + "<h2>Add a device</h2>"
+        out = "<h2>Your devices</h2>" + self._device_rows(p, sess) + self._trust_form(acct, sess) \
+            + "<h2>Add a device</h2>"
         if sess.pairing is None:
-            return out + self._consent_form(acct, sess) + (
-                "<p>Use Coulomb on your phone or computer too: make a code here, then in the app's setup "
-                "choose <i>Join my identity from another device</i> and scan it or paste its text.</p>"
+            return out + (
+                "<p>On the other device choose <i>Add this browser to my identity</i>, then paste the code or "
+                "take a picture of it.</p>"
                 f"<form method=post action=/app/devices/code>{csrf(sess)}"
                 "<input type=hidden name=back value=/app/devices>"
                 "<label class=check><input type=checkbox name=admin value=1> It may manage devices too (admin)"
                 "</label><label class=check><input type=checkbox name=history value=1> It may read message history "
-                "from before</label><button>Make a code</button></form>") + self._password_form(sess), False
+                "from before</label><button>Make a code</button></form>") + self._consent_form(acct, sess) \
+                + self._keys_forms(sess) + self._password_form(sess), False
         code = sess.pairing["code"]
         reqs = [r for r in p.device_requests() if r["id"] == sess.pairing["id"]]
         png = base64.b64encode(qr.png(qr.encode(code.upper()), scale=4)).decode()
-        out += ("<p>On the new device: setup → <i>Join my identity from another device</i> → <i>Scan the code</i>. "
-                "The code works once, for an hour; it holds what's needed to publish your site, so show it only "
-                "to your own devices.</p>"
+        out += ("<p>The code works once, for an hour; it holds what's needed to publish your site, so show it "
+                "only to your own devices.</p>"
                 f"<img class=qr src='data:image/png;base64,{png}' alt='add-device code'>"
                 f"<details><summary>The code as text</summary><textarea readonly rows=4>{_e(code)}</textarea>"
                 "</details>")
@@ -1330,6 +1340,66 @@ class Web:
                     f"{approve}</div>")
         out += button(sess, "devices/cancel", "Cancel the code", "/app/devices")
         return out + self._password_form(sess), not reqs
+
+    @staticmethod
+    def _device_rows(p, sess: Session) -> str:
+        """The identity's devices; an admin device may trust each with messages, or revoke it."""
+        me = p.whoami()
+        rows = []
+        for d in p.devices():
+            label = _e(d["label"] or "device")
+            if d["this"]:
+                what = ["this one", "publishes" if me["publisher"] else "", "admin" if me["admin"] else ""]
+            elif not d["active"] or d["revoked"]:
+                what = ["revoked"]
+            else:
+                what = ["publishes" if d["publisher"] else ""]
+            if d["active"] and not d["box"]:
+                what.append("posts only")
+            acts = ""
+            if me["admin"] and d["active"] and not d["this"] and not d["revoked"]:
+                acts = (button(sess, "devices/box", "Posts only" if d["box"] else "Trust with messages",
+                               "/app/devices", wid=d["wid"], on="" if d["box"] else "1")
+                        + " " + button(sess, "devices/revoke", "Revoke", "/app/devices", wid=d["wid"],
+                                       confirm=f"Revoke {d['label'] or 'this device'}?"))
+            rows.append(f"<tr><td><b>{label}</b><br><span class=muted>{' · '.join(w for w in what if w)}</span></td>"
+                        f"<td class=muted>{_when(d['at']) if d['at'] else ''}</td><td>{acts}</td></tr>")
+        return f"<table class=devices>{''.join(rows)}</table>"
+
+    @staticmethod
+    def _keys_forms(sess: Session) -> str:
+        """The box backup key (made, or used), and taking the identity over with the recovery key."""
+        back = "<input type=hidden name=back value=/app/devices>"
+        return ("<h2>Box backup key</h2><p class=muted>Your follows, mutes, drafts and backed-up messages are sealed "
+                "to your devices. If every device is lost, the recovery key brings your identity back but not "
+                "those, unless you keep this key too.</p>"
+                + button(sess, "devices/backup", "Make a box backup key", "/app/devices",
+                         confirm="Make a new box backup key? Any old one stops working.")
+                + f"<form method=post action=/app/devices/restore>{csrf(sess)}{back}"
+                "<label>Box backup key <input name=key required autocomplete=off></label>"
+                "<button>Restore my box</button></form>"
+                "<h2>Lost the device you started on?</h2><p class=muted>It holds your identity's controller key. "
+                "Your recovery key makes this device the controller instead: every other device is cut off "
+                "after what it already published, and has to be added again.</p>"
+                f"<form method=post action=/app/devices/controller data-confirm='Make this device the controller? "
+                f"Every other device is cut off.'>{csrf(sess)}{back}"
+                "<label>Recovery key <input name=key required autocomplete=off></label>"
+                "<button class=danger>Make this device the controller</button></form>")
+
+    @staticmethod
+    def _box_backup(acct: Account, sess: Session) -> dict:
+        sess.box_key = acct.p.set_box_backup()["key"]
+        return {"go": "/app/box-key"}
+
+    @staticmethod
+    def _restore_box(acct: Account, form: dict) -> str:
+        got = acct.p.restore_box(form.get("key", ""))
+        return f"Restored ({got['messages']} messages)." if got.get("messages") else "Restored."
+
+    @staticmethod
+    def _take_over(acct: Account, sess: Session, form: dict) -> dict:
+        sess.recovery = acct.p.replace_controller(form.get("key", ""))["recovery"]
+        return {"go": "/app/recovery", "flash": "This device is the controller now."}
 
     def _consent_form(self, acct: Account, sess: Session) -> str:
         from .profile import AGGREGATE_CHOICES
@@ -1641,7 +1711,8 @@ LIVE_CSS = (  # (app.js's: a toast for what happened, "New posts", a message on 
     "dialog.confirm{border:1px solid var(--line);border-radius:.6rem;background:var(--bg);color:var(--fg);"
     "padding:1rem 1.2rem;max-width:min(24rem,90vw)}dialog.confirm::backdrop{background:rgb(0 0 0/.4)}"
     "dialog.confirm p{margin:0 0 1rem}dialog.confirm .acts{display:flex;justify-content:flex-end;gap:.8rem}"
-    "dialog.confirm button.danger{background:var(--err);border-color:var(--err);color:#fff}"
+    "button.danger{background:var(--err);border-color:var(--err);color:#fff}"
+    "button.quiet.danger{background:none;border-color:transparent;color:var(--err)}"
     "form.search{display:flex;gap:.5rem;margin:1rem 0}form.search input{flex:1}"
     "section.note{margin:0 0 1rem}section.note>p{margin:.2rem 0 .4rem}"
     ".new-posts{position:fixed;top:.8rem;left:50%;transform:translateX(-50%);z-index:10;border-radius:1rem;"

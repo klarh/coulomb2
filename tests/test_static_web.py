@@ -71,7 +71,8 @@ def test_set_up_post_lock_unlock(tmp_path):
 
     assert "Unlock" in post(w, "lock") and w.state() == "locked"
     assert w.handle("GET", "/app/messages", b"", {})[0] == 303  # (nothing but the passphrase while locked)
-    assert "isn't right" in post(w, "setup/unlock", passphrase="wrong guess") or w.state() == "locked"
+    page = post(w, "setup/unlock", passphrase="wrong guess")
+    assert "flash err" in page and w.state() == "locked"
     post(w, "setup/unlock", passphrase=PASS)
     assert w.state() == "ready" and "hello from a static page" in get(w, "/app/")
 
@@ -148,3 +149,71 @@ def test_the_files_for_a_folder(tmp_path):
     assert zipped in names
     with zipfile.ZipFile(out / zipped) as z:
         assert "coulomb_app/static_worker.py" in z.namelist() and "coulomb/repo.py" in z.namelist()
+
+
+def post_files(w: StaticWeb, route: str, files: dict, **form) -> str:
+    """A multipart form (files: {field: bytes}), its redirect followed."""
+    bound = "xXbOuNdXx"
+    fields = {"csrf": w.sess.csrf, "back": "/app/", **form}
+    body = b"".join(f'--{bound}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'.encode()
+                    for k, v in fields.items())
+    body += b"".join(f'--{bound}\r\nContent-Disposition: form-data; name="{k}"; filename="x.png"\r\n'
+                     f"Content-Type: image/png\r\n\r\n".encode() + d + b"\r\n" for k, d in files.items())
+    body += f"--{bound}--\r\n".encode()
+    status, h, out = w.handle("POST", "/app/" + route, body,
+                              {"Content-Type": f"multipart/form-data; boundary={bound}"})
+    assert status == 303, (route, status, out[:300])
+    return get(w, h["Location"])
+
+
+def test_devices(tmp_path):
+    from coulomb_app import qr
+
+    roles, net, web = server()
+    a = browser(tmp_path / "a", web, net)
+    page = post(a, "setup/create", name="Alice", invite=invite_for(roles, BASE, "alice"), passphrase=PASS,
+                again=PASS)
+    recovery = re.search(r"<pre class=key>([^<]+)</pre>", page).group(1)
+
+    # a second browser joins with a picture of the code (the QR the Devices page shows)
+    post(a, "devices/code", back="/app/devices")
+    picture = qr.png(qr.encode(a.sess.pairing["code"].upper()), scale=4)
+    a2 = browser(tmp_path / "a2", web, net)
+    blank = qr.png([[False] * 21 for _ in range(21)], scale=4)
+    assert "No code found" in post_files(a2, "setup/join", {"picture": blank}, label="laptop", passphrase=PASS,
+                                         again=PASS)
+    page = post_files(a2, "setup/join", {"picture": picture}, label="laptop", passphrase=PASS, again=PASS)
+    assert a2.state() == "waiting"
+    req = a.accounts["me"].p.device_requests()[0]
+    post(a, "devices/approve", pair_id=req["id"], request=req["request"], back="/app/devices")
+    a2.tick()
+    assert a2.state() == "ready"
+
+    # trusted with messages or not, revoked: from an admin device (not from the other)
+    page = get(a, "/app/devices")
+    row = re.search(r"<tr><td><b>laptop</b>.*?</tr>", page).group(0)
+    wid = re.search(r"name=wid value='([^']+)'", row).group(1)
+    assert "data-confirm='Revoke laptop?'" in row
+    assert "devices/revoke" not in get(a2, "/app/devices")  # (not an admin)
+    assert "posts only" in re.search(r"<tr><td><b>laptop</b>.*?</tr>",
+                                     post(a, "devices/box", wid=wid, on="", back="/app/devices")).group(0)
+    page = post(a, "devices/revoke", wid=wid, back="/app/devices")
+    assert "Revoked." in page and "revoked" in re.search(r"<tr><td><b>laptop</b>.*?</tr>", page).group(0)
+
+    # a box backup key: shown once, and it opens the box
+    page = post(a, "devices/backup", back="/app/devices")
+    key = re.search(r"<pre class=key>([^<]+)</pre>", page).group(1)
+    assert "<pre class=key>" not in get(a, "/app/box-key")
+    assert "Restored" in post(a, "devices/restore", key=key, back="/app/devices")
+
+    # the device Alice started on is lost: a third one takes over with the recovery key
+    post(a, "devices/code", back="/app/devices")
+    a3 = browser(tmp_path / "a3", web, net)
+    post(a3, "setup/join", code=a.sess.pairing["code"], label="phone", passphrase=PASS, again=PASS)
+    req = a.accounts["me"].p.device_requests()[0]
+    post(a, "devices/approve", pair_id=req["id"], request=req["request"], back="/app/devices")
+    a3.tick()
+    assert "flash err" in post(a3, "devices/controller", key="not a key", back="/app/devices")
+    page = post(a3, "devices/controller", key=recovery, back="/app/devices")
+    assert "Your recovery key" in page and recovery not in page  # (a new one)
+    assert "admin" in re.search(r"<tr><td><b>phone</b>.*?</tr>", get(a3, "/app/devices")).group(0)
