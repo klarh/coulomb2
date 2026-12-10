@@ -29,6 +29,7 @@ from microblog.text import esc, render_text
 
 from . import choices
 from .webpage import (
+    SETTINGS,
     Fragment,
     Part,
     _avatar,
@@ -41,6 +42,8 @@ from .webpage import (
     csrf,
     day_label,
     day_of,
+    gear,
+    settings_page,
     stamp,
     withheld_note,
 )
@@ -64,7 +67,14 @@ class Chat(Part):
         unread = f" <b class=dot>{acct.unread}</b>" if acct.unread else ""
         return [f"<a href=/app/messages>Chat{unread}</a>"]
 
+    def settings(self, acct, sess):
+        return [("chat", "Chat", self._settings)]
+
     def page(self, parts, arg, acct, sess, query):
+        if parts == ["settings", "chat"]:  # (drawn by the browser device, when messages are its: C.L.7)
+            body = acct.run(self._settings, acct, sess)
+            return self.web._page(sess, "Settings", settings_page([*SETTINGS, ("chat", "Chat")], "chat", body))
+
         def page(title, body):
             if isinstance(body, Fragment):
                 return self.web._fragment(sess, body, {"X-Unread": str(acct.unread)})
@@ -221,28 +231,36 @@ class Chat(Part):
             return Fragment(f"<div class=chat-rows>{self._rows(chats, self.web.local_names())}</div>")
         tabs = "".join(f"<a href='/app/messages{'?f=' + k if k else ''}'{' class=on' if k == f else ''}>{label}</a>"
                        for k, label in (("", "All"), ("people", "People"), ("groups", "Groups"), ("rooms", "Rooms")))
-        mode = p.preferences()["rooms_in_list"]
         empty = {"person": "No conversations yet. Message someone from People.", "group": "No groups yet.",
                  "room": "No rooms yet."}.get(kind, "Nothing here yet.")
-        setting = (f"<form method=post action=/app/chat/rooms-in-list class=bar-form>{csrf(sess)}"
-                   "<input type=hidden name=back value=/app/messages><label for=rooms-mode>Rooms in this list</label>"
-                   "<select id=rooms-mode name=mode>"
-                   f"<option value=all{' selected' if mode == 'all' else ''}>All of them</option>"
-                   f"<option value=to_me{' selected' if mode == 'to_me' else ''}>Only with replies to me</option>"
-                   "</select><button class=quiet>Save</button></form>"
-                   + self._index_form(sess, p.search_policy(), p.search_hosts())
-                   + (self._storage_form(sess, p.storage()) if getattr(acct, "device", False) else "")) \
-            if not kind else ""
         away = p.chat_away()
         if away:
             away = (f"<div class=chat-health>This device was away from {stamp(away['from'], 'date')} to "
                     f"{stamp(away['to'], 'date')}; some messages from then may be missing."
                     f"{button(sess, 'chat/away-seen', 'OK', '/app/messages')}</div>")
-        return (f"<div class=chat-top><nav class=chat-tabs>{tabs}</nav><a class=new-chat href=/app/new-chat>+ New</a></div>"
+        return (f"<div class=chat-top><nav class=chat-tabs>{tabs}</nav><a class=new-chat href=/app/new-chat>+ New</a>"
+                f"{gear('chat')}</div>"
                 + self._search_form("") + (away or "") + (f"<div class=chat-rows>{self._rows(chats, self.web.local_names())}</div>" if chats else
-                   f"<p class=muted>{empty}</p>") + setting
-                + ("<p><button type=button class=quiet data-notify hidden>Turn on notifications</button></p>"
-                   if self.web.has("webpush") else ""))  # (page.js shows it where it can: C.L.7)
+                   f"<p class=muted>{empty}</p>") + self._notify())
+
+    def _notify(self) -> str:
+        """Notifications, offered where this browser hasn't been asked yet (page.js shows it: C.L.7)."""
+        return ("<p><button type=button class=quiet data-notify hidden>Turn on notifications</button></p>"
+                if self.web.has("webpush") else "")
+
+    def _settings(self, acct, sess) -> str:
+        """Chat's settings: what the list shows, and this device's search and storage."""
+        p = acct.p
+        mode = p.preferences()["rooms_in_list"]
+        return (f"<form method=post action=/app/chat/rooms-in-list>{csrf(sess)}"
+                "<input type=hidden name=back value=/app/settings/chat><label>Rooms in the chat list "
+                "<select name=mode>"
+                f"<option value=all{' selected' if mode == 'all' else ''}>All of them</option>"
+                f"<option value=to_me{' selected' if mode == 'to_me' else ''}>Only with replies to me</option>"
+                "</select></label><button>Save</button></form>"
+                + self._index_form(sess, p.search_policy(), p.search_hosts())
+                + (self._storage_form(sess, p.storage()) if getattr(acct, "device", False) else "")
+                + self._notify())
 
     @staticmethod
     def _search_form(q: str) -> str:
@@ -278,7 +296,7 @@ class Chat(Part):
         def opt(v, label, cur):
             return f"<option value='{'' if v is None else v}'{' selected' if v == cur else ''}>{label}</option>"
 
-        checks = "".join(f"<label><input type=checkbox name={k}{' checked' if pol[k] else ''}> {label}</label>"
+        checks = "".join(f"<label class=check><input type=checkbox name={k}{' checked' if pol[k] else ''}> {label}</label>"
                          for k, label in choices.SEARCH_KINDS)
         days = "".join(opt(d, label, pol["days"]) for d, label in choices.SEARCH_DAYS)
         mb = "".join(opt(m, label, pol["max_mb"]) for m, label in choices.SEARCH_SPACE)
@@ -287,15 +305,15 @@ class Chat(Part):
             remote = ("<label>Also search on <select name=remote>"
                       + "".join(opt(w, _e(label), pol["remote"]) for w, label in choices.search_remotes(hosts))
                       + "</select></label>")
-        answer = (f"<label><input type=checkbox name=answer{' checked' if pol['answer'] else ''}> "
+        answer = (f"<label class=check><input type=checkbox name=answer{' checked' if pol['answer'] else ''}> "
                   f"{choices.SEARCH_ANSWER}</label>")
-        return (f"<details class=search-index><summary>Search on this device ({choices.size(pol['bytes'])})</summary>"
+        return (f"<h2>Search on this device ({choices.size(pol['bytes'])})</h2>"
                 f"<form method=post action=/app/chat/search-index>{csrf(sess)}"
-                f"<input type=hidden name=back value=/app/messages>{checks}"
+                f"<input type=hidden name=back value=/app/settings/chat>{checks}"
                 f"<label>Index <select name=days>{days}</select></label>"
                 f"<label>Space <select name=max_mb>{mb}</select></label>{remote}{answer}"
-                "<button class=quiet>Save</button>"
-                "</form></details>")
+                "<button>Save</button>"
+                "</form>")
 
     @staticmethod
     def _storage_form(sess: Session, got: dict) -> str:
@@ -313,10 +331,10 @@ class Chat(Part):
             rows += (f"<fieldset><legend>{_e(k['label'])} ({choices.size(got['bytes'][kind] or 0)})</legend>"
                      f"<select name={kind}.days>{days}</select>"
                      + (f"<select name={kind}.mb>{mb}</select>" if mb else "") + "</fieldset>")
-        return (f"<details class=search-index><summary>Kept on this device</summary>"
+        return (f"<h2>Kept on this device</h2>"
                 f"<form method=post action=/app/chat/storage>{csrf(sess)}"
-                f"<input type=hidden name=back value=/app/messages>{rows}<button class=quiet>Save</button>"
-                "</form></details>")
+                f"<input type=hidden name=back value=/app/settings/chat>{rows}<button>Save</button>"
+                "</form>")
 
     @staticmethod
     def _set_storage(p, form: dict):

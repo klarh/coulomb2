@@ -88,6 +88,31 @@ def acted(got, msg: str | None, form: dict, sess) -> str:
     return go
 
 
+_SVG = ("<svg class=icon viewBox='0 0 24 24' fill=none stroke=currentColor stroke-width=2 stroke-linecap=round "
+        "stroke-linejoin=round aria-hidden=true>{}</svg>")
+ICON = {  # (drawn, not emoji: the same everywhere)
+    "pub": _SVG.format("<circle cx=12 cy=12 r=9 /><path d='M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18'/>"),
+    "add": _SVG.format("<path d='M12 5v14M5 12h14'/>"),
+    "gear": _SVG.format("<circle cx=12 cy=12 r=3 /><path d='M12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9l2.1 2.1"
+                        "M17 17l2.1 2.1M4.9 19.1 7 17M17 7l2.1-2.1'/>"),
+}
+
+# Settings (`/app/settings/<tab>`): the core's tabs; a part adds its own (`Part.settings`)
+SETTINGS = (("profile", "Profile"), ("devices", "Devices"), ("labels", "Labels"), ("sign-in", "Sign-in"))
+
+
+def settings_page(tabs, tab: str, body: str) -> str:
+    """Settings' tab bar ([(slug, label)]), `tab` shown, above `body`."""
+    nav = "".join(f"<a href=/app/settings/{slug}{' class=on' if slug == tab else ''}>{label}</a>"
+                  for slug, label in tabs)
+    return f"<nav class='tabs settings'>{nav}</nav>{body}"
+
+
+def gear(tab: str) -> str:
+    """A link from a page to its settings."""
+    return f"<a class=gear href=/app/settings/{tab} title=Settings aria-label=Settings>{ICON['gear']}</a>"
+
+
 class Part:
     """One projection of an identity on the web front end (social: posts and
     sites; chat: messages). The shell (hosted.Web) owns accounts, sign-in,

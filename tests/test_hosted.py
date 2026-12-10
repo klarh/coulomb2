@@ -487,6 +487,10 @@ def test_settings_by_what_they_are_about(server):
         assert has in page and hasnt not in page, tab
     assert "Add a device" in a.get("/app/devices")[1]  # (the old addresses lead there)
     assert "Labelers" not in a.get("/app/people")[1]
+    page = a.get("/app/settings/chat")[1]  # (a part's own tab)
+    assert "class=on>Chat</a>" in page and "Rooms in the chat list" in page and "Search on this device" in page
+    page = a.get("/app/messages")[1]
+    assert "href=/app/settings/chat" in page and "rooms-in-list" not in page  # (a gear, not the forms)
 
 
 def test_consent_to_aggregators(server):

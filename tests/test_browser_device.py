@@ -224,7 +224,9 @@ def test_a_message_reaches_the_browser_device(web, tmp_path):
     dev.sync()
     assert "from bob, in the circle" in shell.render(went["go"])["main"]
     assert shell.act("chat/rooms-in-list", {"mode": "to_me", "back": "/app/messages"}) == {"go": "/app/messages"}
-    assert "Kept on this device" in shell.render("/app/messages")["main"]
+    assert "/app/settings/chat" in shell.render("/app/messages")["main"]  # (a gear to its settings)
+    got = shell.render("/app/settings/chat")  # (drawn here: this device's search and storage)
+    assert "Kept on this device" in got["main"] and "class=on>Chat</a>" in got["main"]
     assert shell.act("chat/storage", {"private_text.days": "90", "private_text.mb": "",
                                       "private_media.days": "", "private_media.mb": "500",
                                       "back": "/app/messages"}) == {"go": "/app/messages"}
@@ -293,7 +295,7 @@ def test_pages_carry_the_browser_device(tmp_path, monkeypatch):
         got = json.loads(page_worker.handle("sync", "[]"))
         assert "ok" in got, got
         assert json.loads(page_worker.handle("conversations", "[]"))["ok"] == []
-        drawn = json.loads(page_worker.handle("render", json.dumps(["/app/messages"])))["ok"]
+        drawn = json.loads(page_worker.handle("render", json.dumps(["/app/settings/chat"])))["ok"]
         assert "<" in drawn["main"] and b.csrf in drawn["main"]
     finally:
         page_worker._s.update(csrf=None, key=None, dev=None)

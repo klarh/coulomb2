@@ -85,6 +85,8 @@ from .web_chat import CSS as CHAT_CSS
 from .web_chat import Chat
 from .web_social import Social
 from .webpage import (  # noqa: F401 -- (_back, _same_origin: for tests)
+    ICON,
+    SETTINGS,
     TZ_COOKIE,
     Part,
     _avatar,
@@ -101,6 +103,7 @@ from .webpage import (  # noqa: F401 -- (_back, _same_origin: for tests)
     button,
     csrf,
     reader_zone,
+    settings_page,
     zone,
 )
 
@@ -1309,8 +1312,9 @@ class Web:
     def _settings(self, acct: Account, sess: Session, tab: str):
         """Settings, by what they're about: this identity's public face, its
         devices, labels, signing in here (and what the parts add)."""
-        tabs = [("profile", "Profile", self._profile_tab), ("devices", "Devices", self._devices),
-                ("labels", "Labels", self._labelers), ("sign-in", "Sign-in", lambda a, s: self._password_form(s))]
+        fns = {"profile": self._profile_tab, "devices": self._devices, "labels": self._labelers,
+               "sign-in": lambda a, s: self._password_form(s)}
+        tabs = [(slug, label, fns[slug]) for slug, label in SETTINGS]
         for part in self.parts:
             tabs += part.settings(acct, sess)
         fn = next((f for slug, _, f in tabs if slug == tab), None)
@@ -1318,9 +1322,7 @@ class Web:
             return 303, {"Location": "/app/settings/profile"}, b""
         got = acct.run(fn, acct, sess)
         body, waiting = got if isinstance(got, tuple) else (got, False)
-        nav = "".join(f"<a href=/app/settings/{slug}{' class=on' if slug == tab else ''}>{label}</a>"
-                      for slug, label, _ in tabs)
-        return self._page(sess, "Settings", f"<nav class='tabs settings'>{nav}</nav>{body}",
+        return self._page(sess, "Settings", settings_page([(s, label) for s, label, _ in tabs], tab, body),
                           refresh=5 if waiting else None)
 
     def _profile_tab(self, acct: Account, sess: Session) -> str:
@@ -1693,15 +1695,6 @@ NAV_CSS = (  # (the account and where to go: a bar on top; on a wide screen, a s
     ".sign-out{display:none}body.app>header.app .end{display:block;margin-top:auto;padding:0 .5rem}body.app>main{width:100%;padding-top:.6rem}}"
 )
 
-_SVG = ("<svg class=icon viewBox='0 0 24 24' fill=none stroke=currentColor stroke-width=2 stroke-linecap=round "
-        "stroke-linejoin=round aria-hidden=true>{}</svg>")
-ICON = {  # (drawn, not emoji: the same everywhere)
-    "pub": _SVG.format("<circle cx=12 cy=12 r=9 /><path d='M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18'/>"),
-    "add": _SVG.format("<path d='M12 5v14M5 12h14'/>"),
-    "gear": _SVG.format("<circle cx=12 cy=12 r=3 /><path d='M12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9l2.1 2.1"
-                        "M17 17l2.1 2.1M4.9 19.1 7 17M17 7l2.1-2.1'/>"),
-}
-
 RAIL_CSS = (  # (spaces: public and each circle, as squares; the account's own at the bottom)
     "nav.rail{display:flex;gap:.45rem;align-items:center;padding:.4rem .6rem;overflow-x:auto;"
     "border-bottom:1px solid var(--line);background:var(--card)}"
@@ -1734,6 +1727,7 @@ RAIL_CSS = (  # (spaces: public and each circle, as squares; the account's own a
 
 LIVE_CSS = (  # (app.js's: a toast for what happened, "New posts", a message on its way)
     "nav.tabs.settings{margin-bottom:1rem}nav.tabs.settings a{font-size:1rem;padding:.4rem .7rem}"
+    "a.gear{display:inline-flex;color:var(--muted)}a.gear:hover{color:var(--fg)}a.gear .icon{width:1.25rem;height:1.25rem}"
     ".toast{position:fixed;left:50%;bottom:1.2rem;transform:translate(-50%,1rem);opacity:0;pointer-events:none;"
     "background:var(--fg);color:var(--bg);padding:.5rem .9rem;border-radius:.5rem;font-size:.9rem;z-index:10;"
     "max-width:90vw;transition:opacity .2s,transform .2s}.toast.on{opacity:1;transform:translate(-50%,0)}"

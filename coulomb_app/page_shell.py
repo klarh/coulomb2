@@ -21,6 +21,7 @@ from .webpage import Fragment, _back, _e, acted, reader_zone, zone
 ROUTES = ("messages", "new-chat", "groups", "rooms", "menu", "info",  # (/app/<these>: the chat part's pages)
           "circles", "circle")  # (and the social part's circles: their keys are the browser device's)
 CIRCLE_ROUTES = ("circles", "circle")
+SETTINGS_ROUTES = ("settings/chat",)  # (this device's search and storage: the browser device's own)
 
 
 class _Client:
@@ -144,7 +145,7 @@ class Shell:
     @staticmethod
     def takes(path: str) -> bool:
         route = path[len("/app/"):].strip("/") if path.startswith("/app/") else ""
-        return route.split("/", 1)[0] in ROUTES and not route.startswith("chat-media")
+        return (route.split("/", 1)[0] in ROUTES and not route.startswith("chat-media")) or route in SETTINGS_ROUTES
 
     def render(self, path: str, part: str = "", since: str = "", tz: str = "") -> dict | None:
         """GET <path>: {"title", "main", "wide", "flash"} or {"fragment", ...};
