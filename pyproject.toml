@@ -20,6 +20,19 @@ coulomb-app = "coulomb_app.cli:main"
 [project.entry-points."coulomb.roles"]  # (parts' live services: `coulomb-serve --roles all,nearby.presence`)
 "nearby.presence" = "nearby.service:role"
 
+[tool.uv]
+# Rebuild a local install (`uv tool run .`, `uvx --from .`) when the code changes, not only
+# pyproject.toml: each commit, and edits not yet committed.
+cache-keys = [
+    { file = "pyproject.toml" },
+    { git = { commit = true } },
+    { file = "coulomb/**/*" },
+    { file = "microblog/**/*" },
+    { file = "chat/**/*" },
+    { file = "nearby/**/*" },
+    { file = "coulomb_app/**/*" },
+]
+
 [build-system]
 requires = ["hatchling"]
 build-backend = "hatchling.build"
