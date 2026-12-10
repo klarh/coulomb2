@@ -25,7 +25,7 @@ import hashlib
 import os
 import random
 
-from . import chacha, hpke, mlkem, mls, pairing, ratchet, x25519
+from . import chacha, hpke, mlkem, mls, pairing, ratchet, suites, x25519
 from .box import (
     SEALED,
     SUITE,
@@ -230,7 +230,7 @@ class Messenger:
         rec = {"type": DEVKEYS, "wid": wid, "ik": x25519.public(st["ik"]),
                "spk": [st["spk"][0][0], x25519.public(st["spk"][0][1])],
                "pqspk": [st["pq"][0][0], mlkem.public(st["pq"][0][1])], "kp": hpke.xwing_public(st["kp"][0][0]),
-               "dbox": dbox, "at": now,
+               "dbox": dbox, "at": now, "suites": suites.mine(),
                "nonce": os.urandom(16)}
         rec = SigningKey(repo.keys["publisher"]).sign_struct("devkeys", rec)
         old = repo.store.entity(st["devkeys"]) if st["devkeys"] and st.get("wid") == wid else None
@@ -434,6 +434,17 @@ class Messenger:
             raise DMError(f"more than {MAX_SLOTS} devices")
         return targets
 
+    def _suite(self, devkeys: list[dict]) -> int:
+        """The suite for a conversation among these devices (and us): the
+        newest all of them can use (coulomb.suites); this code seals suite 1."""
+        try:
+            n = suites.choose([suites.listed(dk) for dk in devkeys])
+        except suites.UnsupportedSuite as e:
+            raise DMError(str(e)) from None
+        if n != SUITE:  # (unreachable until a second suite: its sealing goes here)
+            raise DMError(f"encryption suite {n} can't be sealed by this code")
+        return n
+
     def _build(self, members: list[bytes], tag: bytes, secret: bytes, inner: dict,
                nonce: bytes | None = None) -> tuple[dict, list, list]:
         """(the record's common fields, [slots for members' devices], [slots
@@ -453,7 +464,8 @@ class Messenger:
                 slot["i"] = n12 + chacha.seal(ikey, n12, encode(s2["init"]), tag)
             self._replace(iid, wid, s, s2)
             (ours if iid == me else theirs).append(slot)
-        common = {"type": SEALED, "suite": SUITE, "tag": tag, "from": self.repo.keys["wid"],
+        common = {"type": SEALED, "suite": self._suite([dk for _, _, dk in self._targets(members)]),
+                  "tag": tag, "from": self.repo.keys["wid"],
                   "body": chacha.seal(k, bytes(12), _pad(encode(inner)), binding), "nonce": nonce}
         return common, theirs, ours
 
@@ -910,7 +922,7 @@ class Messenger:
         """K, if one of the slots is ours; None otherwise (or retry later)."""
         st, me_wid, now = self.st, self.repo.keys["wid"], self.repo.clock()
         sender = rec.get("from")
-        if not isinstance(sender, bytes):
+        if not isinstance(sender, bytes) or not suites.readable(rec.get("suite")):
             return None
         binding = _aad(owner, rec["nonce"], rec["tag"])
         sk = _key(owner, sender)
@@ -1346,7 +1358,8 @@ class Messenger:
         gid = os.urandom(16).hex()
         everyone = sorted([self.repo.iid, *members])
         g = {"id": gid, "name": name, "secret": os.urandom(32), "members": everyone, "where": self._where(everyone),
-             "v": 1, "at": self.repo.clock()}
+             "v": 1, "at": self.repo.clock(),
+             "suite": self._suite([dk for m in everyone for dk in self.devkeys(m).values()])}
         self.st["groups"][gid] = g
         self._notice(gid, set(), set(everyone), g["at"])
         self._announce(g, members)
@@ -1611,7 +1624,8 @@ class Messenger:
         leaf = {"pub": hpke.xwing_public(seed), "sig": self._device().public, "iid": me, "wid": self.repo.keys["wid"]}
         st = mls.create(gid, leaf, seed, self.repo.authority.locations)
         g = {"state": st, "name": name, "seq": {"url": svc["url"], "key": svc["key"]}, "head": 0,
-             "chain": bytes(32), "at": self.repo.clock()}
+             "chain": bytes(32), "at": self.repo.clock(),
+             "suite": self._suite([dk for m in [*members, me] for dk in self.devkeys(m).values()])}
         self._seq_call(g, "create", {"group": gid, "key": self._post_key(st).public})
         self._groups()[gid.hex()] = g
         want = [*members, me]
@@ -1715,7 +1729,7 @@ class Messenger:
         devices were added, through the box."""
         seq, chain = g["own"]
         inner = {"type": MLS_WELCOME, "group": gid, "name": g["name"], "welcome": welcome, "sequencer": g["seq"],
-                 "head": seq, "chain": chain, "at": self.repo.clock()}
+                 "suite": g.get("suite", SUITE), "head": seq, "chain": chain, "at": self.repo.clock()}
         to = to - {self.repo.iid}
         for iid in sorted(to):
             self.send(iid, inner)
@@ -1741,6 +1755,7 @@ class Messenger:
         self._groups()[gid] = {
             "state": st, "name": str(inner.get("name", "")), "seq": inner["sequencer"], "head": inner["head"],
             "chain": inner["chain"], "at": self.repo.clock(),
+            "suite": inner["suite"] if suites.readable(inner.get("suite")) else SUITE,
             **({"last_at": cur["last_at"]} if cur is not None and "last_at" in cur else {}),
             "fresh": True}  # our leaf key is our key package: the first upkeep replaces it
         if not self.items.has_thread(gid):
@@ -2015,7 +2030,7 @@ class Messenger:
         ref = message_id(me, nonce)
         eid = None
         if not relayed or self.st.get("group_archive", True):
-            eid = self.repo.create({"type": SEALED, "suite": SUITE, **item})
+            eid = self.repo.create({"type": SEALED, "suite": g.get("suite", SUITE), **item})
         if remember:
             self._remember(eid or ref, gid, me, self.repo.keys["wid"], now, inner, ref=ref, nonce=nonce,
                            via="relay" if relayed else "published")
@@ -2140,7 +2155,8 @@ class Messenger:
         """Open a group message: published by `owner` (as entity `eid`), or
         relayed (then who sent it comes from the MLS leaf alone)."""
         msg, nonce, tag = (rec.get("seal") or {}).get("mls"), rec.get("nonce"), rec.get("tag")
-        if not (isinstance(msg, dict) and isinstance(nonce, bytes) and isinstance(tag, bytes)):
+        if not (isinstance(msg, dict) and isinstance(nonce, bytes) and isinstance(tag, bytes)
+                and suites.readable(rec.get("suite", g.get("suite", SUITE)))):
             return None
         if owner is not None and self.items.marked("refs", message_id(owner, nonce)):
             self._see(eid)  # the relay brought it already

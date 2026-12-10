@@ -28,7 +28,7 @@ from __future__ import annotations
 import os
 import struct
 
-from . import chacha, hpke, x25519
+from . import chacha, hpke, suites, x25519
 from .codec import decode, encode
 from .crypto import CryptoError
 from .ids import entity_of_key, prefix_range
@@ -37,7 +37,7 @@ from .index import tag_prefix
 SEALED = "coulomb.sealed@1"
 KEYRING = "coulomb.keyring@1"
 INNER_MAX = 256 * 1024 - 4096  # leaves room for the envelope within a record
-SUITE = 1
+SUITE = 1  # (the suite this module seals with: coulomb.suites)
 
 
 BOX_PROPOSAL = "coulomb.box-proposal@1"  # a trusted device's next box key, for an admin to adopt (C.K.3)
@@ -159,6 +159,21 @@ def open_blob(ct: bytes, key: bytes) -> bytes:
     return body[4:4 + n]
 
 
+def _readable(record):
+    """Raises BoxError if the record is sealed with a suite this code can't open."""
+    try:
+        suites.check_open(record.get("suite") if isinstance(record, dict) else None)
+    except suites.UnsupportedSuite as e:
+        raise BoxError(str(e)) from None
+
+
+def _sealable(n):
+    try:
+        suites.check_seal(n)
+    except suites.UnsupportedSuite as e:
+        raise BoxError(str(e)) from None
+
+
 def _aad(iid: bytes, nonce: bytes, tag: bytes) -> bytes:
     return b"coulomb-sealed/v1" + bytes([SUITE]) + iid + nonce + tag
 
@@ -171,6 +186,7 @@ def seal_record(iid: bytes, box: dict, tag: bytes, inner: dict) -> dict:
     data = encode(inner)
     if len(data) > INNER_MAX:
         raise BoxError("record too large to seal")
+    _sealable(box.get("suite"))
     nonce, k = os.urandom(16), os.urandom(32)
     enc, ct = hpke.seal(box["pub"], k, info=b"coulomb-box/v1" + iid + nonce)
     body = chacha.seal(k, bytes(12), _pad(data), _aad(iid, nonce, tag))
@@ -181,6 +197,7 @@ def seal_record(iid: bytes, box: dict, tag: bytes, inner: dict) -> dict:
 def open_record(iid: bytes, record: dict, keyring: dict) -> dict:
     """The inner record; raises BoxError if we can't (not ours, a key we
     don't hold, or altered). keyring: {n: (xwing seed, tag key)}."""
+    _readable(record)
     try:
         h = record["seal"]["hpke"]
         key = keyring.get(h["n"])
@@ -360,6 +377,7 @@ def seal_own(iid: bytes, kid: bytes, key: bytes, inner: dict) -> dict:
 
 def open_own(iid: bytes, record: dict, ring: dict) -> dict:
     """The inner record; raises BoxError if we can't. ring: {key id: key}."""
+    _readable(record)
     try:
         key = ring.get(record["seal"]["own"])
         if key is None:

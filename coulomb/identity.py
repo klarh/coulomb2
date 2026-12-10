@@ -39,6 +39,7 @@ def service_kind_ok(kind) -> bool:
     return isinstance(kind, str) and (kind in SERVICE_KINDS or (len(kind) <= 40 and PART_SERVICE.fullmatch(kind)))
 AGGREGATE = ("index", "serve")  # C.A.1: what aggregation services may do (absent: nothing)
 RECOVERY_MAX = 64  # recovery events per identity (each needs the owner's own factors)
+BOX_PUB_MAX = 8192  # a box public key of any suite (suite 1: 1216 bytes)
 
 
 EVERY_LOCATION = object()  # `served`: every location factor counts as met (our own envelope, before publishing)
@@ -434,6 +435,19 @@ def _sorted_unique(pairs, what):
     _require(keys == sorted(keys) and len(set(keys)) == len(keys), f"{what} not sorted/unique")
 
 
+def check_box_key(box):
+    """An authority's `box` entry (C.B.2). A suite this code doesn't know
+    still passes: who someone is doesn't depend on knowing their
+    cryptography; sealing to them does (coulomb.suites)."""
+    _require(box is None or (isinstance(box, dict) and set(box) - {"prev", "stale"} == {"n", "suite", "pub", "tag"}
+                             and box.get("stale", True) is True
+                             and isinstance(box["n"], int) and box["n"] >= 1
+                             and isinstance(box["suite"], int) and box["suite"] >= 1
+                             and isinstance(box["pub"], bytes) and isinstance(box["tag"], bytes)
+                             and (box["suite"] != 1 or (len(box["pub"]) == 1216 and len(box["tag"]) == 32))
+                             and len(box["pub"]) <= BOX_PUB_MAX and len(box["tag"]) <= 64), "bad box key")
+
+
 def verify_identity(env, expected_id: bytes, last_seen=None, served=None) -> VerifiedAuthority:
     """Verify an envelope (dict or bytes) against an expected IdentityId.
 
@@ -556,11 +570,7 @@ def verify_identity(env, expected_id: bytes, last_seen=None, served=None) -> Ver
     retired = auth.get("retired")
     _require(retired is None or (isinstance(retired, bytes) and len(retired) >= 32), "bad retired digest")
     box = auth.get("box")
-    _require(box is None or (isinstance(box, dict) and set(box) - {"prev", "stale"} == {"n", "suite", "pub", "tag"}
-                             and box.get("stale", True) is True
-                             and isinstance(box["n"], int) and box["n"] >= 1 and box["suite"] == 1
-                             and isinstance(box["pub"], bytes) and len(box["pub"]) == 1216
-                             and isinstance(box["tag"], bytes) and len(box["tag"]) == 32), "bad box key")
+    check_box_key(box)
     if box is not None and "prev" in box:  # the previous tag key: readers still look under the old pair tags
         p = box["prev"]
         _require(isinstance(p, list) and len(p) == 2 and isinstance(p[0], int) and 1 <= p[0] < box["n"]

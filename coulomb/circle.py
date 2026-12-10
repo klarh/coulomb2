@@ -32,7 +32,7 @@ import os
 import random
 import struct
 
-from . import chacha, hpke, x25519
+from . import chacha, hpke, suites
 from .box import (
     INNER_MAX,
     SEALED,
@@ -109,7 +109,7 @@ def seal(k: bytes, author: bytes, tag: bytes, inner: dict) -> dict:
 
 def open_sealed(k: bytes, author: bytes, record: dict) -> dict | None:
     try:
-        if "circle" not in record["seal"]:
+        if "circle" not in record["seal"] or not suites.readable(record.get("suite")):
             return None
         nonce = record["nonce"]
         inner = decode(_unpad(chacha.open(hpke.hkdf(k, b"coulomb-circle-key/v1" + nonce), bytes(12), record["body"],
@@ -238,6 +238,8 @@ class Circles:
         auth = self._authority(m["iid"])
         if auth is None or auth.box is None:
             raise CircleError("a member's box key isn't known")
+        if not suites.sealable(auth.box.get("suite")):
+            raise CircleError(f"a member's box key: {suites.why_not(auth.box.get('suite'))}")
         return auth.box["pub"]
 
     def _welcome_tag(self, peer: bytes) -> bytes | None:
@@ -281,7 +283,7 @@ class Circles:
         repo, cid, k = self.repo, os.urandom(16), os.urandom(32)
         h0 = hpke.hkdf(k, b"coulomb-circle-genesis/v1" + cid)
         rotate = ROTATE.get(kind, WEEK_MS) if rotate is None else max(0, int(rotate))
-        roster = {"name": str(name)[:100], "kind": str(kind), "rotate": rotate,
+        roster = {"name": str(name)[:100], "kind": str(kind), "rotate": rotate, "suite": SUITE,
                   "members": [self._entry(repo.iid, True)]}
         now = repo.clock()
         c = {"cid": cid, "head": h0, "e": 0, "status": "in", "mine": {},

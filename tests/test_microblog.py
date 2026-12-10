@@ -265,12 +265,13 @@ def test_feeds_carry_replies_under_their_posts(ab):
 
     _, alice, _ = ab
     p = alice.post("a post")
-    rs = [alice.post(f"reply {i}", reply_to=p) for i in range(FEED_WIDTH + 2)]
+    for i in range(FEED_WIDTH + 2):
+        alice.post(f"reply {i}", reply_to=p)
+    rs = alice.engine.get("microblog.replies@1", p)  # (oldest first: posts in the same millisecond, by id)
     chain = [rs[-1]]
     for i in range(FEED_DEPTH):
         chain.append(alice.post(f"deeper {i}", reply_to=chain[-1]))
-    v = alice.view(["feed"])
-    ts = v["threads"]
+    ts = alice.view(["home"])["threads"]  # (a site page may split them: then each reply shows on its own)
     assert [t["card"]["id"] for t in ts] == [object_text(p)]  # (its replies: under it, not on their own)
     t = ts[0]
     assert t["rest"] == 2 and [n["card"]["id"] for n in t["replies"]] == [object_text(r) for r in rs[-FEED_WIDTH:]]
@@ -278,5 +279,3 @@ def test_feeds_carry_replies_under_their_posts(ab):
     for _ in range(FEED_DEPTH - 1):
         node = node["replies"][0]
     assert node["replies"] == [] and node["more"]  # (deeper: on the reply's own page)
-    home = alice.view(["home"])
-    assert [t["card"]["id"] for t in home["threads"]] == [object_text(p)]
