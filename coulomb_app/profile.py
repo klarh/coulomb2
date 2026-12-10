@@ -16,6 +16,7 @@ against the home, then the mirrors (see `destinations`).
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import os
@@ -1128,6 +1129,43 @@ class Profile(ChatAPI, MicroblogAPI):
         history backed up in it: {"keys", "messages"}."""
         n = self.repo.restore_box(parse_recovery_key(key, "a box backup key"))
         return {"keys": n, "messages": self.repo.dm.restore()}
+
+    # --- archives (coulomb_app.archive): moving to a version that can't read this one ------------
+
+    movers = None  # (a server's: who moved here already, `known()`, `add(moved)`, `locate(iid)`)
+
+    @api(read_only=True, needs="secret")
+    def export_archive(self, passphrase: str) -> str:
+        """Everything this account made (posts, follows, circles, messages...),
+        sealed with `passphrase`, base64: for a later version to import."""
+        from . import archive
+
+        return base64.b64encode(archive.seal(archive.export(self), passphrase)).decode()
+
+    @api(needs="secret")
+    def import_archive(self, data: str, passphrase: str) -> dict:
+        """Make an archive's content again as this account: {"posts",
+        "follows", ..., "pending": what waits for others to move, "skipped"}."""
+        from . import archive
+
+        try:
+            raw = base64.b64decode(data, validate=True)
+        except ValueError:
+            raise archive.ArchiveError("not a coulomb archive") from None
+        content = archive.unseal(raw, passphrase)
+        m = self.movers
+        got = archive.import_(self, content, m.known() if m else None, m.locate if m else None)
+        if m is not None:
+            m.add(got["moved"])
+        return {k: v for k, v in got.items() if k != "moved"}
+
+    @api(needs="post")
+    def relink_archive(self) -> int:
+        """What an import left waiting on others, linked to where they moved since."""
+        from . import archive
+
+        m = self.movers
+        return archive.relink(self, m.known(), m.locate) if m is not None else 0
 
     @api(needs="secret")
     def replace_controller(self, recovery_key: str):

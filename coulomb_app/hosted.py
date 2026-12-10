@@ -260,6 +260,11 @@ class Web:
         from .web_admin import Admin
 
         self.admin = Admin(self)  # (this server's moderation: coulomb.moderation)
+        from .archive import Movers
+
+        self.movers = Movers(self.base / "_moved.cbor",  # (who moved here from an older version: archive)
+                             lambda iid: next((self.host.site_url(x["name"]) for x in self.host.sites()
+                                               if x.get("iid") == iid), None))
         self._prune_sessions()
         self._stop = threading.Event()
         self.sync_every = sync_every
@@ -589,6 +594,8 @@ class Web:
         acct.seen = time.time()
         if route == "logout":
             return self._logout(sess, acct)
+        if route == "archive/export":
+            return self._export_archive(acct, sess, form)
         staff = self.admin.actions(acct, form)
         if route in staff:  # (moderation: the server's own records, not the account's)
             do, msg = staff[route]
@@ -610,6 +617,7 @@ class Web:
             "devices/restore": (lambda: self._restore_box(acct, form), None),
             "devices/controller": (lambda: self._take_over(acct, sess, form), None),
             "password": (lambda: self._change_password(acct, sess, form), None),
+            "archive/import": (lambda: self._import_archive(acct, form, files), None),
             "profile": (lambda: self._set_profile(acct, form, files), "Saved."),
             "aggregate": (lambda: p().set_aggregate(form.get("level") or None), "Saved."),
             "labeler": (lambda: p().set_labeler(form["identity"], self._followable(form["location"])), "Added."),
@@ -1057,6 +1065,12 @@ class Web:
             acct.client, acct.pid = client, client.ids()[0]
             self._moderated(acct)
             self._about(acct)
+            acct.p.movers = self.movers
+            if fresh:
+                try:
+                    acct.p.relink_archive()  # (people who moved here since)
+                except Exception as e:  # noqa: BLE001 -- signing in doesn't wait on it
+                    print(f"web: relinking {name}'s archive: {e!r}", file=sys.stderr, flush=True)
 
         try:
             acct.run(go)
@@ -1189,6 +1203,7 @@ class Web:
             acct.p._save(server_trust="posts" if self.browser_device and form.get("level") == "posts" else "full")
             self._moderated(acct)
             self._about(acct)
+            acct.p.movers = self.movers
             acct.p.flush()
             return acct.client.master_key(), made["recovery"]
 
@@ -1313,7 +1328,7 @@ class Web:
         """Settings, by what they're about: this identity's public face, its
         devices, labels, signing in here (and what the parts add)."""
         fns = {"profile": self._profile_tab, "devices": self._devices, "labels": self._labelers,
-               "sign-in": lambda a, s: self._password_form(s)}
+               "sign-in": lambda a, s: self._password_form(s), "archive": self._archive_tab}
         tabs = [(slug, label, fns[slug]) for slug, label in SETTINGS]
         for part in self.parts:
             tabs += part.settings(acct, sess)
@@ -1463,6 +1478,43 @@ class Web:
                            base64.b64encode(pic).decode() if pic else None,
                            remove_avatar=form.get("remove") == "1" and pic is None)
         self._about(acct)  # (the header's name and picture)
+
+    def _archive_tab(self, acct: Account, sess: Session) -> str:
+        """Moving this account to another version or server (coulomb_app.archive)."""
+        from . import archive
+
+        waiting = sum(len(r.get("pending") or []) for _, r in acct.p.repo.box.items(archive.MOVED))
+        return ("<h2>Export</h2>"
+                f"<form method=post action=/app/archive/export>{csrf(sess)}"
+                "<input type=hidden name=back value=/app/settings/archive>"
+                "<label>Passphrase for the file <input name=passphrase type=password minlength=8 "
+                "autocomplete=new-password required></label><button>Download archive</button></form>"
+                "<h2>Import</h2>"
+                f"<form method=post action=/app/archive/import enctype=multipart/form-data>{csrf(sess)}"
+                "<input type=hidden name=back value=/app/settings/archive>"
+                "<input type=file name=archive required>"
+                "<label>Its passphrase <input name=passphrase type=password autocomplete=off required></label>"
+                "<button>Import</button></form>"
+                + (f"<p class=muted>Waiting for people to move here: {waiting}</p>" if waiting else ""))
+
+    def _export_archive(self, acct: Account, sess: Session, form: dict):
+        data = base64.b64decode(acct.run(lambda: acct.p.export_archive(form.get("passphrase", ""))))
+        day = time.strftime("%Y-%m-%d", time.gmtime())
+        return 200, {"Content-Type": "application/octet-stream", "X-Content-Type-Options": "nosniff",
+                     "Cache-Control": "no-store",
+                     "Content-Disposition": f"attachment; filename=coulomb-{sess.name}-{day}.archive"}, data
+
+    def _import_archive(self, acct: Account, form: dict, files: list) -> str:
+        data = next((d for name, _f, d in files if name == "archive"), None)
+        if not data:
+            raise ValueError("Choose an archive file.")
+        got = acct.p.import_archive(base64.b64encode(data).decode(), form.get("passphrase", ""))
+        for other in list(self.accounts.values()):  # (those here who were waiting for this one)
+            if other is not acct and other.client is not None:
+                other.pool.submit(lambda o=other: o.p.relink_archive())
+        made = ", ".join(f"{got[k]} {k}" for k in ("posts", "follows", "circles", "messages") if got.get(k))
+        return "Imported" + (f": {made}." if made else ".") + (f" {len(got['skipped'])} couldn't be made."
+                                                               if got.get("skipped") else "")
 
     def _password_form(self, sess: Session) -> str:
         cur = WebMaster.kdf(self.base / sess.name) or {"kdf": "password"}

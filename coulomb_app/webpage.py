@@ -100,7 +100,8 @@ ICON = {  # (drawn, not emoji: the same everywhere)
 }
 
 # Settings (`/app/settings/<tab>`): the core's tabs; a part adds its own (`Part.settings`)
-SETTINGS = (("profile", "Profile"), ("devices", "Devices"), ("labels", "Labels"), ("sign-in", "Sign-in"))
+SETTINGS = (("profile", "Profile"), ("devices", "Devices"), ("labels", "Labels"), ("sign-in", "Sign-in"),
+            ("archive", "Archive"))
 
 
 def settings_page(tabs, tab: str, body: str) -> str:

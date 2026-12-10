@@ -1419,6 +1419,37 @@ first version:
 One suite is defined, `suite = 1`. Every sealed object names its suite, so a later suite
 can be added without ambiguity.
 
+**Suites side by side (`coulomb/suites.py`).** A suite is pinned where a conversation
+starts (a DM record, a static or MLS group, a circle's roster, the box key) and never
+changes there. A later suite arrives as a new conversation that the old one names as its
+successor; what is already sealed is never resealed.
+- **States.** A suite this code knows is *active* (new conversations may use it) or
+  *read-only* (what's sealed with it opens; nothing new is sealed, e.g. once found weak).
+  Any other suite is unknown: newer than this code ("update to read it") or retired from
+  it (an older release opens it and exports it, below).
+- **Choosing.** Each device lists the suites it can seal with in its `devkeys`
+  (`"suites"`; absent means `[1]`). A new conversation takes the newest suite all its
+  members' devices and this one share, or refuses: someone needs to update.
+- **Identity doesn't depend on it.** An authority whose box key is a suite this code
+  doesn't know still verifies (`identity.check_box_key`); sealing to it is what fails.
+- **Opened stays opened.** Plaintext lands in the device's sealed private items when it's
+  opened, so an old suite is needed only for what nobody has opened yet.
+- **Frozen.** A released suite's code doesn't change. `tests/vectors/suite1.cbor` holds
+  records sealed once with suite 1 (box, own box, circle, blob, vault, HPKE, ratchet, MLS
+  welcome and message), and `tests/test_suites.py` opens them. A new suite gets its own
+  recording. (The successor message itself lands with the second suite.)
+
+**Archives (`coulomb_app/archive.py`).** A change that can't be done side by side
+(how content is signed or addressed) moves accounts instead of converting data in
+place. The old version exports each account's archive (`coulomb-archive@1`: plain data
+naming no suite, key or layout, sealed with a passphrase), and the new version imports
+it into a new account, remaking everything at its original time. Old ids map to new:
+the account's own, and other accounts' that already moved (a server keeps the map,
+`_moved.cbor`). What points at someone who hasn't moved yet (a reply, a like, a follow,
+a circle member) waits in the box and is linked when they arrive (`relink`). Exporter
+and importer each know their own version and the archive format, never each other, so
+no upgrade code lives in the everyday codebase.
+
 | Role | Primitive | Reference and test vectors |
 |---|---|---|
 | KEM | X-Wing: X25519 + ML-KEM-768 hybrid | draft-connolly-cfrg-xwing-kem (version pinned in code), FIPS 203 |

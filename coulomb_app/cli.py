@@ -10,6 +10,10 @@ browser's worker call (`@api`), on a device directory of its own.
                                               this device joins an identity with a code
                                               from its Devices page (which can limit what
                                               the device may do)
+    coulomb-app export FILE [--archive-passphrase-file F]
+    coulomb-app import FILE [--archive-passphrase-file F]
+                                              the identity's archive, for a version that
+                                              can't read this one (coulomb_app.archive)
 
 A script or a bot is either an identity of its own (`call create_from_invite`,
 `call create`) or one of your devices, perhaps limited (`join`).
@@ -50,6 +54,7 @@ from pathlib import Path
 from .api import NEEDS
 
 DEFAULT_ALLOW = frozenset(NEEDS) - {"secret"}
+ALL_NEEDS = frozenset(NEEDS)  # (export and import: asked for by name)
 QUIET = frozenset({"read", "read-private"})  # (what never needs publishing)
 
 
@@ -266,6 +271,48 @@ def cmd_call(args) -> int:
     return 0
 
 
+def _archive_passphrase(args, confirm: bool) -> str:
+    if args.archive_passphrase_file:
+        return _private_file(Path(args.archive_passphrase_file))
+    if not (sys.stdin.isatty() and sys.stderr.isatty()):
+        raise Refused("give the archive's passphrase in a file (--archive-passphrase-file)", 2)
+    pp = getpass.getpass("Archive passphrase: ")
+    if confirm and getpass.getpass("Again: ") != pp:
+        raise Refused("the passphrases differ", 2)
+    return pp
+
+
+def cmd_export(args) -> int:
+    import base64
+
+    out = Path(args.file)
+    if out.exists():
+        raise Refused(f"{out} exists", 2)
+    pp = _archive_passphrase(args, confirm=True)
+    with device_lock(Path(args.dir)):
+        client = open_client(args)
+        data = base64.b64decode(call(client, "export_archive", {"passphrase": pp}, ALL_NEEDS, args.identity,
+                                     publish=False))
+    fd = os.open(out, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "wb") as f:
+        f.write(data)
+    print(f"wrote {out} ({len(data)} bytes)")
+    return 0
+
+
+def cmd_import(args) -> int:
+    import base64
+
+    data = Path(args.file).read_bytes()
+    pp = _archive_passphrase(args, confirm=False)
+    with device_lock(Path(args.dir)):
+        client = open_client(args)
+        got = call(client, "import_archive", {"data": base64.b64encode(data).decode(), "passphrase": pp},
+                   ALL_NEEDS, args.identity)
+    print(json.dumps(got, indent=2, ensure_ascii=False, default=_jsonable))
+    return 0
+
+
 def cmd_status(args) -> int:
     with device_lock(Path(args.dir)):
         client = open_client(args)
@@ -334,6 +381,12 @@ def main(argv=None) -> int:
     s.add_argument("--label", default=socket.gethostname(), help="what this device is called there")
     s.add_argument("--wait", type=float, default=0, help="seconds to wait for approval")
     s.set_defaults(fn=cmd_join)
+    for name, fn, what in (("export", cmd_export, "write this identity's archive to FILE"),
+                           ("import", cmd_import, "make an archive's content again as this identity")):
+        s = sub.add_parser(name, help=what)
+        s.add_argument("file")
+        s.add_argument("--archive-passphrase-file", help="a file holding the archive's passphrase (mode 600)")
+        s.set_defaults(fn=fn)
     args = ap.parse_args(argv)
     try:
         return args.fn(args)

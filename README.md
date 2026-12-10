@@ -174,6 +174,21 @@ coulomb-app call post 'text=…'
 A limited device can't delete or change anything else of yours. Its posts appear on your site
 when one of your other devices next syncs.
 
+## Moving to a new version
+
+A version that can't read an older one's data (a change to how content is signed,
+addressed or encrypted) doesn't convert it. Each account moves instead (design C.B.1):
+
+```
+coulomb-app export alice.archive          # on the old version; asks for a passphrase for the file
+coulomb-app import alice.archive          # as a new identity on the new version
+```
+
+On a server, it's Settings → Archive: download, then sign up on the new server and import.
+Replies, likes and follows that point at people who haven't moved yet are linked once
+they do. Encryption changes that can run side by side don't need this: each conversation
+keeps its suite, and old suites keep opening.
+
 ## The web app
 
 `coulomb_app/` is the front end: HTML pages (`hosted.py`, `web_social.py`, `web_chat.py`)

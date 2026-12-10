@@ -1444,3 +1444,54 @@ def test_what_cant_be_undone_is_asked_first(server):
     gid = server.web.accounts["bob"].last_group
     _, page = bob.get("/app/info/group/" + urllib.parse.quote(gid))
     assert "data-confirm='Leave this group?'" in page and "data-confirm='Remove alice from the group?'" in page
+
+
+def test_moving_to_a_new_server_with_archives(tmp_path):
+    """Export on one server, import on another (a new version's): bob moves
+    first, so his reply to alice and his follow wait until she moves too."""
+    old = Server(tmp_path / "old")
+    try:
+        alice, bob = Browser(old), Browser(old)
+        alice.post("/app/signup", name="alice", display="Alice", password="correct horse")
+        alice.post("/app/post", text="from the old server")
+        _, page = alice.get("/app/")
+        pid = first_id(page)
+        bob.post("/app/signup", name="bob", display="Bob", password="battery staple")
+        follow_by_name(bob, "alice")
+        old.web.sync_all(wait=True)
+        bob.post("/app/post", text="bob replies", reply_to=pid, back="/app/post/" + pid)
+        _, page = alice.get("/app/settings/archive")
+        assert "Download archive" in page and "Import" in page
+        status, a_file = alice.post("/app/archive/export", passphrase="moving day")
+        assert status == 200 and isinstance(a_file, bytes) and b"from the old server" not in a_file
+        _, b_file = bob.post("/app/archive/export", passphrase="moving day")
+        _, page = bob.post("/app/archive/export", passphrase="short")
+        assert "at least 8" in page
+    finally:
+        old.web.stop()
+
+    new = Server(tmp_path / "new")
+    try:
+        alice, bob = Browser(new), Browser(new)
+        bob.post("/app/signup", name="bob", display="Bob", password="battery staple")
+        _, page = bob.post("/app/archive/import", passphrase="wrong one", back="/app/settings/archive",
+                           files=[("bob.archive", b_file, "archive")])
+        assert "wrong passphrase" in page
+        _, page = bob.post("/app/archive/import", passphrase="moving day", back="/app/settings/archive",
+                           files=[("bob.archive", b_file, "archive")])
+        assert "Imported: 1 posts." in page and "Waiting for people to move here: 2" in page
+        alice.post("/app/signup", name="alice", display="Alice", password="correct horse")
+        _, page = alice.post("/app/archive/import", passphrase="moving day", back="/app/settings/archive",
+                             files=[("alice.archive", a_file, "archive")])
+        assert "Imported: 1 posts." in page
+        _, page = alice.get("/app/")
+        new_pid = first_id(page)
+        assert "from the old server" in page and new_pid != pid
+        _, page = bob.get("/app/settings/archive")  # (bob's waiting links: alice is here now)
+        assert "Waiting for people" not in page
+        new.web.sync_all(wait=True)
+        _, page = bob.get("/app/post/" + new_pid)
+        assert "from the old server" in page, page[-3000:]
+        assert "bob replies" in page
+    finally:
+        new.web.stop()

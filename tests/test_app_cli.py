@@ -31,7 +31,8 @@ def test_every_method_says_what_it_needs():
         api(needs="everything")
     with pytest.raises(TypeError):
         api(lambda self: None)  # (no default)
-    for name in ("add_device_code", "set_box_backup", "replace_controller", "add_destination", "join_with_code"):
+    for name in ("add_device_code", "set_box_backup", "replace_controller", "add_destination", "join_with_code",
+                 "export_archive", "import_archive"):
         assert cli.methods()[name][0].api["needs"] == "secret", name
 
 
@@ -93,3 +94,26 @@ def test_a_passphrase_only_from_a_private_file(tmp_path, capsys, monkeypatch):
     monkeypatch.delenv("COULOMB_PASSPHRASE_FILE")
     code, _, err = run(capsys, "--dir", d, "status")  # (no terminal here to ask on)
     assert code == 3 and "locked" in err
+
+
+def test_export_and_import_an_archive(tmp_path, capsys):
+    """An identity's archive to a file, and into a new identity elsewhere
+    (the passphrase from a private file; the archive file is private too)."""
+    old, new = tmp_path / "old", tmp_path / "new"
+    Client(old).create("Alice", LOC, [])
+    assert run(capsys, "--dir", old, "call", "post", "text=before the move")[0] == 0
+    pp = tmp_path / "pp"
+    pp.write_text("moving day\n")
+    out = tmp_path / "alice.archive"
+    assert run(capsys, "--dir", old, "export", out, "--archive-passphrase-file", pp)[0] == 3  # (pp: readable by others)
+    pp.chmod(0o600)
+    code, said, _ = run(capsys, "--dir", old, "export", out, "--archive-passphrase-file", pp)
+    assert code == 0 and "wrote" in said and out.stat().st_mode & 0o077 == 0
+    assert run(capsys, "--dir", old, "export", out, "--archive-passphrase-file", pp)[0] == 2  # (won't overwrite)
+    Client(new).create("Alice (new)", "https://alice.example/new/", [])
+    code, said, _ = run(capsys, "--dir", new, "import", out, "--archive-passphrase-file", pp)
+    assert code == 0 and json.loads(said)["posts"] == 1
+    code, said, _ = run(capsys, "--dir", new, "call", "timeline")
+    assert [p["text"] for p in json.loads(said)] == ["before the move"]
+    code, _, err = run(capsys, "--dir", new, "import", out, "--archive-passphrase-file", pp)
+    assert code == 1 and "imported here already" in err
