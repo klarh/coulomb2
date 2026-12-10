@@ -148,17 +148,17 @@ def test_sign_up_post_follow_message(server):
 def test_a_profile_picture_shows_everywhere(server):
     alice, bob = Browser(server), Browser(server)
     alice.post("/app/signup", name="alice", password="correct horse")
-    _, page = alice.get("/app/profile")
+    _, page = alice.get("/app/settings/profile")
     assert "Remove the picture" not in page and "name=picture" in page
     _, page = alice.post("/app/profile", name="Alice A.", bio="sails", files=[("me.png", PNG, "picture")],
-                         back="/app/profile")
+                         back="/app/settings/profile")
     assert "Remove the picture" in page and "sails</textarea>" in page
     pic = re.search(r"<a class=me[^>]*><img class=avatar src='(/app/media/[^']+)'", page).group(1)  # (the header)
     assert alice.get(pic) == (200, PNG) and "<b>Alice A.</b>" in page
-    _, page = alice.post("/app/profile", name="Alice A.", bio="sails", remove="1", back="/app/profile")
+    _, page = alice.post("/app/profile", name="Alice A.", bio="sails", remove="1", back="/app/settings/profile")
     assert "Remove the picture" not in page and "<svg class=avatar" in page.split("</header>")[0]
     alice.post("/app/profile", name="Alice A.", bio="sails", files=[("me.png", PNG, "picture")],
-               back="/app/profile")
+               back="/app/settings/profile")
     assert "Edit profile" in alice.get(re.search(r"<a class=me href='([^']+)'", page).group(1))[1]
 
     bob.post("/app/signup", name="bob", password="battery staple")
@@ -329,7 +329,7 @@ def test_not_remembered(tmp_path):
 def test_add_an_app_as_a_second_device(server):
     a = Browser(server)
     a.post("/app/signup", name="erin", password="12345678")
-    _, page = a.post("/app/devices/code", back="/app/devices")
+    _, page = a.post("/app/devices/code", back="/app/settings/devices")
     assert "data:image/png;base64," in page and "<noscript><meta http-equiv=refresh" in page  # (the script: events)
     assert "data-wait=device" in page
     server.web.events_wait = 0.05
@@ -340,18 +340,18 @@ def test_add_an_app_as_a_second_device(server):
     phone.service_net = server.web.net
     got = phone.join_with_code(code, "phone", passphrase="phone pass")
     assert got["sent"]
-    _, page = a.get("/app/devices")
+    _, page = a.get("/app/settings/devices")
     assert got["words"] in page and "They match" in page
     pair_id = re.search(r"name=pair_id value='([^']+)'", page).group(1)
     req = re.search(r"name=request value='([^']+)'", page).group(1)
-    _, page = a.post("/app/devices/approve", pair_id=pair_id, request=req, back="/app/devices")
+    _, page = a.post("/app/devices/approve", pair_id=pair_id, request=req, back="/app/settings/devices")
     assert "Added phone" in page
     pid = got["id"]
     assert phone.profile(pid).check_grant() is True  # (what the app's waiting screen does)
     assert phone.profile(pid).state() == "ready"
     phone.profile(pid).post("from the phone")
     phone.profile(pid).flush()
-    assert "phone" in a.get("/app/devices")[1]
+    assert "phone" in a.get("/app/settings/devices")[1]
     phone.profile(pid).close()
 
 
@@ -380,11 +380,11 @@ def test_change_password(server):
     a, other = Browser(server), Browser(server)
     a.post("/app/signup", name="erin", password="12345678")
     other.post("/app/login", name="erin", password="12345678")  # (signed in elsewhere too)
-    _, page = a.get("/app/devices")
+    _, page = a.get("/app/settings/sign-in")
     assert "Change password" in page
-    _, page = a.post("/app/password", old="wrong one", new="abcdefgh", back="/app/devices")
+    _, page = a.post("/app/password", old="wrong one", new="abcdefgh", back="/app/settings/sign-in")
     assert "isn&#x27;t right" in page or "isn't right" in page
-    _, page = a.post("/app/password", old="12345678", new="abcdefgh", back="/app/devices")
+    _, page = a.post("/app/password", old="12345678", new="abcdefgh", back="/app/settings/sign-in")
     assert "Password changed." in page
     assert "Sign out" in a.get("/app/")[1]  # (this sign-in carries on)
     assert "Sign in" in other.get("/app/")[1]  # (the other one ended)
@@ -427,7 +427,7 @@ def test_the_password_stays_in_the_browser(server):
     # a new password, from the browser
     new = new_web_kdf()
     _, page = b.post("/app/password", old_key=web_keys("12345678", got)[0].hex(), kdf=json.dumps(new),
-                     new_key=web_keys("abcdefgh", new)[0].hex(), back="/app/devices")
+                     new_key=web_keys("abcdefgh", new)[0].hex(), back="/app/settings/sign-in")
     assert "Password changed." in page and f"&quot;{new['salt']}&quot;" in page  # (the form's current params)
     assert "Sign out" in Browser(server).post("/app/login", name="hal", password="abcdefgh")[1]
     _, page = b.post("/app/signup", name="ivy", kdf=json.dumps({**new, "n": 2}), key="00" * 32)
@@ -476,16 +476,29 @@ console.log(hex(k.server), hex(k.browser));
     assert out == [k.hex() for k in web_keys("pässwörd ☃", kdf)]
 
 
+def test_settings_by_what_they_are_about(server):
+    a = Browser(server)
+    a.post("/app/signup", name="hal", password="12345678")
+    _, page = a.get("/app/settings")
+    assert "class=on>Profile</a>" in page and "name=bio" in page and "Aggregators" in page
+    for tab, has, hasnt in (("devices", "Add a device", "name=bio"), ("labels", "Labelers", "Add a device"),
+                            ("sign-in", "Change password", "Labelers")):
+        page = a.get("/app/settings/" + tab)[1]
+        assert has in page and hasnt not in page, tab
+    assert "Add a device" in a.get("/app/devices")[1]  # (the old addresses lead there)
+    assert "Labelers" not in a.get("/app/people")[1]
+
+
 def test_consent_to_aggregators(server):
     a = Browser(server)
     a.post("/app/signup", name="gil", password="12345678")
-    _, page = a.get("/app/devices")
+    _, page = a.get("/app/settings/profile")
     assert "<option value='' selected>Off</option>" in page
-    a.post("/app/aggregate", level="serve", back="/app/devices")
-    assert "<option value='serve' selected>" in a.get("/app/devices")[1]
+    a.post("/app/aggregate", level="serve", back="/app/settings/profile")
+    assert "<option value='serve' selected>" in a.get("/app/settings/profile")[1]
     acct = server.web.accounts["gil"]
     assert acct.run(lambda: acct.p.repo.authority.aggregate) == "serve"
-    a.post("/app/aggregate", level="", back="/app/devices")
+    a.post("/app/aggregate", level="", back="/app/settings/devices")
     assert acct.run(lambda: acct.p.repo.authority.aggregate) is None
 
 
@@ -504,7 +517,7 @@ def test_replies_from_others_through_the_servers_aggregator(tmp_path):
         alice.post("/app/post", text="anyone there?")
         _, page = alice.get("/app/")
         pid = first_id(page)
-        bob.post("/app/aggregate", level="index", back="/app/devices")
+        bob.post("/app/aggregate", level="index", back="/app/settings/devices")
         bob.post("/app/post", text="I am, though you don't follow me", reply_to=pid)
         b = s.web.accounts["bob"]
         agg.trusted.explicit = [(parse_identity(b.identity), [b.site])]
@@ -534,7 +547,7 @@ def test_everyone_through_the_servers_query_service(tmp_path):
         alice.post("/app/signup", name="alice", password="12345678")
         bob.post("/app/signup", name="bob", display="Bob B", password="12345678")
         carol.post("/app/signup", name="carol", password="12345678")
-        bob.post("/app/aggregate", level="serve", back="/app/devices")
+        bob.post("/app/aggregate", level="serve", back="/app/settings/devices")
         bob.post("/app/post", text="bob, aggregated", files=[("x.png", PNG)])
         carol.post("/app/post", text="carol, not aggregated")
         agg.run(agg.refresh_members, True)
@@ -577,8 +590,8 @@ def test_labelers_and_reports(server):
     _, page = alice.get(f"/app/report/{urllib.parse.quote(pid)}")
     assert "To this server" in page and "<select name=reason>" not in page  # (no labelers of her own yet)
     m = server.web.accounts["mod"]
-    alice.post("/app/labeler", identity=m.identity, location=m.site, back="/app/people")
-    assert "Labelers" in alice.get("/app/people")[1]
+    alice.post("/app/labeler", identity=m.identity, location=m.site, back="/app/settings/labels")
+    assert "Labelers" in alice.get("/app/settings/labels")[1]
     _, page = alice.get("/app/post/" + pid)
     assert f"/app/report/{urllib.parse.quote(pid)}" in page
     _, page = alice.get(f"/app/report/{urllib.parse.quote(pid)}")
@@ -586,14 +599,14 @@ def test_labelers_and_reports(server):
     _, page = alice.post("/app/report", subject=pid, reason="abuse", note="not nice", back="/app/post/" + pid)
     assert "Reported." in page
     server.web.sync_all(wait=True)
-    _, page = mod.get("/app/people")
+    _, page = mod.get("/app/settings/labels")
     assert "Reports to you" in page and "abuse: not nice" in page and f"/app/post/{urllib.parse.quote(pid)}" in page
 
     # mod labels it (from the report); alice's view hides it
     assert f"/app/label/{urllib.parse.quote(pid)}" in page
     _, page = mod.get("/app/post/" + pid)
     assert ">Label</a>" not in page  # (labeling is opt-in)
-    mod.post("/app/labeling", on="1", back="/app/people")
+    mod.post("/app/labeling", on="1", back="/app/settings/labels")
     _, page = mod.get("/app/post/" + pid)
     assert f"/app/label/{urllib.parse.quote(pid)}" in page
     _, page = mod.get(f"/app/label/{urllib.parse.quote(pid)}?back=/app/")

@@ -317,9 +317,9 @@ def test_how_much_the_server_is_trusted(web, tmp_path):
     assert "data-device>" not in page and "<meta name=csrf" not in page  # (the server draws; no device runs)
     assert call(alice, web, "device", token=call(alice, web, "lease")[1]["token"],
                 request={"key": b"x"})[0] != 200  # (no switch-over the account didn't choose)
-    assert "How much do you trust it?" in alice.get("/app/devices")[1]
+    assert "How much do you trust it?" in alice.get("/app/settings/devices")[1]
 
-    alice.post("/app/devices/trust", level="posts", back="/app/devices")
+    alice.post("/app/devices/trust", level="posts", back="/app/settings/devices")
     page = alice.get("/app/messages")[1]
     assert "data-device>" in page and "<meta name=csrf" in page
     dev = page_device(web, alice, tmp_path / "page")
@@ -335,7 +335,7 @@ def test_how_much_the_server_is_trusted(web, tmp_path):
     assert "to the page" in [x["inner"].get("text") for x in dev.repo.items.newest(20)]
 
     n = dev.repo.authority.box["n"]
-    alice.post("/app/devices/trust", level="full", back="/app/devices")
+    alice.post("/app/devices/trust", level="full", back="/app/settings/devices")
     assert a.run(lambda: a.p.repo.box_trusted())
     assert "data-device>" not in alice.get("/app/messages")[1]  # (the server draws again)
     for _ in range(4):  # (its keyring delivered, the history sealed to it, then handed)

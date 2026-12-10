@@ -67,7 +67,7 @@ def test_set_up_post_lock_unlock(tmp_path):
     post(w, "post", text="hello from a static page")
     assert "hello from a static page" in web.get(BASE + "s/alice/index.html").decode()  # (published)
     assert "hello from a static page" in get(w, "/app/")
-    assert ">Publish</a>" in get(w, "/app/") and "Everyone" not in get(w, "/app/")
+    assert ">Settings</a>" in get(w, "/app/") and "Everyone" not in get(w, "/app/")
 
     assert "Unlock" in post(w, "lock") and w.state() == "locked"
     assert w.handle("GET", "/app/messages", b"", {})[0] == 303  # (nothing but the passphrase while locked)
@@ -85,14 +85,14 @@ def test_another_browser_joins_and_they_message(tmp_path):
     post(b, "setup/create", name="Bob", invite=invite_for(roles, BASE, "bob"), passphrase=PASS, again=PASS)
 
     # Alice's second browser, with a code from her first
-    post(a, "devices/code", back="/app/devices")
+    post(a, "devices/code", back="/app/settings/devices")
     code = a.sess.pairing["code"]
     a2 = browser(tmp_path / "a2", web, net)
     page = post(a2, "setup/join", code=code, label="laptop", passphrase=PASS, again=PASS)
     assert "Waiting for your other device" in page and a2.state() == "waiting"
     req = a.accounts["me"].p.device_requests()[0]
     assert req["words"] in page
-    post(a, "devices/approve", pair_id=req["id"], request=req["request"], back="/app/devices")
+    post(a, "devices/approve", pair_id=req["id"], request=req["request"], back="/app/settings/devices")
     a2.tick()
     assert a2.state() == "ready"
     post(a2, "post", text="from the second browser")
@@ -128,7 +128,7 @@ def test_github_destination(tmp_path):
          passphrase=PASS, again=PASS)
     post(w, "post", text="on GitHub Pages")
     assert b"on GitHub Pages" in gh.files()["index.html"]
-    page = get(w, "/app/publish")
+    page = get(w, "/app/settings/publish")
     assert "GitHub alice/alice.github.io" in page and "Published" in page
 
 
@@ -176,7 +176,7 @@ def test_devices(tmp_path):
     recovery = re.search(r"<pre class=key>([^<]+)</pre>", page).group(1)
 
     # a second browser joins with a picture of the code (the QR the Devices page shows)
-    post(a, "devices/code", back="/app/devices")
+    post(a, "devices/code", back="/app/settings/devices")
     picture = qr.png(qr.encode(a.sess.pairing["code"].upper()), scale=4)
     a2 = browser(tmp_path / "a2", web, net)
     blank = qr.png([[False] * 21 for _ in range(21)], scale=4)
@@ -185,47 +185,47 @@ def test_devices(tmp_path):
     page = post_files(a2, "setup/join", {"picture": picture}, label="laptop", passphrase=PASS, again=PASS)
     assert a2.state() == "waiting"
     req = a.accounts["me"].p.device_requests()[0]
-    post(a, "devices/approve", pair_id=req["id"], request=req["request"], back="/app/devices")
+    post(a, "devices/approve", pair_id=req["id"], request=req["request"], back="/app/settings/devices")
     a2.tick()
     assert a2.state() == "ready"
 
     # trusted with messages or not, revoked: from an admin device (not from the other)
-    page = get(a, "/app/devices")
+    page = get(a, "/app/settings/devices")
     row = re.search(r"<tr><td><b>laptop</b>.*?</tr>", page).group(0)
     wid = re.search(r"name=wid value='([^']+)'", row).group(1)
     assert "data-confirm='Revoke laptop?'" in row
-    assert "devices/revoke" not in get(a2, "/app/devices")  # (not an admin)
+    assert "devices/revoke" not in get(a2, "/app/settings/devices")  # (not an admin)
     assert "posts only" in re.search(r"<tr><td><b>laptop</b>.*?</tr>",
-                                     post(a, "devices/box", wid=wid, on="", back="/app/devices")).group(0)
-    page = post(a, "devices/revoke", wid=wid, back="/app/devices")
+                                     post(a, "devices/box", wid=wid, on="", back="/app/settings/devices")).group(0)
+    page = post(a, "devices/revoke", wid=wid, back="/app/settings/devices")
     assert "Revoked." in page and "revoked" in re.search(r"<tr><td><b>laptop</b>.*?</tr>", page).group(0)
 
     # a limited device: shown as such, and its limits aren't changed by a button
-    post(a, "devices/code", may="posts", back="/app/devices")
+    post(a, "devices/code", may="posts", back="/app/settings/devices")
     from coulomb_app.controller import Client
 
     script = Client(tmp_path / "script", web)
     script.service_net = net
     script.join_with_code(a.sess.pairing["code"], "script")
     req = a.accounts["me"].p.device_requests()[0]
-    page = post(a, "devices/approve", pair_id=req["id"], request=req["request"], back="/app/devices")
+    page = post(a, "devices/approve", pair_id=req["id"], request=req["request"], back="/app/settings/devices")
     row = re.search(r"<tr><td><b>script</b>.*?</tr>", page).group(0)
     assert "limited" in row and "devices/box" not in row
 
     # a box backup key: shown once, and it opens the box
-    page = post(a, "devices/backup", back="/app/devices")
+    page = post(a, "devices/backup", back="/app/settings/devices")
     key = re.search(r"<pre class=key>([^<]+)</pre>", page).group(1)
     assert "<pre class=key>" not in get(a, "/app/box-key")
-    assert "Restored" in post(a, "devices/restore", key=key, back="/app/devices")
+    assert "Restored" in post(a, "devices/restore", key=key, back="/app/settings/devices")
 
     # the device Alice started on is lost: a third one takes over with the recovery key
-    post(a, "devices/code", back="/app/devices")
+    post(a, "devices/code", back="/app/settings/devices")
     a3 = browser(tmp_path / "a3", web, net)
     post(a3, "setup/join", code=a.sess.pairing["code"], label="phone", passphrase=PASS, again=PASS)
     req = a.accounts["me"].p.device_requests()[0]
-    post(a, "devices/approve", pair_id=req["id"], request=req["request"], back="/app/devices")
+    post(a, "devices/approve", pair_id=req["id"], request=req["request"], back="/app/settings/devices")
     a3.tick()
-    assert "flash err" in post(a3, "devices/controller", key="not a key", back="/app/devices")
-    page = post(a3, "devices/controller", key=recovery, back="/app/devices")
+    assert "flash err" in post(a3, "devices/controller", key="not a key", back="/app/settings/devices")
+    page = post(a3, "devices/controller", key=recovery, back="/app/settings/devices")
     assert "Your recovery key" in page and recovery not in page  # (a new one)
-    assert "admin" in re.search(r"<tr><td><b>phone</b>.*?</tr>", get(a3, "/app/devices")).group(0)
+    assert "admin" in re.search(r"<tr><td><b>phone</b>.*?</tr>", get(a3, "/app/settings/devices")).group(0)

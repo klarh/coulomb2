@@ -135,6 +135,8 @@ PRIVATE_OPS = {"lease": "_op_lease", "chunks": "_op_chunks", "feed": "_op_feed",
                "change": "_op_change"}  # /app/private/<op> -> Web's method
 
 
+MOVED = {"profile": "/app/settings/profile", "devices": "/app/settings/devices"}  # (old settings pages)
+
 class Account:
     """A signed-in account: its Client, used only on its own thread (its
     stores are SQLite connections, which belong to the thread that opened
@@ -520,8 +522,10 @@ class Web:
                                                f" to open this here.</div>", wide=True)
         if route == "people":
             return self._page(sess, "People", acct.run(self._people, acct, sess))
-        if route == "profile":
-            return self._page(sess, "Profile", acct.run(self._profile_form, acct, sess))
+        if route in MOVED:  # (old addresses of settings)
+            return 303, {"Location": MOVED[route]}, b""
+        if parts[0] == "settings":
+            return self._settings(acct, sess, arg)
         if route == "recovery":
             keys, sess.recovery = sess.recovery, None  # (once: this server keeps no copy)
             if not keys:
@@ -533,13 +537,10 @@ class Web:
         if route == "box-key":
             key, sess.box_key = sess.box_key, None  # (once: no copy is kept)
             if not key:
-                return 303, {"Location": "/app/devices"}, b""
+                return 303, {"Location": "/app/settings/devices"}, b""
             return self._page(sess, "Your box backup key", (
                 "<h2>Your box backup key</h2><p>Keep it offline, apart from your recovery key. It can't be shown "
-                f"again.</p><pre class=key>{_e(key)}</pre><p><a href=/app/devices>I've written it down</a></p>"))
-        if route == "devices":
-            body, waiting = acct.run(self._devices, acct, sess)
-            return self._page(sess, "Devices", body, refresh=5 if waiting else None)
+                f"again.</p><pre class=key>{_e(key)}</pre><p><a href=/app/settings/devices>I've written it down</a></p>"))
         out = self.admin.page(route, acct, sess, query or {})
         if out is not None:
             return out
@@ -1002,7 +1003,7 @@ class Web:
         if not self.browser_device:
             return ""
         return (f"<h2>This server</h2><form method=post action=/app/devices/trust>{csrf(sess)}"
-                f"<input type=hidden name=back value=/app/devices><fieldset><legend>How much do you trust it?</legend>"
+                f"<input type=hidden name=back value=/app/settings/devices><fieldset><legend>How much do you trust it?</legend>"
                 f"{self._trust_choice(self._server_trust(acct))}</fieldset><button>Save</button></form>")
 
     def _server_trust(self, acct: Account) -> str:
@@ -1261,18 +1262,15 @@ class Web:
                 f"<input type=hidden name=back value=/app/people>"
                 f"<label>Their identity <input name=identity required></label>"
                 f"<label>Their site address <input name=location required placeholder=https://…></label>"
-                f"<button>Follow</button></form>"
-                + self._labelers(acct, sess) + self._open_web(acct, sess)
-                + f"<h2>You</h2><p class=muted>For people following you from an app or another server: your "
-                f"identity is <code>{_e(mine)}</code> and your site is <code>{_e(p.whoami()['location'])}</code>.</p>")
+                f"<button>Follow</button></form>")
 
     def _open_web(self, acct: Account, sess: Session) -> str:
         """Open-web syndication (microblog.syndication), each piece off until turned on."""
         s = acct.p.app.settings()["syndication"]
-        box = lambda name, label: (f"<label><input type=checkbox name={name} value=1"
+        box = lambda name, label: (f"<label class=check><input type=checkbox name={name} value=1"
                                    f"{' checked' if s.get(name) else ''}> {label}</label>")
         return (f"<h2>Open web</h2><form method=post action=/app/syndication>{csrf(sess)}"
-                "<input type=hidden name=back value=/app/people>"
+                "<input type=hidden name=back value=/app/settings/profile>"
                 + box("bridgy", "Bridge to the fediverse and Bluesky") + box("mentions", "Send webmentions to linked pages")
                 + f"<label>WebSub hub <input name=websub value='{_e(s.get('websub') or '')}' placeholder=https://…></label>"
                 f"<label>Webmention receiver <input name=webmention value='{_e(s.get('webmention') or '')}' "
@@ -1282,22 +1280,22 @@ class Web:
         p = acct.p
         rows = "".join(
             f"<tr><td>{_e(lb['name'] or lb['identity'][:16] + '…')}<br><span class=muted>{_e(lb['location'])}"
-            f"</span></td><td>{button(sess, 'unlabeler', 'Remove', '/app/people', identity=lb['identity'])}</td></tr>"
+            f"</span></td><td>{button(sess, 'unlabeler', 'Remove', '/app/settings/labels', identity=lb['identity'])}</td></tr>"
             for lb in p.labelers())
         reports = "".join(
             f"<tr><td>{_e(r['name'] or r['from'][:16] + '…')}<br><span class=muted>{_e(r['reason'])}"
             f"{': ' + _e(r['note']) if r['note'] else ''}</span></td><td>"
             + (f"<a href='/app/post/{urllib.parse.quote(r['subject'])}'>The post</a>" if r["subject"].startswith("c1o")
                else f"<a href='/app/people/{urllib.parse.quote(r['subject'])}'>The account</a>")
-            + f" <a href='/app/label/{urllib.parse.quote(r['subject'])}?back=/app/people'>Label</a>"
+            + f" <a href='/app/label/{urllib.parse.quote(r['subject'])}?back=/app/settings/labels'>Label</a>"
             + "</td></tr>" for r in p.reports())
         labeling = p.app.settings()["labeling"]
         return ("<h2>Labelers</h2>" + (f"<table>{rows}</table>" if rows else "")
-                + f"<form method=post action=/app/labeler>{csrf(sess)}<input type=hidden name=back value=/app/people>"
+                + f"<form method=post action=/app/labeler>{csrf(sess)}<input type=hidden name=back value=/app/settings/labels>"
                 "<label>Identity <input name=identity required></label>"
                 "<label>Site address <input name=location required placeholder=https://…></label>"
                 "<button>Add</button></form>"
-                + f"<form method=post action=/app/labeling>{csrf(sess)}<input type=hidden name=back value=/app/people>"
+                + f"<form method=post action=/app/labeling>{csrf(sess)}<input type=hidden name=back value=/app/settings/labels>"
                 + f"<input type=hidden name=on value={'0' if labeling else '1'}>"
                 + f"<button>{'Stop labeling' if labeling else 'Label posts myself'}</button></form>"
                 + (f"<h2>Reports to you</h2><table>{reports}</table>" if reports else ""))
@@ -1307,6 +1305,30 @@ class Web:
         from coulomb.ids import identity_text
 
         return {identity_text(s["iid"]): s["name"] for s in self.host.sites()}
+
+    def _settings(self, acct: Account, sess: Session, tab: str):
+        """Settings, by what they're about: this identity's public face, its
+        devices, labels, signing in here (and what the parts add)."""
+        tabs = [("profile", "Profile", self._profile_tab), ("devices", "Devices", self._devices),
+                ("labels", "Labels", self._labelers), ("sign-in", "Sign-in", lambda a, s: self._password_form(s))]
+        for part in self.parts:
+            tabs += part.settings(acct, sess)
+        fn = next((f for slug, _, f in tabs if slug == tab), None)
+        if fn is None:
+            return 303, {"Location": "/app/settings/profile"}, b""
+        got = acct.run(fn, acct, sess)
+        body, waiting = got if isinstance(got, tuple) else (got, False)
+        nav = "".join(f"<a href=/app/settings/{slug}{' class=on' if slug == tab else ''}>{label}</a>"
+                      for slug, label, _ in tabs)
+        return self._page(sess, "Settings", f"<nav class='tabs settings'>{nav}</nav>{body}",
+                          refresh=5 if waiting else None)
+
+    def _profile_tab(self, acct: Account, sess: Session) -> str:
+        me = acct.p.whoami()
+        return (self._profile_form(acct, sess)
+                + f"<p class=muted>Your identity is <code>{_e(me['identity'])}</code> and your site is "
+                f"<code>{_e(me['location'])}</code>.</p>"
+                + self._consent_form(acct, sess) + self._open_web(acct, sess))
 
     def _devices(self, acct: Account, sess: Session) -> tuple[str, bool]:
         from . import qr
@@ -1319,14 +1341,13 @@ class Web:
                 "<p>On the other device choose <i>Add this browser to my identity</i>, then paste the code or "
                 "take a picture of it.</p>"
                 f"<form method=post action=/app/devices/code>{csrf(sess)}"
-                "<input type=hidden name=back value=/app/devices>"
+                "<input type=hidden name=back value=/app/settings/devices>"
                 "<label>It may <select name=may><option value=''>do everything<option value=posts>only post"
                 "<option value=messages>only message<option value=posts,messages>only post and message"
                 "</select></label>"
                 "<label class=check><input type=checkbox name=admin value=1> It may manage devices too (admin)"
                 "</label><label class=check><input type=checkbox name=history value=1> It may read message history "
-                "from before</label><button>Make a code</button></form>") + self._consent_form(acct, sess) \
-                + self._keys_forms(sess) + self._password_form(sess), False
+                "from before</label><button>Make a code</button></form>") + self._keys_forms(sess), False
         code = sess.pairing["code"]
         reqs = [r for r in p.device_requests() if r["id"] == sess.pairing["id"]]
         png = base64.b64encode(qr.png(qr.encode(code.upper()), scale=4)).decode()
@@ -1338,13 +1359,13 @@ class Web:
         if not reqs:
             out += "<p class=muted data-wait=device>Waiting for the new device…</p>"
         for r in reqs:
-            approve = button(sess, "devices/approve", "They match: add it", "/app/devices", "primary",
+            approve = button(sess, "devices/approve", "They match: add it", "/app/settings/devices", "primary",
                                    pair_id=r["id"], request=r["request"])
             out += (f"<div class=request><p><b>{_e(r['label'])}</b> asks to join. Check that the new device shows "
                     f"the same:</p><p class=check-words>{_e(r['words'])}</p><p class=emoji>{_e(r['emoji'])}</p>"
                     f"{approve}</div>")
-        out += button(sess, "devices/cancel", "Cancel the code", "/app/devices")
-        return out + self._password_form(sess), not reqs
+        out += button(sess, "devices/cancel", "Cancel the code", "/app/settings/devices")
+        return out, not reqs
 
     @staticmethod
     def _device_rows(p, sess: Session) -> str:
@@ -1367,8 +1388,8 @@ class Web:
             if me["admin"] and d["active"] and not d["this"] and not d["revoked"]:
                 if not d["scoped"]:
                     acts = button(sess, "devices/box", "Posts only" if d["box"] else "Trust with messages",
-                                  "/app/devices", wid=d["wid"], on="" if d["box"] else "1") + " "
-                acts += button(sess, "devices/revoke", "Revoke", "/app/devices", wid=d["wid"],
+                                  "/app/settings/devices", wid=d["wid"], on="" if d["box"] else "1") + " "
+                acts += button(sess, "devices/revoke", "Revoke", "/app/settings/devices", wid=d["wid"],
                                confirm=f"Revoke {d['label'] or 'this device'}?")
             rows.append(f"<tr><td><b>{label}</b><br><span class=muted>{' · '.join(w for w in what if w)}</span></td>"
                         f"<td class=muted>{_when(d['at']) if d['at'] else ''}</td><td>{acts}</td></tr>")
@@ -1377,11 +1398,11 @@ class Web:
     @staticmethod
     def _keys_forms(sess: Session) -> str:
         """The box backup key (made, or used), and taking the identity over with the recovery key."""
-        back = "<input type=hidden name=back value=/app/devices>"
+        back = "<input type=hidden name=back value=/app/settings/devices>"
         return ("<h2>Box backup key</h2><p class=muted>Your follows, mutes, drafts and backed-up messages are sealed "
                 "to your devices. If every device is lost, the recovery key brings your identity back but not "
                 "those, unless you keep this key too.</p>"
-                + button(sess, "devices/backup", "Make a box backup key", "/app/devices",
+                + button(sess, "devices/backup", "Make a box backup key", "/app/settings/devices",
                          confirm="Make a new box backup key? Any old one stops working.")
                 + f"<form method=post action=/app/devices/restore>{csrf(sess)}{back}"
                 "<label>Box backup key <input name=key required autocomplete=off></label>"
@@ -1416,7 +1437,7 @@ class Web:
         opts = "".join(f"<option value='{v}'{' selected' if v == cur else ''}>{t}</option>"
                        for v, t in AGGREGATE_CHOICES)
         return (f"<h2>Aggregators</h2><form method=post action=/app/aggregate>{csrf(sess)}"
-                f"<input type=hidden name=back value=/app/devices><select name=level>{opts}</select>"
+                f"<input type=hidden name=back value=/app/settings/profile><select name=level>{opts}</select>"
                 "<button>Save</button></form>")
 
     def _profile_form(self, acct: Account, sess: Session) -> str:
@@ -1426,8 +1447,8 @@ class Web:
         me = acct.p.about()
         remove = ("<label class=check><input type=checkbox name=remove value=1> Remove the picture</label>"
                   if me["avatar"] else "")
-        return (f"<h2>Profile</h2><form method=post action=/app/profile enctype=multipart/form-data "
-                f"class=profile-form>{csrf(sess)}<input type=hidden name=back value=/app/profile>"
+        return (f"<form method=post action=/app/profile enctype=multipart/form-data "
+                f"class=profile-form>{csrf(sess)}<input type=hidden name=back value=/app/settings/profile>"
                 f"<div class=who>{_avatar(me, me['identity'], 96)}<label>Picture "
                 f"<input type=file name=picture accept='{','.join(MIMES)}' data-picture></label></div>{remove}"
                 f"<label>Name <input name=name value='{_e(me['name'])}' maxlength={NAME_MAX} required></label>"
@@ -1445,7 +1466,7 @@ class Web:
         cur = WebMaster.kdf(self.base / sess.name) or {"kdf": "password"}
         return ("<h2>Password</h2><form method=post action=/app/password data-kdf=change "
                 f"data-kdf-current='{_e(json.dumps(cur))}' data-kdf-params='{_e(json.dumps(WEB_KDF))}'>"
-                f"{csrf(sess)}<input type=hidden name=back value=/app/devices>"
+                f"{csrf(sess)}<input type=hidden name=back value=/app/settings/sign-in>"
                 f"<input type=text name=name value='{_e(sess.name)}' autocomplete=username hidden>"
                 "<label>Current password <input name=old type=password autocomplete=current-password required>"
                 "</label><label>New password <input name=new type=password minlength=8 "
@@ -1556,7 +1577,7 @@ class Web:
                     if n or not spaces:
                         navs += [f"<a href=/app/circles>Circles{f' <b class=dot>{n}</b>' if n else ''}</a>"]
                 if not spaces:  # (and the account's settings)
-                    navs += ["<a href=/app/devices>Devices</a>"]
+                    navs += ["<a href=/app/settings>Settings</a>"]
                 top = f"<span class=space-title>{ICON['pub']} Public</span>" if spaces else me
             rail = ""
             if spaces:  # (spaces: public and each circle; the account's own things at the bottom)
@@ -1568,7 +1589,7 @@ class Web:
                 rail = (f"<nav class=rail aria-label=Spaces><a class='space pub{' on' if space is None else ''}' "
                         f"href=/app/ title=Public aria-label=Public>{ICON['pub']}</a>{icons}<span class=rail-end>"
                         f"<a class='space add' href=/app/circles title=Circles aria-label=Circles>{ICON['add']}</a>"
-                        f"<a class='space gear' href=/app/devices title=Settings aria-label=Settings>{ICON['gear']}</a>"
+                        f"<a class='space gear' href=/app/settings title=Settings aria-label=Settings>{ICON['gear']}</a>"
                         f"{me}</span></nav>")
             header = (f"{rail}<header class='site app'>{top}<nav class=site>{''.join(navs)}</nav>"
                       f"<span class=end>{button(sess, 'logout', 'Sign out', '/app/')}</span></header>")
@@ -1712,6 +1733,7 @@ RAIL_CSS = (  # (spaces: public and each circle, as squares; the account's own a
 )
 
 LIVE_CSS = (  # (app.js's: a toast for what happened, "New posts", a message on its way)
+    "nav.tabs.settings{margin-bottom:1rem}nav.tabs.settings a{font-size:1rem;padding:.4rem .7rem}"
     ".toast{position:fixed;left:50%;bottom:1.2rem;transform:translate(-50%,1rem);opacity:0;pointer-events:none;"
     "background:var(--fg);color:var(--bg);padding:.5rem .9rem;border-radius:.5rem;font-size:.9rem;z-index:10;"
     "max-width:90vw;transition:opacity .2s,transform .2s}.toast.on{opacity:1;transform:translate(-50%,0)}"

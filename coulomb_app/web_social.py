@@ -575,7 +575,7 @@ class Social(Part):
         following = {f["identity"]: f for f in acct.p.following()}
         site = next((self.web.host.site_url(s["name"]) for s in self.web.host.sites() if s["iid"] == iid), None)
         if iid == me:
-            acts = "<a href=/app/profile>Edit profile</a>"
+            acts = "<a href=/app/settings/profile>Edit profile</a>"
         elif ident in following:
             f = following[ident]
             acts = (button(sess, "unfollow", "Unfollow", base, identity=ident) + " "

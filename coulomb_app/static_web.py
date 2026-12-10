@@ -88,13 +88,13 @@ class Publish(Part):
 
     name = "publish"
 
-    def nav(self, acct, sess) -> list[str]:
-        return ["<a href=/app/publish>Publish</a>"]
+    def settings(self, acct, sess):
+        return [("publish", "Publishing", self._page)]
 
     def page(self, parts, arg, acct, sess, query):
         if parts[0] != "publish":
             return None
-        return self.web._page(sess, "Publish", self._page(acct, sess))
+        return 303, {"Location": "/app/settings/publish"}, b""
 
     def actions(self, acct, sess, form, files) -> dict:
         p = acct.p
@@ -111,13 +111,13 @@ class Publish(Part):
             f"<tr><td>{_e(r['label'])}{' <span class=muted>· home</span>' if r['home'] else ''}<br>"
             f"<span class=muted>{_e(r['error']) if r['error'] else 'published ' + _when(r['last_ok']) if r['last_ok'] else ''}"
             f"</span></td><td>"
-            + ("" if r["home"] else button(sess, "publish/home", "Make home", "/app/publish", id=r["id"])
-               + button(sess, "publish/remove", "Remove", "/app/publish", id=r["id"],
+            + ("" if r["home"] else button(sess, "publish/home", "Make home", "/app/settings/publish", id=r["id"])
+               + button(sess, "publish/remove", "Remove", "/app/settings/publish", id=r["id"],
                         confirm="Stop publishing here?"))
             + "</td></tr>" for r in st["destinations"])
         return (f"<h2>Publishing</h2><p>{_e(st['summary'])}</p>"
                 + (f"<table>{rows}</table>" if rows else "")
-                + button(sess, "publish/now", "Publish now", "/app/publish", "primary")
+                + button(sess, "publish/now", "Publish now", "/app/settings/publish", "primary")
                 + _github_form(sess, "/app/publish/add", "Add a GitHub repository", "Add", list_it=True))
 
 
@@ -139,7 +139,7 @@ def _github_form(sess, action: str, title: str, label: str, list_it: bool = Fals
     if inner:
         return f"<fieldset><legend>{title}</legend>{fields}</fieldset>"
     return (f"<h2>{title}</h2><form method=post action={action}>{csrf(sess)}"
-            f"<input type=hidden name=back value=/app/publish>{fields}<button>{label}</button></form>")
+            f"<input type=hidden name=back value=/app/settings/publish>{fields}<button>{label}</button></form>")
 
 
 class StaticWeb(Web):
@@ -336,7 +336,7 @@ class StaticWeb(Web):
 
     def _password_form(self, sess) -> str:
         return ("<h2>Passphrase</h2><form method=post action=/app/passphrase>"
-                f"{csrf(sess)}<input type=hidden name=back value=/app/devices>"
+                f"{csrf(sess)}<input type=hidden name=back value=/app/settings/sign-in>"
                 "<label>Current passphrase <input name=old type=password autocomplete=current-password required>"
                 "</label><label>New passphrase <input name=new type=password minlength=8 "
                 "autocomplete=new-password required></label><button>Change</button></form>"
@@ -344,7 +344,6 @@ class StaticWeb(Web):
 
     def _people(self, acct: Account, sess: Session) -> str:
         p = acct.p
-        mine = p.whoami()
         msg = (lambda f: f" <a href='/app/messages/{urllib.parse.quote(f['identity'])}'>Message</a>")
         rows = "".join(
             f"<tr><td><a href='/app/people/{urllib.parse.quote(f['identity'])}'>"
@@ -356,10 +355,7 @@ class StaticWeb(Web):
                 "<input type=hidden name=back value=/app/people>"
                 "<label>Their identity <input name=identity required></label>"
                 "<label>Their site address <input name=location required placeholder=https://…></label>"
-                "<button>Follow</button></form>"
-                + self._labelers(acct, sess) + self._open_web(acct, sess)
-                + f"<h2>You</h2><p class=muted>Your identity is <code>{_e(mine['identity'])}</code> and your "
-                f"site is <code>{_e(mine['location'])}</code>.</p>")
+                "<button>Follow</button></form>")
 
     # --- setting up -------------------------------------------------------------------------
 
@@ -446,7 +442,7 @@ class StaticWeb(Web):
                 + pw + "<button class=primary>Start</button></form>"
                 f"<form method=post action=/app/setup/join enctype=multipart/form-data>"
                 f"<h2>Add this browser to my identity</h2>{hidden}"
-                "<label>The code from your other device (Devices → Make a code) <textarea name=code rows=3>"
+                "<label>The code from your other device (Settings → Devices → Make a code) <textarea name=code rows=3>"
                 "</textarea></label><label>Or a picture of it <input type=file name=picture accept=image/* "
                 "capture=environment data-qr></label><label>Name this browser <input name=label value=browser></label>"
                 + pw + "<button>Join</button></form>"

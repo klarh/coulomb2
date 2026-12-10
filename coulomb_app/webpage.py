@@ -108,6 +108,10 @@ class Part:
     def page(self, parts: list[str], arg: str, acct, sess, query: dict):
         """A response to GET /app/<route>, or None: not this part's."""
 
+    def settings(self, acct, sess) -> list[tuple[str, str, object]]:
+        """Its tabs in Settings: [(slug, label, fn(acct, sess) -> HTML)] (on the account's thread)."""
+        return []
+
     def actions(self, acct, sess, form: dict, files: list) -> dict:
         """{route: (do, flash)}: POST /app/<route> runs do() on the
         account's thread; flash (or what do() returns) is shown after."""

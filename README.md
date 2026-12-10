@@ -164,7 +164,7 @@ keyring. Without one, the passphrase comes from `--passphrase-file` or `COULOMB_
 
 A bot with an account of its own is just another identity (`coulomb-app call --allow all
 create_from_invite name=Newsbot invite@=invite.txt`). One that acts for you joins as one of your
-devices, and on Devices you can choose that it may only post, only message, or both:
+devices, and on Settings → Devices you can choose that it may only post, only message, or both:
 
 ```
 coulomb-app join - --wait 600 < code.txt      # then approve it on the Devices page
@@ -214,7 +214,7 @@ about the identity. If it's lost or stolen, the recovery key (shown once at crea
 makes another device the controller (`Repo.take_over`). This is one new controller
 generation in which that device is the only admin and publisher. Every other writer ends at
 what it published, and old admin certs are void. It can happen on a device that already
-has the identity (Devices → "Lost the device you started on?") or on a new device when every
+has the identity (Settings → Devices → "Lost the device you started on?") or on a new device when every
 device is lost (setup → "Recover with my recovery key"). The new device then starts from the
 published checkpoint.
 
@@ -368,8 +368,8 @@ its space, and a square shows a count of what's new in its chat.
 
 ## Aggregation
 
-People opt in: `Profile.set_aggregate` (the web front end's Devices page, the app's
-People settings) puts `aggregate: "index"` or `"serve"` in the identity's authority. Without it,
+People opt in: `Profile.set_aggregate` (Settings → Profile in the web front end)
+puts `aggregate: "index"` or `"serve"` in the identity's authority. Without it,
 no aggregation service reads them. An operator serves the identities they trust, of those who
 consented:
 
