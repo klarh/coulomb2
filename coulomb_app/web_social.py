@@ -226,7 +226,7 @@ class Social(Part):
             before = ""
         v = p.view(["home", before] if before else ["home"])
         here = f"/app/?before={before}" if before else "/app/"
-        cards = "".join(self._card(c, sess, here, acct=acct) for c in v["cards"])
+        cards = self._feed(v, sess, here, acct)
         pager = (f"<nav class=pager><span></span><span><a href='/app/?before={v['older'][1]}'>older →</a></span></nav>"
                  if v["older"] else "")
         if before:  # (an older page: just the posts)
@@ -295,6 +295,19 @@ class Social(Part):
         if acct is not None and acct.p.hidden is not None and _unhidden({"cards": [c]}, acct.p.hidden)["cards"] == []:
             return ""  # (this server doesn't carry it: coulomb.moderation)
         return render.card_html(c, Links(self, sess, back, acct), nested)
+
+    def _feed(self, v: dict, sess: Session, here: str, acct: Account) -> str:
+        """A view's posts, each with its replies under it (its "threads")."""
+        threads = v.get("threads")
+        if threads is None:
+            threads = [{"card": c, "replies": [], "rest": 0} for c in v["cards"]]
+        links, tree_links = Links(self, sess, here, acct), Links(self, sess, here, acct, thread=True)
+        out = []
+        for t in threads:
+            card = self._card(t["card"], sess, here, acct=acct)
+            if card:
+                out.append(render.thread_html(t, links, tree_links, card))
+        return "".join(out)
 
     def _viewer(self, acct: Account) -> tuple[bytes, set]:
         return _iid(acct.identity), acct.p.app.muted()
@@ -424,7 +437,7 @@ class Social(Part):
             before = ""
         here = f"/app/circle/{cid}"
         v = p.view(["circle", cid, before] if before else ["circle", cid])
-        cards = "".join(self._card(c, sess, here, acct=acct) for c in v["cards"])
+        cards = self._feed(v, sess, here, acct)
         pager = (f"<nav class=pager><span></span><span><a href='{here}?before={v['older'][2]}'>older →</a></span></nav>"
                  if v["older"] else "")
         if before:
@@ -562,12 +575,16 @@ class Social(Part):
             body = "".join(self._card(c, sess, here, acct=acct) for c in cards) or \
                 "<p class=muted>No posts here.</p>"
         else:
+            muted = acct.p.app.muted()
+
             def go(app):
                 eids, nxt = app.page_by(iid, PAGE, before, tag or None)
-                return app.profile_of(iid), [app.card(e, viewer=me) for e in eids], nxt
-            prof, cards, older = read(go)
-            body = "".join(self._card(c, sess, here, acct=acct) for c in cards) or \
-                "<p class=muted>No posts here.</p>"
+                return app.profile_of(iid), app.threads([app.card(e, viewer=me) for e in eids], me, muted), nxt
+            prof, threads, older = read(go)
+            v = {"threads": threads}
+            if acct.p.hidden is not None:
+                v = _unhidden(v, acct.p.hidden)
+            body = self._feed(v, sess, here, acct) or "<p class=muted>No posts here.</p>"
             if tag:
                 body = f"<h2>#{_e(tag)}</h2>" + body
         if older is not None:

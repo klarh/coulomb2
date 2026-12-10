@@ -799,9 +799,9 @@
   const LIVE = at("(post/|notifications|circle/|people/)");
   let fresh = [];  // a feed's new posts, fetched and not shown yet
 
-  // The posts of a page (not the ones quoted inside them).
-  const cardsOf = root => [...$("main", root).querySelectorAll("article.card[id]")]
-    .filter(c => !c.parentElement.closest("article.card"));
+  // The posts of a page (not the ones quoted inside them; a feed's with their replies).
+  const cardsOf = root => [...$("main", root).querySelectorAll(".post-thread, article.card[id]")]
+    .filter(c => !c.parentElement.closest("article.card, .post-thread"));
 
   // A feed, fetched again: its posts here take in their changes (counts, edits),
   // and the ones above them wait behind "New posts".

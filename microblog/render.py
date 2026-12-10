@@ -10,7 +10,9 @@ A card is App.card-shaped data (text ids): {"id", "owner", "state", "mine",
 
 Replies nest as a tree (reddit-style): each reply sits under the one it
 answers, with a line down its branch and a [–] to fold it, TREE_DEPTH
-levels deep; deeper branches continue on the reply's own page. Reactions
+levels deep; deeper branches continue on the reply's own page. In a feed,
+each post carries its newest replies the same way, FEED_DEPTH levels and
+FEED_WIDTH a level (the rest on the post's page). Reactions
 are any short emoji, counted per account (Slack-style chips); a like is
 shown as a ❤️ reaction."""
 
@@ -21,6 +23,7 @@ from datetime import UTC, datetime
 from .text import esc, render_text
 
 TREE_DEPTH = 8
+FEED_DEPTH, FEED_WIDTH = 3, 3  # (a feed's reply trees: levels, and replies a level)
 HEART = "❤️"
 REACTIONS = ("👍", "❤️", "😂", "🎉", "😮", "😢", "🙏", "🔥", "👀", "🤔", "💯", "👎")
 
@@ -165,10 +168,10 @@ def card_html(c: dict, links: Links, nested: bool = False, tree: bool = False) -
             f'<div class=body>{"".join(parts)}</div></article>')
 
 
-def branch(card: str, children: str, c: dict, links: Links, more: bool = False) -> str:
+def branch(card: str, children: str, c: dict, links: Links, more: bool = False, rest: int = 0) -> str:
     """One reply in a tree: its card, then its own replies nested under it;
     [–] folds the branch. `more`: it has replies deeper than the tree goes
-    (they continue on its own page)."""
+    (they continue on its own page); `rest`: replies to it left out."""
     n = replies(c) if c.get("state") == "ok" else 0
     folded = esc(f'{c.get("name") or "deleted"} · {plural(n, "reply", "replies")}' if n
                  else c.get("name") or "deleted")
@@ -176,9 +179,58 @@ def branch(card: str, children: str, c: dict, links: Links, more: bool = False) 
     if more:
         href = links.post(c["id"])
         cont = f'<div class=more>{a(href, "Continue this thread →") if href else "More replies"}</div>'
+    cont += rest_html(c, rest, links)
     kids = f"<div class=replies>{children}</div>" if children else ""
     return (f'<details class=branch open><summary title="Fold" data-folded="{folded}"></summary>'
             f'{card}{kids}{cont}</details>')
+
+
+def rest_html(c: dict, rest: int, links: Links) -> str:
+    href = links.post(c["id"]) if rest else None
+    return f'<div class=more>{a(href, plural(rest, "more reply", "more replies") + " →")}</div>' if href else ""
+
+
+def newest(ids: list, width: int | None) -> list:
+    """The last `width` of ids oldest first (all of them: None)."""
+    return ids[-width:] if width else ids
+
+
+def threaded(cards: list[dict], tree_of) -> list[dict]:
+    """A feed's cards as threads, [{"card", "replies", "rest"}]: each post
+    with `tree_of(card)` (its reply tree and how many replies it leaves out).
+    A reply under a post here isn't shown again on its own (in its tree, or
+    behind its "more replies")."""
+    out = []
+    for c in cards:
+        tree, rest = tree_of(c) if c.get("state") == "ok" and c.get("kind") != "repost" else ([], 0)
+        out.append({"card": c, "replies": tree, "rest": rest})
+    under = {i for t in out for i in _ids(t["replies"])}
+    shown = under | {t["card"].get("id") for t in out if t["card"].get("kind") != "repost"}
+    grew = True
+    while grew:  # (a reply to one of those is under it too)
+        grew = False
+        for t in out:
+            c = t["card"]
+            if c.get("kind") != "repost" and c.get("reply_to") in shown and c.get("id") not in under:
+                under.add(c.get("id"))
+                shown.add(c.get("id"))
+                grew = True
+    return [t for t in out if t["card"].get("id") not in under]
+
+
+def _ids(nodes: list):
+    for n in nodes:
+        yield n["card"].get("id")
+        yield from _ids(n["replies"])
+
+
+def thread_html(t: dict, links: Links, tree_links: Links, card: str | None = None) -> str:
+    """A post in a feed with its replies under it (`card`: its card, if
+    already drawn)."""
+    card = card_html(t["card"], links) if card is None else card
+    tree = tree_html(t["replies"], tree_links) + rest_html(t["card"], t.get("rest", 0), links)
+    return (f'<div class=post-thread id="t-{esc(t["card"].get("id") or "")}">{card}'
+            + (f"<div class=tree>{tree}</div>" if tree else "") + "</div>")
 
 
 def tree_size(nodes: list) -> int:
@@ -188,7 +240,7 @@ def tree_size(nodes: list) -> int:
 def tree_html(nodes: list, links: Links) -> str:
     """A reply tree from App.view's "tree": [{"card", "replies", "more"}]."""
     return "".join(branch(card_html(n["card"], links, tree=True), tree_html(n["replies"], links), n["card"],
-                          links, n.get("more", False)) for n in nodes)
+                          links, n.get("more", False), n.get("rest", 0)) for n in nodes)
 
 
 CSS = """\
@@ -240,6 +292,8 @@ details.branch:not([open])>summary::after{content:attr(data-folded);font:.85rem 
 details.branch .replies{margin-left:.35rem;border-left:2px solid var(--line)}
 details.branch .replies>details.branch{padding-left:1.3rem;margin-left:-.1rem}
 details.branch article.card{padding:.6rem 0}.more{font-size:.85rem;padding:.2rem 0 .6rem}
+.post-thread{border-bottom:1px solid var(--line)}.post-thread>article.card,.post-thread>.repost>article.card{border-bottom:none}
+.post-thread>.tree{margin:-.5rem 0 .6rem 1.05rem;border-left:2px solid var(--line)}.post-thread>.tree>.more{padding-left:1.3rem}
 """
 
 # What the web front end adds: forms and buttons.

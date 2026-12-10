@@ -23,11 +23,19 @@ from coulomb.box import BoxError, open_blob
 from coulomb.circle import APP as CIRCLE
 from coulomb.circle import _record
 from coulomb.derive import Engine, Items
-from coulomb.ids import ckey, identity_text, object_text, owner_of, split_oid, unckey
+from coulomb.ids import (
+    ckey,
+    identity_text,
+    object_text,
+    owner_of,
+    parse_object,
+    split_oid,
+    unckey,
+)
 from coulomb.mentions import at_map
 
-from . import schema
-from .render import HEART, TREE_DEPTH
+from . import render, schema
+from .render import FEED_DEPTH, FEED_WIDTH, HEART, TREE_DEPTH
 from .schema import POST, REACT, first_oid, link_targets
 
 BLOB_SLACK = 1 << 20  # (a sealed image is a little larger than the image: padding and the tag)
@@ -307,17 +315,24 @@ class CirclePosts:
     def _kids(self, eid: bytes, idx: dict) -> list[bytes]:
         return sorted(idx["replies"].get(eid, []), key=lambda e: (idx["posts"][e]["created"] or 0, e))
 
-    def _tree(self, ids, idx, level, viewer, muted) -> list[dict]:
+    def _tree(self, ids, idx, level, viewer, muted, depth=TREE_DEPTH, width=None) -> list[dict]:
+        """(As App._tree.)"""
         out = []
-        for r in ids:
-            if owner_of(r) in muted:
-                continue
-            kids = self._kids(r, idx)
-            deeper = level + 1 < TREE_DEPTH
+        for r in render.newest([r for r in ids if owner_of(r) not in muted], width):
+            kids = [k for k in self._kids(r, idx) if owner_of(k) not in muted]
+            deeper = level + 1 < depth
             out.append({"card": self.card(r, idx, viewer=viewer),
-                        "replies": self._tree(kids, idx, level + 1, viewer, muted) if deeper else [],
-                        "more": bool(kids) and not deeper})
+                        "replies": self._tree(kids, idx, level + 1, viewer, muted, depth, width) if deeper else [],
+                        "more": bool(kids) and not deeper,
+                        "rest": max(0, len(kids) - width) if deeper and width else 0})
         return out
+
+    def threads(self, cards: list[dict], idx: dict, muted: set, viewer: bytes | None = None) -> list[dict]:
+        """A circle's feed as threads (render.threaded)."""
+        def tree_of(c):
+            kids = [k for k in self._kids(parse_object(c["id"]), idx) if owner_of(k) not in muted]
+            return (self._tree(kids, idx, 0, viewer, muted, FEED_DEPTH, FEED_WIDTH), max(0, len(kids) - FEED_WIDTH))
+        return render.threaded(cards, tree_of)
 
     def blob(self, oid: bytes, fetch: bool = False) -> bytes | None:
         """A sealed image of a circle post, opened (None: not one we know)."""

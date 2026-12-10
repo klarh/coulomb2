@@ -53,7 +53,8 @@ SETTINGS, MUTE = "microblog.settings@1", "microblog.mute@1"
 DRAFT = "microblog.draft@1"  # {"text", "reply_to"?, "quote"?} in the box
 LABELER = "microblog.labeler@1"  # {"who", "locations", "actions": {value: action}} in the box (C.A.5)
 OWN_TYPES = (SETTINGS, MUTE, DRAFT, LABELER)  # (in the own box: `_mine`)
-from .render import HEART, TREE_DEPTH
+from . import render
+from .render import FEED_DEPTH, FEED_WIDTH, HEART, TREE_DEPTH
 from .views import ATOM_ENTRIES, make_engine, post_path
 
 DAY_MS = 86_400_000
@@ -836,7 +837,7 @@ class Microblog:
         eng.refresh()
         prof = eng.get("microblog.profile@1", self.me)
         out = {"route": route, "more": [], "title": prof["name"], "heading": None, "profile": self._profile_view(),
-               "cards": [], "focus": None, "ancestors": [], "replies": [], "tree": [], "tags": [], "notes": [], "newer": None, "older": None}
+               "cards": [], "focus": None, "ancestors": [], "replies": [], "tree": [], "threads": [], "tags": [], "notes": [], "newer": None, "older": None}
         kind = route[0] if route else "home"
         if kind == "home":  # private: the box's mutes apply (never part of a published page)
             muted = self.muted()
@@ -844,6 +845,7 @@ class Microblog:
             got, older = self.home_page(n, before)  # (public: each circle's posts are on its own page)
             out.update(title="Home", cards=[self.card(e) for e in got if owner_of(e) not in muted],
                        older=["home", older.hex()] if older is not None else None)
+            out["threads"] = self.threads(out["cards"], muted=muted)
         elif kind == "circle":  # private: one circle's posts
             cid = bytes.fromhex(route[1])
             idx = self.circle_posts.index()
@@ -851,6 +853,7 @@ class Microblog:
             name = idx["names"].get(cid, "")
             out.update(title=name, heading=name, cards=[self.circle_posts.card(e, idx) for _, e in rows[:n]],
                        older=["circle", route[1], rows[n - 1][0].hex()] if len(rows) > n else None)
+            out["threads"] = self.circle_posts.threads(out["cards"], idx, self.muted())
         elif kind == "notifications":  # private, like Home
             before = None
             if len(route) > 1:
@@ -875,6 +878,8 @@ class Microblog:
                 out.update(cards=[self.card(e) for e in page["items"]],
                            newer=base + [page["newer"].hex()] if page["newer"] is not None else None,
                            older=base + [page["older"].hex()] if page["older"] is not None else None)
+            if out["cards"]:
+                out["threads"] = self.threads(out["cards"], muted=self.muted() if muted is None else muted)
         elif kind == "post" and self.circle_posts.of(parse_object(route[1])) is not None:
             t = self.circle_posts.thread(parse_object(route[1]), self.circle_posts.index(), viewer,
                                          self.muted() if muted is None else muted)
@@ -893,19 +898,34 @@ class Microblog:
             raise ValueError(f"unknown view {kind!r}")
         return out
 
-    def _tree(self, ids: list[bytes], level: int, viewer: bytes | None = None, muted: set | None = None) -> list[dict]:
+    def _tree(self, ids: list[bytes], level: int, viewer: bytes | None = None, muted: set | None = None,
+              depth: int = TREE_DEPTH, width: int | None = None) -> list[dict]:
         """Replies nested under the replies they answer: [{"card", "replies",
-        "more"}] (`more`: deeper than render.TREE_DEPTH, on the reply's page)."""
-        out, muted = [], self.muted() if muted is None else muted
-        for r in ids:
-            if owner_of(r) in muted:
-                continue
-            kids = self.engine.get("microblog.replies@1", r)
-            deeper = level + 1 < TREE_DEPTH
+        "more", "rest"}] (`more`: deeper than `depth`, on the reply's page;
+        `width`: the newest so many a level, `rest`: how many of its replies
+        that leaves out)."""
+        muted = self.muted() if muted is None else muted
+        out = []
+        for r in render.newest([r for r in ids if owner_of(r) not in muted], width):
+            kids = [k for k in self.engine.get("microblog.replies@1", r) if owner_of(k) not in muted]
+            deeper = level + 1 < depth
             out.append({"card": self.card(r, viewer=viewer),
-                        "replies": self._tree(kids, level + 1, viewer, muted) if deeper else [],
-                        "more": bool(kids) and not deeper})
+                        "replies": self._tree(kids, level + 1, viewer, muted, depth, width) if deeper else [],
+                        "more": bool(kids) and not deeper,
+                        "rest": max(0, len(kids) - width) if deeper and width else 0})
         return out
+
+    def threads(self, cards: list[dict], viewer: bytes | None = None, muted: set | None = None) -> list[dict]:
+        """A feed's cards, each post with its newest replies under it
+        (render.threaded)."""
+        muted = self.muted() if muted is None else muted
+
+        def tree_of(c):
+            kids = [k for k in self.engine.get("microblog.replies@1", parse_object(c["id"]))
+                    if owner_of(k) not in muted]
+            return (self._tree(kids, 0, viewer, muted, FEED_DEPTH, FEED_WIDTH),
+                    max(0, len(kids) - FEED_WIDTH))
+        return render.threaded(cards, tree_of)
 
     def posts_by(self, owner: bytes, n: int = 50) -> list[bytes]:
         """One account's newest posts and reposts (that this store holds)."""

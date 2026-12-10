@@ -85,8 +85,9 @@ def _unhidden(v: dict, hidden) -> dict:
     for k in ("cards", "replies", "ancestors", "more"):
         if isinstance(out.get(k), list):
             out[k] = [c for c in out[k] if not gone(c)]
-    if isinstance(out.get("tree"), list):
-        out["tree"] = tree(out["tree"])
+    for k in ("tree", "threads"):
+        if isinstance(out.get(k), list):
+            out[k] = tree(out[k])
     if isinstance(out.get("notes"), list):
         out["notes"] = [n for n in out["notes"] if not any(gone(x) for x in (n, *n.values()) if isinstance(x, dict))]
     if gone(out.get("focus")):

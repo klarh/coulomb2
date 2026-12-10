@@ -255,3 +255,28 @@ def test_ambiguous_and_whole_identity_mentions(world):
     alice.build()
     alice.publish(world.host("alice"))
     assert f'href="{world.url("bob")}">{whole}</a>' in page(world, "alice", post_path(p))
+
+
+def test_feeds_carry_replies_under_their_posts(ab):
+    """A feed's posts each with their newest replies nested under them
+    (FEED_WIDTH a level, FEED_DEPTH deep); a reply already under a post on
+    the page isn't shown again on its own."""
+    from microblog.render import FEED_DEPTH, FEED_WIDTH
+
+    _, alice, _ = ab
+    p = alice.post("a post")
+    rs = [alice.post(f"reply {i}", reply_to=p) for i in range(FEED_WIDTH + 2)]
+    chain = [rs[-1]]
+    for i in range(FEED_DEPTH):
+        chain.append(alice.post(f"deeper {i}", reply_to=chain[-1]))
+    v = alice.view(["feed"])
+    ts = v["threads"]
+    assert [t["card"]["id"] for t in ts] == [object_text(p)]  # (its replies: under it, not on their own)
+    t = ts[0]
+    assert t["rest"] == 2 and [n["card"]["id"] for n in t["replies"]] == [object_text(r) for r in rs[-FEED_WIDTH:]]
+    node = t["replies"][-1]
+    for _ in range(FEED_DEPTH - 1):
+        node = node["replies"][0]
+    assert node["replies"] == [] and node["more"]  # (deeper: on the reply's own page)
+    home = alice.view(["home"])
+    assert [t["card"]["id"] for t in home["threads"]] == [object_text(p)]
