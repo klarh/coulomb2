@@ -14,6 +14,9 @@ browser's worker call (`@api`), on a device directory of its own.
     coulomb-app import FILE [--archive-passphrase-file F]
                                               the identity's archive, for a version that
                                               can't read this one (coulomb_app.archive)
+    coulomb-app open-account DIR              (a newer version asks: a web account's folder,
+                                              its key in hex on stdin, opened into archive
+                                              content, CBOR on stdout)
 
 A script or a bot is either an identity of its own (`call create_from_invite`,
 `call create`) or one of your devices, perhaps limited (`join`).
@@ -313,6 +316,16 @@ def cmd_import(args) -> int:
     return 0
 
 
+def cmd_open_account(args) -> int:
+    from coulomb.codec import encode
+
+    from .archive import open_folder
+
+    key = bytes.fromhex(sys.stdin.readline().strip())
+    sys.stdout.buffer.write(encode(open_folder(Path(args.folder), key)))
+    return 0
+
+
 def cmd_status(args) -> int:
     with device_lock(Path(args.dir)):
         client = open_client(args)
@@ -387,6 +400,9 @@ def main(argv=None) -> int:
         s.add_argument("file")
         s.add_argument("--archive-passphrase-file", help="a file holding the archive's passphrase (mode 600)")
         s.set_defaults(fn=fn)
+    s = sub.add_parser("open-account", help="(for a newer version) open a web account's folder into archive content")
+    s.add_argument("folder")
+    s.set_defaults(fn=cmd_open_account)
     args = ap.parse_args(argv)
     try:
         return args.fn(args)

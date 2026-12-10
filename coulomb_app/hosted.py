@@ -225,9 +225,12 @@ class Web:
 
     def __init__(self, roles: dict, public_url: str, base: str | Path, remember_days: int = 30,
                  background: bool = True, sync_every: float = SYNC_EVERY_S, apps=tuple(PARTS),
-                 browser_device: bool = False, pyodide: str = PYODIDE_CDN):
+                 browser_device: bool = False, pyodide: str = PYODIDE_CDN, archive_opener: list[str] | None = None):
         """browser_device: pages run each account's browser device (C.L.7: a
-        SharedWorker with Pyodide from `pyodide`, a URL ending in /)."""
+        SharedWorker with Pyodide from `pyodide`, a URL ending in /).
+        archive_opener: a command of the version that opens accounts moved
+        here from one whose data this version can't read (archive.open_account)."""
+        self.archive_opener = archive_opener
         self.roles, self.public, self.base = roles, public_url, Path(base)
         self.browser_device, self.pyodide = browser_device, pyodide.rstrip("/") + "/"
         self._bundle: bytes | None = None
@@ -617,7 +620,9 @@ class Web:
             "devices/restore": (lambda: self._restore_box(acct, form), None),
             "devices/controller": (lambda: self._take_over(acct, sess, form), None),
             "password": (lambda: self._change_password(acct, sess, form), None),
-            "archive/import": (lambda: self._import_archive(acct, form, files), None),
+            "archive/import": (lambda: self._import_archive(acct, sess, form, files), None),
+            "archive/open": (lambda: self._open_archive(acct, sess, form), None),
+            "archive/discard": (lambda: self._moving(sess.name).unlink(missing_ok=True), "Discarded."),
             "profile": (lambda: self._set_profile(acct, form, files), "Saved."),
             "aggregate": (lambda: p().set_aggregate(form.get("level") or None), "Saved."),
             "labeler": (lambda: p().set_labeler(form["identity"], self._followable(form["location"])), "Added."),
@@ -1479,10 +1484,24 @@ class Web:
                            remove_avatar=form.get("remove") == "1" and pic is None)
         self._about(acct)  # (the header's name and picture)
 
+    def _moving(self, name: str) -> Path:
+        """An account archive waiting for its old password (archive.keyless)."""
+        return self.base / "_moving" / f"{name}.archive"
+
     def _archive_tab(self, acct: Account, sess: Session) -> str:
         """Moving this account to another version or server (coulomb_app.archive)."""
         from . import archive
 
+        pending = self._moving(sess.name)
+        if pending.exists():
+            kdf = archive.account_kdf(archive.unseal(pending.read_bytes(), ""))
+            return ("<h2>Open the old account</h2>"
+                    f"<form method=post action=/app/archive/open data-kdf=open "
+                    f"data-kdf-current='{_e(json.dumps(kdf))}'>{csrf(sess)}"
+                    "<input type=hidden name=back value=/app/settings/archive>"
+                    "<label>Its password <input name=old type=password autocomplete=off required></label>"
+                    "<button>Open and import</button></form>"
+                    + button(sess, "archive/discard", "Discard", "/app/settings/archive"))
         waiting = sum(len(r.get("pending") or []) for _, r in acct.p.repo.box.items(archive.MOVED))
         return ("<h2>Export</h2>"
                 f"<form method=post action=/app/archive/export>{csrf(sess)}"
@@ -1493,7 +1512,7 @@ class Web:
                 f"<form method=post action=/app/archive/import enctype=multipart/form-data>{csrf(sess)}"
                 "<input type=hidden name=back value=/app/settings/archive>"
                 "<input type=file name=archive required>"
-                "<label>Its passphrase <input name=passphrase type=password autocomplete=off required></label>"
+                "<label>Its passphrase <input name=passphrase type=password autocomplete=off></label>"
                 "<button>Import</button></form>"
                 + (f"<p class=muted>Waiting for people to move here: {waiting}</p>" if waiting else ""))
 
@@ -1504,17 +1523,41 @@ class Web:
                      "Cache-Control": "no-store",
                      "Content-Disposition": f"attachment; filename=coulomb-{sess.name}-{day}.archive"}, data
 
-    def _import_archive(self, acct: Account, form: dict, files: list) -> str:
+    def _import_archive(self, acct: Account, sess: Session, form: dict, files: list):
+        from . import archive
+
         data = next((d for name, _f, d in files if name == "archive"), None)
         if not data:
             raise ValueError("Choose an archive file.")
-        got = acct.p.import_archive(base64.b64encode(data).decode(), form.get("passphrase", ""))
+        content = archive.unseal(data, form.get("passphrase", ""))
+        if "account" in content:  # (made without opening it: its old password opens it)
+            archive.account_kdf(content)
+            p = self._moving(sess.name)
+            p.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            write_atomic(p, data)
+            return "Now open it with the password the old account had."
+        return self._imported(acct, acct.p.import_content(content))
+
+    def _open_archive(self, acct: Account, sess: Session, form: dict):
+        from . import archive
+
+        pending = self._moving(sess.name)
+        if not pending.exists():
+            raise ValueError("No archive is waiting.")
+        content = archive.unseal(pending.read_bytes(), "")
+        key = bytes.fromhex(form["old_key"]) if form.get("old_key") else \
+            web_keys(form.get("old", ""), archive.account_kdf(content))[0]
+        got = acct.p.import_content(archive.open_account(content, key, self.archive_opener))
+        pending.unlink(missing_ok=True)
+        return self._imported(acct, got)
+
+    def _imported(self, acct: Account, got: dict) -> str:
         for other in list(self.accounts.values()):  # (those here who were waiting for this one)
             if other is not acct and other.client is not None:
                 other.pool.submit(lambda o=other: o.p.relink_archive())
         made = ", ".join(f"{got[k]} {k}" for k in ("posts", "follows", "circles", "messages") if got.get(k))
-        return "Imported" + (f": {made}." if made else ".") + (f" {len(got['skipped'])} couldn't be made."
-                                                               if got.get("skipped") else "")
+        left = len(got.get("skipped") or []) + len(got.get("missing") or [])
+        return "Imported" + (f": {made}." if made else ".") + (f" {left} couldn't be." if left else "")
 
     def _password_form(self, sess: Session) -> str:
         cur = WebMaster.kdf(self.base / sess.name) or {"kdf": "password"}

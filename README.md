@@ -185,6 +185,22 @@ coulomb-app import alice.archive          # as a new identity on the new version
 ```
 
 On a server, it's Settings → Archive: download, then sign up on the new server and import.
+An operator can also export every account at once without anyone's password; each person
+imports theirs and opens it with their old password:
+
+```
+coulomb-serve export-archives archives/ --dev DIR       # the server stopped; one NAME.archive each
+coulomb-serve --dev NEW --archive-opener 'uvx --from coulomb==0.9 coulomb-app'
+                                                         # (only if the new version can't read the old data)
+```
+
+Moving a server to a version that still reads its data is a backup and a restore
+(stop the server first; the file holds its key, so keep it like the server's disk):
+
+```
+coulomb-serve backup server.tar.gz --dev DIR
+coulomb-serve restore server.tar.gz --dev NEWDIR
+```
 Replies, likes and follows that point at people who haven't moved yet are linked once
 they do. Encryption changes that can run side by side don't need this: each conversation
 keeps its suite, and old suites keep opening.

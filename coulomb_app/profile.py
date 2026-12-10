@@ -1153,6 +1153,15 @@ class Profile(ChatAPI, MicroblogAPI):
         except ValueError:
             raise archive.ArchiveError("not a coulomb archive") from None
         content = archive.unseal(raw, passphrase)
+        if "account" in content:
+            raise archive.ArchiveError("this archive holds an account to open with its old password "
+                                       "(a server's Settings → Archive)")
+        return self.import_content(content)
+
+    def import_content(self, content: dict) -> dict:
+        """(import_archive's, once the archive is open.)"""
+        from . import archive
+
         m = self.movers
         got = archive.import_(self, content, m.known() if m else None, m.locate if m else None)
         if m is not None:

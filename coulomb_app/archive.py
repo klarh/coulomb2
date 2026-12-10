@@ -25,6 +25,17 @@ and the content (ids are the old version's text forms, c1i… / c1o…):
      "circles": [{"id", "name", "kind", "members": [identity], "admins": [identity]}],
      "messages": [history item: {"id", "conv", "from", "at", "inner", ...}]}
 
+An archive can also be made without opening anything (`keyless`: a
+server's operator, for every account at once): it holds the account's
+folder as it is, sealed things sealed, under "account": {"kind":
+ACCOUNT, "data_format", "name", "files": {path: bytes}} and nothing else,
+in a file not sealed again ("plain" instead of "kdf"/"sealed": what it
+holds is as sealed as on the server). Importing it waits for the old
+account's password: then the folder is opened (`open_account`, by this
+version if it reads that data format, else by `opener`, a command of a
+version that does: `coulomb-app open-account DIR`, key on stdin, content
+out) into the content above, and imported as usual.
+
 Importing makes everything again as the new account, at the times it was
 first made, and maps old ids to new: the account's own (`moved`, kept in
 its box) and, given `known`, other accounts' that moved already (a
@@ -34,9 +45,12 @@ moved yet waits (`pending`), and `relink` fixes it when it has.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import os
+import time
 from contextlib import contextmanager
+from pathlib import Path
 
 from coulomb import __version__
 from coulomb.codec import decode, encode
@@ -54,6 +68,7 @@ from coulomb.vault import Vault, VaultError
 FORMAT = "coulomb-archive@1"
 KDF_ITERATIONS = 600_000
 AAD = b"coulomb-archive@1"
+ACCOUNT = "coulomb-web-account@1"  # a keyless archive's folder
 MOVED = "coulomb.moved@1"  # in the box: {"from": old identity, "made", "ids": [[old, new]], "pending": [...]}
 ARCHIVE_MAX = 1 << 30
 
@@ -87,9 +102,14 @@ def unseal(data: bytes, passphrase: str) -> dict:
         raise ArchiveError(f"not a {FORMAT} (made by another version: {outer.get('format')!r})"
                            if isinstance(outer, dict) and "format" in outer else "not a coulomb archive")
     try:
-        content = decode(Vault(_key(passphrase, outer["kdf"])).unseal(outer["sealed"], AAD), ARCHIVE_MAX)
+        if "plain" in outer:
+            content = decode(outer["plain"], ARCHIVE_MAX)
+        else:
+            content = decode(Vault(_key(passphrase, outer["kdf"])).unseal(outer["sealed"], AAD), ARCHIVE_MAX)
     except VaultError:
         raise ArchiveError("wrong passphrase") from None
+    except (KeyError, TypeError, ValueError):
+        raise ArchiveError("a damaged archive") from None
     if not isinstance(content, dict) or content.get("format") != FORMAT:
         raise ArchiveError("a damaged archive")
     return content
@@ -113,14 +133,28 @@ def _oid(x) -> str | None:
 
 
 def export(profile) -> dict:
-    """The account's archive content (Profile: its app and repo, opened)."""
+    """The account's archive content (Profile: its app and repo, opened).
+    What this device can't open (its box, when its keys are elsewhere) is
+    left out and named in "missing"."""
+    from coulomb.circle import APP as CIRCLE
+    from coulomb.dm import APP, MLS_REJOIN, RESEND, RESET, UNOPENED
     from microblog.app import HEART
     from microblog.schema import LIKE, POST, REACT, REPOST, first_oid
 
     app, repo = profile.app, profile.repo
     me = repo.iid
+    missing: list[str] = []
+
+    def part(what: str, fn, default):
+        try:
+            return fn()
+        except Exception as e:  # noqa: BLE001 -- what can't be opened here is named, the rest goes
+            missing.append(f"{what}: {e}")
+            return default
+
     prof = app.profile_of(me)
-    avatar = app.blob(parse_object(prof["avatar"])) if prof.get("avatar") else None
+    avatar = part("the profile picture", lambda: app.blob(parse_object(prof["avatar"])) if prof.get("avatar")
+                  else None, None)
 
     def images(inner, get):
         return [{"data": data, "alt": m.get("alt") or ""} for m in inner.get("embeds") or []
@@ -132,19 +166,21 @@ def export(profile) -> dict:
         posts.append({"id": object_text(e.id), "at": e.created or 0, "text": r.get("text") or "",
                       "reply_to": _oid(first_oid(r, "reply")), "quote": _oid(first_oid(r, "quote")),
                       "images": images(r, lambda m: app.blob(m["id"]))})
-    cp = app.circle_posts
-    idx = cp.index()
-    from coulomb.circle import APP as CIRCLE
 
-    for x in repo.items.newest(1 << 30, CIRCLE):
-        rec = idx["posts"].get(x["id"])
-        if rec is None or rec["author"] != me:
-            continue
-        eid = x["id"]
-        inner = rec["inner"]
-        posts.append({"id": object_text(eid), "at": rec["created"] or 0, "text": inner.get("text") or "",
-                      "reply_to": _oid(first_oid(inner, "reply")), "quote": _oid(first_oid(inner, "quote")),
-                      "circle": rec["cid"].hex(), "images": images(inner, lambda m, eid=eid: cp.blob(m["id"]))})
+    def circle_posts():
+        cp, out = app.circle_posts, []
+        idx = cp.index()
+        for x in repo.items.newest(1 << 30, CIRCLE):
+            rec = idx["posts"].get(x["id"])
+            if rec is None or rec["author"] != me:
+                continue
+            inner = rec["inner"]
+            out.append({"id": object_text(x["id"]), "at": rec["created"] or 0, "text": inner.get("text") or "",
+                        "reply_to": _oid(first_oid(inner, "reply")), "quote": _oid(first_oid(inner, "quote")),
+                        "circle": rec["cid"].hex(), "images": images(inner, lambda m: cp.blob(m["id"]))})
+        return out
+
+    posts += part("posts in circles", circle_posts, [])
     posts.sort(key=lambda p: (p["at"], p["id"]))
 
     def targets(type_, link):
@@ -153,39 +189,152 @@ def export(profile) -> dict:
 
     reacts = [{"target": object_text(t), "key": str(e.record.get("key") or HEART), "at": e.created or 0}
               for e in _mine(repo, REACT) if isinstance(t := first_oid(e.record, "react"), bytes)]
-    muted = app.muted()
+    muted = part("mutes", app.muted, set())
     follows = [{"identity": identity_text(i), "location": (locs or [""])[0], "muted": i in muted}
-               for i, locs in app.following().items()]
-    circles = []
-    for c in repo.circles.list():
-        if c["status"] != "in":
-            continue
-        r = repo.circles.roster(c["cid"])
-        circles.append({"id": c["cid"].hex(), "name": r["name"], "kind": r["kind"],
+               for i, locs in part("follows", app.following, {}).items()]
+
+    def circles():
+        out = []
+        for c in repo.circles.list():
+            if c["status"] != "in":
+                continue
+            r = repo.circles.roster(c["cid"])
+            out.append({"id": c["cid"].hex(), "name": r["name"], "kind": r["kind"],
                         "members": [identity_text(i) for i in r["members"]],
                         "admins": [identity_text(i) for i in r["admins"]]})
-    messages = []
-    dm = repo.dm
-    from coulomb.dm import APP, MLS_REJOIN, RESEND, RESET, UNOPENED
+        return out
 
-    for x in reversed(dm.items.newest(1 << 30, APP)):
-        if x["inner"]["type"] not in (RESET, RESEND, MLS_REJOIN, UNOPENED):
-            messages.append({k: v for k, v in x.items() if k in ("id", "conv", "from", "at", "inner", "ref", "deleted")})
+    def messages():
+        return [{k: v for k, v in x.items() if k in ("id", "conv", "from", "at", "inner", "ref", "deleted")}
+                for x in reversed(repo.dm.items.newest(1 << 30, APP))
+                if x["inner"]["type"] not in (RESET, RESEND, MLS_REJOIN, UNOPENED)]
+
     return {
         "format": FORMAT, "made": repo.clock(), "by": f"coulomb {__version__}",
         "identity": identity_text(me), "locations": list(repo.authority.locations),
         "profile": {"name": prof.get("name") or "", "bio": prof.get("bio") or "",
                     **({"avatar": avatar} if avatar else {})},
         "posts": posts, "likes": targets(LIKE, "like"), "reposts": targets(REPOST, "repost"), "reacts": reacts,
-        "drafts": [{"text": r.get("text", ""), **{k: object_text(r[k]) for k in ("reply_to", "quote")
-                                                   if isinstance(r.get(k), bytes)}} for _, r in app.drafts()],
-        "follows": follows, "public_follows": app.host.follows.public(),
-        "labelers": [{"identity": identity_text(i), "location": (v["locations"] or [""])[0], "actions": v["actions"]}
-                     for i, v in app.labelers().items()],
-        "settings": app.settings(),
-        "circles": circles,
-        "messages": messages,
+        "drafts": part("drafts", lambda: [{"text": r.get("text", ""), **{k: object_text(r[k]) for k in
+                                                                         ("reply_to", "quote")
+                                                                         if isinstance(r.get(k), bytes)}}
+                                          for _, r in app.drafts()], []),
+        "follows": follows, "public_follows": part("follow settings", app.host.follows.public, False),
+        "labelers": part("labelers", lambda: [{"identity": identity_text(i), "location": (v["locations"] or [""])[0],
+                                               "actions": v["actions"]} for i, v in app.labelers().items()], []),
+        "settings": part("settings", app.settings, {}),
+        "circles": part("circles", circles, []),
+        "messages": part("messages", messages, []),
+        "missing": missing,
     }
+
+
+# --- without opening anything: the account's folder as it is -------------------------------
+
+
+def _folder_files(folder: Path) -> dict[str, bytes]:
+    """Every file of an account's folder, consistent (SQLite through its backup API)."""
+    from coulomb.backup import SKIP_SUFFIXES, _is_sqlite
+
+    out = {}
+    for f in sorted(folder.rglob("*")):
+        if not f.is_file() or f.name.endswith(SKIP_SUFFIXES):
+            continue
+        rel = f.relative_to(folder).as_posix()
+        if _is_sqlite(f):
+            import sqlite3
+            import tempfile
+
+            with tempfile.TemporaryDirectory() as tmp:
+                a, b = sqlite3.connect(f), sqlite3.connect(Path(tmp) / "db")
+                try:
+                    a.backup(b)
+                finally:
+                    b.close()
+                    a.close()
+                out[rel] = (Path(tmp) / "db").read_bytes()
+        else:
+            out[rel] = f.read_bytes()
+    return out
+
+
+def keyless(folder, name: str) -> bytes:
+    """An archive of the web account in `folder` (a server's), made without
+    opening anything: for the version that imports it to open with the old
+    password."""
+    from coulomb.backup import DATA_FORMAT
+
+    folder = Path(folder)
+    if not (folder / "master.web").exists():
+        raise ArchiveError(f"{folder} isn't a web account (no master.web)")
+    content = {"format": FORMAT, "made": int(time.time() * 1000), "by": f"coulomb {__version__}",
+               "account": {"kind": ACCOUNT, "data_format": DATA_FORMAT, "name": name,
+                           "files": _folder_files(folder)}}
+    return encode({"format": FORMAT, "plain": encode(content)})
+
+
+def account_kdf(content: dict) -> dict:
+    """How the old account's password makes its key (kdf.js, `secrets.web_keys`)."""
+    import json
+
+    try:
+        return json.loads(content["account"]["files"]["master.web"])["kdf"]
+    except (KeyError, TypeError, ValueError):
+        raise ArchiveError("a damaged archive (no key wrapping)") from None
+
+
+def open_account(content: dict, server_key: bytes, opener: list[str] | None = None) -> dict:
+    """The full archive content of a keyless archive's account, opened with
+    its server key (from the old password): here, if this version reads its
+    data format, else by `opener` (a command of a version that does)."""
+    from coulomb.backup import DATA_FORMAT
+
+    acct = content.get("account") or {}
+    if acct.get("kind") != ACCOUNT or not isinstance(acct.get("files"), dict):
+        raise ArchiveError("not an account archive")
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as tmp:
+        base = Path(tmp) / "account"
+        for rel, data in acct["files"].items():
+            p = (base / rel).resolve()
+            if not isinstance(data, bytes) or base.resolve() not in p.parents:
+                raise ArchiveError("a damaged archive (a file outside the account)")
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_bytes(data)
+        if acct.get("data_format") == DATA_FORMAT:
+            return open_folder(base, server_key)
+        if not opener:
+            raise ArchiveError(f"this account's data is {acct.get('data_format')}: it needs the version of "
+                               f"coulomb that made it ({content.get('by')}) to open (the server's archive opener)")
+        import subprocess
+
+        got = subprocess.run([*opener, "open-account", str(base)], input=server_key.hex().encode(),
+                             capture_output=True, timeout=3600, check=False)
+        if got.returncode != 0:
+            raise ArchiveError(f"the archive opener failed: {got.stderr.decode(errors='replace').strip()[-500:]}")
+        return decode(got.stdout, ARCHIVE_MAX)
+
+
+def open_folder(base: Path, server_key: bytes) -> dict:
+    """(This version's.) A web account's folder, opened with its server key, as archive content."""
+    from coulomb.transport import DirFetcher
+
+    from .controller import Client
+    from .secrets import SecretsError, WebMaster
+
+    try:
+        master = WebMaster.load(base, server_key)
+    except SecretsError:
+        raise ArchiveError("that isn't the password the old account had") from None
+    client = Client(base, DirFetcher({}), master=None)
+    client.unlock_key(master)
+    ids = client.ids()
+    if not ids:
+        raise ArchiveError("no identity in this account")
+    with contextlib.suppress(Exception):  # (if it can't: what's private is named in "missing")
+        client.unlock_private()
+    return export(client.profile(ids[0]))
 
 
 # --- import --------------------------------------------------------------------------------
@@ -253,7 +402,7 @@ def import_(profile, content: dict, known: dict | None = None, locate=None) -> d
         raise ArchiveError("this archive was imported here already")
     m.mine[old_me] = repo.iid
     report = {"posts": 0, "likes": 0, "reposts": 0, "reacts": 0, "drafts": 0, "follows": 0, "circles": 0,
-              "messages": 0, "pending": 0, "skipped": []}
+              "messages": 0, "pending": 0, "skipped": [], "missing": list(content.get("missing") or [])}
     pending: list[dict] = []
 
     p = content.get("profile") or {}

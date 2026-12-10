@@ -1495,3 +1495,61 @@ def test_moving_to_a_new_server_with_archives(tmp_path):
         assert "bob replies" in page
     finally:
         new.web.stop()
+
+
+def test_moving_an_account_without_opening_it(tmp_path):
+    """An operator's archive (archive.keyless): the account's folder as it
+    is. On the new server it waits for the old password, then opens (here,
+    or through an older version's `coulomb-app open-account`)."""
+    import sys
+
+    from coulomb.codec import decode, encode
+    from coulomb_app import archive
+
+    old = Server(tmp_path / "old")
+    try:
+        alice, bob = Browser(old), Browser(old)
+        bob.post("/app/signup", name="bob", display="Bob", password="battery staple")
+        alice.post("/app/signup", name="alice", display="Alice", password="correct horse")
+        alice.post("/app/post", text="public, from the old server")
+        follow_by_name(alice, "bob")  # (a private follow: in the box, sealed)
+        old.web.sync_all(wait=True)
+    finally:
+        old.web.stop()
+    data = archive.keyless(tmp_path / "old" / "web" / "alice", "alice")
+
+    new = Server(tmp_path / "new")
+    try:
+        alice = Browser(new)
+        alice.post("/app/signup", name="alice", display="Alice", password="a new password")
+        _, page = alice.post("/app/archive/import", back="/app/settings/archive",
+                             files=[("alice.archive", data, "archive")])
+        assert "Now open it with the password the old account had." in page and "Open the old account" in page
+        assert "data-kdf=open" in page and "data-kdf-current=" in page
+        _, page = alice.post("/app/archive/open", old="not it", back="/app/settings/archive")
+        assert "isn&#x27;t the password" in page
+        _, page = alice.post("/app/archive/open", old="correct horse", back="/app/settings/archive")
+        assert "Imported: 1 posts." in page and "Open the old account" not in page
+        assert "Waiting for people to move here: 1" in page  # (bob, from the sealed follow)
+        _, page = alice.get("/app/")
+        assert "public, from the old server" in page
+    finally:
+        new.web.stop()
+
+    # a version whose data this one can't read: its own `coulomb-app open-account` opens it
+    outer = decode(data)
+    content = decode(outer["plain"])
+    content["account"]["data_format"] = "coulomb-data@0"
+    older = encode({**outer, "plain": encode(content)})
+    newer = Server(tmp_path / "newer")
+    try:
+        alice = Browser(newer)
+        alice.post("/app/signup", name="alice", display="Alice", password="a new password")
+        alice.post("/app/archive/import", back="/app/settings/archive", files=[("a.archive", older, "archive")])
+        _, page = alice.post("/app/archive/open", old="correct horse", back="/app/settings/archive")
+        assert "needs the version of coulomb that made it" in page
+        newer.web.archive_opener = [sys.executable, "-m", "coulomb_app.cli"]
+        _, page = alice.post("/app/archive/open", old="correct horse", back="/app/settings/archive")
+        assert "Imported: 1 posts." in page
+    finally:
+        newer.web.stop()

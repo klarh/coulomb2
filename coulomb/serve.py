@@ -658,6 +658,9 @@ def parse_args(argv=None):
                                                       "and message with no app (for testing; --dev includes it)")
     p.add_argument("--web-dir", metavar="DIR", help="where --web keeps its accounts (default: DIR/web with --dev, "
                                                      "else web-accounts beside a sqlite store, or a temporary folder with memory:)")
+    p.add_argument("--archive-opener", metavar="CMD",
+                   help="a command of an older coulomb that opens accounts moved here from it "
+                        "(e.g. 'uvx --from coulomb==0.9 coulomb-app'; coulomb_app.archive)")
     p.add_argument("--web-remember-days", type=int, default=30, metavar="N",
                    help="--web keeps browsers signed in for N days, across restarts (0: until a restart)")
     p.add_argument("--web-apps", default="social,chat", metavar="A,B",
@@ -784,6 +787,12 @@ def build(a) -> dict[str, Service]:
     if a.store.startswith("sqlite:///"):  # (its folder, as for the key: a first run sets things up)
         Path(a.store[len("sqlite:///"):]).parent.mkdir(parents=True, exist_ok=True)
     kv = open_kv(a.store, now_ms)
+    from .backup import BackupError, check_format
+
+    try:
+        check_format(kv)
+    except BackupError as e:
+        raise SystemExit(f"coulomb-serve: {e}") from None
     kv.put("server", "public_url", a.public_url.encode())  # (for `coulomb-serve invite` later)
     kv.put("server", "sites_url", (a.sites_url or "").encode())
     # (its own roles in-process, filled in below: reading this server's sites
@@ -947,6 +956,63 @@ def _mod(host: Host, a) -> int:
     return 0
 
 
+def data(argv) -> int:
+    """`coulomb-serve backup FILE`, `restore FILE`, `export-archives DIR` (a stopped server's data: coulomb.backup)."""
+    import argparse
+
+    from . import __version__
+    from .backup import BackupError, Lock, backup, parts, restore
+
+    p = argparse.ArgumentParser(prog="coulomb-serve " + argv[0])
+    p.add_argument("file" if argv[0] != "export-archives" else "dir",
+                   help={"backup": "the backup to write (a .tar.gz, never over a file)",
+                         "restore": "the backup to restore (into a new place)",
+                         "export-archives": "a folder for one archive per account (NAME.archive)"}[argv[0]])
+    p.add_argument("--dev", metavar="DIR")
+    p.add_argument("--key")
+    p.add_argument("--store", default="memory:")
+    p.add_argument("--web-dir", metavar="DIR")
+    if argv[0] == "export-archives":
+        p.add_argument("--name", action="append", default=[], help="only these accounts (repeatable)")
+    a = p.parse_args(argv[1:])
+    if a.dev:
+        d = Path(a.dev)
+        a.key, a.store, a.web_dir = str(d / "service.key"), f"sqlite:///{d / 'state.db'}", str(d / "web")
+    a.key = a.key or default_path(a.store, "service.key")
+    try:
+        if not a.key:
+            raise BackupError("give the server's --dev DIR (or --key, --store and --web-dir)")
+        where = parts(a.key, a.store, a.web_dir)
+        if argv[0] == "restore":
+            got = restore(Path(a.file), where)
+            print(f"restored a backup from {got.get('by')} into {', '.join(str(v) for v in where.values())}")
+            return 0
+        with Lock(a.key).take(argv[0]):
+            if argv[0] == "backup":
+                got = backup(where, Path(a.file), f"coulomb {__version__}")
+                print(f"wrote {a.file}: {got['files']} files")
+                return 0
+            from coulomb_app.archive import keyless
+
+            web = Path(a.web_dir or "")
+            out = Path(a.dir)
+            out.mkdir(parents=True, exist_ok=True, mode=0o700)
+            names = a.name or sorted(x.name for x in web.iterdir() if x.is_dir() and not x.name.startswith("_"))
+            for name in names:
+                dest = out / f"{name}.archive"
+                fd = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                with os.fdopen(fd, "wb") as f:
+                    f.write(keyless(web / name, name))
+                print(f"wrote {dest}")
+            return 0
+    except (BackupError, OSError, ValueError) as e:
+        print(f"coulomb-serve {argv[0]}: {e}")
+        return 1
+
+
+_HELD: list = []  # (the running server's lock: released when the process ends)
+
+
 def main(argv=None):  # pragma: no cover -- a server entry point
     import sys
 
@@ -955,7 +1021,17 @@ def main(argv=None):  # pragma: no cover -- a server entry point
     argv = sys.argv[1:] if argv is None else argv
     if argv and argv[0] in ("invite", "sites", "drop", "mod"):
         raise SystemExit(admin(argv))
+    if argv and argv[0] in ("backup", "restore", "export-archives"):
+        raise SystemExit(data(argv))
     a = parse_args(argv)
+    key_path = a.key or default_path(a.store, "service.key")
+    if key_path:  # (held while it runs: backup and restore wait for a stopped server)
+        from .backup import BackupError, Lock
+
+        try:
+            _HELD.append(Lock(key_path).take())
+        except BackupError:
+            raise SystemExit("coulomb-serve: another server is running on this data") from None
     roles = build(a)
     key = next(iter(roles.values())).key
     print(f"service key: {b32(key.public)}", flush=True)
@@ -974,6 +1050,10 @@ def main(argv=None):  # pragma: no cover -- a server entry point
         apps = a.web_apps if isinstance(a.web_apps, list) else [x.strip() for x in a.web_apps.split(",") if x.strip()]
         try:
             extra = {"pyodide": a.web_pyodide} if a.web_pyodide else {}
+            if a.archive_opener:
+                import shlex
+
+                extra["archive_opener"] = shlex.split(a.archive_opener)
             web = Web(roles, a.public_url, web_dir(a), a.web_remember_days, apps=apps,
                       browser_device=bool(a.web_browser_device), **extra)
         except ValueError as e:

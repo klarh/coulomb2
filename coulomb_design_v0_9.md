@@ -1449,6 +1449,19 @@ the account's own, and other accounts' that already moved (a server keeps the ma
 a circle member) waits in the box and is linked when they arrive (`relink`). Exporter
 and importer each know their own version and the archive format, never each other, so
 no upgrade code lives in the everyday codebase.
+- **Without opening anything.** An operator can export every account at once
+  (`coulomb-serve export-archives`) without anyone's password: such an archive holds the
+  account's folder as it is, sealed things sealed. On the new server it waits for the
+  old password (derived in the browser, `kdf.js` mode `open`), then the folder is opened
+  by this version if it reads that data format, or else by the old version's
+  `coulomb-app open-account` (`--archive-opener`), into the archive content above.
+  Whatever the folder can't open there (keys held only by a browser) is named as missing.
+- **Same format: backup and restore.** A server whose data the next version still reads
+  moves as it is: `coulomb-serve backup FILE` / `restore FILE` (`coulomb/backup.py`) copy
+  the key, the store and the accounts' folders, sealed things sealed, sessions left out.
+  The store carries its data format (`coulomb-data@1`): a server refuses data it can't
+  read, and so does restore. A running server holds `<key>.lock`; backup and restore
+  need it stopped.
 
 | Role | Primitive | Reference and test vectors |
 |---|---|---|

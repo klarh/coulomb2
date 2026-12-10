@@ -8,6 +8,8 @@
 //   data-kdf=signup   new params (data-kdf-params, a fresh salt): "kdf", "key"
 //   data-kdf=change   "old_key" with the current params (data-kdf-current),
 //                     "new_key" and "kdf" with new ones
+//   data-kdf=open     "old_key" from field "old" with an old account's params
+//                     (data-kdf-current: an archive's, coulomb_app.archive)
 // The browser key goes to page.js (the browser device, C.L.7) where it's loaded.
 "use strict";
 (() => {
@@ -116,6 +118,9 @@
       const k = await swap("password", "key", kdf);
       if (page) await page.keep(k.browser).catch(() => {});
       put("kdf", JSON.stringify(kdf));
+    } else if (mode === "open") {
+      const cur = JSON.parse(form.dataset.kdfCurrent);
+      if (cur.kdf !== "password") await swap("old", "old_key", cur);
     } else if (mode === "change") {
       const cur = JSON.parse(form.dataset.kdfCurrent);
       if (cur.kdf !== "password") await swap("old", "old_key", cur);
