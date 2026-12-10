@@ -1497,10 +1497,121 @@ def test_moving_to_a_new_server_with_archives(tmp_path):
         new.web.stop()
 
 
-def test_moving_an_account_without_opening_it(tmp_path):
-    """An operator's archive (archive.keyless): the account's folder as it
-    is. On the new server it waits for the old password, then opens (here,
-    or through an older version's `coulomb-app open-account`)."""
+def _identity(b):
+    b.get("/app/")
+    sess = b.server.web._session({"cookie": b.cookie})
+    return b.server.web.accounts[sess.name].identity
+
+
+def test_renaming_an_account(server):
+    """The same identity, under a new name: its old name still serves the
+    site, and signs in; the new address is the primary one."""
+    alice, bob = Browser(server), Browser(server)
+    alice.post("/app/signup", name="alice", display="Alice", password="correct horse")
+    bob.post("/app/signup", name="bob", display="Bob", password="battery staple")
+    alice.post("/app/post", text="before the rename")
+    follow_by_name(bob, "alice")
+    who = _identity(alice)
+    _, page = alice.post("/app/move/rename", name="alicia", back="/app/settings/archive")
+    assert "You&#x27;re alicia now." in page
+    alice.post("/app/post", text="after the rename")
+    server.web.sync_all(wait=True)
+    assert _identity(alice) == who
+    for name in ("alice", "alicia"):
+        assert b"after the rename" in respond(server.roles, "GET", f"/s/{name}/")[2]
+    acct = server.web.accounts["alicia"]
+    assert acct.run(lambda: acct.p.repo.authority.locations) == [BASE + "s/alicia/", BASE + "s/alice/"]
+    _, page = bob.get("/app/")
+    assert "after the rename" in page
+    again = Browser(server)
+    _, page = again.post("/app/login", name="alice", password="correct horse")  # (the old name finds it)
+    assert "after the rename" in again.get("/app/")[1]
+    _, page = Browser(server).post("/app/signup", name="alice", password="another password")
+    assert "taken" in page
+    _, page = alice.post("/app/move/rename", name="bob", back="/app/settings/archive")
+    assert "bob is taken." in page
+
+
+def test_moving_to_another_server(tmp_path):
+    """The account's folder as it is: the same identity on the new server,
+    signing in with the same password; its new site is the primary address."""
+    old = Server(tmp_path / "old", public="http://localhost:8101/")
+    try:
+        alice, bob = Browser(old), Browser(old)
+        bob.post("/app/signup", name="bob", display="Bob", password="battery staple")
+        alice.post("/app/signup", name="alice", display="Alice", password="correct horse")
+        alice.post("/app/post", text="from the old server")
+        who = _identity(alice)
+        status, h, data = respond(old.roles, "POST", "/app/move/away", urllib.parse.urlencode(
+            {"csrf": alice.csrf}).encode(), {"cookie": alice.cookie, "origin": "http://localhost:8101",
+                                             "content-type": "application/x-www-form-urlencoded"}, old.web)
+        assert status == 200 and "alice.account" in h["Content-Disposition"]
+        _, page = Browser(old).post("/app/login", name="alice", password="correct horse")
+        assert "This account moved to another server." in page
+    finally:
+        old.web.stop()
+
+    new = Server(tmp_path / "new", public="http://localhost:8102/")
+    try:
+        alice = Browser(new)
+        _, page = alice.post("/app/move-in", name="alice", files=[("alice.account", data, "account")])
+        assert "data-kdf=open" in page and "Moving here as alice" in page
+        token = re.search(r"name=token value='([^']+)'", page).group(1)
+        _, page = alice.post("/app/move-in/open", token=token, old="not it")
+        assert "That isn&#x27;t its password." in page
+        _, page = alice.post("/app/move-in/open", token=token, old="correct horse")
+        assert "Moved here." in page
+        assert _identity(alice) == who and "from the old server" in alice.get("/app/")[1]
+        acct = new.web.accounts["alice"]
+        locs, dests = acct.run(lambda: (acct.p.repo.authority.locations, acct.p.destinations()))
+        assert locs == ["http://localhost:8102/s/alice/", "http://localhost:8101/s/alice/"]
+        assert [(d["url"], d["home"], d["required"]) for d in dests] == [
+            ("http://localhost:8101/host/", False, False), ("http://localhost:8102/host/", True, True)]
+        alice.post("/app/post", text="from the new server")
+        new.web.sync_all(wait=True)
+        assert b"from the new server" in respond(new.roles, "GET", "/s/alice/")[2]
+        again = Browser(new)
+        again.post("/app/login", name="alice", password="correct horse")
+        assert "from the new server" in again.get("/app/")[1]
+    finally:
+        new.web.stop()
+
+
+def test_an_older_version_s_account_moves_at_sign_in(tmp_path):
+    """A folder an older version left (a restored backup): at sign-in, that
+    version opens it (the server's archive opener), and a new account takes
+    its name, holding what it had."""
+    import sys
+
+    from coulomb_app import archive
+
+    srv = Server(tmp_path)
+    try:
+        alice = Browser(srv)
+        alice.post("/app/signup", name="alice", display="Alice", password="correct horse")
+        alice.post("/app/post", text="kept across versions")
+        who = _identity(alice)
+        srv.restart()
+        (tmp_path / "web" / "alice" / archive.FORMAT_FILE).write_text("coulomb-account@0")
+        alice = Browser(srv)
+        _, page = alice.post("/app/login", name="alice", password="correct horse")
+        assert "Couldn&#x27;t open this account" in page and "needs the version of coulomb" in page
+        srv.web.archive_opener = [sys.executable, "-m", "coulomb_app.cli"]
+        _, page = alice.post("/app/login", name="alice", password="correct horse")
+        assert "<pre class=key>" in page  # (a new identity: its recovery words)
+        assert _identity(alice) != who
+        assert "kept across versions" in alice.get("/app/")[1]
+        assert list((tmp_path / "web" / "_old").iterdir())  # (the old folder, put aside)
+        srv.web.sync_all(wait=True)
+        assert b"kept across versions" in respond(srv.roles, "GET", "/s/alice/")[2]
+        again = Browser(srv)
+        again.post("/app/login", name="alice", password="correct horse")
+        assert "kept across versions" in again.get("/app/")[1]
+    finally:
+        srv.web.stop()
+
+
+def test_an_older_version_s_account_moves_in_from_another_server(tmp_path):
     import sys
 
     from coulomb.codec import decode, encode
@@ -1508,48 +1619,39 @@ def test_moving_an_account_without_opening_it(tmp_path):
 
     old = Server(tmp_path / "old")
     try:
-        alice, bob = Browser(old), Browser(old)
-        bob.post("/app/signup", name="bob", display="Bob", password="battery staple")
+        alice = Browser(old)
         alice.post("/app/signup", name="alice", display="Alice", password="correct horse")
-        alice.post("/app/post", text="public, from the old server")
-        follow_by_name(alice, "bob")  # (a private follow: in the box, sealed)
-        old.web.sync_all(wait=True)
+        alice.post("/app/post", text="from an older version")
+        old.web.stop()
+        outer = decode(archive.keyless(tmp_path / "old" / "web" / "alice", "alice"))
     finally:
         old.web.stop()
-    data = archive.keyless(tmp_path / "old" / "web" / "alice", "alice")
-
+    content = decode(outer["plain"])
+    content["account"]["data_format"] = "coulomb-account@0"
+    data = encode({**outer, "plain": encode(content)})
     new = Server(tmp_path / "new")
+    new.web.archive_opener = [sys.executable, "-m", "coulomb_app.cli"]
     try:
         alice = Browser(new)
-        alice.post("/app/signup", name="alice", display="Alice", password="a new password")
-        _, page = alice.post("/app/archive/import", back="/app/settings/archive",
-                             files=[("alice.archive", data, "archive")])
-        assert "Now open it with the password the old account had." in page and "Open the old account" in page
-        assert "data-kdf=open" in page and "data-kdf-current=" in page
-        _, page = alice.post("/app/archive/open", old="not it", back="/app/settings/archive")
-        assert "isn&#x27;t the password" in page
-        _, page = alice.post("/app/archive/open", old="correct horse", back="/app/settings/archive")
-        assert "Imported: 1 posts." in page and "Open the old account" not in page
-        assert "Waiting for people to move here: 1" in page  # (bob, from the sealed follow)
-        _, page = alice.get("/app/")
-        assert "public, from the old server" in page
+        _, page = alice.post("/app/move-in", name="alicia", files=[("a.account", data, "account")])
+        token = re.search(r"name=token value='([^']+)'", page).group(1)
+        _, page = alice.post("/app/move-in/open", token=token, old="correct horse")
+        assert "<pre class=key>" in page  # (a new identity)
+        assert "from an older version" in alice.get("/app/")[1]
     finally:
         new.web.stop()
 
-    # a version whose data this one can't read: its own `coulomb-app open-account` opens it
-    outer = decode(data)
-    content = decode(outer["plain"])
-    content["account"]["data_format"] = "coulomb-data@0"
-    older = encode({**outer, "plain": encode(content)})
-    newer = Server(tmp_path / "newer")
-    try:
-        alice = Browser(newer)
-        alice.post("/app/signup", name="alice", display="Alice", password="a new password")
-        alice.post("/app/archive/import", back="/app/settings/archive", files=[("a.archive", older, "archive")])
-        _, page = alice.post("/app/archive/open", old="correct horse", back="/app/settings/archive")
-        assert "needs the version of coulomb that made it" in page
-        newer.web.archive_opener = [sys.executable, "-m", "coulomb_app.cli"]
-        _, page = alice.post("/app/archive/open", old="correct horse", back="/app/settings/archive")
-        assert "Imported: 1 posts." in page
-    finally:
-        newer.web.stop()
+
+def test_a_renamed_site_answers_to_every_name_it_had(server):
+    host = server.web.host
+    alice = Browser(server)
+    alice.post("/app/signup", name="alice", password="correct horse")
+    host.rename("alice", "alicia")
+    host.rename("alicia", "ali")
+    assert {s["name"] for s in host.sites()} == {"ali"} and host.resolve("alicia") == "alice"
+    assert host.taken("alicia") and host.taken("alice")
+    with pytest.raises(ValueError, match="taken"):
+        host.invite("alicia")
+    host.rename("ali", "alice")  # (back to the first)
+    assert {s["name"] for s in host.sites()} == {"alice"} and host.resolve("ali") == "alice"
+    assert host.drop("ali") and not host.taken("alicia") and not host.taken("alice")

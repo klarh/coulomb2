@@ -52,7 +52,7 @@ class Admin:
         """The decision suspending this account's site, if one is in force."""
         if self.mod is None:
             return None
-        site = self.web.host.kv.getc("host", "site/" + name)
+        site = self.web.host.kv.getc("host", "site/" + self.web.host.resolve(name))
         did = site and self.mod.suspended(site["iid"])
         return self.mod.decision(did) if did else None
 

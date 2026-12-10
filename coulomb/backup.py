@@ -7,10 +7,11 @@ password or key is needed, and an account whose keys live only in its
 browser moves too. Left out: sign-in sessions (everyone signs in again),
 and what aggregation read (it reads it again).
 
-The copy is for a version that reads the same data: the store carries a
-data format (`DATA_FORMAT`), checked when a server starts and when a backup
-is restored. A version that can't read it refuses, and accounts move with
-archives instead (coulomb_app.archive).
+The store carries a data format (`DATA_FORMAT`), checked when a server
+starts and when a backup is restored: a version that can't read it
+refuses. Accounts carry their own (coulomb_app.archive.ACCOUNT_FORMAT): a
+newer version restores an older one's accounts as they are, and each
+moves to the new version when its owner next signs in (coulomb_app.web_move).
 
 The server must be stopped: it holds `<key>.lock` while it runs, and backup
 and restore take it too. A backup holds the server's key and everything

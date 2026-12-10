@@ -1449,19 +1449,28 @@ the account's own, and other accounts' that already moved (a server keeps the ma
 a circle member) waits in the box and is linked when they arrive (`relink`). Exporter
 and importer each know their own version and the archive format, never each other, so
 no upgrade code lives in the everyday codebase.
-- **Without opening anything.** An operator can export every account at once
-  (`coulomb-serve export-archives`) without anyone's password: such an archive holds the
-  account's folder as it is, sealed things sealed. On the new server it waits for the
-  old password (derived in the browser, `kdf.js` mode `open`), then the folder is opened
-  by this version if it reads that data format, or else by the old version's
-  `coulomb-app open-account` (`--archive-opener`), into the archive content above.
-  Whatever the folder can't open there (keys held only by a browser) is named as missing.
-- **Same format: backup and restore.** A server whose data the next version still reads
-  moves as it is: `coulomb-serve backup FILE` / `restore FILE` (`coulomb/backup.py`) copy
-  the key, the store and the accounts' folders, sealed things sealed, sessions left out.
-  The store carries its data format (`coulomb-data@1`): a server refuses data it can't
-  read, and so does restore. A running server holds `<key>.lock`; backup and restore
-  need it stopped.
+- **Backup and restore.** `coulomb-serve backup FILE` / `restore FILE` (`coulomb/backup.py`)
+  copy a stopped server's key, store and accounts' folders as they are, sealed things
+  sealed, sessions left out. The store carries its data format (`coulomb-data@1`): a
+  server refuses a store it can't read, and so does restore. A running server holds
+  `<key>.lock`.
+- **Accounts upgrade at sign-in.** Each account folder carries its own format
+  (`coulomb-account@1`). A newer version restores an older one's backup whole; an
+  account it can't read moves when its owner signs in: the folder is opened with their
+  password, here or by the old version's `coulomb-app open-account` (`--archive-opener`),
+  put aside, and a new account takes the name and imports it. The server can't do this
+  for them while they're away: their keys open only with their password.
+- **Moving between servers.** Settings → Move downloads the account's folder as it is
+  (a keyless archive) and stops it on that server. On the new server, "Moving here?"
+  takes the file and the old password (derived in the browser: `kdf.js` mode `open`).
+  The same format is adopted: the same identity and password, the new site its home and
+  primary address, the old site still published to (best effort), so followers there
+  learn where it went. An older format is opened and imported as a new account.
+  `coulomb-serve export-archives` makes the same files for every account at once.
+- **Renaming.** A site keeps its files under the name it was made with; every later name
+  is an alias (`coulomb/host.py`), and every name it had still serves it and stays
+  reserved for it. The identity's primary address becomes the new one: the same
+  identity, followers and links. Old names still sign in.
 
 | Role | Primitive | Reference and test vectors |
 |---|---|---|

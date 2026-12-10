@@ -184,23 +184,23 @@ coulomb-app export alice.archive          # on the old version; asks for a passp
 coulomb-app import alice.archive          # as a new identity on the new version
 ```
 
-On a server, it's Settings → Archive: download, then sign up on the new server and import.
-An operator can also export every account at once without anyone's password; each person
-imports theirs and opens it with their old password:
+On a server, it's Settings → Move: download, then sign up on the new server and import.
+Settings → Move also renames an account (its old name keeps working), or moves it to
+another server as the same identity: download its file, then use "Moving here?" on the
+new server's sign-in page with the old password.
 
-```
-coulomb-serve export-archives archives/ --dev DIR       # the server stopped; one NAME.archive each
-coulomb-serve --dev NEW --archive-opener 'uvx --from coulomb==0.9 coulomb-app'
-                                                         # (only if the new version can't read the old data)
-```
-
-Moving a server to a version that still reads its data is a backup and a restore
-(stop the server first; the file holds its key, so keep it like the server's disk):
+Moving a whole server is a backup and a restore (stop the server first; the file holds
+its key, so keep it like the server's disk). A newer version restores an older one's
+backup, and each account moves to the new version when its owner next signs in:
 
 ```
 coulomb-serve backup server.tar.gz --dev DIR
 coulomb-serve restore server.tar.gz --dev NEWDIR
+coulomb-serve --dev NEWDIR --archive-opener 'uvx --from coulomb==0.9 coulomb-app'
+                                    # (only if the new version can't read the old accounts)
+coulomb-serve export-archives archives/ --dev DIR   # (one NAME.account file per account)
 ```
+
 Replies, likes and follows that point at people who haven't moved yet are linked once
 they do. Encryption changes that can run side by side don't need this: each conversation
 keeps its suite, and old suites keep opening.

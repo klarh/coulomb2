@@ -25,16 +25,19 @@ and the content (ids are the old version's text forms, c1i… / c1o…):
      "circles": [{"id", "name", "kind", "members": [identity], "admins": [identity]}],
      "messages": [history item: {"id", "conv", "from", "at", "inner", ...}]}
 
-An archive can also be made without opening anything (`keyless`: a
-server's operator, for every account at once): it holds the account's
-folder as it is, sealed things sealed, under "account": {"kind":
-ACCOUNT, "data_format", "name", "files": {path: bytes}} and nothing else,
-in a file not sealed again ("plain" instead of "kdf"/"sealed": what it
-holds is as sealed as on the server). Importing it waits for the old
-account's password: then the folder is opened (`open_account`, by this
-version if it reads that data format, else by `opener`, a command of a
-version that does: `coulomb-app open-account DIR`, key on stdin, content
-out) into the content above, and imported as usual.
+An archive can also be made without opening anything (`keyless`: an
+account moving to another server, or a server's operator, for every
+account at once): it holds the account's folder as it is, sealed things
+sealed, under "account": {"kind": ACCOUNT, "data_format", "name",
+"files": {path: bytes}} and nothing else, in a file not sealed again
+("plain" instead of "kdf"/"sealed": what it holds is as sealed as on the
+server). A server whose version keeps folders the same way
+(ACCOUNT_FORMAT) adopts the folder: the same identity, signing in with
+the same password. Otherwise the folder is opened with the old password
+(`open_dir`: by this version, or by `opener`, a command of a version that
+can: `coulomb-app open-account DIR`, key on stdin, content out) into the
+content above, and imported as usual. So is a folder on the server
+itself that an older version left (at sign-in: coulomb_app.web_move).
 
 Importing makes everything again as the new account, at the times it was
 first made, and maps old ids to new: the account's own (`moved`, kept in
@@ -69,6 +72,9 @@ FORMAT = "coulomb-archive@1"
 KDF_ITERATIONS = 600_000
 AAD = b"coulomb-archive@1"
 ACCOUNT = "coulomb-web-account@1"  # a keyless archive's folder
+ACCOUNT_FORMAT = "coulomb-account@1"  # how this version keeps a web account's folder (FORMAT_FILE in it)
+FORMAT_FILE = "data_format"
+MOVED_AWAY = "moved_away"  # (in a folder whose account moved to another server)
 MOVED = "coulomb.moved@1"  # in the box: {"from": old identity, "made", "ids": [[old, new]], "pending": [...]}
 ARCHIVE_MAX = 1 << 30
 
@@ -260,17 +266,22 @@ def _folder_files(folder: Path) -> dict[str, bytes]:
 
 def keyless(folder, name: str) -> bytes:
     """An archive of the web account in `folder` (a server's), made without
-    opening anything: for the version that imports it to open with the old
-    password."""
-    from coulomb.backup import DATA_FORMAT
-
+    opening anything: for the server it moves to, to adopt as it is (the
+    same account format) or open with the old password."""
     folder = Path(folder)
     if not (folder / "master.web").exists():
         raise ArchiveError(f"{folder} isn't a web account (no master.web)")
     content = {"format": FORMAT, "made": int(time.time() * 1000), "by": f"coulomb {__version__}",
-               "account": {"kind": ACCOUNT, "data_format": DATA_FORMAT, "name": name,
-                           "files": _folder_files(folder)}}
+               "account": {"kind": ACCOUNT, "data_format": account_format(folder), "name": name,
+                           "files": {k: v for k, v in _folder_files(folder).items()
+                                     if k not in (FORMAT_FILE, MOVED_AWAY)}}}
     return encode({"format": FORMAT, "plain": encode(content)})
+
+
+def account_format(folder: Path) -> str:
+    """A web account folder's format (one from before it was written down: the first)."""
+    f = Path(folder) / FORMAT_FILE
+    return f.read_text().strip() if f.exists() else ACCOUNT_FORMAT
 
 
 def account_kdf(content: dict) -> dict:
@@ -283,37 +294,49 @@ def account_kdf(content: dict) -> dict:
         raise ArchiveError("a damaged archive (no key wrapping)") from None
 
 
-def open_account(content: dict, server_key: bytes, opener: list[str] | None = None) -> dict:
-    """The full archive content of a keyless archive's account, opened with
-    its server key (from the old password): here, if this version reads its
-    data format, else by `opener` (a command of a version that does)."""
-    from coulomb.backup import DATA_FORMAT
-
+def unpack(content: dict, base: Path) -> str:
+    """A keyless archive's account folder, written to `base` (new). Returns its format."""
     acct = content.get("account") or {}
     if acct.get("kind") != ACCOUNT or not isinstance(acct.get("files"), dict):
         raise ArchiveError("not an account archive")
+    base.mkdir(parents=True, mode=0o700)
+    root = base.resolve()
+    for rel, data in acct["files"].items():
+        p = (base / rel).resolve()
+        if not isinstance(rel, str) or not isinstance(data, bytes) or root not in p.parents:
+            raise ArchiveError("a damaged archive (a file outside the account)")
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(data)
+    return str(acct.get("data_format"))
+
+
+def open_account(content: dict, server_key: bytes, opener: list[str] | None = None) -> dict:
+    """The full archive content of a keyless archive's account, opened with
+    its server key (from the old password)."""
     import tempfile
 
     with tempfile.TemporaryDirectory() as tmp:
         base = Path(tmp) / "account"
-        for rel, data in acct["files"].items():
-            p = (base / rel).resolve()
-            if not isinstance(data, bytes) or base.resolve() not in p.parents:
-                raise ArchiveError("a damaged archive (a file outside the account)")
-            p.parent.mkdir(parents=True, exist_ok=True)
-            p.write_bytes(data)
-        if acct.get("data_format") == DATA_FORMAT:
-            return open_folder(base, server_key)
-        if not opener:
-            raise ArchiveError(f"this account's data is {acct.get('data_format')}: it needs the version of "
-                               f"coulomb that made it ({content.get('by')}) to open (the server's archive opener)")
-        import subprocess
+        return open_dir(base, unpack(content, base), server_key, opener, content.get("by"))
 
-        got = subprocess.run([*opener, "open-account", str(base)], input=server_key.hex().encode(),
-                             capture_output=True, timeout=3600, check=False)
-        if got.returncode != 0:
-            raise ArchiveError(f"the archive opener failed: {got.stderr.decode(errors='replace').strip()[-500:]}")
-        return decode(got.stdout, ARCHIVE_MAX)
+
+def open_dir(base: Path, data_format: str, server_key: bytes, opener: list[str] | None = None,
+             by: str | None = None) -> dict:
+    """An account folder (a copy: opening writes to it) as archive content:
+    here, if this version reads its format, else by `opener` (a command of
+    a version that does)."""
+    if data_format == ACCOUNT_FORMAT:
+        return open_folder(base, server_key)
+    if not opener:
+        raise ArchiveError(f"this account is {data_format}: it needs the version of coulomb that made it"
+                           + (f" ({by})" if by else "") + " to open (the server's archive opener)")
+    import subprocess
+
+    got = subprocess.run([*opener, "open-account", str(base)], input=server_key.hex().encode(),
+                         capture_output=True, timeout=3600, check=False)
+    if got.returncode != 0:
+        raise ArchiveError(f"the archive opener failed: {got.stderr.decode(errors='replace').strip()[-500:]}")
+    return decode(got.stdout, ARCHIVE_MAX)
 
 
 def open_folder(base: Path, server_key: bytes) -> dict:

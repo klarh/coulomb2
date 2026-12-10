@@ -967,7 +967,7 @@ def data(argv) -> int:
     p.add_argument("file" if argv[0] != "export-archives" else "dir",
                    help={"backup": "the backup to write (a .tar.gz, never over a file)",
                          "restore": "the backup to restore (into a new place)",
-                         "export-archives": "a folder for one archive per account (NAME.archive)"}[argv[0]])
+                         "export-archives": "a folder for one file per account (NAME.account)"}[argv[0]])
     p.add_argument("--dev", metavar="DIR")
     p.add_argument("--key")
     p.add_argument("--store", default="memory:")
@@ -999,7 +999,7 @@ def data(argv) -> int:
             out.mkdir(parents=True, exist_ok=True, mode=0o700)
             names = a.name or sorted(x.name for x in web.iterdir() if x.is_dir() and not x.name.startswith("_"))
             for name in names:
-                dest = out / f"{name}.archive"
+                dest = out / f"{name}.account"
                 fd = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
                 with os.fdopen(fd, "wb") as f:
                     f.write(keyless(web / name, name))

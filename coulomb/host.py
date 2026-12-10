@@ -27,6 +27,7 @@ from __future__ import annotations
 import hashlib
 import os
 import re
+import threading
 import urllib.parse
 from collections.abc import Callable
 from typing import ClassVar
@@ -139,7 +140,9 @@ class Host(Service):
     """Keys in the "host" namespace: "inv/<hash>" an unused invite,
     "site/<name>" {"iid", "claim": {"wid", "key"}, "seen": [gen, rev],
     "bytes"}, "iid/<hex>" the identity's site name. A site's files are in
-    the namespace "site/<name>", by path."""
+    the namespace "site/<name>", by path. A renamed site keeps its files
+    under the name it was made with: "alias/<new>" names it, "name/<made
+    with>" is what it's called now, and every name it had still serves it."""
 
     kind = "host"
     max_request = REQUEST_MAX
@@ -165,7 +168,9 @@ class Host(Service):
         self.sites_url = (sites_url.rstrip("/") + "/") if sites_url else self.base_url + "s/"
         self.quota, self.open_signup = quota, open_signup
         self.fetcher = fetcher  # (for other locations of an identity's recovery events)
-        self._auth: dict[str, tuple] = {}  # name -> (identity.cbor bytes, store, VerifiedAuthority)
+        # (name, iid) -> (identity.cbor bytes, store, VerifiedAuthority), per thread: each store is a SQLite
+        # connection, which belongs to the thread that opened it (a server answers on many)
+        self._tls = threading.local()
         self.mod = None  # this server's moderation (coulomb.moderation): what isn't served; see `moderate`
         # (in the same process: told the name of a site whose heads changed, as readers see it)
         self.on_change: list[Callable[[str], None]] = []
@@ -176,6 +181,13 @@ class Host(Service):
                 f(name)
             except Exception:  # noqa: BLE001,S110 -- a listener's trouble isn't the writer's
                 pass
+
+    @property
+    def _auth(self) -> dict[tuple, tuple]:
+        got = getattr(self._tls, "auth", None)
+        if got is None:
+            got = self._tls.auth = {}
+        return got
 
     def site_url(self, name: str) -> str:
         return f"{self.sites_url}{name}/"
@@ -210,7 +222,7 @@ class Host(Service):
         """A one-time invite code (for `name`, or any free name)."""
         if name is not None and not NAME.match(name):
             raise ValueError("a site name is 1-32 of a-z, 0-9 and -")
-        if name is not None and self.kv.get(self.NS, "site/" + name) is not None:
+        if name is not None and self.taken(name):
             raise ValueError(f"{name} is taken")
         code = os.urandom(16)
         self.kv.putc(self.NS, "inv/" + _h(code), {"name": name}, ttl_ms)
@@ -222,17 +234,54 @@ class Host(Service):
         return self.kv.getc(self.NS, "inv/" + _h(code)) if isinstance(code, bytes) else None
 
     def sites(self) -> list[dict]:
+        """[{"name": what it's called now, "store": the name it was made with, "iid", "bytes", "published"}]"""
         out = []
         for k, s in self.kv.scanc(self.NS, "site/"):
-            out.append({"name": k[5:], "iid": s["iid"], "bytes": s.get("bytes", 0),
-                        "published": self.kv.get("site/" + k[5:], layout.IDENTITY) is not None})
+            store = k[5:]
+            out.append({"name": self.public_name(store), "store": store, "iid": s["iid"], "bytes": s.get("bytes", 0),
+                        "published": self.kv.get("site/" + store, layout.IDENTITY) is not None})
         return out
 
+    def resolve(self, name: str) -> str:
+        """The name a site was made with (its files' namespace), from any name it has had."""
+        got = self.kv.get(self.NS, "alias/" + name)
+        return got.decode() if got is not None else name
+
+    def public_name(self, store: str) -> str:
+        got = self.kv.get(self.NS, "name/" + store)
+        return got.decode() if got is not None else store
+
+    def taken(self, name: str) -> bool:
+        return self.kv.get(self.NS, "site/" + name) is not None or self.kv.get(self.NS, "alias/" + name) is not None
+
+    def rename(self, name: str, new: str) -> str:
+        """Call a site `new` from now on (its old names still serve it). Returns its new address."""
+        if not NAME.match(new):
+            raise ValueError("a site name is 1-32 of a-z, 0-9 and -")
+        if self.separate:
+            raise ValueError("sites served from their own address can't be renamed here")
+        store = self.resolve(name)
+        if self.kv.getc(self.NS, "site/" + store) is None:
+            raise ValueError(f"no site {name}")
+        if self.resolve(new) != store and self.taken(new):
+            raise ValueError(f"{new} is taken")
+        if new != store:
+            self.kv.put(self.NS, "alias/" + new, store.encode())
+            self.kv.put(self.NS, "name/" + store, new.encode())
+        else:
+            self.kv.delete(self.NS, "name/" + store)
+        return self.site_url(new)
+
     def drop(self, name: str) -> bool:
-        """Delete a site and its files (its name is free again)."""
+        """Delete a site and its files (its names are free again)."""
+        name = self.resolve(name)
         s = self.kv.getc(self.NS, "site/" + name)
         if s is None:
             return False
+        for k, v in list(self.kv.scan(self.NS, "alias/")):
+            if v.decode() == name:
+                self.kv.delete(self.NS, k)
+        self.kv.delete(self.NS, "name/" + name)
         for k, _ in self.kv.scan("site/" + name):
             self.kv.delete("site/" + name, k)
             if self.bucket is not None:
@@ -242,7 +291,7 @@ class Host(Service):
             self.bucket.under(name + "/").delete(k)
         self.kv.delete(self.NS, "iid/" + s["iid"].hex())
         self.kv.delete(self.NS, "site/" + name)
-        self._auth.pop(name, None)
+        self._auth.pop((name, s["iid"]), None)  # (this thread's; others' are keyed by the identity too)
         self._purge_site(name)
         return True
 
@@ -267,7 +316,7 @@ class Host(Service):
             s = self.kv.getc(self.NS, "site/" + name)
             if self.kv.get("site/" + name, layout.IDENTITY) is None:  # nothing published yet: this device now
                 self.kv.putc(self.NS, "site/" + name, {**s, "claim": {"wid": wid, "key": dev}})
-            return {"location": self.site_url(name), "name": name}
+            return {"location": self.site_url(self.public_name(name)), "name": self.public_name(name)}
         code = a.get("code")
         inv = self.kv.getc(self.NS, "inv/" + _h(code)) if isinstance(code, bytes) else None
         if inv is None and not self.open_signup:
@@ -278,7 +327,7 @@ class Host(Service):
         if inv is not None and not self.kv.delete(self.NS, "inv/" + _h(code)):
             raise ServiceError("this invite was just used")
         site = {"iid": iid, "claim": {"wid": wid, "key": dev}, "seen": None, "bytes": 0}
-        if not self.kv.addc(self.NS, "site/" + name, site):
+        if self.kv.get(self.NS, "alias/" + name) is not None or not self.kv.addc(self.NS, "site/" + name, site):
             if inv is not None:
                 self.kv.putc(self.NS, "inv/" + _h(code), inv, INVITE_TTL_MS)  # (not spent)
             raise ServiceError(f"the name {name} is taken")
@@ -294,7 +343,7 @@ class Host(Service):
         data = self.kv.get("site/" + name, layout.IDENTITY)
         if data is None:
             return None
-        cached = self._auth.get(name)
+        cached = self._auth.get((name, site["iid"]))
         if cached and cached[0] == data:
             return cached[2]
         store = cached[1] if cached else Store(":memory:", owner=site["iid"])
@@ -303,7 +352,7 @@ class Host(Service):
                                      keep_file=False)
         except SyncError as e:
             raise ServiceError(f"the site's identity doesn't verify: {e}") from None
-        self._auth[name] = (data, store, auth)
+        self._auth[(name, site["iid"])] = (data, store, auth)
         return auth
 
     def _fetcher(self, name: str, own: bytes):
@@ -350,7 +399,7 @@ class Host(Service):
         from .sync import served_by
 
         self._authority(name, site)
-        cached = self._auth.get(name)
+        cached = self._auth.get((name, site["iid"]))
         store = cached[1] if cached else Store(":memory:", owner=site["iid"])
         seen = store.last_seen(site["iid"])
         try:
@@ -634,11 +683,11 @@ class Host(Service):
         """Index every file by hash (for sites written before moderation was on)."""
         n = 0
         for s in self.sites():
-            site = self.kv.getc(self.NS, "site/" + s["name"])
-            for path in self._paths(s["name"]):
-                data = self._file(s["name"], path)
+            site = self.kv.getc(self.NS, "site/" + s["store"])
+            for path in self._paths(s["store"]):
+                data = self._file(s["store"], path)
                 if data is not None:
-                    self._screen(s["name"], site, path, data)
+                    self._screen(s["store"], site, path, data)
                     n += 1
         return n
 
@@ -648,6 +697,7 @@ class Host(Service):
         name, _, path = rest.partition("/")
         if not NAME.match(name):
             return 404, dict(SITE_HEADERS), b""
+        name = self.resolve(name)
         if path == "" or path.endswith("/"):
             path += "index.html"
         if valid_path(path) and self.withheld(name, path):

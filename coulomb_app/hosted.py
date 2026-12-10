@@ -263,6 +263,9 @@ class Web:
         from .web_admin import Admin
 
         self.admin = Admin(self)  # (this server's moderation: coulomb.moderation)
+        from .web_move import Moves
+
+        self.moves = Moves(self)  # (renaming, moving to and from other servers and versions)
         from .archive import Movers
 
         self.movers = Movers(self.base / "_moved.cbor",  # (who moved here from an older version: archive)
@@ -308,7 +311,8 @@ class Web:
 
         social = next((p for p in self.parts if p.name == "social"), None)
         name, _, rest = path.partition("/")
-        site = next((s for s in self.host.sites() if s["name"] == name), None)
+        store = self.host.resolve(name)
+        site = next((s for s in self.host.sites() if s["store"] == store), None)
         if social is None or site is None or not (rest == "" or rest.endswith(".html")):
             return None
         base = "/app/people/" + urllib.parse.quote(identity_text(site["iid"]))
@@ -383,7 +387,7 @@ class Web:
         with self._index:
             accts = list(self._by_site.get(name, ()))
         for acct in accts:
-            if acct.name == name and acct.syncing:
+            if self.host.resolve(acct.name) == name and acct.syncing:
                 continue  # (its own publish, from this very sync)
             self._wake(acct)
 
@@ -396,9 +400,10 @@ class Web:
         if mailbox is None and acct.name in self.devices:  # (switched over: the browser device's)
             mailbox = self.devices[acct.name].mailbox
         prefix = self.host.sites_url if self.host is not None else None
-        local = {acct.name} | {loc[len(prefix):].split("/")[0]
-                               for sub in subscriptions(acct.p.repo.store).values() for loc in sub["locations"]
-                               if prefix and loc.startswith(prefix)}
+        local = {self.host.resolve(n) for n in
+                 {acct.name} | {loc[len(prefix):].split("/")[0]
+                                for sub in subscriptions(acct.p.repo.store).values() for loc in sub["locations"]
+                                if prefix and loc.startswith(prefix)}}
         with self._index:
             if acct.mailbox != mailbox:
                 self._by_mailbox.pop(acct.mailbox, None)
@@ -484,7 +489,7 @@ class Web:
         if method == "POST":
             ctype = headers.get("content-type", "")
             if ctype.startswith("multipart/form-data"):
-                if sess is None:
+                if sess is None and path != "/app/move-in":
                     return 303, {"Location": "/app/"}, b""
                 form, files = _multipart(ctype, body)
             elif len(body) > MAX_FORM:
@@ -492,7 +497,8 @@ class Web:
             else:
                 form = {k: v[0] for k, v in urllib.parse.parse_qs(body.decode("utf-8", "replace"),
                                                                    keep_blank_values=True).items()}
-            if path not in ("/app/login", "/app/signup", "/app/kdf", "/app/reports/new"):
+            if path not in ("/app/login", "/app/signup", "/app/kdf", "/app/reports/new", "/app/move-in",
+                            "/app/move-in/open"):
                 if sess is None:
                     return 303, {"Location": "/app/"}, b""
                 if not secrets.compare_digest(form.get("csrf", ""), sess.csrf):
@@ -588,6 +594,10 @@ class Web:
             return self._login(form)
         if route == "signup":
             return self._signup(form)
+        if route == "move-in":
+            return self.moves.move_in(form, files)
+        if route == "move-in/open":
+            return self.moves.move_in_open(form)
         if route == "kdf":
             return 200, {"Content-Type": "application/json", "Cache-Control": "no-store"}, \
                 json.dumps(self._kdf_for(form.get("name", "").strip().lower())).encode()
@@ -599,6 +609,10 @@ class Web:
             return self._logout(sess, acct)
         if route == "archive/export":
             return self._export_archive(acct, sess, form)
+        if route == "move/rename":
+            return self.moves.rename(acct, sess, form)
+        if route == "move/away":
+            return self.moves.move_away(acct, sess, form)
         staff = self.admin.actions(acct, form)
         if route in staff:  # (moderation: the server's own records, not the account's)
             do, msg = staff[route]
@@ -620,9 +634,7 @@ class Web:
             "devices/restore": (lambda: self._restore_box(acct, form), None),
             "devices/controller": (lambda: self._take_over(acct, sess, form), None),
             "password": (lambda: self._change_password(acct, sess, form), None),
-            "archive/import": (lambda: self._import_archive(acct, sess, form, files), None),
-            "archive/open": (lambda: self._open_archive(acct, sess, form), None),
-            "archive/discard": (lambda: self._moving(sess.name).unlink(missing_ok=True), "Discarded."),
+            "archive/import": (lambda: self._import_archive(acct, form, files), None),
             "profile": (lambda: self._set_profile(acct, form, files), "Saved."),
             "aggregate": (lambda: p().set_aggregate(form.get("level") or None), "Saved."),
             "labeler": (lambda: p().set_labeler(form["identity"], self._followable(form["location"])), "Added."),
@@ -729,10 +741,11 @@ class Web:
     def _token_vault(token: str) -> Vault:
         return Vault(hashlib.sha256(b"coulomb-web-session/v1\0" + token.encode()).digest())
 
-    def _start(self, name: str, key: bytes, recovery: list[str] | None = None) -> tuple[int, dict, bytes]:
+    def _start(self, name: str, key: bytes, recovery: list[str] | None = None,
+               flash: tuple[str, str] | None = None) -> tuple[int, dict, bytes]:
         token = secrets.token_urlsafe(32)
         sess = self.sessions[token] = Session(name, token)
-        sess.recovery = recovery
+        sess.recovery, sess.flash = recovery, flash
         if self.remember_s:
             f = self._session_file(token)
             f.parent.mkdir(parents=True, exist_ok=True)
@@ -815,7 +828,7 @@ class Web:
         name, _, p = rest.partition("/")
         if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,62}", name) or not p:
             return 404, {"Content-Type": "text/plain"}, b"not found"
-        data = BrowserDevice.read_file(self.base / name / "browser", p)
+        data = BrowserDevice.read_file(self.base / self.moves.now_called(name) / "browser", p)
         if data is None:
             return 404, {"Content-Type": "text/plain"}, b"not found"
         return 200, {"Content-Type": "application/octet-stream", "Cache-Control": "no-cache"}, data
@@ -1087,7 +1100,7 @@ class Web:
             return self.accounts.setdefault(name, acct)
 
     def _login(self, form: dict):
-        name = form.get("name", "").strip().lower()
+        name = self.moves.now_called(form.get("name", "").strip().lower())
         wrong = "No such account, or a wrong password."
         if not NAME.match(name) or not (self.base / name).is_dir():
             return self._page(None, "Coulomb", self._welcome(error=wrong))
@@ -1105,6 +1118,11 @@ class Web:
             gone = self.admin.suspension(name)
             if gone is not None:  # (the passphrase was right: they're told why, and nothing is loaded)
                 return self._page(None, "Coulomb", self._suspension_note(gone))
+            if self.moves.away(name):
+                return self.moves.moved_page(name, form)
+            if not self.moves.current(name):  # (a folder an older version left: web_move)
+                self.failures.pop(name, None)
+                return self.moves.upgrade(name, form)
             self._load(name, lambda c: c.unlock_key(key))
         except (ValueError, SecretsError):
             self.failures[name] = [*recent, now]
@@ -1118,6 +1136,7 @@ class Web:
         """How a browser derives a name's server key (kdf.js): its params; for
         an account from before, {"kdf": "password"} (send it, once: it's
         converted); for no such account, params as if there were one."""
+        name = self.moves.now_called(name)
         if NAME.match(name) and (self.base / name).is_dir():
             kdf = WebMaster.kdf(self.base / name)
             return kdf if kdf is not None else {"kdf": "password"}
@@ -1193,34 +1212,49 @@ class Web:
                 raw = self.host.invite(name)
             except ValueError as e:
                 return again(str(e))
+        try:
+            key, recovery = self._create_account(name, display or name, kdf, server, raw,
+                                                 "posts" if self.browser_device and form.get("level") == "posts"
+                                                 else "full")
+        except ValueError as e:
+            return again(str(e))
+        return self._start(name, key, recovery)
+
+    def _create_account(self, name: str, display: str, kdf: dict, server: bytes, raw: bytes, level: str = "full",
+                        then=None) -> tuple[bytes, list[str]]:
+        """A new account (its folder, identity and site, with invite `raw`;
+        then `then(acct)` on its thread): (its key, its recovery words).
+        Anything going wrong undoes it (ValueError)."""
         invite = hosted_invite(self.roles, self.public, raw, name)
         with self.lock:
             if (self.base / name).exists() or name in self.accounts:
-                return again(f"{name} is taken.")
+                raise ValueError(f"{name} is taken.")
             acct = self.accounts[name] = Account(name)
 
         def create():
             acct.client = self._client(name)
             acct.client.master = KeyMaster(os.urandom(32))
-            made = acct.client.create_hosted(display or name, invite, name)
+            made = acct.client.create_hosted(display, invite, name)
             WebMaster.write(self.base / name, acct.client.master_key(), kdf, server)
+            self.moves.stamp(name)
             acct.pid = made["id"]
-            acct.p._save(server_trust="posts" if self.browser_device and form.get("level") == "posts" else "full")
+            acct.p._save(server_trust=level)
             self._moderated(acct)
             self._about(acct)
             acct.p.movers = self.movers
+            if then is not None:
+                then(acct)
             acct.p.flush()
             return acct.client.master_key(), made["recovery"]
 
         try:
-            key, recovery = acct.run(create)
-        except Exception as e:  # noqa: BLE001 -- e.g. the name is taken on the host
+            return acct.run(create)
+        except Exception as e:  # (e.g. the name is taken on the host)
             with self.lock:
                 self.accounts.pop(name, None)
             acct.pool.shutdown(wait=False)
             shutil.rmtree(self.base / name, ignore_errors=True)
-            return again(f"Couldn't sign up: {e}")
-        return self._start(name, key, recovery)
+            raise ValueError(f"Couldn't sign up: {e}") from e
 
     # --- actions (on the account's thread) ----------------------------------------------------
 
@@ -1484,26 +1518,24 @@ class Web:
                            remove_avatar=form.get("remove") == "1" and pic is None)
         self._about(acct)  # (the header's name and picture)
 
-    def _moving(self, name: str) -> Path:
-        """An account archive waiting for its old password (archive.keyless)."""
-        return self.base / "_moving" / f"{name}.archive"
-
     def _archive_tab(self, acct: Account, sess: Session) -> str:
-        """Moving this account to another version or server (coulomb_app.archive)."""
+        """Moving: a new name, another server, an archive (coulomb_app.web_move, archive)."""
         from . import archive
 
-        pending = self._moving(sess.name)
-        if pending.exists():
-            kdf = archive.account_kdf(archive.unseal(pending.read_bytes(), ""))
-            return ("<h2>Open the old account</h2>"
-                    f"<form method=post action=/app/archive/open data-kdf=open "
-                    f"data-kdf-current='{_e(json.dumps(kdf))}'>{csrf(sess)}"
-                    "<input type=hidden name=back value=/app/settings/archive>"
-                    "<label>Its password <input name=old type=password autocomplete=off required></label>"
-                    "<button>Open and import</button></form>"
-                    + button(sess, "archive/discard", "Discard", "/app/settings/archive"))
         waiting = sum(len(r.get("pending") or []) for _, r in acct.p.repo.box.items(archive.MOVED))
-        return ("<h2>Export</h2>"
+        rename = ("<h2>Name</h2>"
+                  f"<form method=post action=/app/move/rename>{csrf(sess)}"
+                  "<input type=hidden name=back value=/app/settings/archive>"
+                  f"<label>New name <input name=name value='{_e(sess.name)}' pattern='[a-z0-9\\-]{{1,32}}' "
+                  "autocapitalize=none required></label><button>Rename</button></form>") \
+            if not self.host.separate else ""
+        away = ("<h2>Another server</h2>"
+                f"<form method=post action=/app/move/away>{csrf(sess)}"
+                "<input type=hidden name=back value=/app/settings/archive>"
+                "<label><input type=checkbox required> Stop using it here</label>"
+                "<button>Download and move</button></form>") if acct.trust == "full" and not acct.page_device else ""
+        return (rename + away
+                + "<h2>Export</h2>"
                 f"<form method=post action=/app/archive/export>{csrf(sess)}"
                 "<input type=hidden name=back value=/app/settings/archive>"
                 "<label>Passphrase for the file <input name=passphrase type=password minlength=8 "
@@ -1512,7 +1544,7 @@ class Web:
                 f"<form method=post action=/app/archive/import enctype=multipart/form-data>{csrf(sess)}"
                 "<input type=hidden name=back value=/app/settings/archive>"
                 "<input type=file name=archive required>"
-                "<label>Its passphrase <input name=passphrase type=password autocomplete=off></label>"
+                "<label>Its passphrase <input name=passphrase type=password autocomplete=off required></label>"
                 "<button>Import</button></form>"
                 + (f"<p class=muted>Waiting for people to move here: {waiting}</p>" if waiting else ""))
 
@@ -1523,38 +1555,25 @@ class Web:
                      "Cache-Control": "no-store",
                      "Content-Disposition": f"attachment; filename=coulomb-{sess.name}-{day}.archive"}, data
 
-    def _import_archive(self, acct: Account, sess: Session, form: dict, files: list):
+    def _import_archive(self, acct: Account, form: dict, files: list):
         from . import archive
 
         data = next((d for name, _f, d in files if name == "archive"), None)
         if not data:
             raise ValueError("Choose an archive file.")
         content = archive.unseal(data, form.get("passphrase", ""))
-        if "account" in content:  # (made without opening it: its old password opens it)
-            archive.account_kdf(content)
-            p = self._moving(sess.name)
-            p.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-            write_atomic(p, data)
-            return "Now open it with the password the old account had."
+        if "account" in content:
+            raise ValueError("That file is a whole account: bring it with Moving here, when signing up.")
         return self._imported(acct, acct.p.import_content(content))
-
-    def _open_archive(self, acct: Account, sess: Session, form: dict):
-        from . import archive
-
-        pending = self._moving(sess.name)
-        if not pending.exists():
-            raise ValueError("No archive is waiting.")
-        content = archive.unseal(pending.read_bytes(), "")
-        key = bytes.fromhex(form["old_key"]) if form.get("old_key") else \
-            web_keys(form.get("old", ""), archive.account_kdf(content))[0]
-        got = acct.p.import_content(archive.open_account(content, key, self.archive_opener))
-        pending.unlink(missing_ok=True)
-        return self._imported(acct, got)
 
     def _imported(self, acct: Account, got: dict) -> str:
         for other in list(self.accounts.values()):  # (those here who were waiting for this one)
             if other is not acct and other.client is not None:
                 other.pool.submit(lambda o=other: o.p.relink_archive())
+        return self._imported_note(got)
+
+    @staticmethod
+    def _imported_note(got: dict) -> str:
         made = ", ".join(f"{got[k]} {k}" for k in ("posts", "follows", "circles", "messages") if got.get(k))
         left = len(got.get("skipped") or []) + len(got.get("missing") or [])
         return "Imported" + (f": {made}." if made else ".") + (f" {left} couldn't be." if left else "")
@@ -1627,6 +1646,9 @@ class Web:
                f"{self._trust_choice('posts' if f.get('level') == 'posts' else 'full')}</fieldset>"
                if self.browser_device else "")
             + "<button>Sign up</button></form>"
+            "<form method=post action=/app/move-in enctype=multipart/form-data><h2>Moving here?</h2>"
+            + (f"<input type=hidden name=code value='{_e(code)}'>" if code else "") + name_in
+            + "<label>Its file <input type=file name=account required></label><button>Continue</button></form>"
         ) if signup_form else ""
         return ((f"<p class=err>{_e(error)}</p>" if error else "")
                 + "<p>A Coulomb server for trying things out: your own site, posts and messages, from the "
