@@ -1,4 +1,4 @@
-"""Private by default (design C.B.6): follows, mutes and bookmarks live in the
+"""Private by default (design C.B.6): follows and mutes live in the
 personal box. Another device of the same identity knows them; nothing
 published reveals them; "Publish who I follow" turns follows public."""
 
@@ -46,7 +46,7 @@ def test_private_follow_reaches_my_devices_not_the_world(world):
     assert alice.following() == {}
 
 
-def test_mutes_and_bookmarks_are_private(world):
+def test_mutes_are_private(world):
     alice = App(world.identity("alice"), world.fetcher)
     alice.set_profile("Alice")
     bob = App(world.identity("bob"), world.fetcher)
@@ -63,14 +63,6 @@ def test_mutes_and_bookmarks_are_private(world):
     alice.mute(bob.me, False)
     assert len(alice.timeline()) == 2
 
-    alice.bookmark(bp)
-    assert alice.bookmarks() == [bp]
-    v = alice.view(["bookmarks"])
-    assert [c["text"] for c in v["cards"]] == ["noisy"] and v["cards"][0]["bookmarked"]
-    world.build_publish(alice.repo, "alice")
-    assert bp not in published(world, "alice") and b"noisy" not in published(world, "alice")
-    alice.bookmark(bp, False)
-    assert alice.bookmarks() == []
 
 
 def test_drafts_live_in_the_box(world):

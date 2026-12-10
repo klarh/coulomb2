@@ -13,7 +13,7 @@ Following records a `coulomb.follow@1` in the own box (design C.B.6, C.L.7:
 sealed, so who you follow stays private, yet every device of yours knows) or,
 with `set_public_follows(True)`, as a public record (others see it; it's
 what makes "X followed you" possible), and subscribes to that account.
-Mutes and bookmarks live in the own box too. The
+Mutes live in the own box too. The
 subscription is either the account's whole current state (`ALL`, transferred in
 a few packs) or, with `recent_days`, a sliding time window of their posts plus
 everything of theirs that targets you (replies, mentions, likes, ...).
@@ -49,10 +49,10 @@ from . import schema, syndication
 from .schema import LIKE, POST, PROFILE, REACT, REPOST, first_oid, link_targets
 
 PAGE_CONFIG = {"microblog.webmention", "microblog.bridgy"}  # (in every page: a change re-renders all, as a profile change does)
-SETTINGS, MUTE, BOOKMARK = "microblog.settings@1", "microblog.mute@1", "microblog.bookmark@1"
+SETTINGS, MUTE = "microblog.settings@1", "microblog.mute@1"
 DRAFT = "microblog.draft@1"  # {"text", "reply_to"?, "quote"?} in the box
 LABELER = "microblog.labeler@1"  # {"who", "locations", "actions": {value: action}} in the box (C.A.5)
-OWN_TYPES = (SETTINGS, MUTE, BOOKMARK, DRAFT, LABELER)  # (in the own box: `_mine`)
+OWN_TYPES = (SETTINGS, MUTE, DRAFT, LABELER)  # (in the own box: `_mine`)
 from .render import HEART, TREE_DEPTH
 from .views import ATOM_ENTRIES, make_engine, post_path
 
@@ -239,10 +239,10 @@ class Microblog:
 
     # --- following ------------------------------------------------------------------------
 
-    # --- the personal box: settings, follows, mutes, bookmarks -------------------------
+    # --- the personal box: settings, follows, mutes ------------------------------------
 
     def _private(self):
-        """Where settings, follows, mutes, bookmarks, labelers and drafts are
+        """Where settings, follows, mutes, labelers and drafts are
         kept (`Repo.mine_box`: the own box, which a hosted server's device
         reads, and not the box)."""
         return self.repo.mine_box(OWN_TYPES)
@@ -477,14 +477,6 @@ class Microblog:
     def muted(self) -> set[bytes]:
         return {r["who"] for _, r in self._box(MUTE) if isinstance(r.get("who"), bytes)}
 
-    def bookmark(self, eid: bytes, on: bool = True):
-        cur = [b for b, r in self._box(BOOKMARK) if r.get("entity") == eid]
-        if on and not cur:
-            self._private().put({"type": BOOKMARK, "entity": eid})
-        elif not on:
-            for b in cur:
-                self._private().delete(b)
-
     def save_draft(self, text: str, reply_to: bytes | None = None, quote: bytes | None = None,
                    draft: bytes | None = None) -> bytes:
         """Save (or update `draft`) an unpublished post in the box: every
@@ -506,10 +498,6 @@ class Microblog:
     def delete_draft(self, draft: bytes):
         if any(d == draft for d, _ in self._box(DRAFT)):
             self._private().delete(draft)
-
-    def bookmarks(self) -> list[bytes]:
-        """Bookmarked entities, newest bookmark first."""
-        return [r["entity"] for _, r in reversed(self._box(BOOKMARK)) if isinstance(r.get("entity"), bytes)]
 
     def selections(self, iid: bytes) -> list[Selection]:
         days = self.store.state("microblog.window:" + iid.hex())
@@ -727,8 +715,7 @@ class Microblog:
                 "my_reactions": sorted({(e.record or {}).get("key") for e in
                                         self._mine("links", links_prefix("react", eid), REACT)} - {None}
                                        | ({HEART} if liked else set())),
-                "reposted": bool(self._mine("links", links_prefix("repost", eid), REPOST)),
-                "bookmarked": eid in self.bookmarks(), "stranger": True}
+                "reposted": bool(self._mine("links", links_prefix("repost", eid), REPOST)), "stranger": True}
         self._moderate(card, eid)
         return card
 
@@ -876,8 +863,6 @@ class Microblog:
                 out["older"] = ["notifications", f"{last.created or 0}-{last.id.hex()}"]
             if before is None:
                 self.mark_seen()
-        elif kind == "bookmarks":
-            out.update(title="Bookmarks", heading="Bookmarks", cards=[self.card(e) for e in self.bookmarks()[:n]])
         elif kind in ("feed", "tag"):
             spec = ["feed"] if kind == "feed" else ["tag", str(route[1])]
             at = 1 if kind == "feed" else 2
@@ -1004,7 +989,6 @@ class Microblog:
                                           self._mine("links", links_prefix("react", eid), REACT, me)} - {None}
                                          | ({HEART} if out["liked"] else set()))
             out["reposted"] = bool(self._mine("links", links_prefix("repost", eid), REPOST, me))
-            out["bookmarked"] = viewer is None and eid in self.bookmarks()
         return out
 
     def _moderate(self, out: dict, eid: bytes):

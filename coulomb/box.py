@@ -315,7 +315,7 @@ class Box:
 # --- the own box (design C.L.7) -----------------------------------------------------------
 #
 # What only the identity's own devices read, a server's device included (private
-# follows, mutes, bookmarks, settings), apart from the box, whose key others use to
+# follows, mutes, settings), apart from the box, whose key others use to
 # reach the identity (circles, welcomes) and which a hosted server mustn't hold.
 # Nobody else encrypts to it, so its keys are symmetric: a keyring of
 # [key id (16 bytes), key (32 bytes), made at (ms)], delivered to each device's dbox

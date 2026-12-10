@@ -263,7 +263,7 @@ class CirclePosts:
             out["thread"] = self._size(eid, idx)
             out["my_reactions"] = sorted(k for k, v in who.items() if me in v)
             out["liked"] = HEART in out["my_reactions"]
-            out["reposted"] = out["bookmarked"] = False
+            out["reposted"] = False
         return out
 
     def _size(self, eid: bytes, idx: dict, depth: int = 0) -> int:

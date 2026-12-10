@@ -806,7 +806,7 @@ Start with the smallest verifiable `mine` checkpoint, the three core maps, one f
 | Page chunking parameter | target 20, max 3×target, min-size merging opt-in (M5 measurement) | app UX feedback |
 | Secret key storage | **decided:** sealed (`coulomb.vault`) under a keystore- or passphrase-derived master key, in the app and the CLI (II.14) | — |
 | Recovery-key rotation | not supported (new identity); recovery itself works (`take_over`, C.R) | specified: pre-rotated user-defined recovery policies and resets (C.P) |
-| Private data (follows, mutes, drafts) and direct messages | **implemented (C.B):** private follows by default, mutes, bookmarks and drafts in the personal box; messages on PQXDH and the Double Ratchet (static tier); inbox, prekey, witness and sequencer services; MLS groups; the box backup key | external review (C.B.10 step 7) before messages are offered to anyone |
+| Private data (follows, mutes, drafts) and direct messages | **implemented (C.B):** private follows by default, mutes and drafts in the personal box; messages on PQXDH and the Double Ratchet (static tier); inbox, prekey, witness and sequencer services; MLS groups; the box backup key | external review (C.B.10 step 7) before messages are offered to anyone |
 | Multiple competing publishers per view | **decided (v4, C.D):** every device publishes `mine` by pull-bump-push; siblings are tolerated; confirmation guarantees convergence. `full` stays with the publishers its scope names | — |
 | Notification/inbox for unknown repliers | messages: an identity's inbox takes message requests from strangers (C.B.9); public replies stay follow-based | query services (C.A) |
 | Push and low latency | **implemented (C.L), layers 1–3:** wake-ups, guarantees, fast transfer; layer 4 (query) designed in C.A | — |
@@ -1369,7 +1369,7 @@ information.
 **Premise.** Some data must follow an identity across its devices without being public:
 - who it follows (public following becomes optional);
 - mutes and blocks;
-- bookmarks, read markers and drafts;
+- read markers and drafts;
 - the reset decisions of C.P.5.
 
 Messages to other people need the same envelope, with stronger guarantees. Both are
@@ -1604,8 +1604,8 @@ pair(A, B, nA, nB, epoch) = HKDF-SHA256(X25519(A.tag_priv_nA, B.tag_pub_nB),
 
 **Status: implemented.**
 - **What's in it:** private follows (the default), the "Publish who I follow" setting, mutes
-  and bookmarks, all in `microblog/app.py`. The app adds a switch under People, mute and
-  unfollow buttons, a Bookmark action on each card, and a Bookmarks view.
+  all in `microblog/app.py`. The app adds a switch under People, and mute and unfollow
+  buttons. (Bookmarks were dropped: a post's own page can be bookmarked in the browser.)
 - **Private subscriptions in the core:**
   - `sync.follow(..., private=True)` marks a subscription private: its evidence
     (`coulomb/src/<iid>/`) is never published.
@@ -1629,7 +1629,7 @@ pair(A, B, nA, nB, epoch) = HKDF-SHA256(X25519(A.tag_priv_nA, B.tag_pub_nB),
 - **Optional public follows.** "Publish who I follow" is a per-identity setting. It also
   writes the public `coulomb.follow@1` records and enables "X followed you" notifications,
   which exist only for people who publish their follows.
-- **Also in the box,** one record per item: mutes, blocks, bookmarks, read markers, drafts,
+- **Also in the box,** one record per item: mutes, blocks, read markers, drafts,
   and C.P.5 re-trust decisions.
 - **Never in the box:** destination credentials stay in each device's vault, entered on each
   device.
@@ -2033,7 +2033,7 @@ each service signs its responses with its own key:
   - indexing by tag (`time` only, never `links`).
 - **Engine:** public and private rules; a device-local private index.
 - **Recovery:** the optional box backup key, set up with the C.P recovery policy.
-- **Microblog:** private follows (with "Publish who I follow"), mutes, bookmarks, drafts and
+- **Microblog:** private follows (with "Publish who I follow"), mutes, drafts and
   messages.
 
 **Order of work.** Each step lands with its tests.
@@ -2046,7 +2046,7 @@ each service signs its responses with its own key:
    - sealed records and pair tags;
    - private rules and the private index, with the "nothing published changes" property
      test.
-4. **Private follows,** then mutes, bookmarks and drafts.
+4. **Private follows,** then mutes and drafts.
 5. **Messages, static tier.**
    - `devkeys` and prekey rotation;
    - PQXDH, the Double Ratchet with header encryption, and Sesame fan-out;
@@ -2080,7 +2080,7 @@ to agree on it, it's core.
 | Recovery keys | offline (C.P) | none: never on a device |
 | Controller | one device, or a passkey later (C.L.6) | controller |
 | Writer, publisher (device key), admin cert | each device its own | everyday |
-| Own box keyring (C.L.7: follows, mutes, bookmarks, drafts, settings) | every device of the identity | everyday |
+| Own box keyring (C.L.7: follows, mutes, drafts, settings) | every device of the identity | everyday |
 | Box keyring (what others send the identity: circle keys, welcomes, history backups) | only devices trusted with the box (C.K.2) | private |
 | `dbox` (receives keyrings) | each device its own | private (its public part: everyday) |
 | Messaging state (PQXDH, ratchets, MLS, prekeys) and message history | one device, never copied | private |
@@ -2190,7 +2190,7 @@ is what an identity with only a static host (and no services listed) has:
 | Feature | Static hosting alone | What a live piece adds |
 |---|---|---|
 | Posts, replies, reactions, edits, deletes, follows, profiles, the site | everything | a content host: seconds instead of a deploy's minute |
-| Private follows, mutes, bookmarks, drafts (the box) | everything | — |
+| Private follows, mutes, drafts (the box) | everything | — |
 | One-to-one messages | everything (C.B.7), PQ forward secrecy after the first exchange | inbox: unpublished, deniable; prekeys: first-message forward secrecy |
 | Groups | static-tier groups (C.B.7): add, remove, leave, a directory of members' locations, membership notices, replies, reactions, edits | sequencer: MLS (one agreed order, so changes made at the same moment don't conflict; cheaper for larger groups) |
 | New devices, revocation, recovery | everything | witnesses: first-contact checks |
@@ -2539,7 +2539,7 @@ device on the server (`coulomb_app/hosted.py`, `Repo.new`). It holds every key t
 - in `keys.sealed`: the **controller** (authority changes: devices, locations, services, box
   rotation) and the publisher's **admin cert**; the **writer** and **publisher** (they sign
   commits and publishes); the **box keyring** (opens the personal box: private follows, mutes,
-  bookmarks, settings, room and circle joins); and **dbox** (receives the keyring when it rotates);
+  settings, room and circle joins); and **dbox** (receives the keyring when it rotates);
 - in `dm.sealed`: messaging state, meaning the PQXDH identity and prekeys, Double Ratchet
   sessions, and MLS group states and key packages for rooms and circles;
 - in `dm.sqlite`: message history, each row sealed, with lookups as keyed hashes.
@@ -2618,7 +2618,7 @@ it. A server that holds it can read circles. So:
   with it (C.K.2). It keeps what others send the identity and history backups: circle keys and
   welcomes, MLS welcomes and rejoins to our own devices, `coulomb.dm-history@1`;
 - the **own box** holds what every device reads, the server's included: private follows, mutes,
-  bookmarks, drafts, labelers, the microblog's and chat's settings. Nobody else ever encrypts to
+  drafts, labelers, the microblog's and chat's settings. Nobody else ever encrypts to
   it, so it isn't in the authority and its keys are symmetric: a keyring of
   `[key id, 32-byte key, made at]`, delivered to each device's `dbox` in a `coulomb.keyring@1`
   record with `"box": "own"` (on grant, and a new key to the remaining devices whenever a device
@@ -2780,7 +2780,7 @@ The app's pages, the browser's worker and `coulomb-app`, the command line, call 
 | needs | what it allows |
 |---|---|
 | read | public things and the device's own state |
-| read-private | messages, circles, timelines, bookmarks, drafts, follows |
+| read-private | messages, circles, timelines, drafts, follows |
 | post | posts, edits, deletions, reactions, reposts, labels, reports, the profile |
 | message | messages, groups, rooms, circles |
 | follow | follows, mutes, labelers |

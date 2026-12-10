@@ -102,7 +102,7 @@ def _converters(fn) -> dict:
 
 NEEDS = {
     "read": "public things and this device's own state (profiles, status, devices, settings)",
-    "read-private": "what only you can read: messages, circles, timelines, bookmarks, drafts, follows",
+    "read-private": "what only you can read: messages, circles, timelines, drafts, follows",
     "post": "post, edit, delete, react, repost, label, report, the profile",
     "message": "send and manage messages, groups, rooms and circles",
     "follow": "follow, unfollow, mute, choose labelers",

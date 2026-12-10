@@ -119,7 +119,6 @@ class Social(Part):
             "unrepost": (lambda: p().repost(form["id"], False), None),
             "delete": (lambda: p().delete(form["id"]), "Deleted."),
             "edit": (lambda: p().edit_post(form["id"], _text(form, "text")), "Saved."),
-            "bookmark": (lambda: p().bookmark(form["id"], form.get("on") != "0"), None),
             "mute": (lambda: p().mute(form["identity"], form.get("on") != "0"), None),
             "label": (lambda: p().label(form["subject"], form.get("value", ""), form.get("on") != "0",
                                         form.get("note") or None), None),
@@ -688,15 +687,11 @@ class Links(render.Links):
             k = render.replies(c)
             label = render.plural(k, "reply", "replies") if k else "Reply"
             acts = [f"<a href='{self.post(cid)}'>{label}</a>"]
-        sealed = bool(c.get("circle"))  # (a circle's: no reposts, bookmarks or labels; it stays in the circle)
+        sealed = bool(c.get("circle"))  # (a circle's: no reposts or labels; it stays in the circle)
         if not sealed:
             acts.append(button(sess, "unrepost" if c.get("reposted") else "repost",
                                ("Reposted" if c.get("reposted") else "Repost") + _n(n.get("repost")), here, id=cid))
         acts.append(f"<a href='/app/quote/{urllib.parse.quote(cid)}'>Quote</a>")
-        if self.acct is not None and not sealed:
-            on = bool(c.get("bookmarked"))
-            acts.append(button(sess, "bookmark", "Bookmarked" if on else "Bookmark", here, id=cid,
-                               on="0" if on else "1"))
         if c.get("mine"):
             if c.get("kind") != "repost":
                 q = f"{urllib.parse.quote(cid)}?back={urllib.parse.quote(here)}"

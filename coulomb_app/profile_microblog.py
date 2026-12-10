@@ -163,11 +163,6 @@ class MicroblogAPI:
         """Hide an account from Home and notifications (private, in the box)."""
         self.app.mute(identity, bool(on))
 
-    @api(needs="post")
-    def bookmark(self, eid: ObjectId, on: bool = True):
-        """Bookmark a post (private, in the box); route ["bookmarks"] lists them."""
-        self.app.bookmark(eid, bool(on))
-
     @api(read_only=True, needs="read-private")
     def timeline(self, n: int = 50) -> list[Post]:
         app = self.app

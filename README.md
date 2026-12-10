@@ -334,8 +334,8 @@ element, leaving alone whatever you're busy with (a form you've typed in, the
 field you're in, an open menu). Pages update live (`GET /app/events`, a long
 poll per open page, which also has the server fetch new messages sooner): a
 chat, the list of chats, a thread, the notifications and the menu's counts; a
-feed fetches its new posts and holds them behind "New posts". A reaction or a
-bookmark asks for its post only. A chat sends on Enter and shows what you send
+feed fetches its new posts and holds them behind "New posts". A reaction asks
+for its post only. A chat sends on Enter and shows what you send
 at once. What you type anywhere (a post, a reply, a message, an edit)
 is kept in the tab until it's sent, so a page that changes under it, or a
 reload, puts it back. Times are the reader's: the browser names its zone in a

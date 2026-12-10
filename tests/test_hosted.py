@@ -1083,7 +1083,7 @@ def test_a_message_menu_and_the_newest_messages(server, monkeypatch):
     assert "That message isn't here." in page
 
 
-def test_notifications_home_pages_edit_bookmark_mute(server, monkeypatch):
+def test_notifications_home_pages_edit_mute(server, monkeypatch):
     from microblog import app as mb
 
     alice, bob = Browser(server), Browser(server)
@@ -1115,10 +1115,6 @@ def test_notifications_home_pages_edit_bookmark_mute(server, monkeypatch):
     assert "first of alice, edited" in page
     _, page = bob.get("/app/edit/" + pid)  # (not someone else's)
     assert "textarea" not in page and "Not a post of yours" in page
-
-    # bookmarks
-    bob.post("/app/bookmark", id=pid, on="1", back="/app/")
-    assert "Bookmarked" in card_of(bob.get("/app/")[1], pid)
 
     # muting hides them from Home
     _, page = bob.get("/app/people/" + alice_ident)
@@ -1416,7 +1412,7 @@ def test_what_cant_be_undone_is_asked_first(server):
     _, page = alice.post("/app/post", text="to be deleted")
     card = card_of(page, first_id(page))
     assert re.search(r"<form method=post action=/app/delete class=inline data-confirm='Delete this post\?'>", card)
-    assert not re.search(r"action=/app/(repost|react|bookmark)[^>]*data-confirm", card)
+    assert not re.search(r"action=/app/(repost|react)[^>]*data-confirm", card)
 
     bob.post("/app/signup", name="bob", password="battery staple")
     ident = follow_by_name(bob, "alice")

@@ -19,7 +19,7 @@
 //   thread or the notifications take in what's new, and a feed fetches its new
 //   posts and holds them behind "New posts" (so nothing moves while you read).
 //   A device code waiting for its device is checked the same way.
-// - A reaction or a bookmark asks for its post only (X-Part: "#p-<id>").
+// - A reaction asks for its post only (X-Part: "#p-<id>").
 // - On a chat page (and the list), these ask for pieces of the page only
 //   (X-Part: "<kind>/<id>|chat,aside,compose", "list|rows"); the server
 //   answers with just those (X-Fragment: 1), in the same wrappers, or with
@@ -596,8 +596,8 @@
     const body = form.enctype === "multipart/form-data" ? data : new URLSearchParams(data);
     const composer = form.classList.contains("chat-compose");
     const sent = composer ? (form.text && form.text.value) || "" : "";
-    // a reaction or a bookmark changes its post only: ask for that, and put it in
-    const card = !composer && at("(react|bookmark)$").test(url.pathname) && form.closest("article.card[id]");
+    // a reaction changes its post only: ask for that, and put it in
+    const card = !composer && at("react$").test(url.pathname) && form.closest("article.card[id]");
     if (composer && !form.hasAttribute("data-edit") && sent.trim()) {
       pending(form, sent.trim());
       form.text.value = "";
