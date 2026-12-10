@@ -10,6 +10,7 @@ import pytest
 
 from coulomb.crypto import SigningKey
 from coulomb.kv import MemoryKV
+from coulomb.pairing import parse_code
 from coulomb.serve import invite_for, make_roles, respond
 from coulomb.services import LocalNet, now_ms
 from coulomb_app.controller import Client
@@ -151,3 +152,54 @@ def test_how_much_a_device_is_trusted(tmp_path):
     laptop.set_device_box(a, devs["phone"]["wid"], False)
     with pytest.raises(Exception, match="no other device"):
         laptop.set_device_box(a, me, False)
+
+
+def test_a_bot_posts_through_its_own_inbox(tmp_path):
+    """A bot's code carries no credentials; the bot gets a writer limited to
+    posts (no deleting, no publishing, no messages) and uploads to a place
+    of its own, which the identity's devices read on their next sync (C.L.9)."""
+    roles, net, web = server()
+    box = tmp_path / "bot-inbox"
+    BOT = "https://bot.example/"
+
+    class Web2(type(web)):
+        def get(self, url, mutable=False):
+            if url.startswith(BOT):
+                f = box / url[len(BOT):]
+                return f.read_bytes() if f.is_file() else None
+            return super().get(url, mutable)
+
+    web = Web2()
+    laptop = client(tmp_path / "laptop", web, net)
+    a = laptop.create_from_invite("Alice", invite_for(roles, BASE, "alice"))["id"]
+    laptop.sync(a)
+    laptop.flush()
+    made = laptop.add_device_code(a, bot="posts")
+    assert parse_code(made["code"])["destinations"] == []  # nothing to publish the site with
+    bot = client(tmp_path / "bot", web, net)
+    with pytest.raises(ValueError, match="for a bot"):
+        bot.join_with_code(made["code"], "bot")
+    joined = bot.join_with_code(made["code"], "bot", inbox={"kind": "dir", "path": str(box), "location": BOT})
+    reqs = laptop.device_requests(a)
+    assert [r["label"] for r in reqs] == ["bot"]
+    laptop.approve_device(a, reqs[0]["id"], reqs[0]["request"])
+    laptop.flush()
+
+    b = joined["id"]
+    assert bot.check_grant(b) is True
+    who = bot.whoami(b)
+    assert not who["admin"]
+    beep = bot.post(b, "beep from the bot")
+    assert bot.flush()[b]["published"]
+    assert not any("s/alice" in str(p) for p in box.rglob("*"))
+    laptop.sync(a)
+    laptop.flush()
+    assert "beep from the bot" in web.get(BASE + "s/alice/index.html").decode()
+    # what it may not write is dropped by every reader: its profile, deleting
+    bot.set_profile(b, name="Mallory")
+    bot.delete(b, beep)
+    bot.flush()
+    laptop.sync(a)
+    laptop.flush()
+    assert laptop.profile_of(a, laptop.whoami(a)["identity"])["name"] == "Alice"
+    assert "beep from the bot" in web.get(BASE + "s/alice/index.html").decode()

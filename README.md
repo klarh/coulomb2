@@ -145,6 +145,36 @@ factor are kept in `keys.kdf` (PBKDF2-SHA256), never the passphrase. `--plaintex
 sealing, for development only. Recovery key files are written with mode 0600; move them
 offline.
 
+## Scripts and bots
+
+`coulomb-app` calls whatever the app's pages can (design C.L.9):
+
+```
+coulomb-app methods [--needs post]                     # name, what it needs, summary
+coulomb-app help post
+coulomb-app call post 'text=hello from cron'           # prints JSON; publishes the change
+coulomb-app call timeline n:=5                         # name:=json for numbers, lists, true
+coulomb-app call edit_post eid=c1o… text@=draft.txt    # name@=FILE (or -: stdin) for long or secret text
+coulomb-app call --allow read,read-private timeline    # what this run may call; secrets only with --allow all
+```
+
+It uses the device in `$XDG_DATA_HOME/coulomb` (`--dir`, `COULOMB_HOME`). Unlocking uses the OS
+keyring. Without one, the passphrase comes from `--passphrase-file` or `COULOMB_PASSPHRASE_FILE`
+(mode 600), from systemd's `LoadCredential=coulomb-passphrase`, or from a prompt.
+
+A bot is better off as its own limited device. On Devices, choose *What it is: A bot*. Then, on the
+bot's machine:
+
+```
+echo '{"kind": "s3", "endpoint": "…", "bucket": "bot-inbox", "access_key": "…", "secret_key": "…",
+       "location": "https://bot-inbox.example/"}' > upload.json && chmod 600 upload.json
+coulomb-app join - --inbox upload.json --label newsbot --wait 600 < code.txt
+coulomb-app call post 'text=…'
+```
+
+It may only post (no deleting, nothing else of yours). Its posts appear when one of your
+devices next syncs.
+
 ## The web app
 
 `coulomb_app/` is the front end: HTML pages (`hosted.py`, `web_social.py`, `web_chat.py`)

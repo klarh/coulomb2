@@ -2772,6 +2772,49 @@ server at all: a folder of static files (`python -m coulomb_app.static_build OUT
   Web Push wake-ups, and the server's directory of everyone (here what's read is what's
   followed).
 
+### C.L.9 Scripts and bots (implemented; an HTTP API later)
+
+The app's pages, the browser's worker and `coulomb-app`, the command line, call the same methods
+(`coulomb_app.api`). Each method is marked `@api(needs=...)` with the one kind of thing it does:
+
+| needs | what it allows |
+|---|---|
+| read | public things and the device's own state |
+| read-private | messages, circles, timelines, bookmarks, drafts, follows |
+| post | posts, edits, deletions, reactions, reposts, labels, reports, the profile |
+| message | messages, groups, rooms, circles |
+| follow | follows, mutes, labelers |
+| sync | fetching and publishing |
+| settings | settings, services, site addresses |
+| devices | approving, trusting and revoking devices |
+| secret | anything that makes, shows or uses a key, a code or a credential |
+
+There's no default, so no method is callable without saying what it needs.
+
+`coulomb-app call METHOD name=value…` refuses a method whose kind isn't allowed (`--allow`; by
+default everything but `secret`). Arguments that hold secrets come from files or stdin
+(`name@=FILE`), never argv. Results are JSON, and exit codes tell refusals apart: 2 bad usage,
+3 locked, 4 not allowed. The device unlocks with the OS keyring if there is one. Otherwise its
+passphrase comes from a file only its owner can read (`COULOMB_PASSPHRASE_FILE`), from systemd's
+credentials, or from a terminal prompt; never from an argument or an environment variable's value.
+
+**A bot is a device of its own.** A script running as one of your devices can do whatever that
+device can. A bot instead joins with a bot code (Devices → *A bot: posts*), and the code carries
+no credentials. The bot is granted a **scoped writer** (C.D): only the listed record types, no
+deletions, no admin, no publisher grant and no box. Every reader enforces that, not the bot's own
+honesty. The bot uploads its writer's files to an inbox of its own (`coulomb-app join --inbox`:
+any destination, plus the address it's read at). Each publishing device pulls the identity's bot
+inboxes when it syncs and republishes what it finds, so a bot's post goes live with the next sync
+of any of your publishing devices. Revoking it is the same as revoking any other device.
+
+Open: a chat bot needs the box, and the box reads every conversation. Rooms (public) work without
+it.
+
+Later, for a bot that runs elsewhere and has no device of its own: `POST /api/v1/<method>` on
+`coulomb-serve`, with bearer tokens limited to a set of `needs` kinds. The tokens would be
+random 256-bit values stored hashed, shown once, expiring, rate-limited, logged and revocable.
+They would never use cookies (so no CSRF) and never appear in URLs.
+
 ## C.A — Aggregation: head relays, queries, caches, lists and labels (implemented)
 
 **Status:** core implemented (2026-12): `coulomb/aggregate.py`, the `heads`, `query` and `cache`

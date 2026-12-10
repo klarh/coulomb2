@@ -15,6 +15,7 @@ dev = ["pynacl>=1.5", "pytest", "hypothesis"]
 coulomb = "coulomb.launch:main"
 mb = "microblog.cli:main"
 coulomb-serve = "coulomb.serve:main"
+coulomb-app = "coulomb_app.cli:main"
 
 [project.entry-points."coulomb.roles"]  # (parts' live services: `coulomb-serve --roles all,nearby.presence`)
 "nearby.presence" = "nearby.service:role"

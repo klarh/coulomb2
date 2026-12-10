@@ -184,12 +184,15 @@ class Client:
         return {"id": pid, "recovery": rec, "location": self.profile(pid).repo.authority.locations[0]}
 
     @api(needs="secret")
-    def join_with_code(self, code: str, label: str = "phone", passphrase: str | None = None) -> dict:
+    def join_with_code(self, code: str, label: str = "phone", passphrase: str | None = None,
+                       inbox: dict | None = None) -> dict:
         """Join an identity with the add-device code another device of yours
         made (Devices → Add a device): everything comes from the code. The
         request goes back by itself when the identity has an inbox; else
         it's returned for pasting. Returns {"id", "request", "sent", "words"}:
-        the words show on both devices."""
+        the words show on both devices. A bot's code (no credentials in it)
+        needs `inbox`: a destination of the bot's own to upload to, with the
+        address it's read at (`location`)."""
         from coulomb.ids import identity_text
         from coulomb.pairing import parse_code
 
@@ -199,7 +202,16 @@ class Client:
             raise ValueError("this identity is already on this device")
         location = normalize_location(c["location"])
         dests = [dict(d) for d in c["destinations"]]
-        pid, req = self._new_profile(lambda p: p.join(c["iid"], location, dests, label), dests, passphrase)
+        box = None
+        if inbox is not None:
+            box = dst.normalize({**inbox, "home": False})
+            if not box.get("location"):
+                raise ValueError("the upload place needs the address it's read at (location)")
+            dests = []
+        elif not dests:
+            raise ValueError("this code is for a bot: it needs an upload place of its own (coulomb-app join --inbox)")
+        pid, req = self._new_profile(lambda p: p.join(c["iid"], location, dests, label, inbox=box), dests,
+                                     passphrase)
         out = self.profile(pid).send_join_request(c["key"], req)
         return {"id": pid, "request": req, **out}
 
