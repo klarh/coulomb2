@@ -696,11 +696,12 @@ class Links(render.Links):
         cid, sess, here = c["id"], self.sess, self._here(c)
         if self.thread:
             acts = [(f"<details class=reply-box><summary>Reply</summary>"
-                     f"<form method=post action=/app/post class=compose>{csrf(sess)}"
+                     f"<form method=post action=/app/post enctype=multipart/form-data class=compose>{csrf(sess)}"
                      f"<input type=hidden name=reply_to value='{_e(cid)}'>"
                      f"<input type=hidden name=back value='{_e(here)}'>"
-                     f"<textarea name=text rows=2 required placeholder='Reply to {_e(c['name'])}'></textarea>"
-                     f"<button>Reply</button></form></details>")]
+                     f"<textarea name=text rows=2 maxlength=5000 placeholder='Reply to {_e(c['name'])}'></textarea>"
+                     f"{pics_list()}<div class=compose-bar>{pics_button()}<button>Reply</button></div>"
+                     f"</form></details>")]
         else:
             k = render.replies(c)
             label = render.plural(k, "reply", "replies") if k else "Reply"

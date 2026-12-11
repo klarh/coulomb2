@@ -218,6 +218,11 @@ def test_reply_tree_reactions_repost_quote_and_images(server):
     assert "2 replies</h2>" in page  # (the whole thread)
     assert tree.index("first reply") < tree.index("<div class=replies>") < tree.index("reply to the reply")
     assert "class=reply-box" in card_of(page, reply) and "replying to" not in card_of(page, reply)
+    box = card_of(page, reply).split("class=reply-box")[1]
+    assert "enctype=multipart/form-data" in box and "name=images" in box  # (a reply takes images too)
+    _, page = bob.post("/app/post", reply_to=reply, alt="a dot in reply", files=[("dot.png", PNG)],
+                       back=f"/app/post/{post_id}#p-{reply}")
+    assert 'alt="a dot in reply"' in page.split("class=tree>")[1]
     _, page = bob.get("/app/quote/" + post_id)
     assert "with a picture" in page and "name=quote" in page
     _, page = bob.post("/app/post", text="look at this", quote=post_id)
