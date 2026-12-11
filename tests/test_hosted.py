@@ -1665,7 +1665,7 @@ def test_the_front_end_installs_as_an_app(server):
 
     a = Browser(server)
     _, page = a.get("/app/")
-    assert "<link rel=manifest href=/app/manifest.webmanifest>" in page and "apple-touch-icon" in page
+    assert "<link rel=manifest href=/app/manifest.webmanifest crossorigin=use-credentials>" in page and "apple-touch-icon" in page
     _, headers, _ = respond(server.roles, "GET", "/app/", b"", {}, server.web)
     assert "manifest-src 'self'" in headers.get("Content-Security-Policy", "")
     status, data = a.get("/app/manifest.webmanifest")

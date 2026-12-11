@@ -63,7 +63,8 @@ def manifest() -> bytes:
 
 def head() -> str:
     """What every page's <head> carries for it."""
-    return ("<link rel=manifest href=/app/manifest.webmanifest><link rel=icon href=/app/icon-192.png>"
+    # (with cookies: a sign-in in front of the server, like Cloudflare Access, lets it through)
+    return ("<link rel=manifest href=/app/manifest.webmanifest crossorigin=use-credentials><link rel=icon href=/app/icon-192.png>"
             "<link rel=apple-touch-icon href=/app/icon-180.png><meta name=apple-mobile-web-app-capable content=yes>"
             f"<meta name=mobile-web-app-capable content=yes><meta name=apple-mobile-web-app-title content={NAME}>"
             f"<meta name=theme-color content='{LIGHT}' media='(prefers-color-scheme: light)'>"

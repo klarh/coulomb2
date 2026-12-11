@@ -225,6 +225,10 @@ files whose URL carries their content's hash, plus an offline page. Pages are ne
 because they hold an account's posts and messages. On iOS, installing it to the Home Screen
 is what lets Web Push work. Installing needs the server at an https:// address (or
 localhost); over plain http, browsers neither install it nor run its service worker.
+The manifest is fetched with cookies (`crossorigin=use-credentials`), so a sign-in gate in
+front of the server, such as Cloudflare Access, lets it through. If the gate still blocks the
+app's public files, let `/app/manifest.webmanifest`, `/app/icon-*.png`, `/app/sw.js` and
+`/app/offline` through without signing in: they hold nothing private.
 
 **Notifications.** Settings → App turns them on for the browser in use (`web_notify.py`).
 The browser subscribes with the server's VAPID key. After a sync, if the account has more
