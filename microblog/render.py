@@ -325,7 +325,13 @@ label.add-pics.full{display:none}.sr{position:absolute;width:1px;height:1px;over
 .pic-list{display:flex;flex-direction:column;gap:.4rem;margin-top:.4rem}.pic-list:empty{display:none}
 .pic{display:flex;align-items:center;gap:.5rem;margin:0}
 .pic img{width:4rem;height:4rem;object-fit:cover;border-radius:.4rem;border:1px solid var(--line);flex:none}
-.pic input{flex:1;min-width:0;margin:0}
+.pic>div{flex:1;min-width:0;display:flex;flex-direction:column;gap:.15rem}.pic input{margin:0}
+.pic-info{color:var(--muted);font-size:.8rem}
+.pic-size{display:flex;flex-wrap:wrap;gap:.3rem}
+.pic-size button{margin:0;min-height:2.25rem;padding:0 .8rem;border-radius:1.15rem;background:none;
+border-color:var(--line);color:var(--fg);font-size:.9rem}
+.pic-size button[aria-pressed=true]{background:var(--accent);border-color:var(--accent);color:#fff}
+form.sizing .pic,form.sizing .compose-bar button:not([type]){opacity:.5}
 .pic button.pic-x{flex:none;width:2.5rem;height:2.5rem;margin:0;padding:0;border-radius:50%;font-size:1.3rem;
 line-height:1;background:none;border-color:var(--line);color:var(--muted)}
 .pic button.pic-x:hover{color:var(--err);border-color:var(--err)}

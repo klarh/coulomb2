@@ -738,31 +738,88 @@
   });
 
   // --- images for a post or a message ---------------------------------------------------------
-  // Each chosen one shows as a thumbnail with its alt text and a button that takes it out; more
-  // can be added (chosen again, pasted, dropped on the form) up to the limit. The form's file
-  // field holds them all, so the form sends as it would without this. One too big to send is
-  // drawn smaller here (not a GIF: it may move).
+  // Each chosen one shows as a thumbnail with its alt text, its size as it will go, and a button
+  // that takes it out; more can be added (chosen again, pasted, dropped on the form) up to the
+  // limit. The form's file field holds them all, so the form sends as it would without this.
+  // Each is drawn no wider than the size picked above them (remembered in this browser; changing
+  // it redraws those chosen); at "Original" only one too big to send is. A GIF is sent as it is
+  // (it may move).
   const PICS = 4, PIC_BYTES = 8 * 1024 * 1024, PIC_SIDE = 2560;
   const PIC_TYPES = ["image/png", "image/jpeg", "image/gif", "image/webp"];
-  const picked = new WeakMap();  // (form: [{file, url, alt}])
+  const PIC_SIZES = [["original", "Original", 0], ["large", "Large", 2560], ["medium", "Medium", 1600], ["small", "Small", 1024]];
+  const SIZE_KEY = "coulomb-pic-size";
+  const picked = new WeakMap();  // (form: [{orig, file, url, alt, w, h}])
   const picsOf = form => form && form.querySelector && form.querySelector("label.add-pics input[type=file]");
+  let picSize = (() => { try { return localStorage.getItem(SIZE_KEY); } catch { return null; } })();
+  if (!PIC_SIZES.some(s => s[0] === picSize)) picSize = "large";
+  const sideOf = key => PIC_SIZES.find(s => s[0] === key)[2];
 
-  async function fitted(file) {
-    if (file.size <= PIC_BYTES || file.type === "image/gif") return file;
+  const encoded = (c, type, q) => new Promise(r => c.toBlob(r, type, q));
+  async function fitted(file, side) {  // -> {file, w, h}
+    let img;
+    try { img = await createImageBitmap(file); } catch { return {file}; }  // (the server says)
+    const w = img.width, h = img.height;
+    let k = Math.min(1, (side || PIC_SIDE) / Math.max(w, h));
+    if (file.type === "image/gif" || ((k === 1 || !side) && file.size <= PIC_BYTES)) { img.close(); return {file, w, h}; }
+    const clear = file.type !== "image/jpeg";  // (may see through: kept so where it can be)
     try {
-      const img = await createImageBitmap(file);
-      let k = Math.min(1, PIC_SIDE / Math.max(img.width, img.height));
       while (k > 0.05) {
-        const c = document.createElement("canvas");
-        c.width = Math.round(img.width * k);
-        c.height = Math.round(img.height * k);
-        c.getContext("2d").drawImage(img, 0, 0, c.width, c.height);
-        const blob = await new Promise(r => c.toBlob(r, "image/jpeg", 0.85));
-        if (blob && blob.size <= PIC_BYTES) return new File([blob], file.name.replace(/\.\w+$/, "") + ".jpg", {type: "image/jpeg"});
+        const c = document.createElement("canvas"), g = c.getContext("2d");
+        c.width = Math.max(1, Math.round(w * k));
+        c.height = Math.max(1, Math.round(h * k));
+        g.imageSmoothingQuality = "high";
+        g.drawImage(img, 0, 0, c.width, c.height);
+        let blob = clear ? await encoded(c, "image/webp", 0.85) : null;
+        if (!blob || blob.type !== "image/webp") {
+          g.globalCompositeOperation = "destination-over";
+          g.fillStyle = "#fff";
+          g.fillRect(0, 0, c.width, c.height);
+          blob = await encoded(c, "image/jpeg", 0.85);
+        }
+        if (blob && blob.size <= PIC_BYTES) {
+          const ext = blob.type === "image/webp" ? ".webp" : ".jpg";
+          return {file: new File([blob], file.name.replace(/\.\w+$/, "") + ext, {type: blob.type}), w: c.width, h: c.height};
+        }
         k *= 0.75;
       }
-    } catch { /* (one the browser can't read: sent as it is, and the server says) */ }
-    return file;
+    } catch { /* (sent as it is, and the server says) */ } finally { img.close(); }
+    return {file, w, h};
+  }
+
+  const bytes = n => n < 1024 * 1024 ? Math.max(1, Math.round(n / 1024)) + " KB" : (n / 1024 / 1024).toFixed(1) + " MB";
+  async function sized(p) {  // (p.file for the size picked; a newer pick wins)
+    const want = picSize, got = await fitted(p.orig, sideOf(want));
+    if (want !== picSize) return false;
+    if (p.url) URL.revokeObjectURL(p.url);
+    Object.assign(p, got, {url: URL.createObjectURL(got.file)});
+    return true;
+  }
+
+  function sizeBar(form, list) {
+    const bar = document.createElement("div");
+    bar.className = "pic-size";
+    bar.setAttribute("role", "group");
+    bar.setAttribute("aria-label", "Image size");
+    for (const [key, label] of PIC_SIZES) {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.textContent = label;
+      b.setAttribute("aria-pressed", String(key === picSize));
+      b.addEventListener("click", async () => {
+        if (key === picSize) return;
+        picSize = key;
+        try { localStorage.setItem(SIZE_KEY, key); } catch { /* (for this page only) */ }
+        for (const x of bar.children) x.setAttribute("aria-pressed", String(x === b));
+        form.classList.add("sizing");
+        const done = await Promise.all(list.map(sized));
+        if (done.every(Boolean)) {
+          form.classList.remove("sizing");
+          if (picked.get(form) === list) drawPics(form);
+        }
+      });
+      bar.append(b);
+    }
+    return bar;
   }
 
   function drawPics(form) {
@@ -794,9 +851,15 @@
         drawPics(form);
         input.focus();
       });
-      row.append(img, alt, x);
+      const info = document.createElement("small");
+      info.className = "pic-info";
+      info.textContent = (p.w ? p.w + "×" + p.h + " · " : "") + bytes(p.file.size);
+      const text = document.createElement("div");
+      text.append(alt, info);
+      row.append(img, text, x);
       return row;
     }));
+    if (list.some(p => p.orig.type !== "image/gif")) box.prepend(sizeBar(form, list));
     input.closest("label").classList.toggle("full", list.length >= PICS);
   }
 
@@ -806,8 +869,9 @@
     for (const f of files) {
       if (list.length >= PICS) break;
       if (!PIC_TYPES.includes(f.type)) continue;
-      const file = await fitted(f);
-      list.push({file, url: URL.createObjectURL(file), alt: ""});
+      const p = {orig: f, alt: ""};
+      while (!await sized(p));  // (the size changed meanwhile: again at the new one)
+      list.push(p);
     }
     drawPics(form);
   }

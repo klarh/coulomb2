@@ -251,8 +251,12 @@ position and the camera's serial number. JPEGs keep only the orientation, PNGs l
 time chunks, and WebP and GIF lose EXIF, XMP and comments. Pixels are never re-encoded, so
 it runs everywhere, Pyodide included.
 In the compose forms (posts and messages), chosen images show as thumbnails, each with its
-own alt text and a button to take it out. Images can also be pasted or dropped. One over
-8 MB is drawn smaller in the browser before it's sent, as a JPEG at most 2560 pixels across.
+own alt text, its size as it will be sent, and a button to take it out. Images can also be
+pasted or dropped. A row of sizes above them (Original, Large, Medium, Small: at most 2560,
+1600 or 1024 pixels across) sets how big they go; the browser remembers the choice, and
+changing it redraws those already chosen. Larger ones are drawn smaller in the browser, as
+JPEG, or WebP for PNG and WebP so transparency is kept where the browser can write WebP.
+At Original only one over 8 MB is made smaller. GIFs are always sent as they are.
 
 **Devices and recovery.** Devices lists the identity's devices from its authority. Each
 writer grant now records its device key (`device`), so **Revoke** ends a lost device's
