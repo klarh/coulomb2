@@ -241,3 +241,28 @@ def test_friends_set_up_from_invites_in_the_app(tmp_path):
     bob.send_message(b, alice.whoami(a)["identity"], "by alice's inbox on the server")
     alice.sync(a)
     assert [m["text"] for m in alice.conversation(a, bob.whoami(b)["identity"])] == ["by alice's inbox on the server"]
+
+
+def test_a_copy_of_the_sites_as_files(world, tmp_path):
+    """--sites-copy: every site as plain files in a folder, kept up to date as they're written,
+    filled at startup with what was there before, and gone with a dropped site."""
+    kv = open_kv(f"sqlite:///{tmp_path}/host.db", world.clock)
+    srv = Server(world, kv=kv, copy=tmp_path / "copy")
+    _, ta = hosted(world, srv, "alice")
+    top = tmp_path / "copy" / "alice"
+    assert (top / layout.IDENTITY).read_bytes() == srv.host._file("alice", layout.IDENTITY)
+    ta.put("hello.html", b"<p>hi")
+    ta.finish()
+    assert (top / "hello.html").read_bytes() == b"<p>hi"
+    ta.delete("hello.html")
+    ta.finish()
+    assert not (top / "hello.html").exists()
+    # turned on later (or files that went astray): filled from what the host holds
+    (top / layout.IDENTITY).unlink()
+    (top / "stale.html").write_bytes(b"old")
+    srv.host.copy_all()
+    assert (top / layout.IDENTITY).exists() and not (top / "stale.html").exists()
+    with pytest.raises(ValueError):
+        srv.host.copy._path("alice", "../bob/x")
+    srv.host.drop("alice")
+    assert not top.exists()

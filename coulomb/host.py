@@ -150,8 +150,12 @@ class Host(Service):
 
     def __init__(self, key: SigningKey, kv: KV | None = None, clock: Callable[[], int] = now_ms, net=None,
                  base_url: str = "http://localhost:8080/", fetcher=None, quota: int = QUOTA,
-                 open_signup: bool = False, sites_url: str | None = None, bucket=None, cdn=None):
+                 open_signup: bool = False, sites_url: str | None = None, bucket=None, cdn=None,
+                 copy: str | os.PathLike | None = None):
         super().__init__(key, kv, clock, net)
+        # A folder that gets a copy of every site as plain files (`<folder>/<name>/`), kept up to
+        # date as they're written: to look at them as a static host would serve them. None: none.
+        self.copy = SitesCopy(copy) if copy is not None else None
         # A purging CDN in front (`coulomb.cdn.Purges`): what's served stays at the edge until
         # it changes, and the host purges what each write batch and each moderation decision
         # changed. None: today's short lifetimes.
@@ -242,6 +246,16 @@ class Host(Service):
                         "published": self.kv.get("site/" + store, layout.IDENTITY) is not None})
         return out
 
+    def copy_all(self):
+        """Fill the copy folder with every site's files as they are now (at startup: what was
+        written before it was turned on, or while the server was stopped)."""
+        if self.copy is None:
+            return
+        for k, _ in list(self.kv.scan(self.NS, "site/")):
+            name = k[5:]
+            paths = [p for p, _ in self.kv.scan("site/" + name)] + [p for p, _ in self.kv.scan("size/" + name)]
+            self.copy.fill(name, paths, lambda p, name=name: self._file(name, p))
+
     def resolve(self, name: str) -> str:
         """The name a site was made with (its files' namespace), from any name it has had."""
         got = self.kv.get(self.NS, "alias/" + name)
@@ -291,6 +305,8 @@ class Host(Service):
             self.bucket.under(name + "/").delete(k)
         self.kv.delete(self.NS, "iid/" + s["iid"].hex())
         self.kv.delete(self.NS, "site/" + name)
+        if self.copy is not None:
+            self.copy.drop(name)
         self._auth.pop((name, s["iid"]), None)  # (this thread's; others' are keyed by the identity too)
         self._purge_site(name)
         return True
@@ -443,6 +459,8 @@ class Host(Service):
                 self.bucket.under(name + "/").put(path, data)
                 self.kv.put("size/" + name, path, str(len(data)).encode())
             site["bytes"] = max(0, site.get("bytes", 0) + delta)
+            if self.copy is not None:
+                self.copy.write(name, path, data)
             return True
         old = self.kv.get(ns, path)
         delta = (0 if data is None else len(data)) - (0 if old is None else len(old))
@@ -468,6 +486,8 @@ class Host(Service):
                     self.kv.put(ns, path, old)
                 raise
         site["bytes"] = max(0, site.get("bytes", 0) + delta)
+        if self.copy is not None:
+            self.copy.write(name, path, data)
         return True
 
     def _done(self, name: str, site: dict):
@@ -824,3 +844,55 @@ class HostTarget:
     def read(self, path: str) -> bytes | None:
         self.finish()
         return call(self._net(), self.svc, "get", {"name": self.site_name, "path": path})
+
+
+class SitesCopy:
+    """Every site's files under `<root>/<name>/` (the name it was made with), as the host holds
+    them: moderation decisions don't apply. Trouble writing is logged and never fails a write."""
+
+    def __init__(self, root):
+        from pathlib import Path
+
+        self.root = Path(root).resolve()
+        self.root.mkdir(parents=True, exist_ok=True)
+
+    def _path(self, name: str, path: str):
+        p = (self.root / name / path).resolve()
+        if not (NAME.match(name) and p.is_relative_to(self.root / name)):
+            raise ValueError(f"not a site's path: {name}/{path}")
+        return p
+
+    def write(self, name: str, path: str, data: bytes | None):
+        from .durable import write_atomic
+
+        try:
+            p = self._path(name, path)
+            if data is None:
+                p.unlink(missing_ok=True)
+            else:
+                p.parent.mkdir(parents=True, exist_ok=True)
+                write_atomic(p, data, 0o644)
+        except (OSError, ValueError) as e:
+            import sys
+
+            print(f"host: copying {name}/{path}: {e}", file=sys.stderr, flush=True)
+
+    def fill(self, name: str, paths, read):
+        """The site's files as listed, and none besides (those left from before go)."""
+        keep = set()
+        for path in paths:
+            data = read(path)
+            if data is not None:
+                self.write(name, path, data)
+                keep.add(path)
+        top = self.root / name
+        if top.is_dir():
+            for f in [f for f in top.rglob("*") if f.is_file()]:
+                if f.relative_to(top).as_posix() not in keep:
+                    f.unlink(missing_ok=True)
+
+    def drop(self, name: str):
+        import shutil
+
+        if NAME.match(name):
+            shutil.rmtree(self.root / name, ignore_errors=True)

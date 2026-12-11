@@ -512,9 +512,9 @@ CONFIG = {
              "topic": ("apns_topic", str)},
     "fcm": {"account": ("fcm_account", str)},
     "sites": {"url": ("sites_url", str), "listen": ("sites_listen", str), "s3": ("sites_s3", str),
-              "s3_region": ("sites_s3_region", str)},
+              "s3_region": ("sites_s3_region", str), "copy": ("sites_copy", str)},
 }
-PATHS = {"key", "web_dir", "tls_cert", "tls_key", "apns_key", "fcm_account"}  # (relative to the config file's folder)
+PATHS = {"key", "web_dir", "sites_copy", "tls_cert", "tls_key", "apns_key", "fcm_account"}  # (relative to the config file's folder)
 
 
 def platform_senders(apns_key: str | None = None, apns_key_id: str | None = None, apns_team: str | None = None,
@@ -685,6 +685,9 @@ def parse_args(argv=None):
     p.add_argument("--sites-s3", metavar="URL", help="keep the sites in object storage (S3, R2, B2, MinIO: "
                    "https://ENDPOINT/BUCKET[/PREFIX], keys in COULOMB_S3_KEY and COULOMB_S3_SECRET), read by "
                    "everyone from --sites-url (the bucket's public address, or a CDN's in front of it)")
+    p.add_argument("--sites-copy", metavar="DIR",
+                   help="also keep every site as plain files in DIR/<name>/, updated as they change "
+                        "(to look at them as a static host serves them)")
     p.add_argument("--sites-s3-region", default="auto", help="the bucket's region (default: auto, as R2 wants)")
     p.add_argument("--cdn", metavar="SPEC", help="a CDN in front of the sites that this server purges as they "
                    "change, so it keeps them until then: cloudflare:ZONE_ID or bunny (its API token in "
@@ -823,8 +826,11 @@ def build(a) -> dict[str, Service]:
                                  a.apns_topic, a.fcm_account and Path(a.fcm_account).read_text())
     out = make_roles(server_key(a), kv, fetcher, roles, tenants, a.open, public_url=a.public_url, agg=agg,
                      quota=a.quota_mb * 1024 * 1024, open_signup=a.open_signup, sites_url=a.sites_url or None,
-                     bucket=bucket, platforms=platforms, owners=_owners(a.owner), cdn=_cdn(a.cdn))
+                     bucket=bucket, platforms=platforms, owners=_owners(a.owner), cdn=_cdn(a.cdn),
+                     copy=a.sites_copy)
     fetcher.roles = out
+    if a.sites_copy and "/host" in out:
+        out["/host"].copy_all()
     if agg is not None and a.trust_local and "/host" in out:
         host = out["/host"]
         agg.trusted.local = lambda: [(s["iid"], [host.site_url(s["name"])]) for s in host.sites() if s["published"]]

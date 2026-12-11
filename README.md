@@ -480,6 +480,14 @@ One `coulomb-serve` runs everything. To run each part where it's cheapest:
 
   Heads and identity files stay in the store too (the authority); everything else is only in
   the bucket.
+* **A copy of every site as plain files**, kept up to date as they're published, to see them
+  as any static host would serve them (with or without JavaScript):
+
+      coulomb-serve … --sites-copy ./sites-copy     # then e.g. python -m http.server -d sites-copy
+
+  Each site is in `<DIR>/<name>/`, under the name it was made with. At startup the folder is
+  filled with what the server holds, and files that are no longer there are removed. It's a
+  copy of what the host holds, so moderation decisions don't apply to it.
 * **The stateless roles as a function**: `coulomb.serverless.handler` (AWS Lambda, payload 2.0),
   configured from `COULOMB_*` environment variables (see its docstring), on a shared Postgres
   store. Mailbox waits are capped short there.
