@@ -54,6 +54,7 @@ class Gone(Exception):
 class WebPush:
     kind = "webpush"
     TTL_S = 12 * 3600  # how long a VAPID token is good for (the most push services take is 24 h)
+    KEEP_S = 4 * 3600  # how long the push service keeps a wake-up for a device that's away (asleep, offline)
 
     def __init__(self, seed: bytes, contact: str, clock: Callable[[], float] = time.time, request=public_request):
         self._d = p256.from_seed(hkdf(seed, b"coulomb-vapid/v1"))
@@ -78,7 +79,7 @@ class WebPush:
         return got[1]
 
     def send(self, ch: dict):
-        headers = {"TTL": "60", "Urgency": "high", "Content-Length": "0",
+        headers = {"TTL": str(self.KEEP_S), "Urgency": "high", "Content-Length": "0",
                    "Authorization": f"vapid t={self._token(ch['endpoint'])}, k={b64url(self.public)}"}
         status, out = self.request("POST", ch["endpoint"], headers, b"", 5)
         if status in (404, 410):

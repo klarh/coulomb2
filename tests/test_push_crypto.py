@@ -92,7 +92,7 @@ def test_web_push_wakes_with_a_vapid_token():
     tok = push.register({"args": {"channel": {"kind": "webpush", "endpoint": ep}}})
     assert push.wake({"args": {"token": tok}}) is True
     method, url, headers, body, _ = sent[0]
-    assert (method, url, body, headers["TTL"]) == ("POST", ep, b"", "60")
+    assert (method, url, body, headers["TTL"]) == ("POST", ep, b"", str(4 * 3600))
     t, k = headers["Authorization"].removeprefix("vapid t=").split(", k=")
     head, claims, signed, sig = _jwt_parts(t)
     assert head["alg"] == "ES256" and claims["aud"] == "https://push.example.net" and claims["exp"] > 1_000_000

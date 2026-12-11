@@ -379,7 +379,10 @@
       else if ($(".chat-main")) { /* (another chat: not this one's) */ }
       else if (mergeIn(".chat-rows", oldMain, newMain)) { /* the list of chats */ }
       else if (isFeed(location.pathname)) feedIn(doc);
-      else merge(oldMain, newMain);
+      else {
+        merge(oldMain, newMain);
+        showApp();
+      }
       return true;
     }
     if (how === "compose" && sameChat(doc)) {
@@ -400,6 +403,7 @@
     const y = scrollY;
     if (how === "form") {  // (the same page: what's changed, in place)
       merge(oldMain, newMain);
+      showApp();  // (merged back to how the server writes them: set up again)
       settle(opts.hash || "", true);
       scrollTo(0, y);
       return true;
@@ -1178,7 +1182,8 @@
     for (const m of ms) for (const n of m.addedNodes) if (n.nodeType === 1) {
       localize(n);
       restore(n);
-      if (n.querySelector && n.querySelector("[data-install], [data-push]")) showApp();
+      const app = "[data-install], [data-push]";  // (itself, or inside it)
+      if (n.matches && (n.matches(app) || n.querySelector(app))) showApp();
     }
   }).observe(document.body, {childList: true, subtree: true});
   restore(document);

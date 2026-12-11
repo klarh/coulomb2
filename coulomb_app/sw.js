@@ -52,7 +52,9 @@ self.addEventListener("fetch", (e) => {
 // something did.
 async function what() {
   try {
-    const r = await fetch("/app/notify/what", {credentials: "same-origin", cache: "no-store"});
+    // (not waited on long: a gate in front that holds it mustn't keep the notification back)
+    const r = await fetch("/app/notify/what", {credentials: "same-origin", cache: "no-store",
+                                               signal: AbortSignal.timeout(4000)});
     if (r.ok && (r.headers.get("Content-Type") || "").startsWith("application/json")) return await r.json();
   } catch { /* (offline, or signed out) */ }
   return {};
