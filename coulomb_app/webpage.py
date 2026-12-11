@@ -99,7 +99,25 @@ ICON = {  # (drawn, not emoji: the same everywhere)
                         "L18.7 8.5Z'/><circle cx=12 cy=12 r=3 />"),  # (a cog: 8 teeth)
     "image": _SVG.format("<rect x=3 y=4 width=18 height=16 rx=2 /><circle cx=8.5 cy=9.5 r=1.5 />"
                          "<path d='M21 16l-5-5-9 9'/>"),
+    # (the menu's)
+    "home": _SVG.format("<path d='M3 11l9-7 9 7'/><path d='M5.5 9.5V20h4.5v-5.5h4V20h4.5V9.5'/>"),
+    "bell": _SVG.format("<path d='M6 16v-5a6 6 0 0 1 12 0v5l1.5 2h-15z'/><path d='M10 21h4'/>"),
+    "chat": _SVG.format("<path d='M4 5h16v11H10l-6 4z'/>"),
+    "people": _SVG.format("<circle cx=9 cy=8 r=3.5 /><path d='M2.5 20a6.5 6.5 0 0 1 13 0'/>"
+                          "<path d='M15.5 4.6a3.5 3.5 0 0 1 0 6.8M17.5 13.8a6.5 6.5 0 0 1 4 6.2'/>"),
+    "circles": _SVG.format("<circle cx=9 cy=12 r=6 /><circle cx=15 cy=12 r=6 />"),
+    "flag": _SVG.format("<path d='M5 21V4h12l-2.5 4 2.5 4H5'/>"),
+    "shield": _SVG.format("<path d='M12 3l8 3v6c0 4.5-3.4 8-8 9-4.6-1-8-4.5-8-9V6z'/>"),
+    "feed": _SVG.format("<path d='M4 6h16M4 12h16M4 18h10'/>"),
 }
+ICON["everyone"] = ICON["pub"]
+
+
+def nav_link(href: str, label: str, icon: str, n: int = 0) -> str:
+    """A link in the menu: its icon and its name (on a narrow screen, the icon alone), and how many
+    there are that are new."""
+    dot = f" <b class=dot>{n}</b>" if n else ""
+    return f"<a href={href} title='{label}'>{ICON[icon]}<span>{label}</span>{dot}</a>"
 PICS_ACCEPT = "image/png,image/jpeg,image/gif,image/webp"
 
 

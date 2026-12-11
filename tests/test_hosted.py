@@ -136,7 +136,7 @@ def test_sign_up_post_follow_message(server):
     alice_acct = server.web.accounts["alice"]
     alice_acct.pool.submit(lambda: None).result()  # (the nudge bob's message gave alice's account)
     _, page = alice.get("/app/")
-    assert "Chat <b class=dot>1</b>" in page  # unread, in the menu
+    assert "Chat</span> <b class=dot>1</b>" in page  # unread, in the menu
     _, page = alice.get("/app/messages")
     assert "hi alice" in page and "<span class=chat-name>bob" in page  # (named by the site, though alice doesn't follow bob)
     bob_ident = re.search(r"/app/messages/([^']+)'", page).group(1)
@@ -642,7 +642,7 @@ def test_everyone_and_people_not_followed(server):
     server.web.sync_all(wait=True)
 
     _, page = carol.get("/app/everyone")  # (carol follows no one)
-    assert "alice was here" in page and "bob too" in page and "href=/app/everyone>Everyone" in page
+    assert "alice was here" in page and "bob too" in page and "<span>Everyone</span>" in page
     assert page.index("bob too") < page.index("alice was here")  # newest first
     acid = re.search(r'id="p-([^"]+)">(?:(?!</article>).)*alice was here', page, re.DOTALL).group(1)
     img = re.search(r'src="(/app/media/[^"]+)" alt="a dot"', card_of(page, acid))
@@ -726,7 +726,7 @@ def test_only_chat(tmp_path):
     try:
         alice, bob = Browser(s), Browser(s)
         _, page = alice.post("/app/signup", name="alice", password="correct horse")
-        assert "<a href=/app/messages>Chat</a>" in page and "Everyone" not in page and "Home" not in page
+        assert "<span>Chat</span></a>" in page and "Everyone" not in page and "Home" not in page
         bob.post("/app/signup", name="bob", password="battery staple")
         ident = follow_by_name(bob, "alice")  # (follows are the shell's: who may message whom)
         assert ">Message</a>" in bob.last
@@ -1117,12 +1117,12 @@ def test_notifications_home_pages_edit_mute(server, monkeypatch):
     server.web.sync_all(wait=True)
 
     _, page = alice.get("/app/")
-    assert "Notifications <b class=dot>2</b>" in page  # (counted at the sync)
+    assert "Notifications</span> <b class=dot>2</b>" in page  # (counted at the sync)
     _, page = alice.get("/app/notifications")
     assert "Bob</a> replied" in page and "a reply from bob" in page
     assert "Bob</a> reacted 🎉" in page and "first of alice" in page
     _, page = alice.get("/app/")
-    assert "<b class=dot>" not in page.split("Notifications")[1][:20]  # (seen)
+    assert "<b class=dot>" not in page.split("Notifications</span>")[1][:20]  # (seen)
 
     # editing a post of one's own
     _, page = alice.get("/app/edit/" + pid)
@@ -1204,7 +1204,7 @@ def test_circles(server):
     bs, ids = _three(server)
     a, b, c = bs["alice"], bs["bob"], bs["carol"]
     _, page = a.get("/app/")
-    assert "nav class=rail" not in page and "<a href=/app/circles>Circles</a>" in page  # (no circles yet)
+    assert "nav class=rail" not in page and "<span>Circles</span></a>" in page  # (no circles yet)
     _, page = a.post("/app/circles/create", name="Family Trip", back="/app/circles")
     cid = re.search(r"/app/circle/([0-9a-f]{32})", page).group(1)
     # spaces: public and each circle in a rail; the sidebar is the space's
@@ -1402,7 +1402,7 @@ def test_added_to_a_circle_by_someone_not_followed(server):
     server.web.sync_all(wait=True)
     _, page = bob.get("/app/circles")
     assert "Family Trip" in page and "Join" in page and "alice" in page
-    assert "Circles <b class=dot>1</b>" in bob.get("/app/")[1]
+    assert "Circles</span> <b class=dot>1</b>" in bob.get("/app/")[1]
     who = re.search(r"action=/app/circles/join.*?name=id value='([0-9a-f]{32})'", page, re.DOTALL).group(1)
     bob.post("/app/circles/join", id=who, back="/app/circles")
     server.web.sync_all(wait=True)
@@ -1736,3 +1736,16 @@ def test_notifications_in_the_browser(server):
     alice.post("/app/notify/on", endpoint="https://push.example/alice-2", back="/app/settings/app")
     alice.post("/app/notify/off", back="/app/settings/app")  # (every browser)
     assert server.web.notifier.endpoints("alice") == []
+
+
+def test_the_menu_marks_this_page(server):
+    """Each link in the menu is an icon and its name; the one for this page is marked (the
+    longest that leads to it; Home only itself)."""
+    a = Browser(server)
+    a.post("/app/signup", name="alice", password="correct horse")
+    _, page = a.get("/app/")
+    assert "<a href=/app/ aria-current=page title='Home'><svg" in page and page.count("aria-current") == 1
+    _, page = a.get("/app/settings/app")
+    assert "<a href=/app/settings aria-current=page " in page and "<a href=/app/ aria-current" not in page
+    _, page = a.get("/app/people")
+    assert "<a href=/app/people aria-current=page title='People'>" in page and page.count("aria-current") == 1

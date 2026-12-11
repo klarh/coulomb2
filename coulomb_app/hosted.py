@@ -84,7 +84,7 @@ from .secrets import (
 from .web_chat import CSS as CHAT_CSS
 from .web_chat import Chat
 from .web_social import Social
-from .webpage import (  # noqa: F401 -- (_back, _same_origin: for tests)
+from .webpage import (
     ICON,
     SETTINGS,
     TZ_COOKIE,
@@ -93,15 +93,14 @@ from .webpage import (  # noqa: F401 -- (_back, _same_origin: for tests)
     _back,
     _cookie,
     _e,
-    _iid,
     _multipart,
     _same_origin,
-    _text,
     _unb32,
     _when,
     acted,
     button,
     csrf,
+    nav_link,
     reader_zone,
     settings_page,
     zone,
@@ -1701,27 +1700,26 @@ class Web:
             space = next((x for x in spaces if x["id"] == here), None)
             if space is not None:  # (a circle: its feed, its chat, its members; nothing of the account's)
                 q = space["id"]
-                dot = f" <b class=dot>{space['unread']}</b>" if space["unread"] else ""
-                navs = [f"<a href=/app/circle/{q}>Feed</a>"] if self._part("social") else []
-                navs += [f"<a href=/app/groups/circle-{q}>Chat{dot}</a>"] if self._part("chat") else []
-                navs += [f"<a href=/app/circle/{q}/members>Members</a>"]
+                navs = [nav_link(f"/app/circle/{q}", "Feed", "feed")] if self._part("social") else []
+                navs += [nav_link(f"/app/groups/circle-{q}", "Chat", "chat", space["unread"])] if self._part("chat") else []
+                navs += [nav_link(f"/app/circle/{q}/members", "Members", "people")]
                 top = f"<span class=space-title>🔒 {_e(space['name'])}</span>"
             else:
                 navs = [x for part in self.parts for x in part.nav(acct, sess)]
-                navs += ["<a href=/app/people>People</a>"]
+                navs += [nav_link("/app/people", "People", "people")]
                 notices = self.admin.notices(acct)
                 if notices:  # (decisions about their content: coulomb.moderation)
                     n = self.admin.unseen(acct)
-                    navs += [f"<a href=/app/notices>Notices{f' <b class=dot>{n}</b>' if n else ''}</a>"]
+                    navs += [nav_link("/app/notices", "Notices", "flag", n)]
                 if self.admin.staff(acct):
                     n = len(self.host.mod.reports())
-                    navs += [f"<a href=/app/admin>Moderation{f' <b class=dot>{n}</b>' if n else ''}</a>"]
+                    navs += [nav_link("/app/admin", "Moderation", "shield", n)]
                 if self._part("social"):  # (no circles yet: where to start one; or one to join)
                     n = invited
                     if n or not spaces:
-                        navs += [f"<a href=/app/circles>Circles{f' <b class=dot>{n}</b>' if n else ''}</a>"]
+                        navs += [nav_link("/app/circles", "Circles", "circles", n)]
                 if not spaces:  # (and the account's settings)
-                    navs += ["<a href=/app/settings>Settings</a>"]
+                    navs += [nav_link("/app/settings", "Settings", "gear")]
                 top = f"<span class=space-title>{ICON['pub']} Public</span>" if spaces else me
             rail = ""
             if spaces:  # (spaces: public and each circle; the account's own things at the bottom)
@@ -1735,7 +1733,7 @@ class Web:
                         f"<a class='space add' href=/app/circles title=Circles aria-label=Circles>{ICON['add']}</a>"
                         f"<a class='space gear' href=/app/settings title=Settings aria-label=Settings>{ICON['gear']}</a>"
                         f"{me}</span></nav>")
-            header = (f"{rail}<header class='site app'>{top}<nav class=site>{''.join(navs)}</nav>"
+            header = (f"{rail}<header class='site app'>{top}<nav class=site>{_here(navs)}</nav>"
                       f"<span class=end>{button(sess, 'logout', 'Sign out', '/app/')}</span></header>")
         else:
             header = "<header class='site app'><a class=me href=/app/><b>Coulomb</b></a></header>"
@@ -1797,6 +1795,18 @@ def _hue(cid: str) -> int:
     return int(cid[:2], 16) % 8
 
 
+def _here(navs: list[str]) -> str:
+    """The menu's links, the one for this page marked (the longest that leads to it; Home only itself)."""
+    path, best = current_path.get(), ""
+    for x in navs:
+        m = re.match(r"<a href=([^ >]+)", x)
+        h = m.group(1) if m else ""
+        if h and (path == h or (h != "/app/" and path.startswith(h.rstrip("/") + "/"))) and len(h) > len(best):
+            best = h
+    return "".join(x.replace(f"<a href={best} ", f"<a href={best} aria-current=page ", 1)
+                   if best and x.startswith(f"<a href={best} ") else x for x in navs)
+
+
 def _initials(name: str) -> str:
     """A circle's square: the first letters of its first two words (an emoji as it is)."""
     words = name.split()
@@ -1825,15 +1835,30 @@ NAV_CSS = (  # (the account and where to go: a bar on top; on a wide screen, a s
     "header.app{max-width:none;margin:0;padding:.45rem .75rem;display:flex;align-items:center;gap:.9rem}"
     "header.app .me{display:flex;align-items:center;gap:.55rem;color:var(--fg);flex:none}"
     "header.app .me:hover{text-decoration:none}header.app .me .avatar~b{display:none}"
-    "header.app nav.site{margin:0;flex:1;min-width:0;flex-wrap:nowrap;overflow-x:auto;gap:.75rem;font-size:.92rem}"
-    "header.app nav.site a{white-space:nowrap}header.app .end{display:none}header.app .end form{margin:0}"
+    "header.app nav.site{margin:0;flex:1;min-width:0;flex-wrap:nowrap;overflow-x:auto;gap:.2rem;font-size:.92rem;"
+    "justify-content:space-around}"
+    # (narrow: each link a square with its icon; its name for screen readers and as its tooltip)
+    "header.app nav.site a{position:relative;flex:none;display:flex;align-items:center;justify-content:center;"
+    "width:2.6rem;height:2.6rem;border-radius:.7rem;color:var(--muted);white-space:nowrap}"
+    "header.app nav.site a:hover{color:var(--fg);background:var(--card);text-decoration:none}"
+    "header.app nav.site a[aria-current]{color:var(--accent);background:var(--card)}"
+    "header.app nav.site a .icon{width:1.45rem;height:1.45rem;flex:none}"
+    "header.app nav.site a>span{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}"
+    "header.app nav.site a .dot{position:absolute;top:.1rem;right:.05rem;min-width:1.05rem;padding:0 .25rem;"
+    "border-radius:.55rem;background:var(--err);color:#fff;font-size:.66rem;line-height:1.05rem;text-align:center}"
+    "header.app .end{display:none}header.app .end form{margin:0}"
     ".sign-out{margin-top:2rem}"
     "@media(min-width:56rem){body.app{display:grid;grid-template-columns:12.5rem minmax(0,1fr);align-items:start}"
     "body.app>header.app{position:sticky;top:0;height:100vh;height:100dvh;flex-direction:column;align-items:stretch;"
     "gap:.2rem;padding:1.2rem .7rem;border-bottom:0;border-right:1px solid var(--line);overflow-y:auto}"
     "body.app>header.app .me{padding:0 .5rem .9rem}body.app>header.app .me .avatar~b{display:inline}"
     "body.app>header.app nav.site{flex:none;flex-direction:column;align-items:stretch;gap:.1rem;overflow:visible;"
-    "font-size:1rem}body.app>header.app nav.site a{padding:.35rem .5rem;border-radius:.4rem}"
+    "font-size:1rem;justify-content:flex-start}body.app>header.app nav.site a{width:auto;height:auto;"
+    "justify-content:flex-start;gap:.6rem;padding:.4rem .5rem;border-radius:.4rem;color:var(--fg)}"
+    "body.app>header.app nav.site a .icon{width:1.2rem;height:1.2rem;color:var(--muted)}"
+    "body.app>header.app nav.site a[aria-current],body.app>header.app nav.site a[aria-current] .icon{color:var(--accent)}"
+    "body.app>header.app nav.site a>span{position:static;width:auto;height:auto;overflow:visible;clip-path:none}"
+    "body.app>header.app nav.site a .dot{position:static;margin-left:auto}"
     "body.app>header.app nav.site a:hover{background:var(--card);text-decoration:none}"
     ".sign-out{display:none}body.app>header.app .end{display:block;margin-top:auto;padding:0 .5rem}body.app>main{width:100%;padding-top:.6rem}}"
 )

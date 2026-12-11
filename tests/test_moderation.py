@@ -185,7 +185,7 @@ def test_moderating_from_the_web(hosted):
     # bob still sees his own post, marked, and a Notices entry with what's new
     _, page = bob.get("/app/")
     assert "something awful" in page and "Not shown on this server: Rule 4: harassment" in page
-    assert "<a href=/app/notices>Notices <b class=dot>1</b></a>" in page and "flash err" not in page
+    assert "Notices</span> <b class=dot>1</b></a>" in page and "flash err" not in page
     assert "Not shown on this server" in bob.get(f"/app/post/{post}")[1]
     assert "/app/notices" not in carol.get("/app/")[1]  # (nothing about hers)
     _, notes = bob.get("/app/notices")

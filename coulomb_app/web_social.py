@@ -29,6 +29,7 @@ from .webpage import (
     _text,
     button,
     csrf,
+    nav_link,
     pics_alts,
     pics_button,
     pics_list,
@@ -74,9 +75,8 @@ class Social(Part):
             self.directory.sync_soon()
 
     def nav(self, acct, sess) -> list[str]:
-        dot = f" <b class=dot>{acct.unseen}</b>" if acct.unseen else ""
-        return ["<a href=/app/>Home</a>", f"<a href=/app/notifications>Notifications{dot}</a>"] + \
-            (["<a href=/app/everyone>Everyone</a>"] if self.engine or self.directory else [])  # (a server's)
+        return [nav_link("/app/", "Home", "home"), nav_link("/app/notifications", "Notifications", "bell", acct.unseen)] + \
+            ([nav_link("/app/everyone", "Everyone", "everyone")] if self.engine or self.directory else [])  # (a server's)
 
     def synced(self, acct):
         acct.unseen = acct.p.unseen()

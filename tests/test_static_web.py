@@ -67,7 +67,7 @@ def test_set_up_post_lock_unlock(tmp_path):
     post(w, "post", text="hello from a static page")
     assert "hello from a static page" in web.get(BASE + "s/alice/index.html").decode()  # (published)
     assert "hello from a static page" in get(w, "/app/")
-    assert ">Settings</a>" in get(w, "/app/") and "Everyone" not in get(w, "/app/")
+    assert "<span>Settings</span></a>" in get(w, "/app/") and "Everyone" not in get(w, "/app/")
 
     assert "Unlock" in post(w, "lock") and w.state() == "locked"
     assert w.handle("GET", "/app/messages", b"", {})[0] == 303  # (nothing but the passphrase while locked)

@@ -43,6 +43,7 @@ from .webpage import (
     day_label,
     day_of,
     gear,
+    nav_link,
     pics_alts,
     pics_button,
     pics_list,
@@ -67,8 +68,7 @@ class Chat(Part):
     home = "/app/messages"
 
     def nav(self, acct, sess) -> list[str]:
-        unread = f" <b class=dot>{acct.unread}</b>" if acct.unread else ""
-        return [f"<a href=/app/messages>Chat{unread}</a>"]
+        return [nav_link("/app/messages", "Chat", "chat", acct.unread)]
 
     def settings(self, acct, sess):
         return [("chat", "Chat", self._settings)]
