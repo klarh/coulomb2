@@ -689,8 +689,9 @@
     const box = $("[data-push]");
     if (!box) return;
     const state = $("[data-push-state]", box), on = $("[data-push-on]", box), off = $("[data-push-off]", box);
+    const test = $("[data-push-test]", box);
     const say = t => { state.textContent = t; state.hidden = !t; };
-    on.hidden = off.hidden = true;
+    on.hidden = off.hidden = test.hidden = true;
     if (!isSecureContext) return say("Notifications need this server at an https:// address.");
     if (!pushable()) return say(apple && !standalone() ? "On iPhone and iPad: install the app first, then turn them on in it."
                                                         : "This browser can't show notifications.");
@@ -700,6 +701,7 @@
     const live = sub && Notification.permission === "granted";
     say(live ? "On in this browser." : "");
     (live ? off : on).hidden = false;
+    test.hidden = !live;
   }
 
   const unb64url = s => Uint8Array.from(atob(s.replace(/-/g, "+").replace(/_/g, "/")), c => c.charCodeAt(0));
@@ -712,13 +714,15 @@
       showApp();
       return;
     }
-    const b = t && t.closest("[data-push-on] button, [data-push-off] button");
+    const b = t && t.closest("[data-push-on] button, [data-push-off] button, [data-push-test] button");
     if (!b) return;
     const form = b.form, key = unb64url(form.closest("[data-push]").dataset.push);
     try {
       const reg = await navigator.serviceWorker.ready;
       let sub = await reg.pushManager.getSubscription();
-      if (form.matches("[data-push-on]")) {
+      if (form.matches("[data-push-test]")) {
+        if (!sub) return void pushState();
+      } else if (form.matches("[data-push-on]")) {
         if (await Notification.requestPermission() !== "granted") return void pushState();
         const opts = {userVisibleOnly: true, applicationServerKey: key};
         try { sub = sub || await reg.pushManager.subscribe(opts); } catch {

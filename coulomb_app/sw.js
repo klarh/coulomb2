@@ -61,8 +61,8 @@ async function what() {
 self.addEventListener("push", (e) => e.waitUntil((async () => {
   const open = await clients.matchAll({type: "window", includeUncontrolled: true});
   for (const c of open) c.postMessage({event: "woken"});
-  if (open.some((c) => c.visibilityState === "visible")) return;
   const w = await what();
+  if (!w.test && open.some((c) => c.visibilityState === "visible")) return;
   await registration.showNotification(w.title || "Coulomb", {
     body: w.body || "New message", tag: "coulomb-new", renotify: true, icon: "/app/icon-192.png",
     data: {url: w.url || "/app/messages"}});

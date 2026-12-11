@@ -1720,6 +1720,21 @@ def test_notifications_in_the_browser(server):
     assert "Browsers getting them: 1" in page
     assert json.loads(alice.get("/app/notify/what")[1]) == {}
 
+    # a test: pushed now, and its notification says so (once)
+    _, page = alice.post("/app/notify/test", endpoint="https://push.example/alice-1", back="/app/settings/app")
+    assert "Test sent." in page and "data-push-test" in page
+    assert [u for u, _ in sent] == ["https://push.example/alice-1"]
+    assert json.loads(alice.get("/app/notify/what")[1])["test"] is True
+    assert json.loads(alice.get("/app/notify/what")[1]) == {}
+    _, page = alice.post("/app/notify/test", endpoint="https://push.example/elsewhere", back="/app/settings/app")
+    assert "no notifications on for this browser" in page and len(sent) == 1
+    push = server.roles["/push"].platforms["webpush"]
+    real, push.request = push.request, lambda *a: (401, b"bad VAPID")
+    _, page = alice.post("/app/notify/test", endpoint="https://push.example/alice-1", back="/app/settings/app")
+    assert "didn&#x27;t take it: web push: HTTP 401" in page or "didn't take it: web push: HTTP 401" in page
+    push.request = real
+    sent.clear()
+
     bob.post("/app/send", identity=a_id, text="lunch?", back="/app/messages/" + a_id)
     server.web.sync_all(wait=True)
     assert [u for u, _ in sent] == ["https://push.example/alice-1"] and sent[0][1]["Authorization"].startswith("vapid ")

@@ -22,18 +22,21 @@ from __future__ import annotations
 
 import json
 import sys
+import time
 from pathlib import Path
 
 from .webpage import _e, csrf
 
 FILE = "notify.json"
 MAX_BROWSERS = 10
+TEST_S = 120  # a test push's notification says so if the browser asks within this long
 
 
 class Notifier:
     def __init__(self, web):
         self.web = web
         self._last: dict[str, tuple[int, int]] = {}  # (name: (unread, unseen) at its last sync)
+        self._tests: dict[str, float] = {}  # (name: when a test push went)
 
     def sender(self):
         """This server's Web Push sender, or None (no push service here)."""
@@ -78,6 +81,25 @@ class Notifier:
         eps = self.endpoints(acct.name)
         self._save(acct.name, [e for e in eps if endpoint is not None and e != endpoint])
 
+    def test(self, acct, endpoint: str) -> str:
+        """A push to this browser now; what went wrong, if it didn't go (ValueError)."""
+        from coulomb.platform_push import Gone
+
+        sender = self.sender()
+        if sender is None or endpoint not in self.endpoints(acct.name):
+            raise ValueError("This server has no notifications on for this browser: turn them off and on again.")
+        self._tests[acct.name] = time.time()
+        try:
+            sender.send({"kind": "webpush", "endpoint": endpoint})
+        except Gone:
+            self._save(acct.name, [e for e in self.endpoints(acct.name) if e != endpoint])
+            raise ValueError("The push service says this browser's subscription has ended: "
+                             "turn notifications off and on again.") from None
+        except Exception as e:  # noqa: BLE001 -- said, not raised
+            self._tests.pop(acct.name, None)
+            raise ValueError(f"The push service didn't take it: {e}") from None
+        return "Test sent."
+
     def synced(self, acct):
         """(After a sync, on the account's thread.) Push to its browsers if there's more than before."""
         if acct.page_device:
@@ -102,11 +124,12 @@ class Notifier:
         if gone:
             self._save(acct.name, [e for e in self.endpoints(acct.name) if e not in gone])
 
-    @staticmethod
-    def what(acct) -> dict:
+    def what(self, acct) -> dict:
         """What a push was about, for the service worker to show."""
         if acct is None or acct.page_device:
             return {}
+        if time.time() - self._tests.pop(acct.name, 0) < TEST_S:
+            return {"title": "Coulomb", "body": "Notifications work.", "url": "/app/settings/app", "test": True}
         n, m = acct.unread, acct.unseen
         if n:
             return {"title": "New messages" if n > 1 else "New message",
@@ -134,7 +157,10 @@ class Notifier:
                 "<button type=button>Turn on in this browser</button></form>"
                 f"<form method=post action=/app/notify/off hidden data-push-off>{csrf(sess)}"
                 "<input type=hidden name=back value=/app/settings/app><input type=hidden name=endpoint>"
-                "<button type=button class=quiet>Turn off in this browser</button></form></div>"
+                "<button type=button class=quiet>Turn off in this browser</button></form>"
+                f"<form method=post action=/app/notify/test hidden data-push-test>{csrf(sess)}"
+                "<input type=hidden name=back value=/app/settings/app><input type=hidden name=endpoint>"
+                "<button type=button class=quiet>Send a test</button></form></div>"
                 + (f"<form method=post action=/app/notify/off>{csrf(sess)}"
                    "<input type=hidden name=back value=/app/settings/app>"
                    f"<p class=muted>Browsers getting them: {n} <button class=quiet>Turn off everywhere</button>"

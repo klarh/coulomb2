@@ -654,6 +654,7 @@ class Web:
             "refresh": (lambda: self._refresh(acct), None),
             "notify/on": (lambda: self.notifier.on(acct, form.get("endpoint", "")), "Notifications on."),
             "notify/off": (lambda: self.notifier.off(acct, form.get("endpoint") or None), "Notifications off."),
+            "notify/test": (lambda: self.notifier.test(acct, form.get("endpoint", "")), None),
             "follow": (lambda: p().follow(form["identity"], self._followable(form["location"])), "Following."),
             "unfollow": (lambda: p().unfollow(form["identity"]), "Unfollowed."),
             "devices/code": (lambda: self._make_code(acct, sess, form), None),
