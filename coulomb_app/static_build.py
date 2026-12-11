@@ -18,7 +18,7 @@ import json
 import sys
 from pathlib import Path
 
-from .hosted import PYODIDE_CDN, STATIC, Web, _asset
+from .hosted import PYODIDE_CDN, STATIC, Web, _asset, pyodide_worker
 
 EVERY_S = 5  # (how often the worker does its background work: it decides what's due)
 
@@ -49,8 +49,7 @@ def build(out: str | Path, base: str = "/", pyodide: str = PYODIDE_CDN) -> Path:
         (out / path[len("/app/"):]).write_bytes(STATIC[path]()[1])
     (out / "static.js").write_bytes(_asset("static.js"))
     config = {"pyodide": pyodide.rstrip("/") + "/", "bundle": base + name, "every": EVERY_S}
-    (out / "worker.js").write_bytes(b"const CONFIG = " + json.dumps(config).encode() + b";\n"
-                                    + _asset("static_worker.js"))
+    (out / "worker.js").write_bytes(pyodide_worker(config, "static_worker.js"))
     for f in ("index.html", "404.html"):
         (out / f).write_text(page(base))
     (out / ".nojekyll").write_bytes(b"")

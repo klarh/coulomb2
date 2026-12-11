@@ -32,6 +32,7 @@ import os
 import platform
 import subprocess
 import sys
+import threading
 from pathlib import Path
 
 MASTER_LEN = 32
@@ -158,12 +159,17 @@ def new_web_kdf() -> dict:
     return {**WEB_KDF, "salt": os.urandom(WEB_SALT_LEN).hex()}
 
 
+_DERIVING = threading.BoundedSemaphore(2)  # (each derivation is 32 MiB and a third of a second: a server
+#   deriving for many requests at once does them two at a time)
+
+
 def web_keys(password: str, kdf: dict) -> tuple[bytes, bytes]:
     """(server key, browser key) from a password, as kdf.js derives them."""
     import hmac
 
-    s = hashlib.scrypt(password.encode(), salt=bytes.fromhex(kdf["salt"]), n=kdf["n"], r=kdf["r"], p=kdf["p"],
-                       maxmem=1 << 26, dklen=32)
+    with _DERIVING:
+        s = hashlib.scrypt(password.encode(), salt=bytes.fromhex(kdf["salt"]), n=kdf["n"], r=kdf["r"], p=kdf["p"],
+                           maxmem=1 << 26, dklen=32)
     return (hmac.new(s, b"coulomb-web/v1 server", hashlib.sha256).digest(),
             hmac.new(s, b"coulomb-web/v1 browser", hashlib.sha256).digest())
 

@@ -5,7 +5,6 @@
 // background work (fetch what's new, publish what's pending).
 // CONFIG (where Pyodide and our Python are) comes first.
 "use strict";
-importScripts(CONFIG.pyodide + "pyodide.js");
 
 const ports = new Set();
 let py = null;
@@ -18,7 +17,7 @@ const held = new Promise((done) => {  // (one device: never two workers on the s
 });
 const ready = (async () => {
   if (!await held) throw new Error("Coulomb is open in another tab.");
-  const p = await loadPyodide({indexURL: CONFIG.pyodide});
+  const p = await loadPinnedPyodide();
   await p.loadPackage(["sqlite3", "hashlib", "pynacl", "cryptography"]);
   const zip = await (await fetch(CONFIG.bundle)).arrayBuffer();
   p.unpackArchive(zip, "zip", {extractDir: "/lib/coulomb-web"});

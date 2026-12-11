@@ -44,7 +44,7 @@ from .identity import EVERY_LOCATION, VerifiedAuthority, verify_identity
 from .ids import is_oid
 from .kv import KV, MemoryKV
 from .store import Store
-from .transport import FetchError, http_request
+from .transport import FetchError, http_request, public_request
 
 MAX_REQUEST = 1024 * 1024
 CLOCK_SKEW_MS = 5 * 60 * 1000
@@ -701,7 +701,7 @@ class Push(Service):
 
     def _webhook(self, ch: dict):
         try:
-            http_request("POST", ch["url"], {"Content-Type": "application/cbor"}, encode({"t": "coulomb.wake"}), 3)
+            public_request("POST", ch["url"], {"Content-Type": "application/cbor"}, encode({"t": "coulomb.wake"}), 3)
         except (FetchError, OSError):
             pass
 

@@ -16,7 +16,9 @@ processes share a store:
     whoever deleted it;
   * `cas` writes only if the current value is the one expected (a site's
     view head, on the content host).
-Expired keys read as absent and are purged lazily.
+Expired keys read as absent; they're deleted as they're met, and all at
+once every PURGE_EVERY_MS (on a write), so keys nobody reads again (a
+nonce, a merge window) don't pile up.
 """
 
 from __future__ import annotations
@@ -26,10 +28,22 @@ from collections.abc import Callable
 
 from .codec import decode, encode
 
+PURGE_EVERY_MS = 60_000
+
 
 class KV:
     def __init__(self, clock: Callable[[], int]):
         self.clock = clock
+        self._purged: int | None = None
+
+    def purge(self):
+        """Delete every expired key."""
+
+    def _tidy(self):
+        now = self.clock()
+        if self._purged is None or now - self._purged >= PURGE_EVERY_MS:
+            self._purged = now
+            self.purge()
 
     # (backends implement these seven)
     def get(self, ns: str, key: str) -> bytes | None: ...
@@ -78,11 +92,20 @@ class MemoryKV(KV):
             row = self._live(ns, key)
             return None if row is None else row[0]
 
+    def purge(self):
+        with self.lock:
+            now = self.clock()
+            for rows in self.data.values():
+                for k in [k for k, (_, exp) in rows.items() if exp is not None and exp <= now]:
+                    del rows[k]
+
     def put(self, ns, key, value, ttl_ms=None):
+        self._tidy()
         with self.lock:
             self.data.setdefault(ns, {})[key] = (bytes(value), self._expires(ttl_ms))
 
     def add(self, ns, key, value, ttl_ms=None):
+        self._tidy()
         with self.lock:
             if self._live(ns, key) is not None:
                 return False
@@ -130,6 +153,7 @@ class SqlKV(KV):
                 "expires BIGINT, PRIMARY KEY (ns, k))" if param == "%s" else
                 "CREATE TABLE IF NOT EXISTS kv (ns TEXT NOT NULL, k TEXT NOT NULL, v BLOB NOT NULL, "
                 "expires INTEGER, PRIMARY KEY (ns, k))")
+        self._x("CREATE INDEX IF NOT EXISTS kv_expires ON kv (expires)")
 
     @property
     def db(self):
@@ -160,12 +184,17 @@ class SqlKV(KV):
         rows, _ = self._x(f"SELECT v FROM kv WHERE ns=? AND k=? AND {self._live_cond()}", ns, key, self.clock())
         return bytes(rows[0][0]) if rows else None
 
+    def purge(self):
+        self._x("DELETE FROM kv WHERE expires IS NOT NULL AND expires <= ?", self.clock())
+
     def put(self, ns, key, value, ttl_ms=None):
+        self._tidy()
         self._x("INSERT INTO kv (ns, k, v, expires) VALUES (?, ?, ?, ?) "
                 "ON CONFLICT (ns, k) DO UPDATE SET v = excluded.v, expires = excluded.expires",
                 ns, key, bytes(value), self._expires(ttl_ms))
 
     def add(self, ns, key, value, ttl_ms=None):
+        self._tidy()
         now = self.clock()
         self._x("DELETE FROM kv WHERE ns=? AND k=? AND expires IS NOT NULL AND expires <= ?", ns, key, now)
         _, n = self._x("INSERT INTO kv (ns, k, v, expires) VALUES (?, ?, ?, ?) ON CONFLICT (ns, k) DO NOTHING",

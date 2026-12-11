@@ -72,6 +72,57 @@ def _read(r, url: str) -> bytes:
     return data
 
 
+def public_request(method: str, url: str, headers: dict | None = None, body: bytes | None = None,
+                   timeout: float = 10) -> tuple[int, bytes]:
+    """`http_request` to a URL that anyone may name (a push endpoint, a
+    webhook): https only, no redirects, and only to a public address, checked
+    on the connection itself (so a name that resolves elsewhere at connect
+    time, or a redirect, can't point this server at itself or its network)."""
+    import http.client
+    import ipaddress
+    import socket
+    import ssl
+
+    u = urllib.parse.urlsplit(url)
+    if u.scheme != "https" or not u.hostname:
+        raise FetchError(f"{url}: https only")
+
+    def public(ip: str) -> bool:
+        a = ipaddress.ip_address(ip.split("%")[0])
+        return (getattr(a, "ipv4_mapped", None) or a).is_global
+
+    class Conn(http.client.HTTPSConnection):
+        def connect(self):  # (to the addresses checked: resolving again could give others)
+            err: OSError = FetchError(f"{url}: not a public address")
+            for fam, kind, proto, _, addr in socket.getaddrinfo(self.host, self.port, type=socket.SOCK_STREAM):
+                if not public(addr[0]):
+                    continue
+                s = socket.socket(fam, kind, proto)
+                s.settimeout(self.timeout)
+                try:
+                    s.connect(addr)
+                except OSError as e:
+                    s.close()
+                    err = e
+                    continue
+                self.sock = self._context.wrap_socket(s, server_hostname=self.host)
+                return
+            raise err
+
+    conn = Conn(u.hostname, u.port or 443, timeout=timeout, context=ssl.create_default_context())
+    try:
+        path = (u.path or "/") + (f"?{u.query}" if u.query else "")
+        conn.request(method, path, body=body, headers=headers or {})
+        r = conn.getresponse()
+        return r.status, _read(r, url)
+    except (http.client.HTTPException, OSError) as e:
+        if isinstance(e, FetchError):
+            raise
+        raise FetchError(f"{method} {url}: {e}") from e
+    finally:
+        conn.close()
+
+
 class _Redirects(urllib.request.HTTPRedirectHandler):
     def __init__(self, allow):
         self.allow = allow

@@ -103,7 +103,7 @@ ROLES = ("inbox", "prekeys", "sequencer", "witness", "push", "host", "release")
 AGG_ROLES = ("heads", "query", "cache")  # aggregation (C.A): only when named, with a trusted set
 CORS = {"Access-Control-Allow-Origin": "*", "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
         "Access-Control-Allow-Headers": "Content-Type", "Access-Control-Max-Age": "86400"}
-STATUS = {200: "200 OK", 204: "204 No Content", 303: "303 See Other", 403: "403 Forbidden", 404: "404 Not Found",
+STATUS = {200: "200 OK", 204: "204 No Content", 303: "303 See Other", 400: "400 Bad Request", 403: "403 Forbidden", 404: "404 Not Found",
           405: "405 Method Not Allowed", 413: "413 Payload Too Large", 500: "500 Internal Server Error"}
 
 
@@ -322,6 +322,13 @@ def _respond(roles, method, path, body, headers, web, info):
 REQUEST_TIMEOUT_S = 60  # a socket idle this long is closed (waits inside the server, as long polls do, don't count)
 
 
+def body_length(v) -> int | None:
+    """A request's Content-Length as a count of bytes; None when it isn't one
+    (negative, or not a number: reading "-1" bytes would read everything)."""
+    v = (v or "0").strip()
+    return int(v) if v.isascii() and v.isdigit() else None
+
+
 def max_request(roles: dict[str, Service]) -> int:
     return max(s.max_request for s in roles.values())
 
@@ -338,7 +345,10 @@ def wsgi_app(roles: dict[str, Service], web=None, info: dict | None = None, site
     limit = 0 if sites else max(max_request(roles), web.max_request if web else 0)
 
     def app(environ, start_response):
-        n = int(environ.get("CONTENT_LENGTH") or 0)
+        n = body_length(environ.get("CONTENT_LENGTH"))
+        if n is None:
+            start_response(STATUS[400], list(CORS.items()))
+            return [b""]
         if n > limit:
             start_response(STATUS[413], list(CORS.items()))
             return [b""]
@@ -410,10 +420,13 @@ def serve(roles: dict[str, Service], host: str = "127.0.0.1", port: int = 8080,
         timeout = REQUEST_TIMEOUT_S
 
         def _go(self, method):
-            n = int(self.headers.get("Content-Length") or 0)
-            if n > limit:
-                self.send_response(413)
+            n = body_length(self.headers.get("Content-Length"))
+            if n is None or n > limit:
+                self.send_response(400 if n is None else 413)
+                self.send_header("Content-Length", "0")
+                self.send_header("Connection", "close")
                 self.end_headers()
+                self.close_connection = True
                 return
             status, headers, out = respond(roles, method, self.path, self.rfile.read(n) if n else b"",
                                            peer_headers(self.headers, self.client_address[0], trust_proxy),
@@ -447,7 +460,23 @@ def serve(roles: dict[str, Service], host: str = "127.0.0.1", port: int = 8080,
 
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         ctx.load_cert_chain(*tls)
-        srv.socket = ctx.wrap_socket(srv.socket, server_side=True)
+
+        class TLS(Server):
+            def finish_request(self, request, client_address):
+                # (the handshake in the request's own thread, with a deadline:
+                # on the listening socket, one silent client would hold up all)
+                request.settimeout(REQUEST_TIMEOUT_S)
+                try:
+                    request = ctx.wrap_socket(request, server_side=True)
+                except (ssl.SSLError, OSError):
+                    return
+                try:  # (wrapping took over the socket: this one is closed here)
+                    super().finish_request(request, client_address)
+                finally:
+                    request.close()
+
+        srv.server_close()
+        srv = TLS((host, port), H)
     srv.serve_forever()
 
 
@@ -662,14 +691,14 @@ def parse_args(argv=None):
                    help="a command of an older coulomb that opens accounts moved here from it "
                         "(e.g. 'uvx --from coulomb==0.9 coulomb-app'; coulomb_app.archive)")
     p.add_argument("--web-remember-days", type=int, default=30, metavar="N",
-                   help="--web keeps browsers signed in for N days, across restarts (0: until a restart)")
+                   help="--web keeps browsers signed in for N days, across restarts (0: 12 hours, until a restart)")
     p.add_argument("--web-apps", default="social,chat", metavar="A,B",
                    help="--web's parts: social (posts, sites, Everyone), chat (messages)")
     p.add_argument("--web-browser-device", action="store_true",
                    help="--web's pages run each account's browser device (messages in the page, design C.L.7; "
                         "loads Pyodide, see --web-pyodide)")
     p.add_argument("--web-pyodide", metavar="URL", default=None,
-                   help="where --web-browser-device pages load Pyodide from (a URL ending in /; default: jsDelivr)")
+                   help="where --web-browser-device pages load Pyodide from (a URL ending in /; default: jsDelivr, its files checked against pinned hashes)")
     p.add_argument("--quota-mb", type=int, default=1024, help="bytes per site on the content host, in MB")
     p.add_argument("--tenant", action="append", default=[], metavar="ID=URL",
                    help="serve this identity (found at URL); repeatable")

@@ -114,6 +114,22 @@ def _asset(name: str) -> bytes:
 
 COOKIE = "coulomb_session"
 PYODIDE_CDN = "https://cdn.jsdelivr.net/pyodide/v0.27.7/full/"  # (--web-pyodide: where pages load Pyodide)
+PYODIDE_PINS = {  # (its files' hashes: a page loading it from the CDN checks them, pyodide_pinned.js)
+    "pyodide.js": "sha256-tMsjpTq6GcIhZZuftAovGCgdaFaR3AZkf7Cv0Ggbr5g=",
+    "pyodide.asm.js": "sha256-a0yQ3ltxcoc/BPIYhNDp0idOMF/jIRZVj+Pk++NhjVE=",
+    "pyodide.asm.wasm": "sha256-pQ3RhD+AWgt8RbYQN+4Neybf6F7+DhjvlaNK0k5AH18=",
+    "python_stdlib.zip": "sha256-FmEVNHJuXYrCvY+SZBCy3LjW9JqiSRNGNTO0V6IRXBY=",
+    "pyodide-lock.json": "sha256-nEW5FgAadQ9BAvwodJTz6rIVkJx1NcYmog24D9YzPiw=",
+}
+
+
+def pyodide_worker(config: dict, worker: str) -> bytes:
+    """A worker that loads Pyodide (config["pyodide"]): CONFIG, the loader,
+    the worker. From the CDN, its files are checked against the pins."""
+    if config["pyodide"] == PYODIDE_CDN:
+        config = {**config, "pins": PYODIDE_PINS}
+    return (b"const CONFIG = " + json.dumps(config).encode() + b";\n" + _asset("pyodide_pinned.js")
+            + b"\n" + _asset(worker))
 # how much an account trusts this server (C.L.7): its own choice, at sign-up and on Devices
 BROWSER_SYNC_S = 20  # (how often an open page's browser device syncs)
 BUNDLED = ("coulomb", "microblog", "chat", "coulomb_app")  # (the Python a browser device runs)
@@ -122,6 +138,9 @@ SYNC_EVERY_S = 20  # an account with a page open fetches this often (what's not 
 IDLE_SYNC_S = 600  # with no page open: this often; a wake-up (push, a followed site here) syncs at once
 ACTIVE_S = 60  # a page counts as open this long after its last request (its long poll asks every ≤25 s)
 TICK_S = 1.0  # how often the background looks for an account that's due
+SESSION_S = 12 * 3600  # a sign-in that isn't remembered (remember_days = 0) lasts this long
+SESSIONS_MAX = 20  # sign-ins kept per account: a new one past these ends the oldest
+SWEEP_S = 60  # how often ended sign-ins, and accounts no sign-in holds, are let go
 DEVICES_EVERY_S = 5  # how often an open Devices page with a code out asks whether its device has come
 EVENTS_WAIT_S = 25  # how long GET /app/events waits for a change before answering "nothing new"
 MAX_FORM = 64 * 1024
@@ -210,8 +229,9 @@ class Account:
 
 
 class Session:
-    def __init__(self, name: str, token: str, csrf: str | None = None):
+    def __init__(self, name: str, token: str, csrf: str | None = None, expires: float | None = None):
         self.name, self.token = name, token
+        self.expires = expires if expires is not None else time.time() + SESSION_S
         self.csrf = csrf or secrets.token_urlsafe(16)
         self.flash: tuple[str, str] | None = None
         self.pairing: dict | None = None  # an add-device code being shown
@@ -284,6 +304,7 @@ class Web:
         self._by_mailbox: dict[bytes, Account] = {}
         self._by_site: dict[str, set[Account]] = {}
         self._parts_at = 0.0
+        self._swept = 0.0
         if isinstance(self.roles.get("/push"), Push):
             self.roles["/push"].on_mailbox.append(self._mailbox_woken)
         if self.host is not None:
@@ -353,6 +374,9 @@ class Web:
         if wait:
             for f in futs:
                 f.result()
+        if now - self._swept >= SWEEP_S:
+            self._swept = now
+            self.sweep(now)
         if now - self._parts_at >= self.sync_every:
             self._parts_at = now
             for part in self.parts:
@@ -701,11 +725,10 @@ class Web:
 
     def _suspended(self, sess: Session, d: dict):
         """A suspended account's session ends; it's told why."""
-        self.sessions.pop(sess.token, None)
-        self._session_file(sess.token).unlink(missing_ok=True)
-        acct = self.accounts.pop(sess.name, None)
+        self._end(sess)
+        acct = self.accounts.get(sess.name)
         if acct is not None:
-            acct.close()
+            self._unload(acct)
         return 200, {"Content-Type": "text/html; charset=utf-8", "Set-Cookie": self._cookie("", 0)}, \
             self._page(None, "Coulomb", self._suspension_note(d))[2]
 
@@ -733,8 +756,47 @@ class Web:
         for part in headers.get("cookie", "").split(";"):
             k, _, v = part.strip().partition("=")
             if k == self.cookie_name and v:
-                return self.sessions.get(v) or self._restore(v)
+                sess = self.sessions.get(v) or self._restore(v)
+                if sess is not None and sess.expires < time.time():
+                    self._end(sess)
+                    return None
+                return sess
         return None
+
+    def _end(self, sess: Session):
+        """A sign-in over (signed out, expired, ended for another)."""
+        with self.lock:
+            self.sessions.pop(sess.token, None)
+        self._session_file(sess.token).unlink(missing_ok=True)
+
+    def _unload(self, acct: Account):
+        """An account no sign-in holds any more, let go: it stops syncing until it's signed in to again."""
+        with self.lock:
+            if self.accounts.get(acct.name) is acct:
+                del self.accounts[acct.name]
+        with self._index:
+            if acct.mailbox is not None and self._by_mailbox.get(acct.mailbox) is acct:
+                del self._by_mailbox[acct.mailbox]
+            for held in self._by_site.values():
+                held.discard(acct)
+        acct.close()
+
+    def sweep(self, now: float | None = None):
+        """Ended sign-ins, and the accounts none holds (idle a while), let go."""
+        now = time.time() if now is None else now
+        with self.lock:
+            gone = [s for s in self.sessions.values() if s.expires < now]
+        for sess in gone:
+            self._end(sess)
+        with self.lock:
+            held = {s.name for s in self.sessions.values()}
+            idle = [a for a in self.accounts.values()
+                    if a.name not in held and not a.syncing and now - a.seen >= ACTIVE_S]
+            for a in idle:  # (out at once: a sign-in now loads it afresh)
+                del self.accounts[a.name]
+        for acct in idle:
+            self._unload(acct)
+        self._prune_sessions()
 
     def _cookie(self, token: str, max_age: int | None = None) -> str:
         c = f"{self.cookie_name}={token}; Path={'/' if self.secure else '/app'}; HttpOnly; SameSite=Lax"
@@ -752,13 +814,18 @@ class Web:
     def _start(self, name: str, key: bytes, recovery: list[str] | None = None,
                flash: tuple[str, str] | None = None) -> tuple[int, dict, bytes]:
         token = secrets.token_urlsafe(32)
-        sess = self.sessions[token] = Session(name, token)
+        sess = Session(name, token, expires=time.time() + (self.remember_s or SESSION_S))
+        with self.lock:
+            mine = sorted((s for s in self.sessions.values() if s.name == name), key=lambda s: s.expires)
+            self.sessions[token] = sess
+        for old in mine[:max(0, len(mine) + 1 - SESSIONS_MAX)]:
+            self._end(old)
         sess.recovery, sess.flash = recovery, flash
         if self.remember_s:
             f = self._session_file(token)
             f.parent.mkdir(parents=True, exist_ok=True)
             sealed = self._token_vault(token).seal(key, name.encode())
-            write_atomic(f, json.dumps({"name": name, "csrf": sess.csrf, "expires": time.time() + self.remember_s,
+            write_atomic(f, json.dumps({"name": name, "csrf": sess.csrf, "expires": sess.expires,
                                         "key": base64.b64encode(sealed).decode()}).encode(), mode=0o600)
         self.sync_all()  # (the first fetch starts now, in the background)
         return 303, {"Location": "/app/recovery" if recovery else "/app/",
@@ -783,7 +850,7 @@ class Web:
         except ValueError:  # the account was recreated since: forget the session
             f.unlink(missing_ok=True)
             return None
-        sess = self.sessions[token] = Session(name, token, rec.get("csrf"))
+        sess = self.sessions[token] = Session(name, token, rec.get("csrf"), rec["expires"])
         return sess
 
     def _prune_sessions(self):
@@ -798,16 +865,13 @@ class Web:
                 f.unlink(missing_ok=True)
 
     def _signed_out(self, sess: Session):
-        self.sessions.pop(sess.token, None)
+        self._end(sess)
         return 303, {"Location": "/app/", "Set-Cookie": self._cookie("", 0)}, b""
 
     def _logout(self, sess: Session, acct: Account):
-        self.sessions.pop(sess.token, None)
-        self._session_file(sess.token).unlink(missing_ok=True)
+        self._end(sess)
         if not any(s.name == sess.name for s in self.sessions.values()):
-            with self.lock:
-                self.accounts.pop(sess.name, None)
-            acct.close()
+            self._unload(acct)
         return 303, {"Location": "/app/", "Set-Cookie": self._cookie("", 0)}, b""
 
     # --- accounts ---------------------------------------------------------------------------
@@ -854,8 +918,8 @@ class Web:
         if path == "/app/page-worker.js":
             config = {"pyodide": self.pyodide, "bundle": self._bundle_url(),
                       "every": BROWSER_SYNC_S}
-            src = b"const CONFIG = " + json.dumps(config).encode() + b";\n" + _asset("page_worker.js")
-            return 200, {"Content-Type": "text/javascript; charset=utf-8", **cache}, src
+            return 200, {"Content-Type": "text/javascript; charset=utf-8", **cache}, \
+                pyodide_worker(config, "page_worker.js")
         return 200, {"Content-Type": "application/zip", "Cache-Control": "public, max-age=31536000, immutable",
                      "X-Content-Type-Options": "nosniff"}, self._python_bundle()
 
@@ -1117,31 +1181,36 @@ class Web:
         if not NAME.match(name) or not (self.base / name).is_dir():
             return self._page(None, "Coulomb", self._welcome(error=wrong))
         now = time.monotonic()
-        recent = [t for t in self.failures.get(name, []) if now - t < PAUSE_S]
-        with self.lock:
+        with self.lock:  # (a try counts as failed until it succeeds: tries at once can't all slip in)
+            recent = [t for t in self.failures.get(name, []) if now - t < PAUSE_S]
             self.all_failures = [t for t in self.all_failures if now - t < ALL_PAUSE_S]
-            busy = len(self.all_failures) >= ALL_TOO_MANY
-        if busy:
-            return self._page(None, "Coulomb", self._welcome(error="Too many tries: wait a moment."))
-        if len(recent) >= TOO_MANY:
-            return self._page(None, "Coulomb", self._welcome(error="Too many tries: wait a minute."))
+            pause = ("Too many tries: wait a moment." if len(self.all_failures) >= ALL_TOO_MANY else
+                     "Too many tries: wait a minute." if len(recent) >= TOO_MANY else None)
+            if pause is None:
+                self.failures[name] = [*recent, now]
+                self.all_failures.append(now)
+        if pause is not None:
+            return self._page(None, "Coulomb", self._welcome(error=pause))
+
+        def passed():
+            with self.lock:
+                self.failures.pop(name, None)
+                if now in self.all_failures:
+                    self.all_failures.remove(now)
+
         try:
             key = self._unwrap(name, form)
+            passed()
             gone = self.admin.suspension(name)
             if gone is not None:  # (the passphrase was right: they're told why, and nothing is loaded)
                 return self._page(None, "Coulomb", self._suspension_note(gone))
             if self.moves.away(name):
                 return self.moves.moved_page(name, form)
             if not self.moves.current(name):  # (a folder an older version left: web_move)
-                self.failures.pop(name, None)
                 return self.moves.upgrade(name, form)
             self._load(name, lambda c: c.unlock_key(key))
         except (ValueError, SecretsError):
-            self.failures[name] = [*recent, now]
-            with self.lock:
-                self.all_failures.append(now)
             return self._page(None, "Coulomb", self._welcome(error=wrong))
-        self.failures.pop(name, None)
         return self._start(name, key)
 
     def _kdf_for(self, name: str) -> dict:

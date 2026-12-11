@@ -1,7 +1,9 @@
 """The server's defences (an audit, 2026-12): sites are sandboxed, or served
 from an address of their own; form redirects stay on our pages; forms
 posted from other sites are refused; web accounts can't make the server
-fetch from this machine or its network; responses have a size limit."""
+fetch from this machine or its network; responses have a size limit. A
+second (2026-12): push endpoints, request sizes, TLS handshakes, sign-in
+tries, sessions, expired keys, Pyodide from the CDN."""
 
 import http.server
 import threading
@@ -270,3 +272,165 @@ def test_guessing_across_names_is_capped_too(server, monkeypatch):
     server.web.all_failures.clear()
     _, page = b.post("/app/login", name="alice", password="correct horse")
     assert "Too many tries" not in page
+
+
+# --- a second audit (2026-12): what anyone, with no account, can make the server do ----------------------
+
+
+def test_push_endpoints_are_reached_only_on_public_addresses(local_http):
+    from coulomb.transport import public_request
+
+    port = local_http.rsplit(":", 1)[1]
+    for url in (f"https://127.0.0.1:{port}/", f"https://localhost:{port}/", "https://[::1]/",
+                "https://[::ffff:127.0.0.1]/", "https://169.254.169.254/latest/", "https://10.1.2.3/",
+                local_http + "/"):
+        with pytest.raises(FetchError, match="not a public address|https only"):
+            public_request("POST", url, {}, b"", 2)
+
+
+def test_push_webhooks_and_web_push_use_the_public_only_client(monkeypatch):
+    from coulomb import platform_push, services
+    from coulomb.crypto import SigningKey
+
+    seen = []
+    monkeypatch.setattr(services, "public_request", lambda *a, **k: seen.append(a[1]) or (200, b""))
+    p = services.Push(SigningKey.generate())
+    p._webhook({"kind": "webhook", "url": "https://hook.example/"})
+    assert seen == ["https://hook.example/"]
+    assert platform_push.WebPush(b"s" * 32, "https://x.example/").request is transport.public_request
+
+
+@pytest.mark.parametrize("length", ["-1", "1e9", "abc", " -5", "٣"])
+def test_a_body_length_that_isnt_one_is_refused(length):
+    import io
+
+    from coulomb.crypto import SigningKey
+    from coulomb.serve import body_length
+
+    assert body_length(length) is None
+    read = []
+
+    class Body(io.BytesIO):
+        def read(self, *a):
+            read.append(a)
+            return super().read(*a)
+
+    from coulomb.services import Witness
+
+    status = []
+    app = wsgi_app({"/witness": Witness(SigningKey.generate(), None)})
+    app({"REQUEST_METHOD": "POST", "PATH_INFO": "/x", "CONTENT_LENGTH": length, "wsgi.input": Body(b"x" * 100)},
+        lambda s, h: status.append(s))
+    assert status == ["400 Bad Request"] and not read
+    assert body_length("12") == 12 and body_length("") == 0 and body_length(None) == 0
+
+
+def test_sign_ins_at_once_count_against_the_limit(server, monkeypatch):
+    from coulomb_app import hosted
+
+    b = Browser(server)
+    b.post("/app/signup", name="alice", password="correct horse")
+    b.post("/app/logout")
+    gate, tried = threading.Event(), []
+
+    def slow(name, form):
+        tried.append(name)
+        gate.wait(10)
+        raise ValueError("wrong")
+
+    monkeypatch.setattr(server.web, "_unwrap", slow)
+    pages = []
+    ts = [threading.Thread(target=lambda: pages.append(Browser(server).post("/app/login", name="alice",
+                                                                             password="guess")[1]))
+          for _ in range(3 * hosted.TOO_MANY)]
+    for t in ts:
+        t.start()
+    for _ in range(200):
+        if len(pages) >= len(ts) - hosted.TOO_MANY:
+            break
+        threading.Event().wait(0.02)
+    gate.set()
+    for t in ts:
+        t.join()
+    assert len(tried) == hosted.TOO_MANY  # (the rest were refused while those were still being tried)
+    assert sum("Too many tries" in p for p in pages) == len(ts) - hosted.TOO_MANY
+
+
+def test_password_derivations_two_at_a_time(monkeypatch):
+    from coulomb_app import secrets as sec
+
+    now, most, lock = [0], [0], threading.Lock()
+    real = sec.hashlib.scrypt
+
+    def counting(*a, **k):
+        with lock:
+            now[0] += 1
+            most[0] = max(most[0], now[0])
+        threading.Event().wait(0.05)
+        with lock:
+            now[0] -= 1
+        return real(*a, **k)
+
+    monkeypatch.setattr(sec.hashlib, "scrypt", counting)
+    kdf = {**sec.new_web_kdf(), "n": 1 << 4}
+    ts = [threading.Thread(target=sec.web_keys, args=("pw", kdf)) for _ in range(8)]
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join()
+    assert most[0] == 2
+
+
+def test_sign_ins_end_and_accounts_are_let_go(server, monkeypatch):
+    import time
+
+    from coulomb_app import hosted
+
+    a = Browser(server)
+    a.post("/app/signup", name="alice", password="correct horse")
+    assert "alice" in server.web.accounts
+    sess = next(iter(server.web.sessions.values()))
+    sess.expires = time.time() - 1  # (its time is up)
+    assert "Sign in" in a.get("/app/")[1]
+    assert not server.web.sessions and not list((server.tmp / "web" / "_sessions").glob("*.json"))
+    server.web.sweep(time.time() + hosted.ACTIVE_S)
+    assert "alice" not in server.web.accounts  # (no sign-in holds it: let go)
+    assert "Sign out" in a.post("/app/login", name="alice", password="correct horse")[1]
+    assert "alice" in server.web.accounts
+
+    # an expired sign-in no page asks about is ended by the sweep too
+    next(iter(server.web.sessions.values())).expires = time.time() - 1
+    server.web.sweep(time.time() + hosted.ACTIVE_S)
+    assert not server.web.sessions and "alice" not in server.web.accounts
+
+    # and an account keeps SESSIONS_MAX sign-ins at most
+    monkeypatch.setattr(hosted, "SESSIONS_MAX", 3)
+    bs = [Browser(server) for _ in range(5)]
+    for b in bs:
+        b.post("/app/login", name="alice", password="correct horse")
+    assert len(server.web.sessions) == 3
+    assert "Sign in" in bs[0].get("/app/")[1] and "Sign out" in bs[-1].get("/app/")[1]
+
+
+def test_expired_keys_are_deleted(tmp_path):
+    from coulomb.kv import PURGE_EVERY_MS, open_kv
+
+    t = [1000]
+    kv = open_kv(f"sqlite:///{tmp_path}/kv.db", lambda: t[0])
+    for i in range(50):
+        assert kv.add("nonces", f"n{i}", b"", 100)
+    kv.put("keep", "k", b"v")
+    t[0] += PURGE_EVERY_MS
+    kv.add("nonces", "fresh", b"", 100)  # (a write, a while on: the expired ones go)
+    rows, _ = kv._x("SELECT ns, k FROM kv ORDER BY ns, k")
+    assert rows == [("keep", "k"), ("nonces", "fresh")]
+
+
+def test_pyodide_from_the_cdn_is_checked():
+    from coulomb_app.hosted import PYODIDE_CDN, PYODIDE_PINS, pyodide_worker
+
+    js = pyodide_worker({"pyodide": PYODIDE_CDN, "bundle": "/b.zip", "every": 20}, "page_worker.js").decode()
+    assert '"pins"' in js and PYODIDE_PINS["pyodide.asm.wasm"] in js and "pyodide-lock.json" in js
+    assert "importScripts(CONFIG.pyodide" not in js  # (only through the checked loader)
+    own = pyodide_worker({"pyodide": "/pyodide/", "bundle": "/b.zip", "every": 20}, "page_worker.js").decode()
+    assert '"pins"' not in own  # (an operator's own copy: as is)

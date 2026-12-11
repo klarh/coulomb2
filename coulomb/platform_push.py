@@ -29,7 +29,7 @@ from typing import ClassVar
 
 from . import der, p256, rsa
 from .hpke import hkdf
-from .transport import FetchError, http_request
+from .transport import FetchError, http_request, public_request
 
 WAKE = {"t": "coulomb.wake"}
 
@@ -55,7 +55,7 @@ class WebPush:
     kind = "webpush"
     TTL_S = 12 * 3600  # how long a VAPID token is good for (the most push services take is 24 h)
 
-    def __init__(self, seed: bytes, contact: str, clock: Callable[[], float] = time.time, request=http_request):
+    def __init__(self, seed: bytes, contact: str, clock: Callable[[], float] = time.time, request=public_request):
         self._d = p256.from_seed(hkdf(seed, b"coulomb-vapid/v1"))
         self.public = p256.public_key(self._d)  # (applicationServerKey, for subscribing)
         self.contact, self.clock, self.request = contact, clock, request

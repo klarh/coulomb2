@@ -5,12 +5,11 @@
 // {id, ok} or {id, error, kind} out. While a page is open it syncs every
 // CONFIG.every seconds.
 "use strict";
-importScripts(CONFIG.pyodide + "pyodide.js");
 
 const ports = new Set();
 let handle = null;
 const ready = (async () => {
-  const py = await loadPyodide({indexURL: CONFIG.pyodide});
+  const py = await loadPinnedPyodide();
   await py.loadPackage(["sqlite3", "hashlib", "pynacl", "cryptography"]);
   const zip = await (await fetch(CONFIG.bundle, {credentials: "same-origin"})).arrayBuffer();
   py.unpackArchive(zip, "zip", {extractDir: "/lib/coulomb-web"});
