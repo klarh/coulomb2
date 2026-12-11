@@ -266,6 +266,9 @@ class Web:
         from .web_move import Moves
 
         self.moves = Moves(self)  # (renaming, moving to and from other servers and versions)
+        from .web_notify import Notifier
+
+        self.notifier = Notifier(self)  # (Web Push to the browsers of accounts held here)
         from .archive import Movers
 
         self.movers = Movers(self.base / "_moved.cbor",  # (who moved here from an older version: archive)
@@ -439,6 +442,7 @@ class Web:
             self._page_news(acct)
             for part in self.parts:
                 part.synced(acct)
+            self.notifier.synced(acct)
             self._reindex(acct)
             acct.sync_error = None
             self._about(acct)
@@ -537,6 +541,9 @@ class Web:
             return self._page(sess, "Coulomb", f"<p class=muted data-device>Opening…</p>"
                                                f"<div data-device-key hidden>{button(sess, 'logout', 'Sign in again', '/app/')}"
                                                f" to open this here.</div>", wide=True)
+        if route == "notify/what":  # (for the service worker, when a push came)
+            return 200, {"Content-Type": "application/json", "Cache-Control": "no-store"}, \
+                json.dumps(self.notifier.what(acct)).encode()
         if route == "people":
             return self._page(sess, "People", acct.run(self._people, acct, sess))
         if route in MOVED:  # (old addresses of settings)
@@ -622,6 +629,8 @@ class Web:
         p = lambda: acct.p
         own = {  # (the shell's; none of them publishes anything but follows and the profile)
             "refresh": (lambda: self._refresh(acct), None),
+            "notify/on": (lambda: self.notifier.on(acct, form.get("endpoint", "")), "Notifications on."),
+            "notify/off": (lambda: self.notifier.off(acct, form.get("endpoint") or None), "Notifications off."),
             "follow": (lambda: p().follow(form["identity"], self._followable(form["location"])), "Following."),
             "unfollow": (lambda: p().unfollow(form["identity"]), "Unfollowed."),
             "devices/code": (lambda: self._make_code(acct, sess, form), None),
@@ -1371,7 +1380,7 @@ class Web:
         """Settings, by what they're about: this identity's public face, its
         devices, labels, signing in here (and what the parts add)."""
         fns = {"profile": self._profile_tab, "devices": self._devices, "labels": self._labelers,
-               "sign-in": lambda a, s: self._password_form(s), "archive": self._archive_tab}
+               "sign-in": lambda a, s: self._password_form(s), "archive": self._archive_tab, "app": self._app_tab}
         tabs = [(slug, label, fns[slug]) for slug, label in SETTINGS]
         for part in self.parts:
             tabs += part.settings(acct, sess)
@@ -1521,6 +1530,12 @@ class Web:
                            base64.b64encode(pic).decode() if pic else None,
                            remove_avatar=form.get("remove") == "1" and pic is None)
         self._about(acct)  # (the header's name and picture)
+
+    def _app_tab(self, acct: Account, sess: Session) -> str:
+        """This browser: installing the app (app.js says how, here), notifications (web_notify)."""
+        return ("<h2>Install</h2><div data-install><p class=muted data-install-state>…</p>"
+                "<p><button type=button data-install-go hidden>Install</button></p></div>"
+                + self.notifier.section(acct, sess))
 
     def _archive_tab(self, acct: Account, sess: Session) -> str:
         """Moving: a new name, another server, an archive (coulomb_app.web_move, archive)."""

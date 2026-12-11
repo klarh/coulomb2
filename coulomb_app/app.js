@@ -661,6 +661,82 @@
     if (ta.value.trim() || (pics && pics.files.length)) ta.form.requestSubmit();
   });
 
+  // --- this browser: installing the app, and notifications (Settings -> App) ----------------------
+  // Where the browser offers to install it (Chrome, Edge, Android), a button does; elsewhere, where
+  // to look. Notifications: subscribed with the server's key (data-push); the server pushes when
+  // there's something new (web_notify), and sw.js shows it.
+  let installer = null;
+  addEventListener("beforeinstallprompt", e => { installer = e; showApp(); });
+  addEventListener("appinstalled", () => { installer = null; showApp(); });
+  const standalone = () => matchMedia("(display-mode: standalone)").matches || navigator.standalone === true;
+  const apple = /iP(hone|ad|od)/.test(navigator.userAgent) || (/Mac/.test(navigator.platform) && navigator.maxTouchPoints > 1);
+  const pushable = () => "serviceWorker" in navigator && "PushManager" in window && "Notification" in window;
+
+  function showApp() {
+    const box = $("[data-install]");
+    if (box) {
+      const state = $("[data-install-state]", box);
+      $("[data-install-go]", box).hidden = !installer || standalone();
+      state.textContent = !isSecureContext ? "Installing needs this server at an https:// address." :
+        standalone() ? "Installed." : installer ? "" :
+        apple ? "Share, then Add to Home Screen." : "From the browser's menu: Install app, or Add to Home screen.";
+      state.hidden = !state.textContent;
+    }
+    pushState().catch(() => {});
+  }
+
+  async function pushState() {
+    const box = $("[data-push]");
+    if (!box) return;
+    const state = $("[data-push-state]", box), on = $("[data-push-on]", box), off = $("[data-push-off]", box);
+    const say = t => { state.textContent = t; state.hidden = !t; };
+    on.hidden = off.hidden = true;
+    if (!isSecureContext) return say("Notifications need this server at an https:// address.");
+    if (!pushable()) return say(apple && !standalone() ? "On iPhone and iPad: install the app first, then turn them on in it."
+                                                        : "This browser can't show notifications.");
+    if (Notification.permission === "denied") return say("Blocked in this browser's settings for this site.");
+    const reg = await navigator.serviceWorker.ready;
+    const sub = await reg.pushManager.getSubscription();
+    const live = sub && Notification.permission === "granted";
+    say(live ? "On in this browser." : "");
+    (live ? off : on).hidden = false;
+  }
+
+  const unb64url = s => Uint8Array.from(atob(s.replace(/-/g, "+").replace(/_/g, "/")), c => c.charCodeAt(0));
+  document.addEventListener("click", async ev => {
+    const t = ev.target.closest && ev.target;
+    if (t && t.closest("[data-install-go]") && installer) {
+      const asked = installer;
+      installer = null;
+      await asked.prompt();
+      showApp();
+      return;
+    }
+    const b = t && t.closest("[data-push-on] button, [data-push-off] button");
+    if (!b) return;
+    const form = b.form, key = unb64url(form.closest("[data-push]").dataset.push);
+    try {
+      const reg = await navigator.serviceWorker.ready;
+      let sub = await reg.pushManager.getSubscription();
+      if (form.matches("[data-push-on]")) {
+        if (await Notification.requestPermission() !== "granted") return void pushState();
+        const opts = {userVisibleOnly: true, applicationServerKey: key};
+        try { sub = sub || await reg.pushManager.subscribe(opts); } catch {
+          if (sub) await sub.unsubscribe();  // (made with another key)
+          sub = await reg.pushManager.subscribe(opts);
+        }
+      } else if (sub) {
+        await sub.unsubscribe();
+      } else {
+        return void pushState();  // (an empty endpoint would mean every browser)
+      }
+      form.elements.endpoint.value = sub ? sub.endpoint : "";
+      form.requestSubmit();
+    } catch (e) {
+      toast("Notifications: " + (e.message || e), true);
+    }
+  });
+
   // --- images for a post or a message ---------------------------------------------------------
   // Each chosen one shows as a thumbnail with its alt text and a button that takes it out; more
   // can be added (chosen again, pasted, dropped on the form) up to the limit. The form's file
@@ -1029,8 +1105,13 @@
   setInterval(() => { if (stale) refresh(); }, 3000);
 
   localize(document);
+  showApp();
   new MutationObserver(ms => {
-    for (const m of ms) for (const n of m.addedNodes) if (n.nodeType === 1) { localize(n); restore(n); }
+    for (const m of ms) for (const n of m.addedNodes) if (n.nodeType === 1) {
+      localize(n);
+      restore(n);
+      if (n.querySelector && n.querySelector("[data-install], [data-push]")) showApp();
+    }
   }).observe(document.body, {childList: true, subtree: true});
   restore(document);
   settle(location.hash);

@@ -122,7 +122,7 @@ def pics_alts(form: dict, n: int) -> list[str]:
 
 # Settings (`/app/settings/<tab>`): the core's tabs; a part adds its own (`Part.settings`)
 SETTINGS = (("profile", "Profile"), ("devices", "Devices"), ("labels", "Labels"), ("sign-in", "Sign-in"),
-            ("archive", "Move"))
+            ("archive", "Move"), ("app", "App"))
 
 
 def settings_page(tabs, tab: str, body: str) -> str:

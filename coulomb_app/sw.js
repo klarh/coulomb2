@@ -47,21 +47,35 @@ self.addEventListener("fetch", (e) => {
   }
 });
 
+// A push: open pages look for what's new; with none in view, a notification. For an account
+// this server holds, it says what came (GET /app/notify/what: web_notify); else only that
+// something did.
+async function what() {
+  try {
+    const r = await fetch("/app/notify/what", {credentials: "same-origin", cache: "no-store"});
+    if (r.ok && (r.headers.get("Content-Type") || "").startsWith("application/json")) return await r.json();
+  } catch { /* (offline, or signed out) */ }
+  return {};
+}
+
 self.addEventListener("push", (e) => e.waitUntil((async () => {
   const open = await clients.matchAll({type: "window", includeUncontrolled: true});
   for (const c of open) c.postMessage({event: "woken"});
-  if (!open.some((c) => c.visibilityState === "visible")) {
-    await registration.showNotification("Coulomb", {body: "New message", tag: "coulomb-new", icon: "/app/icon-192.png"});
-  }
+  if (open.some((c) => c.visibilityState === "visible")) return;
+  const w = await what();
+  await registration.showNotification(w.title || "Coulomb", {
+    body: w.body || "New message", tag: "coulomb-new", renotify: true, icon: "/app/icon-192.png",
+    data: {url: w.url || "/app/messages"}});
 })()));
 
 self.addEventListener("notificationclick", (e) => {
   e.notification.close();
+  const url = (e.notification.data && e.notification.data.url) || "/app/messages";
   e.waitUntil((async () => {
     const open = await clients.matchAll({type: "window"});
     const c = open.find((w) => new URL(w.url).pathname.startsWith("/app/"));
-    if (!c) return clients.openWindow("/app/messages");
+    if (!c) return clients.openWindow(url);
     await c.focus();
-    if (c.navigate) await c.navigate("/app/messages");
+    if (c.navigate) await c.navigate(url);
   })());
 });

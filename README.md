@@ -223,7 +223,16 @@ with a small script (`app.js`) that makes them feel like an app. They run two wa
 icons drawn in code, and a service worker (`sw.js`) on every server. The worker keeps only
 files whose URL carries their content's hash, plus an offline page. Pages are never cached,
 because they hold an account's posts and messages. On iOS, installing it to the Home Screen
-is what lets Web Push work.
+is what lets Web Push work. Installing needs the server at an https:// address (or
+localhost); over plain http, browsers neither install it nor run its service worker.
+
+**Notifications.** Settings → App turns them on for the browser in use (`web_notify.py`).
+The browser subscribes with the server's VAPID key. After a sync, if the account has more
+unread chats or new notifications than at the last one, the server sends each of its browsers
+an empty push. The service worker then asks the server what came (`/app/notify/what`) and
+shows that, unless an app page is in view. The server syncs an account only while it's
+loaded, so after a restart notifications resume once someone opens the app. Where the browser
+runs the account's device, that device's own subscription does this instead.
 
 Each device is a writer and a publisher. Nothing native is required: without PyNaCl,
 signing uses `cryptography` or pure Python.

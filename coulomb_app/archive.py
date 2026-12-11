@@ -274,7 +274,7 @@ def keyless(folder, name: str) -> bytes:
     content = {"format": FORMAT, "made": int(time.time() * 1000), "by": f"coulomb {__version__}",
                "account": {"kind": ACCOUNT, "data_format": account_format(folder), "name": name,
                            "files": {k: v for k, v in _folder_files(folder).items()
-                                     if k not in (FORMAT_FILE, MOVED_AWAY)}}}
+                                     if k not in (FORMAT_FILE, MOVED_AWAY, "notify.json")}}}  # (web_notify)
     return encode({"format": FORMAT, "plain": encode(content)})
 
 

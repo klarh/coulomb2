@@ -1693,3 +1693,46 @@ def test_each_image_has_its_own_alt_text(server):
     _, page = alice.post("/app/post", text="two pictures", alt0="first dot", alt1="second dot",
                          files=[("a.png", PNG), ("b.png", PNG)])
     assert 'alt="first dot"' in page and 'alt="second dot"' in page
+
+
+def test_notifications_in_the_browser(server):
+    """A browser turns them on (its push endpoint); something new after a
+    sync pushes to it, and its service worker asks what (web_notify)."""
+    sent = []
+    server.roles["/push"].platforms["webpush"].request = \
+        lambda method, url, headers, body, timeout: (sent.append((url, headers)), (201, b""))[1]
+    alice, bob = Browser(server), Browser(server)
+    alice.post("/app/signup", name="alice", password="correct horse")
+    bob.post("/app/signup", name="bob", password="battery staple")
+    a_id, b_id = follow_by_name(bob, "alice"), follow_by_name(alice, "bob")
+    server.web.sync_all(wait=True)
+    _, page = alice.get("/app/settings/app")
+    assert "data-install" in page and "data-push='" in page and "Turn on in this browser" in page
+    _, page = alice.post("/app/notify/on", endpoint="http://not-https.example/x", back="/app/settings/app")
+    assert "can&#x27;t get notifications" in page or "can't get notifications" in page
+    alice.post("/app/notify/on", endpoint="https://push.example/alice-1", back="/app/settings/app")
+    _, page = alice.get("/app/settings/app")
+    assert "Browsers getting them: 1" in page
+    assert json.loads(alice.get("/app/notify/what")[1]) == {}
+
+    bob.post("/app/send", identity=a_id, text="lunch?", back="/app/messages/" + a_id)
+    server.web.sync_all(wait=True)
+    assert [u for u, _ in sent] == ["https://push.example/alice-1"] and sent[0][1]["Authorization"].startswith("vapid ")
+    what = json.loads(alice.get("/app/notify/what")[1])
+    assert what["title"] == "New message" and what["url"] == "/app/messages"
+    server.web.sync_all(wait=True)  # (nothing more: no push again)
+    assert len(sent) == 1
+
+    server.roles["/push"].platforms["webpush"].request = lambda *a: (410, b"")  # (the browser unsubscribed)
+    bob.post("/app/send", identity=a_id, text="still there?", back="/app/messages/" + a_id)
+    _, page = alice.get("/app/messages")  # (read: fewer unread)
+    server.web.sync_all(wait=True)
+    alice.get("/app/messages/" + b_id)
+    server.web.sync_all(wait=True)
+    bob.post("/app/send", identity=a_id, text="hello?", back="/app/messages/" + a_id)
+    server.web.sync_all(wait=True)
+    _, page = alice.get("/app/settings/app")
+    assert "Browsers getting them" not in page  # (gone: taken off)
+    alice.post("/app/notify/on", endpoint="https://push.example/alice-2", back="/app/settings/app")
+    alice.post("/app/notify/off", back="/app/settings/app")  # (every browser)
+    assert server.web.notifier.endpoints("alice") == []
