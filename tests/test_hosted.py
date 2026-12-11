@@ -1749,3 +1749,32 @@ def test_the_menu_marks_this_page(server):
     assert "<a href=/app/settings aria-current=page " in page and "<a href=/app/ aria-current" not in page
     _, page = a.get("/app/people")
     assert "<a href=/app/people aria-current=page title='People'>" in page and page.count("aria-current") == 1
+
+
+def test_the_site_front_page_shows_replies(server):
+    """The published site's list pages show each post with its newest replies under it, as the
+    app's feed does: followed people's and the owner's, nested; the rest behind a link to the
+    post's page; a reply under a post there isn't listed again on its own."""
+    alice, bob = Browser(server), Browser(server)
+    alice.post("/app/signup", name="alice", display="Alice", password="correct horse")
+    bob.post("/app/signup", name="bob", display="Bob", password="battery staple")
+    follow_by_name(alice, "bob")
+    follow_by_name(bob, "alice")
+    alice.post("/app/post", text="hello world", back="/app/")
+    pid = first_id(alice.get("/app/")[1])
+    server.web.sync_all(wait=True)
+    for i in range(4):
+        bob.post("/app/post", text=f"bob reply {i}", reply_to=pid, back="/app/")
+    server.web.sync_all(wait=True)
+    _, page = alice.get("/app/post/" + pid)
+    last = re.findall(r'id="p-([^"]+)"', page.split("class=tree>")[1])
+    newest = next(c for c in last if "bob reply 3" in card_of(page, c))
+    alice.post("/app/post", text="alice answers", reply_to=newest, back="/app/")
+    server.web.sync_all(wait=True)
+    home = respond(server.roles, "GET", "/s/alice/")[2].decode()
+    thread = home.split(f'id="t-{pid}"')[1]
+    for i in (1, 2, 3):
+        assert f"bob reply {i}" in thread  # (the newest three)
+    assert "bob reply 0" not in home and "1 more reply" in thread and "post/" in thread
+    assert "alice answers" in thread and home.count("alice answers") == 1  # (under bob's, not again on its own)
+    assert "<details class=branch open>" in thread

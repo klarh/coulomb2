@@ -18,8 +18,8 @@ touches:
   * nothing outside a page's own bounds can invalidate it.
 
 Published site (all links relative, so it works under any path prefix):
-    index.html              profile + newest posts
-    page/<name>.html        every feed page (stable names)
+    index.html              profile + newest posts, each with its newest replies (as the app's feed)
+    page/<name>.html        every feed page (stable names; the same)
     post/<id>.html          a post with its thread context and replies
     tags.html, tag/<slug>.html, tag/<slug>/<name>.html
     feed.xml, feed.json     Atom and JSON Feed of recent posts
@@ -53,7 +53,7 @@ from coulomb.pages import mark_level, page_name
 from coulomb.store import Store
 
 from . import render
-from .render import HEART, TREE_DEPTH
+from .render import FEED_DEPTH, FEED_WIDTH, HEART, TREE_DEPTH
 from .schema import (
     FOLLOW,
     POST,
@@ -405,7 +405,7 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
         if d is None:
             return "<p class=gone>Nothing here yet.</p>"
         newer, older = d["newer"], d["older"]
-        items = [ctx.get("microblog.card@1", [eid, depth, False]) for eid in d["items"]]
+        items = feed_threads(ctx, d["items"], depth)
         rel = _rel(depth)
         newer_a = f'<a rel=prev href="{esc(rel + _list_path(spec, page_name(newer)))}">← newer</a>' \
             if newer is not None else ""
@@ -413,6 +413,54 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
             if older is not None else ""
         nav = f"<nav class=pager><span>{newer_a}</span><span>{older_a}</span></nav>"
         return "".join(items) + nav
+
+    def feed_threads(ctx: Ctx, eids: list, depth: int) -> list[str]:
+        """A list page's posts, each with its newest replies under it, as the app's feed shows them
+        (render.threaded): a reply already under a post here isn't shown again on its own."""
+        threads = []
+        for eid in eids:
+            d = ctx.get("microblog.card-data@1", eid)
+            post = d["state"] == "ok" and d["kind"] == "post"
+            tree = ctx.get("microblog.feed-tree@1", [eid, depth, 0]) if post else {"html": "", "ids": []}
+            rest = max(0, len(ctx.get("microblog.replies@1", eid)) - FEED_WIDTH) if post else 0
+            threads.append((eid, d, tree, rest))
+        under = {i for _, _, t, _ in threads for i in t["ids"]}
+        shown = under | {eid for eid, d, _, _ in threads if d.get("kind") != "repost"}
+        grew = True
+        while grew:  # (a reply to one of those is under it too)
+            grew = False
+            for eid, d, _, _ in threads:
+                if d.get("kind") == "post" and d.get("reply_to") in shown and eid not in under:
+                    under.add(eid)
+                    shown.add(eid)
+                    grew = True
+        links, out = SiteLinks(ctx, depth), []
+        for eid, _d, tree, rest in threads:
+            if eid in under:
+                continue
+            more = tree["html"] + render.rest_html({"id": object_text(eid)}, rest, links)
+            out.append(f'<div class=post-thread id="t-{esc(object_text(eid))}">'
+                       f'{ctx.get("microblog.card@1", [eid, depth, False])}'
+                       + (f"<div class=tree>{more}</div>" if more else "") + "</div>")
+        return out
+
+    @eng.rule("microblog.feed-tree@1")
+    def feed_tree(ctx: Ctx, key):
+        """A post's newest replies on a list page, nested: FEED_WIDTH a level, FEED_DEPTH levels
+        (the rest on its own page). key = [post, depth, level] -> {"html", "ids" (every reply in it)};
+        each branch is its own memo, so a new reply re-renders only the branches above it."""
+        eid, depth, level = key
+        links, out, ids = SiteLinks(ctx, depth), [], []
+        for r in render.newest(ctx.get("microblog.replies@1", eid), FEED_WIDTH):
+            kids = ctx.get("microblog.replies@1", r)
+            deeper = level + 1 < FEED_DEPTH
+            sub = ctx.get("microblog.feed-tree@1", [r, depth, level + 1]) if kids and deeper else {"html": "", "ids": []}
+            ids += [r, *sub["ids"]]
+            out.append(render.branch(ctx.get("microblog.card@1", [r, depth, False, True]), sub["html"],
+                                     card_dict(ctx, r, True) | {"thread": ctx.get("microblog.tree-size@1", [r, 0])},
+                                     links, more=bool(kids) and not deeper,
+                                     rest=max(0, len(kids) - FEED_WIDTH) if deeper else 0))
+        return {"html": "".join(out), "ids": ids}
 
     def list_chrome(ctx: Ctx, spec, body: str, depth: int) -> str:
         title = ctx.get("microblog.profile@1", me)["name"]
@@ -422,13 +470,13 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
             head = f"<h2>#{esc(spec[1])}</h2>"
         return page(ctx, title, f"<div class=page>{head}{body}</div>", depth)
 
-    @eng.rule("microblog.page@1")
+    @eng.rule("microblog.page@1", revision=1)
     def list_page(ctx: Ctx, key):
         spec, start = key
         depth = 2 if spec[0] == "tag" else 1
         return list_chrome(ctx, spec, list_body(ctx, spec, start, depth), depth)
 
-    @eng.rule("microblog.list-head@1")
+    @eng.rule("microblog.list-head@1", revision=1)
     def list_head(ctx: Ctx, spec):
         """Newest page of a list at a fixed path (index.html, tag/<slug>.html)."""
         depth = 1 if spec[0] == "tag" else 0
