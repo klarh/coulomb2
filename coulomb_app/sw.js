@@ -65,8 +65,11 @@ self.addEventListener("push", (e) => e.waitUntil((async () => {
   for (const c of open) c.postMessage({event: "woken"});
   const w = await what();
   if (!w.test && open.some((c) => c.visibilityState === "visible")) return;
+  // (one at a time, and a new one shown anew: some desktops update one with the same tag
+  // in place without showing it, renotify or not)
+  for (const n of await registration.getNotifications({tag: "coulomb-new"})) n.close();
   await registration.showNotification(w.title || "Coulomb", {
-    body: w.body || "New message", tag: "coulomb-new", renotify: true, icon: "/app/icon-192.png",
+    body: w.body || "New message", tag: "coulomb-new", icon: "/app/icon-192.png",
     data: {url: w.url || "/app/messages"}});
 })()));
 
