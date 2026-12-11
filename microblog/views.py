@@ -289,7 +289,7 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
         def avatar(self, c):
             return avatar_html(self.ctx, c["_owner"], self.depth)
 
-    @eng.rule("microblog.card@1", revision=2)
+    @eng.rule("microblog.card@1", revision=3)
     def card(ctx: Ctx, key):
         """One post (or repost) as HTML. key = [entity, depth, nested(, in a reply tree)]."""
         eid, depth, nested = key[:3]

@@ -97,7 +97,8 @@ class Links:
 
     def actions(self, c: dict, tree: bool) -> str:
         n = c.get("counts") or {}
-        spans = [] if tree else [plural(replies(c), "reply", "replies")]  # (in a tree, they're right below)
+        k = 0 if tree else replies(c)  # (in a tree, they're right below)
+        spans = [plural(k, "reply", "replies")] if k else []
         if n.get("repost"):
             spans.append(plural(n["repost"], "repost", "reposts"))
         return "<div class=acts>" + "".join(f"<span>{s}</span>" for s in spans) + "</div>" if spans else ""

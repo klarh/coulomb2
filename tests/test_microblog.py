@@ -106,7 +106,7 @@ def test_deletes_and_unlikes_propagate(ab):
     assert r in rep.deleted
     world.publish_app(alice, "alice")
     pp = page(world, "alice", post_path(p))
-    assert "regret" not in pp and "❤️" not in pp and "0 replies" in pp
+    assert "regret" not in pp and "❤️" not in pp and "repl" not in pp
     assert not [n for n in alice.notifications() if n.kind in ("reply", "like")]
 
 
