@@ -30,6 +30,7 @@ from .webpage import _e, csrf
 FILE = "notify.json"
 MAX_BROWSERS = 10
 TEST_S = 120  # a test push's notification says so if the browser asks within this long
+TEST_EVERY_S = 30  # one test per browser this often
 
 
 class Notifier:
@@ -37,6 +38,7 @@ class Notifier:
         self.web = web
         self._last: dict[str, tuple[int, int]] = {}  # (name: (unread, unseen) at its last sync)
         self._tests: dict[str, float] = {}  # (name: when a test push went)
+        self._tested: dict[str, float] = {}  # (endpoint: when its last test went)
 
     def sender(self):
         """This server's Web Push sender, or None (no push service here)."""
@@ -88,7 +90,11 @@ class Notifier:
         sender = self.sender()
         if sender is None or endpoint not in self.endpoints(acct.name):
             raise ValueError("This server has no notifications on for this browser: turn them off and on again.")
-        self._tests[acct.name] = time.time()
+        now = time.time()
+        self._tested = {e: t for e, t in self._tested.items() if now - t < TEST_EVERY_S}
+        if endpoint in self._tested:
+            raise ValueError("A test went just now: wait half a minute.")
+        self._tested[endpoint] = self._tests[acct.name] = now
         try:
             sender.send({"kind": "webpush", "endpoint": endpoint})
         except Gone:

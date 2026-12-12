@@ -80,6 +80,7 @@ class WebPush:
 
     def send(self, ch: dict):
         headers = {"TTL": str(self.KEEP_S), "Urgency": "high", "Content-Length": "0",
+                   "Topic": "wake",  # (one kept for a device that's away: a newer replaces it)
                    "Authorization": f"vapid t={self._token(ch['endpoint'])}, k={b64url(self.public)}"}
         status, out = self.request("POST", ch["endpoint"], headers, b"", 5)
         if status in (404, 410):

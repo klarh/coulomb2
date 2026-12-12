@@ -689,23 +689,30 @@
     pushState().catch(() => {});
   }
 
+  // What the box showed last ({say, show}): a page merged in place (every few seconds) gets it
+  // back as it was, without asking the browser again; a button here asks anew.
+  let pushShown = null;
+  function showPush(box, got) {
+    const state = $("[data-push-state]", box);
+    state.textContent = got.say;
+    state.hidden = !got.say;
+    for (const k of ["on", "off", "test"]) $(`[data-push-${k}]`, box).hidden = !got.show.includes(k);
+  }
   async function pushState() {
     const box = $("[data-push]");
     if (!box) return;
-    const state = $("[data-push-state]", box), on = $("[data-push-on]", box), off = $("[data-push-off]", box);
-    const test = $("[data-push-test]", box);
-    const say = t => { state.textContent = t; state.hidden = !t; };
-    on.hidden = off.hidden = test.hidden = true;
-    if (!isSecureContext) return say("Notifications need this server at an https:// address.");
-    if (!pushable()) return say(apple && !standalone() ? "On iPhone and iPad: install the app first, then turn them on in it."
-                                                        : "This browser can't show notifications.");
-    if (Notification.permission === "denied") return say("Blocked in this browser's settings for this site.");
-    const reg = await navigator.serviceWorker.ready;
-    const sub = await reg.pushManager.getSubscription();
-    const live = sub && Notification.permission === "granted";
-    say(live ? "On in this browser." : "");
-    (live ? off : on).hidden = false;
-    test.hidden = !live;
+    if (pushShown) return showPush(box, pushShown);
+    const got = await (async () => {
+      if (!isSecureContext) return {say: "Notifications need this server at an https:// address.", show: []};
+      if (!pushable()) return {say: apple && !standalone() ? "On iPhone and iPad: install the app first, then turn them on in it."
+                                                           : "This browser can't show notifications.", show: []};
+      if (Notification.permission === "denied") return {say: "Blocked in this browser's settings for this site.", show: []};
+      const reg = await navigator.serviceWorker.ready;
+      const live = await reg.pushManager.getSubscription() && Notification.permission === "granted";
+      return live ? {say: "On in this browser.", show: ["off", "test"]} : {say: "", show: ["on"]};
+    })();
+    pushShown = got;
+    showPush(box, got);
   }
 
   const unb64url = s => Uint8Array.from(atob(s.replace(/-/g, "+").replace(/_/g, "/")), c => c.charCodeAt(0));
@@ -721,6 +728,7 @@
     const b = t && t.closest("[data-push-on] button, [data-push-off] button, [data-push-test] button");
     if (!b) return;
     const form = b.form, key = unb64url(form.closest("[data-push]").dataset.push);
+    pushShown = null;  // (what it shows may change: asked again after)
     try {
       const reg = await navigator.serviceWorker.ready;
       let sub = await reg.pushManager.getSubscription();

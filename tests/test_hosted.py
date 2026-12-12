@@ -1728,6 +1728,9 @@ def test_notifications_in_the_browser(server):
     assert json.loads(alice.get("/app/notify/what")[1]) == {}
     _, page = alice.post("/app/notify/test", endpoint="https://push.example/elsewhere", back="/app/settings/app")
     assert "no notifications on for this browser" in page and len(sent) == 1
+    _, page = alice.post("/app/notify/test", endpoint="https://push.example/alice-1", back="/app/settings/app")
+    assert "wait half a minute" in page and len(sent) == 1  # (one test per browser every 30 s)
+    server.web.notifier._tested.clear()
     push = server.roles["/push"].platforms["webpush"]
     real, push.request = push.request, lambda *a: (401, b"bad VAPID")
     _, page = alice.post("/app/notify/test", endpoint="https://push.example/alice-1", back="/app/settings/app")
