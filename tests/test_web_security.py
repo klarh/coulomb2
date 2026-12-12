@@ -422,7 +422,7 @@ def test_expired_keys_are_deleted(tmp_path):
     kv.put("keep", "k", b"v")
     t[0] += PURGE_EVERY_MS
     kv.add("nonces", "fresh", b"", 100)  # (a write, a while on: the expired ones go)
-    rows, _ = kv._x("SELECT ns, k FROM kv ORDER BY ns, k")
+    rows, _ = kv._x("SELECT ns, k FROM kv WHERE ns != 'kv' ORDER BY ns, k")  # (not the purge guard)
     assert rows == [("keep", "k"), ("nonces", "fresh")]
 
 

@@ -828,7 +828,9 @@ class Web:
             sealed = self._token_vault(token).seal(key, name.encode())
             write_atomic(f, json.dumps({"name": name, "csrf": sess.csrf, "expires": sess.expires,
                                         "key": base64.b64encode(sealed).decode()}).encode(), mode=0o600)
-        self.sync_all()  # (the first fetch starts now, in the background)
+        acct = self.accounts.get(name)  # (its first fetch starts now, in the background; only its own)
+        if acct is not None and not acct.syncing and acct.client is not None:
+            self._start_sync(acct)
         return 303, {"Location": "/app/recovery" if recovery else "/app/",
                      "Set-Cookie": self._cookie(token, self.remember_s or None)}, b""
 

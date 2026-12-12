@@ -33,6 +33,7 @@ from collections.abc import Callable
 from typing import ClassVar
 
 from . import layout
+from .codec import decode, encode
 from .crypto import SigningKey, verify_struct
 from .ids import b32, record_objects, unb32
 from .kv import KV
@@ -459,6 +460,7 @@ class Host(Service):
                 self.bucket.under(name + "/").put(path, data)
                 self.kv.put("size/" + name, path, str(len(data)).encode())
             site["bytes"] = max(0, site.get("bytes", 0) + delta)
+            site["_delta"] = site.get("_delta", 0) + delta
             if self.copy is not None:
                 self.copy.write(name, path, data)
             return True
@@ -486,16 +488,22 @@ class Host(Service):
                     self.kv.put(ns, path, old)
                 raise
         site["bytes"] = max(0, site.get("bytes", 0) + delta)
+        site["_delta"] = site.get("_delta", 0) + delta
         if self.copy is not None:
             self.copy.write(name, path, data)
         return True
 
     def _done(self, name: str, site: dict):
-        cur = self.kv.getc(self.NS, "site/" + name)
-        self.kv.putc(self.NS, "site/" + name, {**cur, "bytes": site["bytes"],
-                                               "claim": None if self.kv.get("site/" + name, layout.IDENTITY)
-                                               else cur.get("claim")})
-        self._authority(name, cur)  # (verify and keep what's now there)
+        """The site's record after writes: its byte count moved by what they changed
+        (compared and swapped: another process writing the same site at once isn't lost)."""
+        delta, claimed = site.pop("_delta", 0), self.kv.get("site/" + name, layout.IDENTITY) is not None
+        while True:
+            raw = self.kv.get(self.NS, "site/" + name)
+            cur = decode(raw)
+            new = {**cur, "bytes": max(0, cur.get("bytes", 0) + delta), "claim": None if claimed else cur.get("claim")}
+            if self.kv.cas(self.NS, "site/" + name, encode(new), raw):
+                break
+        self._authority(name, new)  # (verify and keep what's now there)
 
     @op
     def apply(self, req):

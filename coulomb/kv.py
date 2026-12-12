@@ -185,7 +185,9 @@ class SqlKV(KV):
         return bytes(rows[0][0]) if rows else None
 
     def purge(self):
-        self._x("DELETE FROM kv WHERE expires IS NOT NULL AND expires <= ?", self.clock())
+        # (several processes on one store: one of them does it each time)
+        if self.add("kv", "purge", b"", PURGE_EVERY_MS):
+            self._x("DELETE FROM kv WHERE expires IS NOT NULL AND expires <= ?", self.clock())
 
     def put(self, ns, key, value, ttl_ms=None):
         self._tidy()
@@ -206,10 +208,9 @@ class SqlKV(KV):
         return n == 1
 
     def scan(self, ns, prefix="", after=None, limit=None):
-        now = self.clock()
-        self._x("DELETE FROM kv WHERE ns=? AND expires IS NOT NULL AND expires <= ?", ns, now)
-        sql = "SELECT k, v FROM kv WHERE ns=? AND k >= ? AND k < ?"
-        args = [ns, prefix, prefix + "￿"]
+        # (expired rows are passed over, not deleted: a read takes no write lock; purge deletes them)
+        sql = f"SELECT k, v FROM kv WHERE ns=? AND k >= ? AND k < ? AND {self._live_cond()}"
+        args = [ns, prefix, prefix + "￿", self.clock()]
         if after is not None:
             sql += " AND k > ?"
             args.append(after)

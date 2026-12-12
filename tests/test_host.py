@@ -266,3 +266,23 @@ def test_a_copy_of_the_sites_as_files(world, tmp_path):
         srv.host.copy._path("alice", "../bob/x")
     srv.host.drop("alice")
     assert not top.exists()
+
+
+def test_a_sites_byte_count_holds_with_writers_at_once(world, tmp_path, monkeypatch):
+    """Two writes to one site at once (two processes, or two devices): neither's bytes are lost
+    from the count the quota reads."""
+    srv = Server(world, kv=open_kv(f"sqlite:///{tmp_path}/host.db", world.clock))
+    _, ta = hosted(world, srv, "alice")
+    h = srv.host
+    before = h.kv.getc(h.NS, "site/alice")["bytes"]
+    real, once = h._done, []
+
+    def interleaved(name, site):  # (another writer finishes in between this one's read and its record)
+        if not once:
+            once.append(1)
+            real(name, {"_delta": 1000})
+        real(name, site)
+
+    monkeypatch.setattr(h, "_done", interleaved)
+    ta._call("apply", {"ops": [["put", "x.bin", bytes(500)]]})
+    assert h.kv.getc(h.NS, "site/alice")["bytes"] == before + 1000 + 500
