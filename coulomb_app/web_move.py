@@ -28,6 +28,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from coulomb.codec import CodecError, decode, encode
+from coulomb.durable import locked
 from coulomb.ids import b32
 from coulomb.serve import hosted_invite
 from coulomb.vault import write_atomic
@@ -87,10 +88,12 @@ class Moves:
         web = self.web
         self._end_sessions(name)
         with web.lock:
-            acct = web.accounts.pop(name, None)
+            acct = web.accounts.get(name)
             dev = web.devices.pop(name, None)
         if acct is not None:
-            acct.close()
+            web._unload(acct)  # (and let go of it, for any worker to hold next)
+        elif web.place is not None:
+            web.place.release(name)
         if dev is not None:
             dev.close()
 
@@ -123,9 +126,10 @@ class Moves:
         key = acct.run(relocate)
         self._unload(old)
         (self.base / old).rename(self.base / new)
-        renames = {k: v for k, v in self._renames().items() if k != new}
-        renames[old] = new
-        write_atomic(self.base / "_renamed.json", json.dumps(renames).encode())
+        with locked(self.base / "_renamed.json"):  # (another worker may rename another at once)
+            renames = {k: v for k, v in self._renames().items() if k != new}
+            renames[old] = new
+            write_atomic(self.base / "_renamed.json", json.dumps(renames).encode())
         web._load(new, lambda c: c.unlock_key(key))
         return web._start(new, key, flash=("ok", f"You're {new} now."))
 

@@ -264,12 +264,13 @@ def test_guessing_across_names_is_capped_too(server, monkeypatch):
     b.post("/app/signup", name="alice", password="correct horse")
     b.post("/app/logout")
     for _ in range(3):  # (each a different account in practice: one name stays under its own cap)
-        server.web.failures.clear()
+        for k, _ in server.web.host.kv.scan("signin", "name/"):  # (this name's own tries: forgotten)
+            server.web.host.kv.delete("signin", k)
         _, page = b.post("/app/login", name="alice", password="wrong")
         assert "wrong password" in page
     _, page = b.post("/app/login", name="alice", password="correct horse")
     assert "Too many tries" in page  # (refused before the passphrase is even tried)
-    server.web.all_failures.clear()
+    server.web.forget_tries()
     _, page = b.post("/app/login", name="alice", password="correct horse")
     assert "Too many tries" not in page
 

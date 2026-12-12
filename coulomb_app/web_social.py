@@ -58,7 +58,9 @@ class Social(Part):
         agg = getattr(web, "aggregator", None)
         self.engine = next((s.agg for s in web.roles.values() if s.kind == "query"), None) \
             if agg and agg.get("query") else None
-        self.directory = None if self.engine else Directory(web.base / "_directory", web.host, web.fetcher)
+        # (one of several workers: a directory of its own, each reading every site; coulomb.placement)
+        folder = "_directory" if web.worker is None else f"_directory-{web.worker}"
+        self.directory = None if self.engine else Directory(web.base / folder, web.host, web.fetcher)
 
     def stop(self):
         if self.directory:

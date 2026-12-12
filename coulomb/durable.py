@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+from typing import ClassVar
 
 SYNCFS_AT = 24  # (files in one batch from which a whole-filesystem flush is cheaper than one per file)
 
@@ -131,3 +132,36 @@ def _fsync_path(p: Path):
         os.fsync(fd)
     finally:
         os.close(fd)
+
+
+class locked:  # (used as `with locked(path):`)
+    """A read-modify-write of `path` by one process (and thread) at a time:
+    an exclusive lock on `path`.lock, which the kernel drops if the process dies."""
+
+    _threads: ClassVar[dict] = {}  # (path: a lock for this process's threads)
+
+    def __init__(self, path):
+        import threading
+
+        self.path = Path(str(path) + ".lock")
+        self._t = locked._threads.setdefault(str(self.path), threading.Lock())
+        self._fd = -1
+
+    def __enter__(self):
+        import fcntl
+
+        self._t.acquire()
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            self._fd = os.open(self.path, os.O_CREAT | os.O_RDWR, 0o600)
+            fcntl.flock(self._fd, fcntl.LOCK_EX)
+        except BaseException:
+            if self._fd >= 0:
+                os.close(self._fd)
+            self._t.release()
+            raise
+        return self
+
+    def __exit__(self, *exc):
+        os.close(self._fd)  # (and the lock with it)
+        self._t.release()

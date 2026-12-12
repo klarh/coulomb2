@@ -657,9 +657,10 @@ class Movers:
                 and isinstance(x[0], bytes) and isinstance(x[1], bytes)} if isinstance(pairs, list) else {}
 
     def add(self, moved: dict[bytes, bytes]):
+        from coulomb.durable import locked
         from coulomb.vault import write_atomic
 
-        with self._lock:
+        with self._lock, locked(self.path):  # (and other workers: coulomb.placement)
             got = {**self.known(), **moved}
             write_atomic(self.path, encode([[k, v] for k, v in got.items()]), 0o600)
 

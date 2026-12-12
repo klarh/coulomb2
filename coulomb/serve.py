@@ -367,22 +367,41 @@ def wsgi_app(roles: dict[str, Service], web=None, info: dict | None = None, site
 
 def serve(roles: dict[str, Service], host: str = "127.0.0.1", port: int = 8080,
           tls: tuple[str, str] | None = None, web=None, info: dict | None = None,
-          sites: tuple[str, int] | None = None, trust_proxy: bool = False):  # pragma: no cover -- a socket
+          sites: tuple[str, int] | None = None, trust_proxy: bool = False, unix: str | None = None,
+          sites_unix: str | None = None):  # pragma: no cover -- a socket
     """Serve until stopped; `sites`: (host, port) to serve the sites on as
     well, for their own address. `trust_proxy`: a proxy in front says who
-    the client is (X-Forwarded-For)."""
+    the client is (X-Forwarded-For). `unix`, `sites_unix`: socket paths to
+    listen on instead (a worker behind coulomb.router)."""
+    import socketserver
     import threading
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
     limit = max(max_request(roles), web.max_request if web else 0)
 
-    class Server(ThreadingHTTPServer):
-        def handle_error(self, request, client_address):
+    def quiet(handle_error):
+        def handle(self, request, client_address):
             import sys
 
             if isinstance(sys.exc_info()[1], ConnectionError):
                 return  # (the client went away: a page left mid-request, a long poll given up)
-            super().handle_error(request, client_address)
+            handle_error(self, request, client_address)
+        return handle
+
+    class Server(ThreadingHTTPServer):
+        handle_error = quiet(ThreadingHTTPServer.handle_error)
+
+    class UnixServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+        daemon_threads = True
+        handle_error = quiet(socketserver.UnixStreamServer.handle_error)
+
+        def server_bind(self):
+            Path(self.server_address).unlink(missing_ok=True)
+            super().server_bind()
+            os.chmod(self.server_address, 0o600)  # (only this user: the router)
+
+    def listen(where, handler):
+        return UnixServer(where, handler) if isinstance(where, str) else Server(where, handler)
 
     class S(BaseHTTPRequestHandler):
         timeout = REQUEST_TIMEOUT_S  # (on the socket: a client that stops sending is let go)
@@ -413,8 +432,8 @@ def serve(roles: dict[str, Service], host: str = "127.0.0.1", port: int = 8080,
         def log_message(self, *a):
             pass
 
-    if sites:
-        threading.Thread(target=Server(sites, S).serve_forever, daemon=True).start()
+    if sites or sites_unix:
+        threading.Thread(target=listen(sites_unix or sites, S).serve_forever, daemon=True).start()
 
     class H(BaseHTTPRequestHandler):
         timeout = REQUEST_TIMEOUT_S
@@ -428,9 +447,9 @@ def serve(roles: dict[str, Service], host: str = "127.0.0.1", port: int = 8080,
                 self.end_headers()
                 self.close_connection = True
                 return
+            peer = self.client_address[0] if isinstance(self.client_address, tuple) else None  # (unix: none)
             status, headers, out = respond(roles, method, self.path, self.rfile.read(n) if n else b"",
-                                           peer_headers(self.headers, self.client_address[0], trust_proxy),
-                                           web, info)
+                                           peer_headers(self.headers, peer, trust_proxy), web, info)
             self.send_response(status)
             for k, v in headers.items():
                 self.send_header(k, v)
@@ -454,8 +473,8 @@ def serve(roles: dict[str, Service], host: str = "127.0.0.1", port: int = 8080,
         def log_message(self, *a):
             pass
 
-    srv = Server((host, port), H)
-    if tls:
+    srv = listen(unix or (host, port), H)
+    if tls and not unix:
         import ssl
 
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
@@ -706,6 +725,12 @@ def parse_args(argv=None):
     p.add_argument("--port", type=int, default=8080)
     p.add_argument("--trust-proxy", action="store_true",
                    help="a reverse proxy in front says who each client is (X-Forwarded-For)")
+    p.add_argument("--workers", type=int, default=0, metavar="N",
+                   help="N worker processes behind a router in this one: each signed-in account is held by "
+                        "one of them (needs a store on disk: --store sqlite:///... or --dev)")
+    p.add_argument("--worker-id", help=argparse.SUPPRESS)  # (a worker of --workers: coulomb.placement)
+    p.add_argument("--listen-unix", help=argparse.SUPPRESS)
+    p.add_argument("--sites-unix", help=argparse.SUPPRESS)
     p.add_argument("--public-url", help="where others reach this server (default http://HOST:PORT/)")
     p.add_argument("--tls-cert", help="serve https with this certificate (PEM) ...")
     p.add_argument("--tls-key", help="... and this key")
@@ -858,7 +883,7 @@ def build(a) -> dict[str, Service]:
                      bucket=bucket, platforms=platforms, owners=_owners(a.owner), cdn=_cdn(a.cdn),
                      copy=a.sites_copy)
     fetcher.roles = out
-    if a.sites_copy and "/host" in out:
+    if a.sites_copy and "/host" in out and a.worker_id in (None, "1"):  # (one worker of several does it)
         out["/host"].copy_all()
     if agg is not None and a.trust_local and "/host" in out:
         host = out["/host"]
@@ -1059,8 +1084,10 @@ def main(argv=None):  # pragma: no cover -- a server entry point
     if argv and argv[0] in ("backup", "restore", "export-archives"):
         raise SystemExit(data(argv))
     a = parse_args(argv)
+    if a.workers:
+        raise SystemExit(supervise(a, argv))
     key_path = a.key or default_path(a.store, "service.key")
-    if key_path:  # (held while it runs: backup and restore wait for a stopped server)
+    if key_path and not a.worker_id:  # (held while it runs: backup and restore wait for a stopped server)
         from .backup import BackupError, Lock
 
         try:
@@ -1075,7 +1102,7 @@ def main(argv=None):  # pragma: no cover -- a server entry point
     if "/host" in roles:
         print(f"  {'sites':10} {roles['/host'].sites_url}<name>/"
               + (f"  (listening on {a.sites_listen})" if a.sites_listen else ""), flush=True)
-        for name in a.invite:
+        for name in a.invite if a.worker_id in (None, "1") else ():
             print(f"\ninvite for {name}:\n{invite_for(roles, a.public_url, name)}",
                   flush=True)
     web = None
@@ -1089,6 +1116,14 @@ def main(argv=None):  # pragma: no cover -- a server entry point
                 import shlex
 
                 extra["archive_opener"] = shlex.split(a.archive_opener)
+            if a.worker_id:  # (one of several: coulomb.placement)
+                from .placement import Bus, Placement
+
+                kv = roles["/host"].kv
+                extra["placement"] = Placement(kv, a.worker_id, "unix:" + a.listen_unix,
+                                               Path(web_dir(a)) / "_owners",
+                                               sites="unix:" + a.sites_unix if a.sites_unix else None)
+                extra["bus"] = Bus(kv, a.worker_id)
             web = Web(roles, a.public_url, web_dir(a), a.web_remember_days, apps=apps,
                       browser_device=bool(a.web_browser_device), **extra)
         except ValueError as e:
@@ -1105,8 +1140,102 @@ def main(argv=None):  # pragma: no cover -- a server entry point
     if a.dev:
         print(f"\ndev server: everything is in {a.dev} (delete it to start over). More invites:\n"
               f"  coulomb-serve invite NAME --dev {a.dev}", flush=True)
+    if a.worker_id and web is None:  # (a worker without a web front end: still one the router knows)
+        from .placement import Placement
+
+        Placement(roles[next(iter(roles))].kv, a.worker_id, "unix:" + a.listen_unix, Path(a.listen_unix).parent,
+                  sites="unix:" + a.sites_unix if a.sites_unix else None).start()
     serve(roles, a.host, a.port, (a.tls_cert, a.tls_key) if a.tls_cert else None, web, info,
-          _listen(a.sites_listen) if a.sites_listen else None, a.trust_proxy)
+          _listen(a.sites_listen) if a.sites_listen and not a.worker_id else None,
+          a.trust_proxy or bool(a.worker_id), a.listen_unix, a.sites_unix)
+
+
+def supervise(a, argv: list[str]) -> int:  # pragma: no cover -- processes
+    """--workers N: the router here, and N workers (this same command, each
+    with --worker-id), started again if one stops. See coulomb.placement."""
+    import asyncio
+    import signal
+    import subprocess
+    import sys
+    import tempfile
+    import threading
+    import time
+
+    from .router import Router, run
+
+    if not a.store.startswith(("sqlite:///", "postgres://", "postgresql://")):
+        return "coulomb-serve: --workers needs a store they share on disk: --store sqlite:///... (or --dev)"
+    if any(r.strip() in AGG_ROLES for r in a.roles.split(",")):
+        return "coulomb-serve: the aggregation roles run in one process: not with --workers yet"
+    if a.workers < 1 or a.workers > 64:
+        return "coulomb-serve: --workers is 1 to 64"
+    key_path = a.key or default_path(a.store, "service.key")
+    if key_path:
+        from .backup import BackupError, Lock
+
+        try:
+            _HELD.append(Lock(key_path).take())
+        except BackupError:
+            return "coulomb-serve: another server is running on this data"
+    if a.store.startswith("sqlite:///"):
+        Path(a.store[len("sqlite:///"):]).parent.mkdir(parents=True, exist_ok=True)
+    run_dir = Path(tempfile.mkdtemp(prefix="coulomb-"))
+    if len(str(run_dir)) > 80:  # (a socket's path is short: about 100 bytes)
+        run_dir.rmdir()
+        run_dir = Path(tempfile.mkdtemp(prefix="coulomb-", dir="/tmp"))
+    own = []  # (this command's arguments, without --workers)
+    skip = False
+    for x in argv:
+        if skip:
+            skip = False
+        elif x == "--workers":
+            skip = True
+        elif not x.startswith("--workers="):
+            own.append(x)
+
+    def command(i: int) -> list[str]:
+        extra = ["--worker-id", str(i), "--listen-unix", str(run_dir / f"{i}.sock")]
+        if a.sites_listen:
+            extra += ["--sites-unix", str(run_dir / f"{i}-sites.sock")]
+        return [sys.executable, "-m", "coulomb.serve", *own, *extra]
+
+    stopping = threading.Event()
+    procs: dict[int, subprocess.Popen] = {i: subprocess.Popen(command(i)) for i in range(1, a.workers + 1)}
+
+    def keep():
+        while not stopping.wait(1):
+            for i, p in list(procs.items()):
+                if p.poll() is not None and not stopping.is_set():
+                    print(f"coulomb-serve: worker {i} stopped ({p.returncode}): starting it again", flush=True)
+                    time.sleep(1)
+                    procs[i] = subprocess.Popen(command(i))
+
+    threading.Thread(target=keep, daemon=True).start()
+
+    def stop(*_):
+        raise KeyboardInterrupt
+
+    signal.signal(signal.SIGTERM, stop)
+    print(f"coulomb-serve: {a.workers} workers behind a router on {a.host}:{a.port}", flush=True)
+    router = Router(open_kv(a.store, now_ms), trust_proxy=a.trust_proxy)
+    try:
+        asyncio.run(run(router, (a.host, a.port), _listen(a.sites_listen) if a.sites_listen else None,
+                        (a.tls_cert, a.tls_key) if a.tls_cert else None))
+    except KeyboardInterrupt:
+        pass
+    finally:
+        stopping.set()
+        for p in procs.values():
+            p.terminate()
+        for p in procs.values():
+            try:
+                p.wait(10)
+            except subprocess.TimeoutExpired:
+                p.kill()
+        import shutil
+
+        shutil.rmtree(run_dir, ignore_errors=True)
+    return 0
 
 
 if __name__ == "__main__":  # pragma: no cover

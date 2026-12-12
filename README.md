@@ -492,6 +492,16 @@ One `coulomb-serve` runs everything. To run each part where it's cheapest:
   configured from `COULOMB_*` environment variables (see its docstring), on a shared Postgres
   store. Mailbox waits are capped short there.
 * **A server** for the web front end, the aggregation roles and long-polling mailboxes.
+* **Several processes on one machine**, for more signed-in accounts than one Python process
+  keeps up with (one process runs one thread of Python at a time):
+
+      coulomb-serve --dev ./data --workers 4      # or with --store sqlite:///…
+
+  A router takes the connections and starts N workers. Each signed-in account is held by one
+  worker at a time, recorded in the shared store (`coulomb.placement`), and its requests go there.
+  Everything else (sites, inboxes, push) any worker serves. A worker that stops is started again,
+  and its accounts move to another once its heartbeat lapses (15 s). Not yet with the aggregation
+  roles, nor across machines.
 
 Phones and browsers can be woken by their platform instead of a mailbox: Web Push is always on
 (the VAPID key is in `/.well-known/coulomb.json`), APNs with `--apns-key KEY.p8 --apns-key-id …

@@ -60,8 +60,10 @@ from importlib.resources import files
 from pathlib import Path
 
 from coulomb.codec import CodecError, decode, encode
+from coulomb.durable import locked
 from coulomb.loopback import LoopFetcher, LoopNet, reachable
 from coulomb.moderation import ModerationError
+from coulomb.placement import OWNER_HEADER, NotOwner
 from coulomb.serve import PEER, hosted_invite, server_info
 from coulomb.services import Push
 from coulomb.transport import MirrorFetcher
@@ -150,6 +152,7 @@ TOO_MANY = 5  # failed sign-ins for one name, then a pause
 PAUSE_S = 60
 ALL_TOO_MANY = 10  # failed sign-ins for any names within ALL_PAUSE_S, then a pause for everyone
 ALL_PAUSE_S = 10  # (each try costs a passphrase derivation: guessing across names is capped too)
+SIGNIN_NS = "signin"  # (in the store: tries held against a name, and all of them; see Web._try)
 
 
 PRIVATE_OPS = {"lease": "_op_lease", "chunks": "_op_chunks", "feed": "_op_feed", "device": "_op_device",
@@ -234,6 +237,7 @@ class Session:
         self.expires = expires if expires is not None else time.time() + SESSION_S
         self.csrf = csrf or secrets.token_urlsafe(16)
         self.flash: tuple[str, str] | None = None
+        self.reissue = False  # (its cookie is given anew with the next response: see Web._session)
         self.pairing: dict | None = None  # an add-device code being shown
         self.recovery: list[str] | None = None  # (shown once after signing up; never stored here)
         self.box_key: str | None = None  # (a new box backup key: shown once)
@@ -244,12 +248,18 @@ class Web:
 
     def __init__(self, roles: dict, public_url: str, base: str | Path, remember_days: int = 30,
                  background: bool = True, sync_every: float = SYNC_EVERY_S, apps=tuple(PARTS),
-                 browser_device: bool = False, pyodide: str = PYODIDE_CDN, archive_opener: list[str] | None = None):
+                 browser_device: bool = False, pyodide: str = PYODIDE_CDN, archive_opener: list[str] | None = None,
+                 placement=None, bus=None):
         """browser_device: pages run each account's browser device (C.L.7: a
         SharedWorker with Pyodide from `pyodide`, a URL ending in /).
         archive_opener: a command of the version that opens accounts moved
-        here from one whose data this version can't read (archive.open_account)."""
+        here from one whose data this version can't read (archive.open_account).
+        placement, bus: one of several workers (coulomb.placement): it holds
+        the accounts it loads, and hears wake-ups from the others."""
         self.archive_opener = archive_opener
+        self.place, self.bus = placement, bus
+        self._session_seen: contextvars.ContextVar = contextvars.ContextVar("session_seen", default=None)
+        self.worker = placement.worker if placement is not None else None
         self.roles, self.public, self.base = roles, public_url, Path(base)
         self.browser_device, self.pyodide = browser_device, pyodide.rstrip("/") + "/"
         self._bundle: bytes | None = None
@@ -271,8 +281,6 @@ class Web:
         self.sessions: dict[str, Session] = {}
         self.accounts: dict[str, Account] = {}
         self.devices: dict[str, BrowserDevice] = {}  # (accounts' browser devices, C.L.7)
-        self.failures: dict[str, list[float]] = {}
-        self.all_failures: list[float] = []
         self.lock = threading.Lock()
         self.base.mkdir(parents=True, exist_ok=True)
         unknown = set(apps) - set(PARTS)
@@ -309,6 +317,12 @@ class Web:
             self.roles["/push"].on_mailbox.append(self._mailbox_woken)
         if self.host is not None:
             self.host.on_change.append(self._site_changed)
+        if bus is not None:  # (and the other workers, whose accounts they may be)
+            if isinstance(self.roles.get("/push"), Push):
+                self.roles["/push"].on_mailbox.append(lambda mid: bus.publish("mailbox", mid.hex()))
+            self.host.on_change.append(lambda name: bus.publish("site", name))
+        if placement is not None:
+            placement.start(on_fenced=self._fenced)
         if background:
             threading.Thread(target=self._background, name="web-sync", daemon=True).start()
 
@@ -321,6 +335,15 @@ class Web:
             part.stop()
         for d in self.devices.values():
             d.close()
+        if self.place is not None:
+            self.place.stop()
+
+    def _fenced(self):
+        """This worker's heartbeat has lapsed: another may take its accounts, so it lets them go."""
+        for acct in list(self.accounts.values()):
+            self._unload(acct)
+        with self.lock:
+            self.sessions.clear()  # (in memory only: the sign-ins themselves go on, wherever they're served)
 
     def has(self, part: str) -> bool:
         return any(p.name == part for p in self.parts)
@@ -374,6 +397,15 @@ class Web:
         if wait:
             for f in futs:
                 f.result()
+        if self.bus is not None:
+            for topic, key in self.bus.poll():
+                try:
+                    if topic == "mailbox":
+                        self._mailbox_woken(bytes.fromhex(key))
+                    elif topic == "site":
+                        self._site_changed(key)
+                except ValueError:
+                    pass
         if now - self._swept >= SWEEP_S:
             self._swept = now
             self.sweep(now)
@@ -480,6 +512,21 @@ class Web:
     # --- HTTP -------------------------------------------------------------------------------
 
     def handle(self, method: str, path: str, body: bytes, headers: dict) -> tuple[int, dict, bytes]:
+        try:
+            status, out_headers, out = self._handle(method, path, body, headers)
+        except NotOwner as e:  # (one of several workers: coulomb.placement, coulomb.router)
+            if e.owner:
+                return 421, {"Content-Type": "text/plain", OWNER_HEADER: e.owner}, b"held elsewhere"
+            return 503, {"Content-Type": "text/plain", "Retry-After": "1"}, b"a moment, please"
+        sess = self._session_seen.get()
+        if sess is not None and sess.reissue and "Set-Cookie" not in out_headers and sess.token in self.sessions:
+            sess.reissue = False
+            left = int(sess.expires - time.time()) if self.remember_s else None
+            out_headers = {**out_headers, "Set-Cookie": self._cookie(f"{sess.name}.{sess.token}", left)}
+        return status, out_headers, out
+
+    def _handle(self, method: str, path: str, body: bytes, headers: dict) -> tuple[int, dict, bytes]:
+        self._session_seen.set(None)
         path, _, qs = path.partition("?")
         query = {k: v[0] for k, v in urllib.parse.parse_qs(qs).items()}
         query.pop("_part", None)
@@ -502,7 +549,10 @@ class Web:
         if (path == "/app/sw.js" or self.browser_device and path in ("/app/page.js", "/app/page-worker.js",
                                                                       "/app/page-py.zip")) and method in ("GET", "HEAD"):
             return self._page_asset(path)
+        if self.place is not None and not self.place.ok():
+            raise NotOwner(None)  # (this worker is fenced off: see coulomb.placement)
         sess = self._session(headers)
+        self._session_seen.set(sess)
         if path.startswith("/app/private/") and method == "POST":
             if not self.browser_device:
                 return 404, {"Content-Type": "text/plain"}, b"not found"
@@ -547,6 +597,8 @@ class Web:
                 return self._signed_out(sess)
             acct.seen = time.time()  # (a page is open: it syncs often)
             return self._get(route, acct, sess, query)
+        except NotOwner:
+            raise
         except Exception as e:  # noqa: BLE001 -- shown, not a server error
             if method == "POST" and sess is not None:
                 sess.flash = ("err", str(e) or type(e).__name__)
@@ -757,10 +809,15 @@ class Web:
         for part in headers.get("cookie", "").split(";"):
             k, _, v = part.strip().partition("=")
             if k == self.cookie_name and v:
-                sess = self.sessions.get(v) or self._restore(v)
+                # "<name>.<token>": the name says where its account is held (coulomb.router); only
+                # the token counts here. A cookie from before (the token alone) is given anew.
+                hint, _, token = v.rpartition(".")
+                sess = self.sessions.get(token) or self._restore(token)
                 if sess is not None and sess.expires < time.time():
                     self._end(sess)
                     return None
+                if sess is not None and hint != sess.name:
+                    sess.reissue = True
                 return sess
         return None
 
@@ -781,6 +838,8 @@ class Web:
             for held in self._by_site.values():
                 held.discard(acct)
         acct.close()
+        if self.place is not None and acct.name not in self.accounts:
+            self.place.release(acct.name)
 
     def sweep(self, now: float | None = None):
         """Ended sign-ins, and the accounts none holds (idle a while), let go."""
@@ -832,7 +891,7 @@ class Web:
         if acct is not None and not acct.syncing and acct.client is not None:
             self._start_sync(acct)
         return 303, {"Location": "/app/recovery" if recovery else "/app/",
-                     "Set-Cookie": self._cookie(token, self.remember_s or None)}, b""
+                     "Set-Cookie": self._cookie(f"{name}.{token}", self.remember_s or None)}, b""
 
     def _restore(self, token: str) -> Session | None:
         """A remembered session (after a restart)."""
@@ -1155,6 +1214,8 @@ class Web:
             fresh = acct is None
             if fresh:
                 acct = Account(name)
+        if fresh and self.place is not None:
+            self.place.claim(name)  # (NotOwner: another worker holds it; nothing's opened here)
 
         def go():
             client = acct.client or self._client(name)
@@ -1174,6 +1235,8 @@ class Web:
         except BaseException:
             if fresh:
                 acct.pool.shutdown(wait=False)
+                if self.place is not None and name not in self.accounts:
+                    self.place.release(name)
             raise
         with self.lock:
             return self.accounts.setdefault(name, acct)
@@ -1183,23 +1246,9 @@ class Web:
         wrong = "No such account, or a wrong password."
         if not NAME.match(name) or not (self.base / name).is_dir():
             return self._page(None, "Coulomb", self._welcome(error=wrong))
-        now = time.monotonic()
-        with self.lock:  # (a try counts as failed until it succeeds: tries at once can't all slip in)
-            recent = [t for t in self.failures.get(name, []) if now - t < PAUSE_S]
-            self.all_failures = [t for t in self.all_failures if now - t < ALL_PAUSE_S]
-            pause = ("Too many tries: wait a moment." if len(self.all_failures) >= ALL_TOO_MANY else
-                     "Too many tries: wait a minute." if len(recent) >= TOO_MANY else None)
-            if pause is None:
-                self.failures[name] = [*recent, now]
-                self.all_failures.append(now)
+        pause, passed = self._try(name)
         if pause is not None:
             return self._page(None, "Coulomb", self._welcome(error=pause))
-
-        def passed():
-            with self.lock:
-                self.failures.pop(name, None)
-                if now in self.all_failures:
-                    self.all_failures.remove(now)
 
         try:
             key = self._unwrap(name, form)
@@ -1216,6 +1265,39 @@ class Web:
             return self._page(None, "Coulomb", self._welcome(error=wrong))
         return self._start(name, key)
 
+    def _try(self, name: str):
+        """A sign-in try: (why it waits, or None; what to call if it succeeds). It counts as
+        failed until it succeeds, in slots in the store, which every worker shares: tries at
+        once, or at several workers, can't slip past TOO_MANY (one name) or ALL_TOO_MANY (all)."""
+        kv = self.host.kv
+
+        def take(prefix: str, n: int, ttl_s: float) -> str | None:
+            for i in range(n):
+                if kv.add(SIGNIN_NS, f"{prefix}{i}", b"", int(ttl_s * 1000)):
+                    return f"{prefix}{i}"
+            return None
+
+        mine = take("all/", ALL_TOO_MANY, ALL_PAUSE_S)
+        if mine is None:
+            return "Too many tries: wait a moment.", None
+        theirs = take(f"name/{name}/", TOO_MANY, PAUSE_S)
+        if theirs is None:
+            kv.delete(SIGNIN_NS, mine)
+            return "Too many tries: wait a minute.", None
+
+        def passed():  # (right: this try isn't held against anyone, nor the name's before it)
+            kv.delete(SIGNIN_NS, mine)
+            for i in range(TOO_MANY):
+                kv.delete(SIGNIN_NS, f"name/{name}/{i}")
+
+        return None, passed
+
+    def forget_tries(self):
+        """(Tests, and an operator's reset.) Every sign-in try held against anyone."""
+        kv = self.host.kv
+        for k, _ in kv.scan(SIGNIN_NS):
+            kv.delete(SIGNIN_NS, k)
+
     def _kdf_for(self, name: str) -> dict:
         """How a browser derives a name's server key (kdf.js): its params; for
         an account from before, {"kdf": "password"} (send it, once: it's
@@ -1226,7 +1308,9 @@ class Web:
             return kdf if kdf is not None else {"kdf": "password"}
         f = self.base / "_kdf_secret"
         if not f.exists():
-            write_atomic(f, secrets.token_bytes(32))
+            with locked(f):  # (one secret, whichever worker gets there first)
+                if not f.exists():
+                    write_atomic(f, secrets.token_bytes(32))
         salt = hmac.new(f.read_bytes(), name.encode(), hashlib.sha256).digest()[:16]
         return {**new_web_kdf(), "salt": salt.hex()}
 
@@ -1310,8 +1394,15 @@ class Web:
         then `then(acct)` on its thread): (its key, its recovery words).
         Anything going wrong undoes it (ValueError)."""
         invite = hosted_invite(self.roles, self.public, raw, name)
+        if self.place is not None:
+            try:
+                self.place.claim(name)  # (held here from the start: no other worker opens it)
+            except NotOwner:
+                raise ValueError(f"{name} is taken.") from None
         with self.lock:
             if (self.base / name).exists() or name in self.accounts:
+                if name not in self.accounts and self.place is not None:
+                    self.place.release(name)
                 raise ValueError(f"{name} is taken.")
             acct = self.accounts[name] = Account(name)
 
@@ -1336,6 +1427,8 @@ class Web:
         except Exception as e:  # (e.g. the name is taken on the host)
             with self.lock:
                 self.accounts.pop(name, None)
+            if self.place is not None:
+                self.place.release(name)
             acct.pool.shutdown(wait=False)
             shutil.rmtree(self.base / name, ignore_errors=True)
             raise ValueError(f"Couldn't sign up: {e}") from e
