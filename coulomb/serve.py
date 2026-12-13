@@ -48,6 +48,9 @@ command line win; relative paths are from the file's folder):
     key = "service.key"
     open = true                 # any identity listing a service here may enroll
     tenants = ["c1i…=https://…/"]
+    owners = ["c1i…"]           # every moderation power here (--owner)
+    trust_proxy = true          # behind a reverse proxy (--trust-proxy)
+    workers = 4                 # processes behind a router (--workers)
 
     [roles]                     # what runs here (the rest doesn't)
     host = true
@@ -565,11 +568,12 @@ class ConfigError(ValueError):
 # [table] key -> (argparse dest, type); "" is the top level
 CONFIG = {
     "": {"public_url": ("public_url", str), "listen": ("listen", str), "store": ("store", str),
-         "key": ("key", str), "open": ("open", bool), "tenants": ("tenant", list)},
+         "key": ("key", str), "open": ("open", bool), "tenants": ("tenant", list), "owners": ("owner", list),
+         "trust_proxy": ("trust_proxy", bool), "workers": ("workers", int)},
     "host": {"open_signup": ("open_signup", bool), "quota_mb": ("quota_mb", int), "cdn": ("cdn", str)},
     "web": {"enabled": ("web", bool), "dir": ("web_dir", str), "remember_days": ("web_remember_days", int),
             "apps": ("web_apps", list), "browser_device": ("web_browser_device", bool),
-            "pyodide": ("web_pyodide", str)},
+            "pyodide": ("web_pyodide", str), "archive_opener": ("archive_opener", str)},
     "tls": {"cert": ("tls_cert", str), "key": ("tls_key", str)},
     "apns": {"key": ("apns_key", str), "key_id": ("apns_key_id", str), "team": ("apns_team", str),
              "topic": ("apns_topic", str)},
@@ -704,6 +708,8 @@ def parse_args(argv=None):
 
     p = argparse.ArgumentParser(prog="coulomb-serve", description=__doc__.split("\n\n")[0])
     p.add_argument("--config", metavar="FILE", help="settings from a TOML file (see the docs); flags win")
+    p.add_argument("--check-config", action="store_true",
+                   help="check the settings (with --config: the file) and stop: exit status 0 if they're usable")
     p.add_argument("--dev", metavar="DIR", help="a self-contained server in DIR: every role, open, its key and "
                                                "store inside (delete DIR to start over)")
     p.add_argument("--invite", action="append", default=[], metavar="NAME",
@@ -1130,7 +1136,9 @@ def main(argv=None):  # pragma: no cover -- a server entry point
     if argv and argv[0] in ("backup", "restore", "export-archives"):
         raise SystemExit(data(argv))
     a = parse_args(argv)
-    if a.workers:
+    if a.check_config:
+        raise SystemExit(check_config(a))
+    if a.workers and not a.worker_id:  # (a worker reads the same config: it doesn't start workers of its own)
         raise SystemExit(supervise(a, argv))
     key_path = a.key or default_path(a.store, "service.key")
     if key_path and not a.worker_id:  # (held while it runs: backup and restore wait for a stopped server)
@@ -1196,6 +1204,32 @@ def main(argv=None):  # pragma: no cover -- a server entry point
           a.trust_proxy or bool(a.worker_id), a.listen_unix, a.sites_unix)
 
 
+def check_config(a) -> int | str:
+    """--check-config: what parse_args doesn't check already (it stopped on a bad file)."""
+    if a.workers and (problem := _workers_problem(a)):
+        return problem
+    _owners(a.owner)
+    if a.archive_opener:
+        import shlex
+
+        try:
+            shlex.split(a.archive_opener)
+        except ValueError as e:
+            return f"coulomb-serve: archive_opener: {e}"
+    print("coulomb-serve: the settings are usable", flush=True)
+    return 0
+
+
+def _workers_problem(a) -> str | None:
+    if not a.store.startswith(("sqlite:///", "postgres://", "postgresql://")):
+        return "coulomb-serve: --workers needs a store they share on disk: --store sqlite:///... (or --dev)"
+    if any(r.strip() in AGG_ROLES for r in a.roles.split(",")):
+        return "coulomb-serve: the aggregation roles run in one process: not with --workers yet"
+    if not 1 <= a.workers <= 64:
+        return "coulomb-serve: --workers is 1 to 64"
+    return None
+
+
 def supervise(a, argv: list[str]) -> int:  # pragma: no cover -- processes
     """--workers N: the router here, and N workers (this same command, each
     with --worker-id), started again if one stops. See coulomb.placement."""
@@ -1209,12 +1243,8 @@ def supervise(a, argv: list[str]) -> int:  # pragma: no cover -- processes
 
     from .router import Router, run
 
-    if not a.store.startswith(("sqlite:///", "postgres://", "postgresql://")):
-        return "coulomb-serve: --workers needs a store they share on disk: --store sqlite:///... (or --dev)"
-    if any(r.strip() in AGG_ROLES for r in a.roles.split(",")):
-        return "coulomb-serve: the aggregation roles run in one process: not with --workers yet"
-    if a.workers < 1 or a.workers > 64:
-        return "coulomb-serve: --workers is 1 to 64"
+    if problem := _workers_problem(a):
+        return problem
     key_path = a.key or default_path(a.store, "service.key")
     if key_path:
         from .backup import BackupError, Lock

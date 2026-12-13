@@ -201,6 +201,28 @@ def test_config_mistakes_are_errors(tmp_path, text, says):
         parse_args(["--config", str(tmp_path / "c.toml")])
 
 
+def test_config_has_every_server_setting(tmp_path, capsys):
+    """What a deployment sets lives in the file (no flags beside --config), and
+    --check-config says whether it's usable (exit 0) or why not."""
+    from coulomb.crypto import SigningKey
+    from coulomb.ids import identity_text
+    from coulomb.serve import main, parse_args
+
+    owner = identity_text(SigningKey.generate().public)
+    f = _toml(tmp_path, f'store = "sqlite:///s.db"\ntrust_proxy = true\nworkers = 3\nowners = ["{owner}"]\n'
+                        '[web]\nenabled = true\narchive_opener = "uvx --from coulomb==0.9 coulomb-app"')
+    a = parse_args(["--config", f])
+    assert (a.trust_proxy, a.workers, a.owner, a.archive_opener) == (
+        True, 3, [owner], "uvx --from coulomb==0.9 coulomb-app")
+    with pytest.raises(SystemExit) as e:
+        main(["--config", f, "--check-config"])
+    assert e.value.code == 0 and "usable" in capsys.readouterr().out
+    for text in ('workers = 2\nstore = "memory:"', 'owners = ["nobody"]', "workers = 99"):
+        with pytest.raises(SystemExit) as e:
+            main(["--config", _toml(tmp_path, text), "--check-config"])
+        assert e.value.code not in (0, None)
+
+
 def test_admin_commands_read_the_config(tmp_path, capsys):
     from coulomb.host import parse_invite
     from coulomb.serve import admin, build, parse_args
