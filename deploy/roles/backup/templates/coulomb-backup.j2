@@ -1,7 +1,8 @@
 #!/bin/bash
 # Written by Ansible (deploy/roles/backup).
-# Backs coulomb up: its key, its store and its web accounts folder, then
-# encrypts the file with age and uploads it with rclone.
+# Backs coulomb up: its key, its store and its web accounts folder (and with
+# --deep, the sites' files in their bucket), then encrypts the file with age
+# and uploads it with rclone.
 {% if coulomb_backup_live | bool %}
 # coulomb keeps running: each account's writes wait a moment while its index
 # is copied.
@@ -9,6 +10,7 @@
 # coulomb is stopped while the copy is taken, then started again; people
 # need to open the app once afterwards to get notifications again.
 {% endif %}
+{% set deep = ' --deep' if coulomb_backup_deep | bool and coulomb_sites_domain and coulomb_sites_storage == 'b2' else '' %}
 set -euo pipefail
 set -a; . {{ coulomb_etc }}/backup.env; set +a
 umask 077
@@ -18,13 +20,13 @@ name="coulomb-$(date -u +%Y%m%dT%H%M%SZ).tar.gz"
 out="$dir/$name"
 
 {% if coulomb_backup_live | bool %}
-{{ coulomb_root }}/current/bin/coulomb-serve backup "$out" --config {{ coulomb_etc }}/config.toml --live
+{{ coulomb_root }}/current/bin/coulomb-serve backup "$out" --config {{ coulomb_etc }}/config.toml --live{{ deep }}
 {% else %}
 if systemctl -q is-active coulomb; then
 	systemctl stop coulomb
 	trap 'systemctl start coulomb' EXIT
 fi
-{{ coulomb_root }}/current/bin/coulomb-serve backup "$out" --config {{ coulomb_etc }}/config.toml
+{{ coulomb_root }}/current/bin/coulomb-serve backup "$out" --config {{ coulomb_etc }}/config.toml{{ deep }}
 if [ -n "$(trap -p EXIT)" ]; then systemctl start coulomb; trap - EXIT; fi
 {% endif %}
 

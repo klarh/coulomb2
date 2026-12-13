@@ -51,6 +51,10 @@ coulomb_backup_b2_key: ""
 coulomb_backup_env: {}             # other rclone settings (RCLONE_CONFIG_...)
 coulomb_backup_before_upgrade: true
 coulomb_backup_live: true         # back up while coulomb runs; false stops it for the copy
+# With sites in B2, the bucket is the only copy of the sites' files (images,
+# pages): a deep backup copies them too. Turn it off only if the bucket keeps
+# its own old versions.
+coulomb_backup_deep: true
 coulomb_backup_schedule: ""        # systemd OnCalendar, e.g. "Sun 04:00"; "" = none
 coulomb_backup_keep_local: 2       # copies kept in /var/backups/coulomb
 

@@ -70,7 +70,16 @@ With `coulomb_backup: true`, `/usr/local/sbin/coulomb-backup` runs
 `coulomb-serve backup --live` (its key, store and web accounts folder, taken
 while it keeps running), encrypts the file to your age recipient and uploads
 it with rclone. Set `coulomb_backup_live: false` to stop coulomb for the copy
-instead. The age identity that can decrypt it should live
+instead.
+
+With sites in B2, the bucket is the only copy of the sites' files: the
+accounts on the server no longer keep their images and pages once they're
+published. So the backup is `--deep` and copies the bucket's files too, and a
+restore puts them back into the bucket the config names. If the bucket keeps
+its own old versions (B2's default lifecycle setting keeps them all) and you'd
+rather keep backups small, set `coulomb_backup_deep: false`.
+
+The age identity that can decrypt backups should live
 somewhere other than the server. Give the backup bucket's key no
 `deleteFiles` capability and add a lifecycle rule to the bucket to drop old
 backups, so a stolen server can't erase them.
@@ -80,6 +89,7 @@ To restore, on a fresh server after `./run setup`:
     age -d -i identity.txt coulomb-….tar.gz.age > backup.tar.gz
     systemctl stop coulomb
     mv /var/lib/coulomb /var/lib/coulomb.old && mkdir -m 700 /var/lib/coulomb
+    set -a; . /etc/coulomb/coulomb.env; set +a   # (the bucket's keys, for a deep backup)
     /opt/coulomb/current/bin/coulomb-serve restore backup.tar.gz --config /etc/coulomb/config.toml
     chown -R coulomb:coulomb /var/lib/coulomb && systemctl start coulomb
 
@@ -91,6 +101,7 @@ coulomb writes each published site's files to the bucket, and Caddy serves
 without its slash that sends it on). Downloads from B2 are free up to three times what
 you store each month, and without limit through Cloudflare's CDN; set
 `coulomb_cdn` and `coulomb_cdn_token` to have coulomb purge it on publish.
+The bucket is where the sites' files live (see Backups).
 
 ## What isn't here yet
 

@@ -1,5 +1,5 @@
-# coulomb-serve's config file, built from the settings (change it through
-# those, or coulomb_config_extra).
+# Worked out from the settings (change it through those, or
+# coulomb_config_extra): coulomb-serve's config file and environment.
 coulomb_b2_endpoint: "https://s3.{{ coulomb_b2_region }}.backblazeb2.com"
 
 coulomb_sites_config: >-

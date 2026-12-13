@@ -2,6 +2,7 @@
 - name: Back up coulomb
   hosts: all
   become: true
+  vars_files: [vars/coulomb.yml]
   tasks:
     - name: Run the backup (coulomb stops for a moment)
       command: /usr/local/sbin/coulomb-backup
