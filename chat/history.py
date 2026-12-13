@@ -38,8 +38,6 @@ the entries it concerns.
 
 from __future__ import annotations
 
-import weakref
-
 from coulomb.circle import APP as CIRCLE
 from coulomb.derive import Engine, Entities, Groups, Items
 from coulomb.dm import (
@@ -297,14 +295,13 @@ def circle_rules(eng: Engine, me: bytes):
 
 # --- one per repository -------------------------------------------------------------------------
 
-_HISTORIES: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
-
-
 def of(repo) -> History:
-    """The history of `repo` (one object per repository: its state is in the items file)."""
-    h = _HISTORIES.get(repo)
+    """The history of `repo` (one object per repository: its state is in the items file).
+    Kept on the repository itself: a table keyed weakly by it, whose value holds it, would
+    never let either go."""
+    h = getattr(repo, "_chat_history", None)
     if h is None:
-        h = _HISTORIES[repo] = History(repo)
+        h = repo._chat_history = History(repo)
     return h
 
 

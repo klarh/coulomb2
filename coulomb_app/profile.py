@@ -312,7 +312,7 @@ class Profile(ChatAPI, MicroblogAPI):
 
     def close(self):
         if self._app is not None:
-            self._app.repo.store.close()
+            self._app.repo.close()
             self._app = None
 
     def summary(self) -> dict:

@@ -1279,6 +1279,60 @@ def test_one_post_of_a_page(server):
     assert "X-Fragment" not in headers and b"<header" in body  # (not on the page: the whole page)
 
 
+def test_signed_in_accounts_close_when_idle(server):
+    """With no page open a while, a signed-in account is closed (its files, thread and
+    memory let go); a wake-up opens it to sync and closes it again; a page opens it."""
+    import os
+    import time
+
+    from coulomb_app import hosted
+
+    alice, bob = Browser(server), Browser(server)
+    alice.post("/app/signup", name="alice", password="correct horse")
+    bob.post("/app/signup", name="bob", password="battery staple")
+    a_id = follow_by_name(bob, "alice")
+    web = server.web
+    web.sync_all(wait=True)
+
+    def open_files():
+        return len(os.listdir("/proc/self/fd"))
+
+    now = time.time()
+    web.accounts["alice"].seen = now - hosted.RESIDENT_S - 1
+    web.sweep(now)
+    assert "alice" not in web.accounts and "alice" in web._closed and "bob" in web.accounts
+    assert any(s.name == "alice" for s in web.sessions.values())  # (still signed in)
+
+    # a message wakes her mailbox: opened, synced, closed again
+    bob.post("/app/send", identity=a_id, text="while away", back="/app/messages")
+    assert web._closed["alice"]["woken"]
+    web.sync_due(time.time(), wait=True)
+    assert "alice" not in web.accounts and not web._closed["alice"]["woken"]
+    assert web.notifier._last["alice"][0] == 1  # (it counted the unread chat: a push would go)
+
+    # her page opens it again, with the message already there
+    assert "while away" in alice.get("/app/messages")[1]
+    assert "alice" in web.accounts and "alice" not in web._closed
+
+    # signing out and in again leaves nothing open behind (chat.history kept its repo alive; its items weren't closed)
+    before = None
+    for _ in range(4):
+        alice.post("/app/logout")
+        alice.post("/app/login", name="alice", password="correct horse")
+        alice.get("/app/messages")
+        before = before or open_files()
+    assert open_files() <= before
+
+    # signed out while closed: forgotten
+    web.accounts["alice"].seen = 0
+    web.sweep(time.time() + hosted.RESIDENT_S)
+    assert "alice" in web._closed
+    for s in [s for s in web.sessions.values() if s.name == "alice"]:
+        web._end(s)
+    web.sweep()
+    assert "alice" not in web._closed and "alice" not in web._indexed
+
+
 def test_sync_when_due_or_woken(server):
     """Accounts sync often only with a page open, else rarely; a wake-up syncs
     at once: a site they follow here changed, or their push mailbox was woken."""
@@ -1309,7 +1363,7 @@ def test_sync_when_due_or_woken(server):
     # a message: the sender wakes the recipient's push mailbox (alice doesn't follow bob)
     accts["alice"].woken = False
     bob.post("/app/send", identity=a_id, text="psst", back="/app/messages")
-    assert accts["alice"].woken and accts["alice"].mailbox is not None
+    assert accts["alice"].woken and server.web._indexed["alice"][0] is not None
     web.sync_due(time.time(), wait=True)
     assert "psst" in alice.get("/app/messages")[1]
 
@@ -1774,10 +1828,14 @@ def test_the_menu_marks_this_page(server):
     assert "<a href=/app/people aria-current=page title='People'>" in page and page.count("aria-current") == 1
 
 
-def test_the_site_front_page_shows_replies(server):
+def test_the_site_front_page_shows_replies(server, monkeypatch):
     """The published site's list pages show each post with its newest replies under it, as the
     app's feed does: followed people's and the owner's, nested; the rest behind a link to the
     post's page; a reply under a post there isn't listed again on its own."""
+    from microblog import views
+
+    # (pages end where a key's hash says, about one in 16: all of these on one page)
+    monkeypatch.setattr(views.make_engine, "__defaults__", (1 << 16,))
     alice, bob = Browser(server), Browser(server)
     alice.post("/app/signup", name="alice", display="Alice", password="correct horse")
     bob.post("/app/signup", name="bob", display="Bob", password="battery staple")

@@ -931,6 +931,13 @@ class Repo:
             self._dm = Messenger(self)
         return self._dm
 
+    def close(self):
+        """Its databases closed (the store, and what it opened since: its items)."""
+        items, self._items = getattr(self, "_items", None), None
+        if items is not None:
+            items.close()
+        self.store.close()
+
     @property
     def items(self):
         """What this device opened, kept sealed (`coulomb.items.Items`, C.X.2):

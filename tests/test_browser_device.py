@@ -144,7 +144,7 @@ def test_a_message_reaches_the_browser_device(web, tmp_path):
     assert dev.repo.authority.box["n"] in dev.repo.box_keyring() and not dev.repo.authority.box.get("stale")
     a.run(lambda: web.web._sync(a))
     assert a.run(lambda: set(a.p.repo.dm.devkeys(a.p.repo.iid))) == {dev.repo.keys["wid"]}  # (DMs: the page's)
-    assert web.web._by_mailbox.get(web.web.devices["alice"].mailbox) is a  # (its wake-ups: this account's)
+    assert web.web._by_mailbox.get(web.web.devices["alice"].mailbox) == "alice" # (its wake-ups: this account's)
     a.woken, seen = False, a.versions["chat"]
     z.run(lambda: (z.p.sync(), z.p.send_message(alice_id, "hello, page"), z.p.flush()))
     assert a.woken and a.versions["chat"] > seen  # (Bob's delivery woke the page's device: open pages look)

@@ -377,24 +377,38 @@ def _ago(t: float) -> str:
 
 
 def _multipart(ctype: str, body: bytes) -> tuple[dict, list]:
-    """(fields, [(field, filename, bytes)]) of a multipart/form-data body."""
+    """(fields, [(field, filename, bytes)]) of a multipart/form-data body. The parts are
+    found and sliced out (each file copied once); only their short headers are parsed."""
     from email import policy
-    from email.parser import BytesParser
+    from email.message import Message
+    from email.parser import BytesHeaderParser
 
-    msg = BytesParser(policy=policy.HTTP).parsebytes(
-        b"MIME-Version: 1.0\r\nContent-Type: " + ctype.encode("latin-1") + b"\r\n\r\n" + body)
+    m = Message()
+    m["Content-Type"] = ctype
+    boundary = m.get_param("boundary")
     form, files = {}, []
-    if not msg.is_multipart():
+    if m.get_content_type() != "multipart/form-data" or not isinstance(boundary, str) or not boundary:
         return form, files
-    for part in msg.iter_parts():
-        name = part.get_param("name", header="content-disposition")
-        if not name:
-            continue
-        data = part.get_payload(decode=True) or b""
-        fname = part.get_filename()
-        if fname is not None:
-            if data:
-                files.append((name, fname, data))
-        else:
-            form[name] = data.decode("utf-8", "replace")
+    delim = b"\r\n--" + boundary.encode("latin-1")
+    pos = -2 if body.startswith(delim[2:]) else body.find(delim)  # (the first needs no line break before it)
+    parse = BytesHeaderParser(policy=policy.HTTP).parsebytes
+    while pos != -1:
+        start = pos + len(delim)
+        if body[start:start + 2] == b"--":
+            break  # (the closing boundary)
+        end = body.find(delim, start)
+        if end < 0:
+            break
+        head_end = body.find(b"\r\n\r\n", start, end)
+        if head_end >= 0:
+            part = parse(body[start:head_end].lstrip(b" \t").removeprefix(b"\r\n") + b"\r\n\r\n")
+            name = part.get_param("name", header="content-disposition")
+            if name:
+                fname = part.get_filename()
+                if fname is not None:
+                    if end > head_end + 4:
+                        files.append((name, fname, body[head_end + 4:end]))
+                else:
+                    form[name] = body[head_end + 4:end].decode("utf-8", "replace")
+        pos = end
     return form, files

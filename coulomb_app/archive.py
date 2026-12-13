@@ -238,44 +238,113 @@ def export(profile) -> dict:
 # --- without opening anything: the account's folder as it is -------------------------------
 
 
-def _folder_files(folder: Path) -> dict[str, bytes]:
-    """Every file of an account's folder, consistent (SQLite through its backup API)."""
+def _folder_paths(folder: Path, tmp: Path) -> dict[str, _File]:
+    """Every file of an account's folder, consistent, as files to copy: SQLite
+    databases through their backup API, into `tmp`; the rest as they are."""
+    import sqlite3
+
     from coulomb.backup import SKIP_SUFFIXES, _is_sqlite
 
     out = {}
-    for f in sorted(folder.rglob("*")):
+    for i, f in enumerate(sorted(folder.rglob("*"))):
         if not f.is_file() or f.name.endswith(SKIP_SUFFIXES):
             continue
         rel = f.relative_to(folder).as_posix()
         if _is_sqlite(f):
-            import sqlite3
-            import tempfile
-
-            with tempfile.TemporaryDirectory() as tmp:
-                a, b = sqlite3.connect(f), sqlite3.connect(Path(tmp) / "db")
-                try:
-                    a.backup(b)
-                finally:
-                    b.close()
-                    a.close()
-                out[rel] = (Path(tmp) / "db").read_bytes()
-        else:
-            out[rel] = f.read_bytes()
+            a, b = sqlite3.connect(f), sqlite3.connect(tmp / f"{i}.db")
+            try:
+                a.backup(b)
+            finally:
+                b.close()
+                a.close()
+            f = tmp / f"{i}.db"
+        out[rel] = _File(f)
     return out
 
 
-def keyless(folder, name: str) -> bytes:
+def keyless(folder, name: str):
     """An archive of the web account in `folder` (a server's), made without
     opening anything: for the server it moves to, to adopt as it is (the
-    same account format) or open with the old password."""
+    same account format) or open with the old password. Bytes-like: it's
+    written to a temporary file, a file at a time, and mapped (the same
+    bytes as `encode` makes, without holding the account in memory)."""
+    import mmap
+    import tempfile
+
     folder = Path(folder)
     if not (folder / "master.web").exists():
         raise ArchiveError(f"{folder} isn't a web account (no master.web)")
-    content = {"format": FORMAT, "made": int(time.time() * 1000), "by": f"coulomb {__version__}",
-               "account": {"kind": ACCOUNT, "data_format": account_format(folder), "name": name,
-                           "files": {k: v for k, v in _folder_files(folder).items()
-                                     if k not in (FORMAT_FILE, MOVED_AWAY, "notify.json")}}}  # (web_notify)
-    return encode({"format": FORMAT, "plain": encode(content)})
+    with tempfile.TemporaryDirectory() as tmp:
+        files = {k: v for k, v in _folder_paths(folder, Path(tmp)).items()
+                 if k not in (FORMAT_FILE, MOVED_AWAY, "notify.json")}  # (web_notify)
+        content = {"format": FORMAT, "made": int(time.time() * 1000), "by": f"coulomb {__version__}",
+                   "account": {"kind": ACCOUNT, "data_format": account_format(folder), "name": name,
+                               "files": files}}
+        with tempfile.TemporaryFile() as out:  # (the map keeps it, until the map's gone)
+            _write_encoded({"format": FORMAT, "plain": _Encoded(content)}, out.write)
+            out.flush()
+            return mmap.mmap(out.fileno(), 0, access=mmap.ACCESS_READ)
+
+
+class _File:
+    """Bytes in a file, encoded as a byte string by `_write_encoded` (copied a piece at a time)."""
+
+    def __init__(self, path: Path):
+        self.path, self.size = path, path.stat().st_size
+
+
+class _Encoded:
+    """A value encoded, as a byte string (`encode(value)`, written without being held whole)."""
+
+    def __init__(self, value):
+        self.value = value
+        n = [0]
+        _write_encoded(value, lambda b: n.__setitem__(0, n[0] + len(b)), sizes_only=True)
+        self.size = n[0]
+
+
+def _write_encoded(v, write, sizes_only: bool = False):
+    """`write(encode(v))` a piece at a time, `v` holding _File and _Encoded values."""
+    from coulomb.codec import _head
+
+    if isinstance(v, _File):
+        write(_head(2, v.size))
+        if sizes_only:
+            write(_Zeros(v.size))
+            return
+        with open(v.path, "rb") as f:
+            left = v.size
+            while left > 0:
+                chunk = f.read(min(left, 1 << 20))
+                if not chunk:
+                    raise ArchiveError(f"{v.path.name} changed while it was copied")
+                write(chunk)
+                left -= len(chunk)
+    elif isinstance(v, _Encoded):
+        write(_head(2, v.size))
+        _write_encoded(v.value, write, sizes_only)
+    elif isinstance(v, dict):
+        items = sorted((encode(k), val) for k, val in v.items())
+        write(_head(5, len(items)))
+        for kb, val in items:
+            write(kb)
+            _write_encoded(val, write, sizes_only)
+    elif isinstance(v, (list, tuple)):
+        write(_head(4, len(v)))
+        for x in v:
+            _write_encoded(x, write, sizes_only)
+    else:
+        write(encode(v))
+
+
+class _Zeros:
+    """(A length only: what `_Encoded` counts a file as.)"""
+
+    def __init__(self, n: int):
+        self.n = n
+
+    def __len__(self):
+        return self.n
 
 
 def account_format(folder: Path) -> str:

@@ -84,6 +84,7 @@ from __future__ import annotations
 
 import os
 import tempfile
+import threading
 from pathlib import Path
 
 from .crypto import SigningKey
@@ -360,7 +361,9 @@ def wsgi_app(roles: dict[str, Service], web=None, info: dict | None = None, site
         status, headers, out = respond_sites(roles, method, path, hdrs, web) if sites else \
             respond(roles, method, path, body, hdrs, web, info)
         start_response(STATUS[status], [*headers.items(), ("Content-Length", str(len(out)))])
-        return [out]
+        if isinstance(out, bytes):
+            return [out]
+        return (bytes(out[i:i + (1 << 20)]) for i in range(0, len(out), 1 << 20))  # (a mapped file: in pieces)
 
     return app
 
@@ -448,8 +451,20 @@ def serve(roles: dict[str, Service], host: str = "127.0.0.1", port: int = 8080,
                 self.close_connection = True
                 return
             peer = self.client_address[0] if isinstance(self.client_address, tuple) else None  # (unix: none)
-            status, headers, out = respond(roles, method, self.path, self.rfile.read(n) if n else b"",
-                                           peer_headers(self.headers, peer, trust_proxy), web, info)
+            big = n > BIG_BODY
+            if big and not _BIG.acquire(timeout=BIG_WAIT_S):
+                self.send_response(503)
+                for k, v in (("Retry-After", "5"), ("Content-Length", "0"), ("Connection", "close")):
+                    self.send_header(k, v)
+                self.end_headers()
+                self.close_connection = True
+                return
+            try:
+                status, headers, out = respond(roles, method, self.path, self.rfile.read(n) if n else b"",
+                                               peer_headers(self.headers, peer, trust_proxy), web, info)
+            finally:
+                if big:
+                    _BIG.release()
             self.send_response(status)
             for k, v in headers.items():
                 self.send_header(k, v)
@@ -1071,6 +1086,36 @@ def data(argv) -> int:
 
 
 _HELD: list = []  # (the running server's lock: released when the process ends)
+BIG_BODY = 1024 * 1024  # a request body past this (an upload) waits its turn: ...
+BIG_AT_ONCE = 4  # ... this many at once (each is held whole in memory, with its files)
+BIG_WAIT_S = 60  # (then: 503, try again)
+_BIG = threading.BoundedSemaphore(BIG_AT_ONCE)
+FILES_WANTED = 65536  # open files a server asks for (each loaded account keeps about ten open)
+ARENAS = 2  # glibc's malloc arenas: by default one per busy thread, and a server has many
+
+
+def tune_process():  # pragma: no cover -- the process's own limits
+    """What a long-running server needs from its process, whatever started it: the
+    soft open-file limit raised (often 1,024: about 100 loaded accounts) as far as the
+    hard limit allows, and on glibc, few malloc arenas (a thread per account each
+    keeping its own arena costs about 1 MB an account)."""
+    try:
+        import resource
+
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        want = FILES_WANTED if hard == resource.RLIM_INFINITY else min(FILES_WANTED, hard)
+        if soft != resource.RLIM_INFINITY and soft < want:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (want, hard))
+    except (ImportError, ValueError, OSError):
+        pass
+    try:
+        import ctypes
+        import ctypes.util
+
+        libc = ctypes.CDLL(ctypes.util.find_library("c") or "libc.so.6")
+        libc.mallopt(-8, ARENAS)  # (M_ARENA_MAX; not glibc: no such function, or ignored)
+    except (OSError, AttributeError):
+        pass
 
 
 def main(argv=None):  # pragma: no cover -- a server entry point
@@ -1079,6 +1124,7 @@ def main(argv=None):  # pragma: no cover -- a server entry point
     from .ids import b32
 
     argv = sys.argv[1:] if argv is None else argv
+    tune_process()
     if argv and argv[0] in ("invite", "sites", "drop", "mod"):
         raise SystemExit(admin(argv))
     if argv and argv[0] in ("backup", "restore", "export-archives"):

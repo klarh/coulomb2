@@ -234,8 +234,11 @@ app's public files, let `/app/manifest.webmanifest`, `/app/icon-*.png`, `/app/sw
 The browser subscribes with the server's VAPID key. After a sync, if the account has more
 unread chats or new notifications than at the last one, the server sends each of its browsers
 an empty push. The service worker then asks the server what came (`/app/notify/what`) and
-shows that, unless an app page is in view. The server syncs an account only while it's
-loaded, so after a restart notifications resume once someone opens the app. Where the browser
+shows that, unless an app page is in view. The server syncs an account only while someone is
+signed in to it (it keeps the account's key in memory, never on disk), so after a restart
+notifications resume once someone opens the app. An account with no page open for 15 minutes is
+closed, and opened for a moment when something arrives for it, or every 30 minutes, to sync.
+Memory and open files follow the accounts in use, not everyone signed in. Where the browser
 runs the account's device, that device's own subscription does this instead.
 
 Each device is a writer and a publisher. Nothing native is required: without PyNaCl,

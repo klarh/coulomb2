@@ -143,6 +143,10 @@ TICK_S = 1.0  # how often the background looks for an account that's due
 SESSION_S = 12 * 3600  # a sign-in that isn't remembered (remember_days = 0) lasts this long
 SESSIONS_MAX = 20  # sign-ins kept per account: a new one past these ends the oldest
 SWEEP_S = 60  # how often ended sign-ins, and accounts no sign-in holds, are let go
+RESIDENT_S = 15 * 60  # an account with no page open this long is closed (its sign-ins kept: see Web.sweep)
+CLOSED_SYNC_S = 30 * 60  # a closed account is opened to sync this often (and at once when woken)
+LOADED_MAX = 400  # accounts open at once; past this the least recently seen are closed sooner
+WAKING_AT_ONCE = 4  # closed accounts opened at once to sync
 DEVICES_EVERY_S = 5  # how often an open Devices page with a code out asks whether its device has come
 EVENTS_WAIT_S = 25  # how long GET /app/events waits for a change before answering "nothing new"
 MAX_FORM = 64 * 1024
@@ -161,6 +165,25 @@ PRIVATE_OPS = {"lease": "_op_lease", "chunks": "_op_chunks", "feed": "_op_feed",
 
 MOVED = {"profile": "/app/settings/profile", "devices": "/app/settings/devices"}  # (old settings pages)
 
+def _give_back_memory():
+    """Memory freed by closed accounts handed back to the system (glibc keeps it otherwise:
+    60 accounts closed went from 240 MB to 93 MB). Elsewhere: nothing."""
+    global _TRIM
+    if _TRIM is None:
+        try:
+            import ctypes
+            import ctypes.util
+
+            _TRIM = ctypes.CDLL(ctypes.util.find_library("c") or "libc.so.6").malloc_trim
+        except (OSError, AttributeError):
+            _TRIM = False
+    if _TRIM:
+        _TRIM(0)
+
+
+_TRIM = None
+
+
 class Account:
     """A signed-in account: its Client, used only on its own thread (its
     stores are SQLite connections, which belong to the thread that opened
@@ -175,8 +198,6 @@ class Account:
         self.synced = 0.0
         self.seen = 0.0  # last request from one of its pages
         self.woken = False  # something new (its push mailbox, a site it follows here): sync at once
-        self.mailbox: bytes | None = None  # its push mailbox (on this server's push service)
-        self.local: frozenset[str] = frozenset()  # sites on this host it follows (and its own)
         self.sync_error: str | None = None
         self.identity = ""
         self.about: dict = {}  # name, avatar (for the page header)
@@ -232,8 +253,9 @@ class Account:
 
 
 class Session:
-    def __init__(self, name: str, token: str, csrf: str | None = None, expires: float | None = None):
+    def __init__(self, name: str, token: str, key: bytes, csrf: str | None = None, expires: float | None = None):
         self.name, self.token = name, token
+        self.key = key  # (the account's: it's opened again with it, when closed while signed in)
         self.expires = expires if expires is not None else time.time() + SESSION_S
         self.csrf = csrf or secrets.token_urlsafe(16)
         self.flash: tuple[str, str] | None = None
@@ -309,8 +331,13 @@ class Web:
         # wake-ups: this server's push service and content host tell us, in-process
         self._kick = threading.Event()
         self._index = threading.Lock()
-        self._by_mailbox: dict[bytes, Account] = {}
-        self._by_site: dict[str, set[Account]] = {}
+        self._by_mailbox: dict[bytes, str] = {}  # (push mailbox -> account name)
+        self._by_site: dict[str, set[str]] = {}  # (site here -> names of the accounts following it)
+        self._indexed: dict[str, tuple[bytes | None, frozenset[str]]] = {}  # (name -> its mailbox, sites)
+        # signed-in accounts closed for now (Web.sweep): name -> {"synced", "woken"}; opened to sync
+        self._closed: dict[str, dict] = {}
+        self._waking: set[str] = set()
+        self._waker = ThreadPoolExecutor(max_workers=WAKING_AT_ONCE, thread_name_prefix="web-wake")
         self._parts_at = 0.0
         self._swept = 0.0
         if isinstance(self.roles.get("/push"), Push):
@@ -328,6 +355,7 @@ class Web:
 
     def stop(self):
         self._stop.set()
+        self._waker.shutdown(wait=False, cancel_futures=True)
         for acct in list(self.accounts.values()):
             acct.client = None  # (releases pages waiting for a change)
             acct.close()
@@ -342,6 +370,9 @@ class Web:
         """This worker's heartbeat has lapsed: another may take its accounts, so it lets them go."""
         for acct in list(self.accounts.values()):
             self._unload(acct)
+        with self._index:
+            for name in list(self._closed):
+                self._forget(name)
         with self.lock:
             self.sessions.clear()  # (in memory only: the sign-ins themselves go on, wherever they're served)
 
@@ -394,6 +425,11 @@ class Web:
             if acct.woken or now - acct.synced >= every:
                 due.append(acct)
         futs = [f for f in (self._start_sync(a) for a in due) if f is not None]
+        with self._index:
+            wake = [n for n, c in self._closed.items()
+                    if n not in self._waking and (c["woken"] or now - c["synced"] >= CLOSED_SYNC_S)]
+            self._waking.update(wake)
+        futs += [self._waker.submit(self._sync_closed, n) for n in wake]
         if wait:
             for f in futs:
                 f.result()
@@ -430,24 +466,78 @@ class Web:
     def _mailbox_woken(self, mid: bytes):
         """This server's push service woke a mailbox: if it's an account's, sync it now."""
         with self._index:
-            acct = self._by_mailbox.get(mid)
+            name = self._by_mailbox.get(mid)
+            closed = self._closed.get(name) if name is not None else None
+            if closed is not None:
+                closed["woken"] = True
+        if name is None:
+            return
+        push = self.roles["/push"]
+        push.kv.delete(push.NS, "m/" + mid.hex())  # (taken: nobody else waits on it)
+        acct = self.accounts.get(name)
         if acct is not None:
-            push = self.roles["/push"]
-            push.kv.delete(push.NS, "m/" + mid.hex())  # (taken: nobody else waits on it)
-            dev = self.devices.get(acct.name)
+            dev = self.devices.get(name)
             if dev is not None and dev.mailbox == mid:
                 acct.changed("chat")  # (the browser device's: open pages' devices sync and read their inbox)
             self._wake(acct)
+        elif closed is not None:
+            self._kick.set()
 
     def _site_changed(self, name: str):
         """A site on this host changed: the accounts following it sync now (and
         the account itself, when another of its devices published)."""
         with self._index:
-            accts = list(self._by_site.get(name, ()))
-        for acct in accts:
-            if self.host.resolve(acct.name) == name and acct.syncing:
-                continue  # (its own publish, from this very sync)
-            self._wake(acct)
+            names = list(self._by_site.get(name, ()))
+            for n in names:
+                if n in self._closed:
+                    self._closed[n]["woken"] = True
+        for n in names:
+            acct = self.accounts.get(n)
+            if acct is None:
+                self._kick.set()
+            elif not (self.host.resolve(n) == name and acct.syncing):  # (not its own publish, from this sync)
+                self._wake(acct)
+
+    def _sync_closed(self, name: str):
+        """(A waker thread.) A closed account woken or due: opened with a sign-in's key,
+        synced (notifications go out), and closed again unless a page came meanwhile."""
+        try:
+            with self.lock:
+                sess = next((s for s in self.sessions.values() if s.name == name), None)
+            if sess is None:
+                with self._index:
+                    self._forget(name)
+                return
+            try:
+                acct = self._load(name, lambda c: c.unlock_key(sess.key))
+            except NotOwner:  # (another worker has it open: it syncs it)
+                with self._index:
+                    if name in self._closed:
+                        self._closed[name] = {"synced": time.time(), "woken": False}
+                return
+            except ValueError:
+                with self._index:
+                    self._forget(name)
+                return
+            fut = self._start_sync(acct) if not acct.syncing else None
+            if fut is not None:
+                fut.result()
+            if time.time() - acct.seen >= ACTIVE_S:
+                self._unload(acct, keep=True)
+        except Exception as e:  # noqa: BLE001 -- tried again when due
+            print(f"web: waking {name}: {e!r}", file=sys.stderr, flush=True)
+        finally:
+            with self._index:
+                self._waking.discard(name)
+
+    def _forget(self, name: str):
+        """(Under _index.) Its wake-ups no longer matter here: not open, not signed in."""
+        self._closed.pop(name, None)
+        mailbox, local = self._indexed.pop(name, (None, frozenset()))
+        if mailbox is not None and self._by_mailbox.get(mailbox) == name:
+            del self._by_mailbox[mailbox]
+        for n in local:
+            self._by_site.get(n, set()).discard(name)
 
     def _reindex(self, acct: Account):
         """(On the account's thread, after a sync.) Its push mailbox and the sites here it follows."""
@@ -462,22 +552,32 @@ class Web:
                  {acct.name} | {loc[len(prefix):].split("/")[0]
                                 for sub in subscriptions(acct.p.repo.store).values() for loc in sub["locations"]
                                 if prefix and loc.startswith(prefix)}}
+        name = acct.name
         with self._index:
-            if acct.mailbox != mailbox:
-                self._by_mailbox.pop(acct.mailbox, None)
+            had, had_local = self._indexed.get(name, (None, frozenset()))
+            if had != mailbox:
+                if had is not None and self._by_mailbox.get(had) == name:
+                    del self._by_mailbox[had]
                 if mailbox is not None:
-                    self._by_mailbox[mailbox] = acct
-            for n in acct.local - local:
-                self._by_site.get(n, set()).discard(acct)
-            for n in local - acct.local:
-                self._by_site.setdefault(n, set()).add(acct)
-            acct.mailbox, acct.local = mailbox, frozenset(local)
+                    self._by_mailbox[mailbox] = name
+            for n in had_local - local:
+                self._by_site.get(n, set()).discard(name)
+            for n in local - had_local:
+                self._by_site.setdefault(n, set()).add(name)
+            self._indexed[name] = (mailbox, frozenset(local))
 
     def sync_all(self, wait: bool = False):
         """Fetch and publish for every signed-in account (on its thread), due or not."""
         futs = []
         for acct in list(self.accounts.values()):
-            if acct.syncing or acct.client is None:
+            if acct.client is None:
+                continue
+            if acct.syncing:  # (one under way: waited for, as its thread runs them in turn)
+                if wait:
+                    try:
+                        futs.append(acct.pool.submit(lambda: None))
+                    except RuntimeError:  # (closed meanwhile)
+                        pass
                 continue
             f = self._start_sync(acct)
             if f is not None:
@@ -812,10 +912,20 @@ class Web:
                 # "<name>.<token>": the name says where its account is held (coulomb.router); only
                 # the token counts here. A cookie from before (the token alone) is given anew.
                 hint, _, token = v.rpartition(".")
-                sess = self.sessions.get(token) or self._restore(token)
+                sess = self.sessions.get(token)
+                if sess is not None and self.remember_s and not self._session_file(token).exists():
+                    self._end(sess)  # (signed out at another worker)
+                    return None
+                sess = sess or self._restore(token)
                 if sess is not None and sess.expires < time.time():
                     self._end(sess)
                     return None
+                if sess is not None and sess.name not in self.accounts:  # (closed meanwhile: Web.sweep)
+                    try:
+                        self._load(sess.name, lambda c, key=sess.key: c.unlock_key(key))
+                    except ValueError:
+                        self._end(sess)
+                        return None
                 if sess is not None and hint != sess.name:
                     sess.reissue = True
                 return sess
@@ -827,17 +937,24 @@ class Web:
             self.sessions.pop(sess.token, None)
         self._session_file(sess.token).unlink(missing_ok=True)
 
-    def _unload(self, acct: Account):
-        """An account no sign-in holds any more, let go: it stops syncing until it's signed in to again."""
+    def _unload(self, acct: Account, keep: bool = False):
+        """An account closed: its stores, thread and memory let go. `keep`: still signed in
+        (idle a while), so its wake-ups are kept and it's opened again to sync (Web.sync_due);
+        otherwise it stops syncing until it's signed in to again."""
         with self.lock:
-            if self.accounts.get(acct.name) is acct:
-                del self.accounts[acct.name]
+            if self.accounts.get(acct.name) is not acct:
+                return  # (closed already)
+            del self.accounts[acct.name]
         with self._index:
-            if acct.mailbox is not None and self._by_mailbox.get(acct.mailbox) is acct:
-                del self._by_mailbox[acct.mailbox]
-            for held in self._by_site.values():
-                held.discard(acct)
+            if keep:
+                self._closed[acct.name] = {"synced": acct.synced, "woken": False}
+            else:
+                self._forget(acct.name)
         acct.close()
+        with self.lock:
+            dev = self.devices.pop(acct.name, None) if acct.name not in self.accounts else None
+        if dev is not None:
+            dev.close()  # (its database: opened again with the account)
         if self.place is not None and acct.name not in self.accounts:
             self.place.release(acct.name)
 
@@ -848,14 +965,30 @@ class Web:
             gone = [s for s in self.sessions.values() if s.expires < now]
         for sess in gone:
             self._end(sess)
+        if self.remember_s:  # (signed out at another worker)
+            with self.lock:
+                ended = [s for s in self.sessions.values() if not self._session_file(s.token).exists()]
+            for sess in ended:
+                self._end(sess)
         with self.lock:
             held = {s.name for s in self.sessions.values()}
-            idle = [a for a in self.accounts.values()
-                    if a.name not in held and not a.syncing and now - a.seen >= ACTIVE_S]
-            for a in idle:  # (out at once: a sign-in now loads it afresh)
-                del self.accounts[a.name]
-        for acct in idle:
-            self._unload(acct)
+            quiet = sorted((a for a in self.accounts.values() if not a.syncing and now - a.seen >= ACTIVE_S),
+                           key=lambda a: a.seen)
+            over = len(self.accounts) - LOADED_MAX
+        closed = 0
+        for acct in quiet:
+            if acct.name not in held:
+                self._unload(acct)
+                closed += 1
+            elif now - acct.seen >= RESIDENT_S or over > 0:  # (signed in, no page open: closed for now)
+                self._unload(acct, keep=True)
+                over -= 1
+                closed += 1
+        if closed:
+            _give_back_memory()
+        with self._index:
+            for name in [n for n in self._closed if n not in held]:
+                self._forget(name)
         self._prune_sessions()
 
     def _cookie(self, token: str, max_age: int | None = None) -> str:
@@ -874,7 +1007,7 @@ class Web:
     def _start(self, name: str, key: bytes, recovery: list[str] | None = None,
                flash: tuple[str, str] | None = None) -> tuple[int, dict, bytes]:
         token = secrets.token_urlsafe(32)
-        sess = Session(name, token, expires=time.time() + (self.remember_s or SESSION_S))
+        sess = Session(name, token, key, expires=time.time() + (self.remember_s or SESSION_S))
         with self.lock:
             mine = sorted((s for s in self.sessions.values() if s.name == name), key=lambda s: s.expires)
             self.sessions[token] = sess
@@ -912,7 +1045,7 @@ class Web:
         except ValueError:  # the account was recreated since: forget the session
             f.unlink(missing_ok=True)
             return None
-        sess = self.sessions[token] = Session(name, token, rec.get("csrf"), rec["expires"])
+        sess = self.sessions[token] = Session(name, token, key, rec.get("csrf"), rec["expires"])
         return sess
 
     def _prune_sessions(self):
@@ -1239,7 +1372,10 @@ class Web:
                     self.place.release(name)
             raise
         with self.lock:
-            return self.accounts.setdefault(name, acct)
+            acct = self.accounts.setdefault(name, acct)
+        with self._index:
+            self._closed.pop(name, None)
+        return acct
 
     def _login(self, form: dict):
         name = self.moves.now_called(form.get("name", "").strip().lower())

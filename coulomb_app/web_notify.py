@@ -13,9 +13,11 @@ Where the browser runs the account's device (C.L.7), the device's own
 subscription does this instead (page.js), so the server doesn't know what's
 unread.
 
-The server can sync an account only while it's loaded, which is from a
-sign-in until the server stops. After a restart, notifications start again
-when someone opens the app.
+The server can sync an account only with its key, which it keeps in memory
+while the account is signed in (hosted.Session), from a sign-in until the
+server stops: an account with no page open is closed after a while and
+opened again briefly when it's woken or due (Web.sweep, Web.sync_due).
+After a restart, notifications start again when someone opens the app.
 """
 
 from __future__ import annotations

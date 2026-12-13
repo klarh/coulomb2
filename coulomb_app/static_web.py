@@ -160,7 +160,7 @@ class StaticWeb(Web):
         self.parts = [social, Chat(self), Publish(self)]
         self.sync_every, self.idle_every = SYNC_EVERY_S, IDLE_SYNC_S
         self.accounts: dict[str, Account] = {}
-        self.sess = Session("me", "static")
+        self.sess = Session("me", "static", b"")
         self.joining: dict | None = None  # (join_with_code's answer, shown until the grant comes)
         self.retry_at, self.backoff = 0.0, RETRY_S[0]
 
