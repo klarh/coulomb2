@@ -1,0 +1,62 @@
+# Defaults for every setting. Don't edit this file: set what you need in
+# inventory/host_vars/<host>/vars.yml (start from examples/vars.yml).
+
+# --- Names -----------------------------------------------------------------
+# Where people reach the server (an A/AAAA record pointing at this host).
+coulomb_domain: ""
+# Where published sites are served from. "" turns sites off.
+coulomb_sites_domain: ""
+# Email for Let's Encrypt notices about the certificates Caddy gets ("" = none).
+coulomb_acme_email: ""
+
+# --- The server ------------------------------------------------------------
+coulomb_open: false          # any identity that lists this server may enroll
+coulomb_open_signup: false   # the content host takes anyone, no invite needed
+coulomb_quota_mb: 1024
+coulomb_web: true            # the browser front end at /app/
+coulomb_web_remember_days: 30
+coulomb_owners: []           # identities with every moderation power (/app/admin)
+coulomb_workers: 0           # N worker processes behind a router; 0 = one process
+coulomb_cdn: ""              # "cloudflare:ZONE_ID" or "bunny" (needs coulomb_cdn_token)
+coulomb_cdn_token: ""
+# Anything else coulomb-serve's config file takes, as a dict that's merged
+# over the generated one, e.g. {apns: {key_id: ..., team: ..., topic: ...}}.
+coulomb_config_extra: {}
+# Extra environment variables for the service.
+coulomb_env_extra: {}
+
+# --- Published sites -------------------------------------------------------
+# "b2": a Backblaze B2 bucket holds the files and Caddy serves them from it.
+# "local": this host's disk, served by coulomb itself.
+coulomb_sites_storage: b2
+coulomb_b2_region: ""        # the bucket's region, e.g. us-east-005
+coulomb_b2_sites_bucket: ""
+coulomb_b2_sites_key_id: ""  # an application key limited to that bucket
+coulomb_b2_sites_key: ""     # (vault it: ./run vault-string)
+
+# --- What gets deployed ----------------------------------------------------
+# A coulomb checkout on the machine you run this from, and the git ref in it
+# to build. Only committed code is deployed.
+coulomb_src: "{{ playbook_dir }}/.."
+coulomb_version: HEAD
+coulomb_keep_releases: 3
+
+# --- Backups ---------------------------------------------------------------
+# Off until you set a place to put them and an age recipient to encrypt to.
+coulomb_backup: false
+coulomb_backup_remote: ""          # an rclone path, e.g. "b2:my-backups/coulomb"
+coulomb_backup_age_recipient: ""   # age1... (keep the matching identity off the server)
+coulomb_backup_b2_key_id: ""       # for a "b2:" remote: a key that can't delete
+coulomb_backup_b2_key: ""
+coulomb_backup_env: {}             # other rclone settings (RCLONE_CONFIG_...)
+coulomb_backup_before_upgrade: true
+coulomb_backup_schedule: ""        # systemd OnCalendar, e.g. "Sun 04:00"; "" = none
+coulomb_backup_keep_local: 2       # copies kept in /var/backups/coulomb
+
+# --- Layout on the server (rarely changed) ---------------------------------
+coulomb_user: coulomb
+coulomb_root: /opt/coulomb
+coulomb_etc: /etc/coulomb
+coulomb_state: /var/lib/coulomb
+coulomb_listen: 127.0.0.1:8080
+coulomb_sites_listen: 127.0.0.1:8081

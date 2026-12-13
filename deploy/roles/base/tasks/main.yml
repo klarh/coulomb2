@@ -1,0 +1,24 @@
+- name: Install packages
+  apt:
+    name: [python3-venv, ca-certificates, curl]
+    update_cache: true
+    cache_valid_time: 3600
+
+- name: Add the coulomb user
+  user:
+    name: "{{ coulomb_user }}"
+    system: true
+    home: "{{ coulomb_state }}"
+    create_home: false
+    shell: /usr/sbin/nologin
+
+- name: Make the folders
+  file:
+    path: "{{ item.path }}"
+    state: directory
+    owner: "{{ item.owner | default('root') }}"
+    group: "{{ item.group | default('root') }}"
+    mode: "{{ item.mode }}"
+  loop:
+    - { path: "{{ coulomb_root }}/releases", mode: "0755" }
+    - { path: "{{ coulomb_etc }}", group: "{{ coulomb_user }}", mode: "0750" }

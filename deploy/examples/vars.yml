@@ -1,0 +1,38 @@
+# Copy to inventory/host_vars/<host>/vars.yml and fill in. Every setting and
+# its default is in group_vars/all/defaults.yml. Encrypt secrets with
+# ./run vault-string NAME and paste the result in place of the value.
+
+# Both names need DNS records pointing at the server before the first run,
+# so Caddy can get certificates.
+coulomb_domain: coulomb.example.com
+coulomb_sites_domain: sites.example.com
+coulomb_acme_email: you@example.com
+
+# Identities with every moderation power here (/app/admin).
+coulomb_owners: []
+# Whether anyone may sign up without an invite.
+coulomb_open_signup: false
+coulomb_quota_mb: 1024
+
+# Published sites live in a public B2 bucket. Make the bucket (public), and
+# an application key that can only reach it.
+coulomb_sites_storage: b2
+coulomb_b2_region: us-east-005
+coulomb_b2_sites_bucket: my-coulomb-sites
+coulomb_b2_sites_key_id: "005..."
+coulomb_b2_sites_key: !vault |
+  $ANSIBLE_VAULT;1.1;AES256
+  ...
+# Or keep them on the server's disk instead:
+# coulomb_sites_storage: local
+
+# Encrypted backups to a second, private B2 bucket. Use a key without
+# deleteFiles, and a lifecycle rule on the bucket to drop old ones.
+coulomb_backup: true
+coulomb_backup_remote: "b2:my-coulomb-backups/coulomb.example.com"
+coulomb_backup_b2_key_id: "005..."
+coulomb_backup_b2_key: !vault |
+  $ANSIBLE_VAULT;1.1;AES256
+  ...
+coulomb_backup_age_recipient: age1...   # from `age-keygen`; keep the identity file safe, off the server
+coulomb_backup_schedule: "Sun 04:00"   # and always before an upgrade

@@ -1,0 +1,161 @@
+# Build a wheel from coulomb_src at coulomb_version on this machine, install
+# it into its own folder on the host, and switch to it.
+
+- name: Find the commit to deploy
+  command: git -C {{ coulomb_src | quote }} rev-parse --short=12 {{ (coulomb_version ~ '^{commit}') | quote }}
+  register: _commit
+  delegate_to: localhost
+  become: false
+  run_once: true
+  changed_when: false
+
+- name: Note the release
+  set_fact:
+    coulomb_release: "{{ _commit.stdout }}"
+    coulomb_release_dir: "{{ coulomb_root }}/releases/{{ _commit.stdout }}"
+    coulomb_build_dir: "{{ playbook_dir }}/.build/{{ _commit.stdout }}"
+
+- name: Build the wheel (once per commit)
+  shell: |
+    set -euo pipefail
+    out={{ coulomb_build_dir | quote }}
+    if ls "$out"/*.whl >/dev/null 2>&1; then echo cached; exit 0; fi
+    tmp=$(mktemp -d)
+    trap 'rm -rf "$tmp" "$out.part"' EXIT
+    git -C {{ coulomb_src | quote }} archive {{ coulomb_release | quote }} | tar -x -C "$tmp"
+    uv build --quiet --wheel --out-dir "$out.part" "$tmp"
+    mv "$out.part" "$out"
+  args:
+    executable: /bin/bash
+  register: _build
+  changed_when: "'cached' not in _build.stdout"
+  delegate_to: localhost
+  become: false
+  run_once: true
+
+- name: Find the wheel
+  find:
+    paths: "{{ coulomb_build_dir }}"
+    patterns: "*.whl"
+  register: _wheel
+  delegate_to: localhost
+  become: false
+  run_once: true
+  failed_when: _wheel.matched != 1
+
+- name: Is this release installed?
+  stat:
+    path: "{{ coulomb_release_dir }}/bin/coulomb-serve"
+  register: _installed
+
+- name: Install the release
+  when: not _installed.stat.exists
+  block:
+    - name: Copy the wheel
+      copy:
+        src: "{{ _wheel.files[0].path }}"
+        dest: "{{ coulomb_root }}/{{ _wheel.files[0].path | basename }}"
+        mode: "0644"
+    - name: Make the release's virtualenv
+      command: python3 -m venv {{ coulomb_release_dir | quote }}
+    - name: Install coulomb into it
+      command: >-
+        {{ coulomb_release_dir }}/bin/pip install --quiet --no-cache-dir
+        {{ (coulomb_root ~ '/' ~ (_wheel.files[0].path | basename) ~ '[fast]') | quote }}
+  rescue:
+    - name: Remove the half-installed release
+      file:
+        path: "{{ coulomb_release_dir }}"
+        state: absent
+    - name: Stop
+      fail:
+        msg: "Installing {{ coulomb_release }} failed; the running release is untouched."
+  always:
+    - name: Remove the copied wheel
+      file:
+        path: "{{ coulomb_root }}/{{ _wheel.files[0].path | basename }}"
+        state: absent
+
+- name: Which release is running?
+  stat:
+    path: "{{ coulomb_root }}/current"
+  register: _current
+
+- name: Back up before switching releases
+  command: /usr/local/sbin/coulomb-backup
+  when:
+    - coulomb_backup | bool
+    - coulomb_backup_before_upgrade | bool
+    - _current.stat.exists
+    - _current.stat.lnk_target != coulomb_release_dir
+
+- name: Write the config file (checked by the new release before it's used)
+  template:
+    src: config.toml.j2
+    dest: "{{ coulomb_etc }}/config.toml"
+    owner: root
+    group: "{{ coulomb_user }}"
+    mode: "0640"
+    validate: >-
+      {{ coulomb_release_dir }}/bin/python -c
+      'import sys; from coulomb.serve import load_config;
+      sys.excepthook = lambda t, e, tb: print("coulomb rejects this config:", e, file=sys.stderr);
+      load_config(sys.argv[1])' %s
+  notify: restart coulomb
+
+- name: Write the secrets the service reads from its environment
+  template:
+    src: coulomb.env.j2
+    dest: "{{ coulomb_etc }}/coulomb.env"
+    owner: root
+    group: root
+    mode: "0600"
+  notify: restart coulomb
+
+- name: Write the systemd unit
+  template:
+    src: coulomb.service.j2
+    dest: /etc/systemd/system/coulomb.service
+    mode: "0644"
+  notify: [reload systemd, restart coulomb]
+
+- name: Switch to the release
+  file:
+    src: "{{ coulomb_release_dir }}"
+    dest: "{{ coulomb_root }}/current"
+    state: link
+    force: true
+  notify: restart coulomb
+
+- name: Start coulomb at boot
+  systemd:
+    name: coulomb
+    enabled: true
+    daemon_reload: true
+
+- name: Restart if anything changed
+  meta: flush_handlers
+
+- name: Start coulomb
+  systemd:
+    name: coulomb
+    state: started
+
+- name: Check it answers
+  uri:
+    url: "http://{{ coulomb_listen }}/.well-known/coulomb.json"
+    return_content: true
+  register: _info
+  retries: 15
+  delay: 2
+  until: _info.status == 200
+  changed_when: false
+
+- name: Remove old releases (keeping {{ coulomb_keep_releases }})
+  shell: |
+    cd {{ (coulomb_root ~ '/releases') | quote }}
+    ls -1t | grep -vxF {{ coulomb_release | quote }} | tail -n +{{ coulomb_keep_releases | int }} | while read -r old; do
+      rm -rf -- "$old" && echo "$old"
+    done
+  register: _pruned
+  changed_when: _pruned.stdout | length > 0

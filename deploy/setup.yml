@@ -1,0 +1,41 @@
+# Sets up (or upgrades) coulomb on every host in the inventory.
+#   ./run setup            everything
+#   ./run setup -t coulomb just the server: build, install, configure, restart
+#   ./run setup -t caddy   just the web server in front
+#   ./run backup           a backup now (stops coulomb for a moment)
+- name: Set up coulomb
+  hosts: all
+  become: true
+  gather_facts: false
+  pre_tasks:
+    - name: Install Python if the host has none (Ansible needs it)
+      raw: test -e /usr/bin/python3 || (apt-get update -q && DEBIAN_FRONTEND=noninteractive apt-get install -yq python3)
+      register: _python
+      changed_when: "'Setting up python3' in _python.stdout"
+      tags: always
+    - name: Gather facts
+      setup:
+      tags: always
+    - name: Check the settings
+      assert:
+        that:
+          - coulomb_domain | length > 0
+          - ansible_facts.distribution in ['Debian', 'Ubuntu']
+          - ansible_facts.python.version.major == 3 and ansible_facts.python.version.minor >= 12
+          - coulomb_sites_storage in ['b2', 'local']
+          - coulomb_sites_domain | length == 0 or coulomb_sites_storage != 'b2' or
+            [coulomb_b2_region, coulomb_b2_sites_bucket, coulomb_b2_sites_key_id, coulomb_b2_sites_key] is all
+          - not coulomb_backup | bool or [coulomb_backup_remote, coulomb_backup_age_recipient] is all
+          - coulomb_cdn | length == 0 or coulomb_cdn_token | length > 0
+        fail_msg: >-
+          Check inventory/host_vars/{{ inventory_hostname }}/vars.yml against examples/vars.yml.
+          This needs Debian 13 or Ubuntu 24.04 or later (Python 3.12+), coulomb_domain,
+          the four coulomb_b2_* settings for sites in B2, and coulomb_backup_remote and
+          coulomb_backup_age_recipient for backups.
+        quiet: true
+      tags: always
+  roles:
+    - { role: base, tags: base }
+    - { role: backup, tags: backup, when: coulomb_backup | bool }
+    - { role: coulomb, tags: coulomb }
+    - { role: caddy, tags: caddy }

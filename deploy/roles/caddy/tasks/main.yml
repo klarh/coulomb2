@@ -1,0 +1,19 @@
+# Caddy in front: HTTPS certificates for both names, the app proxied to
+# coulomb, and published sites served from B2 (or from coulomb, if local).
+- name: Install Caddy
+  apt:
+    name: caddy
+
+- name: Write the Caddyfile
+  template:
+    src: Caddyfile.j2
+    dest: /etc/caddy/Caddyfile
+    mode: "0644"
+    validate: caddy validate --adapter caddyfile --config %s
+  notify: reload caddy
+
+- name: Start Caddy
+  systemd:
+    name: caddy
+    state: started
+    enabled: true

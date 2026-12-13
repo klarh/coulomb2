@@ -1,0 +1,29 @@
+#!/bin/bash
+# Written by Ansible (deploy/roles/backup).
+# Backs coulomb up: its key, its store and its web accounts folder. coulomb
+# is stopped while the copy is taken (a few seconds), then started again;
+# people need to open the app once afterwards to get notifications again.
+set -euo pipefail
+set -a; . {{ coulomb_etc }}/backup.env; set +a
+umask 077
+dir=/var/backups/coulomb
+mkdir -p "$dir"
+name="coulomb-$(date -u +%Y%m%dT%H%M%SZ).tar.gz"
+out="$dir/$name"
+
+if systemctl -q is-active coulomb; then
+	systemctl stop coulomb
+	trap 'systemctl start coulomb' EXIT
+fi
+{{ coulomb_root }}/current/bin/coulomb-serve backup "$out" \
+	--key {{ coulomb_state }}/service.key \
+	--store sqlite:///{{ coulomb_state }}/state.db \
+	--web-dir {{ coulomb_state }}/web
+if [ -n "$(trap -p EXIT)" ]; then systemctl start coulomb; trap - EXIT; fi
+
+age -r "$AGE_RECIPIENT" -o "$out.age" "$out"
+rm -f -- "$out"
+rclone copyto "$out.age" "${BACKUP_REMOTE%/}/$name.age"
+echo "uploaded $name.age to $BACKUP_REMOTE"
+
+ls -1t "$dir"/coulomb-*.age | tail -n +$((KEEP_LOCAL + 1)) | xargs -r rm -f --

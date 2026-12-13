@@ -1,0 +1,11 @@
+# Written by Ansible (deploy/roles/backup).
+[Unit]
+Description=coulomb backup schedule
+
+[Timer]
+OnCalendar={{ coulomb_backup_schedule or 'weekly' }}
+RandomizedDelaySec=15min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

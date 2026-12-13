@@ -1,0 +1,33 @@
+# Written by Ansible (deploy/roles/caddy); changes here are overwritten.
+{% if coulomb_acme_email %}
+{
+	email {{ coulomb_acme_email }}
+}
+
+{% endif %}
+{{ coulomb_domain }} {
+	encode zstd gzip
+	reverse_proxy {{ coulomb_listen }}
+}
+{% if coulomb_sites_domain %}
+
+{{ coulomb_sites_domain }} {
+	encode zstd gzip
+{% if coulomb_sites_storage == 'b2' %}
+	# The files are in a public B2 bucket, which has no index pages: a
+	# folder's address is sent on as its index.html.
+	route {
+		@folder path */
+		rewrite @folder {path}index.html
+		rewrite * /{{ coulomb_b2_sites_bucket }}{path}
+		reverse_proxy https://s3.{{ coulomb_b2_region }}.backblazeb2.com {
+			header_up Host {upstream_hostport}
+			header_down -X-Amz-Request-Id
+			header_down -X-Amz-Id-2
+		}
+	}
+{% else %}
+	reverse_proxy {{ coulomb_sites_listen }}
+{% endif %}
+}
+{% endif %}

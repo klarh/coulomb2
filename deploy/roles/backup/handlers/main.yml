@@ -1,0 +1,3 @@
+- name: reload systemd for backups
+  systemd:
+    daemon_reload: true

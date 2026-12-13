@@ -1,0 +1,29 @@
+# Written by Ansible (deploy/roles/coulomb).
+[Unit]
+Description=coulomb server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User={{ coulomb_user }}
+Group={{ coulomb_user }}
+ExecStart={{ coulomb_root }}/current/bin/coulomb-serve --config {{ coulomb_etc }}/config.toml {{ coulomb_flags | map('quote') | join(' ') }}
+EnvironmentFile={{ coulomb_etc }}/coulomb.env
+Restart=on-failure
+RestartSec=2
+LimitNOFILE=65536
+StateDirectory={{ coulomb_state | basename }}
+StateDirectoryMode=0700
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+
+[Install]
+WantedBy=multi-user.target

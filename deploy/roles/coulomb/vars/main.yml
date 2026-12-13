@@ -1,0 +1,43 @@
+# coulomb-serve's config file, built from the settings (change it through
+# those, or coulomb_config_extra).
+coulomb_b2_endpoint: "https://s3.{{ coulomb_b2_region }}.backblazeb2.com"
+
+coulomb_sites_config: >-
+  {%- if not coulomb_sites_domain -%}
+  {{ {} }}
+  {%- elif coulomb_sites_storage == 'b2' -%}
+  {{ {'url': 'https://' ~ coulomb_sites_domain ~ '/',
+      's3': coulomb_b2_endpoint ~ '/' ~ coulomb_b2_sites_bucket,
+      's3_region': coulomb_b2_region} }}
+  {%- else -%}
+  {{ {'url': 'https://' ~ coulomb_sites_domain ~ '/', 'listen': coulomb_sites_listen} }}
+  {%- endif -%}
+
+coulomb_config_base:
+  public_url: "https://{{ coulomb_domain }}/"
+  listen: "{{ coulomb_listen }}"
+  store: "sqlite:///{{ coulomb_state }}/state.db"
+  key: "{{ coulomb_state }}/service.key"
+  open: "{{ coulomb_open | bool }}"
+  host:
+    open_signup: "{{ coulomb_open_signup | bool }}"
+    quota_mb: "{{ coulomb_quota_mb | int }}"
+    cdn: "{{ coulomb_cdn }}"
+  web:
+    enabled: "{{ coulomb_web | bool }}"
+    dir: "{{ coulomb_state }}/web"
+    remember_days: "{{ coulomb_web_remember_days | int }}"
+  sites: "{{ coulomb_sites_config }}"
+
+coulomb_config: "{{ coulomb_config_base | combine(coulomb_config_extra, recursive=True) }}"
+
+coulomb_env: >-
+  {{ ({'COULOMB_S3_KEY': coulomb_b2_sites_key_id, 'COULOMB_S3_SECRET': coulomb_b2_sites_key}
+      if coulomb_sites_domain and coulomb_sites_storage == 'b2' else {})
+     | combine({'COULOMB_CDN_TOKEN': coulomb_cdn_token} if coulomb_cdn else {})
+     | combine(coulomb_env_extra) }}
+
+coulomb_flags: >-
+  {{ ['--trust-proxy']
+     + (['--workers', coulomb_workers | string] if coulomb_workers | int > 0 else [])
+     + (coulomb_owners | map('regex_replace', '^', '--owner=') | list) }}

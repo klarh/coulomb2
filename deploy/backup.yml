@@ -1,0 +1,12 @@
+# A backup now: ./run backup
+- name: Back up coulomb
+  hosts: all
+  become: true
+  tasks:
+    - name: Run the backup (coulomb stops for a moment)
+      command: /usr/local/sbin/coulomb-backup
+      register: _backup
+      changed_when: true
+    - name: Report
+      debug:
+        msg: "{{ _backup.stdout_lines }}"

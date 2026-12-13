@@ -604,6 +604,9 @@ publish and each moderation decision changed. Point the CDN at the sites' addres
     scripts/build.py nuitka-portable # the executable for older Linux too, built with podman
     scripts/build.py wheel-fast      # a wheel with the codec compiled by mypyc (this OS/CPU/Python)
 
+To run a server on a VPS, with HTTPS, sites in Backblaze B2 and backups, see
+[`deploy/`](deploy/README.md).
+
 The packaged `coulomb` is one command: `coulomb serve …`, `coulomb mb …`, else the core
 commands. `coulomb.pyz` needs Python 3.12+, and without PyNaCl and `cryptography` there it signs and
 encrypts in pure Python (slower, and not constant-time); `coulomb backends` says which is in use.

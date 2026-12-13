@@ -1,0 +1,7 @@
+# Written by Ansible (deploy/roles/backup).
+[Unit]
+Description=coulomb backup
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/coulomb-backup

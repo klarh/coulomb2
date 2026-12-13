@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+# Deploys coulomb with Ansible, run through uvx so nothing else needs
+# installing here (just uv, which builds coulomb too).
+#
+#   ./run setup [options]     set up or upgrade every host in inventory/hosts.yml
+#   ./run backup [options]    back up every host now
+#   ./run vault-string NAME   encrypt a secret to paste into vars.yml
+#   ./run ansible ARGS...     any other ansible command, e.g. ./run ansible all -m ping
+#
+# Options go to ansible-playbook: -l HOST for one host, -t coulomb for one
+# part, --check --diff to see what would change.
+set -euo pipefail
+cd "$(dirname "$0")"
+ansible=(uvx --quiet --from 'ansible-core>=2.18,<2.21')
+
+vault=()
+if [ -z "${ANSIBLE_VAULT_PASSWORD_FILE:-}" ] && grep -rqs '\$ANSIBLE_VAULT' inventory; then
+	vault=(--ask-vault-pass)
+fi
+
+cmd=${1:-}
+shift || true
+case "$cmd" in
+setup) exec "${ansible[@]}" ansible-playbook "${vault[@]}" setup.yml "$@" ;;
+backup) exec "${ansible[@]}" ansible-playbook "${vault[@]}" backup.yml "$@" ;;
+vault-string)
+	[ $# -eq 1 ] || { echo "usage: ./run vault-string NAME (then type the secret)" >&2; exit 2; }
+	exec "${ansible[@]}" ansible-vault encrypt_string --stdin-name "$1" ;;
+ansible) exec "${ansible[@]}" ansible "$@" ;;
+*) sed -n '2,12s/^# \{0,1\}//p' "$0" >&2; exit 2 ;;
+esac

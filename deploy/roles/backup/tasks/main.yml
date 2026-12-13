@@ -1,0 +1,34 @@
+# coulomb-backup: stop coulomb, take a backup with `coulomb-serve backup`,
+# start it again, encrypt the backup with age and upload it with rclone.
+- name: Install age and rclone
+  apt:
+    name: [age, rclone]
+
+- name: Write the backup settings
+  template:
+    src: backup.env.j2
+    dest: "{{ coulomb_etc }}/backup.env"
+    owner: root
+    group: root
+    mode: "0600"
+
+- name: Write the backup script
+  template:
+    src: coulomb-backup.j2
+    dest: /usr/local/sbin/coulomb-backup
+    mode: "0755"
+
+- name: Write the backup's systemd units
+  template:
+    src: "{{ item }}.j2"
+    dest: /etc/systemd/system/{{ item }}
+    mode: "0644"
+  loop: [coulomb-backup.service, coulomb-backup.timer]
+  notify: reload systemd for backups
+
+- name: Turn the schedule {{ 'on' if coulomb_backup_schedule else 'off' }}
+  systemd:
+    name: coulomb-backup.timer
+    enabled: "{{ coulomb_backup_schedule | length > 0 }}"
+    state: "{{ 'started' if coulomb_backup_schedule else 'stopped' }}"
+    daemon_reload: true

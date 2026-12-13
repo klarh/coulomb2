@@ -1,0 +1,3 @@
+# Your servers and their secrets stay out of the repository.
+/inventory/
+/.build/
