@@ -90,17 +90,14 @@
     - _current.stat.lnk_target != coulomb_release_dir
 
 - name: Write the config file (checked by the new release before it's used)
+  environment: "{{ coulomb_env }}"
   template:
     src: config.toml.j2
     dest: "{{ coulomb_etc }}/config.toml"
     owner: root
     group: "{{ coulomb_user }}"
     mode: "0640"
-    validate: >-
-      {{ coulomb_release_dir }}/bin/python -c
-      'import sys; from coulomb.serve import load_config;
-      sys.excepthook = lambda t, e, tb: print("coulomb rejects this config:", e, file=sys.stderr);
-      load_config(sys.argv[1])' %s
+    validate: "{{ coulomb_release_dir }}/bin/coulomb-serve --config %s --check-config"
   notify: restart coulomb
 
 - name: Write the secrets the service reads from its environment

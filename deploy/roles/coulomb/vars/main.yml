@@ -19,6 +19,9 @@ coulomb_config_base:
   store: "sqlite:///{{ coulomb_state }}/state.db"
   key: "{{ coulomb_state }}/service.key"
   open: "{{ coulomb_open | bool }}"
+  owners: "{{ coulomb_owners }}"
+  trust_proxy: true
+  workers: "{{ coulomb_workers | int }}"
   host:
     open_signup: "{{ coulomb_open_signup | bool }}"
     quota_mb: "{{ coulomb_quota_mb | int }}"
@@ -36,8 +39,3 @@ coulomb_env: >-
       if coulomb_sites_domain and coulomb_sites_storage == 'b2' else {})
      | combine({'COULOMB_CDN_TOKEN': coulomb_cdn_token} if coulomb_cdn else {})
      | combine(coulomb_env_extra) }}
-
-coulomb_flags: >-
-  {{ ['--trust-proxy']
-     + (['--workers', coulomb_workers | string] if coulomb_workers | int > 0 else [])
-     + (coulomb_owners | map('regex_replace', '^', '--owner=') | list) }}

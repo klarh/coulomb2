@@ -7,7 +7,7 @@ upgrades it later. One run does all of it:
 - installs coulomb from this checkout into `/opt/coulomb/releases/<commit>`,
   in its own virtualenv, and switches `/opt/coulomb/current` to it;
 - writes `/etc/coulomb/config.toml` from your settings, and checks it with
-  the new release before using it;
+  the new release's `coulomb-serve --check-config` before using it;
 - runs it as the `coulomb` user under a locked-down systemd unit, its data in
   `/var/lib/coulomb`;
 - puts Caddy in front, which gets HTTPS certificates for your names;
@@ -66,10 +66,11 @@ least in the way.
 
 ## Backups
 
-With `coulomb_backup: true`, `/usr/local/sbin/coulomb-backup` stops coulomb
-for the few seconds `coulomb-serve backup` takes (its key, store and web
-accounts folder), starts it again, encrypts the file to your age recipient
-and uploads it with rclone. The age identity that can decrypt it should live
+With `coulomb_backup: true`, `/usr/local/sbin/coulomb-backup` runs
+`coulomb-serve backup --live` (its key, store and web accounts folder, taken
+while it keeps running), encrypts the file to your age recipient and uploads
+it with rclone. Set `coulomb_backup_live: false` to stop coulomb for the copy
+instead. The age identity that can decrypt it should live
 somewhere other than the server. Give the backup bucket's key no
 `deleteFiles` capability and add a lifecycle rule to the bucket to drop old
 backups, so a stolen server can't erase them.
@@ -79,17 +80,15 @@ To restore, on a fresh server after `./run setup`:
     age -d -i identity.txt coulomb-….tar.gz.age > backup.tar.gz
     systemctl stop coulomb
     mv /var/lib/coulomb /var/lib/coulomb.old && mkdir -m 700 /var/lib/coulomb
-    /opt/coulomb/current/bin/coulomb-serve restore backup.tar.gz \
-        --key /var/lib/coulomb/service.key \
-        --store sqlite:////var/lib/coulomb/state.db \
-        --web-dir /var/lib/coulomb/web
+    /opt/coulomb/current/bin/coulomb-serve restore backup.tar.gz --config /etc/coulomb/config.toml
     chown -R coulomb:coulomb /var/lib/coulomb && systemctl start coulomb
 
 ## Sites in B2
 
 coulomb writes each published site's files to the bucket, and Caddy serves
 `https://sites…/` from it, sending a folder's address on as its `index.html`
-(B2 has no index pages). Downloads from B2 are free up to three times what
+(B2 has no index pages; coulomb writes a small page at each folder's address
+without its slash that sends it on). Downloads from B2 are free up to three times what
 you store each month, and without limit through Cloudflare's CDN; set
 `coulomb_cdn` and `coulomb_cdn_token` to have coulomb purge it on publish.
 

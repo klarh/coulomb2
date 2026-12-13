@@ -7,7 +7,7 @@ Wants=network-online.target
 [Service]
 User={{ coulomb_user }}
 Group={{ coulomb_user }}
-ExecStart={{ coulomb_root }}/current/bin/coulomb-serve --config {{ coulomb_etc }}/config.toml {{ coulomb_flags | map('quote') | join(' ') }}
+ExecStart={{ coulomb_root }}/current/bin/coulomb-serve --config {{ coulomb_etc }}/config.toml
 EnvironmentFile={{ coulomb_etc }}/coulomb.env
 Restart=on-failure
 RestartSec=2
