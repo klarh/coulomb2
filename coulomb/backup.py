@@ -14,8 +14,31 @@ newer version restores an older one's accounts as they are, and each
 moves to the new version when its owner next signs in (coulomb_app.web_move).
 
 The server must be stopped: it holds `<key>.lock` while it runs, and backup
-and restore take it too. A backup holds the server's key and everything
-its accounts keep: keep it as you'd keep the server's disk.
+and restore take it too -- unless the backup is live (`backup --live`,
+`live=True`), made while the server runs:
+
+- The store and every other SQLite database: SQLite's backup, a moment's
+  copy (the store before the accounts: an account is never behind it).
+- A repository's folder (`Repo`: index.sqlite, files/, cache/): its files
+  are written before the index that names them, inside the index's write
+  transaction. The backup takes that write lock for a moment (writers wait)
+  and copies the index and what changes in place (heads, identity, the pack
+  catalog, the store's state in cache/, writer.cbor): with no transaction
+  under way, together they're what a crash at that moment would leave
+  (writer.cbor never behind the index: a commit is signed before the index
+  has it; nor ahead of what's kept, or the next commit would leave a gap).
+  Then, unhurried, the content-addressed files that were there then (not
+  newer ones: the index doesn't know them). An object erased
+  meanwhile is marked not held in the copy, and its publish cursors are
+  dropped (restored, it sends everything once more: the store, copied just
+  before, may lack the last it sent). Memos (cache/memo) are left out:
+  they're made again.
+- Items (private/items.sqlite and items/, the private tier's truth): under
+  their write lock, whole.
+- The rest (keys, settings) is each written whole, and copied as it is.
+
+A backup holds the server's key and everything its accounts keep: keep it
+as you'd keep the server's disk.
 """
 
 from __future__ import annotations
@@ -23,6 +46,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import shutil
 import sqlite3
 import tarfile
 import tempfile
@@ -141,8 +165,212 @@ def _add(tar: tarfile.TarFile, src: Path, name: str, tmp: Path):
         tar.addfile(info, f)
 
 
-def backup(where: dict[str, Path], out: Path, by: str) -> dict:
-    """Write the backup to `out` (mode 600; never over a file). Returns its manifest."""
+LOCK_WAIT_S = 60  # (a store's write lock, waited for)
+_after_snapshot = None  # (tests: called with a repository's folder once its index is copied)
+
+
+def _info(name: str, size: int) -> tarfile.TarInfo:
+    info = tarfile.TarInfo(name)
+    info.size, info.mode, info.mtime = size, 0o600, int(time.time())
+    return info
+
+
+def _add_bytes(tar: tarfile.TarFile, name: str, data: bytes):
+    tar.addfile(_info(name, len(data)), io.BytesIO(data))
+
+
+def _add_file(tar: tarfile.TarFile, src: Path, name: str) -> bool:
+    """A file as it is now (False: gone meanwhile)."""
+    try:
+        f = open(src, "rb")  # noqa: SIM115 -- (closed below)
+    except FileNotFoundError:
+        return False
+    with f:
+        tar.addfile(_info(name, os.fstat(f.fileno()).st_size), f)
+    return True
+
+
+class _Held:
+    """A SQLite database's write lock, held (its writers wait), and a copy of it made meanwhile."""
+
+    def __init__(self, path: Path, copy: Path):
+        self.path, self.copy = path, copy
+
+    def __enter__(self):
+        self.db = sqlite3.connect(self.path, timeout=LOCK_WAIT_S, isolation_level=None)
+        self.db.execute("BEGIN IMMEDIATE")
+        try:  # (copied by another connection: a backup from the one holding the lock never ends)
+            read, out = sqlite3.connect(self.path), sqlite3.connect(self.copy)
+            try:
+                read.backup(out)
+            finally:
+                out.close()
+                read.close()
+        except BaseException:
+            self.__exit__()
+            raise
+        return self
+
+    def __exit__(self, *exc):
+        try:
+            self.db.execute("ROLLBACK")
+        finally:
+            self.db.close()
+
+
+def _add_live(tar: tarfile.TarFile, root: Path, name: str, tmp: Path) -> int:
+    """A folder of a running server's (the web front end's), as the module doc says."""
+    every = [f for f in _files(root) if not f.name.endswith(".tmp")]
+    repos = sorted({f.parent for f in every if f.name == "index.sqlite" and (f.parent / "files").is_dir()})
+    items = sorted({f for f in every if f.name == "items.sqlite"})
+    done: set[Path] = set()  # (files, and folders whose files are, in the backup)
+    n = 0
+    for db in items:
+        n += _add_items(tar, db, root, name, tmp, done)
+    for repo in repos:
+        n += _add_repo(tar, repo, root, name, tmp, done)
+    for f in every:
+        if f not in done and not any(r in f.parents for r in repos):
+            try:
+                _add(tar, f, f"{name}/{f.relative_to(root).as_posix()}", tmp)
+                n += 1
+            except FileNotFoundError:  # (gone meanwhile: a sign-in ended, a folder moved)
+                pass
+    return n
+
+
+def _add_items(tar, db: Path, root: Path, name: str, tmp: Path, done: set) -> int:
+    """Items (coulomb.items): the database and its files, under its write lock (a commit
+    writes its files inside it), into `tmp` first; then into the backup."""
+    from .items import files_of
+
+    d = files_of(db)
+    stage = tmp / "items"
+    shutil.rmtree(stage, ignore_errors=True)
+    stage.mkdir()
+    copied = []
+    with _Held(db, stage / "db"):
+        for f in (_walk(d) if d.is_dir() else []):
+            to = stage / "f" / f.relative_to(d)
+            to.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(f, to)
+            copied.append((to, f))
+    _add_file(tar, stage / "db", f"{name}/{db.relative_to(root).as_posix()}")
+    for to, f in copied:
+        _add_file(tar, to, f"{name}/{f.relative_to(root).as_posix()}")
+    done.update([db, d])  # (and what's written in d since: the next backup's)
+    shutil.rmtree(stage, ignore_errors=True)
+    return 1 + len(copied)
+
+
+def _walk(d: Path, skip=frozenset()):
+    """Files below `d` (not temporary ones, nor in `skip`'s folders right below it)."""
+    for dirpath, dirs, names in os.walk(d):
+        if Path(dirpath) == d:
+            dirs[:] = [x for x in dirs if x not in skip]
+        for f in names:
+            if not f.endswith(SKIP_SUFFIXES + (".tmp",)):
+                yield Path(dirpath) / f
+
+
+IN_PLACE = ("identity.cbor", "p/catalog.cbor", "views/*/head.cbor", "w/*/head.cbor")  # (layout.is_mutable's, below coulomb/)
+
+
+def _in_place(files: Path) -> list[Path]:
+    """A repository's files changed where they are (`layout.is_mutable`): its own and its
+    sources' (coulomb/src/<id>/coulomb/...). Found by name, not by walking its objects."""
+    out = []
+    for base in [files / "coulomb", *sorted((files / "coulomb" / "src").glob("*/coulomb"))]:
+        for pattern in IN_PLACE:
+            out += sorted(p for p in base.glob(pattern) if p.is_file())
+    return out
+
+
+def _add_repo(tar, repo: Path, root: Path, name: str, tmp: Path, done: set) -> int:
+    """A repository's folder (see the module doc): its index and what changes in place under
+    its write lock; then what's content-addressed and was there then, as it is."""
+    from . import layout
+
+    files, cache = repo / "files", repo / "cache"
+    index, writer = repo / "index.sqlite", repo / "writer.cbor"
+
+    def arc(f: Path) -> str:
+        return f"{name}/{f.relative_to(root).as_posix()}"
+
+    staged: dict[Path, bytes] = {}
+    with _Held(index, tmp / "index"):
+        for f in [writer, *_in_place(files), *(_walk(cache, skip={"memo"}) if cache.is_dir() else [])]:
+            try:
+                staged[f] = f.read_bytes()
+            except FileNotFoundError:
+                pass
+        then = time.time_ns()
+    if _after_snapshot is not None:
+        _after_snapshot(repo)
+    n, copied = 0, set()
+    for f in _walk(repo, skip={"cache"}):
+        if f in staged or f in done or f == index or f == writer or any(d in f.parents for d in done if d.is_dir()):
+            continue
+        if files not in f.parents:  # (keys, settings, another database: as it is)
+            try:
+                _add(tar, f, arc(f), tmp)
+                n += 1
+            except FileNotFoundError:
+                pass
+            continue
+        rel = f.relative_to(files).as_posix()
+        if rel.startswith(layout.ROOT):
+            if layout.is_mutable(rel):
+                continue  # (one since the index's copy: its next sync fetches or writes it again)
+            try:
+                if f.stat().st_mtime_ns > then:
+                    continue  # (written since: the index copied doesn't name it)
+            except FileNotFoundError:
+                continue
+        if _add_file(tar, f, arc(f)):
+            n += 1
+            copied.add(rel)
+    _not_held(tmp / "index", copied)
+    _publish_all_again(tmp / "index")
+    _add_file(tar, tmp / "index", arc(index))
+    for f, data in staged.items():
+        _add_bytes(tar, arc(f), data)
+    done.add(repo)
+    return n + 1 + len(staged)
+
+
+def _publish_all_again(index: Path):
+    """The copy's publish cursors forgotten: restored, it sends everything it holds to its
+    targets once more (`repo.publish_journal`, all idempotent). The store was copied a little
+    before it, so its host may lack the last of what it had sent."""
+    db = sqlite3.connect(index)
+    try:
+        db.execute("DELETE FROM targets")
+        db.commit()
+    finally:
+        db.close()
+
+
+def _not_held(index: Path, copied: set[str]):
+    """Objects the index copied holds whose files weren't copied (erased, or dropped, since
+    the index's copy): not held in the copy (fetched again where they're still published)."""
+    from . import layout
+    from .ids import owner_of
+
+    db = sqlite3.connect(index)
+    try:
+        for (oid,) in db.execute("SELECT id FROM objects WHERE held=1").fetchall():
+            here = layout.obj(oid)
+            if here not in copied and layout.source_prefix(owner_of(oid)) + here not in copied:
+                db.execute("UPDATE objects SET held=0 WHERE id=?", (oid,))
+        db.commit()
+    finally:
+        db.close()
+
+
+def backup(where: dict[str, Path], out: Path, by: str, live: bool = False) -> dict:
+    """Write the backup to `out` (mode 600; never over a file). Returns its manifest.
+    `live`: while the server runs (see the module doc)."""
     out = Path(out)
     for name, p in where.items():
         if not p.exists():
@@ -158,8 +386,10 @@ def backup(where: dict[str, Path], out: Path, by: str) -> dict:
             info = tarfile.TarInfo(MANIFEST)
             info.size, info.mode, info.mtime = len(data), 0o600, int(time.time())
             tar.addfile(info, io.BytesIO(data))
-            for name, p in sorted(where.items()):
-                if p.is_dir():
+            for name, p in sorted(where.items()):  # (service.key, state.db, web: the store first)
+                if p.is_dir() and live:
+                    files += _add_live(tar, p, name, Path(tmp))
+                elif p.is_dir():
                     for f in _files(p):
                         _add(tar, f, f"{name}/{f.relative_to(p).as_posix()}", Path(tmp))
                         files += 1

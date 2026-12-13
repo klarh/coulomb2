@@ -116,7 +116,7 @@ class Store:
     def __init__(self, path: str = ":memory:", rules: Iterable[IndexRule] = (), files: Files | None = None,
                  cache: Files | None = None, owner: bytes | None = None):
         self.path = path
-        self.db = sqlite3.connect(path, isolation_level=None)
+        self.db = sqlite3.connect(path, timeout=60, isolation_level=None)  # (a live backup holds the lock a moment)
         if path != ":memory:":
             self.db.execute("PRAGMA journal_mode=WAL")
         self.db.executescript(SCHEMA)

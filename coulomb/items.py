@@ -110,7 +110,7 @@ class Items:
     def __init__(self, path: Path | None, vault=None, key: bytes | None = None):
         self.path, self.vault = path, vault
         self.dir = files_of(Path(path)) if path else None
-        self.db = sqlite3.connect(str(path) if path else ":memory:", isolation_level=None)
+        self.db = sqlite3.connect(str(path) if path else ":memory:", timeout=60, isolation_level=None)
         if path:
             self.db.execute("PRAGMA journal_mode=WAL")
             self.db.execute("PRAGMA journal_size_limit=1048576")

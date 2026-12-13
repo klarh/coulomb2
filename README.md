@@ -195,11 +195,17 @@ backup, and each account moves to the new version when its owner next signs in:
 
 ```
 coulomb-serve backup server.tar.gz --dev DIR
+coulomb-serve backup server.tar.gz --config FILE --live   # (while it runs)
 coulomb-serve restore server.tar.gz --dev NEWDIR
 coulomb-serve --dev NEWDIR --archive-opener 'uvx --from coulomb==0.9 coulomb-app'
                                     # (only if the new version can't read the old accounts)
 coulomb-serve export-archives archives/ --dev DIR   # (one NAME.account file per account)
 ```
+
+With `--live` the server keeps running: each account's writes wait a moment while its
+index is copied, and the backup is what a crash at that moment would have left. After a
+live backup is restored, each account sends its site to the server once more on its first
+sync (the store was copied a moment before the accounts).
 
 Replies, likes and follows that point at people who haven't moved yet are linked once
 they do. Encryption changes that can run side by side don't need this: each conversation

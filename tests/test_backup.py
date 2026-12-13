@@ -107,3 +107,151 @@ def test_a_backup_cant_write_outside_its_parts(tmp_path):
     with pytest.raises(backup.BackupError, match="can't be restored"):
         backup.restore(bad, {"web": tmp_path / "new" / "web"})
     assert not (tmp_path / "escaped").exists()
+
+
+# --- live: while the server runs ----------------------------------------------------------------
+
+
+def disk_server(d):
+    from types import SimpleNamespace
+
+    from coulomb.serve import build, parse_args, web_dir
+    from coulomb_app.hosted import Web
+
+    a = parse_args(["--dev", str(d), "--open-signup"])
+    roles = build(a)
+    return SimpleNamespace(roles=roles, web=Web(roles, a.public_url, web_dir(a), background=False))
+
+
+def _held_files_there(repo):
+    """Every object the repository's index says it holds is in its folder."""
+    from coulomb import layout
+    from coulomb.ids import owner_of
+
+    db = sqlite3.connect(repo / "index.sqlite")
+    held = [oid for (oid,) in db.execute("SELECT id FROM objects WHERE held=1")]
+    db.close()
+    files = repo / "files"
+    return held and all((files / layout.obj(o)).exists()
+                        or (files / (layout.source_prefix(owner_of(o)) + layout.obj(o))).exists() for o in held)
+
+
+def _repo(web_dir, name):
+    return next((web_dir / name / "profiles").glob("*/device"))
+
+
+def test_a_live_backup_while_an_account_writes(tmp_path):
+    """Made while the server runs and an account posts: restored, the account opens, its
+    posts up to the copy are there, and it posts and publishes on (its writer doesn't fork)."""
+    import threading
+
+    from .test_hosted import PNG, Browser, follow_by_name
+
+    old, out = tmp_path / "old", tmp_path / "live.tar.gz"
+    srv = disk_server(old)
+    alice, bob = Browser(srv), Browser(srv)
+    alice.post("/app/signup", name="alice", password="correct horse")
+    bob.post("/app/signup", name="bob", password="battery staple")
+    follow_by_name(bob, "alice")
+    alice.post("/app/post", text="before the backup", files=[("d.png", PNG)], alt="a dot", back="/app/")
+    srv.web.sync_all(wait=True)
+
+    stop, posted, errors = threading.Event(), [], []
+
+    def keep_posting():
+        writer = Browser(srv)
+        writer.post("/app/login", name="alice", password="correct horse")
+        i = 0
+        while not stop.is_set():
+            try:
+                writer.post("/app/post", text=f"during {i}", back="/app/")
+                posted.append(i)
+                srv.web.sync_all(wait=True)
+            except Exception as e:  # noqa: BLE001 -- (checked below)
+                errors.append(e)
+            i += 1
+
+    t = threading.Thread(target=keep_posting)
+    t.start()
+    for _ in range(600):
+        if len(posted) >= 3 or errors:
+            break
+        threading.Event().wait(0.05)
+    assert not errors, errors
+    assert serve.data(["backup", str(out), "--dev", str(old), "--live"]) == 0
+    stop.set()
+    t.join()
+    srv.web.stop()
+    assert not errors and len(posted) >= 3
+
+    new = tmp_path / "new"
+    assert serve.data(["restore", str(out), "--dev", str(new)]) == 0
+    assert _held_files_there(_repo(new / "web", "alice"))
+    srv = disk_server(new)
+    try:
+        alice, bob = Browser(srv), Browser(srv)
+        _, page = alice.post("/app/login", name="alice", password="correct horse")
+        assert "before the backup" in page and "during 0" in page
+        alice.post("/app/post", text="after the restore", back="/app/")
+        srv.web.sync_all(wait=True)
+        bob.post("/app/login", name="bob", password="battery staple")
+        srv.web.sync_all(wait=True)
+        page = bob.get("/app/")[1]
+        assert "after the restore" in page  # (published, and it verifies: the writer goes on, no gap)
+        assert not srv.web.accounts["alice"].sync_error
+    finally:
+        srv.web.stop()
+
+
+def test_a_live_backup_marks_what_went_meanwhile_not_held(tmp_path, monkeypatch):
+    """An object erased between the index's copy and its file's: not held in the copy."""
+    from .test_hosted import PNG, Browser
+
+    old, out = tmp_path / "old", tmp_path / "live.tar.gz"
+    srv = disk_server(old)
+    alice = Browser(srv)
+    alice.post("/app/signup", name="alice", password="correct horse")
+    alice.post("/app/post", text="a picture", files=[("d.png", PNG)], alt="a dot", back="/app/")
+    srv.web.sync_all(wait=True)
+    repo = _repo(old / "web", "alice")
+    gone = []
+
+    def erase_one(r):
+        if r == repo and not gone:
+            f = next((r / "files" / "coulomb" / "o").rglob("*"), None)
+            f = f if f is None or f.is_file() else next(p for p in f.rglob("*") if p.is_file())
+            gone.append(f.relative_to(r / "files").as_posix())
+            f.unlink()
+
+    monkeypatch.setattr(backup, "_after_snapshot", erase_one)
+    assert serve.data(["backup", str(out), "--dev", str(old), "--live"]) == 0
+    srv.web.stop()
+    new = tmp_path / "new"
+    assert serve.data(["restore", str(out), "--dev", str(new)]) == 0
+    restored = _repo(new / "web", "alice")
+    assert gone and not (restored / "files" / gone[0]).exists()
+    assert _held_files_there(restored)  # (the one gone: not held)
+
+
+def test_what_changes_in_place_is_found_by_name(tmp_path):
+    """The live backup finds a repository's mutable files by name (under its lock, without
+    walking every object): every one `layout.is_mutable` says, its own and its sources'."""
+    from coulomb import layout
+
+    from .test_hosted import Browser, follow_by_name
+
+    srv = disk_server(tmp_path / "d")
+    try:
+        alice, bob = Browser(srv), Browser(srv)
+        alice.post("/app/signup", name="alice", password="correct horse")
+        bob.post("/app/signup", name="bob", password="battery staple")
+        follow_by_name(alice, "bob")
+        bob.post("/app/post", text="hi", back="/app/")
+        alice.post("/app/post", text="hello", back="/app/")
+        srv.web.sync_all(wait=True)
+        files = _repo(tmp_path / "d" / "web", "alice") / "files"
+        mutable = {p for p in files.rglob("*") if p.is_file()
+                   and layout.is_mutable(p.relative_to(files).as_posix()) and not p.name.endswith(".tmp")}
+        assert any("/src/" in str(p) for p in mutable) and set(backup._in_place(files)) == mutable
+    finally:
+        srv.web.stop()

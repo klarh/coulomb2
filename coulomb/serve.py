@@ -1057,6 +1057,9 @@ def data(argv) -> int:
     p.add_argument("--web-dir", metavar="DIR")
     if argv[0] == "export-archives":
         p.add_argument("--name", action="append", default=[], help="only these accounts (repeatable)")
+    if argv[0] == "backup":
+        p.add_argument("--live", action="store_true",
+                       help="while the server runs (nothing waits but a moment's writes: coulomb.backup)")
     p.add_argument("--config", metavar="FILE", help="the server's config file (its key, store and web folder)")
     _with_config(p, argv[1:])
     a = p.parse_args(argv[1:])
@@ -1074,6 +1077,10 @@ def data(argv) -> int:
         if argv[0] == "restore":
             got = restore(Path(a.file), where)
             print(f"restored a backup from {got.get('by')} into {', '.join(str(v) for v in where.values())}")
+            return 0
+        if argv[0] == "backup" and a.live:
+            got = backup(where, Path(a.file), f"coulomb {__version__}", live=True)
+            print(f"wrote {a.file}: {got['files']} files (live)")
             return 0
         with Lock(a.key).take(argv[0]):
             if argv[0] == "backup":
