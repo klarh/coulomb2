@@ -85,6 +85,7 @@ the web front end's address.
 
 from __future__ import annotations
 
+import contextlib
 import os
 import tempfile
 import threading
@@ -1060,6 +1061,9 @@ def data(argv) -> int:
     if argv[0] == "backup":
         p.add_argument("--live", action="store_true",
                        help="while the server runs (nothing waits but a moment's writes: coulomb.backup)")
+        p.add_argument("--deep", action="store_true", help="with every site's files from the bucket, too")
+    p.add_argument("--sites-s3", metavar="URL", help="the sites' bucket (as the server's; restore: where they go)")
+    p.add_argument("--sites-s3-region", default="auto")
     p.add_argument("--config", metavar="FILE", help="the server's config file (its key, store and web folder)")
     _with_config(p, argv[1:])
     a = p.parse_args(argv[1:])
@@ -1074,30 +1078,41 @@ def data(argv) -> int:
         if not a.key:
             raise BackupError("give the server's --dev DIR (or --key, --store and --web-dir)")
         where = parts(a.key, a.store, a.web_dir)
+        bucket = sites_bucket(a.sites_s3, a.sites_s3_region) if a.sites_s3 else None
         if argv[0] == "restore":
-            got = restore(Path(a.file), where)
-            print(f"restored a backup from {got.get('by')} into {', '.join(str(v) for v in where.values())}")
+            got = restore(Path(a.file), where, bucket)
+            print(f"restored a backup from {got.get('by')} into {', '.join(str(v) for v in where.values())}"
+                  + (f" (sites' files: {bucket.name})" if got.get("deep") and bucket else ""))
             return 0
-        if argv[0] == "backup" and a.live:
-            got = backup(where, Path(a.file), f"coulomb {__version__}", live=True)
-            print(f"wrote {a.file}: {got['files']} files (live)")
+        if argv[0] == "backup" and a.deep and bucket is None:
+            raise BackupError("--deep copies the sites' bucket: give --sites-s3 (or the --config that has it)")
+
+        def sites():
+            from .host import SiteFiles
+            from .kv import open_kv
+
+            return SiteFiles(open_kv(a.store, now_ms), bucket)
+
+        if argv[0] == "backup":
+            how = ", ".join(x for x, on in (("live", a.live), ("deep", a.deep)) if on)
+            with contextlib.nullcontext() if a.live else Lock(a.key).take(argv[0]):
+                got = backup(where, Path(a.file), f"coulomb {__version__}", live=a.live,
+                             sites=sites() if a.live or a.deep else None, deep=a.deep)
+            print(f"wrote {a.file}: {got['files']} files" + (f" ({how})" if how else ""))
             return 0
         with Lock(a.key).take(argv[0]):
-            if argv[0] == "backup":
-                got = backup(where, Path(a.file), f"coulomb {__version__}")
-                print(f"wrote {a.file}: {got['files']} files")
-                return 0
             from coulomb_app.archive import keyless
 
             web = Path(a.web_dir or "")
             out = Path(a.dir)
             out.mkdir(parents=True, exist_ok=True, mode=0o700)
             names = a.name or sorted(x.name for x in web.iterdir() if x.is_dir() and not x.name.startswith("_"))
+            home = sites().of
             for name in names:
                 dest = out / f"{name}.account"
                 fd = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
                 with os.fdopen(fd, "wb") as f:
-                    f.write(keyless(web / name, name))
+                    f.write(keyless(web / name, name, home))
                 print(f"wrote {dest}")
             return 0
     except (BackupError, OSError, ValueError) as e:

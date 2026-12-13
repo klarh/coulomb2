@@ -44,7 +44,7 @@ from .checkpoint import (
 )
 from .codec import decode, encode
 from .crypto import CryptoError, SigningKey, verify_struct
-from .files import DirFiles
+from .files import DirFiles, HomeFiles
 from .hints import handle_hint, make_hint, send_hint
 from .identity import (
     CONTROLLER,
@@ -311,8 +311,8 @@ class Repo:
             return Store(":memory:", rules, owner=owner)
         p = Path(path)
         p.mkdir(parents=True, exist_ok=True)
-        return Store(str(p / "index.sqlite"), rules, files=DirFiles(p / "files"), cache=DirFiles(p / "cache", 0o600),
-                     owner=owner)
+        return Store(str(p / "index.sqlite"), rules, files=HomeFiles(DirFiles(p / "files")),
+                     cache=DirFiles(p / "cache", 0o600), owner=owner)
 
     @classmethod
     def new(cls, path, locations: list[str], *, recovery: int = 1, threshold: int = 1, label: str = "primary",
@@ -2140,11 +2140,12 @@ class Repo:
         devices only cost extra rounds. Returns a report."""
         import random
 
-        report = {"rounds": 0, "lost": 0}
+        report = {"rounds": 0, "lost": 0, "written": []}
         for i in range(max_rounds):
             report["rounds"] += 1
             r = self.publish_round(fetcher, target, render)
             report["last"] = r
+            report["written"] += r.get("written") or []
             if r["confirmed"]:
                 return report
             report["lost"] += 1
@@ -2315,11 +2316,16 @@ class Repo:
             synced = [n for n, c in old.q("SELECT name, cursor FROM targets") if c >= top]
         except Exception:  # noqa: BLE001 - a damaged index is the reason to rebuild
             synced = []
+        try:  # (what was left at home is read from there: not files here, but ours all the same)
+            at_home = [r for r in old.q("SELECT path FROM at_home")]
+        except Exception:  # noqa: BLE001
+            at_home = []
         old.db.close()
         if old.path != ":memory:":
             for suffix in ("", "-wal", "-shm"):
                 Path(old.path + suffix).unlink(missing_ok=True)
         st = Store(old.path, rules, files=files, cache=cache, owner=self.iid)
+        st.db.executemany("INSERT OR IGNORE INTO at_home VALUES(?)", at_home)
         self.store, self._auth = st, None
         for path in list(cache.list("memo/")):
             cache.delete(path)
@@ -2757,7 +2763,7 @@ class Repo:
                     break
                 for oid in batch:
                     st.db.execute("DELETE FROM erase_queue WHERE oid=?", (oid,))
-                    if owner_of(oid) != self.iid or st.referenced(oid) or st.get_object(oid) is None:
+                    if owner_of(oid) != self.iid or st.referenced(oid) or not st.holds_object(oid):
                         continue
                     pending = st.q("SELECT writer, seq FROM ops WHERE owner=? AND v=?", self.iid, oid)
                     if any(seq > covered.get(w, 0) for w, seq in pending):

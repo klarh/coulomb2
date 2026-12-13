@@ -151,3 +151,65 @@ class DirFiles(Files):
         for rel, (d, _) in list(self._tx.items()):  # (written in this transaction, not on the disk yet)
             if d is not None and rel.startswith(prefix) and not self._p(rel).is_file():
                 yield rel
+
+
+class HomeFiles(Files):
+    """A device's files, some of them left at its home (the host that has them published):
+    those aren't kept here, and are read from there when they're needed. The store keeps
+    which (`Store.leave_at_home`); `home(path)` reads one. Content stores are the source
+    of what they hold: a server's accounts don't keep a second copy of it."""
+
+    def __init__(self, inner: Files):
+        self.inner = inner
+        self.away = None  # (path -> bool: left at home; the store's, set by it)
+        self.unaway = None  # (path -> None: here again, or gone)
+        self.away_list = None  # (prefix -> paths)
+        self.home = None  # (path -> bytes | None; set by whoever knows the home)
+
+    @property
+    def root(self):
+        return getattr(self.inner, "root", None)
+
+    def _away(self, path: str) -> bool:
+        return self.away is not None and self.away(path)
+
+    def get(self, path):
+        data = self.inner.get(path)
+        if data is None and self.home is not None and self._away(path):
+            data = self.home(path)
+        return data
+
+    def put(self, path, data, derived=False):
+        if self._away(path):
+            from . import layout
+
+            if path.startswith(layout.ROOT) and not layout.is_mutable(path):
+                return False  # (content-addressed: the same bytes, at home)
+            self.unaway(path)
+        return self.inner.put(path, data, derived)
+
+    def delete(self, path, derived=False):
+        gone = self.inner.delete(path, derived)
+        if self._away(path):
+            self.unaway(path)
+            gone = True
+        return gone
+
+    def exists(self, path):
+        return self.inner.exists(path) or self._away(path)
+
+    def list(self, prefix=""):
+        seen = set()
+        for p in self.inner.list(prefix):
+            seen.add(p)
+            yield p
+        if self.away_list is not None:
+            for p in self.away_list(prefix):
+                if p not in seen:
+                    yield p
+
+    def hold(self):
+        self.inner.hold()
+
+    def release(self, commit=True):
+        self.inner.release(commit)

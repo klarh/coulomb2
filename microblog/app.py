@@ -999,7 +999,7 @@ class Microblog:
                    at={h: identity_text(i) for h, i in (d.get("at") or {}).items()},
                    reply_to=object_text(d["reply_to"]) if d["reply_to"] else None,
                    embeds=[{"id": object_text(m["id"]), "alt": m["alt"], "mime": m["mime"],
-                            "held": self.store.get_object(m["id"]) is not None} for m in d["embeds"]],
+                            "held": self.store.holds_object(m["id"])} for m in d["embeds"]],
                    quote=self.card(d["quote"], True, viewer) if d["quote"] and not nested else None)
         if not nested:
             out["counts"] = eng.get("microblog.counts@1", eid)
@@ -1059,9 +1059,11 @@ class Microblog:
             bases += [known] if known and known not in bases else []
             stranger = not bases
             bases = bases or self._stranger_locs.get(owner, [])  # (someone an aggregator showed me)
-            data = fetch_object_any(self._fetcher(), bases, oid, "blob", media.IMAGE_MAX) if bases else None
-            if data is not None and not stranger:  # (strangers' are never kept: never among my files)
-                self.store.put_object(oid, "blob", data)
+            fetcher = self._fetcher()
+            data = fetch_object_any(fetcher, bases, oid, "blob", media.IMAGE_MAX) if bases else None
+            here = getattr(fetcher, "here", None)  # (a site on this server: read from it again, not copied)
+            if data is not None and not stranger and not (here is not None and all(here(b) for b in bases)):
+                self.store.put_object(oid, "blob", data)  # (strangers' are never kept: never among my files)
         return data
 
     def name(self, owner: bytes) -> str:

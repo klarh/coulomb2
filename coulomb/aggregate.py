@@ -955,6 +955,10 @@ class CacheFetcher:
         self.inner, self.caches, self.owners = inner, list(caches), dict(owners)
         self.hits = 0
 
+    def here(self, url: str) -> bool:
+        here = getattr(self.inner, "here", None)
+        return here is not None and here(url)
+
     def get(self, url: str, mutable: bool = False):
         if not mutable:
             for base, iid in self.owners.items():

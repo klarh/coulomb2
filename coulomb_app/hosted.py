@@ -1337,6 +1337,9 @@ class Web:
         c.parts.append(lambda app: Reads(self._device(name)))  # (what its browser device reads)
         c.service_net = self.net
         c.aggregator = self.aggregator
+        host = self.host
+        if host is not None:
+            c.home_files = lambda iid: (lambda path: host.own_file(iid, path))  # (the account's site, here)
         return c
 
     def _load(self, name: str, unlock) -> Account:

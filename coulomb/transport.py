@@ -217,6 +217,10 @@ class MirrorFetcher:
         self.locations = [u if u.endswith("/") else u + "/" for u in locations]
         self.log = getattr(inner, "log", [])
 
+    def here(self, url: str) -> bool:
+        here = getattr(self.inner, "here", None)
+        return here is not None and here(url)
+
     def get(self, url: str, mutable: bool = False) -> bytes | None:
         for base in self.locations:
             if url.startswith(base):

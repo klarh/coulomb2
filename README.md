@@ -196,6 +196,7 @@ backup, and each account moves to the new version when its owner next signs in:
 ```
 coulomb-serve backup server.tar.gz --dev DIR
 coulomb-serve backup server.tar.gz --config FILE --live   # (while it runs)
+coulomb-serve backup server.tar.gz --config FILE --deep   # (with the bucket's files)
 coulomb-serve restore server.tar.gz --dev NEWDIR
 coulomb-serve --dev NEWDIR --archive-opener 'uvx --from coulomb==0.9 coulomb-app'
                                     # (only if the new version can't read the old accounts)
@@ -206,6 +207,13 @@ With `--live` the server keeps running: each account's writes wait a moment whil
 index is copied, and the backup is what a crash at that moment would have left. After a
 live backup is restored, each account sends its site to the server once more on its first
 sync (the store was copied a moment before the accounts).
+
+With `--sites-s3`, a backup holds the store and the accounts but not the bucket (shallow):
+enough when the bucket keeps its own copies. `--deep` adds every site's files from the
+bucket; restored, they go to the bucket the new server's config names, or into its store
+when it has none. Without a bucket the sites are in the store, and every backup has them.
+An account's file (Settings → Move, `export-archives`) always has everything, whatever is
+left on its site.
 
 Replies, likes and follows that point at people who haven't moved yet are linked once
 they do. Encryption changes that can run side by side don't need this: each conversation
@@ -488,7 +496,9 @@ One `coulomb-serve` runs everything. To run each part where it's cheapest:
           --sites-s3 https://ENDPOINT/BUCKET --sites-url https://sites.example/
 
   Heads and identity files stay in the store too (the authority); everything else is only in
-  the bucket.
+  the bucket. The server's accounts don't keep a copy of their images, packs or rendered
+  pages once published: they read them from their site when needed. The bucket is the only
+  copy, so back it up (versioning, or `backup --deep`).
 * **A copy of every site as plain files**, kept up to date as they're published, to see them
   as any static host would serve them (with or without JavaScript):
 

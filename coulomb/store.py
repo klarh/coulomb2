@@ -29,7 +29,7 @@ from typing import Iterable
 
 from . import layout
 from .codec import decode, encode
-from .files import Files, MemFiles
+from .files import Files, HomeFiles, MemFiles
 from .fold import AcceptedOp, fold
 from .ids import entity_of_key, owner_of, record_objects
 from .index import CORE_RULES, Entity, IndexRule
@@ -86,6 +86,7 @@ CREATE TABLE IF NOT EXISTS base(entity BLOB PRIMARY KEY, owner BLOB, entry BLOB)
 CREATE TABLE IF NOT EXISTS scoped(op BLOB PRIMARY KEY, ok INT);
 CREATE TABLE IF NOT EXISTS authored(path TEXT PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS held_ranges(map TEXT, lo BLOB, hi BLOB);
+CREATE TABLE IF NOT EXISTS at_home(path TEXT PRIMARY KEY);
 """
 
 
@@ -119,10 +120,14 @@ class Store:
         self.db = sqlite3.connect(path, timeout=60, isolation_level=None)  # (a live backup holds the lock a moment)
         if path != ":memory:":
             self.db.execute("PRAGMA journal_mode=WAL")
+            self.db.execute("PRAGMA wal_autocheckpoint=256")  # (an open account's log: about 1 MB, not 4)
+            self.db.execute("PRAGMA journal_size_limit=1048576")
         self.db.executescript(SCHEMA)
         if "weak" not in {r[1] for r in self.db.execute("PRAGMA table_info(consumers)")}:
             self.db.execute("ALTER TABLE consumers ADD COLUMN weak INT NOT NULL DEFAULT 0")
         self.files: Files = files if files is not None else MemFiles()
+        if isinstance(self.files, HomeFiles):
+            self._wire_home(self.files)
         self.cache: Files = cache if cache is not None else MemFiles()  # device-private (engine values etc.)
         self.clock = None  # (the repo's: when an object was kept)
         self._depth = 0
@@ -311,6 +316,56 @@ class Store:
         """Forget a local copy only (not journaled: hosts keep theirs)."""
         self.files.delete(path)
 
+    # --- left at home (`files.HomeFiles`) ---------------------------------------------------
+
+    def _wire_home(self, f: HomeFiles):
+        db = self.db
+        f.away = lambda p: db.execute("SELECT 1 FROM at_home WHERE path=?", (p,)).fetchone() is not None
+        f.unaway = lambda p: db.execute("DELETE FROM at_home WHERE path=?", (p,))
+        f.away_list = lambda prefix: [r[0] for r in db.execute(
+            "SELECT path FROM at_home WHERE path>=? AND path<? ORDER BY path", (prefix, prefix + "\U0010ffff"))]
+
+    BIG_KINDS = ("blob", "sealed")  # (objects: images, still sealed or not)
+
+    def may_leave(self, path: str) -> bool:
+        """Whether a published file of ours is left at home: what's big and seldom read here
+        -- images, packs, the rendered site. Not what builds and views read all the time
+        (records, tree nodes, commits, checkpoints: small), nor what's changed in place
+        (heads, identity, the pack catalog: the store is their authority)."""
+        if not path.startswith(layout.ROOT):
+            return True  # (a page of the site)
+        rel = path[len(layout.ROOT):]
+        if rel.startswith("p/"):
+            return not layout.is_mutable(path)
+        if rel.startswith("o/") and self.owner is not None:
+            from .ids import unb32
+
+            try:
+                oid = self.owner + unb32(rel.rsplit("/", 1)[1])
+            except ValueError:
+                return False
+            kind = self.q1("SELECT kind FROM objects WHERE id=?", oid)
+            return kind is not None and kind[0] in self.BIG_KINDS
+        return False
+
+    def leave_at_home(self, paths) -> int:
+        """Stop keeping a copy of `paths` (published, and now at home): they're read from
+        there (`HomeFiles.home`). Not journaled: the home keeps them. Returns how many."""
+        f = self.files
+        if not isinstance(f, HomeFiles) or f.home is None:
+            return 0
+        here = [p for p in dict.fromkeys(paths) if self.may_leave(p) and f.inner.exists(p)]
+        if not here:
+            return 0
+        with self.tx():  # (the rows first: a crash between leaves both, never neither)
+            self.db.executemany("INSERT OR IGNORE INTO at_home VALUES(?)", [(p,) for p in here])
+        for p in here:
+            f.inner.delete(p)
+        return len(here)
+
+    def at_home(self) -> int:
+        return self.q1("SELECT COUNT(*) FROM at_home")[0]
+
     def journal_since(self, cursor: int) -> tuple[list[str], int]:
         """Distinct paths changed after `cursor`, and the new cursor."""
         top = self.q1("SELECT MAX(seq) FROM journal")[0] or 0
@@ -460,6 +515,14 @@ class Store:
         if data is None and owner_of(oid) == self.owner:
             data = self.packed_record(oid)  # folded into a record pack
         return data
+
+    def holds_object(self, oid: bytes) -> bool:
+        """Whether `get_object` would have it (here, or at home), without reading it."""
+        r = self.q1("SELECT held FROM objects WHERE id=?", oid)
+        if not r or not r[0]:
+            return False
+        return self.files.exists(self.obj_path(oid)) or (owner_of(oid) == self.owner
+                                                         and self.packed_record(oid) is not None)
 
     def has_object(self, oid: bytes) -> bool:
         """True if the object is held *or was held and has since been erased*."""

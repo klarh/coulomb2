@@ -51,6 +51,8 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import os
+import shutil
+import tempfile
 import time
 from contextlib import contextmanager
 from pathlib import Path
@@ -238,9 +240,11 @@ def export(profile) -> dict:
 # --- without opening anything: the account's folder as it is -------------------------------
 
 
-def _folder_paths(folder: Path, tmp: Path) -> dict[str, _File]:
+def _folder_paths(folder: Path, tmp: Path, home=None) -> dict[str, _File]:
     """Every file of an account's folder, consistent, as files to copy: SQLite
-    databases through their backup API, into `tmp`; the rest as they are."""
+    databases through their backup API, into `tmp`; the rest as they are. A
+    repository's files left at its home (`Store.leave_at_home`) come from there,
+    `home(iid, path)`, so the archive is whole: what's moved has them all."""
     import sqlite3
 
     from coulomb.backup import SKIP_SUFFIXES, _is_sqlite
@@ -257,17 +261,69 @@ def _folder_paths(folder: Path, tmp: Path) -> dict[str, _File]:
             finally:
                 b.close()
                 a.close()
+            if f.name == "index.sqlite" and (f.parent / "files").is_dir():
+                out.update(_from_home(tmp / f"{i}.db", f.parent.relative_to(folder).as_posix(), tmp / f"{i}.home", home))
             f = tmp / f"{i}.db"
         out[rel] = _File(f)
     return out
 
 
-def keyless(folder, name: str):
+def fill_from_home(folder: Path, home):
+    """Put every repository's files left at its home back in an account's folder (a copy:
+    for something that reads the folder alone, such as an older version's opener)."""
+    for index in sorted(Path(folder).rglob("index.sqlite")):
+        files = index.parent / "files"
+        if not files.is_dir():
+            continue
+        with tempfile.TemporaryDirectory() as tmp:
+            for rel, f in _from_home(index, "", Path(tmp) / "home", home).items():
+                dest = files / rel.removeprefix("/files/")
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(f.path, dest)
+
+
+def _from_home(index: Path, repo: str, tmp: Path, home) -> dict[str, _File]:
+    """A repository's files left at its home, fetched into `tmp` (and no longer marked so
+    in the copy of its index, `index`): {archive path: file}."""
+    import sqlite3
+
+    from coulomb.codec import decode
+
+    db = sqlite3.connect(index)
+    try:
+        try:
+            paths = [r[0] for r in db.execute("SELECT path FROM at_home")]
+        except sqlite3.OperationalError:  # (from before)
+            return {}
+        if not paths:
+            return {}
+        if home is None:
+            raise ArchiveError("this account's published files are at its home, which can't be read from here")
+        owner = db.execute("SELECT v FROM meta WHERE k='owner'").fetchone()
+        iid = decode(owner[0]) if owner else None
+        out, got = {}, []
+        tmp.mkdir()
+        for n, path in enumerate(paths):
+            data = home(iid, path)
+            if data is None:
+                continue  # (erased since, or never there: it's read as missing, as it would have been)
+            (tmp / str(n)).write_bytes(data)
+            out[f"{repo}/files/{path}"] = _File(tmp / str(n))
+            got.append((path,))
+        db.executemany("DELETE FROM at_home WHERE path=?", got)
+        db.commit()
+        return out
+    finally:
+        db.close()
+
+
+def keyless(folder, name: str, home=None):
     """An archive of the web account in `folder` (a server's), made without
     opening anything: for the server it moves to, to adopt as it is (the
     same account format) or open with the old password. Bytes-like: it's
     written to a temporary file, a file at a time, and mapped (the same
-    bytes as `encode` makes, without holding the account in memory)."""
+    bytes as `encode` makes, without holding the account in memory). `home(iid,
+    path)`: its files left at its home (see `_folder_paths`)."""
     import mmap
     import tempfile
 
@@ -275,7 +331,7 @@ def keyless(folder, name: str):
     if not (folder / "master.web").exists():
         raise ArchiveError(f"{folder} isn't a web account (no master.web)")
     with tempfile.TemporaryDirectory() as tmp:
-        files = {k: v for k, v in _folder_paths(folder, Path(tmp)).items()
+        files = {k: v for k, v in _folder_paths(folder, Path(tmp), home).items()
                  if k not in (FORMAT_FILE, MOVED_AWAY, "notify.json")}  # (web_notify)
         content = {"format": FORMAT, "made": int(time.time() * 1000), "by": f"coulomb {__version__}",
                    "account": {"kind": ACCOUNT, "data_format": account_format(folder), "name": name,

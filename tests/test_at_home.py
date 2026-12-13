@@ -1,0 +1,198 @@
+"""A server's accounts don't keep a copy of what's big of what they've published (images,
+packs, the rendered site): the host has it (`Store.leave_at_home`), and the bucket is the
+only copy when there is one. Backups are
+shallow or deep (`backup --deep`), and an account's file is whole all the same."""
+
+from __future__ import annotations
+
+import re
+import sqlite3
+import tarfile
+import urllib.parse
+
+from coulomb import layout, serve
+from coulomb.codec import decode
+from coulomb.ids import owner_of, parse_object
+from coulomb.store import Store
+
+from .test_backup import _repo, disk_server
+from .test_hosted import PNG, Browser, FakeS3, follow_by_name
+
+
+def _kept(repo):
+    """What the repository still has in its folder of what it leaves at home once published."""
+    files, st = repo / "files", Store(str(repo / "index.sqlite"))
+    try:
+        return [p.relative_to(files).as_posix() for p in files.rglob("*")
+                if p.is_file() and not p.name.endswith(".tmp") and st.may_leave(p.relative_to(files).as_posix())]
+    finally:
+        st.db.close()
+
+
+def _image(page):
+    return re.search(r"/app/media/[^'\"]+", page).group(0)
+
+
+def test_an_account_leaves_what_it_published_at_home(tmp_path):
+    d = tmp_path / "d"
+    srv = disk_server(d)
+    try:
+        alice, bob = Browser(srv), Browser(srv)
+        alice.post("/app/signup", name="alice", password="correct horse")
+        bob.post("/app/signup", name="bob", password="battery staple")
+        follow_by_name(bob, "alice")
+        alice.post("/app/post", text="a picture", files=[("d.png", PNG)], alt="a dot", back="/app/")
+        srv.web.sync_all(wait=True)
+        repo = _repo(d / "web", "alice")
+        assert _kept(repo) == []  # (nothing of its own published but heads and the like)
+        db = sqlite3.connect(repo / "index.sqlite")
+        home = [p for (p,) in db.execute("SELECT path FROM at_home")]
+        db.close()
+        assert any(p.startswith(layout.ROOT + "o/") for p in home) and any(not p.startswith(layout.ROOT) for p in home)
+        page = alice.get("/app/")[1]
+        assert "a picture" in page and alice.get(_image(page))[1] == PNG  # (read from home)
+        alice.post("/app/post", text="and another", back="/app/")
+        srv.web.sync_all(wait=True)
+        page = bob.get("/app/")[1]
+        assert "a picture" in page and "and another" in page
+        assert bob.get(_image(page))[1] == PNG
+        bob_files = _repo(d / "web", "bob") / "files"
+        assert not any(p.read_bytes() == PNG for p in bob_files.rglob("*") if p.is_file())  # (same server: no copy)
+    finally:
+        srv.web.stop()
+    srv = disk_server(d)  # (opened again: still read from home)
+    try:
+        alice = Browser(srv)
+        alice.post("/app/login", name="alice", password="correct horse")
+        page = alice.get("/app/")[1]
+        assert "a picture" in page and alice.get(_image(page))[1] == PNG
+
+        # deleted: gone from home too
+        img = parse_object(urllib.parse.unquote(_image(page).rsplit("/", 1)[1]))
+        host = srv.roles["/host"]
+        assert host.own_file(owner_of(img), layout.obj(img)) == PNG
+        ids = re.findall(r"name=id value='([^']+)'", page)
+        for pid in dict.fromkeys(ids):
+            alice.post("/app/delete", id=pid, back="/app/")
+        srv.web.sync_all(wait=True)
+        assert "a picture" not in alice.get("/app/")[1]
+        assert host.own_file(owner_of(img), layout.obj(img)) is None
+    finally:
+        srv.web.stop()
+
+
+def _bucket_server(d, s3, monkeypatch):
+    monkeypatch.setenv("COULOMB_S3_KEY", "AK")
+    monkeypatch.setenv("COULOMB_S3_SECRET", "SK")
+    return disk_server(d, *_bucket(s3))
+
+
+def _bucket(s3):
+    return ["--sites-s3", f"{s3.url}/b/p", "--sites-url", "https://sites.test/"]
+
+
+def test_a_deep_backup_has_the_buckets_files(tmp_path, monkeypatch):
+    s3 = FakeS3()
+    old = tmp_path / "old"
+    srv = _bucket_server(old, s3, monkeypatch)
+    try:
+        alice = Browser(srv)
+        alice.post("/app/signup", name="alice", password="correct horse")
+        alice.post("/app/post", text="in the bucket", files=[("d.png", PNG)], alt="a dot", back="/app/")
+        srv.web.sync_all(wait=True)
+        assert _kept(_repo(old / "web", "alice")) == []
+        assert any(v[0] == PNG for v in s3.objects.values())  # (the only copy)
+    finally:
+        srv.web.stop()
+    shallow, deep = tmp_path / "shallow.tar.gz", tmp_path / "deep.tar.gz"
+    assert serve.data(["backup", str(shallow), "--dev", str(old), "--sites-s3", f"{s3.url}/b/p"]) == 0
+    assert serve.data(["backup", str(deep), "--dev", str(old), "--sites-s3", f"{s3.url}/b/p", "--deep"]) == 0
+    with tarfile.open(shallow) as t:
+        assert not any(n.startswith("bucket/") for n in t.getnames())
+    with tarfile.open(deep) as t:
+        names = t.getnames()
+        assert any(n.startswith("bucket/alice/coulomb/o/") for n in names)
+        assert any(t.extractfile(n).read() == PNG for n in names if n.startswith("bucket/"))
+
+    # into a server without a bucket: the sites' files go into its store
+    new = tmp_path / "new"
+    assert serve.data(["restore", str(deep), "--dev", str(new)]) == 0
+    srv = disk_server(new)
+    try:
+        alice = Browser(srv)
+        alice.post("/app/login", name="alice", password="correct horse")
+        page = alice.get("/app/")[1]
+        assert "in the bucket" in page and alice.get(_image(page))[1] == PNG
+        assert b"in the bucket" in serve.respond(srv.roles, "GET", "/s/alice/")[2]
+    finally:
+        srv.web.stop()
+
+    # into another bucket
+    s3b = FakeS3()
+    assert serve.data(["restore", str(deep), "--dev", str(tmp_path / "new2"), "--sites-s3", f"{s3b.url}/b/p"]) == 0
+    assert any(v[0] == PNG for v in s3b.objects.values())
+    srv = _bucket_server(tmp_path / "new2", s3b, monkeypatch)
+    try:
+        alice = Browser(srv)
+        alice.post("/app/login", name="alice", password="correct horse")
+        page = alice.get("/app/")[1]
+        assert "in the bucket" in page and alice.get(_image(page))[1] == PNG
+    finally:
+        srv.web.stop()
+
+
+def test_an_accounts_file_is_whole(tmp_path, monkeypatch):
+    """export-archives, with the server stopped: what's at home comes from the bucket."""
+    s3 = FakeS3()
+    old = tmp_path / "old"
+    srv = _bucket_server(old, s3, monkeypatch)
+    try:
+        alice = Browser(srv)
+        alice.post("/app/signup", name="alice", password="correct horse")
+        alice.post("/app/post", text="moving", files=[("d.png", PNG)], alt="a dot", back="/app/")
+        srv.web.sync_all(wait=True)
+    finally:
+        srv.web.stop()
+    out = tmp_path / "out"
+    assert serve.data(["export-archives", str(out), "--dev", str(old), "--sites-s3", f"{s3.url}/b/p"]) == 0
+    content = decode(decode((out / "alice.account").read_bytes())["plain"])
+    files = content["account"]["files"]
+    assert any(v == PNG for k, v in files.items() if "/files/coulomb/o/" in k)
+    index = next(v for k, v in files.items() if k.endswith("device/index.sqlite"))
+    (tmp_path / "i.sqlite").write_bytes(index)
+    assert sqlite3.connect(tmp_path / "i.sqlite").execute("SELECT COUNT(*) FROM at_home").fetchone()[0] == 0
+
+
+def test_a_live_backup_has_what_was_left_at_home_meanwhile(tmp_path, monkeypatch):
+    """Published and left at home after the store was copied, before the account was: the
+    store's copy doesn't have it, so the backup has it with the account."""
+    from coulomb import backup
+
+    old, out = tmp_path / "old", tmp_path / "live.tar.gz"
+    srv = disk_server(old)
+    alice = Browser(srv)
+    alice.post("/app/signup", name="alice", password="correct horse")
+    alice.post("/app/post", text="before", back="/app/")
+    srv.web.sync_all(wait=True)
+
+    def meanwhile():
+        alice.post("/app/post", text="meanwhile", files=[("d.png", PNG)], alt="a dot", back="/app/")
+        srv.web.sync_all(wait=True)
+        assert _kept(_repo(old / "web", "alice")) == []  # (left at home already)
+
+    monkeypatch.setattr(backup, "_after_store", meanwhile)
+    assert serve.data(["backup", str(out), "--dev", str(old), "--live"]) == 0
+    srv.web.stop()
+    new = tmp_path / "new"
+    assert serve.data(["restore", str(out), "--dev", str(new)]) == 0
+    srv = disk_server(new)
+    try:
+        alice = Browser(srv)
+        alice.post("/app/login", name="alice", password="correct horse")
+        page = alice.get("/app/")[1]
+        assert "meanwhile" in page and alice.get(_image(page))[1] == PNG
+        srv.web.sync_all(wait=True)  # (and its site has it again)
+        img = parse_object(urllib.parse.unquote(_image(page).rsplit("/", 1)[1]))
+        assert srv.roles["/host"].own_file(owner_of(img), layout.obj(img)) == PNG
+    finally:
+        srv.web.stop()

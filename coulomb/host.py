@@ -137,6 +137,57 @@ def resolve_invite(inv: dict, fetcher) -> dict:
 
 # --- the service ------------------------------------------------------------------------------
 
+class SiteFiles:
+    """A host's sites' files read from its store and bucket directly, without a running
+    host (a backup, `export-archives`): by identity (`of`), or every one of a site (`bulk`)."""
+
+    def __init__(self, kv: KV, bucket=None):
+        self.kv, self.bucket = kv, bucket
+
+    def name_of(self, iid: bytes) -> str | None:
+        """The name the identity's site was made with (its files' namespace), or None."""
+        got = self.kv.get(Host.NS, "iid/" + iid.hex())
+        if got is None:
+            return None
+        alias = self.kv.get(Host.NS, "alias/" + got.decode())
+        return alias.decode() if alias is not None else got.decode()
+
+    def get(self, name: str, path: str) -> bytes | None:
+        if self.bucket is None or layout.is_mutable(path):
+            return self.kv.get("site/" + name, path)
+        if self.kv.get("size/" + name, path) is None:
+            return None
+        return self.bucket.under(name + "/").get(path)
+
+    def has(self, name: str, path: str) -> bool:
+        if self.bucket is None or layout.is_mutable(path):
+            return self.kv.get("site/" + name, path) is not None
+        return self.kv.get("size/" + name, path) is not None
+
+    def in_bucket(self) -> bool:
+        """Whether some site's files are in a bucket (the store keeps only their sizes)."""
+        return any(self.kv.scan("size/" + n, "", None, 1) for n in self.names())
+
+    def of(self, iid: bytes, path: str) -> bytes | None:
+        name = self.name_of(iid)
+        return None if name is None or not valid_path(path) else self.get(name, path)
+
+    def names(self) -> list[str]:
+        return [k[5:] for k, _ in self.kv.scan(Host.NS, "site/")]
+
+    def bulk(self, name: str) -> list[str]:
+        """The paths of a site only in the bucket (none without one), a page of the store at a time."""
+        if self.bucket is None:
+            return []
+        out, after = [], None
+        while True:
+            got = self.kv.scan("size/" + name, "", after, 1000)
+            out += [k for k, _ in got]
+            if len(got) < 1000:
+                return out
+            after = got[-1][0]
+
+
 class Host(Service):
     """Keys in the "host" namespace: "inv/<hash>" an unused invite,
     "site/<name>" {"iid", "claim": {"wid", "key"}, "seen": [gen, rev],
@@ -567,6 +618,14 @@ class Host(Service):
                 self._purge(name, [path])
             self._changed(name)
         return ok
+
+    def own_file(self, iid: bytes, path: str) -> bytes | None:
+        """A file of `iid`'s site here, for its own account on this server (in-process): what
+        it doesn't keep a copy of. Moderation doesn't hide its own files from it."""
+        name = self.kv.get(self.NS, "iid/" + iid.hex())
+        if name is None or not valid_path(path):
+            return None
+        return self._file(self.resolve(name.decode()), path)
 
     @op
     def get(self, req):

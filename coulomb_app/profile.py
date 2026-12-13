@@ -209,6 +209,8 @@ class Profile(ChatAPI, MicroblogAPI):
                 raise
             repo = Repo.open(self.dir, vault=vault, private_vault=None)  # (sealed elsewhere: `private_missing`)
         self._keep_out_of_backups(repo)
+        if self.client.home_files is not None:
+            repo.store.files.home = self.client.home_files(repo.iid)
         return repo
 
     def _keep_out_of_backups(self, repo: Repo):
@@ -973,7 +975,8 @@ class Profile(ChatAPI, MicroblogAPI):
         target = self.target(home)
         app = self.app
         f = round_fetcher(target, self.repo.authority.locations, self.client.fetcher)
-        self.repo.sync_publish(f, target, render=lambda _r: app.render(), backoff=0 if WEB else 0.05)
+        done = self.repo.sync_publish(f, target, render=lambda _r: app.render(), backoff=0 if WEB else 0.05)
+        self.repo.store.leave_at_home(done["written"])  # (when it has a home to read them from)
 
     # --- everyday ----------------------------------------------------------------------------
 

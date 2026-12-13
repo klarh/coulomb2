@@ -66,7 +66,7 @@ class Profiles:
         av = r.get("avatar")
         if not isinstance(av, bytes):
             return None
-        if iid == self.me or self.store.get_object(av) is not None or self._locations(iid):
+        if iid == self.me or self.store.holds_object(av) or self._locations(iid):
             return av
         return None
 

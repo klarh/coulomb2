@@ -88,6 +88,11 @@ class LoopFetcher:
         self.roles, self.public, self.http = roles, public, HttpFetcher(allow=reachable(public))
         self.log: list[str] = []  # (kept empty: a long-running server)
 
+    def here(self, url: str) -> bool:
+        """Whether `url` is one of this server's own sites (read in-process: no copy's needed)."""
+        host = self.roles.get("/host")
+        return host is not None and (url.startswith((host.sites_url, self.public + "s/")))
+
     def get(self, url: str, mutable: bool = False) -> bytes | None:
         host = self.roles.get("/host")
         if host is not None and host.separate and url.startswith(host.sites_url):

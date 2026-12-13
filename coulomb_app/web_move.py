@@ -141,9 +141,13 @@ class Moves:
         name = sess.name
         acct.run(lambda: acct.p.flush())
         self._unload(name)
-        data = archive.keyless(self.base / name, name)
+        data = archive.keyless(self.base / name, name, self._home())
         write_atomic(self.base / name / archive.MOVED_AWAY, json.dumps({"at": int(time.time() * 1000)}).encode())
         return self._download(name, data, {"Set-Cookie": self.web._cookie("", 0)})
+
+    def _home(self):
+        host = self.web.host
+        return None if host is None else host.own_file
 
     @staticmethod
     def _download(name: str, data: bytes, extra: dict | None = None):
@@ -154,7 +158,7 @@ class Moves:
     def moved_page(self, name: str, form: dict):
         """Signing in to an account that moved away: it's said; its file again, if asked."""
         if form.get("again"):
-            return self._download(name, archive.keyless(self.base / name, name))
+            return self._download(name, archive.keyless(self.base / name, name, self._home()))
         return self.web._page(None, "Coulomb", (
             "<p>This account moved to another server.</p>"
             "<form method=post action=/app/login data-kdf=login>"
@@ -311,6 +315,7 @@ class Moves:
         try:
             with tempfile.TemporaryDirectory() as tmp:
                 shutil.copytree(base, Path(tmp) / "account")
+                archive.fill_from_home(Path(tmp) / "account", self._home())  # (it reads the folder alone)
                 content = archive.open_dir(Path(tmp) / "account", archive.account_format(base), server,
                                            web.archive_opener)
         except archive.ArchiveError as e:

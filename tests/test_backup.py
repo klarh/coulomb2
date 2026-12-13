@@ -112,28 +112,39 @@ def test_a_backup_cant_write_outside_its_parts(tmp_path):
 # --- live: while the server runs ----------------------------------------------------------------
 
 
-def disk_server(d):
+def disk_server(d, *extra):
     from types import SimpleNamespace
 
     from coulomb.serve import build, parse_args, web_dir
     from coulomb_app.hosted import Web
 
-    a = parse_args(["--dev", str(d), "--open-signup"])
+    a = parse_args(["--dev", str(d), "--open-signup", *extra])
     roles = build(a)
     return SimpleNamespace(roles=roles, web=Web(roles, a.public_url, web_dir(a), background=False))
 
 
 def _held_files_there(repo):
-    """Every object the repository's index says it holds is in its folder."""
+    """Every object the repository's index says it holds is in its folder, or left at its
+    home (`Store.leave_at_home`) and there: on the host of the server the folder is in."""
     from coulomb import layout
+    from coulomb.host import SiteFiles
     from coulomb.ids import owner_of
+    from coulomb.kv import open_kv
 
     db = sqlite3.connect(repo / "index.sqlite")
     held = [oid for (oid,) in db.execute("SELECT id FROM objects WHERE held=1")]
+    home = {p for (p,) in db.execute("SELECT path FROM at_home")}
     db.close()
+    server = next(p for p in repo.parents if (p / "state.db").exists())
+    sites = SiteFiles(open_kv(f"sqlite:///{server / 'state.db'}", lambda: 0))
     files = repo / "files"
-    return held and all((files / layout.obj(o)).exists()
-                        or (files / (layout.source_prefix(owner_of(o)) + layout.obj(o))).exists() for o in held)
+
+    def there(o):
+        mine, theirs = layout.obj(o), layout.source_prefix(owner_of(o)) + layout.obj(o)
+        return ((files / mine).exists() or (files / theirs).exists()
+                or mine in home and sites.of(owner_of(o), mine) is not None)
+
+    return held and all(there(o) for o in held)
 
 
 def _repo(web_dir, name):
@@ -204,22 +215,24 @@ def test_a_live_backup_while_an_account_writes(tmp_path):
 
 
 def test_a_live_backup_marks_what_went_meanwhile_not_held(tmp_path, monkeypatch):
-    """An object erased between the index's copy and its file's: not held in the copy."""
-    from .test_hosted import PNG, Browser
+    """An object erased between the index's copy and its file's: not held in the copy. (A
+    follower's copy of someone's post: what's ours is left at home, not in the folder.)"""
+    from .test_hosted import Browser, follow_by_name
 
     old, out = tmp_path / "old", tmp_path / "live.tar.gz"
     srv = disk_server(old)
-    alice = Browser(srv)
+    alice, bob = Browser(srv), Browser(srv)
     alice.post("/app/signup", name="alice", password="correct horse")
-    alice.post("/app/post", text="a picture", files=[("d.png", PNG)], alt="a dot", back="/app/")
+    bob.post("/app/signup", name="bob", password="battery staple")
+    alice.post("/app/post", text="a post", back="/app/")
+    follow_by_name(bob, "alice")
     srv.web.sync_all(wait=True)
-    repo = _repo(old / "web", "alice")
+    repo = _repo(old / "web", "bob")
     gone = []
 
     def erase_one(r):
         if r == repo and not gone:
-            f = next((r / "files" / "coulomb" / "o").rglob("*"), None)
-            f = f if f is None or f.is_file() else next(p for p in f.rglob("*") if p.is_file())
+            f = next(p for p in (r / "files" / "coulomb" / "src").rglob("*") if p.is_file() and "/coulomb/o/" in str(p))
             gone.append(f.relative_to(r / "files").as_posix())
             f.unlink()
 
@@ -228,7 +241,7 @@ def test_a_live_backup_marks_what_went_meanwhile_not_held(tmp_path, monkeypatch)
     srv.web.stop()
     new = tmp_path / "new"
     assert serve.data(["restore", str(out), "--dev", str(new)]) == 0
-    restored = _repo(new / "web", "alice")
+    restored = _repo(new / "web", "bob")
     assert gone and not (restored / "files" / gone[0]).exists()
     assert _held_files_there(restored)  # (the one gone: not held)
 

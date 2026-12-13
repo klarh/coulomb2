@@ -1709,7 +1709,7 @@ def test_an_older_version_s_account_moves_in_from_another_server(tmp_path):
         alice.post("/app/signup", name="alice", display="Alice", password="correct horse")
         alice.post("/app/post", text="from an older version")
         old.web.stop()
-        outer = decode(archive.keyless(tmp_path / "old" / "web" / "alice", "alice"))
+        outer = decode(archive.keyless(tmp_path / "old" / "web" / "alice", "alice", old.web.host.own_file))
     finally:
         old.web.stop()
     content = decode(outer["plain"])

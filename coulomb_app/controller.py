@@ -70,6 +70,9 @@ class Client:
         self.fetcher = fetcher or HttpFetcher()
         self.github_request = github_request  # tests: an in-memory GitHub
         self.service_net = None  # posts to live services (C.B.9); None: HTTP (tests: coulomb.services.LocalNet)
+        # (iid -> (path -> bytes | None)): reads an identity's published files at its home, so
+        # what's there isn't kept here too (`Store.leave_at_home`). None: everything's kept.
+        self.home_files = None
         self.aggregator = None  # the aggregator profiles use unless they choose one (the web: its server's)
         self.parts: list = []  # more parts for each identity's app (`coulomb.app.App`): callables app -> part
         self.master = platform_master(self.base) if master == "platform" else master
