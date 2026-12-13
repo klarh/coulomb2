@@ -88,6 +88,7 @@ from __future__ import annotations
 import os
 import tempfile
 import threading
+from http import HTTPStatus
 from pathlib import Path
 
 from .crypto import SigningKey
@@ -107,7 +108,7 @@ ROLES = ("inbox", "prekeys", "sequencer", "witness", "push", "host", "release")
 AGG_ROLES = ("heads", "query", "cache")  # aggregation (C.A): only when named, with a trusted set
 CORS = {"Access-Control-Allow-Origin": "*", "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
         "Access-Control-Allow-Headers": "Content-Type", "Access-Control-Max-Age": "86400"}
-STATUS = {200: "200 OK", 204: "204 No Content", 303: "303 See Other", 400: "400 Bad Request", 403: "403 Forbidden", 404: "404 Not Found",
+STATUS = {200: "200 OK", 204: "204 No Content", 301: "301 Moved Permanently", 303: "303 See Other", 400: "400 Bad Request", 403: "403 Forbidden", 404: "404 Not Found",
           405: "405 Method Not Allowed", 413: "413 Payload Too Large", 500: "500 Internal Server Error"}
 
 
@@ -363,7 +364,8 @@ def wsgi_app(roles: dict[str, Service], web=None, info: dict | None = None, site
         method = environ.get("REQUEST_METHOD", "GET")
         status, headers, out = respond_sites(roles, method, path, hdrs, web) if sites else \
             respond(roles, method, path, body, hdrs, web, info)
-        start_response(STATUS[status], [*headers.items(), ("Content-Length", str(len(out)))])
+        start_response(STATUS.get(status) or f"{status} {HTTPStatus(status).phrase}",
+                       [*headers.items(), ("Content-Length", str(len(out)))])
         if isinstance(out, bytes):
             return [out]
         return (bytes(out[i:i + (1 << 20)]) for i in range(0, len(out), 1 << 20))  # (a mapped file: in pieces)
@@ -1055,11 +1057,16 @@ def data(argv) -> int:
     p.add_argument("--web-dir", metavar="DIR")
     if argv[0] == "export-archives":
         p.add_argument("--name", action="append", default=[], help="only these accounts (repeatable)")
+    p.add_argument("--config", metavar="FILE", help="the server's config file (its key, store and web folder)")
+    _with_config(p, argv[1:])
     a = p.parse_args(argv[1:])
     if a.dev:
         d = Path(a.dev)
         a.key, a.store, a.web_dir = str(d / "service.key"), f"sqlite:///{d / 'state.db'}", str(d / "web")
     a.key = a.key or default_path(a.store, "service.key")
+    if not a.web_dir and argv[0] != "restore":  # (the server's own default, if it has accounts there)
+        default = default_path(a.store, "web-accounts")
+        a.web_dir = default if default and Path(default).is_dir() else None
     try:
         if not a.key:
             raise BackupError("give the server's --dev DIR (or --key, --store and --web-dir)")
@@ -1206,9 +1213,24 @@ def main(argv=None):  # pragma: no cover -- a server entry point
 
 def check_config(a) -> int | str:
     """--check-config: what parse_args doesn't check already (it stopped on a bad file)."""
+    problem = settings_problem(a)
+    if problem:
+        return problem
+    print("coulomb-serve: the settings are usable", flush=True)
+    return 0
+
+
+def settings_problem(a) -> str | None:
+    """Why a server with these arguments would stop at once (checked before any starts:
+    --check-config, and --workers before its workers, which would otherwise stop again and again)."""
     if a.workers and (problem := _workers_problem(a)):
         return problem
-    _owners(a.owner)
+    try:
+        _owners(a.owner)
+        if a.sites_s3:
+            sites_bucket(a.sites_s3, a.sites_s3_region)
+    except SystemExit as e:
+        return str(e.code)
     if a.archive_opener:
         import shlex
 
@@ -1216,8 +1238,7 @@ def check_config(a) -> int | str:
             shlex.split(a.archive_opener)
         except ValueError as e:
             return f"coulomb-serve: archive_opener: {e}"
-    print("coulomb-serve: the settings are usable", flush=True)
-    return 0
+    return None
 
 
 def _workers_problem(a) -> str | None:
@@ -1243,7 +1264,7 @@ def supervise(a, argv: list[str]) -> int:  # pragma: no cover -- processes
 
     from .router import Router, run
 
-    if problem := _workers_problem(a):
+    if problem := settings_problem(a):
         return problem
     key_path = a.key or default_path(a.store, "service.key")
     if key_path:
@@ -1277,14 +1298,23 @@ def supervise(a, argv: list[str]) -> int:  # pragma: no cover -- processes
 
     stopping = threading.Event()
     procs: dict[int, subprocess.Popen] = {i: subprocess.Popen(command(i)) for i in range(1, a.workers + 1)}
+    started = dict.fromkeys(procs, time.monotonic())
+    early: dict[int, int] = dict.fromkeys(procs, 0)  # (stops in a row soon after starting)
+    gave_up: list[str] = []
 
     def keep():
         while not stopping.wait(1):
             for i, p in list(procs.items()):
                 if p.poll() is not None and not stopping.is_set():
+                    early[i] = early[i] + 1 if time.monotonic() - started[i] < EARLY_S else 0
+                    if early[i] >= EARLY_STOPS:  # (it can't start: starting it again won't help)
+                        gave_up.append(f"coulomb-serve: worker {i} stopped {early[i]} times as it started "
+                                       f"({p.returncode}): see above")
+                        os.kill(os.getpid(), signal.SIGTERM)
+                        return
                     print(f"coulomb-serve: worker {i} stopped ({p.returncode}): starting it again", flush=True)
                     time.sleep(1)
-                    procs[i] = subprocess.Popen(command(i))
+                    procs[i], started[i] = subprocess.Popen(command(i)), time.monotonic()
 
     threading.Thread(target=keep, daemon=True).start()
 
@@ -1311,8 +1341,11 @@ def supervise(a, argv: list[str]) -> int:  # pragma: no cover -- processes
         import shutil
 
         shutil.rmtree(run_dir, ignore_errors=True)
-    return 0
+    return gave_up[0] if gave_up else 0
 
+
+EARLY_S = 15  # a worker that stops this soon after starting, ...
+EARLY_STOPS = 3  # ... this many times in a row, can't start: the whole server stops (its manager says so)
 
 if __name__ == "__main__":  # pragma: no cover
     main()

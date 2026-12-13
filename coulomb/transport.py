@@ -498,6 +498,7 @@ class S3Target:
         self.clock = clock or (lambda: datetime.datetime.now(datetime.timezone.utc))
         self.writes: list[str] = []
         self.edge = False  # (a purging CDN reads it: see layout.cache_control)
+        self.flat = True  # (keys, not folders: "a/b" and "a/b/index.html" both, and no index pages)
         self.deletes: list[str] = []
 
     def _request(self, method: str, path: str, data: bytes = b"", extra: dict | None = None,
@@ -519,10 +520,10 @@ class S3Target:
             return False  # precondition failed: someone else wrote first
         raise HttpError(f"{method} {url}: HTTP {status} {out[:200]!r}", status)
 
-    def put(self, path: str, data: bytes) -> None:
+    def put(self, path: str, data: bytes, content_type: str | None = None) -> None:
         from . import layout
 
-        self._request("PUT", path, data, {"content-type": layout.content_type(path)})
+        self._request("PUT", path, data, {"content-type": content_type or layout.content_type(path)})
         self.writes.append(path)
 
     def get(self, path: str) -> bytes | None:

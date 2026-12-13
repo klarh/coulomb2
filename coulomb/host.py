@@ -301,9 +301,11 @@ class Host(Service):
             self.kv.delete("site/" + name, k)
             if self.bucket is not None:
                 self.bucket.under(name + "/").delete(k)
+                self._folder_redirect(name, k, False)
         for k, _ in self.kv.scan("size/" + name):
             self.kv.delete("size/" + name, k)
             self.bucket.under(name + "/").delete(k)
+            self._folder_redirect(name, k, False)
         self.kv.delete(self.NS, "iid/" + s["iid"].hex())
         self.kv.delete(self.NS, "site/" + name)
         if self.copy is not None:
@@ -459,6 +461,7 @@ class Host(Service):
             else:
                 self.bucket.under(name + "/").put(path, data)
                 self.kv.put("size/" + name, path, str(len(data)).encode())
+            self._folder_redirect(name, path, data is not None)
             site["bytes"] = max(0, site.get("bytes", 0) + delta)
             site["_delta"] = site.get("_delta", 0) + delta
             if self.copy is not None:
@@ -479,6 +482,7 @@ class Host(Service):
             try:
                 b = self.bucket.under(name + "/")
                 b.delete(path) if data is None else b.put(path, data)
+                self._folder_redirect(name, path, data is not None)
             except Exception:
                 if expect is not False:  # (the swap didn't reach readers: undone, so the device tries again)
                     self.kv.cas(ns, path, old, data)
@@ -492,6 +496,23 @@ class Host(Service):
         if self.copy is not None:
             self.copy.write(name, path, data)
         return True
+
+    def _folder_redirect(self, name: str, path: str, there: bool):
+        """In object storage (no index pages): beside a folder's index.html, the folder's address
+        without its slash ("blog/post", the site's own "name"), a page sending it on to "post/"."""
+        if not getattr(self.bucket, "flat", False) or not (path == "index.html" or path.endswith("/index.html")):
+            return
+        folder = path[:-len("index.html")].rstrip("/")
+        key = f"{name}/{folder}" if folder else name
+        if not there:
+            self.bucket.delete(key)
+            return
+        import html
+
+        to = html.escape(urllib.parse.quote(key.rpartition("/")[2]) + "/")
+        self.bucket.put(key, (f'<!doctype html><meta charset=utf-8><meta http-equiv=refresh content="0;url={to}">'
+                              f'<link rel=canonical href="{to}"><a href="{to}">{to}</a>').encode(),
+                        content_type="text/html; charset=utf-8")
 
     def _done(self, name: str, site: dict):
         """The site's record after writes: its byte count moved by what they changed
@@ -722,9 +743,11 @@ class Host(Service):
     # -- serving sites (GET /s/<name>/<path>) --
 
     def serve(self, rest: str) -> tuple[int, dict, bytes]:
-        name, _, path = rest.partition("/")
+        name, slash, path = rest.partition("/")
         if not NAME.match(name):
             return 404, dict(SITE_HEADERS), b""
+        if not slash:  # (the site's address without its slash: its pages' links need it)
+            return 301, {"Location": f"{name}/", "Cache-Control": "max-age=3600", **SITE_HEADERS}, b""
         name = self.resolve(name)
         if path == "" or path.endswith("/"):
             path += "index.html"
@@ -732,6 +755,9 @@ class Host(Service):
             return 451, {"Cache-Control": "no-cache", "Content-Type": "text/plain; charset=utf-8", **SITE_HEADERS}, \
                 b"Not available on this server."
         data = self._file(name, path) if valid_path(path) else None
+        if data is None and valid_path(path + "/index.html") and self._file(name, path + "/index.html") is not None:
+            last = urllib.parse.quote(path.rpartition("/")[2])  # (a folder, without its slash)
+            return 301, {"Location": f"{last}/", "Cache-Control": "max-age=3600", **SITE_HEADERS}, b""
         if data is None:
             return 404, {"Cache-Control": "no-cache", **SITE_HEADERS}, b""
         return 200, {"Content-Type": layout.content_type(path),

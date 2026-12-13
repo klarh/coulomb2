@@ -1383,7 +1383,7 @@ class FakeS3:
 
             def do_PUT(self):
                 assert self.headers["Authorization"].startswith("AWS4-HMAC-SHA256 ")
-                objects[self.path] = (self._body(), self.headers.get("Cache-Control"))
+                objects[self.path] = (self._body(), self.headers.get("Cache-Control"), self.headers.get("Content-Type"))
                 self.send_response(200)
                 self.end_headers()
 
@@ -1433,12 +1433,39 @@ def test_sites_in_object_storage(tmp_path):
         site = next(x for x in host.sites() if x["name"] == "alice")
         assert site["bytes"] >= sum(len(s3.objects[k][0]) for k in objs)  # (the quota counts the bucket's)
         pid = first_id(page)
+
+        # no index pages in a bucket: a folder's address without its slash is a page sending it on
+        body, _, ctype = s3.objects["/b/p/alice"]
+        assert ctype.startswith("text/html") and 'url=alice/"' in body.decode()
+        host._folder_redirect("alice", "notes/2026/index.html", True)
+        assert 'url=2026/"' in s3.objects["/b/p/alice/notes/2026"][0].decode()
+        host._folder_redirect("alice", "notes/2026/index.html", False)
+        assert "/b/p/alice/notes/2026" not in s3.objects
+
         alice.post("/app/delete", id=pid, back="/app/")
         assert not any(k in s3.objects for k in [f"/b/p/alice/{layout_obj(pid)}"])
-        assert host.drop("bob") and not any(k.startswith("/b/p/bob/") for k in s3.objects)
+        assert host.drop("bob") and not any(k.startswith("/b/p/bob") for k in s3.objects)
     finally:
         server.web.stop()
         s3.srv.shutdown()
+
+
+def test_a_sites_folders_without_their_slash(server):
+    """The host's own sites: a folder's address without its slash (and the site's) is sent on to it,
+    so its pages' relative links work; what isn't there is still not found."""
+    alice = Browser(server)
+    alice.post("/app/signup", name="alice", password="correct horse")
+    alice.post("/app/post", text="hello", back="/app/")
+    server.web.sync_all(wait=True)
+    host = server.roles["/host"]
+    status, headers, _ = host.serve("alice")
+    assert status == 301 and headers["Location"] == "alice/"
+    folder = "notes/2026"
+    host.kv.put("site/alice", folder + "/index.html", b"<p>notes")  # (a folder of its site's own)
+    status, headers, _ = host.serve("alice/" + folder)
+    assert status == 301 and headers["Location"] == folder.rpartition("/")[2] + "/"
+    assert host.serve("alice/" + folder + "/")[0] == 200
+    assert host.serve("alice/no-such-page")[0] == 404
 
 
 def layout_obj(pid: str) -> str:

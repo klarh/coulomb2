@@ -53,6 +53,18 @@ def test_backup_and_restore(tmp_path, capsys):
     assert "is there already" in capsys.readouterr().out
 
 
+def test_backup_reads_the_config(tmp_path):
+    """`backup --config FILE`: the key, store and web folder the server uses (relative to the file)."""
+    d = tmp_path / "srv"
+    server_dir(d).close()
+    conf = d / "config.toml"
+    conf.write_text('store = "sqlite:///state.db"\nkey = "service.key"\n[web]\ndir = "web"\n')
+    out = tmp_path / "b.tgz"
+    assert serve.data(["backup", str(out), "--config", str(conf)]) == 0
+    with tarfile.open(out) as t:
+        assert "web/alice/master.web" in t.getnames()
+
+
 def test_not_while_the_server_runs(tmp_path, capsys):
     d = tmp_path / "srv"
     server_dir(d).close()
