@@ -204,9 +204,9 @@ coulomb-serve export-archives archives/ --dev DIR   # (one NAME.account file per
 ```
 
 With `--live` the server keeps running: each account's writes wait a moment while its
-index is copied, and the backup is what a crash at that moment would have left. After a
-live backup is restored, each account sends its site to the server once more on its first
-sync (the store was copied a moment before the accounts).
+index is copied, and the backup is what a crash at that moment would have left. The store
+is copied a moment before the accounts: after a live backup is restored, each account's
+first sync sends its site what it published in that moment, and nothing else.
 
 With `--sites-s3`, a backup holds the store and the accounts but not the bucket (shallow):
 enough when the bucket keeps its own copies. `--deep` adds every site's files from the

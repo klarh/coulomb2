@@ -31,10 +31,10 @@ and restore take it too -- unless the backup is live (`backup --live`,
   newer ones: the index doesn't know them). What it left at home since the
   store was copied (published, then dropped here: `Store.leave_at_home`)
   comes from the host into the backup with it. An object erased
-  meanwhile is marked not held in the copy, and its publish cursors are
-  dropped (restored, it sends everything once more: the store, copied just
-  before, may lack the last it sent). Memos (cache/memo) are left out:
-  they're made again.
+  meanwhile is marked not held in the copy. What it sent its site after
+  the store was copied is journaled again in the copy: restored, its next
+  publish sends just that. Memos (cache/memo) are left out: they're made
+  again.
 - Items (private/items.sqlite and items/, the private tier's truth): under
   their write lock, whole.
 - The rest (keys, settings) is each written whole, and copied as it is.
@@ -344,9 +344,11 @@ def _add_repo(tar, repo: Path, root: Path, name: str, tmp: Path, done: set, home
             n += 1
             copied.add(rel)
     if homes is not None:
-        n += _home_since(tar, tmp / "index", arc(files), *homes)
+        added = _home_since(tar, tmp / "index", arc(files), *homes)
+        n += len(added)
+        mine = {f.relative_to(files).as_posix(): d for f, d in staged.items() if files in f.parents}
+        _send_again(tmp / "index", copied, added, mine, homes[0], files)
     _not_held(tmp / "index", copied)
-    _publish_all_again(tmp / "index")
     _add_file(tar, tmp / "index", arc(index))
     for f, data in staged.items():
         _add_bytes(tar, arc(f), data)
@@ -354,42 +356,71 @@ def _add_repo(tar, repo: Path, root: Path, name: str, tmp: Path, done: set, home
     return n + 1 + len(staged)
 
 
-def _home_since(tar, index: Path, files: str, then, now) -> int:
+def _home_since(tar, index: Path, files: str, then, now) -> list[str]:
     """What the repository left at home (`Store.leave_at_home`) since the store was copied:
-    the store's copy (`then`, a host.SiteFiles) doesn't have it, so it goes in the backup with
-    the repository, from the host as it is now (`now`), and isn't at home in the copy."""
+    the store's copy (`then`, a host.SiteFiles) doesn't have it (or has a page as it was
+    before), so it goes in the backup with the repository, from the host as it is now
+    (`now`), and isn't at home in the copy."""
+    from . import layout
+
     db = sqlite3.connect(index)
     try:
         owner = db.execute("SELECT v FROM meta WHERE k='owner'").fetchone()
         if owner is None:
-            return 0
+            return []
         from .codec import decode
 
         iid = decode(owner[0])
         site = then.name_of(iid)
-        n, done = 0, []
+        added, done = [], []
         for (path,) in db.execute("SELECT path FROM at_home").fetchall():
             if site is not None and then.has(site, path):
-                continue
-            data = now.of(iid, path)
+                if path.startswith(layout.ROOT) or then.bucket is not None:
+                    continue  # (content-addressed; or the bucket's, as it is now, either way)
+                data = now.of(iid, path)  # (a page, made again since? the store's copy has its old one)
+                if data is None or data == then.get(site, path):
+                    continue
+            else:
+                data = now.of(iid, path)
             if data is not None:  # (else gone since: missing, as it would be)
                 _add_bytes(tar, f"{files}/{path}", data)
-                n += 1
+                added.append(path)
             done.append((path,))
         db.executemany("DELETE FROM at_home WHERE path=?", done)
         db.commit()
-        return n
+        return added
     finally:
         db.close()
 
 
-def _publish_all_again(index: Path):
-    """The copy's publish cursors forgotten: restored, it sends everything it holds to its
-    targets once more (`repo.publish_journal`, all idempotent). The store was copied a little
-    before it, so its host may lack the last of what it had sent."""
+def _send_again(index: Path, held: set[str], added: list[str], in_place: dict[str, bytes], then, files: Path):
+    """What the repository sent its site after the store was copied (`then`, a
+    host.SiteFiles): journaled again in the copy, so once restored its next publish sends
+    just that (`repo.publish_journal`). `held`: its files in the backup, from `files`;
+    `added`: those it had left at home that the store's copy lacks (`_home_since`);
+    `in_place`: its files changed in place, as copied."""
+    from . import layout
+    from .codec import decode
+
+    def lacks(site, p):
+        if not then.has(site, p):
+            return True
+        if p.startswith(layout.ROOT):
+            return False  # (content-addressed)
+        try:  # (a page, made again since the store's copy?)
+            return (files / p).read_bytes() != then.get(site, p)
+        except FileNotFoundError:
+            return False
+
     db = sqlite3.connect(index)
     try:
-        db.execute("DELETE FROM targets")
+        owner = db.execute("SELECT v FROM meta WHERE k='owner'").fetchone()
+        site = then.name_of(decode(owner[0])) if owner else None
+        if site is None:
+            return
+        again = sorted({p for p in held if lacks(site, p)} | set(added))
+        again += [p for p, data in sorted(in_place.items()) if then.get(site, p) != data]
+        db.executemany("INSERT INTO journal(path) VALUES(?)", [(p,) for p in again])
         db.commit()
     finally:
         db.close()

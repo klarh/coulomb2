@@ -70,13 +70,13 @@ def test_an_account_leaves_what_it_published_at_home(tmp_path):
         # deleted: gone from home too
         img = parse_object(urllib.parse.unquote(_image(page).rsplit("/", 1)[1]))
         host = srv.roles["/host"]
-        assert host.own_file(owner_of(img), layout.obj(img)) == PNG
+        assert host.own_file("alice", owner_of(img), layout.obj(img)) == PNG
         ids = re.findall(r"name=id value='([^']+)'", page)
         for pid in dict.fromkeys(ids):
             alice.post("/app/delete", id=pid, back="/app/")
         srv.web.sync_all(wait=True)
         assert "a picture" not in alice.get("/app/")[1]
-        assert host.own_file(owner_of(img), layout.obj(img)) is None
+        assert host.own_file("alice", owner_of(img), layout.obj(img)) is None
     finally:
         srv.web.stop()
 
@@ -193,6 +193,79 @@ def test_a_live_backup_has_what_was_left_at_home_meanwhile(tmp_path, monkeypatch
         assert "meanwhile" in page and alice.get(_image(page))[1] == PNG
         srv.web.sync_all(wait=True)  # (and its site has it again)
         img = parse_object(urllib.parse.unquote(_image(page).rsplit("/", 1)[1]))
-        assert srv.roles["/host"].own_file(owner_of(img), layout.obj(img)) == PNG
+        assert srv.roles["/host"].own_file("alice", owner_of(img), layout.obj(img)) == PNG
+    finally:
+        srv.web.stop()
+
+
+def test_withheld_stays_hidden_but_from_its_owner(tmp_path):
+    """Moderation withholds an image left at home: its owner's account still reads it (her
+    file has it), nobody else does -- not other accounts here, not the site's readers."""
+    d = tmp_path / "d"
+    srv = disk_server(d)
+    try:
+        alice, bob = Browser(srv), Browser(srv)
+        alice.post("/app/signup", name="alice", password="correct horse")
+        bob.post("/app/signup", name="bob", password="battery staple")
+        follow_by_name(bob, "alice")
+        alice.post("/app/post", text="a picture", files=[("d.png", PNG)], alt="a dot", back="/app/")
+        srv.web.sync_all(wait=True)
+        page = alice.get("/app/")[1]
+        media = _image(page)
+        img = parse_object(urllib.parse.unquote(media.rsplit("/", 1)[1]))
+        host = srv.roles["/host"]
+        host.mod.act(None, "withhold", "object", img, "Rule 3")
+        assert Browser(srv).get("/s/alice/" + layout.obj(img))[0] == 451
+        acct = srv.web.accounts["alice"]  # (her account reads it: her own, for her file)
+        assert acct.run(lambda: acct.p.repo.store.get_object(img)) == PNG
+        status, body = bob.get(media)
+        assert status != 200 and body != PNG
+        assert not any(p.read_bytes() == PNG for p in (_repo(d / "web", "bob") / "files").rglob("*") if p.is_file())
+        # the bypass is the account's own site's only
+        assert host.own_file("bob", owner_of(img), layout.obj(img)) is None
+        assert srv.web._client("bob").home_files(owner_of(img))(layout.obj(img)) is None
+        assert host.own_file("alice", owner_of(img), layout.obj(img)) == PNG
+    finally:
+        srv.web.stop()
+
+
+def test_a_live_restore_sends_only_what_its_site_lacks(tmp_path, monkeypatch):
+    """Restored from a live backup, an account sends its site only what the store's copy
+    didn't have yet -- not everything again, and nothing of what's at home."""
+    from coulomb import backup
+    from coulomb.host import HostTarget
+
+    old, out = tmp_path / "old", tmp_path / "live.tar.gz"
+    srv = disk_server(old)
+    alice = Browser(srv)
+    alice.post("/app/signup", name="alice", password="correct horse")
+    for i in range(6):
+        alice.post("/app/post", text=f"before {i}", files=[("d.png", PNG)] if i == 0 else None, alt="x", back="/app/")
+    srv.web.sync_all(wait=True)
+
+    def meanwhile():
+        alice.post("/app/post", text="meanwhile", back="/app/")
+        srv.web.sync_all(wait=True)
+
+    monkeypatch.setattr(backup, "_after_store", meanwhile)
+    assert serve.data(["backup", str(out), "--dev", str(old), "--live"]) == 0
+    srv.web.stop()
+    new = tmp_path / "new"
+    assert serve.data(["restore", str(out), "--dev", str(new)]) == 0
+    sent = []
+    real = HostTarget.put
+    monkeypatch.setattr(HostTarget, "put", lambda self, path, data: (sent.append(path), real(self, path, data))[1])
+    srv = disk_server(new)
+    try:
+        alice = Browser(srv)
+        alice.post("/app/login", name="alice", password="correct horse")
+        srv.web.sync_all(wait=True)
+        assert sent and len(sent) < 40, sent  # (not the whole site again)
+        page = alice.get("/app/")[1]
+        assert "meanwhile" in page and "before 0" in Browser(srv).get("/s/alice/")[1] + page
+        import sys
+        print("SENT", sent, file=sys.stderr)
+        assert b"meanwhile" in serve.respond(srv.roles, "GET", "/s/alice/")[2]
+        assert alice.get(_image(page))[1] == PNG
     finally:
         srv.web.stop()

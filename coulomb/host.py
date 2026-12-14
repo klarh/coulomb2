@@ -619,13 +619,14 @@ class Host(Service):
             self._changed(name)
         return ok
 
-    def own_file(self, iid: bytes, path: str) -> bytes | None:
-        """A file of `iid`'s site here, for its own account on this server (in-process): what
-        it doesn't keep a copy of. Moderation doesn't hide its own files from it."""
+    def own_file(self, account: str, iid: bytes, path: str) -> bytes | None:
+        """A file of the site of `account` (a web account here, as signed in) for that account
+        itself, in-process: what it doesn't keep a copy of. Moderation doesn't hide its own
+        files from it -- and only from it: the site must be `account`'s and `iid`'s."""
         name = self.kv.get(self.NS, "iid/" + iid.hex())
-        if name is None or not valid_path(path):
+        if name is None or not valid_path(path) or self.resolve(name.decode()) != self.resolve(account):
             return None
-        return self._file(self.resolve(name.decode()), path)
+        return self._file(self.resolve(account), path)
 
     @op
     def get(self, req):
