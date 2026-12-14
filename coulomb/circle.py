@@ -1,13 +1,18 @@
-"""Circles (design C.C): sealed audiences on static hosting alone.
+"""Circles (design C.C, C.G): sealed audiences on static hosting alone.
 
-A circle has members and admins. Anything a projection writes can be sealed
-to it: one AEAD under the circle's current epoch key, whatever its size.
+A circle has members and admins. It is the core's, not any app's: anything
+any projection writes can be sealed to it (one AEAD under the circle's
+current epoch key, whatever its size), and `coulomb.scope` indexes what
+members open into private maps shaped like the public ones. A circle's
+`kind` only says where an app lists it ("posts": the Circles page, as a
+space; "chat": Messages; "room": inside its parent's chat), never what it
+can hold.
 
 * **Epoch keys** change at every step of the roster chain. A step is a
   record in its author's repository, sealed under the previous key and
   listed under the author's control tag for it; it carries the new roster
   (sealed under the new key) and the new key wrapped (X-Wing HPKE) to each
-  member's box key, recipients unnamed, padded to steps.
+  member's box key, each wrap naming its recipient and box key (C.G.4).
 * **Tags** are per author and epoch, so nobody outside can tell which
   identities post to the same circle.
 * **Newcomers** get a welcome sealed to their box key under a tag of the
@@ -283,7 +288,9 @@ class Circles:
 
     def create(self, name: str, kind: str = "posts", rotate: int | None = None, forget: int = 0,
                parent: bytes | None = None) -> bytes:
-        """A circle with us as its admin. kind: what it's for ("posts", "chat");
+        """A circle with us as its admin. kind: where apps list it ("posts":
+        the Circles page; "chat": Messages; "room": in its parent's chat),
+        not what it holds (any projection's records);
         rotate: how often its key changes by itself, in ms (default: never, only
         with the roster and box keys); forget: how long members keep a replaced
         key, in ms (0: always; C.G.4); parent: the circle this one is a private

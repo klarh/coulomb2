@@ -3428,7 +3428,7 @@ the current epoch; a delete erases the ciphertext and its sealed blobs.
 
 ## C.G — Groups as circles: scopes, rooms and key schedules (decided; steps 1–4, 6 and part of 7 built)
 
-**Status:** decided (2026-12-14), not implemented. Where this section and an earlier one differ, this
+**Status:** decided (2026-12-14), partly built (C.G.9). Where this section and an earlier one differ, this
 section is the plan and the earlier one says what the code does today. The order of work is C.G.9.
 
 **Why.** "A few people talking in one place" is built five times today, each with its own keys,
@@ -3456,13 +3456,38 @@ same records whatever the scope; only the envelope differs.
 - **One rule set.** Projection rules take a scoped source that yields public entities or opened
   items through one accessor. Rooms' rules then serve public and circle rooms, and the microblog's
   post rules serve public feeds and spaces; the `circle.*` and `mb.c*` copies go.
+- **The core's circle maps.** `coulomb.scope` indexes opened items into private maps shaped like the
+  public ones: records by type and time (`scope.time`, and per circle `scope.time.by`), links
+  (`scope.links`, by relation and target), and the keys of sealed blobs in embeds (`scope.blobs`).
+  Any projection registers them in its sealed engine and reads them through `Scoped`, so circle
+  support costs a projection no indexes of its own. The static site's rules stay public-only on
+  purpose: they render pages for anyone to read.
 
-### C.G.2 Groups are circles
+### C.G.2 Circles are core; projections work in any scope
 
-A **circle** is the group people see in every app: its roster, rooms, records, rules and moderation
-are the same whatever its keys. Creating a group creates a circle; what used to be the group kind is
-the circle's **key schedule** (C.G.4), chosen by the creator and never inferred from which services
-are listed.
+**A circle is a core feature, not an app's.** It is a roster with keys (C.C, C.G.4) and a scope
+(C.G.1). Every projection, whether it is the microblog, chat, a photo feed, a nearby or dating-style
+app or one not written yet, works the same way **globally (the public scope) or within any circle
+its user is in**. It writes the same records either way and reads them through the same maps (the
+core's public `time` and `links`, or the circle scope's private ones). No projection needs keys,
+indexes or record types of its own to support circles.
+
+**Groups are built on circles.** Every group that a user can make (a space on the Circles page, a
+group chat, a private room) is a circle underneath, with the same roster, keys, sealing and
+moderation. What used to be the group kind is the circle's **key schedule** (C.G.4), chosen by the
+creator and never inferred from which services are listed.
+
+**Where a circle shows is separate from what it holds.** The user-visible concepts stay distinct.
+**Circles** (closed groups of people, shown as spaces on the Circles page) are not the same thing
+in the UI as **group messages** (shown in Messages). A circle's `kind` records only which of these
+an app lists it as:
+- `posts`: a space on the Circles page, with its feed and its chat;
+- `chat`: a group chat in Messages;
+- `room`: a private room, listed inside its parent circle's chat.
+
+`kind` never limits what a circle holds. A group chat can carry posts or photos, and a space has a
+chat, because every projection reads every circle its user is in. An app decides what it lists and
+where.
 
 ### C.G.3 Rooms
 
@@ -3558,6 +3583,8 @@ secrecy is real and cheap. Their inner records take `chat.say@1`'s fields; the r
 - C.C.1 and C.C.4 describe per-epoch forward secrecy; with keys never deleted and history on, it
   holds only with C.G.4's forgetting.
 - C.X.5's circle and room maps fold into one set over a scoped source.
+- C.C.6's "posts to circles" and circle chats stop being per-app circle features: circles are core,
+  and any projection works in any circle (C.G.2).
 
 ### C.G.9 Order of work
 
@@ -3597,10 +3624,18 @@ Built so far:
   group page offers MLS where it can; the command line reaches all three through `call`.
   `group_rooms`, `create_group_room` and `moderate_group_room` are in the app's API.
 
+- **3 (posts), C.G.2.** `coulomb.scope` holds the circle scope's private maps (C.G.1). The
+  microblog's replies, reactions and sealed images in circles come from them; `mb.creply`,
+  `mb.creact` and `mb.cblob` are gone, and only `mb.cpost` (which posts are top-level) is the
+  microblog's own. Circle posts carry tags like public ones. Posts and chat both read every circle
+  one is in, whatever its `kind`; `kind` only picks where the app lists it (`profile.circles()` lists
+  spaces, `CircleChats.joined()` lists group chats and private rooms).
+
 Not built yet: **5** (the log service); MLS and static groups as circles (records sealed by
-`mls.encrypt` or pairwise slots inside a circle's envelope, one roster); the microblog's `mb.c*`
-maps folded into scoped post rules (circle posts already share the cards and threads the public
-site renders); rooms in the web chat's UI beyond the default one.
+`mls.encrypt` or pairwise slots inside a circle's envelope, one roster); rooms in the web chat's UI
+beyond the default one; a circle scope for nearby. Presence is ephemeral and never written to a
+site, so sealing it to a circle needs a carrier for short-lived sealed statements: the log service
+(C.G.5) is the planned one.
 
 ### C.G.10 Open
 
