@@ -1848,9 +1848,9 @@ sender's location. Its tag is the A↔B pair tag of its week.
 - **A conversation** is both repositories' tag selections, merged by time.
 - **Groups.** A group record gets one slot per member device, and its tag comes from a group
   secret.
-  - **Sender keys:** each member device has a symmetric sender chain for the group,
-    distributed over the pairwise sessions.
-  - **Removing a member:** everyone else starts new sender chains.
+  - **Sender keys** were planned and never built: a group message carries one pairwise slot per
+    member device. C.G keeps these groups as a circle's pairwise key schedule (C.G.4).
+  - **Removing a member:** everyone else gets a new group secret.
   - **Size limit:** 32 members (the slot limit).
 
 **Repairing sessions.** A device that can't open a message, for example after losing its
@@ -1978,8 +1978,9 @@ The authority lists `services`
   keys and our tags only. The history records who joined and left (`coulomb.mls-members@1`).
 - **In the app:** Messages has a Groups section. You can start a group with people you follow,
   add and remove people, leave, and see the group code. Membership notices show in the
-  conversation. With a sequencer among your services, a new group is an MLS group; without
-  one, it's a static-tier group (C.L.0), so groups never need a live service.
+  conversation. Today a new group is an MLS group when a sequencer is among your services and a
+  circle (C.C) otherwise, so groups never need a live service. Under C.G every group is a circle
+  and its creator picks the key schedule.
 - **The sequencer** sees a group id, sizes and times, never members or content. Posts are
   signed with the group's posting key, derived from each epoch's exporter secret: a commit names
   the next epoch's key, so removed members can't post. Fetches may be signed with any key the
@@ -2014,7 +2015,7 @@ each service signs its responses with its own key:
 |---|---|---|
 | **Prekeys** | Hands each one-time prekey out once: full first-message forward secrecy, as in PQXDH with one-time keys | Senders use the signed prekeys (static tier). A key handed out twice fails to open the second time, since the recipient deleted it. The recipient resets that session and flags the service |
 | **Inbox** | Delivery without publishing: the ciphertext is deleted after every recipient device fetched it. No public archive, no public tags, and deniable messages (no commit signature). Messages from strangers, and push | Senders fall back to static delivery. The inbox sees arrival times, sizes and network addresses, never who sent a message |
-| **Sequencer** | One agreed order of group changes, which makes MLS (RFC 9420) groups possible: efficient, with forward secrecy and healing | Groups use sender keys (static tier). A sequencer that shows members different orders is detected, because MLS epoch authenticators diverge |
+| **Sequencer** | One agreed order of group changes, which makes MLS (RFC 9420) groups possible: efficient, with forward secrecy and healing | New groups are circles (C.C); under C.G, a circle's epoch-key or pairwise key schedule (C.G.4). A sequencer that shows members different orders is detected, because MLS epoch authenticators diverge |
 | **Witness** | Signed, timestamped observations of an identity's authority and recovery events, for first contact (§3 replay gap, C.P) | First contact falls back to remembering the highest version seen |
 
 **Prekeys.**
@@ -2260,7 +2261,8 @@ is what an identity with only a static host (and no services listed) has:
 change it at the same moment, the later change wins. A group's state goes to each member over
 the pairwise sessions, and a member who is removed is told so. `Messenger.new_group` makes an MLS
 group when we list a sequencer, else a static-tier one; `all_groups`, `group_add`,
-`group_remove` and `group_leave` handle both kinds, so the app treats them alike.
+`group_remove` and `group_leave` handle both kinds, so the app treats them alike. C.G replaces
+this choice with a circle's key schedule (C.G.4).
 
 ### C.L.1 Layers
 
@@ -3157,11 +3159,16 @@ sequencer, and isn't `listed: false`. Checked names are kept for an hour.
 **Not yet:** per-room unread counts, and wake-ups from a room's sequencer (`room_watch` exists;
 devices don't register yet).
 
+**Changing (C.G):** rooms live in a scope, public or private, inside circles as outside them, and
+the sequencer's room log becomes part of the log service (C.G.5), which knows a circle's roster
+and can enforce bans.
+
 ---
 
 ## C.V — Replies, reactions, edits and deletions
 
 **Status: implemented.** Public posts and messages use one vocabulary, carried in two ways.
+(Circle chats and rooms still differ; C.G.3 moves them to one vocabulary.)
 
 **Public posts** are records in the repository:
 - **Reply:** a post with `reply` and `root` links (unchanged).
@@ -3255,7 +3262,8 @@ the circle.
 - Works on static hosting alone (C.L.0). A live service may later add speed, never safety.
 - Two roles: **admins** add and remove people, promote and demote admins; **members** read, write
   and leave.
-- The member list is visible to members only.
+- The member list is visible to members only. (C.G relaxes this: content stays sealed, while the
+  roster may be known to the circle's log service and a member's hosted server.)
 - A newcomer may read the circle's history: configurable per add, on by default.
 - At most 500 members.
 - In the core, so microblog, chat and later projections share one mechanism.
@@ -3302,7 +3310,8 @@ agreed order, a sender seals to the membership it knows. It ends at C's next syn
   members can't even find new records.
 - **Records under a replaced key** are read only if created up to a day after the step that replaced
   it, so a removed member can't keep writing under the old key.
-- **Where keys live:** in the personal box (C.B.6), so every device of a member has them and the
+- **Where keys live:** in `private/circles.sealed` on each box-trusted device (C.K.4), rebuilt from
+  welcomes and steps, which are sealed to the box key, so every device of a member has them and the
   box backup covers them. Old epoch keys are kept while history is wanted.
 
 ### C.C.3 The roster chain
@@ -3330,7 +3339,7 @@ step = {"circle": id, "e": n, "prev": H(step n-1), "at",
   when history is on for that add.
 - **Members find their wrap** by trial decryption: one X-Wing decapsulation per wrap (≈0.3 ms here),
   so ≈150 ms for a 512-wrap step.
-  A member who finds none was removed.
+  A member who finds none was removed. (C.G.4 names wraps by recipient instead, with no padding.)
 
 **Concurrent steps, with no sequencer.** Two valid steps on the same `prev` fork the chain. Every
 member applies the same rule, so everyone converges once they've read both:
@@ -3340,8 +3349,8 @@ member applies the same rule, so everyone converges once they've read both:
 
 The losing step's author applies the winner and redoes their change on top. **Limit, stated:** admins
 are trusted with each other. An admin who's being removed can contest it with a step of their own, and
-no rule made only of signed records can stop that. Pick admins accordingly. A sequencer, if the
-circle lists one, could later make the order authoritative.
+no rule made only of signed records can stop that. Pick admins accordingly. A log service, if the
+circle lists one, makes the order authoritative (C.G.5).
 
 ### C.C.4 Membership operations
 
@@ -3360,6 +3369,7 @@ circle lists one, could later make the order authoritative.
   circle of posts and daily for a chat) bound how long a stolen key reads new records. When the key is
   due, members take turns: each waits `period × (its place / members) / 2` longer, its place in an
   order derived from the epoch key, so usually one member changes it and a race is settled as any fork.
+  C.G.4 turns scheduled changes off by default.
 - **A member left out of a rotation's wraps** (a member can't be checked to have wrapped to everyone)
   is shown the circle as locked rather than treated as removed. Members are trusted not to do this.
 - **Batches:** several adds or removes go in one step.
@@ -3373,7 +3383,8 @@ circle lists one, could later make the order authoritative.
   for DMs and groups. Locations come from the roster, so members needn't follow each other.
 - **Cost** is like following everyone in the circle: one head check per member per round (head-only
   checks apply). Asking a public head relay (C.A) for exactly a circle's members would tell it who's
-  in the circle, so readers that use one mix those heads in with their follows.
+  in the circle, so readers that use one mix those heads in with their follows. (C.G.5 drops
+  this: a hosted member's server already reads the circle's tags.)
 - **Opened records** go into a device-local private index (C.B.10's private rules), never into
   `links` or any public view.
 
@@ -3403,7 +3414,8 @@ the current epoch; a delete erases the ciphertext and its sealed blobs.
   are needed, and slot counts no longer show. Reactions are records of their own; read marks are the
   device's. It gives up per-message forward
   secrecy and automatic healing, the trade in C.C.1. Conversations between two people stay on the
-  Double Ratchet. MLS groups remain the choice when a sequencer is available.
+  Double Ratchet. MLS groups remain the choice when a sequencer is available. Under C.G a
+  group is always a circle, its chat is its default room, and MLS is one of its key schedules.
 
 ### C.C.7 What observers see
 
@@ -3413,6 +3425,161 @@ the current epoch; a delete erases the ciphertext and its sealed blobs.
 - A host that gates reads to members' devices (a later option for one's own server) would hide even
   that.
 
+
+## C.G — Groups as circles: scopes, rooms and key schedules (decided; not yet implemented)
+
+**Status:** decided (2026-12-14), not implemented. Where this section and an earlier one differ, this
+section is the plan and the earlier one says what the code does today. The order of work is C.G.9.
+
+**Why.** "A few people talking in one place" is built five times today, each with its own keys,
+order, delivery and record types: one-to-one messages and static groups (C.B.7), MLS groups
+(C.B.9), circle chats (C.C) and public rooms (C.O). Three message vocabularies and three copies of
+chat's rules (`chat.*`, `circle.*`, `room.*`, C.X.5) follow from that. A server setting picks the
+crypto (`Chat.group_kind`: MLS when the creator lists a sequencer, else a circle), so the same
+button gives different guarantees and features. And much of circles' cost goes to hiding their
+shape (per-author tags, unnamed padded wraps, mixed head checks) from servers that already see it:
+a hosted member's server syncs the circle's tags for its browser device (C.L.7).
+
+**The rule this section follows:** a circle's *content* is sealed from every server; its *shape*
+(who is in it, when they post) may be known to the services the circle uses, so they can order,
+relay and wake.
+
+### C.G.1 Scopes
+
+A **scope** is where a projection's records live and who can read them. Every projection writes the
+same records whatever the scope; only the envelope differs.
+- **Public scope:** the record as published today, links and all.
+- **Circle scope:** the same record as the inner of a `coulomb.sealed@1` (C.B.3) with
+  `"seal": {"circle": key_id}`. **Links go inside the seal.** The core's refusal of sealed records
+  with `links` stays for the clear envelope; the opener (C.X.6 step 4) indexes opened items' links
+  into a private links map shaped like the public one.
+- **One rule set.** Projection rules take a scoped source that yields public entities or opened
+  items through one accessor. Rooms' rules then serve public and circle rooms, and the microblog's
+  post rules serve public feeds and spaces; the `circle.*` and `mb.c*` copies go.
+
+### C.G.2 Groups are circles
+
+A **circle** is the group people see in every app: its roster, rooms, records, rules and moderation
+are the same whatever its keys. Creating a group creates a circle; what used to be the group kind is
+the circle's **key schedule** (C.G.4), chosen by the creator and never inferred from which services
+are listed.
+
+### C.G.3 Rooms
+
+`chat.room@1` is a record in a scope, and a room is **public or private, inside a circle as outside
+one**:
+- A **public room** lives in the enclosing scope. Outside a circle that is today's public room
+  (C.O). Inside a circle, its record and messages are sealed to the circle, so every member sees it
+  and nobody else does.
+- A **private room** is sealed to a circle of its own, record and messages both, so non-members
+  don't see that it exists. Inside a circle that is a **sub-circle** whose roster must stay within the
+  parent's (an "admins" or "planning" room). Sealing to the narrower key is the access control, so
+  nothing is sealed twice.
+- A circle can hold any number of rooms. **A circle's chat is its default room**, and a space's feed
+  is the microblog's posts in the circle's scope.
+- **One vocabulary everywhere:** `chat.say@1` and `chat.react@1` with `room` and `chat-reply` links;
+  edits are entity edits; deletes are tombstones. Moderation (`chat.mod@1`, `chat.hide@1`,
+  `chat.ban@1`) works the same in every scope. Circle chats' `microblog.message@1` and
+  `chat.reaction@1` move to it once.
+
+### C.G.4 Key schedules
+
+The key schedule sets a circle's security and cost; nothing above it changes. The API takes it when
+a circle is made (a dropdown in the UIs); changing it later is a roster step that starts the new keys,
+and older records stay under the old ones.
+
+| Key schedule | Live service needed | Newcomers see history | Forward secrecy | Cost |
+|---|---|---|---|---|
+| **Epoch key** (default) | none | yes, by default | per epoch, and only if old keys are forgotten | one wrap per member at each roster or box change |
+| **MLS** | a log service (C.G.5) to order commits | no, only from when they join | per message, with healing after a device is compromised | a commit per roster or device change, plus regular updates for healing; a private room needs its own MLS group |
+| **Pairwise** (C.B.7's static groups) | none | no | per message, through a ratchet per device | a ratchet slot per device; at most 32 devices |
+
+- **Epoch key** is C.C's scheme with three changes:
+  - wraps are named by recipient (the box key id), so there is no padding and no trial decryption.
+    A step is already sealed under the previous key, so only previous members see the names; a
+    removed member learns who stayed;
+  - scheduled rotation is off by default. Keys change at roster changes and box rotations (C.R).
+    While old keys are kept, a scheduled change protects only against an epoch key leaking without
+    its device, and it costs a full step (about 560 KB at 500 members) and shrinks the history a
+    newcomer's welcome can carry (`_welcome` keeps at most `INNER_MAX / 2` of old keys: about a
+    week at 500 members with daily changes);
+  - optionally, a circle **forgets keys after N days**: real per-epoch forward secrecy, with
+    newcomers' history only within the window.
+- **MLS:** each sealed record's body is an MLS application message (`mls.encrypt`, per-sender
+  chains) instead of an AEAD under the epoch key; the envelope, tags and links are as for any
+  sealed record. MLS leaves are devices while the roster names people, so members' devices join by
+  key packages and the log service orders roster steps and commits together. It is offered only
+  where the circle lists a log service.
+- **Pairwise** keeps C.B.7's static groups as the group that needs no live server and keeps
+  per-message forward secrecy. Its inner records are the circle's ordinary records. The web UI
+  needn't offer it; the API and the command line do (the CLI has no group commands yet).
+
+### C.G.5 What a live service may know: a log service
+
+A circle may register with a **log service**, the sequencer's two halves (room logs, C.O; MLS
+relay, C.B.9) merged into one API: `append(scope, entry)`, `read(scope, after)`, `watch(scope,
+token)`.
+- It **knows the roster:** identities and wake tokens. That gives circles wake-ups across servers,
+  and lets it enforce bans, which C.O's sequencer can't ("it can't tell who the owner is").
+- It **accepts appends** signed with the epoch's posting key, as MLS relay posts are today, so
+  removed members can't post.
+- It **holds** pointers (as room logs do), relayed sealed records (7 days, as the MLS relay), roster
+  steps and MLS handshakes. **It never holds a content key**; C.B's rule stands: a broken or lying
+  log can delay or withhold, never read or forge.
+- **With a log, roster steps are ordered there,** which ends C.C.3's stated hole (an admin
+  contesting their own removal). Circles with no log keep C.C.3's fork rules.
+- Readers no longer mix circle heads into head-relay queries (C.C.5): the shape is not secret.
+
+### C.G.6 One-to-one messages
+
+Conversations between two people stay on the Double Ratchet (C.B.7), where per-message forward
+secrecy is real and cheap. Their inner records take `chat.say@1`'s fields; the ref-based controls
+(C.V) stay, because inbox-delivered messages have no entity id.
+
+### C.G.7 Levels
+
+| Level | Circles with no live service | What a log service adds |
+|---|---|---|
+| 0. Static | records on authors' sites under per-author tags; readers scan members' sites; fork rules for steps; public rooms readable from sites alone; pairwise circles need nothing live | nothing needed |
+| 1. Wake-ups | none across servers | the log wakes the roster on each append |
+| 2. Guarantees | content sealed to the scope; authorship from commit signatures | one order for roster steps; posting only with the current epoch's key; bans enforced; the MLS key schedule |
+| 3. Fast transfer | publish latency | sealed records relayed for 7 days, one fetch per scope instead of one per member |
+
+### C.G.8 What changes elsewhere
+
+- `Chat.group_kind` and `Messenger.new_group`'s choice by sequencer go; the creator picks the key
+  schedule.
+- C.B.7's "sender keys" were never built; groups use pairwise slots. C.B.9's table says groups
+  without a sequencer use sender keys; they use circles today, and under this section the circle's
+  key schedule.
+- C.C's requirement that the member list is visible to members only becomes: content is visible to
+  members only; the roster may be known to the circle's log service and to a member's hosted
+  server (C.L.7).
+- C.C.1 and C.C.4 describe per-epoch forward secrecy; with keys never deleted and history on, it
+  holds only with C.G.4's forgetting.
+- C.X.5's circle and room maps fold into one set over a scoped source.
+
+### C.G.9 Order of work
+
+1. Links inside sealed records, and a private links index over opened items.
+2. Circle chats on the room vocabulary; a circle's chat becomes its default room; many rooms per
+   circle; public and private rooms.
+3. One rule set over a scoped source; delete the `circle.*` and `mb.c*` copies.
+4. Epoch-key changes: wraps named by recipient, scheduled rotation off by default, optional
+   forgetting.
+5. The log service: the sequencer's room and relay ops merged, with roster, wake-ups and bans;
+   roster steps ordered there when present.
+6. Private rooms (sub-circles) inside circles.
+7. The key schedule as a circle setting (epoch key, MLS, pairwise), in the API and the CLI; MLS
+   groups and static groups become circles with those schedules.
+
+### C.G.10 Open
+
+- The default key schedule on a server with a log service. Proposed: the epoch key (newcomers get
+  history), with MLS one setting away.
+- Whether to build "forget keys after N days" with step 4 or later.
+
+---
 
 ## C.M — Moderation: what a server carries (implemented)
 
@@ -3641,7 +3808,7 @@ as the core chooses from the recipient's services). The core does the federation
 | `chat.unread` (thread, at, id) | items(dm) | others' content messages, not deleted |
 | `chat.threads` (at, thread) | groups(`chat.msg`) | one row per conversation, at its newest message |
 | `chat.words` (word, at, id) | items(dm), items(circle), entities(room) | the searchable text's word prefixes, within the device's storage policy |
-| circle and room maps | items(circle), entities(`links` room) | the same shapes for circle chats and rooms |
+| circle and room maps | items(circle), entities(`links` room) | the same shapes for circle chats and rooms (C.G.1 folds them into one set over a scoped source) |
 
 A page is `scan("chat.msg", (thread,), before=…, limit=n)`, the unread count is
 `count("chat.unread", (thread,), after=(read mark,))`, and the list of chats is a reverse scan of
