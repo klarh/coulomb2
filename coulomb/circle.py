@@ -29,7 +29,6 @@ from __future__ import annotations
 
 import hashlib
 import os
-import random
 import struct
 
 from . import chacha, hpke, suites
@@ -57,13 +56,11 @@ LEAVE = "coulomb.circle-leave@1"
 WELCOME = "coulomb.circle-welcome@1"
 MAX_MEMBERS = 500
 WRAPS_PER_RECORD = 160  # (a wrap is ~1.2 KB: a step and its parts stay within a record's size)
-PAD_STEPS = (8, 32, 128, 512)
 DAY_MS = 86400 * 1000
 WEEK_MS = 7 * DAY_MS
 LATE_MS = DAY_MS  # records under a replaced key are read up to a day after the step replacing it
 WATCH = 3  # how far back up the chain a later-seen competing step can still win
-WRAP_CT_LEN = 32 + 16
-ROTATE = {"posts": WEEK_MS, "chat": DAY_MS}  # default key change period by kind (0: only on changes)
+ROTATE = {}  # default key change period by kind, in ms (none: only on roster and box changes, C.G.4)
 APP = "circle"  # the app of opened circle records in the private items
 OPENER = "coulomb.circles"  # the opener's place in the store's change log (a weak consumer)
 OPENED = "circle.opened"  # items set: circle -> digest of the keys its records were opened with
@@ -127,8 +124,11 @@ def _roster_aad(cid: bytes, e: int) -> bytes:
     return b"coulomb-circle-roster/v1" + cid + e.to_bytes(4, "big")
 
 
-def _padded(n: int) -> int:
-    return next((s for s in PAD_STEPS if s >= n), n)
+def _wraps(to: list, k: bytes, info: bytes) -> list:
+    """A new key for each (iid, box key, box key n), named by recipient (C.G.4):
+    [enc, ct, iid, n]. Steps before C.G.4 held unnamed wraps, padded with
+    random ones and shuffled, that members found by trial; those still open."""
+    return [[*hpke.seal(pub, k, info=info), iid, n] for iid, pub, n in to]
 
 
 def step_hash(inner: dict) -> bytes:
@@ -145,7 +145,7 @@ def _admins(roster: dict) -> set[bytes]:
 
 def _same_but_box(a: dict, b: dict, author: bytes) -> bool:
     """`b` is `a`, but for the author's own box key number (a rotation)."""
-    if any(a.get(f) != b.get(f) for f in ("name", "kind", "rotate")) or len(a["members"]) != len(b["members"]):
+    if any(a.get(f) != b.get(f) for f in ("name", "kind", "rotate", "forget")) or len(a["members"]) != len(b["members"]):
         return False
     for x, y in zip(a["members"], b["members"]):
         if x["iid"] != y["iid"] or bool(x.get("admin")) != bool(y.get("admin")):
@@ -240,7 +240,7 @@ class Circles:
             raise CircleError("a member's box key isn't known")
         if not suites.sealable(auth.box.get("suite")):
             raise CircleError(f"a member's box key: {suites.why_not(auth.box.get('suite'))}")
-        return auth.box["pub"]
+        return auth.box["pub"], auth.box["n"]
 
     def _welcome_tag(self, peer: bytes) -> bytes | None:
         """A tag only an admin and a newcomer (or we, for ourselves) compute."""
@@ -275,15 +275,18 @@ class Circles:
 
     # --- creating and changing -----------------------------------------------------------
 
-    def create(self, name: str, kind: str = "posts", rotate: int | None = None) -> bytes:
+    def create(self, name: str, kind: str = "posts", rotate: int | None = None, forget: int = 0) -> bytes:
         """A circle with us as its admin. kind: what it's for ("posts", "chat");
-        rotate: how often its key changes by itself, in ms (default by kind; 0: never)."""
+        rotate: how often its key changes by itself, in ms (default: never, only
+        with the roster and box keys); forget: how long members keep a replaced
+        key, in ms (0: always; C.G.4)."""
         if self.repo.box_refused():
             raise CircleError("circles are kept by this identity's devices trusted with its box")
         repo, cid, k = self.repo, os.urandom(16), os.urandom(32)
         h0 = hpke.hkdf(k, b"coulomb-circle-genesis/v1" + cid)
-        rotate = ROTATE.get(kind, WEEK_MS) if rotate is None else max(0, int(rotate))
+        rotate = ROTATE.get(kind, 0) if rotate is None else max(0, int(rotate))
         roster = {"name": str(name)[:100], "kind": str(kind), "rotate": rotate, "suite": SUITE,
+                  **({"forget": max(0, int(forget))} if forget else {}),
                   "members": [self._entry(repo.iid, True)]}
         now = repo.clock()
         c = {"cid": cid, "head": h0, "e": 0, "status": "in", "mine": {},
@@ -343,6 +346,20 @@ class Circles:
         self.save()
         return h
 
+    def set_forget(self, cid: bytes, ms: int) -> bytes:
+        """How long members keep a replaced key (0: always). Records under a
+        forgotten key can't be opened again, on any member's device: forward
+        secrecy per epoch, and newcomers' history only within the window."""
+        c = self._c(cid)
+        roster = self._mine_admin(c)
+        ms = max(0, int(ms))
+        if (roster.get("forget") or 0) == ms:
+            return c["head"]
+        new = {**roster, "forget": ms} if ms else {k: v for k, v in roster.items() if k != "forget"}
+        h = self._step(c, new, True, [], {"forget": ms})
+        self.save()
+        return h
+
     def rotate(self, cid: bytes) -> bytes:
         """A new key, same roster (and our own current box key number)."""
         c = self._c(cid)
@@ -388,9 +405,7 @@ class Circles:
         prev, pk, e = c["head"], self._key(c), c["e"] + 1
         kn = os.urandom(32)
         info = _wrap_info(cid, prev, e)
-        wraps = [list(hpke.seal(self._box_pub(m), kn, info=info)) for m in roster["members"]]
-        wraps += [[os.urandom(hpke.ENC_LEN), os.urandom(WRAP_CT_LEN)] for _ in range(_padded(len(wraps)) - len(wraps))]
-        random.SystemRandom().shuffle(wraps)
+        wraps = _wraps([(m["iid"], *self._box_pub(m)) for m in roster["members"]], kn, info)
         n12 = os.urandom(12)
         chunks = [wraps[i:i + WRAPS_PER_RECORD] for i in range(0, len(wraps), WRAPS_PER_RECORD)]
         now = repo.clock()
@@ -449,6 +464,7 @@ class Circles:
         c = self._c(cid, need="")
         r = self._roster(c)
         return {"name": r.get("name", ""), "kind": r.get("kind", "posts"), "rotate": r.get("rotate", 0),
+                "forget": r.get("forget", 0),
                 "members": _iids(r), "admins": sorted(_admins(r)),
                 "me_admin": self.repo.iid in _admins(r), "status": c["status"], "epoch": c["e"]}
 
@@ -768,19 +784,24 @@ class Circles:
         return done, leaves
 
     def _unwrap(self, c, s: _Step) -> tuple[bytes, dict] | None:
-        info = _wrap_info(c["cid"], s.inner["prev"], s.inner["e"])
-        for _n, (xsk, _t) in sorted(self.repo.box_keyring().items(), reverse=True):
-            for w in s.wraps:
-                try:
-                    k = hpke.open(xsk, w[0], w[1], info=info)
-                except (CryptoError, IndexError, TypeError, ValueError):
-                    continue
-                try:
-                    blob = s.inner["roster"]
-                    roster = decode(chacha.open(k, blob[:12], blob[12:], _roster_aad(c["cid"], s.inner["e"])))
-                except (CryptoError, KeyError, TypeError, ValueError):
-                    return None
-                return k, roster
+        info, me = _wrap_info(c["cid"], s.inner["prev"], s.inner["e"]), self.repo.iid
+        ring = self.repo.box_keyring()
+        named = [w for w in s.wraps if isinstance(w, list) and len(w) >= 4]
+        if named:  # (C.G.4: ours by name; no trial)
+            tries = [(ring[w[3]][0], w) for w in named if w[2] == me and w[3] in ring]
+        else:  # (steps before C.G.4: unnamed and padded, found by trial)
+            tries = [(xsk, w) for _n, (xsk, _t) in sorted(ring.items(), reverse=True) for w in s.wraps]
+        for xsk, w in tries:
+            try:
+                k = hpke.open(xsk, w[0], w[1], info=info)
+            except (CryptoError, IndexError, TypeError, ValueError):
+                continue
+            try:
+                blob = s.inner["roster"]
+                roster = decode(chacha.open(k, blob[:12], blob[12:], _roster_aad(c["cid"], s.inner["e"])))
+            except (CryptoError, KeyError, TypeError, ValueError):
+                return None
+            return k, roster
         return None
 
     def _apply(self, c, s: _Step) -> str:
@@ -833,6 +854,19 @@ class Circles:
             changed = True
         return changed
 
+    def _forget_old(self, c, roster: dict) -> bool:
+        """Drop keys replaced longer ago than the circle's `forget` (C.G.4);
+        the epochs a later-seen competing step could still win from stay."""
+        window = roster.get("forget") or 0
+        if not window:
+            return False
+        now, keep = self.repo.clock(), {h.hex() for h in self._chain(c)}
+        gone = [hh for hh, kd in c["keys"].items()
+                if hh not in keep and kd.get("until") is not None and now - kd["until"] > window + LATE_MS]
+        for hh in gone:
+            del c["keys"][hh]
+        return bool(gone)
+
     def _due(self, c) -> bool:
         """The key is older than the circle's period. Members take turns (an
         order of their own for each epoch), so usually just one changes it."""
@@ -870,9 +904,12 @@ class Circles:
                     self.set_admin(c["cid"], op["admin_of"], op["on"])
                 elif "rotation" in op:
                     self.set_rotation(c["cid"], op["rotation"])
+                elif "forget" in op:
+                    self.set_forget(c["cid"], op["forget"])
             except CircleError:
                 pass
             roster = self._roster(c)
+        changed |= self._forget_old(c, roster)
         # members who left: removed by an admin
         if me in _admins(roster):
             _, leaves = self._scan(c, c["head"])

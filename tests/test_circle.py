@@ -165,7 +165,7 @@ def test_large_steps_split_their_wraps(world, fam, monkeypatch):
     monkeypatch.setattr(circle, "WRAPS_PER_RECORD", 3)
     a, b, c, d = fam["alice"], fam["bob"], fam["carol"], fam["dave"]
     cid = a.circles.create("family")
-    a.circles.add(cid, [b.iid, c.iid, d.iid])  # 4 members, padded to 8 wraps: a step and 2 parts
+    a.circles.add(cid, [b.iid, c.iid, d.iid])  # 4 members, 4 wraps: a step and a part
     a.circles.seal(cid, note("hello"))
     sync(world, ["alice"], fam)
     assert all(texts(r, cid) == ["hello"] for r in (b, c, d))
@@ -203,7 +203,8 @@ def test_a_new_box_key_brings_a_new_circle_key(world, fam):
 def test_keys_change_on_schedule_and_tags_only_with_membership(world, fam):
     a, b, c = fam["alice"], fam["bob"], fam["carol"]
     cid = a.circles.create("chat", kind="chat")
-    assert a.circles.roster(cid)["rotate"] == circle.DAY_MS
+    assert a.circles.roster(cid)["rotate"] == 0  # (C.G.4: off unless asked for)
+    a.circles.set_rotation(cid, circle.DAY_MS)
     a.circles.add(cid, [b.iid, c.iid])
     a.circles.seal(cid, note("day one"))
     sync(world, ["alice"], fam)
@@ -226,3 +227,51 @@ def test_keys_change_on_schedule_and_tags_only_with_membership(world, fam):
     e = b.circles.roster(cid)["epoch"]
     sync(world, [], fam)
     assert b.circles.roster(cid)["epoch"] == e
+
+
+def test_wraps_are_named_and_old_unnamed_steps_still_open(world, fam, monkeypatch):
+    import os
+    import random
+
+    from coulomb import hpke
+
+    a, b, c = fam["alice"], fam["bob"], fam["carol"]
+    cid = a.circles.create("family")
+    a.circles.add(cid, [b.iid, c.iid])
+    sync(world, ["alice"], fam)
+    step = next(s for s in a.circles._scan(a.circles._c(cid), a.circles._c(cid)["keys"][a.circles._c(cid)["head"].hex()]["prev"])[0])
+    assert sorted(w[2] for w in step.wraps) == sorted([a.iid, b.iid, c.iid])  # one each, by name: no padding
+
+    def legacy(to, k, info):  # (as steps were made before C.G.4)
+        ws = [list(hpke.seal(pub, k, info=info)) for _iid, pub, _n in to]
+        ws += [[os.urandom(hpke.ENC_LEN), os.urandom(48)] for _ in range(8 - len(ws))]
+        random.shuffle(ws)
+        return ws
+
+    monkeypatch.setattr(circle, "_wraps", legacy)
+    a.circles.rotate(cid)
+    a.circles.seal(cid, note("under an old-style step"))
+    sync(world, ["alice"], fam)
+    assert texts(b, cid) == texts(c, cid) == ["under an old-style step"]
+
+
+def test_forgotten_keys_close_old_records(world, fam):
+    a, b, c = fam["alice"], fam["bob"], fam["carol"]
+    cid = a.circles.create("family", forget=2 * circle.DAY_MS)
+    a.circles.add(cid, [b.iid])
+    a.circles.seal(cid, note("old"))
+    sync(world, ["alice"], fam)
+    assert b.circles.roster(cid)["forget"] == 2 * circle.DAY_MS and texts(b, cid) == ["old"]
+    for _ in range(circle.WATCH + 1):  # (the last few epochs stay for forks)
+        a.circles.rotate(cid)
+    a.circles.add(cid, [c.iid])
+    a.circles.seal(cid, note("new"))
+    sync(world, ["alice"], fam)
+    assert texts(b, cid) == texts(c, cid) == ["old", "new"]  # (within the window: kept)
+    world.clock.t += 4 * circle.DAY_MS
+    sync(world, [], fam)
+    for r in (a, b, c):
+        assert texts(r, cid) == ["new"]
+    a.circles.set_forget(cid, 0)  # (an admin turns it off: keys kept from now on)
+    sync(world, ["alice"], fam)
+    assert b.circles.roster(cid)["forget"] == 0

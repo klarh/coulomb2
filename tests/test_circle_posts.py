@@ -86,7 +86,7 @@ def test_group_chats_on_circles(four):
     ca, cb, cc = chats["alice"], chats["bob"], chats["carol"]
     assert ca.group_kind() == "circle"
     gid = ca.create_group("Trip", [b.me, c.me])
-    assert a.repo.circles.roster(bytes.fromhex(gid[7:]))["rotate"] == DAY_MS  # (a chat's key: daily)
+    assert a.repo.circles.roster(bytes.fromhex(gid[7:]))["rotate"] == 0  # (C.G.4: keys change with the roster)
     ref = ca.send_group(gid, "who's driving?", images=[(png(), "map")])
     world.rounds(apps)
     msgs = cb.group_messages(gid)
@@ -106,7 +106,8 @@ def test_group_chats_on_circles(four):
     cc.delete_message(gid, got[1]["ref"])
     world.rounds(apps)
     assert [m["text"] for m in cb.group_messages(gid) if "text" in m] == ["who's driving saturday?"]
-    world.clock.t += 2 * DAY_MS  # (a day on: a new key; messages keep coming)
+    world.clock.t += 2 * DAY_MS
+    a.repo.circles.rotate(bytes.fromhex(gid[7:]))  # (a new key: messages keep coming)
     world.rounds(apps)
     cb.send_group(gid, "I can")
     world.rounds(apps)
