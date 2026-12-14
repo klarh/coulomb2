@@ -16,3 +16,11 @@ def test_the_bucket_front_has_coulombs_sandbox():
     assert "{{ coulomb_site_csp }}" in caddy and "X-Content-Type-Options nosniff" in caddy and "defer" in caddy
     readme = (DEPLOY / "README.md").read_text()
     assert SITE_HEADERS["Content-Security-Policy"] in readme  # (the Cloudflare rule's value)
+
+
+def test_backups_upload_with_a_write_only_key():
+    script = (DEPLOY / "roles" / "backup" / "templates" / "coulomb-backup.j2").read_text()
+    uploads = [line for line in script.splitlines() if line.startswith("rclone ")]
+    assert uploads and all("--no-check-dest" in line for line in uploads)  # (no read before the write)
+    readme = (DEPLOY / "README.md").read_text()
+    assert '"Write Only"' in readme and "### The backup bucket in B2" in readme

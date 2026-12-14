@@ -32,7 +32,9 @@ if [ -n "$(trap -p EXIT)" ]; then systemctl start coulomb; trap - EXIT; fi
 
 age -r "$AGE_RECIPIENT" -o "$out.age" "$out"
 rm -f -- "$out"
-rclone copyto "$out.age" "${BACKUP_REMOTE%/}/$name.age"
+# (--no-check-dest: upload without first asking whether the file is there, which needs
+# read access. Each name has its own time, so it never is, and the key can be write-only.)
+rclone copyto --no-check-dest "$out.age" "${BACKUP_REMOTE%/}/$name.age"
 echo "uploaded $name.age to $BACKUP_REMOTE"
 
 ls -1t "$dir"/coulomb-*.age | tail -n +$((KEEP_LOCAL + 1)) | xargs -r rm -f --

@@ -79,10 +79,40 @@ restore puts them back into the bucket the config names. If the bucket keeps
 its own old versions (B2's default lifecycle setting keeps them all) and you'd
 rather keep backups small, set `coulomb_backup_deep: false`.
 
-The age identity that can decrypt backups should live
-somewhere other than the server. Give the backup bucket's key no
-`deleteFiles` capability and add a lifecycle rule to the bucket to drop old
-backups, so a stolen server can't erase them.
+The age identity that can decrypt backups should live somewhere other than
+the server, and so should anything that can read or delete them: the server
+gets a key that can only add files.
+
+### The backup bucket in B2
+
+Once, in B2's web console:
+
+1. **Bucket:** Buckets, Create a Bucket. Make it Private, and a different
+   bucket from the sites'. Turn on Object Lock and give it a default
+   retention (30 days, say): until then nobody can remove a backup, not even
+   someone holding the server.
+2. **Old backups:** the bucket's Lifecycle Settings, a custom rule for the
+   folder in `coulomb_backup_remote` (`coulomb.example.com/` in
+   `b2:my-coulomb-backups/coulomb.example.com`): hide files after 90 days,
+   delete them 1 day after hiding. (Object Lock keeps each one at least its
+   retention, whatever the rule says.)
+3. **The server's key:** Application Keys, Add a New Application Key. Allow
+   access to that bucket only, with Type of Access "Write Only": it can add
+   backups but not read, list or delete them. When it's made, B2 shows a
+   `keyID` and an `applicationKey`, once. `coulomb_backup_b2_key_id` is the
+   keyID (a string of hex digits, not the name you gave the key) and
+   `coulomb_backup_b2_key` the applicationKey (vault it: `./run vault-string`).
+4. **Your own key, for restores:** a second key, "Read Only", for the same
+   bucket, kept off the server with the age identity. (Or download backups
+   from the bucket's page in the web console.)
+5. **Try it:** `./run setup`, then `./run backup`, and see the file arrive in
+   the bucket.
+
+To fetch one with your own key:
+
+    export RCLONE_CONFIG_B2_TYPE=b2 RCLONE_CONFIG_B2_ACCOUNT=KEY_ID RCLONE_CONFIG_B2_KEY=APPLICATION_KEY
+    rclone lsl b2:my-coulomb-backups/coulomb.example.com
+    rclone copy b2:my-coulomb-backups/coulomb.example.com/coulomb-….tar.gz.age .
 
 To restore, on a fresh server after `./run setup`:
 
@@ -105,6 +135,12 @@ addresses can read the sites (they're public files; coulomb itself sends
 `Access-Control-Allow-Origin: *` for them): in B2's web console, the
 bucket's CORS Rules, "Share everything in this bucket with all origins",
 for the S3-compatible API.
+
+Its key: Application Keys, Add a New Application Key, access to that bucket
+only, "Read and Write". `coulomb_b2_sites_key_id` is the `keyID` B2 shows
+(hex digits, not the key's name) and `coulomb_b2_sites_key` the
+`applicationKey`, shown once. `coulomb_b2_region` is the region in the
+bucket's S3 endpoint (`us-west-000` in `s3.us-west-000.backblazeb2.com`).
 
 Something has to serve `https://sites…/` from the bucket, adding what B2
 can't: a folder's address sent on as its `index.html` (coulomb also writes

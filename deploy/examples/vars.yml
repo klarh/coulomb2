@@ -32,8 +32,8 @@ coulomb_b2_sites_key: !vault |
 # Or keep them on the server's disk instead:
 # coulomb_sites_storage: local
 
-# Encrypted backups to a second, private B2 bucket. Use a key without
-# deleteFiles, and a lifecycle rule on the bucket to drop old ones.
+# Encrypted backups to a second, private B2 bucket, with a "Write Only" key
+# for that bucket alone (README: "The backup bucket in B2").
 coulomb_backup: true
 coulomb_backup_remote: "b2:my-coulomb-backups/coulomb.example.com"
 coulomb_backup_b2_key_id: "005..."
