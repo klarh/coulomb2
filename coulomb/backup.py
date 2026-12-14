@@ -576,10 +576,10 @@ def restore(src: Path, where: dict[str, Path], bucket=None) -> dict:
 def _restore_bucket(tar, members, store: Path, bucket):
     """A deep backup's sites' files: into `bucket`, or with none into the store (where a
     host without a bucket keeps them)."""
-    from .host import valid_path
+    from .host import _object_type, valid_path
     from .kv import open_kv
 
-    kv = open_kv(f"sqlite:///{store}", lambda: int(time.time() * 1000)) if bucket is None else None
+    kv = open_kv(f"sqlite:///{store}", lambda: int(time.time() * 1000))
     for m in members:
         _, name, *rest = PurePosixPath(m.name).parts
         path = "/".join(rest)
@@ -588,7 +588,20 @@ def _restore_bucket(tar, members, store: Path, bucket):
         with tar.extractfile(m) as f:
             data = f.read()
         if bucket is not None:
-            bucket.under(name + "/").put(path, data)
+            if kv.get("held/" + name, path) is not None:
+                continue  # (withheld: kept in the store, not put where readers read)
+            bucket.under(name + "/").put(path, data, _object_type(path, data))
         else:
+            kv.delete("held/" + name, path)
             kv.put("site/" + name, path, data)
             kv.delete("size/" + name, path)
+    if bucket is not None:  # (withheld packs' stand-ins, and the catalogs naming them: `Host._stand_in`)
+        from .host import public_catalog
+        from .pack import CATALOG
+
+        for name in {PurePosixPath(m.name).parts[1] for m in members}:
+            for p2, data in kv.scan("standin/" + name):
+                bucket.under(name + "/").put(p2, data, _object_type(p2, data))
+            cat = kv.get("site/" + name, CATALOG)
+            if cat is not None and kv.scan("standfor/" + name, "", None, 1):
+                bucket.under(name + "/").put(CATALOG, public_catalog(kv, name, CATALOG, cat))

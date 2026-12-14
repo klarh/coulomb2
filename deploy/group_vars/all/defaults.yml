@@ -33,6 +33,12 @@ coulomb_b2_region: ""        # the bucket's region, e.g. us-east-005
 coulomb_b2_sites_bucket: ""
 coulomb_b2_sites_key_id: ""  # an application key limited to that bucket
 coulomb_b2_sites_key: ""     # (vault it: ./run vault-string)
+# What serves https://<coulomb_sites_domain>/ from the bucket:
+# "caddy": this host's Caddy proxies it (every read of a site passes through here);
+# "cloudflare": Cloudflare's proxied DNS sends it to the bucket itself, and this
+# host doesn't serve that name at all (set it up once by hand: README, "Sites
+# through Cloudflare"). Either way readers get the same addresses and headers.
+coulomb_sites_front: caddy
 
 # --- What gets deployed ----------------------------------------------------
 # A coulomb checkout on the machine you run this from, and the git ref in it

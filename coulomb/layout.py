@@ -79,6 +79,14 @@ def content_type(path: str) -> str:
         return "text/html; charset=utf-8"
     if path.endswith(".css"):
         return "text/css"
+    # (a bucket serves what it was given: a script needs its type to run under nosniff, a feed
+    # to open in a reader, not download)
+    if path.endswith(".js"):
+        return "text/javascript; charset=utf-8"
+    if path.endswith(".json"):
+        return "application/json"
+    if path.endswith(".xml"):
+        return "application/atom+xml" if path.rpartition("/")[2] == "feed.xml" else "application/xml"
     if path.endswith(".cbor") or path.startswith(ROOT + "n/"):
         return "application/cbor"
     return "application/octet-stream"

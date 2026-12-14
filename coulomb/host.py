@@ -166,7 +166,8 @@ class SiteFiles:
             return self.kv.get("site/" + name, path)
         if self.kv.get("size/" + name, path) is None:
             return None
-        return self.bucket.under(name + "/").get(path)
+        held = self.kv.get("held/" + name, path)
+        return held if held is not None else self.bucket.under(name + "/").get(path)
 
     def has(self, name: str, path: str) -> bool:
         if self.bucket is None or layout.is_mutable(path):
@@ -366,6 +367,14 @@ class Host(Service):
             self.kv.delete("size/" + name, k)
             self.bucket.under(name + "/").delete(k)
             self._folder_redirect(name, k, False)
+        for k, _ in self.kv.scan("held/" + name):
+            self.kv.delete("held/" + name, k)
+        for k, _ in self.kv.scan("standfor/" + name):
+            self.kv.delete("standfor/" + name, k)
+        for k, _ in self.kv.scan("standin/" + name):
+            self.kv.delete("standin/" + name, k)
+            if self.bucket is not None:
+                self.bucket.under(name + "/").delete(k)
         self.kv.delete(self.NS, "iid/" + s["iid"].hex())
         self.kv.delete(self.NS, "site/" + name)
         if self.copy is not None:
@@ -503,6 +512,9 @@ class Host(Service):
             return self.kv.get("site/" + name, path)
         if self.kv.get("size/" + name, path) is None:
             return None
+        held = self.kv.get("held/" + name, path)
+        if held is not None:
+            return held
         hit = self._recent.get((name, path))
         if hit is None:
             hit = self.bucket.under(name + "/").get(path)
@@ -521,13 +533,22 @@ class Host(Service):
             if delta > 0 and site.get("bytes", 0) + delta > self.quota:
                 raise ServiceError("this site is full (its quota on this host)")
             self._recent.pop((name, path), None)
-            if data is None:
-                self.bucket.under(name + "/").delete(path)
-                self.kv.delete("size/" + name, path)
+            if data is None or self._verdict(name, site, path, data) is not None:
+                self.bucket.under(name + "/").delete(path)  # (withheld: kept here, out of the bucket)
+                if data is None:
+                    self.kv.delete("size/" + name, path)
+                    self.kv.delete("held/" + name, path)
+                    self._stand_out(name, path)
+                else:
+                    self.kv.put("held/" + name, path, data)
+                    self.kv.put("size/" + name, path, str(len(data)).encode())
+                self._folder_redirect(name, path, False)
             else:
                 self.bucket.under(name + "/").put(path, data, _object_type(path, data))
                 self.kv.put("size/" + name, path, str(len(data)).encode())
-            self._folder_redirect(name, path, data is not None)
+                self.kv.delete("held/" + name, path)
+                self._stand_out(name, path)
+                self._folder_redirect(name, path, True)
             site["bytes"] = max(0, site.get("bytes", 0) + delta)
             site["_delta"] = site.get("_delta", 0) + delta
             if self.copy is not None:
@@ -547,8 +568,9 @@ class Host(Service):
         if self.bucket is not None:  # (a copy where readers read; the store stays the authority)
             try:
                 b = self.bucket.under(name + "/")
-                b.delete(path) if data is None else b.put(path, data)
-                self._folder_redirect(name, path, data is not None)
+                there = data is not None and self._verdict(name, site, path, data) is None
+                b.put(path, self._public(name, path, data)) if there else b.delete(path)
+                self._folder_redirect(name, path, there)
             except Exception:
                 if expect is not False:  # (the swap didn't reach readers: undone, so the device tries again)
                     self.kv.cas(ns, path, old, data)
@@ -652,7 +674,16 @@ class Host(Service):
             raise ServiceError("bad request")
         if self.withheld(name, path):
             return None
-        return self._file(name, path)
+        return self._reader_file(name, path)
+
+    def _reader_file(self, name: str, path: str) -> bytes | None:
+        """A site's file as readers get it: a withheld pack's stand-in, and the catalog naming
+        stand-ins in place of the packs they stand for (as the bucket has them)."""
+        got = self.kv.get("standin/" + name, path)
+        if got is not None:
+            return got
+        data = self._file(name, path)
+        return self._public(name, path, data) if data is not None else None
 
     # -- moderation (coulomb.moderation) --
     #
@@ -662,8 +693,10 @@ class Host(Service):
     # (path -> decision), so serving costs one lookup; the site's markers ("modmark/<name>/")
     # screen what it publishes next, so a page made again with the object in it is withheld too.
     # Files are indexed by hash as they're written ("modhash"), so a decision about a hash
-    # finds every identical copy at once. Nothing is deleted: the author's next publish, or
-    # the decision being lifted, decides what's served.
+    # finds every identical copy at once. With a bucket (readers read it directly), a withheld
+    # file is taken out of it and kept in the store ("held/<name>" for the files only the bucket
+    # had), so the author still has it and a lifted decision puts it back. Nothing is lost:
+    # the author's next publish, or the decision being lifted, decides what's served.
 
     def moderate(self, mod) -> None:
         self.mod = mod
@@ -700,16 +733,117 @@ class Host(Service):
         h = hashlib.sha256(data).hexdigest()
         self.kv.put("modhash", f"{h}/{name}/{path}", b"")
         self.kv.put("modpath/" + name, f"{path}\n{h}", b"")
-        did = self.mod.withheld_hash(bytes.fromhex(h))
+        did = self._verdict(name, site, path, data)
+        if did is not None:
+            self.kv.put("modsite/" + name, path, did.encode())
+            self.mod.keep(did, f"{name}/{path}", data)
+            self._hold(name, path, data)
+        elif old is not None:
+            self.kv.delete("modsite/" + name, path)
+            self._unhold(name, path)
+
+    def _verdict(self, name: str, site: dict, path: str, data: bytes) -> str | None:
+        """The decision withholding this file's content here, if one does (nothing written)."""
+        if self.mod is None:
+            return None
+        did = self.mod.withheld_hash(hashlib.sha256(data).digest())
         if did is None:
             marks = self._markers(name)
             if marks:
                 did = next((marks[o] for o in _carried(site["iid"], path, data, marks)), None)
-        if did is not None:
-            self.kv.put("modsite/" + name, path, did.encode())
-            self.mod.keep(did, f"{name}/{path}", data)
-        elif old is not None:
-            self.kv.delete("modsite/" + name, path)
+        return did
+
+    def _hold(self, name: str, path: str, data: bytes) -> None:
+        """A withheld file out of the bucket (readers can't get it there), kept in the store."""
+        if self.bucket is None:
+            return
+        if self._bulk(path):
+            self.kv.put("held/" + name, path, data)
+            self._recent.pop((name, path), None)
+        self.bucket.under(name + "/").delete(path)
+        self._folder_redirect(name, path, False)
+        self._stand_in(name, path, data)
+
+    def _unhold(self, name: str, path: str) -> None:
+        """A file no longer withheld: back in the bucket."""
+        if self.bucket is None:
+            return
+        if self._bulk(path):
+            data = self.kv.get("held/" + name, path)
+            if data is None:
+                return
+            self.bucket.under(name + "/").put(path, data, _object_type(path, data))
+            self.kv.delete("held/" + name, path)
+            self._stand_out(name, path)
+        else:
+            data = self.kv.get("site/" + name, path)
+            if data is None:
+                return
+            self.bucket.under(name + "/").put(path, self._public(name, path, data))
+        self._folder_redirect(name, path, True)
+
+    # A pack can't be edited (readers check it against its digest), and a site's older records
+    # are only in packs (`sync.packed_record`), so a withheld pack out of the bucket would hide
+    # every other record in it too. In its place goes a stand-in: the same items less what's
+    # withheld, a pack of its own digest ("standin/<name>": its path -> bytes, also in the
+    # bucket), which the bucket's copy of the catalog names instead ("standfor/<name>": the
+    # withheld pack's path -> {"path", "d", "size"} of its stand-in, or {} when nothing in it
+    # is left to stand in). The store keeps the catalog as the site wrote it.
+
+    def _stand_in(self, name: str, path: str, data: bytes) -> None:
+        if not _is_pack(path) or self.bucket is None or self.mod is None:
+            return
+        from .ids import object_id
+        from .pack import PackError, make_pack, open_pack, pack_path
+
+        site = self.kv.getc(self.NS, "site/" + name)
+        try:
+            items = open_pack(data)
+        except PackError:
+            items = []
+        marks = self._markers(name)
+
+        def out(kind, b):
+            return kind in ("record", "blob") and (
+                object_id(site["iid"], kind, b) in marks
+                or self.mod.withheld_hash(hashlib.sha256(b).digest()) is not None)
+
+        kept = [(k, b) for k, b in items if not out(k, b)]
+        self._stand_out(name, path, refresh=False)
+        entry: dict = {}
+        if kept and len(kept) < len(items):  # (all of it left out, or none of it: nothing stands in)
+            d2, data2 = make_pack(kept)
+            p2 = pack_path(d2)
+            self.kv.put("standin/" + name, p2, data2)
+            if self.kv.get("size/" + name, p2) is None:  # (not one of the site's own packs already)
+                self.bucket.under(name + "/").put(p2, data2, _object_type(p2, data2))
+            entry = {"path": p2, "d": d2, "size": len(data2)}
+        self.kv.put("standfor/" + name, path, encode(entry))
+        self._refresh_catalog(name)
+
+    def _stand_out(self, name: str, path: str, refresh: bool = True) -> None:
+        """A pack no longer withheld, or gone: its stand-in goes, and the catalog names it again."""
+        raw = self.kv.get("standfor/" + name, path)
+        if raw is None:
+            return
+        self.kv.delete("standfor/" + name, path)
+        p2 = decode(raw).get("path")
+        if p2 and not any(decode(v).get("path") == p2 for _, v in self.kv.scan("standfor/" + name)):
+            self.kv.delete("standin/" + name, p2)
+            if self.bucket is not None and self.kv.get("size/" + name, p2) is None:
+                self.bucket.under(name + "/").delete(p2)
+        if refresh:
+            self._refresh_catalog(name)
+
+    def _refresh_catalog(self, name: str) -> None:
+        from .pack import CATALOG
+
+        data = self.kv.get("site/" + name, CATALOG)
+        if data is not None and self.bucket is not None:
+            self.bucket.under(name + "/").put(CATALOG, self._public(name, CATALOG, data))
+
+    def _public(self, name: str, path: str, data: bytes) -> bytes:
+        return public_catalog(self.kv, name, path, data)
 
     def _site_of(self, iid: bytes) -> tuple[str, dict] | None:
         mine = self.kv.get(self.NS, "iid/" + iid.hex())
@@ -743,6 +877,7 @@ class Host(Service):
                     if data is not None and any(True for _ in _carried(site["iid"], path, data, marks)):
                         self.kv.put("modsite/" + name, path, did.encode())
                         self.mod.keep(did, f"{name}/{path}", data)
+                        self._hold(name, path, data)
                         self._purge_root(name, path)  # (or the edge keeps serving it)
             else:
                 for k, v in self.kv.scan("modmark/" + name):
@@ -760,6 +895,7 @@ class Host(Service):
                     data = self._file(name, path)
                     if data is not None:
                         self.mod.keep(did, f"{name}/{path}", data)
+                        self._hold(name, path, data)
                     self._purge_root(name, path)
             if not on:
                 for name in names:
@@ -785,6 +921,9 @@ class Host(Service):
                 data = self._file(name, path)
                 if data is not None:
                     self._screen(name, site, path, data)
+                    if self.kv.get("modsite/" + name, path) is None:
+                        self._unhold(name, path)
+                        self._purge_root(name, path)
 
     def _embeds(self, name: str, oid: bytes) -> list[bytes]:
         """The objects a record embeds (a post's images): withheld with it."""
@@ -829,7 +968,7 @@ class Host(Service):
         if valid_path(path) and self.withheld(name, path):
             return 451, {"Cache-Control": "no-cache", "Content-Type": "text/plain; charset=utf-8", **SITE_HEADERS}, \
                 b"Not available on this server."
-        data = self._file(name, path) if valid_path(path) else None
+        data = self._reader_file(name, path) if valid_path(path) else None
         if data is None and valid_path(path + "/index.html") and self._file(name, path + "/index.html") is not None:
             last = urllib.parse.quote(path.rpartition("/")[2])  # (a folder, without its slash)
             return 301, {"Location": f"{last}/", "Cache-Control": "max-age=3600", **SITE_HEADERS}, b""
@@ -838,6 +977,36 @@ class Host(Service):
         return 200, {"Content-Type": layout.content_type(path),
                      "Cache-Control": layout.cache_control(path, self.cdn is not None),
                      **SITE_HEADERS}, data
+
+
+def _is_pack(path: str) -> bool:
+    return path.startswith(layout.ROOT + "p/") and not path.endswith("catalog.cbor")
+
+
+def public_catalog(kv: KV, name: str, path: str, data: bytes) -> bytes:
+    """The catalog as readers get it (`Host._stand_in`): withheld packs' stand-ins in their
+    place, and none for a pack with nothing left to stand in. Any other file: as it is."""
+    from .pack import CATALOG, make_catalog, pack_path
+
+    if path != CATALOG:
+        return data
+    subs = {k: decode(v) for k, v in kv.scan("standfor/" + name)}
+    if not subs:
+        return data
+    try:
+        c = decode(data, 4 * 1024 * 1024)
+        packs = c["packs"]
+        assert isinstance(packs, list)
+    except (ValueError, KeyError, TypeError, AssertionError):
+        return data
+    out = []
+    for e in packs:
+        sub = subs.get(pack_path(e["d"])) if isinstance(e, dict) and isinstance(e.get("d"), bytes) else None
+        if sub is None:
+            out.append(e)
+        elif sub.get("d"):
+            out.append({**e, "d": sub["d"], "size": sub["size"]})
+    return make_catalog(out)
 
 
 def _candidate(path: str, marks: dict) -> bool:

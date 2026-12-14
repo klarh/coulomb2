@@ -24,6 +24,8 @@
           - ansible_facts.distribution in ['Debian', 'Ubuntu']
           - ansible_facts.python.version.major == 3 and ansible_facts.python.version.minor >= 12
           - coulomb_sites_storage in ['b2', 'local']
+          - coulomb_sites_front in ['caddy', 'cloudflare']
+          - coulomb_sites_front == 'caddy' or coulomb_sites_storage == 'b2'
           - coulomb_sites_domain | length == 0 or coulomb_sites_storage != 'b2' or
             [coulomb_b2_region, coulomb_b2_sites_bucket, coulomb_b2_sites_key_id, coulomb_b2_sites_key] is all
           - not coulomb_backup | bool or [coulomb_backup_remote, coulomb_backup_age_recipient] is all
@@ -31,7 +33,8 @@
         fail_msg: >-
           Check inventory/host_vars/{{ inventory_hostname }}/vars.yml against examples/vars.yml.
           This needs Debian 13 or Ubuntu 24.04 or later (Python 3.12+), coulomb_domain,
-          the four coulomb_b2_* settings for sites in B2, and coulomb_backup_remote and
+          the four coulomb_b2_* settings for sites in B2 (and B2 for coulomb_sites_front
+          cloudflare), and coulomb_backup_remote and
           coulomb_backup_age_recipient for backups.
         quiet: true
       tags: always

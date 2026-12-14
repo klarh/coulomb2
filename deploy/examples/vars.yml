@@ -23,6 +23,12 @@ coulomb_b2_sites_key_id: "005..."
 coulomb_b2_sites_key: !vault |
   $ANSIBLE_VAULT;1.1;AES256
   ...
+# Once readers come, have Cloudflare serve the bucket instead of this host's
+# Caddy (README, "Sites through Cloudflare"):
+# coulomb_sites_front: cloudflare
+# coulomb_cdn: "cloudflare:ZONE_ID"
+# coulomb_cdn_token: !vault |
+#   ...
 # Or keep them on the server's disk instead:
 # coulomb_sites_storage: local
 

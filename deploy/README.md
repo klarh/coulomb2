@@ -95,13 +95,56 @@ To restore, on a fresh server after `./run setup`:
 
 ## Sites in B2
 
-coulomb writes each published site's files to the bucket, and Caddy serves
-`https://sites…/` from it, sending a folder's address on as its `index.html`
-(B2 has no index pages; coulomb writes a small page at each folder's address
-without its slash that sends it on). Downloads from B2 are free up to three times what
-you store each month, and without limit through Cloudflare's CDN; set
-`coulomb_cdn` and `coulomb_cdn_token` to have coulomb purge it on publish.
-The bucket is where the sites' files live (see Backups).
+coulomb writes each published site's files to the bucket, and the bucket is
+where they live (see Backups). Withheld files (moderation) are taken out of
+the bucket and kept on the server; a withheld pack is replaced there by a
+stand-in without what's withheld, so the rest of the site stays readable.
+
+Make the bucket public, and give it a CORS rule so pages and apps on other
+addresses can read the sites (they're public files; coulomb itself sends
+`Access-Control-Allow-Origin: *` for them): in B2's web console, the
+bucket's CORS Rules, "Share everything in this bucket with all origins",
+for the S3-compatible API.
+
+Something has to serve `https://sites…/` from the bucket, adding what B2
+can't: a folder's address sent on as its `index.html` (coulomb also writes
+a small page at each folder's address without its slash), and the headers
+coulomb serves sites with (a sandbox, since a site's owner can publish any
+script; no type sniffing; CORS). `coulomb_sites_front` picks what:
+
+- `caddy` (the default): this host's Caddy proxies the bucket. Simple, but
+  every read of every site passes through this host.
+- `cloudflare`: Cloudflare serves the bucket itself and this host isn't on
+  that path at all. Recommended once sites have readers.
+
+B2's downloads are free up to three times what you store each month, and
+without limit through Cloudflare (a Bandwidth Alliance partner).
+
+### Sites through Cloudflare
+
+Once, in the Cloudflare dashboard for the zone of `coulomb_sites_domain`
+(the Free plan has all of it):
+
+1. DNS: a proxied (orange cloud) CNAME from the sites name to the bucket's
+   download host, `f00N.backblazeb2.com` (the bucket's "Friendly URL" shows
+   which N).
+2. Rules → Transform Rules → Rewrite URL, for requests to the sites name:
+   the path rewritten dynamically to
+   `concat("/file/BUCKET", http.request.uri.path)`, and a second rule
+   before it, for paths ending in `/`, to
+   `concat("/file/BUCKET", http.request.uri.path, "index.html")`.
+3. Rules → Transform Rules → Modify Response Header, for the sites name:
+   set `Content-Security-Policy` to
+   `sandbox; default-src 'none'; img-src 'self' data:; style-src 'self'; media-src 'self'; base-uri 'none'; form-action 'none'`,
+   `X-Content-Type-Options` to `nosniff`, and
+   `Access-Control-Allow-Origin` to `*`.
+4. An API token that can purge this zone's cache, as `coulomb_cdn_token`,
+   with `coulomb_cdn: "cloudflare:ZONE_ID"`, so a publish shows at once.
+
+Then set `coulomb_sites_front: cloudflare` and run `./run setup`: Caddy
+stops answering for the sites name, and coulomb keeps writing the bucket
+and purging the cache. Check a page's headers with
+`curl -sI https://sites…/NAME/`.
 
 ## What isn't here yet
 

@@ -961,6 +961,8 @@ def admin(argv) -> int:
     p.add_argument("--key")
     p.add_argument("--store", default="memory:")
     p.add_argument("--roles", default="all")
+    p.add_argument("--sites-s3", metavar="URL", help="the sites' bucket, as the server's (drop and mod change it)")
+    p.add_argument("--sites-s3-region", default="auto")
     p.add_argument("--config", metavar="FILE")
     _with_config(p, argv[1:])
     a = p.parse_args(argv[1:])
@@ -970,9 +972,20 @@ def admin(argv) -> int:
         print("give the server's --store (or --dev DIR): an in-memory server can't be reached from here")
         return 2
     kv = open_kv(a.store, now_ms)
+    bucket = None
+    if argv[0] in ("drop", "mod"):  # (they change the sites' files: where readers read them too)
+        from .host import SiteFiles
+
+        if a.sites_s3:
+            bucket = sites_bucket(a.sites_s3, a.sites_s3_region)
+        elif SiteFiles(kv).in_bucket():
+            print("this server's sites are in a bucket: give --sites-s3 (or the --config that has it), "
+                  "with COULOMB_S3_KEY and COULOMB_S3_SECRET in the environment")
+            return 2
     public = (kv.get("server", "public_url") or b"http://localhost:8080/").decode()
     roles = make_roles(server_key(a), kv, None, [r for r in (ROLES if a.roles == "all" else a.roles.split(",")) if r not in AGG_ROLES],
-                       public_url=public, sites_url=(kv.get("server", "sites_url") or b"").decode() or None)
+                       public_url=public, sites_url=(kv.get("server", "sites_url") or b"").decode() or None,
+                       bucket=bucket)
     host = roles.get("/host")
     if not isinstance(host, Host):
         print("this server has no content host role")

@@ -9,11 +9,20 @@
 	encode zstd gzip
 	reverse_proxy {{ coulomb_listen }}
 }
-{% if coulomb_sites_domain %}
+{% if coulomb_sites_domain and not (coulomb_sites_storage == 'b2' and coulomb_sites_front == 'cloudflare') %}
 
 {{ coulomb_sites_domain }} {
 	encode zstd gzip
 {% if coulomb_sites_storage == 'b2' %}
+	# As coulomb serves sites itself (coulomb/host.py SITE_HEADERS, serve.py CORS):
+	# a site's owner can publish any file, scripts included, so pages run
+	# sandboxed, and nothing is sniffed as another type.
+	header {
+		Content-Security-Policy "{{ coulomb_site_csp }}"
+		X-Content-Type-Options nosniff
+		Access-Control-Allow-Origin *
+		defer
+	}
 	# The files are in a public B2 bucket, which has no index pages: a
 	# folder's address is sent on as its index.html.
 	route {
@@ -22,8 +31,11 @@
 		rewrite * /{{ coulomb_b2_sites_bucket }}{path}
 		reverse_proxy https://s3.{{ coulomb_b2_region }}.backblazeb2.com {
 			header_up Host {upstream_hostport}
+			header_up -Authorization
+			header_up -Cookie
 			header_down -X-Amz-Request-Id
 			header_down -X-Amz-Id-2
+			header_down -X-Amz-Version-Id
 		}
 	}
 {% else %}

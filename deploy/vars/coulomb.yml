@@ -39,3 +39,9 @@ coulomb_env: >-
       if coulomb_sites_domain and coulomb_sites_storage == 'b2' else {})
      | combine({'COULOMB_CDN_TOKEN': coulomb_cdn_token} if coulomb_cdn else {})
      | combine(coulomb_env_extra) }}
+
+# The sandbox coulomb serves sites under (coulomb/host.py SITE_HEADERS; a test keeps them
+# the same), for whatever serves them from the bucket instead.
+coulomb_site_csp: >-
+  sandbox; default-src 'none'; img-src 'self' data:; style-src 'self';
+  media-src 'self'; base-uri 'none'; form-action 'none'

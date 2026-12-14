@@ -3432,8 +3432,11 @@ Its decisions are records of its own, not labels in anyone's repository.
   owner's site carry it: its record, packs holding it (opened, item ids compared), and published
   pages naming its digest. The record's embeds (images) are withheld with it. Those paths answer
   451; the site's markers screen each later write, so a page published again with it in is
-  withheld too. Nothing is deleted. A pack that can't be read is skipped by readers, who fall
-  back to single files, so withholding never breaks a reader's sync of everything else.
+  withheld too. Nothing is deleted: with sites in a bucket, a withheld file is taken out of the
+  bucket and kept on the host, and put back if the decision is lifted. Older records live only
+  in packs, so a withheld pack gets a stand-in, the same items less what's withheld under a
+  digest of its own, and the catalog readers get names the stand-in in its place (the store
+  keeps the catalog the site wrote). Withholding never breaks a reader's sync of everything else.
 - *hash* (sha256 of a file), *withhold*: every identical copy on any site. Files are indexed
   by hash as they're written (`modhash`), so this is one lookup, not a scan.
 - *room*, *withhold*: not listed, read or posted to on this sequencer; hidden in the web app.
