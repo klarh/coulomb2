@@ -208,7 +208,8 @@ class ChatAPI:
 
     @api(read_only=True, needs="read-private")
     def group(self, gid: str, limit: int | None = None, before: str | None = None, after: str | None = None) -> dict:
-        """{"id", "name", "code", "members": [{"identity", "name", "me"}],
+        """{"id", "name", "code", "schedule", "circle", "root" (a circle group:
+        the circle whose rooms it's among), "room", "space", "members": [{"identity", "name", "me"}],
         "messages": [{"id", "at", "mine", "text", "from", "name"} or {"id",
         "at", "notice"}] (all, or a page: as `conversation_page`), "older"}."""
         g = self.chat.group(gid)
@@ -224,7 +225,9 @@ class ChatAPI:
             if name is not None:
                 m["name"] = name
             msgs.append(m)
-        return {"id": g["id"], "name": g["name"], "code": g["code"], "space": bool(g.get("space")), "members": sorted(
+        return {"id": g["id"], "name": g["name"], "code": g["code"], "space": bool(g.get("space")),
+            "schedule": g.get("schedule"), "circle": g.get("circle"), "root": g.get("root"),
+            "room": bool(g.get("room")), "about": g.get("about", ""), "members": sorted(
             members, key=lambda x: (not x["me"], x["name"].lower() or x["identity"])), "messages": msgs,
             "older": older, "from": first}
 

@@ -1261,6 +1261,61 @@ def test_circles(server):
     assert "1 members" in page
 
 
+def test_circle_rooms_web(server):
+    """Rooms in a circle's chat (C.G.3): tabs above it, a page to make one,
+    public (every member) or private (only those picked), kept in the space."""
+    bs, ids = _three(server)
+    a, b, c = bs["alice"], bs["bob"], bs["carol"]
+    _, page = a.post("/app/circles/create", name="Family Trip", back="/app/circles")
+    cid = re.search(r"/app/circle/([0-9a-f]{32})", page).group(1)
+    for who in ("bob", "carol"):
+        a.post("/app/circles/add", id=cid, pick=ids[who], history="1", back=f"/app/circle/{cid}/members")
+    server.web.sync_all(wait=True)
+    gid = f"circle-{cid}"
+    _, page = a.get(f"/app/groups/{gid}")
+    assert "chat-rooms" in page and f"href='/app/groups/new-room/{gid}'>+ Room</a>" in page
+    _, page = a.get(f"/app/groups/new-room/{gid}")
+    assert "Create room" in page and "<span class=space-title>🔒 Family Trip</span>" in page  # (in the space)
+    boxes = dict(re.findall(r"name=(who-\d+) value='([^']+)'", page))
+    assert set(boxes.values()) == {ids["bob"], ids["carol"]}
+
+    # a room every member sees
+    _, page = a.post("/app/groups/new-room", group=gid, name="Planning", about="dates and tickets",
+                     back=f"/app/groups/new-room/{gid}")
+    rid = re.search(r"name=group value='([^']+)'", page).group(1)
+    assert rid.startswith(gid + ".") and "chat-split alone" in page and "Planning" in page
+    assert f"<a href='/app/groups/{rid}' class=on># Planning</a>" in page
+    a.post("/app/groups/send", group=rid, text="flights on friday?", back="/app/groups/" + rid)
+
+    # a private one: alice and bob only
+    bob_box = next(k for k, v in boxes.items() if v == ids["bob"])
+    _, page = a.post("/app/groups/new-room", group=gid, name="Surprise", private="1",
+                     **{bob_box: ids["bob"]}, back=f"/app/groups/new-room/{gid}")
+    pid = re.search(r"name=group value='([^']+)'", page).group(1)
+    assert pid != gid and "# 🔒 Surprise" in page
+    assert "<span class=space-title>🔒 Family Trip</span>" in page  # (still in the space)
+    a.post("/app/groups/send", group=pid, text="cake for mom", back="/app/groups/" + pid)
+    for _ in range(2):
+        server.web.sync_all(wait=True)
+
+    _, page = b.get(f"/app/groups/{gid}")
+    assert "# Planning" in page and "# 🔒 Surprise" in page
+    _, page = b.get("/app/groups/" + rid)
+    assert "flights on friday?" in page
+    _, page = b.get("/app/groups/" + pid)
+    assert "cake for mom" in page
+    assert "Surprise" not in b.get("/app/messages")[1].split("<main")[1]  # (a space's rooms stay in it)
+
+    _, page = c.get(f"/app/groups/{gid}")
+    assert "# Planning" in page and "Surprise" not in page
+    assert "flights on friday?" in c.get("/app/groups/" + rid)[1]
+    assert "cake for mom" not in c.get("/app/groups/" + pid)[1]
+
+    # only in a circle's own group
+    _, page = a.get(f"/app/groups/new-room/{rid}")
+    assert "Rooms are made in a circle" in page
+
+
 def test_one_post_of_a_page(server):
     """X-Part "#<id>": just that element of the page (a reaction asks for its post)."""
     alice = Browser(server)

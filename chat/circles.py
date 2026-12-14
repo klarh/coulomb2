@@ -197,18 +197,28 @@ class CircleChats:
     def group(self, gid: str) -> dict:
         cid, rid = self._room(gid)
         r = self.circles.roster(cid)
+        top = r.get("parent") or cid  # (the circle whose rooms these are: a private room's parent)
+        try:
+            top_kind = self.circles.roster(top)["kind"] if top != cid else r["kind"]
+        except (CircleError, KeyError, ValueError):
+            top_kind = None
         g = {"id": gid, "name": r["name"], "members": r["members"], "kind": "circle", "schedule": "epoch", "code": None,
              "admins": r["admins"], "rotate": r["rotate"], "circle": PREFIX + cid.hex(),
-             "parent": PREFIX + r["parent"].hex() if r.get("parent") else None,
-             "space": r["kind"] == "posts"}  # (a circle's own chat, shown in its space)
+             "parent": PREFIX + r["parent"].hex() if r.get("parent") else None, "root": PREFIX + top.hex(),
+             "room": bool(r.get("parent")),
+             "space": top_kind == "posts"}  # (a space's chat and rooms, shown in the space)
         if rid != cid:
             room = self.history.circle_room(cid, rid)
-            g |= {"name": room["name"], "about": room["about"], "room": True, "space": False}
+            g |= {"name": room["name"], "about": room["about"], "room": True}
         return g
 
     def groups(self) -> list[dict]:
+        """Messages' groups: group chats and their rooms (a space's rooms stay in the space)."""
         out = []
+        spaces = {c["cid"] for c in self.circles.list() if c["kind"] == "posts"}
         for c in self.joined():
+            if c.get("parent") in spaces:
+                continue
             for room in self.rooms(PREFIX + c["cid"].hex(), private=False):
                 gid = room["id"]
                 x = self.latest(gid)

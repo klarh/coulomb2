@@ -2090,9 +2090,13 @@ class Web:
         def look():
             spaces = acct.p.spaces()
             here = None
-            m = re.match(r"/app/(?:circle/|groups/circle-)([0-9a-f]{32})", path)
+            m = re.match(r"/app/(?:circle/|groups/(?:new-room/)?circle-)([0-9a-f]{32})", path)
             if m:
                 here = m.group(1)
+                if here not in {s["id"] for s in spaces}:  # (a space's private room: in the space)
+                    c = next((c for c in acct.p.circles(None) if c["id"] == here), None)
+                    up = c.get("parent") if c else None
+                    here = (up.hex() if isinstance(up, bytes) else up) or here
             else:
                 m = re.match(r"/app/(?:post|edit|quote)/([^/?#]+)", path)
                 here = acct.p.circle_of(urllib.parse.unquote(m.group(1))) if m else None

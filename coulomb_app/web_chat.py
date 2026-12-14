@@ -9,6 +9,7 @@ making one needs a sequencer) -- and one conversation screen for all three.
     /app/info/<kind>/<id>      who's in it, its address, moderation, leaving
     /app/menu/<kind>/<id>?m=   a message's actions (opened in place by the script)
     /app/new-chat              message someone, new group, new room, find rooms
+    /app/groups/new-room/<id>  a room in a circle group (every member sees it, or a private one)
 
 On a wide screen a conversation shows the list beside it. A chat shows its
 newest messages (?n= for more). Replying and editing happen in the box at the
@@ -93,6 +94,8 @@ class Chat(Part):
             return page("New", acct.run(self._new_chat, acct, sess))
         if parts == ["groups", "new"]:
             return page("New group", acct.run(self._new_group, acct, sess))
+        if parts[0] == "groups" and arg.startswith("new-room/"):
+            return page("New room", acct.run(self._new_circle_room, acct, sess, arg[len("new-room/"):]))
         if parts[0] == "groups" and arg:
             return page("Group", acct.run(self._group, acct, sess, arg, query))
         if parts == ["rooms", "new"]:
@@ -137,6 +140,7 @@ class Chat(Part):
             "groups/add": (lambda: p.group_add(gid, form["identity"]), "Added."),
             "groups/remove": (lambda: p.group_remove(gid, form["identity"]), "Removed."),
             "groups/leave": (lambda: self._leave(acct, gid), None),
+            "groups/new-room": (lambda: self._create_circle_room(acct, form), None),
             "rooms/new": (lambda: self._go_room(acct.p.create_room(form.get("name", ""), form.get("about", ""),
                                                                    bool(form.get("listed")))), None),
             "rooms/hide": (lambda: p.room_hide(form["room"], form["msg"], form.get("on") == "1"), None),
@@ -562,7 +566,8 @@ class Chat(Part):
             msgs = g["messages"]
             for m in msgs:
                 m["who"] = "You" if m.get("mine") else _who(m.get("name") or "", m.get("from") or "", local)
-            space = cid[len("circle-"):] if g.get("space") else None  # (a circle's own chat, in its space)
+            root = g.get("root")  # (a circle group: the circle whose rooms these are)
+            space = root[len("circle-"):] if g.get("space") and root else None  # (a space's chat, in the space)
             def find_group(ref):
                 m = next((m for m in msgs if str(m.get("ref") or "") == ref and "notice" not in m), None) \
                     or (p.find_message(cid, ref) if ref else None)
@@ -574,7 +579,9 @@ class Chat(Part):
 
             return {"kind": kind, "cid": cid, "msgs": msgs, "older": g["older"], "from": g["from"],
                     "find": find_group,
-                    "here": here, "names": True, "extra": "" if space else self._health(acct, sess, cid, here),
+                    "here": here, "names": True,
+                    "extra": (self._room_bar(acct, root, cid) if root else "")
+                    + ("" if space else self._health(acct, sess, cid, here)),
                     "space": space,
                     "head": self._head(g["name"] or "Unnamed group", True,
                                        f"{len(g['members'])} in the group · end-to-end encrypted",
@@ -725,6 +732,54 @@ class Chat(Part):
                 "<input type=hidden name=back value=/app/groups/new>"
                 "<label>Name <input name=name maxlength=80 placeholder='e.g. Book club'></label>"
                 f"{keys}<h2>Who's in it</h2>{who}<button>Create group</button></form>")
+
+    @staticmethod
+    def _room_bar(acct: Account, root: str, current: str) -> str:
+        """A circle's rooms, as tabs above its chat (C.G.3): its default room,
+        the rooms every member sees, the private rooms I'm in; and a new one."""
+        try:
+            rooms = acct.p.group_rooms(root)["rooms"]
+        except ValueError:
+            return ""
+        tabs = "".join(
+            f"<a href='/app/groups/{urllib.parse.quote(r['id'])}'{' class=on' if r['id'] == current else ''}>"
+            + ("# " if i else "") + ("🔒 " if r["private"] and i else "") + f"{_e(r['name'] or 'Unnamed')}</a>"
+            for i, r in enumerate(rooms))
+        return (f"<nav class='chat-tabs chat-rooms' aria-label=Rooms>{tabs}"
+                f"<a class=new-room href='/app/groups/new-room/{urllib.parse.quote(root)}'>+ Room</a></nav>")
+
+    def _new_circle_room(self, acct: Account, sess: Session, gid: str) -> str:
+        p = acct.p
+        try:
+            g = p.group(gid, limit=1)
+        except ValueError as e:
+            return f"<p class=err>{_e(e)}</p>"
+        if not g.get("root") or g["root"] != gid:
+            return "<p class=err>Rooms are made in a circle's group.</p>"
+        local = self.web.local_names()
+        others = [m for m in g["members"] if not m["me"]]
+        who = "".join(f"<label class=check><input type=checkbox name=who-{i} value='{_e(m['identity'])}'> "
+                      f"{_e(_who(m['name'], m['identity'], local))}</label>" for i, m in enumerate(others))
+        back = "/app/groups/" + urllib.parse.quote(gid)
+        return (f"<p><a href='{back}'>← {_e(g['name'] or 'Back')}</a></p>"
+                f"<form method=post action=/app/groups/new-room>{csrf(sess)}"
+                f"<input type=hidden name=group value='{_e(gid)}'>"
+                f"<input type=hidden name=back value='/app/groups/new-room/{urllib.parse.quote(gid)}'>"
+                "<label>Name <input name=name maxlength=100 required placeholder='e.g. Planning'></label>"
+                "<label>About <input name=about maxlength=1000 placeholder='optional'></label>"
+                f"<label class=check><input type=checkbox name=private value=1> Private: only the people "
+                f"I pick below can see it</label>"
+                + (f"<h2>Who's in a private room</h2>{who}" if who else "")
+                + f"<p class=muted>Otherwise everyone in {_e(g['name'] or 'the circle')} sees the room. "
+                "Either way, nobody outside the circle can.</p><button>Create room</button></form>")
+
+    def _create_circle_room(self, acct: Account, form: dict) -> dict:
+        private = bool(form.get("private"))
+        who = [v for k, v in form.items() if k.startswith("who-")] if private else []
+        rid = acct.p.create_group_room(form.get("group", ""), form.get("name", ""), form.get("about", ""),
+                                       private, who)["id"]
+        acct.last_group = rid
+        return {"go": "/app/groups/" + urllib.parse.quote(rid)}
 
     def _group(self, acct: Account, sess: Session, gid: str, query: dict) -> str:
         self._receive(acct, 3)
@@ -1006,6 +1061,8 @@ CSS = (".chat-health{margin:.2rem 0 .6rem;font-size:.9rem;color:var(--muted)}.ch
        ".chat-top{display:flex;align-items:center;gap:1rem;margin:.6rem 0}.chat-top .new-chat{margin-left:auto}"
        ".chat-tabs{display:flex;gap:.9rem}.chat-tabs a{text-decoration:none}.chat-tabs a.on{font-weight:600;"
        "border-bottom:2px solid var(--accent)}"
+       ".chat-rooms{flex-wrap:wrap;font-size:.9rem;margin:-.2rem 0 .6rem;padding-bottom:.3rem;"
+       "border-bottom:1px solid var(--line)}.chat-rooms .new-room{margin-left:auto;color:var(--muted)}"
        ".chat-rows{display:flex;flex-direction:column;border-top:1px solid var(--line)}"
        ".chat-row{display:flex;gap:.6rem;align-items:baseline;padding:.55rem .3rem;border-bottom:1px solid var(--line);"
        "color:var(--fg);text-decoration:none}.chat-row:hover{background:var(--card)}.chat-row.on{background:var(--chip)}"
