@@ -132,7 +132,7 @@ def test_inbox_service_and_witnesses_from_the_app(tmp_path):
     assert alice.conversation(a, bob_id)[0]["via"] == "inbox" and inbox.items(parse_identity(bob_id)) == {}
 
 
-@pytest.mark.parametrize("kind", ["mls", "circle"])
+@pytest.mark.parametrize("kind", ["mls", "circle", "static"])
 def test_groups_from_the_app(tmp_path, kind):
     """Alice starts a group with Bob and Carol, who don't follow each other:
     each still reads the other's messages (the group says where they are).
@@ -167,14 +167,15 @@ def test_groups_from_the_app(tmp_path, kind):
     sync("alice", "bob", "carol")
     A, a = cl["alice"], ids["alice"]
     assert A.groups(a)["can_create"] and A.groups(a)["kind"] == "circle"  # no sequencer: still groups
+    assert "mls" not in A.groups(a)["schedules"]
     if kind == "mls":
         A.set_services(a, [{"kind": "sequencer", "url": "https://seq.example/", "key": b32(seq.key.public)}])
-        assert A.groups(a)["kind"] == "mls"
-    gid = A.create_group(a, "Trio", [me["bob"], me["carol"]])["id"]
+        assert A.groups(a)["schedules"] == ["epoch", "mls", "pairwise"]  # (a group's key schedule: chosen)
+    gid = A.create_group(a, "Trio", [me["bob"], me["carol"]], {"mls": "mls", "circle": "epoch", "static": "pairwise"}[kind])["id"]
     A.flush()
     sync("bob", "carol", "bob")
     assert [(g["name"], g["kind"]) for g in cl["bob"].groups(ids["bob"])["groups"]] == [("Trio", kind)]
-    assert (A.group(a, gid)["code"] is None) == (kind == "circle")
+    assert (A.group(a, gid)["code"] is None) == (kind != "mls")
 
     cl["carol"].send_group(ids["carol"], gid, "hi from carol")
     sync("carol", "bob")

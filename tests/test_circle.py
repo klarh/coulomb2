@@ -275,3 +275,15 @@ def test_forgotten_keys_close_old_records(world, fam):
     a.circles.set_forget(cid, 0)  # (an admin turns it off: keys kept from now on)
     sync(world, ["alice"], fam)
     assert b.circles.roster(cid)["forget"] == 0
+
+
+def test_links_ride_inside_the_seal(world, fam):
+    a, b = fam["alice"], fam["bob"]
+    cid = a.circles.create("family")
+    a.circles.add(cid, [b.iid])
+    a.circles.seal(cid, {"type": "note", "text": "x", "links": [["room", cid]]})
+    with pytest.raises(CircleError):
+        a.circles.seal(cid, {"type": "note", "links": "room"})
+    sync(world, ["alice"], fam)
+    assert b.circles.records(cid, "note")[0]["inner"]["links"] == [["room", cid]]
+    assert b"room" not in published(world, "alice").replace(b"rooms", b"")  # (nothing of them in the clear)

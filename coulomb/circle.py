@@ -65,6 +65,7 @@ APP = "circle"  # the app of opened circle records in the private items
 OPENER = "coulomb.circles"  # the opener's place in the store's change log (a weak consumer)
 OPENED = "circle.opened"  # items set: circle -> digest of the keys its records were opened with
 THREADS = "circle.threads"  # items config: the circles with opened records
+ADMINS = "circle.admins"  # items config: {circle id (hex): its admins} (what apps' rules read of rosters)
 
 
 class CircleError(ValueError):
@@ -96,6 +97,11 @@ def seal(k: bytes, author: bytes, tag: bytes, inner: dict) -> dict:
     """A sealed record (C.B.3) under circle key `k`: one AEAD, no slots."""
     if not isinstance(inner, dict) or not isinstance(inner.get("type"), str):
         raise CircleError("a sealed record holds a record (a map with a 'type')")
+    links = inner.get("links")
+    if links is not None and not (isinstance(links, list) and all(
+            isinstance(x, list) and len(x) == 2 and isinstance(x[0], str) and isinstance(x[1], (bytes, str))
+            for x in links)):
+        raise CircleError("links: [[relation, target]] (inside the seal: indexed only by members, C.G.1)")
     data = encode(inner)
     if len(data) > INNER_MAX:
         raise CircleError("record too large to seal")
@@ -145,7 +151,7 @@ def _admins(roster: dict) -> set[bytes]:
 
 def _same_but_box(a: dict, b: dict, author: bytes) -> bool:
     """`b` is `a`, but for the author's own box key number (a rotation)."""
-    if any(a.get(f) != b.get(f) for f in ("name", "kind", "rotate", "forget")) or len(a["members"]) != len(b["members"]):
+    if any(a.get(f) != b.get(f) for f in ("name", "kind", "rotate", "forget", "parent")) or len(a["members"]) != len(b["members"]):
         return False
     for x, y in zip(a["members"], b["members"]):
         if x["iid"] != y["iid"] or bool(x.get("admin")) != bool(y.get("admin")):
@@ -275,11 +281,13 @@ class Circles:
 
     # --- creating and changing -----------------------------------------------------------
 
-    def create(self, name: str, kind: str = "posts", rotate: int | None = None, forget: int = 0) -> bytes:
+    def create(self, name: str, kind: str = "posts", rotate: int | None = None, forget: int = 0,
+               parent: bytes | None = None) -> bytes:
         """A circle with us as its admin. kind: what it's for ("posts", "chat");
         rotate: how often its key changes by itself, in ms (default: never, only
         with the roster and box keys); forget: how long members keep a replaced
-        key, in ms (0: always; C.G.4)."""
+        key, in ms (0: always; C.G.4); parent: the circle this one is a private
+        room of (C.G.3: a sub-circle, its members a subset of the parent's)."""
         if self.repo.box_refused():
             raise CircleError("circles are kept by this identity's devices trusted with its box")
         repo, cid, k = self.repo, os.urandom(16), os.urandom(32)
@@ -287,6 +295,7 @@ class Circles:
         rotate = ROTATE.get(kind, 0) if rotate is None else max(0, int(rotate))
         roster = {"name": str(name)[:100], "kind": str(kind), "rotate": rotate, "suite": SUITE,
                   **({"forget": max(0, int(forget))} if forget else {}),
+                  **({"parent": bytes(parent)} if parent is not None else {}),
                   "members": [self._entry(repo.iid, True)]}
         now = repo.clock()
         c = {"cid": cid, "head": h0, "e": 0, "status": "in", "mine": {},
@@ -457,6 +466,7 @@ class Circles:
         for c in self.st["circles"].values():
             r = self._roster(c)
             out.append({"cid": c["cid"], "name": r.get("name", ""), "kind": r.get("kind", "posts"), "status": c["status"], "members": len(r["members"]),
+                        "parent": r.get("parent"),
                         "admin": self.repo.iid in _admins(r), "locked": bool(c.get("locked"))})
         return sorted(out, key=lambda x: x["name"].lower())
 
@@ -464,7 +474,7 @@ class Circles:
         c = self._c(cid, need="")
         r = self._roster(c)
         return {"name": r.get("name", ""), "kind": r.get("kind", "posts"), "rotate": r.get("rotate", 0),
-                "forget": r.get("forget", 0),
+                "forget": r.get("forget", 0), "parent": r.get("parent"),
                 "members": _iids(r), "admins": sorted(_admins(r)),
                 "me_admin": self.repo.iid in _admins(r), "status": c["status"], "epoch": c["e"]}
 
@@ -538,10 +548,12 @@ class Circles:
         seq = changes[-1][0] if changes else store.change_seq()
         circles = {c["cid"]: c for c in self.st["circles"].values()}
         threads = set(items.config(THREADS) or [])
+        admins = {cid.hex(): sorted(_admins(self._roster(c))) for cid, c in circles.items() if c["status"] == "in"}
+        admins_moved = items.config(ADMINS) != admins
         again = set(circles) | threads if lost else {
             cid for cid in set(circles) | threads
             if cid not in circles or items.mark_value(OPENED, cid) != _keys_digest(circles[cid])}
-        if not (lost or changes or again or set(circles) != threads):
+        if not (lost or changes or again or set(circles) != threads or admins_moved):
             return  # (nothing new: nothing written)
         with items.tx():
             for cid in again:
@@ -553,6 +565,8 @@ class Circles:
                     self._open_into(eid, tags)
             if set(circles) != threads:
                 items.set_config(THREADS, sorted(circles))
+            if admins_moved:
+                items.set_config(ADMINS, admins)
         with store.tx():
             store.set_consumer_rev(OPENER, seq, weak=True)
             store.prune_changes()

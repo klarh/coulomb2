@@ -3426,7 +3426,7 @@ the current epoch; a delete erases the ciphertext and its sealed blobs.
   that.
 
 
-## C.G — Groups as circles: scopes, rooms and key schedules (decided; not yet implemented)
+## C.G — Groups as circles: scopes, rooms and key schedules (decided; steps 1–4, 6 and part of 7 built)
 
 **Status:** decided (2026-12-14), not implemented. Where this section and an earlier one differ, this
 section is the plan and the earlier one says what the code does today. The order of work is C.G.9.
@@ -3573,11 +3573,40 @@ secrecy is real and cheap. Their inner records take `chat.say@1`'s fields; the r
 7. The key schedule as a circle setting (epoch key, MLS, pairwise), in the API and the CLI; MLS
    groups and static groups become circles with those schedules.
 
+Built so far:
+- **1.** `Circles.seal` takes links inside the inner record (checked as public links are); members
+  index them in their private engines (the rooms' maps below). The clear envelope still refuses them.
+- **2, 3 (chat), 6.** `chat.rooms.rules` takes a scope: `Public` (entities linked to rooms I'm in,
+  maps `room.*`) or `chat.circles.Sealed` (opened circle records, maps `circle.room.*`). Circle chats
+  write `chat.say@1`, `chat.react@1`, `chat.room@1`, `chat.hide@1`, `chat.ban@1` and `chat.mod@1`
+  sealed to the circle; records from before (`microblog.message@1`, `chat.reaction@1`) read as the
+  default room's. A circle's admins (from the items' `circle.admins`, kept by `Circles.opened`) and
+  a room's creator moderate. A circle's default room's id is the circle's; a named room's is its
+  `chat.room@1` record's (group id `circle-<circle>.<room>`). A private room is a circle with
+  `"parent"` in its roster, its members the parent's. The `circle.msg`, `circle.react` and
+  `circle.unread` maps are gone.
+- **4.** Wraps are `[enc, ct, iid, box key n]`, unpadded and unshuffled; steps from before still
+  open by trial. `ROTATE` is empty (keys change with the roster and box keys unless a circle sets a
+  period). `forget` in the roster (`create(forget=)`, `set_forget`): members drop keys replaced
+  longer ago than it (plus `LATE_MS`), keeping the last `WATCH` epochs for forks, and the records
+  under them with them.
+- **7 (in part).** `Chat.create_group(name, iids, schedule)` and the app's `create_group` take
+  `"epoch"` (the default, a circle), `"mls"` (only with a sequencer among one's services) or
+  `"pairwise"` (a static group); `schedules()` lists what's offered, and groups report their
+  `"schedule"`. A group no longer becomes MLS just because a sequencer is listed. The web's new
+  group page offers MLS where it can; the command line reaches all three through `call`.
+  `group_rooms`, `create_group_room` and `moderate_group_room` are in the app's API.
+
+Not built yet: **5** (the log service); MLS and static groups as circles (records sealed by
+`mls.encrypt` or pairwise slots inside a circle's envelope, one roster); the microblog's `mb.c*`
+maps folded into scoped post rules (circle posts already share the cards and threads the public
+site renders); rooms in the web chat's UI beyond the default one.
+
 ### C.G.10 Open
 
 - The default key schedule on a server with a log service. Proposed: the epoch key (newcomers get
   history), with MLS one setting away.
-- Whether to build "forget keys after N days" with step 4 or later.
+- ~~Whether to build "forget keys after N days" with step 4 or later.~~ Built with step 4.
 
 ---
 

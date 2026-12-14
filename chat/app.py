@@ -17,8 +17,9 @@ messages need the person followed. Chat is a part of the app and a reader of its
 group members and room participants I don't follow (`wants`); then its
 `upkeep`.
 
-Groups work with no live service (static tier, C.L.0) and, with a
-sequencer among my services, as MLS groups.
+A group is a circle whose key schedule is chosen when it's made (C.G.4):
+epoch keys (the default) or pairwise ratchets with no live service (static
+tier, C.L.0), or MLS with a sequencer among my services.
 """
 
 from __future__ import annotations
@@ -45,6 +46,8 @@ BLOB_SLACK = 1 << 20  # (a sealed image is a little larger than the image: paddi
 SETTINGS = "chat.settings@1"  # {"message_backup"} in the box
 OLD_SETTINGS = "microblog.settings@1"  # (where message_backup was kept before)
 
+
+SCHEDULE_OF = {"circle": "epoch", "mls": "mls", "static": "pairwise"}  # (a group's kind: its key schedule, C.G.4)
 
 class Chat:
     """Chat: a part of an identity's app (`coulomb.app.App`): its conversations,
@@ -430,18 +433,28 @@ class Chat:
         MLS groups; without one, static-tier groups (no live service)."""
         return True
 
+    def schedules(self) -> list[str]:
+        """The key schedules a group I start may have (C.G.4): "epoch" (a
+        circle's epoch keys: no live service, up to 500 members; the default),
+        "pairwise" (the static groups' ratchets, C.B.7: no live service, up to
+        32 others) and, with a log service (a sequencer) among my services,
+        "mls"."""
+        out = ["epoch", "pairwise"]
+        if self.repo.authority.service("sequencer") is not None:
+            out.insert(1, "mls")
+        return out
+
     def group_kind(self) -> str:
-        """What a group I start now is: "mls" (I list a sequencer), else
-        "circle" (C.C: no live service, up to 500 members)."""
-        return "mls" if self.repo.authority.service("sequencer") is not None else "circle"
+        """What a group I start is unless I choose (C.G.4): a circle ("epoch")."""
+        return "circle"
 
     def groups(self) -> list[dict]:
         """[{"id", "name", "members": [iid], "at", "last", "unread", "code"}], newest first."""
         out = []
         h = self.history
         for g in self.repo.dm.all_groups():
-            out.append({**g, "at": h.latest_at(g["id"]), "last": self._last(g["id"]),
-                        "unread": h.unread(g["id"])})
+            out.append({**g, "schedule": SCHEDULE_OF[g["kind"]], "at": h.latest_at(g["id"]),
+                        "last": self._last(g["id"]), "unread": h.unread(g["id"])})
         out += self.circle_chats.groups()
         return sorted(out, key=lambda g: -g["at"])
 
@@ -451,17 +464,25 @@ class Chat:
         g = next((x for x in self.repo.dm.all_groups() if x["id"] == gid), None)
         if g is None:
             raise ValueError("no such group, or you're no longer in it")
-        return g
+        return {**g, "schedule": SCHEDULE_OF[g["kind"]]}
 
-    def create_group(self, name: str, iids: list[bytes]) -> str:
-        """A group with me and `iids` (people I follow, so their devices are known)."""
+    def create_group(self, name: str, iids: list[bytes], schedule: str = "epoch") -> str:
+        """A group with me and `iids` (people I follow, so their devices are
+        known), its key schedule one of `schedules()` (C.G.4): a setting of
+        the group's security and cost, not another kind of group."""
         iids = [i for i in dict.fromkeys(iids) if i != self.me]
         if not iids:
             raise ValueError("choose who's in the group")
-        if self.group_kind() == "circle":
+        if schedule not in ("epoch", "mls", "pairwise"):
+            raise ValueError("a key schedule is epoch, mls or pairwise")
+        if schedule not in self.schedules():
+            raise ValueError("mls needs a log service (a sequencer) among your services")
+        if schedule == "epoch":
             return self.circle_chats.create(name.strip()[:80], iids)
         try:
-            return self.repo.dm.new_group(iids, name.strip()[:80])
+            if schedule == "mls":
+                return self.repo.dm.create_mls_group(iids, name.strip()[:80])
+            return self.repo.dm.create_group(iids, name.strip()[:80])
         except DMError as e:
             raise ValueError(str(e)) from None
 

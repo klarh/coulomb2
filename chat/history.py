@@ -15,11 +15,12 @@ engine keeps in the items' own file.
     chat.requests (conv, at, id)             messages from people not followed
     chat.words    (word prefix, at, id)      search: each message's text as it reads now
 
-and of circle chats (C.C.6), over the circle records the core opened (app "circle"):
+and of circle chats (C.C.6, C.G): the rooms' own rules (`chat.rooms.rules`), over the
+circle records the core opened (app "circle"), as maps "circle.room.*" (msg, react, mod,
+mods, banned, hidden), with two of their own:
 
-    circle.react  (circle, target, at, id)   reactions
-    circle.msg    (circle, at, id) -> shown  each message, with its reactions and what it replies to
-    circle.unread (circle, at, id)           others' messages
+    circle.room.unread (room, at, id)        others' messages
+    circle.room.rooms  (circle, at, id)      a circle's rooms besides its default one
     circle.words  (word prefix, at, id)      search: circle chats' messages (chat's own: not other parts' circle records)
 
 and the search of rooms (their rules: `chat.rooms`):
@@ -66,7 +67,7 @@ from coulomb.items import scrub
 from coulomb.words import PREFIX, checked, matches, query_terms, word_keys
 
 from .app import MESSAGE
-from .circles import REACT as CIRCLE_REACT
+from .circles import Sealed
 from .rooms import SAY, _room_of
 from .rooms import rules as room_rules
 
@@ -227,11 +228,11 @@ def _policy(p: dict | None) -> dict:
 
 
 def search_rules(eng: Engine):
-    @eng.index("circle.words", Items(CIRCLE), revision=1, background=True)  # (1: chat's messages only)
+    @eng.index("circle.words", Items(CIRCLE), revision=2, background=True)  # (2: rooms' messages too, C.G)
     def circle_words(ctx, iid):
         p = _policy(ctx.config(SEARCH, None, lazy=True))
         x = ctx.item(iid)
-        text = x["inner"].get("text") if x is not None and x["inner"].get("type") == MESSAGE else None
+        text = x["inner"].get("text") if x is not None and x["inner"].get("type") in (MESSAGE, SAY) else None
         if not p["circles"] or not isinstance(text, str) or x["at"] < p["floor"]:
             return []
         return [((k, x["at"], iid), None) for k in sorted(word_keys(text))]
@@ -247,50 +248,6 @@ def search_rules(eng: Engine):
         if y is None:
             return []
         return [((k, y["at"], eid), eid) for k in sorted(word_keys(y["text"]))]
-
-
-def circle_shown(x: dict) -> dict:
-    """An opened circle record as a chat shows it (folded as `page`'s items)."""
-    return {"id": x["id"], "ref": x["id"], "from": x["from"], "at": x["at"], "inner": x["inner"],
-            "edited": x.get("edited") if x.get("edited") != x["at"] else None, "deleted": False, "reactions": {}}
-
-
-def circle_rules(eng: Engine, me: bytes):
-    circle = Items(CIRCLE)
-
-    @eng.index("circle.react", circle)
-    def react(ctx, iid):
-        x = ctx.item(iid)
-        if x is None or x["inner"]["type"] != CIRCLE_REACT:
-            return []
-        to, key = x["inner"].get("to"), x["inner"].get("key")
-        if not isinstance(to, bytes) or not (isinstance(key, str) and 0 < len(key) <= REACTION_MAX):
-            return []
-        return [((x["circle"], to, x["at"], iid), {"id": iid, "from": x["from"], "key": key})]
-
-    @eng.index("circle.msg", circle)
-    def msg(ctx, iid):
-        x = ctx.item(iid)
-        if x is None or x["inner"]["type"] != MESSAGE:
-            return []
-        y = circle_shown(x)
-        for _, r in ctx.scan("circle.react", (x["circle"], iid)):
-            who = y["reactions"].setdefault(r["key"], [])
-            if r["from"] not in who:
-                who.append(r["from"])
-        rp = x["inner"].get("reply")
-        if isinstance(rp, bytes):
-            t = ctx.item(rp)
-            if t is not None and t.get("circle") == x["circle"]:
-                y["reply_to"] = circle_shown(t)
-        return [((x["circle"], x["at"], iid), y)]
-
-    @eng.index("circle.unread", circle)
-    def unread(ctx, iid):
-        x = ctx.item(iid)
-        if x is None or x["inner"]["type"] != MESSAGE or x["from"] == me:
-            return []
-        return [((x["circle"], x["at"], iid), None)]
 
 
 # --- one per repository -------------------------------------------------------------------------
@@ -322,8 +279,8 @@ class History:
         if self._eng is None or self._items is not items:
             eng = Engine(self.repo.store, ns=NS, book=items.book(), items=items)
             rules(eng, self.repo.iid)
-            circle_rules(eng, self.repo.iid)
-            room_rules(eng, self.repo.iid)
+            room_rules(eng, self.repo.iid)  # (the public scope's rooms)
+            room_rules(eng, self.repo.iid, Sealed(self.repo.iid))  # (and the circles': C.G.1)
             search_rules(eng)
             self._eng, self._items = eng, items
             self._move_reads()
@@ -417,39 +374,57 @@ class History:
         """Did a message of `conv` come as a request (from someone not followed)?"""
         return bool(self.built().scan("chat.requests", (conv,), limit=1))
 
-    # --- circle chats ----------------------------------------------------------------------
+    # --- circle chats: rooms in circles' scope (C.G.1; maps "circle.room.*" of `chat.rooms.rules`) ---
 
-    def circle_page(self, cid: bytes, limit: int | None = 50, before: tuple | None = None,
+    def circle_page(self, rid: bytes, limit: int | None = 50, before: tuple | None = None,
                     after: tuple | None = None) -> tuple[list[dict], bool]:
-        """`page`, of a circle's chat."""
+        """`page`, of a room in a circle (its default room's id: the circle's)."""
         eng = self.built()
-        rows = eng.scan("circle.msg", (cid,), after=tuple(after) if after else None,
+        rows = eng.scan("circle.room.msg", (rid,), after=tuple(after) if after else None,
                         before=tuple(before) if before else None, reverse=True,
                         limit=None if limit is None else limit + 1)
         more = limit is not None and len(rows) > limit
         rows = rows[:limit] if limit is not None else rows
         if after is not None and not more:
-            more = bool(eng.scan("circle.msg", (cid,), before=tuple(after), limit=1))
+            more = bool(eng.scan("circle.room.msg", (rid,), before=tuple(after), limit=1))
         return [v for _, v in reversed(rows)], more
 
-    def circle_latest(self, cid: bytes) -> dict | None:
-        rows = self.built().scan("circle.msg", (cid,), reverse=True, limit=1)
-        return rows[0][1] if rows else None
+    def circle_latest(self, rid: bytes) -> dict | None:
+        rows = self.built().scan("circle.room.msg", (rid,), reverse=True, limit=8)
+        return next((v for _, v in rows if not v.get("hidden")), None)
 
     def circle_find(self, cid: bytes, eid: bytes) -> dict | None:
-        """One record of a circle by its id (its reactions too, if it's a message)."""
+        """A message of a circle by its id, as its room shows it."""
         eng = self.built()
         x = self.items.get(eid, CIRCLE)
         if x is None or x["circle"] != cid:
             return None
-        return eng.lookup("circle.msg", (cid, x["at"], eid)) or circle_shown(x)
+        for rid in {_room_of(Sealed.view_of(x)), cid} - {None}:
+            got = eng.lookup("circle.room.msg", (rid, x["at"], eid))
+            if got is not None:
+                return got
+        return None
 
-    def circle_unread(self, cid: bytes, key) -> int:
-        return self.built().count("circle.unread", (cid,), after=(self.read_mark(key) + 1,))
+    def circle_unread(self, rid: bytes, key) -> int:
+        return self.built().count("circle.room.unread", (rid,), after=(self.read_mark(key) + 1,))
 
-    def circle_reactions(self, cid: bytes, eid: bytes) -> list[dict]:
-        """[{"id", "from", "key"}] aimed at a record of the circle."""
-        return [v for _, v in self.built().scan("circle.react", (cid, eid))]
+    def circle_reactions(self, rid: bytes, eid: bytes) -> list[dict]:
+        """[{"id", "from", "key"}] aimed at a message of a circle's room."""
+        return [v for _, v in self.built().scan("circle.room.react", (rid, eid))]
+
+    def circle_mods(self, rid: bytes, kind: str, target: bytes) -> list[dict]:
+        return [v for _, v in self.built().scan("circle.room.mod", (rid, kind, target))]
+
+    def circle_rooms(self, cid: bytes) -> list[dict]:
+        """The rooms every member of a circle sees, besides its default room, oldest first."""
+        return [v for _, v in self.built().scan("circle.room.rooms", (cid,))]
+
+    def circle_room(self, cid: bytes, rid: bytes) -> dict | None:
+        eng = self.built()  # (opened first)
+        x = self.items.get(rid, CIRCLE)
+        if x is None or x["circle"] != cid:
+            return None
+        return eng.lookup("circle.room.rooms", (cid, x["at"], rid))
 
     # --- read marks (this device's) ------------------------------------------------------------
 

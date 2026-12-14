@@ -786,10 +786,12 @@ def _three(s):
     return bs, ids
 
 
-def _group_form(b, name, ids, who):
+def _group_form(b, name, ids, who, schedule=None):
     _, page = b.get("/app/groups/new")
     boxes = dict(re.findall(r"name=(who-\d+) value='([^']+)'", page))
-    return {"name": name, **{k: v for k, v in boxes.items() if v in {ids[w] for w in who}}}
+    assert ("value=mls" in page) == (schedule == "mls")  # (offered with a log service among one's services)
+    return {"name": name, **{k: v for k, v in boxes.items() if v in {ids[w] for w in who}},
+            **({"schedule": schedule} if schedule else {})}
 
 
 @pytest.mark.parametrize("sequencer", [True, False])
@@ -801,7 +803,8 @@ def test_groups(tmp_path, sequencer):
     try:
         bs, ids = _three(s)
         alice, bob, carol = bs["alice"], bs["bob"], bs["carol"]
-        _, page = alice.post("/app/groups/new", **_group_form(alice, "Book club", ids, ["bob"]),
+        _, page = alice.post("/app/groups/new", **_group_form(alice, "Book club", ids, ["bob"],
+                                                              "mls" if sequencer else None),
                              back="/app/groups/new")
         assert "<h2>Book club <span" in page and "2 in the group" in page
         gid = re.search(r"name=group value='([^']+)'", page).group(1)

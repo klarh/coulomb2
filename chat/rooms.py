@@ -90,94 +90,144 @@ class RoomError(ValueError):
 
 def _said(e, me: bytes) -> dict:
     """A message as a room shows it (what doesn't depend on who reads, or when)."""
-    reply = next((t for rel, t in e.record.get("links") or [] if rel == "chat-reply"), None)
-    text = str(e.record.get("text", ""))
-    embeds = [m for m in e.record.get("embeds") or [] if isinstance(m, dict) and isinstance(m.get("id"), bytes)]
-    return {"id": e.id, "from": e.owner, "at": e.created or 0, "text": text,
+    return _shown_public(_Rec.of_entity(e), me)
+
+
+class _Rec:
+    """A record as a scope's room rules see it: a public entity, or a record
+    opened from a circle (C.G.1), alike."""
+
+    __slots__ = ("circle", "created", "edited", "id", "owner", "record", "type")
+
+    def __init__(self, id, owner, created, edited, record, circle=None):
+        self.id, self.owner, self.created, self.edited, self.record = id, owner, created, edited, record
+        self.type, self.circle = record.get("type"), circle
+
+    @classmethod
+    def of_entity(cls, e) -> _Rec:
+        return cls(e.id, e.owner, e.created or 0, e.entry.get("m") != e.entry.get("c"), e.record)
+
+
+def _shown_public(r: _Rec, me: bytes) -> dict:
+    reply = next((t for rel, t in r.record.get("links") or [] if rel == "chat-reply"), None)
+    text = str(r.record.get("text", ""))
+    embeds = [m for m in r.record.get("embeds") or [] if isinstance(m, dict) and isinstance(m.get("id"), bytes)]
+    return {"id": r.id, "from": r.owner, "at": r.created, "text": text,
             "images": [{"id": m["id"], "mime": str(m.get("mime") or ""), "alt": str(m.get("alt") or "")}
                        for m in embeds],
-            "edited": e.entry.get("m") != e.entry.get("c"), "reply": reply, "mine": e.owner == me,
+            "edited": r.edited, "reply": reply, "mine": r.owner == me,
             "to_me": identity_text(me) in MENTION_RE.findall(text) or (reply is not None and owner_of(reply) == me)}
 
 
 _MOD_KINDS = {MOD: ("mod", "chat-mod"), HIDE: ("hide", "chat-hide"), BAN: ("ban", "chat-ban")}
 
 
-def rules(eng: Engine, me: bytes):
-    linked = Entities("links", links_prefix("room"))
+class Public:
+    """The public scope (C.G.1): rooms' records in the clear, linked to rooms I'm in."""
 
-    def record(ctx, eid, *types):
-        """A room's record of one of `types`, and its room -- of a room I'm
-        in (`JOINED_ROOMS`: leaving drops its entries, joining builds them)."""
-        e = ctx.entity(eid)
-        if e is None or not e.live or not e.record or e.type not in types:
-            return None, None
-        rid = _room_of(e.record)
-        if rid is None or rid not in (ctx.config(JOINED_ROOMS) or ()):
-            return None, None
-        return e, rid
+    prefix = "room"
+    domain = Entities("links", links_prefix("room"))
 
-    @eng.index("room.mod", linked)
-    def mod(ctx, eid):
-        e, rid = record(ctx, eid, MOD, HIDE, BAN)
-        if e is None:
+    def __init__(self, me: bytes):
+        self.me = me
+
+    def view(self, ctx, key) -> _Rec | None:
+        e = ctx.entity(key)
+        return _Rec.of_entity(e) if e is not None and e.live and e.record else None
+
+    def room(self, ctx, r: _Rec) -> bytes | None:
+        rid = _room_of(r.record)
+        return rid if rid is not None and rid in (ctx.config(JOINED_ROOMS) or ()) else None
+
+    def owners(self, ctx, rid: bytes) -> set:
+        return {owner_of(rid)}
+
+    def shown(self, ctx, r: _Rec) -> dict:
+        return _shown_public(r, self.me)
+
+
+def rules(eng: Engine, me: bytes, scope=None):
+    """A room's rules (C.O), over one scope's records (C.G.1): the public
+    scope's (`Public`, maps "room.*") or the circles' (`chat.circles.Sealed`,
+    maps "circle.room.*"). The same rules: what differs is where records come
+    from, which rooms they're in and who owns a room."""
+    scope = scope or Public(me)
+    P = scope.prefix
+    src = scope.domain
+
+    def record(ctx, key, *types):
+        """A room's record of one of `types`, and its room (one the scope says I'm in)."""
+        r = scope.view(ctx, key)
+        if r is None or r.type not in types:
+            return None, None
+        rid = scope.room(ctx, r)
+        return (r, rid) if rid is not None else (None, None)
+
+    @eng.index(f"{P}.mod", src)
+    def mod(ctx, key):
+        r, rid = record(ctx, key, MOD, HIDE, BAN)
+        if r is None:
             return []
-        kind, rel = _MOD_KINDS[e.type]
-        loc = e.record.get("location")
+        kind, rel = _MOD_KINDS[r.type]
+        loc = r.record.get("location")
         loc = loc if isinstance(loc, str) else None
-        targets = dict.fromkeys(t for r, t in e.record.get("links") or [] if r == rel and isinstance(t, bytes))
-        return [((rid, kind, t, eid), {"id": eid, "by": e.owner, "target": t, "loc": loc}) for t in targets]
+        targets = dict.fromkeys(t for x, t in r.record.get("links") or [] if x == rel and isinstance(t, bytes))
+        return [((rid, kind, t, r.id), {"id": r.id, "by": r.owner, "target": t, "loc": loc}) for t in targets]
 
-    @eng.rule("room.mods@1")
+    @eng.rule(f"{P}.mods@1")
     def mods(ctx, rid):
-        owner = owner_of(rid)
-        out = {owner: None}
-        for _, v in ctx.scan("room.mod", (rid, "mod")):
-            if v["by"] == owner and v["target"] != owner:
+        top = scope.owners(ctx, rid)
+        out = {i: None for i in sorted(top)}
+        for _, v in ctx.scan(f"{P}.mod", (rid, "mod")):
+            if v["by"] in top and v["target"] not in top:
                 out[v["target"]] = v["loc"]
         return [[i, loc] for i, loc in out.items()]
 
-    @eng.rule("room.banned@1")
+    @eng.rule(f"{P}.banned@1")
     def banned(ctx, key):
         rid, iid = key
-        owner = owner_of(rid)
-        if iid == owner:
+        top = scope.owners(ctx, rid)
+        if iid in top:
             return False
-        named = {i for i, _ in ctx.get("room.mods@1", rid)}
-        return any(v["by"] in named and (v["by"] == owner or iid not in named)
-                   for _, v in ctx.scan("room.mod", (rid, "ban", iid)))
+        named = {i for i, _ in ctx.get(f"{P}.mods@1", rid)}
+        return any(v["by"] in named and (v["by"] in top or iid not in named)
+                   for _, v in ctx.scan(f"{P}.mod", (rid, "ban", iid)))
 
-    @eng.rule("room.hidden@1")
+    @eng.rule(f"{P}.hidden@1")
     def hidden(ctx, key):
         rid, mid = key
-        named = {i for i, _ in ctx.get("room.mods@1", rid)}
-        return any(v["by"] in named for _, v in ctx.scan("room.mod", (rid, "hide", mid)))
+        named = {i for i, _ in ctx.get(f"{P}.mods@1", rid)}
+        return any(v["by"] in named for _, v in ctx.scan(f"{P}.mod", (rid, "hide", mid)))
 
-    @eng.index("room.react", linked)
-    def react(ctx, eid):
-        e, rid = record(ctx, eid, REACT)
-        if e is None:
+    @eng.index(f"{P}.react", src)
+    def react(ctx, key):
+        r, rid = record(ctx, key, REACT)
+        if r is None:
             return []
-        key = e.record.get("key")
-        if not (isinstance(key, str) and 0 < len(key) <= REACTION_MAX):
+        k = r.record.get("key")
+        if not (isinstance(k, str) and 0 < len(k) <= REACTION_MAX):
             return []
-        targets = dict.fromkeys(t for r, t in e.record.get("links") or [] if r == "chat-react" and isinstance(t, bytes))
-        return [((rid, t, e.created or 0, eid), {"id": eid, "from": e.owner, "key": key}) for t in targets]
+        targets = dict.fromkeys(t for x, t in r.record.get("links") or [] if x == "chat-react" and isinstance(t, bytes))
+        return [((rid, t, r.created, r.id), {"id": r.id, "from": r.owner, "key": k}) for t in targets]
 
-    @eng.index("room.msg", linked)
-    def msg(ctx, eid):
-        e, rid = record(ctx, eid, SAY)
-        if e is None or ctx.get("room.banned@1", (rid, e.owner)):
+    @eng.index(f"{P}.msg", src)
+    def msg(ctx, key):
+        r, rid = record(ctx, key, SAY)
+        if r is None or ctx.get(f"{P}.banned@1", (rid, r.owner)):
             return []
-        y = _said(e, me)
+        y = scope.shown(ctx, r)
         reactions: dict[str, list] = {}
-        for _, r in ctx.scan("room.react", (rid, eid)):
-            who = reactions.setdefault(r["key"], [])
-            if r["from"] not in who and not ctx.get("room.banned@1", (rid, r["from"])):
-                who.append(r["from"])
+        for _, x in ctx.scan(f"{P}.react", (rid, r.id)):
+            who = reactions.setdefault(x["key"], [])
+            if x["from"] not in who and not ctx.get(f"{P}.banned@1", (rid, x["from"])):
+                who.append(x["from"])
         y["reactions"] = {k: v for k, v in reactions.items() if v}
-        y["hidden"] = ctx.get("room.hidden@1", (rid, eid))
-        return [((rid, y["at"], eid), y)]
+        y["hidden"] = ctx.get(f"{P}.hidden@1", (rid, r.id))
+        return [((rid, r.created, r.id), y)]
+
+    if hasattr(scope, "extra"):
+        scope.extra(eng, record)
+        return
 
     @eng.rule("room.order@1")
     def order(ctx, rid):

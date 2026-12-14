@@ -716,10 +716,15 @@ class Chat(Part):
                       f"{_e(_who(f['name'], f['identity'], local))}</label>" for i, f in enumerate(fs))
         if not fs:
             return "<p class=muted>Follow someone first (People).</p>"
+        keys = ""
+        if "mls" in acct.p.groups()["schedules"]:  # (C.G.4: a setting of the group, offered with a log service)
+            keys = ("<label>Keys <select name=schedule><option value=epoch selected>Shared keys (no live service)"
+                    "</option><option value=mls>MLS (forward secrecy, through your log service)</option>"
+                    "</select></label>")
         return (f"<form method=post action=/app/groups/new>{csrf(sess)}"
                 "<input type=hidden name=back value=/app/groups/new>"
                 "<label>Name <input name=name maxlength=80 placeholder='e.g. Book club'></label>"
-                f"<h2>Who's in it</h2>{who}<button>Create group</button></form>")
+                f"{keys}<h2>Who's in it</h2>{who}<button>Create group</button></form>")
 
     def _group(self, acct: Account, sess: Session, gid: str, query: dict) -> str:
         self._receive(acct, 3)
@@ -727,7 +732,8 @@ class Chat(Part):
 
     def _create(self, acct: Account, form: dict) -> dict:
         who = [v for k, v in form.items() if k.startswith("who-")]
-        gid = acct.p.create_group(form.get("name", ""), who)["id"]
+        schedule = form.get("schedule") if form.get("schedule") in ("epoch", "mls") else "epoch"
+        gid = acct.p.create_group(form.get("name", ""), who, schedule)["id"]
         acct.last_group = gid
         return {"go": "/app/groups/" + urllib.parse.quote(gid)}
 

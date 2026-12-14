@@ -194,12 +194,17 @@ class ChatAPI:
 
     @api(read_only=True, needs="read-private")
     def groups(self) -> dict:
-        """{"groups": [{"id", "name", "members", "at", "last", "unread", "kind"}],
-        "can_create", "kind"}: "kind" of a new group is "mls" with a sequencer
-        among your services, else "static" (no live service needed)."""
+        """{"groups": [{"id", "name", "members", "at", "last", "unread", "kind",
+        "schedule"}], "can_create", "kind", "schedules"}: a new group is a
+        circle ("kind") unless you choose its key schedule (C.G.4): one of
+        "schedules" ("epoch", the default; "mls" with a log service among your
+        services; "pairwise")."""
         return {"can_create": self.chat.can_create_groups(), "kind": self.chat.group_kind(),
+                "schedules": self.chat.schedules(),
                 "groups": [{"id": g["id"], "name": g["name"], "members": len(g["members"]), "at": g["at"],
-                            "last": g["last"], "unread": g["unread"], "kind": g["kind"]} for g in self.chat.groups()]}
+                            "last": g["last"], "unread": g["unread"], "kind": g["kind"], "schedule": g["schedule"],
+                            **({"circle": g["circle"]} if g.get("circle") else {})}
+                           for g in self.chat.groups()]}
 
     @api(read_only=True, needs="read-private")
     def group(self, gid: str, limit: int | None = None, before: str | None = None, after: str | None = None) -> dict:
@@ -224,9 +229,36 @@ class ChatAPI:
             "older": older, "from": first}
 
     @api(needs="message")
-    def create_group(self, name: str, identities: list[str]) -> dict:
-        """An end-to-end encrypted group (MLS, C.B.9) with you and people you follow."""
-        return {"id": self.chat.create_group(name, [parse_identity(i.strip()) for i in identities])}
+    def create_group(self, name: str, identities: list[str], schedule: str = "epoch") -> dict:
+        """An end-to-end encrypted group with you and people you follow: a
+        circle, its key schedule (C.G.4) "epoch" (no live service, up to 500
+        members), "mls" (with a log service among your services) or
+        "pairwise" (no live service, up to 32 others)."""
+        return {"id": self.chat.create_group(name, [parse_identity(i.strip()) for i in identities], schedule)}
+
+    @api(read_only=True, needs="read-private")
+    def group_rooms(self, gid: str) -> dict:
+        """{"rooms": [{"id", "name", "about", "private"}]}: a circle group's
+        rooms (C.G.3), its default room first; each room's id is a group id."""
+        return {"rooms": self.chat.circle_chats.rooms(gid)}
+
+    @api(needs="message")
+    def create_group_room(self, gid: str, name: str, about: str = "", private: bool = False,
+                          identities: list[str] = ()) -> dict:
+        """A room in a circle group: every member sees it, or (`private`) only
+        you and `identities` (members of the circle). Its id is a group id."""
+        return {"id": self.chat.circle_chats.create_room(gid, name, about, private,
+                                                         [parse_identity(i.strip()) for i in identities])}
+
+    @api(needs="message")
+    def moderate_group_room(self, gid: str, kind: str, target: str, on: bool = True):
+        """In a circle group's room (as its circle's admin, or someone one
+        named): "hide" a message (`target`: its id, hex), "ban" someone or
+        name a "mod" (`target`: an identity)."""
+        if kind not in ("hide", "ban", "mod"):
+            raise ValueError("kind: hide, ban or mod")
+        t = bytes.fromhex(target) if kind == "hide" else parse_identity(target.strip())
+        self.chat.circle_chats.moderate(gid, kind, t, on)
 
     @api(needs="message")
     def send_group(self, gid: str, text: str, reply: HexBytes | None = None, images: list[dict] = ()):
