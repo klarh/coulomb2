@@ -157,6 +157,8 @@ TOO_MANY = 5  # failed sign-ins for one name, then a pause
 PAUSE_S = 60
 ALL_TOO_MANY = 10  # failed sign-ins for any names within ALL_PAUSE_S, then a pause for everyone
 ALL_PAUSE_S = 10  # (each try costs a passphrase derivation: guessing across names is capped too)
+ADDR_TOO_MANY = 10  # failed sign-ins from one address (an IPv6 /64), then a pause for it alone
+ADDR_PAUSE_S = 60  # (so one address can't use up ALL_TOO_MANY and lock everyone else out)
 SIGNIN_NS = "signin"  # (in the store: tries held against a name, and all of them; see Web._try)
 
 
@@ -666,6 +668,7 @@ class Web:
         reader_zone.set(zone(_cookie(headers, TZ_COOKIE)))
         site_media.set(self._site_media if self.host.separate else None)
         current_path.set(path)
+        current_peer.set(headers.get(PEER) or "")
         form: dict = {}
         files: list = []
         if method == "POST" and not _same_origin(headers, self.public):
@@ -1423,16 +1426,26 @@ class Web:
                     return f"{prefix}{i}"
             return None
 
+        addr = _addr_key(current_peer.get())
+        here = take(f"addr/{addr}/", ADDR_TOO_MANY, ADDR_PAUSE_S) if addr else ""
+        if here is None:
+            return "Too many tries: wait a minute.", None
         mine = take("all/", ALL_TOO_MANY, ALL_PAUSE_S)
         if mine is None:
+            if here:
+                kv.delete(SIGNIN_NS, here)
             return "Too many tries: wait a moment.", None
         theirs = take(f"name/{name}/", TOO_MANY, PAUSE_S)
         if theirs is None:
             kv.delete(SIGNIN_NS, mine)
+            if here:
+                kv.delete(SIGNIN_NS, here)
             return "Too many tries: wait a minute.", None
 
         def passed():  # (right: this try isn't held against anyone, nor the name's before it)
             kv.delete(SIGNIN_NS, mine)
+            if here:
+                kv.delete(SIGNIN_NS, here)
             for i in range(TOO_MANY):
                 kv.delete(SIGNIN_NS, f"name/{name}/{i}")
 
@@ -2119,6 +2132,23 @@ class Web:
 
 
 current_path: contextvars.ContextVar[str] = contextvars.ContextVar("current_path", default="")
+current_peer: contextvars.ContextVar[str] = contextvars.ContextVar("current_peer", default="")  # (PEER)
+
+
+def _addr_key(peer: str) -> str:
+    """Where sign-in tries are counted for an address: an IPv4 address itself, an IPv6 one
+    by its /64 (one home or server gets a whole /64); "" for none, or one that isn't an address."""
+    import ipaddress
+
+    try:
+        ip = ipaddress.ip_address(peer.strip("[]"))
+    except ValueError:
+        return ""
+    if ip.version == 6 and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    if ip.version == 6:
+        return str(ipaddress.ip_network(f"{ip}/64", strict=False).network_address)
+    return str(ip)
 current_part: contextvars.ContextVar[str] = contextvars.ContextVar("current_part", default="")  # (X-Part)
 
 

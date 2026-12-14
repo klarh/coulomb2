@@ -435,3 +435,34 @@ def test_pyodide_from_the_cdn_is_checked():
     assert "importScripts(CONFIG.pyodide" not in js  # (only through the checked loader)
     own = pyodide_worker({"pyodide": "/pyodide/", "bundle": "/b.zip", "every": 20}, "page_worker.js").decode()
     assert '"pins"' not in own  # (an operator's own copy: as is)
+
+
+def test_one_address_cant_lock_everyone_out(server, monkeypatch):
+    from coulomb.serve import PEER
+    from coulomb_app import hosted
+
+    monkeypatch.setattr(hosted, "ADDR_TOO_MANY", 3)
+    b = Browser(server)
+    b.post("/app/signup", name="alice", password="correct horse")
+    b.post("/app/logout")
+    attacker = {PEER: "203.0.113.9"}
+    for i in range(hosted.ALL_TOO_MANY + 5):  # (each name's own tries forgotten, as if it guessed across many)
+        b.go("POST", "/app/login", {"name": "alice", "password": f"guess{i}"}, headers=attacker)
+        for k, _ in server.web.host.kv.scan("signin", "name/"):
+            server.web.host.kv.delete("signin", k)
+    _, page = b.go("POST", "/app/login", {"name": "alice", "password": "guess"}, headers=attacker)
+    assert "Too many tries" in page  # (that address waits)
+    held = [k for k, _ in server.web.host.kv.scan("signin", "all/")]
+    assert len(held) <= hosted.ADDR_TOO_MANY  # (and used up only its own share of everyone's tries)
+    _, page = b.go("POST", "/app/login", {"name": "alice", "password": "correct horse"},
+                   headers={PEER: "198.51.100.4"})
+    assert "Too many tries" not in page and "wrong password" not in page
+
+
+def test_an_ipv6_home_counts_as_one_address():
+    from coulomb_app.hosted import _addr_key
+
+    assert _addr_key("2001:db8:1:2::5") == _addr_key("2001:db8:1:2:ffff::9") == "2001:db8:1:2::"
+    assert _addr_key("2001:db8:1:3::5") != _addr_key("2001:db8:1:2::5")
+    assert _addr_key("::ffff:203.0.113.9") == _addr_key("203.0.113.9") == "203.0.113.9"
+    assert _addr_key("") == _addr_key("not an address") == ""
