@@ -222,8 +222,7 @@ def _avatar(c: dict, identity: str, size: int) -> str:
     from coulomb.ids import parse_identity
 
     if c.get("avatar"):
-        return (f"<img class=avatar src='/app/media/{urllib.parse.quote(c['avatar'])}' width={size} height={size} "
-                f"alt=''>")
+        return f"<img class=avatar src='{_e(media_src(c['avatar']))}' width={size} height={size} alt=''>"
     try:
         return identicon(parse_identity(identity), size)
     except ValueError:
@@ -307,6 +306,16 @@ def _short(text: str, n: int = 60) -> str:
 TZ_COOKIE = "coulomb_tz"
 _TZ_NAME = re.compile(r"^[A-Za-z0-9_+\-]{1,32}(/[A-Za-z0-9_+\-]{1,32}){0,3}$")
 reader_zone: contextvars.ContextVar[tzinfo] = contextvars.ContextVar("reader_zone", default=UTC)
+# (the request's server: an image's address on its site, where the browser fetches it -- the bucket
+# or the CDN in front -- or None: through /app/media/)
+site_media: contextvars.ContextVar = contextvars.ContextVar("site_media", default=None)
+
+
+def media_src(oid: str) -> str:
+    """Where a page shows a public image from: its site's address when the sites are served
+    from their own (a bucket, a CDN), else this server's /app/media/."""
+    at = site_media.get()
+    return (at(oid) if at is not None else None) or "/app/media/" + urllib.parse.quote(oid)
 
 
 @functools.lru_cache(maxsize=128)

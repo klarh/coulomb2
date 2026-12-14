@@ -116,6 +116,7 @@ class _Web:
 
 class _Host:
     mod = None  # (moderation: the server's pages say what it withholds)
+    separate = False  # (images through /app/media/)
 
     def __init__(self, sites_url: str):
         self.sites_url = sites_url

@@ -498,7 +498,9 @@ One `coulomb-serve` runs everything. To run each part where it's cheapest:
   Heads and identity files stay in the store too (the authority); everything else is only in
   the bucket. The server's accounts don't keep a copy of their images, packs or rendered
   pages once published: they read them from their site when needed. The bucket is the only
-  copy, so back it up (versioning, or `backup --deep`).
+  copy, so back it up (versioning, or `backup --deep`). The web app's pages load public
+  images straight from `--sites-url` (its CSP allows that one address for images); withheld
+  and circle images still go through the server.
 * **A copy of every site as plain files**, kept up to date as they're published, to see them
   as any static host would serve them (with or without JavaScript):
 

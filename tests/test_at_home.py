@@ -30,7 +30,14 @@ def _kept(repo):
 
 
 def _image(page):
+    """A page's first image, through /app/media/."""
     return re.search(r"/app/media/[^'\"]+", page).group(0)
+
+
+def _bucket_image(page, s3):
+    """A page's first image at the sites' address, read the way a browser would: from the bucket."""
+    url = re.search(r"<img[^>]+src=[\"'](https://sites\.test/[^\"']+)", page).group(1)
+    return s3.objects["/b/p/" + url[len("https://sites.test/"):]][0]
 
 
 def test_an_account_leaves_what_it_published_at_home(tmp_path):
@@ -136,7 +143,7 @@ def test_a_deep_backup_has_the_buckets_files(tmp_path, monkeypatch):
         alice = Browser(srv)
         alice.post("/app/login", name="alice", password="correct horse")
         page = alice.get("/app/")[1]
-        assert "in the bucket" in page and alice.get(_image(page))[1] == PNG
+        assert "in the bucket" in page and _bucket_image(page, s3b) == PNG
     finally:
         srv.web.stop()
 
@@ -267,5 +274,62 @@ def test_a_live_restore_sends_only_what_its_site_lacks(tmp_path, monkeypatch):
         print("SENT", sent, file=sys.stderr)
         assert b"meanwhile" in serve.respond(srv.roles, "GET", "/s/alice/")[2]
         assert alice.get(_image(page))[1] == PNG
+    finally:
+        srv.web.stop()
+
+
+def test_browsers_load_images_from_the_sites_address(tmp_path):
+    """Sites in a bucket: pages show public images straight from the sites' address (the
+    bucket, or the CDN), allowed by the page's CSP; what's withheld, sealed or not published
+    there yet goes through /app/media/ as before."""
+    from coulomb.serve import respond
+    from coulomb.transport import S3Target
+
+    from .test_hosted import Server
+
+    s3 = FakeS3()
+    srv = Server(tmp_path, sites_url="https://sites.test/", bucket=S3Target(s3.url, "b", "AK", "SK", prefix="p/"))
+    try:
+        alice, bob = Browser(srv), Browser(srv)
+        alice.post("/app/signup", name="alice", password="correct horse")
+        bob.post("/app/signup", name="bob", password="battery staple")
+        follow_by_name(bob, "alice")
+        alice.post("/app/post", text="a picture", files=[("d.png", PNG)], alt="a dot", back="/app/")
+        srv.web.sync_all(wait=True)
+        _, headers, body = respond(srv.roles, "GET", "/app/", b"", {"cookie": bob.cookie}, srv.web)
+        page = body.decode()
+        src = re.search(r"<img[^>]+src=[\"'](https://sites\.test/[^\"']+)", page)
+        assert src and src.group(1).startswith("https://sites.test/alice/coulomb/o/")
+        assert "img-src 'self' data: blob: https://sites.test;" in headers["Content-Security-Policy"]
+        key = "/b/p/" + src.group(1)[len("https://sites.test/"):]
+        assert s3.objects[key][0] == PNG and s3.objects[key][2] == "image/png"
+        # withheld: not from the bucket's address (and not shown to others at all)
+        alice_page = alice.get("/app/")[1]
+        assert src.group(1) in alice_page  # (her own too)
+        host = srv.roles["/host"]
+        name, path = "alice", src.group(1)[len("https://sites.test/alice/"):]
+        assert host.has_file(name, path)
+        oid = next(parse_object(urllib.parse.unquote(m)) for m in re.findall(r"/app/post/([^'\"#?/]+)", alice_page))
+        host.mod.act(None, "withhold", "object", oid, "Rule 3")
+        assert host.withheld(name, path)
+        assert src.group(1) not in alice.get("/app/")[1] and src.group(1) not in bob.get("/app/")[1]
+    finally:
+        srv.web.stop()
+        s3.srv.shutdown()
+
+
+def test_without_a_sites_address_images_go_through_the_server(tmp_path):
+    from coulomb.serve import respond
+
+    from .test_hosted import Server
+
+    srv = Server(tmp_path)
+    try:
+        alice = Browser(srv)
+        alice.post("/app/signup", name="alice", password="correct horse")
+        alice.post("/app/post", text="a picture", files=[("d.png", PNG)], alt="a dot", back="/app/")
+        srv.web.sync_all(wait=True)
+        _, headers, body = respond(srv.roles, "GET", "/app/", b"", {"cookie": alice.cookie}, srv.web)
+        assert "/app/media/" in body.decode() and "img-src 'self' data: blob:;" in headers["Content-Security-Policy"]
     finally:
         srv.web.stop()

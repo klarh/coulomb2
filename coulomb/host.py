@@ -137,6 +137,15 @@ def resolve_invite(inv: dict, fetcher) -> dict:
 
 # --- the service ------------------------------------------------------------------------------
 
+def _object_type(path: str, data: bytes) -> str | None:
+    """An image's own type (browsers load images straight from the bucket); else the path's."""
+    if path.startswith(layout.ROOT + "o/"):
+        from .media import sniff
+
+        return sniff(data)
+    return None
+
+
 class SiteFiles:
     """A host's sites' files read from its store and bucket directly, without a running
     host (a backup, `export-archives`): by identity (`of`), or every one of a site (`bulk`)."""
@@ -482,6 +491,12 @@ class Host(Service):
         """Only in the bucket (with one): not a head or an identity file."""
         return self.bucket is not None and not layout.is_mutable(path)
 
+    def has_file(self, name: str, path: str) -> bool:
+        """Whether the site (by the name it was made with) has the file, without reading it."""
+        if not self._bulk(path):
+            return self.kv.get("site/" + name, path) is not None
+        return self.kv.get("size/" + name, path) is not None
+
     def _file(self, name: str, path: str) -> bytes | None:
         """A site's file, from the store or the bucket."""
         if not self._bulk(path):
@@ -510,7 +525,7 @@ class Host(Service):
                 self.bucket.under(name + "/").delete(path)
                 self.kv.delete("size/" + name, path)
             else:
-                self.bucket.under(name + "/").put(path, data)
+                self.bucket.under(name + "/").put(path, data, _object_type(path, data))
                 self.kv.put("size/" + name, path, str(len(data)).encode())
             self._folder_redirect(name, path, data is not None)
             site["bytes"] = max(0, site.get("bytes", 0) + delta)

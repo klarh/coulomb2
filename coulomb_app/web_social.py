@@ -29,6 +29,7 @@ from .webpage import (
     _text,
     button,
     csrf,
+    media_src,
     nav_link,
     pics_alts,
     pics_button,
@@ -667,7 +668,9 @@ class Links(render.Links):
         return lambda t: base + urllib.parse.quote(t, safe="")
 
     def image(self, c, emb):
-        return "/app/media/" + urllib.parse.quote(emb["id"])
+        if c.get("circle"):  # (sealed: opened here)
+            return "/app/media/" + urllib.parse.quote(emb["id"])
+        return media_src(emb["id"])
 
     def avatar(self, c):
         return _avatar(c, c["owner"], 40)

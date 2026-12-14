@@ -22,7 +22,15 @@ import urllib.parse
 from concurrent.futures import Future
 
 from .controller import Client, Locked
-from .hosted import STATIC, Account, Session, Web, current_part, current_path
+from .hosted import (
+    HTML_HEADERS,
+    STATIC,
+    Account,
+    Session,
+    Web,
+    current_part,
+    current_path,
+)
 from .page_shell import _Host
 from .web_chat import Chat
 from .web_social import Social
@@ -149,6 +157,7 @@ class StaticWeb(Web):
         self.roles, self.devices, self.sessions, self.failures = {}, {}, {}, {}
         self.browser_device, self.aggregator, self._local, self.secure = False, None, (), True
         self.host = _Host("")
+        self.html_headers = dict(HTML_HEADERS)
         self.fetcher, self.net = client.fetcher, client.service_net
         self.admin = _NoAdmin()
         import threading

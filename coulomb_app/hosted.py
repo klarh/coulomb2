@@ -105,6 +105,7 @@ from .webpage import (
     nav_link,
     reader_zone,
     settings_page,
+    site_media,
     zone,
 )
 
@@ -287,6 +288,11 @@ class Web:
         self._bundle: bytes | None = None
         self.host = roles.get("/host")
         self._local = (public_url,) + ((self.host.sites_url,) if self.host is not None else ())
+        self.html_headers = dict(HTML_HEADERS)
+        if self.host is not None and self.host.separate:  # (images straight from the sites' own address)
+            u = urllib.parse.urlsplit(self.host.sites_url)
+            self.html_headers["Content-Security-Policy"] = HTML_HEADERS["Content-Security-Policy"].replace(
+                "img-src 'self' data: blob:", f"img-src 'self' data: blob: {u.scheme}://{u.netloc}")
         self._reachable = reachable(public_url)
         if self.host is None:
             raise ValueError("the web front end needs the content host role")
@@ -658,6 +664,7 @@ class Web:
                 return 404, {"Content-Type": "text/plain"}, b"not found"
             return self._private(path[len("/app/private/"):], body, headers, sess)
         reader_zone.set(zone(_cookie(headers, TZ_COOKIE)))
+        site_media.set(self._site_media if self.host.separate else None)
         current_path.set(path)
         form: dict = {}
         files: list = []
@@ -2055,7 +2062,7 @@ class Web:
                 f"<meta name=viewport content='width=device-width,initial-scale=1,interactive-widget=resizes-content'><title>{_e(title)} · Coulomb"
                 f"</title>{pwa.head()}<link rel=stylesheet href={_v('/app/style.css')}><script src={_v('/app/emoji.js')} defer></script><script src={_v('/app/kdf.js')} defer></script><script src={_v('/app/app.js')} defer></script></head><body{f" class='app{body_class}'" if acct is not None else ''}>{header}<main{' class=wide' if wide else ''}>{flash}{body}</main>"
                 f"</body></html>")
-        return 200, dict(HTML_HEADERS), page.encode()
+        return 200, dict(self.html_headers), page.encode()
 
     def _part(self, name: str):
         return next((p for p in self.parts if p.name == name), None)
@@ -2081,6 +2088,26 @@ class Web:
             return look()  # (already on the account's thread)
         return acct.run(look)
 
+    def _site_media(self, oid: str) -> str | None:
+        """A public image of a site here, at the sites' address (the browser fetches it from
+        the bucket or the CDN, not through this server): None if it isn't there (not
+        published yet; someone else's server's) or is withheld here."""
+        from coulomb import layout
+        from coulomb.ids import owner_of, parse_object
+
+        try:
+            oid_b = parse_object(oid)
+        except ValueError:
+            return None
+        host, path = self.host, layout.obj(oid_b)
+        name = host.kv.get(host.NS, "iid/" + owner_of(oid_b).hex())
+        if name is None:
+            return None
+        name = host.resolve(name.decode())
+        if not host.has_file(name, path) or host.withheld(name, path):
+            return None
+        return host.site_url(name) + path
+
     def _fragment(self, sess: Session | None, body: str, extra: dict | None = None):
         """Pieces of a page (X-Fragment: 1), with the flash if there's one."""
         flash = ""
@@ -2088,7 +2115,7 @@ class Web:
             kind, msg = sess.flash
             sess.flash = None
             flash = f"<p class='flash {kind}'>{_e(msg)}</p>"
-        return 200, {**HTML_HEADERS, "X-Fragment": "1", "Vary": "X-Part", **(extra or {})}, (flash + body).encode()
+        return 200, {**self.html_headers, "X-Fragment": "1", "Vary": "X-Part", **(extra or {})}, (flash + body).encode()
 
 
 current_path: contextvars.ContextVar[str] = contextvars.ContextVar("current_path", default="")
