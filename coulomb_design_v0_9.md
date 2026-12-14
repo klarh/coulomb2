@@ -3444,6 +3444,13 @@ a hosted member's server syncs the circle's tags for its browser device (C.L.7).
 (who is in it, when they post) may be known to the services the circle uses, so they can order,
 relay and wake.
 
+**Pull-only always works.** Every circle works with static hosting alone and no live server:
+members' records sit on their authors' sites, and readers pull them (level 0, C.G.7). A live
+service such as the log service (C.G.5) only adds to that, with wake-ups, faster delivery, enforced
+bans and ordered roster steps. Losing one costs speed, never records or access. The only features
+that need one are those that can't exist without it (the MLS key schedule, C.G.4), and a circle
+opts into them.
+
 ### C.G.1 Scopes
 
 A **scope** is where a projection's records live and who can read them. Every projection writes the
@@ -3466,8 +3473,8 @@ same records whatever the scope; only the envelope differs.
 ### C.G.2 Circles are core; projections work in any scope
 
 **A circle is a core feature, not an app's.** It is a roster with keys (C.C, C.G.4) and a scope
-(C.G.1). Every projection, whether it is the microblog, chat, a photo feed, a nearby or dating-style
-app or one not written yet, works the same way **globally (the public scope) or within any circle
+(C.G.1). Every projection, whether it is the microblog, chat, a photo feed or one not written yet
+(for example a location-based one, C.G.10), works the same way **globally (the public scope) or within any circle
 its user is in**. It writes the same records either way and reads them through the same maps (the
 core's public `time` and `links`, or the circle scope's private ones). No projection needs keys,
 indexes or record types of its own to support circles.
@@ -3544,7 +3551,9 @@ and older records stay under the old ones.
 A circle may register with a **log service**, the sequencer's two halves (room logs, C.O; MLS
 relay, C.B.9) merged into one API: `append(scope, entry)`, `read(scope, after)`, `watch(scope,
 token)`.
-- It **knows the roster:** identities and wake tokens. That gives circles wake-ups across servers,
+- It **knows the roster:** identities and wake tokens. That gives circles wake-ups across servers
+  for new circle content (a wake-up says only that something new is there; members still fetch and
+  open the records from their authors' sites, as in pull-only mode),
   and lets it enforce bans, which C.O's sequencer can't ("it can't tell who the owner is").
 - It **accepts appends** signed with the epoch's posting key, as MLS relay posts are today, so
   removed members can't post.
@@ -3633,15 +3642,20 @@ Built so far:
 
 Not built yet: **5** (the log service); MLS and static groups as circles (records sealed by
 `mls.encrypt` or pairwise slots inside a circle's envelope, one roster); rooms in the web chat's UI
-beyond the default one; a circle scope for nearby. Presence is ephemeral and never written to a
-site, so sealing it to a circle needs a carrier for short-lived sealed statements: the log service
-(C.G.5) is the planned one.
+beyond the default one.
 
 ### C.G.10 Open
 
 - The default key schedule on a server with a log service. Proposed: the epoch key (newcomers get
   history), with MLS one setting away.
 - ~~Whether to build "forget keys after N days" with step 4 or later.~~ Built with step 4.
+- **Future projections to leave room for (not planned to build).** A location-based projection
+  ("nearby": who in a circle, or anywhere, is close by for a while) is a possible future separate
+  projection. Nothing in C.G does anything with location. What the design keeps possible for it:
+  records that are short-lived and never written to anyone's site, sealed to a circle like any
+  other record, and delivered through an optional live service. The scope maps (C.G.1) and the log
+  service's `append`/`watch` (C.G.5) take any record type, so such a projection would need no
+  change to circles.
 
 ---
 
