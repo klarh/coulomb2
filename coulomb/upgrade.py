@@ -36,7 +36,7 @@ The data's marker (the store's "server"/"upgrade"; an account's
 
     {"done": [n, ...],          steps run
      "again": [n, ...],         steps done, but a release below them has served the data since: they run again
-     "floor": n,                the highest `needs` of the contract steps done
+     "floor": n,                the highest `needs` of the contract steps done or begun
      "served": n,               the code level of the release that last finished the steps
      "cursor": {"n", "at"},     where an unfinished step stopped (its own position), or None
      "at": ms,                  when the steps last finished
@@ -53,7 +53,10 @@ with no restore. The deferred steps run at `coulomb-switch commit`, or at
 the next deploy (once the release before is one that knows them).
 
 A server starting up (`at_start`) runs the expand steps it finds pending,
-and never a contract step: only `coulomb-serve upgrade` runs those.
+and never a contract step: only `coulomb-serve upgrade` runs those. Before
+stopping the server, the deploy tries the server's steps on a moment's copy
+of the store (`coulomb-serve upgrade --trial`), so a step that fails does
+so with nothing changed and the server still running.
 
 Going back: switching slots changes only the code, never the data, so it
 rewinds nothing devices rely on. Restoring a backup rewinds the data, and
@@ -306,6 +309,9 @@ def run(steps: Steps, where: str, ctx, marker, keep_readable_by: int | None = No
         if cur is not None and cursor is None:
             m["cursor"] = None  # (a stopped step that isn't next any more: it starts over when it is)
         log(f"upgrade: step {s.n} ({s.name}){' from where it stopped' if cursor is not None else ''}")
+        if s.contract and m["floor"] < s.needs:
+            m["floor"] = s.needs  # (before its first batch: stopped halfway, it has already taken things away)
+            marker.save(m)
         while True:
             if budget_s is not None and time.monotonic() - started >= budget_s:
                 marker.save(m)
@@ -319,8 +325,6 @@ def run(steps: Steps, where: str, ctx, marker, keep_readable_by: int | None = No
             marker.save(m)
         m["done"] = sorted(set(m["done"]) | {s.n})
         m["again"] = [n for n in m["again"] if n != s.n]
-        if s.contract:
-            m["floor"] = max(m["floor"], s.needs)
         m["cursor"] = None
         marker.save(m)
         ran.append(s.n)

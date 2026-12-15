@@ -55,10 +55,14 @@ The server keeps two releases ready, like a phone's A and B system slots:
 `/opt/coulomb/current` and `/opt/coulomb/previous` point into
 `/opt/coulomb/releases`. Switching to a new release:
 
-1. stops coulomb and runs the new release's upgrade steps on the data
-   (only the ones the old release can still read; see below),
-2. moves `previous` to the old release and `current` to the new one,
-3. starts coulomb and waits for it to answer. If it doesn't, `current` goes
+1. tries the new release's upgrade steps on a copy of the store while
+   coulomb runs, and stops there, changing nothing, if one fails (it
+   needs room for one copy of the store; `coulomb_upgrade_trial: false`
+   skips it),
+2. stops coulomb and runs the steps on the data (only the ones the old
+   release can still read; see below),
+3. moves `previous` to the old release and `current` to the new one,
+4. starts coulomb and waits for it to answer. If it doesn't, `current` goes
    back to the old release and that starts again.
 
 Other releases beyond the last `coulomb_keep_releases` are removed; the two
@@ -79,8 +83,9 @@ what older code reads says the lowest release level that can read the data
 after it; a deploy leaves such steps waiting, and `switch commit` (or the
 next deploy) runs them. After that, `switch back` refuses, and a problem is
 fixed forward, with a release that fixes it. Per-account steps run the same
-way when each person next signs in. Commit once the new release has run
-well for a while.
+way when each person next signs in (they can't be tried on a copy: they
+open only with the account's key). Commit once the new release has run
+well for a while; it tries the waiting steps on a copy first too.
 
 `switch back` changes only the code: the data, and everything devices have
 moved on to (group epochs, message keys), stays as it is. A restore is

@@ -1322,6 +1322,9 @@ def upgrade_cmd(argv) -> int:
     p.add_argument("--for", dest="budget", type=float, metavar="SECONDS",
                    help="stop between batches after this long (run it again to go on)")
     p.add_argument("--code-level", action="store_true", help="print this release's code level and stop")
+    p.add_argument("--trial", action="store_true",
+                   help="run the server's steps on a copy of its store, while it runs, and change nothing: "
+                        "what would fail fails here, and how long they take is how long the server would stop")
     p.add_argument("--status", action="store_true", help="print where the data is, as JSON, and change nothing "
                                                          "(with --served-by: note that, too)")
     _with_config(p, argv[1:])
@@ -1348,6 +1351,8 @@ def upgrade_cmd(argv) -> int:
     kv = open_kv(a.store, now_ms)
     try:
         marker = upgrade.server_marker(kv)
+        if a.trial:
+            return _upgrade_trial(a, kv)
         if a.status:
             if a.served_by is not None:
                 with Lock(a.key).take("upgrade"):
@@ -1368,6 +1373,52 @@ def upgrade_cmd(argv) -> int:
           + (f", {len(got['deferred'])} waiting" if got["deferred"] else "")
           + ("" if got["finished"] else " (stopped for now: run it again to go on)"))
     return 0 if got["finished"] else 3
+
+
+def _upgrade_trial(a, kv) -> int:
+    """`coulomb-serve upgrade --trial`: the server's steps, on a moment's copy
+    of its SQLite store (SQLite's backup, as `backup --live` makes), in a
+    folder beside it that's removed after. Nothing is sent anywhere and no
+    account is opened: account steps run at each sign-in, and can't be tried."""
+    import shutil
+    import sqlite3
+
+    from . import upgrade
+
+    if not a.store.startswith("sqlite:///"):
+        print("coulomb-serve upgrade --trial: only a SQLite store can be copied for a trial")
+        return 2
+    src = Path(a.store[len("sqlite:///"):])
+    started = time.monotonic()
+    with tempfile.TemporaryDirectory(prefix=".upgrade-trial-", dir=src.parent) as tmp:
+        copy = Path(tmp) / src.name
+        with contextlib.closing(sqlite3.connect(src, timeout=30)) as s, \
+                contextlib.closing(sqlite3.connect(copy)) as d:
+            s.backup(d)
+        key = None
+        if a.key and Path(a.key).is_file():
+            key = str(Path(tmp) / Path(a.key).name)
+            shutil.copyfile(a.key, key)
+        url = f"sqlite:///{copy}"
+        trial = open_kv(url, now_ms)
+        try:
+            marker = upgrade.KVMarker(trial)
+            got = upgrade.run(upgrade.STEPS, upgrade.SERVER, upgrade.ServerContext(trial, url, key, None), marker,
+                              keep_readable_by=a.keep_readable_by, served_by=a.served_by,
+                              log=lambda s: print("trial: " + s))
+            upgrade.check(upgrade.STEPS, marker)
+        except Exception as e:  # (a step's own failure: whatever it raises)
+            print(f"coulomb-serve upgrade --trial: failed on the copy, after {time.monotonic() - started:.0f} s: "
+                  f"{type(e).__name__}: {e}")
+            return 1
+        finally:
+            close = getattr(trial, "close", None)
+            if close:
+                close()
+    print(f"trial: level {got['level']}: ran {len(got['ran'])} step(s) on a copy in "
+          f"{time.monotonic() - started:.0f} s" + (f", {len(got['deferred'])} waiting" if got["deferred"] else "")
+          + "; the store is as it was")
+    return 0
 
 
 _HELD: list = []  # (the running server's lock: released when the process ends)

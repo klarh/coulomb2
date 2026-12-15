@@ -25,6 +25,7 @@ if [ "$1" = upgrade ]; then
     if [ "$2" = --code-level ]; then cat "$here/level"; exit 0; fi
     echo "$(basename "$here") ${*:2}" >> "$WORLD/log"
     case " $* " in *" --status "*) cat "$WORLD/status.json"; exit 0 ;; esac
+    case " $* " in *" --trial "*) if [ -f "$here/fail-trial" ]; then echo "step 4 failed" >&2; exit 1; fi; exit 0 ;; esac
     if [ -f "$here/fail-upgrade" ]; then echo "step 4 failed" >&2; exit 1; fi
     exit 0
 fi
@@ -109,8 +110,9 @@ def test_first_install_then_an_upgrade(world):
     b = world.release("b", 3)
     got = world.run("to", b)
     assert got.returncode == 0, got.stderr
-    assert world.log() == ["stop", "b --config %s --keep-readable-by 0 --served-by 0" % world.env["COULOMB_CONFIG"],
-                           "restart b"]
+    cfg = world.env["COULOMB_CONFIG"]
+    assert world.log() == ["b --config %s --trial --keep-readable-by 0 --served-by 0" % cfg,  # (first, on a copy)
+                           "stop", "b --config %s --keep-readable-by 0 --served-by 0" % cfg, "restart b"]
     assert world.slot("current") == "b" and world.slot("previous") == "a" and world.running() == "b"
     assert "stays as previous" in got.stdout
 
@@ -164,7 +166,8 @@ def test_commit_runs_what_waited(world):
     world.status(floor=2, deferred=[4])
     got = world.run("commit")
     assert got.returncode == 0, got.stderr
-    assert world.log()[1:] == ["stop", "b --config %s" % world.env["COULOMB_CONFIG"], "start b"]
+    cfg = world.env["COULOMB_CONFIG"]
+    assert world.log()[1:] == ["b --config %s --trial" % cfg, "stop", "b --config %s" % cfg, "start b"]
     assert "releases before b can't read the data now" in got.stdout
 
 
@@ -181,3 +184,18 @@ def test_no_release_from_before_steps_onto_data_that_needs_more(world):
     world.status(floor=1, deferred=[])
     got = world.run("to", world.release("old", None))
     assert got.returncode == 1 and "needs code level 1" in got.stderr and world.running() == "b"
+
+
+def test_steps_that_fail_on_a_copy_change_nothing(world):
+    world.run("to", world.release("a", 2))
+    b = world.release("b", 3)
+    (b / "fail-trial").touch()
+    got = world.run("to", b)
+    assert got.returncode == 1 and "failed on a copy of the data, so nothing changed" in got.stderr
+    assert world.slot("current") == "a" and world.slot("previous") is None and world.running() == "a"
+    assert "stop" not in world.log()  # (the server never stopped)
+
+    world.env["COULOMB_TRIAL"] = "0"  # (trials off: straight to the real steps)
+    got = world.run("to", b)
+    assert got.returncode == 0, got.stderr
+    assert not any("--trial" in x for x in world.log()) and world.running() == "b"

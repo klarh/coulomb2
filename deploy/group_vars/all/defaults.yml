@@ -51,6 +51,8 @@ coulomb_keep_releases: 3
 # How many times (2 seconds apart) a new release is asked whether it answers
 # before the deploy switches back to the one before it.
 coulomb_health_tries: 15
+# Before an upgrade stops coulomb, try its steps on a copy of the store (needs room for one copy beside it).
+coulomb_upgrade_trial: true
 
 # --- Backups ---------------------------------------------------------------
 # Off until you set a place to put them and an age recipient to encrypt to.

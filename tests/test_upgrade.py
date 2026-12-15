@@ -141,7 +141,7 @@ def test_a_contract_step_waits_for_the_release_in_the_other_slot():
     got = upgrade.run(steps, "server", ctx, marker, keep_readable_by=3, served_by=3, log=quiet)
     assert got["ran"] == [2] and got["floor"] == 1 and kv.get("old", "all") is None
     with pytest.raises(upgrade.UpgradeError, match="needs code level 1"):
-        upgrade.check(releases(0)[0], marker)  # (now only a restore goes back that far)
+        upgrade.check(releases(0)[0], marker)  # (now only a newer release goes on from here)
     upgrade.check(releases(1)[0], marker)
 
 
@@ -286,3 +286,52 @@ def test_a_server_runs_expand_steps_as_it_starts(tmp_path, monkeypatch):
     assert upgrade.KVMarker(kv).load()["done"] == [1, 3]
     serve.build(serve.parse_args(["--dev", str(d)]))  # (and then it serves)
     serve.upgrade_at_start(types.SimpleNamespace(store="memory:"))  # (in memory: nothing to upgrade)
+
+
+def test_a_contract_step_stopped_halfway_already_keeps_older_releases_out():
+    steps = upgrade.Steps()
+    counting(steps)
+    kv, marker = old_store()
+    ctx = upgrade.ServerContext(kv)
+
+    def halfway(ctx, cursor):
+        ctx.kv.delete("old", "all")  # (taken away; then the power goes)
+        raise RuntimeError("power cut")
+
+    steps.steps[1] = upgrade.Step(2, "drop the old shape", "server", halfway, contract=True, needs=1)
+    with pytest.raises(RuntimeError):
+        upgrade.run(steps, "server", ctx, marker, log=quiet)
+    assert 2 not in marker.load()["done"] and marker.load()["floor"] == 1
+    with pytest.raises(upgrade.UpgradeError, match="needs code level 1"):
+        upgrade.check(releases(0)[0], marker)  # (it would find the old shape half gone)
+
+
+def test_a_trial_runs_the_steps_on_a_copy(tmp_path, monkeypatch, capsys):
+    steps = upgrade.Steps()
+    ran = counting(steps)
+    monkeypatch.setattr(upgrade, "STEPS", steps)
+    d = tmp_path / "srv"
+    d.mkdir()
+    (d / "service.key").write_bytes(b"k")
+    kv = open_kv(f"sqlite:///{d / 'state.db'}", now_ms)
+    kv.put("server", "data_format", b"coulomb-data@1")
+    kv.put("old", "all", b"y")
+    from coulomb.backup import Lock
+
+    with Lock(d / "service.key").take():  # (the server runs meanwhile)
+        assert serve.upgrade_cmd(["upgrade", "--dev", str(d), "--trial", "--keep-readable-by", "0"]) == 0
+    out = capsys.readouterr().out
+    assert "trial: level 3: ran 2 step(s) on a copy" in out and "1 waiting" in out and "as it was" in out
+    assert [n for n, _ in ran] == [1, 1, 1, 3]  # (they ran, on the copy)
+    assert kv.get("new", "0") is None and kv.get("old", "all") == b"y"  # (the store is untouched)
+    assert upgrade.KVMarker(kv).load()["done"] == []
+    assert [p.name for p in d.iterdir() if p.name.startswith(".upgrade-trial-")] == []  # (the copy is gone)
+
+    def broken(ctx, cursor):
+        raise ValueError("a row it didn't expect")
+
+    steps.steps[2] = upgrade.Step(3, "add an index", "server", broken)
+    assert serve.upgrade_cmd(["upgrade", "--dev", str(d), "--trial"]) == 1
+    out = capsys.readouterr().out
+    assert "failed on the copy" in out and "a row it didn't expect" in out
+    assert kv.get("old", "all") == b"y" and upgrade.KVMarker(kv).load()["done"] == []

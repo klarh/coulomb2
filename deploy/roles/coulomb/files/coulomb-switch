@@ -6,7 +6,8 @@
 # still able to read the data, so going back is a switch of two links and a
 # restart (deploy/README.md, "Upgrading").
 #
-#   coulomb-switch to RELEASE [--restart]  upgrade the data for RELEASE (only as far as the
+#   coulomb-switch to RELEASE [--restart]  try RELEASE's upgrade steps on a copy of the store,
+#                                          then upgrade the data for it (only as far as the
 #                                          current release can still read it), switch to it,
 #                                          and check it answers; if it doesn't, switch back
 #   coulomb-switch back                    to the previous release, if it can read the data
@@ -26,6 +27,7 @@ service=${COULOMB_SERVICE:-coulomb}
 health_url=${COULOMB_HEALTH_URL:-http://127.0.0.1:8080/.well-known/coulomb.json}
 tries=${COULOMB_HEALTH_TRIES:-15}
 delay=${COULOMB_HEALTH_DELAY:-2}
+trial=${COULOMB_TRIAL:-1}  # (0: no trial run of the steps on a copy of the store first)
 read -r -a systemctl <<<"${SYSTEMCTL:-systemctl}"
 read -r -a health <<<"${COULOMB_HEALTH:-curl -fsS -o /dev/null --max-time 5}"
 if [ -n "${COULOMB_RUNAS+x}" ]; then
@@ -90,6 +92,13 @@ healthy() {
 	return 1
 }
 
+try_steps() {  # RELEASE ARGS...: its steps on a copy of the store, while the server runs
+	local rel=$1
+	shift
+	[ "$trial" = 1 ] || return 0
+	serve_as "$rel" upgrade --config "$config" --trial "$@"
+}
+
 floor_for() {  # the code level the data needs, as the release that runs it says
 	local rel=$1 st
 	if [ "$(level "$rel")" -eq 0 ]; then
@@ -123,6 +132,9 @@ cmd_to() {
 		if [ "$lnew" -eq 0 ]; then  # (a release from before steps: it can't check for itself)
 			floor=$(floor_for "$cur")
 			[ "$floor" -le 0 ] || die "${new##*/} is from before upgrade steps and the data needs code level $floor"
+		fi
+		if [ "$lnew" -gt 0 ] && ! try_steps "$new" --keep-readable-by "$lcur" --served-by "$lcur"; then
+			die "${new##*/}'s upgrade steps failed on a copy of the data, so nothing changed: ${cur##*/} runs as it did"
 		fi
 		if [ $was = 1 ]; then "${systemctl[@]}" stop "$service"; fi
 		# (every step the current release can live with: contract steps it couldn't wait)
@@ -187,6 +199,7 @@ cmd_commit() {
 		say "nothing waits"
 		return
 	fi
+	try_steps "$cur" || die "the waiting steps failed on a copy of the data, so nothing changed"
 	"${systemctl[@]}" stop "$service"
 	if ! serve_as "$cur" upgrade --config "$config"; then
 		"${systemctl[@]}" start "$service"
@@ -216,7 +229,7 @@ back) cmd_back ;;
 commit) cmd_commit ;;
 status) cmd_status ;;
 *)
-	sed -n '9,14s/^# \{0,1\}//p' "$0" >&2
+	sed -n '9,15s/^# \{0,1\}//p' "$0" >&2
 	exit 2
 	;;
 esac
