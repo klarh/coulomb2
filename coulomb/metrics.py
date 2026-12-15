@@ -13,6 +13,14 @@ A process writes a `snapshot()` to the server's store now and then
 `--workers` server) can be merged (`merge`) and read without reaching into any
 of them: `coulomb-serve stats` prints a summary (`summary`), and
 `--metrics-listen` serves them in Prometheus's text format (`prometheus`).
+
+Finite whatever the load: a histogram is a fixed set of buckets (an observation
+adds to one, it isn't kept), so memory goes with the number of label sets, not
+with how much is measured -- and labels are kinds (a route, an operation, a
+status class), never what a reader names; MAX_SERIES per name caps them anyway.
+Counts run from the process's start (as Prometheus expects: it takes the
+differences). In the store: one snapshot per process, written over every
+EVERY_S, gone TTL_MS after the process is.
 """
 
 from __future__ import annotations
@@ -29,8 +37,11 @@ NS = "metrics"  # (the store's namespace: one snapshot per process)
 EVERY_S = 10
 TTL_MS = 120_000  # (a process gone: its snapshot goes with it)
 
+MAX_SERIES = 200  # label sets per name, past which new ones count as {"labels": "other"}
+
 WHO = f"{os.uname().nodename}-{os.getpid()}"  # (this process, among the snapshots)
 _lock = threading.Lock()
+_series: dict[str, int] = {}  # name -> label sets kept
 _counters: dict[tuple, float] = {}
 _hists: dict[tuple, list] = {}  # key -> [count per bound..., +inf, sum ms, n]
 _gauges: dict[tuple, object] = {}
@@ -40,9 +51,24 @@ def _key(name: str, labels: dict) -> tuple:
     return (name, tuple(sorted((k, str(v)) for k, v in labels.items())))
 
 
+OTHER = (("labels", "other"),)
+
+
+def _kept(table: dict, k: tuple) -> tuple:
+    """`k`, or its name's overflow key once it has MAX_SERIES label sets (called with _lock)."""
+    if k in table or not k[1]:
+        return k
+    n = _series.get(k[0], 0)
+    if n >= MAX_SERIES:
+        return (k[0], OTHER)
+    _series[k[0]] = n + 1
+    return k
+
+
 def count(name: str, n: float = 1, **labels) -> None:
     k = _key(name, labels)
     with _lock:
+        k = _kept(_counters, k)
         _counters[k] = _counters.get(k, 0) + n
 
 
@@ -51,6 +77,7 @@ def observe(name: str, ms: float, **labels) -> None:
     k = _key(name, labels)
     i = bisect.bisect_left(BOUNDS_MS, ms)
     with _lock:
+        k = _kept(_hists, k)
         h = _hists.get(k)
         if h is None:
             h = _hists[k] = [0] * (len(BOUNDS_MS) + 1) + [0.0, 0]
@@ -82,6 +109,7 @@ def reset() -> None:
     with _lock:
         _counters.clear()
         _hists.clear()
+        _series.clear()
         _gauges.clear()
 
 

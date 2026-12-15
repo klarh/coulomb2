@@ -163,3 +163,18 @@ def test_stats(tmp_path, monkeypatch, capsys):
     assert serve.stats(["stats", "--dev", str(d), "--prometheus"]) == 0
     prom = capsys.readouterr().out
     assert 'coulomb_bucket_seconds_bucket{le="+Inf",op="PUT"}' in prom
+
+
+def test_metrics_stay_finite():
+    """However many requests, and whatever paths they name: a fixed number of series."""
+    from coulomb.serve import _area
+
+    metrics.reset()
+    for i in range(5000):
+        metrics.observe("t", 1, x=i)
+        metrics.count("c", x=i)
+    s = metrics.snapshot()
+    assert len(s["hists"]) == len(s["counters"]) == metrics.MAX_SERIES + 1
+    assert {_area({"/host": 1}, f"/{w}/{i}") for w in ("zz", "app", "host", "s") for i in range(50)} == {
+        "other", "app/other", "host", "s"}
+    metrics.reset()

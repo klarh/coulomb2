@@ -248,18 +248,35 @@ def respond(roles: dict[str, Service], method: str, path: str, body: bytes = b""
 
     t = time.perf_counter()
     status, out_headers, out = _respond(roles, method, path, body, headers, web, info)
-    metrics.observe("request", (time.perf_counter() - t) * 1000, area=_area(path), method=method)
+    area = _area(roles, path)
+    metrics.observe("request", (time.perf_counter() - t) * 1000, area=area,
+                    method=method if method in _METHODS else "other")
     if status >= 500:
-        metrics.count("request.5xx", area=_area(path))
+        metrics.count("request.5xx", area=area)
     return status, {"X-Content-Type-Options": "nosniff", **out_headers}, out
 
 
-def _area(path: str) -> str:
-    """A request's kind, for its timing: the first part of its path (two under /app/), not
-    anything a reader names (a site, a post)."""
+_METHODS = frozenset(("GET", "HEAD", "POST", "PUT", "DELETE", "OPTIONS"))
+_APP_AREAS = frozenset((  # (the rest: "app/other"; a script or style: "app/static")
+    "events", "media", "post", "react", "messages", "rooms", "chats", "circle", "circles", "groups", "settings",
+    "devices", "login", "logout", "signup", "follow", "unfollow", "emoji", "notifications", "notices", "search",
+    "profile", "thread", "edit", "people", "inbox", "join", "move-in", "recovery", "reports", "admin", "private",
+    "page", "offline", "archive", "password", "refresh"))
+
+
+def _area(roles: dict, path: str) -> str:
+    """A request's kind, for its timing: a role, or the app's page or action, from a fixed
+    list -- never what a reader names (a site, a post), nor any word a client sends."""
     parts = path.split("?", 1)[0].strip("/").split("/")
-    keep = parts[:2] if parts[0] == "app" else parts[:1]
-    return "/".join(p if p.replace("-", "").isalpha() and len(p) <= 20 else "*" for p in keep) or "/"
+    first = parts[0]
+    if first == "app":
+        second = parts[1] if len(parts) > 1 else ""
+        if "." in second:
+            return "app/static"
+        return "app/" + (second if second in _APP_AREAS else "other" if second else "")
+    if "/" + first in roles:
+        return first
+    return (first or "/") if first in ("s", ".well-known", "") else "other"
 
 
 def respond_sites(roles: dict[str, Service], method: str, path: str, headers: dict | None = None,
