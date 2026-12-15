@@ -84,17 +84,18 @@ class BackupError(Exception):
 # --- the data format -----------------------------------------------------------------------
 
 
-def check_format(kv):
+def check_format(kv) -> bool:
     """Stamp a new store with this version's data format; refuse one made by
-    a version whose data this one can't read."""
+    a version whose data this one can't read. True: the store is new.
+    (Changes within a format are upgrade steps: coulomb.upgrade.)"""
     got = kv.get("server", "data_format")
     if got is None:
-        kv.put("server", "data_format", DATA_FORMAT.encode())
-        return
+        return kv.add("server", "data_format", DATA_FORMAT.encode()) or check_format(kv)
     if got.decode() != DATA_FORMAT:
         raise BackupError(f"this server's data is {got.decode()}, which this version of coulomb (reading "
                           f"{DATA_FORMAT}) can't read: run the version that made it, or move its accounts "
                           "with archives (coulomb-serve export-archives)")
+    return False
 
 
 # --- the server's lock ---------------------------------------------------------------------

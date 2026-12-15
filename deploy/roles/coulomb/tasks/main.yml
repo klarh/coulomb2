@@ -76,6 +76,20 @@
         path: "{{ coulomb_root }}/{{ _wheel.files[0].path | basename }}"
         state: absent
 
+- name: Install the switch between the two release slots
+  copy:
+    src: coulomb-switch
+    dest: /usr/local/sbin/coulomb-switch
+    mode: "0755"
+
+- name: Write its settings
+  template:
+    src: switch.env.j2
+    dest: "{{ coulomb_etc }}/switch.env"
+    owner: root
+    group: root
+    mode: "0600"
+
 - name: Which release is running?
   stat:
     path: "{{ coulomb_root }}/current"
@@ -98,7 +112,7 @@
     group: "{{ coulomb_user }}"
     mode: "0640"
     validate: "{{ coulomb_release_dir }}/bin/coulomb-serve --config %s --check-config"
-  notify: restart coulomb
+  register: _config
 
 - name: Write the secrets the service reads from its environment
   template:
@@ -107,51 +121,41 @@
     owner: root
     group: root
     mode: "0600"
-  notify: restart coulomb
+  register: _env
 
 - name: Write the systemd unit
   template:
     src: coulomb.service.j2
     dest: /etc/systemd/system/coulomb.service
     mode: "0644"
-  notify: [reload systemd, restart coulomb]
-
-- name: Switch to the release
-  file:
-    src: "{{ coulomb_release_dir }}"
-    dest: "{{ coulomb_root }}/current"
-    state: link
-    force: true
-  notify: restart coulomb
+  register: _unit
 
 - name: Start coulomb at boot
   systemd:
     name: coulomb
     enabled: true
-    daemon_reload: true
+    daemon_reload: "{{ _unit is changed }}"
 
-- name: Restart if anything changed
-  meta: flush_handlers
+# Upgrades the data only as far as the running release can still read it,
+# switches the two slots' links, restarts and checks it answers; if it
+# doesn't, switches back (files/coulomb-switch).
+- name: Switch to the release
+  command: >-
+    /usr/local/sbin/coulomb-switch to {{ coulomb_release_dir | quote }}
+    {{ '--restart' if (_config is changed or _env is changed or _unit is changed) else '' }}
+  register: _switch
+  changed_when: "'already running' not in _switch.stdout"
 
-- name: Start coulomb
-  systemd:
-    name: coulomb
-    state: started
+- name: Report
+  debug:
+    msg: "{{ _switch.stdout_lines + _switch.stderr_lines }}"
+  when: _switch is changed
 
-- name: Check it answers
-  uri:
-    url: "http://{{ coulomb_listen }}/.well-known/coulomb.json"
-    return_content: true
-  register: _info
-  retries: 15
-  delay: 2
-  until: _info.status == 200
-  changed_when: false
-
-- name: Remove old releases (keeping {{ coulomb_keep_releases }})
+- name: Remove old releases (keeping {{ coulomb_keep_releases }}, always the current and previous ones)
   shell: |
     cd {{ (coulomb_root ~ '/releases') | quote }}
-    ls -1t | grep -vxF {{ coulomb_release | quote }} | tail -n +{{ coulomb_keep_releases | int }} | while read -r old; do
+    keep=$(for s in current previous; do [ -L ../$s ] && basename "$(readlink -f ../$s)"; done)
+    ls -1t | grep -vxF -e "$keep" -e {{ coulomb_release | quote }} | tail -n +{{ [coulomb_keep_releases | int - 1, 1] | max }} | while read -r old; do
       rm -rf -- "$old" && echo "$old"
     done
   register: _pruned

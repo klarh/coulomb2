@@ -83,6 +83,9 @@ class Client:
         self._hidden_at: float | None = None  # (when the app went to the background)
         self._profiles: dict[str, Profile] = {}
         self.folders = self.base / "folders"  # shadow copies of browser folders (webfolder)
+        # (coulomb.upgrade.upgrade_account: set by a server whose release before must still read the account)
+        self.upgrade_readable_by = None
+        self.upgrade_history = None
         self._adopt_single_identity_layout()
 
     # --- identities --------------------------------------------------------------------------
@@ -386,6 +389,8 @@ class Client:
         return True
 
     def _migrate(self):
+        from coulomb.upgrade import upgrade_account
+
         for pid in self.ids():
             p = self.profile(pid)
             p.migrate(self._vault)
@@ -393,6 +398,7 @@ class Client:
             if not s.get("identity") and s.get("ready") and Repo.has_keys(p.dir):  # adopted: fill in
                 who = p.whoami()
                 p._save(identity=who["identity"], name=p.app.name(p.repo.iid))
+        upgrade_account(self, self._vault, new=not self.ids())  # (the numbered steps since: coulomb.upgrade)
 
     def set_passphrase(self, passphrase: str):
         """(Browser.) Protect this client with a passphrase (before its first identity)."""

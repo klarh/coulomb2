@@ -49,8 +49,37 @@ which you already use to build coulomb: `./run` fetches Ansible through `uvx`.
 Commit, then `./run setup` again. It builds a wheel from the commit
 `coulomb_version` names (`HEAD` by default; only committed code is deployed),
 installs it next to the running release, backs up if backups are on, and
-switches. The last three releases are kept; to go back, set `coulomb_version`
-to the older commit and run it again.
+hands over to `/usr/local/sbin/coulomb-switch` on the server.
+
+The server keeps two releases ready, like a phone's A and B system slots:
+`/opt/coulomb/current` and `/opt/coulomb/previous` point into
+`/opt/coulomb/releases`. Switching to a new release:
+
+1. stops coulomb and runs the new release's upgrade steps on the data
+   (only the ones the old release can still read; see below),
+2. moves `previous` to the old release and `current` to the new one,
+3. starts coulomb and waits for it to answer. If it doesn't, `current` goes
+   back to the old release and that starts again.
+
+Other releases beyond the last `coulomb_keep_releases` are removed; the two
+slots are always kept.
+
+    ./run switch status    both slots, the code level each reads, the data's
+    ./run switch back      run the previous release again
+    ./run switch commit    finish an upgrade (the steps the previous release
+                           couldn't read past), once the new one is fine
+
+### Upgrade steps
+
+Changes to how data is stored inside one data format are numbered steps in
+`coulomb/upgrade.py`, run in order; the data records which have run. Most
+steps only add (a field, a record, an index) and older releases ignore what
+they added, so `switch back` stays possible. A step that removes or rewrites
+what older code reads says the lowest release level that can read the data
+after it; a deploy leaves such steps waiting, and `switch commit` (or the
+next deploy) runs them. After that, `switch back` refuses, and going back
+means restoring the backup taken before the upgrade (see Backups). Per-account
+steps run the same way when each person next signs in.
 
 A restart pauses web-push notifications until each person opens the app
 again (their account keys are held only in memory), so upgrade when that's
@@ -62,6 +91,7 @@ least in the way.
     ./run setup --check --diff     what would change, changing nothing
     ./run setup -l HOST            one server of several
     ./run backup                   a backup now
+    ./run switch status            which release runs, and the data's level
     ./run ansible all -m ping      any other Ansible command
 
 ## Backups

@@ -1439,6 +1439,13 @@ class Web:
         host = self.host
         if host is not None:
             c.home_files = lambda iid: (lambda path: host.own_file(name, iid, path))  # (the account's own site)
+            # (account steps: the release in the deploy's other slot must still read it, and a release that
+            # served the server since the account's last steps may have written the old shape: coulomb.upgrade)
+            from coulomb.upgrade import KVMarker
+
+            marker = KVMarker(host.kv)
+            c.upgrade_readable_by = lambda: marker.load()["readable_by"]
+            c.upgrade_history = lambda: marker.load()["history"]
         return c
 
     def _load(self, name: str, unlock) -> Account:

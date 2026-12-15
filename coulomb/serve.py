@@ -906,11 +906,12 @@ def build(a) -> dict[str, Service]:
     if a.store.startswith("sqlite:///"):  # (its folder, as for the key: a first run sets things up)
         Path(a.store[len("sqlite:///"):]).parent.mkdir(parents=True, exist_ok=True)
     kv = open_kv(a.store, now_ms)
-    from .backup import BackupError, check_format
+    from . import upgrade
+    from .backup import BackupError
 
     try:
-        check_format(kv)
-    except BackupError as e:
+        upgrade.check(upgrade.STEPS, upgrade.server_marker(kv))
+    except (BackupError, upgrade.UpgradeError) as e:
         raise SystemExit(f"coulomb-serve: {e}") from None
     kv.put("server", "public_url", a.public_url.encode())  # (for `coulomb-serve invite` later)
     kv.put("server", "sites_url", (a.sites_url or "").encode())
@@ -1274,6 +1275,98 @@ def data(argv) -> int:
         return 1
 
 
+def upgrade_at_start(a):
+    """(A server starting, holding its lock: not a worker.) The pending expand steps
+    (coulomb.upgrade.at_start). Nothing for a store in memory: it starts new."""
+    if a.store in ("memory:", "none", ""):
+        return
+    from . import upgrade
+    from .backup import BackupError
+
+    if a.store.startswith("sqlite:///"):
+        Path(a.store[len("sqlite:///"):]).parent.mkdir(parents=True, exist_ok=True)
+    kv = open_kv(a.store, now_ms)
+    try:
+        upgrade.at_start(upgrade.ServerContext(kv, a.store, a.key or default_path(a.store, "service.key"),
+                                               web_dir(a) if a.web else None))
+    except (BackupError, upgrade.UpgradeError) as e:
+        raise SystemExit(f"coulomb-serve: {e}") from None
+
+
+def upgrade_cmd(argv) -> int:
+    """`coulomb-serve upgrade`: run the upgrade steps a stopped server's data is
+    waiting for (coulomb.upgrade). The deploy runs it with the new release
+    before switching to it (deploy/, coulomb-switch)."""
+    import argparse
+    import json
+
+    from . import upgrade
+    from .backup import BackupError, Lock
+    from .kv import MemoryKV as KVMemory
+
+    p = argparse.ArgumentParser(prog="coulomb-serve upgrade", description=upgrade_cmd.__doc__.split("\n\n")[0])
+    p.add_argument("--config", metavar="FILE", help="the server's config file (its key, store and web folder)")
+    p.add_argument("--dev", metavar="DIR")
+    p.add_argument("--key")
+    p.add_argument("--store", default="memory:")
+    p.add_argument("--web-dir", metavar="DIR")
+    p.add_argument("--keep-readable-by", type=int, metavar="LEVEL",
+                   help="leave the data readable by a release at this code level (the one in the other slot): "
+                        "contract steps that would stop it wait (default: every step runs)")
+    p.add_argument("--served-by", type=int, metavar="LEVEL",
+                   help="a release at this code level has served the data since the steps ran (or is about to): "
+                        "steps above it run again")
+    p.add_argument("--for", dest="budget", type=float, metavar="SECONDS",
+                   help="stop between batches after this long (run it again to go on)")
+    p.add_argument("--code-level", action="store_true", help="print this release's code level and stop")
+    p.add_argument("--status", action="store_true", help="print where the data is, as JSON, and change nothing "
+                                                         "(with --served-by: note that, too)")
+    _with_config(p, argv[1:])
+    a = p.parse_args(argv[1:])
+    if a.code_level:
+        print(upgrade.STEPS.level)
+        return 0
+    if a.dev:
+        d = Path(a.dev)
+        a.key, a.store, a.web_dir = str(d / "service.key"), f"sqlite:///{d / 'state.db'}", str(d / "web")
+    if a.store in ("memory:", "none", ""):
+        print("coulomb-serve upgrade: give the server's --config (or --dev DIR, or --store)")
+        return 2
+    if a.store.startswith("sqlite:///") and not Path(a.store[len("sqlite:///"):]).exists():
+        if a.status:
+            print(json.dumps({**upgrade.status(upgrade.STEPS, upgrade.KVMarker(KVMemory(now_ms))), "new": True}))
+        else:
+            print("coulomb-serve upgrade: no data there yet (a new server starts at this release's level)")
+        return 0
+    a.key = a.key or default_path(a.store, "service.key")
+    if not a.web_dir:
+        default = default_path(a.store, "web-accounts")
+        a.web_dir = default if default and Path(default).is_dir() else None
+    kv = open_kv(a.store, now_ms)
+    try:
+        marker = upgrade.server_marker(kv)
+        if a.status:
+            if a.served_by is not None:
+                with Lock(a.key).take("upgrade"):
+                    m = marker.load()
+                    upgrade.mark_served(m, a.served_by)
+                    m["history"] = (m["history"] + [[now_ms(), a.served_by]])[-upgrade.HISTORY_MAX:]
+                    marker.save(m)
+            print(json.dumps(upgrade.status(upgrade.STEPS, marker)))
+            return 0
+        with Lock(a.key).take("upgrade"):
+            got = upgrade.run(upgrade.STEPS, upgrade.SERVER, upgrade.ServerContext(kv, a.store, a.key, a.web_dir),
+                              marker, keep_readable_by=a.keep_readable_by, served_by=a.served_by,
+                              budget_s=a.budget)
+    except (BackupError, upgrade.UpgradeError) as e:
+        print(f"coulomb-serve upgrade: {e}")
+        return 1
+    print(f"upgrade: level {got['level']}: ran {len(got['ran'])} step(s)"
+          + (f", {len(got['deferred'])} waiting" if got["deferred"] else "")
+          + ("" if got["finished"] else " (stopped for now: run it again to go on)"))
+    return 0 if got["finished"] else 3
+
+
 _HELD: list = []  # (the running server's lock: released when the process ends)
 BIG_BODY = 1024 * 1024  # a request body past this (an upload) waits its turn: ...
 BIG_AT_ONCE = 4  # ... this many at once (each is held whole in memory, with its files)
@@ -1320,6 +1413,8 @@ def main(argv=None):  # pragma: no cover -- a server entry point
         raise SystemExit(data(argv))
     if argv and argv[0] == "stats":
         raise SystemExit(stats(argv))
+    if argv and argv[0] == "upgrade":
+        raise SystemExit(upgrade_cmd(argv))
     a = parse_args(argv)
     if a.check_config:
         raise SystemExit(check_config(a))
@@ -1333,6 +1428,8 @@ def main(argv=None):  # pragma: no cover -- a server entry point
             _HELD.append(Lock(key_path).take())
         except BackupError:
             raise SystemExit("coulomb-serve: another server is running on this data") from None
+    if not a.worker_id:
+        upgrade_at_start(a)
     roles = build(a)
     key = next(iter(roles.values())).key
     print(f"service key: {b32(key.public)}", flush=True)
@@ -1463,6 +1560,7 @@ def supervise(a, argv: list[str]) -> int:  # pragma: no cover -- processes
             return "coulomb-serve: another server is running on this data"
     if a.store.startswith("sqlite:///"):
         Path(a.store[len("sqlite:///"):]).parent.mkdir(parents=True, exist_ok=True)
+    upgrade_at_start(a)  # (before any worker opens the data)
     run_dir = Path(tempfile.mkdtemp(prefix="coulomb-"))
     if len(str(run_dir)) > 80:  # (a socket's path is short: about 100 bytes)
         run_dir.rmdir()

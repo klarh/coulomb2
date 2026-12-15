@@ -4,6 +4,8 @@
 #
 #   ./run setup [options]     set up or upgrade every host in inventory/hosts.yml
 #   ./run backup [options]    back up every host now
+#   ./run switch WHAT [-l H]  on the servers: status, back (to the previous
+#                             release) or commit (finish an upgrade's steps)
 #   ./run vault-string NAME   encrypt a secret to paste into vars.yml
 #   ./run ansible ARGS...     any other ansible command, e.g. ./run ansible all -m ping
 #
@@ -26,6 +28,13 @@ backup) exec "${ansible[@]}" ansible-playbook "${vault[@]}" backup.yml "$@" ;;
 vault-string)
 	[ $# -eq 1 ] || { echo "usage: ./run vault-string NAME (then type the secret)" >&2; exit 2; }
 	exec "${ansible[@]}" ansible-vault encrypt_string --stdin-name "$1" ;;
+switch)
+	case "${1:-}" in
+	status | back | commit) ;;
+	*) echo "usage: ./run switch status|back|commit [-l HOST]" >&2; exit 2 ;;
+	esac
+	what=$1; shift
+	exec "${ansible[@]}" ansible all "${vault[@]}" -b -m command -a "/usr/local/sbin/coulomb-switch $what" "$@" ;;
 ansible) exec "${ansible[@]}" ansible "$@" ;;
-*) sed -n '2,12s/^# \{0,1\}//p' "$0" >&2; exit 2 ;;
+*) sed -n '2,14s/^# \{0,1\}//p' "$0" >&2; exit 2 ;;
 esac

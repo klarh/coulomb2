@@ -1,8 +1,1 @@
-- name: reload systemd
-  systemd:
-    daemon_reload: true
-
-- name: restart coulomb
-  systemd:
-    name: coulomb
-    state: restarted
+# (none: coulomb-switch stops, starts and restarts coulomb itself, and checks it answers)

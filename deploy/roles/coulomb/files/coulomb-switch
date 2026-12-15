@@ -1,0 +1,222 @@
+#!/bin/bash
+# Installed by Ansible (deploy/roles/coulomb).
+#
+# Two release slots, after Android's and ChromeOS's A/B updates: current is
+# the release that runs, previous the one before it, still installed and
+# still able to read the data, so going back is a switch of two links and a
+# restart (deploy/README.md, "Upgrading").
+#
+#   coulomb-switch to RELEASE [--restart]  upgrade the data for RELEASE (only as far as the
+#                                          current release can still read it), switch to it,
+#                                          and check it answers; if it doesn't, switch back
+#   coulomb-switch back                    to the previous release, if it can read the data
+#   coulomb-switch commit                  the upgrade steps that waited for the previous release
+#   coulomb-switch status                  both slots, and where the data is
+#
+# Settings: /etc/coulomb/switch.env (COULOMB_SWITCH_CONF), written by Ansible.
+set -euo pipefail
+
+conf=${COULOMB_SWITCH_CONF:-/etc/coulomb/switch.env}
+if [ -r "$conf" ]; then . "$conf"; fi
+root=${COULOMB_ROOT:-/opt/coulomb}
+config=${COULOMB_CONFIG:-/etc/coulomb/config.toml}
+envfile=${COULOMB_ENV_FILE:-/etc/coulomb/coulomb.env}
+user=${COULOMB_USER:-coulomb}
+service=${COULOMB_SERVICE:-coulomb}
+health_url=${COULOMB_HEALTH_URL:-http://127.0.0.1:8080/.well-known/coulomb.json}
+tries=${COULOMB_HEALTH_TRIES:-15}
+delay=${COULOMB_HEALTH_DELAY:-2}
+read -r -a systemctl <<<"${SYSTEMCTL:-systemctl}"
+read -r -a health <<<"${COULOMB_HEALTH:-curl -fsS -o /dev/null --max-time 5}"
+if [ -n "${COULOMB_RUNAS+x}" ]; then
+	read -r -a runas <<<"$COULOMB_RUNAS"
+else
+	runas=(runuser -u "$user" --)  # (the data is the service's: what the upgrade writes stays its own)
+fi
+
+say() { echo "coulomb-switch: $*"; }
+die() {
+	echo "coulomb-switch: $*" >&2
+	exit 1
+}
+
+slot() {  # the release a slot's link points at ("" if none)
+	if [ -L "$root/$1" ]; then readlink -f -- "$root/$1"; fi
+}
+
+point() {  # point a slot's link at a release, in one rename
+	ln -sfn -- "$2" "$root/.$1.new"
+	mv -Tf -- "$root/.$1.new" "$root/$1"
+}
+
+level() {  # a release's code level (coulomb.upgrade); 0 for one from before upgrade steps
+	local f="$1/coulomb-level" n
+	if [ -s "$f" ]; then
+		cat -- "$f"
+		return
+	fi
+	if ! n=$("$1/bin/coulomb-serve" upgrade --code-level 2>/dev/null) || ! [[ $n =~ ^[0-9]+$ ]]; then
+		n=0
+	fi
+	echo "$n" >"$f" 2>/dev/null || true
+	echo "$n"
+}
+
+serve_as() {  # a release's coulomb-serve, as the service's user, with the service's environment
+	local rel=$1
+	shift
+	(
+		set -a
+		if [ -r "$envfile" ]; then . "$envfile"; fi
+		set +a
+		"${runas[@]}" "$rel/bin/coulomb-serve" "$@"
+	)
+}
+
+field() {  # one field of JSON on stdin (a list: its length)
+	python3 -c 'import json, sys
+v = json.load(sys.stdin)[sys.argv[1]]
+print(len(v) if isinstance(v, list) else ("" if v is None else v))' "$1"
+}
+
+active() { "${systemctl[@]}" is-active --quiet "$service"; }
+
+healthy() {
+	local i
+	for ((i = 0; i < tries; i++)); do
+		if active && "${health[@]}" "$health_url"; then return 0; fi
+		sleep "$delay"
+	done
+	return 1
+}
+
+floor_for() {  # the code level the data needs, as the release that runs it says
+	local rel=$1 st
+	if [ "$(level "$rel")" -eq 0 ]; then
+		echo 0  # (a release from before steps never contracted anything)
+		return
+	fi
+	st=$(serve_as "$rel" upgrade --config "$config" --status) || die "couldn't read where the data is"
+	field floor <<<"$st"
+}
+
+cmd_to() {
+	local new cur lnew lcur was=0 floor
+	[ $# -ge 1 ] || die "to: which release?"
+	new=$(readlink -f -- "$1")
+	[ -x "$new/bin/coulomb-serve" ] || die "no release at $1"
+	cur=$(slot current)
+	if [ "$cur" = "$new" ]; then
+		if [ "${2:-}" = --restart ] || ! active; then
+			"${systemctl[@]}" restart "$service"
+			healthy || die "${new##*/} doesn't answer after a restart (journalctl -u $service)"
+			say "restarted ${new##*/}"
+		else
+			say "already running ${new##*/}"
+		fi
+		return
+	fi
+	lnew=$(level "$new")
+	if active; then was=1; fi
+	if [ -n "$cur" ]; then
+		lcur=$(level "$cur")
+		if [ "$lnew" -eq 0 ]; then  # (a release from before steps: it can't check for itself)
+			floor=$(floor_for "$cur")
+			[ "$floor" -le 0 ] || die "${new##*/} is from before upgrade steps and the data needs code level $floor"
+		fi
+		if [ $was = 1 ]; then "${systemctl[@]}" stop "$service"; fi
+		# (every step the current release can live with: contract steps it couldn't wait)
+		if [ "$lnew" -gt 0 ] && ! serve_as "$new" upgrade --config "$config" \
+			--keep-readable-by "$lcur" --served-by "$lcur"; then
+			if [ $was = 1 ]; then "${systemctl[@]}" start "$service"; fi
+			die "upgrading the data for ${new##*/} failed, so ${cur##*/} is still the release (the steps that ran left the data readable by it)"
+		fi
+		point previous "$cur"
+	fi
+	point current "$new"
+	"${systemctl[@]}" restart "$service"
+	if healthy; then
+		say "switched to ${new##*/} (level $lnew)${cur:+; ${cur##*/} stays as previous}"
+		return
+	fi
+	[ -n "$cur" ] || die "${new##*/} doesn't answer (journalctl -u $service)"
+	say "${new##*/} doesn't answer: switching back to ${cur##*/}"
+	point current "$cur"
+	point previous "$new"
+	"${systemctl[@]}" restart "$service"
+	if healthy; then
+		die "${new##*/} didn't answer, so ${cur##*/} runs again (journalctl -u $service shows why)"
+	fi
+	die "${new##*/} didn't answer, and ${cur##*/} doesn't either since switching back (journalctl -u $service)"
+}
+
+cmd_back() {
+	local cur prev lcur lprev floor
+	cur=$(slot current)
+	prev=$(slot previous)
+	[ -n "$cur" ] && [ -n "$prev" ] && [ -x "$prev/bin/coulomb-serve" ] || die "no previous release to go back to"
+	lcur=$(level "$cur")
+	lprev=$(level "$prev")
+	floor=$(floor_for "$cur")
+	if [ "$floor" -gt "$lprev" ]; then
+		die "the data needs code level $floor and ${prev##*/} is level $lprev: going back to it means restoring the backup taken before the upgrade (deploy/README.md, Backups)"
+	fi
+	"${systemctl[@]}" stop "$service"
+	if [ "$lcur" -gt 0 ]; then  # (what the steps above it changed may be written the old way again: they run again)
+		serve_as "$cur" upgrade --config "$config" --status --served-by "$lprev" >/dev/null ||
+			say "couldn't note that ${prev##*/} serves the data (the next upgrade notes it)"
+	fi
+	point current "$prev"
+	point previous "$cur"
+	"${systemctl[@]}" start "$service"
+	healthy || die "${prev##*/} doesn't answer either (journalctl -u $service)"
+	say "back on ${prev##*/} (level $lprev); ${cur##*/} stays as previous"
+}
+
+cmd_commit() {
+	local cur st waiting
+	cur=$(slot current)
+	[ -n "$cur" ] || die "nothing is installed"
+	if [ "$(level "$cur")" -eq 0 ]; then
+		say "nothing waits"
+		return
+	fi
+	st=$(serve_as "$cur" upgrade --config "$config" --status) || die "couldn't read where the data is"
+	waiting=$(field deferred <<<"$st")
+	if [ "$waiting" -eq 0 ]; then
+		say "nothing waits"
+		return
+	fi
+	"${systemctl[@]}" stop "$service"
+	if ! serve_as "$cur" upgrade --config "$config"; then
+		"${systemctl[@]}" start "$service"
+		die "the waiting steps failed (the ones that finished stay done); ${cur##*/} runs as before"
+	fi
+	"${systemctl[@]}" start "$service"
+	healthy || die "${cur##*/} doesn't answer after the upgrade (journalctl -u $service)"
+	say "ran $waiting waiting step(s): going back past ${cur##*/} now means a restore"
+}
+
+cmd_status() {
+	local cur prev
+	cur=$(slot current)
+	prev=$(slot previous)
+	echo "current:  ${cur:-(none)}${cur:+ (level $(level "$cur"))}"
+	echo "previous: ${prev:-(none)}${prev:+ (level $(level "$prev"))}"
+	if [ -n "$cur" ] && [ "$(level "$cur")" -gt 0 ]; then
+		serve_as "$cur" upgrade --config "$config" --status | python3 -m json.tool
+	fi
+}
+
+cmd=${1:-}
+shift || true
+case "$cmd" in
+to) cmd_to "$@" ;;
+back) cmd_back ;;
+commit) cmd_commit ;;
+status) cmd_status ;;
+*)
+	sed -n '9,14s/^# \{0,1\}//p' "$0" >&2
+	exit 2
+	;;
+esac
