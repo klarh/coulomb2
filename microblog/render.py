@@ -305,6 +305,9 @@ input,textarea{display:block;width:100%;font:inherit;padding:.4rem .5rem;margin-
 border:1px solid var(--line);border-radius:.4rem;background:var(--bg)}
 .profile{padding:.75rem 0 1rem;border-bottom:1px solid var(--line)}.profile h2{margin:0}
 .profile-acts{display:flex;gap:1rem;align-items:center;margin-top:.75rem}.profile-acts form{margin:0}
+.whereabouts{display:grid;grid-template-columns:auto 1fr;gap:.2rem .8rem;margin:.6rem 0 0;font-size:.85rem}
+.whereabouts dt{color:var(--muted)}.whereabouts dd{margin:0;min-width:0;overflow-wrap:anywhere}
+.whereabouts ul{list-style:none;margin:0;padding:0}
 input[readonly]{border-color:transparent;background:none;padding-left:0;color:var(--muted)}
 input[type=file]{border:none;padding:.25rem 0;background:none}
 button{font:inherit;padding:.35rem .9rem;border-radius:.4rem;border:1px solid var(--accent);background:var(--accent);

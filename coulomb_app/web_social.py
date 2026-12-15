@@ -227,7 +227,6 @@ class Social(Part):
 
     def _home(self, acct: Account, sess: Session, query: dict) -> str:
         p = acct.p
-        me = p.whoami()
         before = query.get("before", "")
         if before and not re.fullmatch(r"[0-9a-f]+", before):
             before = ""
@@ -244,7 +243,7 @@ class Social(Part):
         st = p.status()
         if st.get("pending") and any(r.get("error") for r in st.get("destinations", [])):
             status += f"<p class=err>{_e(st['summary'])}</p>"
-        return (f"<p class=muted>Your site: {_e(me['location'])}</p>{status}"
+        return (status
                 + self._compose(sess, "/app/")
                 + f"<div class=bar>{button(sess, 'refresh', 'Refresh', '/app/')}"
                 f"<span class=muted>{_ago(acct.synced)}</span></div>"
@@ -613,8 +612,16 @@ class Social(Part):
             acts += f" <a href='/app/label/{urllib.parse.quote(ident)}?back={urllib.parse.quote(base)}'>Label</a>"
         tabs = "".join(f"<a href='{h}'{' class=on' if on else ''}>{label}</a>"
                        for label, h, on in (("Posts", base, view == ""), ("Tags", base + "/tags", view == "tags")))
+        if iid == me:
+            locs = acct.p.whoami()["locations"]
+        else:
+            locs = acct.p.app.following().get(iid) or ([site] if site else [])
+        where = "".join(f"<li><a href='{_e(u)}' rel='nofollow noopener noreferrer'>{_e(u)}</a></li>"
+                        for u in locs if u.startswith(("https://", "http://")))
         head = (f"<section class=profile><div class=who>{_avatar(prof, ident, 56)}<div><h2>{_e(prof['name'])}</h2>"
                 + (f"<p class=bio>{_e(prof['bio'])}</p>" if prof["bio"] else "") + "</div></div>"
+                + f"<dl class=whereabouts><dt>ID</dt><dd><code>{_e(ident)}</code></dd>"
+                + (f"<dt>Publishes to</dt><dd><ul class=plain>{where}</ul></dd>" if where else "") + "</dl>"
                 + f"<div class=profile-acts>{acts}</div></section><nav class=person-tabs>{tabs}</nav>")
         return head + body
 

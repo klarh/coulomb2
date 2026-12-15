@@ -6,6 +6,7 @@ second (2026-12): push endpoints, request sizes, TLS handshakes, sign-in
 tries, sessions, expired keys, Pyodide from the CDN."""
 
 import http.server
+import re
 import threading
 
 import pytest
@@ -49,7 +50,7 @@ def test_sites_from_their_own_address(tmp_path):
     try:
         alice, bob = Browser(s), Browser(s)
         alice.post("/app/signup", name="alice", password="correct horse")
-        assert SITES + "alice/" in alice.get("/app/")[1]
+        assert SITES + "alice/" in alice.get("/app/people/" + re.search(r"href='/app/people/(c1i[^']+)'", alice.get("/app/")[1]).group(1))[1]
         alice.post("/app/post", text="over there")
         status, h, _ = respond(s.roles, "GET", "/s/alice/index.html?x=1")
         assert status == 301 and h["Location"] == SITES + "alice/index.html?x=1"  # (old links still work)
@@ -64,7 +65,6 @@ def test_sites_from_their_own_address(tmp_path):
         bob.post("/app/signup", name="bob", password="battery staple")
         _, page = bob.get("/app/people")
         assert "location value='" + SITES + "alice/'" in page and "Followed elsewhere" not in page
-        import re
 
         ident = re.search(r"name=identity value='([^']+)'", page).group(1)
         bob.post("/app/follow", identity=ident, location=SITES + "alice/", back="/app/people")

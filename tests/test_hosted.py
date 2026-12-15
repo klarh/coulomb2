@@ -120,7 +120,10 @@ def test_sign_up_post_follow_message(server):
 
     assert parse_recovery_key(words) and words not in alice.get("/app/recovery")[1]  # (then never again)
     _, page = alice.get("/app/")
-    assert "Your site" in page and BASE + "s/alice/" in page
+    assert "Your site" not in page
+    me = re.search(r"href='/app/people/(c1i[^']+)'", page).group(1)
+    _, page = alice.get("/app/people/" + me)  # (their profile: the ID and where it's published)
+    assert f"<code>{me}</code>" in page and f"href='{BASE}s/alice/'" in page
     alice.post("/app/post", text="hello <b>world</b>\nsecond line")
     _, page = alice.get("/app/")
     assert "hello &lt;b&gt;world&lt;/b&gt;<br>second line" in page  # escaped
@@ -128,6 +131,7 @@ def test_sign_up_post_follow_message(server):
 
     bob.post("/app/signup", name="bob", password="battery staple")
     ident = follow_by_name(bob, "alice")
+    assert f"href='{BASE}s/alice/'" in bob.get("/app/people/" + ident)[1]  # (followed: where they publish)
     server.web.sync_all(wait=True)  # (the background sync, run now)
     _, page = bob.get("/app/")
     assert "hello &lt;b&gt;world" in page
@@ -371,7 +375,7 @@ def test_invite_needed_without_open_signup(tmp_path):
     assert "value='erin' pattern" in page and "readonly" not in page and "name=code" in page  # (suggested)
     code = re.search(r"name=code value='([^']+)'", page).group(1)
     b.post("/app/signup", code=code, name="erin-b", password="12345678")  # (another name of theirs)
-    assert BASE + "s/erin-b/" in b.get("/app/")[1]
+    assert BASE + "s/erin-b/" in b.get("/app/people/" + re.search(r"href='/app/people/(c1i[^']+)'", b.get("/app/")[1]).group(1))[1]
     b2 = Browser(srv)
     assert "used or has expired" in b2.get(path)[1]
     assert "used or has expired" in b2.post("/app/signup", code=code, name="x", password="12345678")[1]
