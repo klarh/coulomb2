@@ -77,9 +77,16 @@ steps only add (a field, a record, an index) and older releases ignore what
 they added, so `switch back` stays possible. A step that removes or rewrites
 what older code reads says the lowest release level that can read the data
 after it; a deploy leaves such steps waiting, and `switch commit` (or the
-next deploy) runs them. After that, `switch back` refuses, and going back
-means restoring the backup taken before the upgrade (see Backups). Per-account
-steps run the same way when each person next signs in.
+next deploy) runs them. After that, `switch back` refuses, and a problem is
+fixed forward, with a release that fixes it. Per-account steps run the same
+way when each person next signs in. Commit once the new release has run
+well for a while.
+
+`switch back` changes only the code: the data, and everything devices have
+moved on to (group epochs, message keys), stays as it is. A restore is
+different: it rewinds the data to the backup while people's devices keep
+going, so it isn't a way to undo an upgrade. See "What a restore rewinds"
+under Backups.
 
 A restart pauses web-push notifications until each person opens the app
 again (their account keys are held only in memory), so upgrade when that's
@@ -143,6 +150,25 @@ To fetch one with your own key:
     export RCLONE_CONFIG_B2_TYPE=b2 RCLONE_CONFIG_B2_ACCOUNT=KEY_ID RCLONE_CONFIG_B2_KEY=APPLICATION_KEY
     rclone lsl b2:my-coulomb-backups/coulomb.example.com
     rclone copy b2:my-coulomb-backups/coulomb.example.com/coulomb-….tar.gz.age .
+
+### What a restore rewinds
+
+A restore is for a server whose data is lost, since it puts the data back
+as it was when the backup was made while people's devices have moved on:
+
+- **Web accounts' devices** (their keys live here): an account's messaging
+  state goes back too, so its device would send under message keys it
+  already used, which can expose those messages. Each such account should
+  leave and rejoin its groups, and start its conversations afresh, before
+  sending.
+- **Groups' sequencers:** a group's order goes back to the backup's while
+  its members are at later epochs. They can't read or post to it, and a
+  member that was offline could start a different next epoch. Groups that
+  changed since the backup need making again.
+- **One-time prekeys** used since the backup can be handed out again.
+
+The nearer the backup, the less of this there is: take a backup right
+before restoring when the old data is still readable.
 
 To restore, on a fresh server after `./run setup`:
 

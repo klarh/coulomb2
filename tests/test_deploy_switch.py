@@ -143,7 +143,7 @@ def test_back_only_while_the_previous_release_reads_the_data(world):
     world.run("to", world.release("b", 4))
     world.status(floor=3, deferred=[])  # (a contract step ran: level 2 can't read it)
     got = world.run("back")
-    assert got.returncode == 1 and "restoring the backup" in got.stderr and world.running() == "b"
+    assert got.returncode == 1 and "a release that fixes b" in got.stderr and world.running() == "b"
 
     world.status(floor=2, deferred=[4])
     got = world.run("back")
@@ -165,7 +165,7 @@ def test_commit_runs_what_waited(world):
     got = world.run("commit")
     assert got.returncode == 0, got.stderr
     assert world.log()[1:] == ["stop", "b --config %s" % world.env["COULOMB_CONFIG"], "start b"]
-    assert "going back past b now means a restore" in got.stdout
+    assert "releases before b can't read the data now" in got.stdout
 
 
 def test_status(world):

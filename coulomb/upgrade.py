@@ -16,8 +16,9 @@ change") migration:
 - contract: takes away what only older releases read. `needs` is the
   lowest code level that still reads the data after it: usually the
   number of the expand step that made the new shape, at most the step's
-  own number. Releases below it refuse the data (its "floor"), and going
-  back to one of them means restoring the backup taken before the upgrade.
+  own number. Releases below it refuse the data (its "floor"). Past a
+  contract step the way out of a bad release is forward, to a release that
+  fixes it, not a restore (see "Going back" below).
 
 One numbering covers both places data is kept: the server's store
 (`server` steps: what the server can read without anyone's key) and each
@@ -53,6 +54,17 @@ the next deploy (once the release before is one that knows them).
 
 A server starting up (`at_start`) runs the expand steps it finds pending,
 and never a contract step: only `coulomb-serve upgrade` runs those.
+
+Going back: switching slots changes only the code, never the data, so it
+rewinds nothing devices rely on. Restoring a backup rewinds the data, and
+devices' keys move on without it: a web account's device here would use
+its message keys a second time (MLS and pairwise ratchets keep their place
+in the sealed state, and an older copy sends from an older place), a
+group's sequencer would be behind the epochs its members have reached (they
+can't read or post to it until the group is made again, and a member that
+was offline could commit a second, different next epoch), and one-time
+prekeys already used would be handed out again. So a restore is for losing
+the data, not for undoing an upgrade.
 """
 
 from __future__ import annotations
@@ -228,8 +240,7 @@ def check(steps: Steps, marker, what: str = "this server's data"):
     if m["floor"] > steps.level:
         raise UpgradeError(
             f"{what} was upgraded by a newer release: it needs code level {m['floor']}, and this release "
-            f"is level {steps.level} ({__version__}). Run the newer release, or restore the backup "
-            "taken before that upgrade")
+            f"is level {steps.level} ({__version__}). Run the newer release, or one that fixes it")
     return m
 
 

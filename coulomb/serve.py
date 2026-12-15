@@ -87,6 +87,7 @@ from __future__ import annotations
 
 import contextlib
 import os
+import sys
 import tempfile
 import threading
 import time
@@ -1237,6 +1238,8 @@ def data(argv) -> int:
             got = restore(Path(a.file), where, bucket)
             print(f"restored a backup from {got.get('by')} into {', '.join(str(v) for v in where.values())}"
                   + (f" (sites' files: {bucket.name})" if got.get("deep") and bucket else ""))
+            print("note: devices moved on since the backup (web accounts' message keys, groups' epochs "
+                  "on the sequencer): see deploy/README.md, What a restore rewinds", file=sys.stderr)
             return 0
         if argv[0] == "backup" and a.deep and bucket is None:
             raise BackupError("--deep copies the sites' bucket: give --sites-s3 (or the --config that has it)")

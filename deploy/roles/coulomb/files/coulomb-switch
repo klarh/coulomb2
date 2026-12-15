@@ -159,7 +159,7 @@ cmd_back() {
 	lprev=$(level "$prev")
 	floor=$(floor_for "$cur")
 	if [ "$floor" -gt "$lprev" ]; then
-		die "the data needs code level $floor and ${prev##*/} is level $lprev: going back to it means restoring the backup taken before the upgrade (deploy/README.md, Backups)"
+		die "the data needs code level $floor and ${prev##*/} is level $lprev: it can't read the data, so the way on is a release that fixes ${cur##*/} (a restore would rewind what devices rely on: deploy/README.md, Upgrade steps)"
 	fi
 	"${systemctl[@]}" stop "$service"
 	if [ "$lcur" -gt 0 ]; then  # (what the steps above it changed may be written the old way again: they run again)
@@ -194,7 +194,7 @@ cmd_commit() {
 	fi
 	"${systemctl[@]}" start "$service"
 	healthy || die "${cur##*/} doesn't answer after the upgrade (journalctl -u $service)"
-	say "ran $waiting waiting step(s): going back past ${cur##*/} now means a restore"
+	say "ran $waiting waiting step(s): releases before ${cur##*/} can't read the data now, so a problem is fixed forward"
 }
 
 cmd_status() {
