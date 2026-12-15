@@ -137,6 +137,7 @@ def pyodide_worker(config: dict, worker: str) -> bytes:
 BROWSER_SYNC_S = 20  # (how often an open page's browser device syncs)
 BUNDLED = ("coulomb", "microblog", "chat", "coulomb_app")  # (the Python a browser device runs)
 PARTS = {"social": Social, "chat": Chat}  # (in the order they show)
+DONE_NS, DONE_TTL_MS = "web_done", 14 * 86400 * 1000  # (actions sent with an id from a browser's outbox)
 PUBLISH_DELAY_S = 0.3  # an action's changes go out this long after it (its page first; others with it)
 SYNC_EVERY_S = 20  # an account with a page open fetches this often (what's not woken: other servers' sites)
 IDLE_SYNC_S = 600  # with no page open: this often; a wake-up (push, a followed site here) syncs at once
@@ -337,6 +338,7 @@ class Web:
         server runs with PUBLISH_DELAY_S)."""
         self.archive_opener = archive_opener
         self.publish_delay = publish_delay
+        self._done_ids: dict = {}
         self.place, self.bus = placement, bus
         self._session_seen: contextvars.ContextVar = contextvars.ContextVar("session_seen", default=None)
         self.worker = placement.worker if placement is not None else None
@@ -911,9 +913,16 @@ class Web:
         if route not in actions:
             return 404, {"Content-Type": "text/plain"}, b"not found"
         do, msg = actions[route]
+        cid = form.get("client_id", "")
+        cid = cid if 8 <= len(cid) <= 64 and cid.replace("-", "").isalnum() else ""
 
         def act():
+            # (sent again from the browser's outbox, its answer lost: done once)
+            if cid and self._done_before(acct.name, cid):
+                return None
             out = do()
+            if cid:
+                self._done(acct.name, cid)
             if route not in ("refresh", "devices/code", "devices/cancel", "password"):
                 if self.publish_delay is None:
                     acct.p.flush()  # (publishing trouble is shown as the status; the background retries)
@@ -925,6 +934,17 @@ class Web:
         if whose[route] is not None:
             whose[route].acted(route, form, acct)
         return 303, {"Location": acted(got, msg, form, sess)}, b""
+
+    def _done_before(self, name: str, cid: str) -> bool:
+        kv = getattr(self.host, "kv", None)
+        return (kv.get(DONE_NS, f"{name}/{cid}") if kv is not None else self._done_ids.get((name, cid))) is not None
+
+    def _done(self, name: str, cid: str):
+        kv = getattr(self.host, "kv", None)
+        if kv is not None:
+            kv.put(DONE_NS, f"{name}/{cid}", b"1", DONE_TTL_MS)
+        else:
+            self._done_ids[(name, cid)] = True
 
     # --- moderation ---------------------------------------------------------------------------
 
@@ -2141,7 +2161,7 @@ class Web:
                 meta += f"<meta name=csrf content='{_e(sess.csrf)}'>"
         page = (f"<!doctype html><html lang=en><head><meta charset=utf-8>{meta}"
                 f"<meta name=viewport content='width=device-width,initial-scale=1,interactive-widget=resizes-content'><title>{_e(title)} · Coulomb"
-                f"</title>{pwa.head()}<link rel=stylesheet href={_v('/app/style.css')}><script src={_v('/app/emoji.js')} defer></script><script src={_v('/app/kdf.js')} defer></script><script src={_v('/app/app.js')} defer></script></head><body{f" class='app{body_class}'" if acct is not None else ''}>{header}<main{' class=wide' if wide else ''}>{flash}{body}</main>"
+                f"</title>{pwa.head()}<link rel=stylesheet href={_v('/app/style.css')}><script src={_v('/app/emoji.js')} defer></script><script src={_v('/app/kdf.js')} defer></script><script src={_v('/app/app.js')} defer></script></head><body{f" class='app{body_class}' data-me='{_e(acct.name)}'" if acct is not None else ''}>{header}<main{' class=wide' if wide else ''}>{flash}{body}</main>"
                 f"</body></html>")
         return 200, dict(self.html_headers), page.encode()
 
@@ -2333,6 +2353,8 @@ LIVE_CSS = (  # (app.js's: a toast for what happened, "New posts", a message on 
     "background:var(--fg);color:var(--bg);padding:.5rem .9rem;border-radius:.5rem;font-size:.9rem;z-index:10;"
     "max-width:90vw;transition:opacity .2s,transform .2s}.toast.on{opacity:1;transform:translate(-50%,0)}"
     ".toast.err{background:var(--err);color:#fff}"
+    ".outbox{position:fixed;right:1rem;bottom:1rem;padding:.3rem .7rem;border-radius:1rem;font-size:.85rem;"
+    "background:var(--card,#eee);border:1px solid var(--line,#ccc);opacity:.9}"
     "dialog.confirm{border:1px solid var(--line);border-radius:.6rem;background:var(--bg);color:var(--fg);"
     "padding:1rem 1.2rem;max-width:min(24rem,90vw)}dialog.confirm::backdrop{background:rgb(0 0 0/.4)}"
     "dialog.confirm p{margin:0 0 1rem}dialog.confirm .acts{display:flex;justify-content:flex-end;gap:.8rem}"

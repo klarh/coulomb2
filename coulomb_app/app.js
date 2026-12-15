@@ -590,6 +590,90 @@
     ask(form, ev.submitter);
   }, true);
 
+  // --- the outbox: posts and messages that haven't reached the server --------------------------
+  // A form marked data-outbox is kept in this browser (IndexedDB, with its images) before it's
+  // sent, with an id of its own (client_id: the server does it once, however often it's sent),
+  // and taken out once the server has answered. Not sent (offline, the server away or failing):
+  // sent again when the connection's back, now and then, and when the app is opened again.
+  const me = () => document.body.dataset.me || "";
+  let outboxDb = null;
+  function openOutbox() {
+    if (!outboxDb) outboxDb = new Promise((ok, no) => {
+      const r = indexedDB.open("coulomb-outbox", 1);
+      r.onupgradeneeded = () => r.result.createObjectStore("out", {keyPath: "id"});
+      r.onsuccess = () => ok(r.result);
+      r.onerror = () => no(r.error);
+    });
+    return outboxDb;
+  }
+  async function outbox(mode, fn) {
+    const db = await openOutbox();
+    return new Promise((ok, no) => {
+      const tx = db.transaction("out", mode);
+      const r = fn(tx.objectStore("out"));
+      tx.oncomplete = () => ok(r && r.result);
+      tx.onerror = () => no(tx.error);
+    });
+  }
+  const outboxAll = () => outbox("readonly", s => s.getAll()).then(all => all.filter(e => e.me === me()));
+  const outboxDrop = id => outbox("readwrite", s => s.delete(id)).catch(() => {});
+
+  async function outboxSave(url, data) {
+    if (!me() || !window.indexedDB) return null;
+    const id = crypto.randomUUID();
+    data.set("client_id", id);
+    try {
+      await outbox("readwrite", s => s.put({id, me: me(), url, at: Date.now(), fields: [...data.entries()]}));
+      return id;
+    } catch {
+      return null;  // (no room, or private browsing: sent as it is)
+    }
+  }
+
+  async function outboxShow() {
+    let n = 0;
+    try { n = me() && window.indexedDB ? (await outboxAll()).length : 0; } catch { /* (none) */ }
+    let el = $(".outbox");
+    if (!n) { if (el) el.remove(); return; }
+    if (!el) {
+      el = document.createElement("div");
+      el.className = "outbox";
+      el.setAttribute("role", "status");
+      document.body.append(el);
+    }
+    el.textContent = `${n} waiting to send`;
+  }
+
+  let flushing = false;
+  async function outboxFlush() {
+    if (flushing || !me() || !window.indexedDB) return;
+    flushing = true;
+    let sent = 0;
+    try {
+      const token = $("input[name=csrf]");
+      for (const e of (await outboxAll()).sort((a, b) => a.at - b.at)) {
+        const body = new FormData();
+        for (const [k, v] of e.fields) body.append(k, k === "csrf" && token ? token.value : v);
+        let res;
+        try {
+          res = await fetch(e.url, {method: "POST", body, headers: H, credentials: "same-origin"});
+        } catch {
+          break;  // (still away)
+        }
+        if (res.status === 403 || res.status >= 500) break;  // (signed out, or failing: later)
+        await outboxDrop(e.id);  // (done, or refused for good: its page said why)
+        sent++;
+      }
+    } catch { /* (no outbox here) */ } finally {
+      flushing = false;
+    }
+    outboxShow();
+    if (sent && !inflight) go(new URL(location.href), false, "form");
+  }
+  addEventListener("online", outboxFlush);
+  setInterval(outboxFlush, 30000);
+  setTimeout(outboxFlush, 1000);
+
   document.addEventListener("submit", async ev => {
     const form = ev.target;
     // (the attributes: a field named "action" or "method" would shadow form.action and form.method)
@@ -601,6 +685,7 @@
     if (busy.has(form)) return;
     busy.add(form);
     const data = new FormData(form, ev.submitter || undefined);
+    const kept = form.hasAttribute("data-outbox") ? await outboxSave(url.href, data) : null;
     const typed = forget(form);  // (back if it doesn't go through)
     const body = form.enctype === "multipart/form-data" ? data : new URLSearchParams(data);
     const composer = form.classList.contains("chat-compose");
@@ -617,6 +702,14 @@
       const {res, doc, text, fragment} = await fetchPage(url.href, {method: "POST", body},
                                                          card ? "#" + card.id :
                                                          part(composer ? "chat,aside,compose" : "chat,aside"));
+      if (kept && res.status !== 403 && res.status < 500) await outboxDrop(kept);  // (answered)
+      if (kept && (res.status === 403 || res.status >= 500)) {  // (kept: sent again later)
+        form.reset();
+        if (form.text) form.text.value = "";
+        outboxShow();
+        if (res.status === 403) location.reload();
+        return;
+      }
       if (!doc || $(".flash.err", doc)) keep(typed);
       if (!doc) {
         if (res.status === 403) location.reload();  // (a stale form: the page is old)
@@ -643,6 +736,16 @@
       else if (at.search !== location.search) history.replaceState(null, "", at.href);
       if (moved) listen.restart();
     } catch {
+      if (kept) {  // (in the outbox: it goes when the server's reachable)
+        form.reset();
+        if (form.text) form.text.value = "";
+        const box = form.closest("details");
+        if (box) box.open = false;
+        const p = $(".msg.pending .meta");
+        if (p) p.textContent = "waiting";
+        outboxShow();
+        return;
+      }
       keep(typed);
       toast("Couldn't reach the server.", true);
       if (sent) form.text.value = sent;

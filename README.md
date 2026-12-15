@@ -490,7 +490,9 @@ deletions are followed. Design: C.A.
 
 One `coulomb-serve` runs everything. An action's changes are published a moment after its
 page is served (several close together in one round); stopping the server publishes what's
-still to go. To see where time goes (requests, publish rounds, bucket requests, waits for
+still to go. Posts and messages written in the browser are kept there (IndexedDB) until the
+server has them, and sent again when it's reachable; each carries an id, so the server does it
+once. To see where time goes (requests, publish rounds, bucket requests, waits for
 the store, the spool):
 
     coulomb-serve stats --config FILE                  # (or --prometheus)

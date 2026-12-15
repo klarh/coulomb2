@@ -689,7 +689,7 @@ class Chat(Part):
                    if banner else "")
                 + f"<form method=post action=/app/{action} class='compose chat-compose' id=compose "
                 "enctype=multipart/form-data"
-                f"{' data-edit' if editing is not None else ''}>{csrf(sess)}"
+                f"{' data-edit' if editing is not None else ' data-outbox'}>{csrf(sess)}"
                 f"{hidden}{'' if editing is not None else pics_list()}<textarea name=text rows=2 placeholder='{_e(placeholder)}'"
                 f"{' autofocus' if banner else ''}>{_e(text)}</textarea>"
                 + ("" if editing is not None else

@@ -1984,3 +1984,25 @@ def test_the_site_front_page_shows_replies(server, monkeypatch):
     assert "bob reply 0" not in home and "1 more reply" in thread and "post/" in thread
     assert "alice answers" in thread and home.count("alice answers") == 1  # (under bob's, not again on its own)
     assert "<details class=branch open>" in thread
+
+
+def test_sent_again_from_the_outbox(tmp_path):
+    """A post or message sent again from the browser's outbox (app.js: its answer was lost) is
+    done once: the server keeps the ids it has done (client_id)."""
+    srv = Server(tmp_path)
+    try:
+        alice = Browser(srv)
+        alice.post("/app/signup", name="alice", password="correct horse")
+        page = alice.get("/app/")[1]
+        assert "data-me='alice'" in page and re.search(r"<form [^>]*action=/app/post[^>]*data-outbox", page)
+        for _ in range(3):
+            alice.post("/app/post", text="only once", client_id="0f8e2a4c-1b7d-4e55-9a3c-2d6f8b1e7c90", back="/app/")
+        alice.post("/app/post", text="only once", client_id="0f8e2a4c-1b7d-4e55-9a3c-2d6f8b1e7c91", back="/app/")
+        srv.web.sync_all(wait=True)
+        assert alice.get("/app/")[1].count("only once</p>") == 2  # (two ids: two posts)
+        bob = Browser(srv)
+        bob.post("/app/signup", name="bob", password="correct horse")
+        bob.post("/app/post", text="bob's own", client_id="0f8e2a4c-1b7d-4e55-9a3c-2d6f8b1e7c90", back="/app/")
+        assert "bob&#x27;s own" in bob.get("/app/")[1]  # (an id is the account's own)
+    finally:
+        srv.web.stop()

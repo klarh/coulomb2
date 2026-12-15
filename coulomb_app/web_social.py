@@ -289,7 +289,7 @@ class Social(Part):
         hidden = "".join(f"<input type=hidden name={k} value='{_e(v)}'>"
                          for k, v in (("reply_to", reply_to), ("quote", quote), ("back", back), ("circle", circle))
                          if v)
-        return (f"<form method=post action=/app/post enctype=multipart/form-data class=compose id=compose>"
+        return (f"<form method=post action=/app/post enctype=multipart/form-data class=compose id=compose data-outbox>"
                 f"{csrf(sess)}{hidden}"
                 f"<textarea name=text rows=3 maxlength=5000 placeholder=\"{_e(placeholder)}\"></textarea>"
                 f"{pics_list()}<div class=compose-bar>{pics_button()}"
@@ -701,7 +701,8 @@ class Links(render.Links):
         cid, sess, here = c["id"], self.sess, self._here(c)
         if self.thread:
             acts = [(f"<details class=reply-box><summary>Reply</summary>"
-                     f"<form method=post action=/app/post enctype=multipart/form-data class=compose>{csrf(sess)}"
+                     f"<form method=post action=/app/post enctype=multipart/form-data class=compose data-outbox>"
+                     f"{csrf(sess)}"
                      f"<input type=hidden name=reply_to value='{_e(cid)}'>"
                      f"<input type=hidden name=back value='{_e(here)}'>"
                      f"<textarea name=text rows=2 maxlength=5000 placeholder='Reply to {_e(c['name'])}'></textarea>"
