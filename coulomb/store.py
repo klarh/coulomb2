@@ -921,6 +921,8 @@ class Store:
         expired entities, still live (for the author's device to delete)."""
         due = self.q("SELECT entity FROM expiries WHERE at <= ? AND done = 0", now)
         own = []
+        if not due:  # (no write transaction for nothing: this runs at every sync)
+            return own
         with self.tx():
             for (eid,) in due:
                 if owner_of(eid) == self.owner:

@@ -24,6 +24,7 @@ from __future__ import annotations
 import hashlib
 import os
 import random
+import time
 
 from . import chacha, hpke, mlkem, mls, pairing, ratchet, suites, x25519
 from .box import (
@@ -84,6 +85,7 @@ SYNCED_GRAIN_MS = 3600 * 1000  # `synced_at` moves on only this often (it's read
 AWAY_MS = 7 * 86400 * 1000  # away longer than this: some live-only messages may be gone (a relay keeps 7 days)
 GROUP_GRACE_MS = 86400 * 1000  # how long other members wait before doing a group's upkeep themselves
 TRANSFER_MAX = 200 * 1024
+POLL_ANYWAY_MS = 10 * 60 * 1000  # (a device woken for each inbox item, `woken_inbox`: asks its own services this often anyway)
 GAP_CHUNKS = 4  # (fills, of up to TRANSFER_MAX each, one device sends for one ask: the rest at the next)
 GAP_MARGIN_MS = 3600 * 1000  # (an away device asks from a little before it went)
 
@@ -150,6 +152,26 @@ class Messenger:
         self._auths: dict[bytes, tuple] = {}
         self._extra: dict[bytes, tuple] = {}  # strangers: (authority, {wid: devkeys}) carried in inbox items
         self.problems: list[str] = []  # what the last `sync` couldn't do
+        # Set by a host whose push service wakes this device for each new item in its
+        # inbox and each note from its other devices (`woken` then): routine syncs ask the
+        # inbox, the notes and the prekey count only when woken, or every POLL_ANYWAY_MS.
+        self.woken_inbox = False
+        self._woke_at, self._asked = 0.0, {}
+
+    def woken(self):
+        """A wake-up came for this device (`woken_inbox`): the next routine sync asks its services."""
+        self._woke_at = time.monotonic()
+
+    def due(self, what: str) -> bool:
+        """Whether a routine sync asks our own services for `what` ("inbox", "notes",
+        "prekeys") now: always, unless this device is woken for each new item
+        (`woken_inbox`); then once after each wake-up, and every POLL_ANYWAY_MS
+        regardless. Counts as asked."""
+        now, last = time.monotonic(), self._asked.get(what)
+        if self.woken_inbox and last is not None and self._woke_at < last and now - last < POLL_ANYWAY_MS / 1000:
+            return False
+        self._asked[what] = now
+        return True
 
     # --- device-local state -----------------------------------------------------------
 
@@ -1250,7 +1272,8 @@ class Messenger:
                                 new.append(item)
             new += self._receive_groups()
             new += self.receive_mls()
-        new += self.fetch_inbox(peers)
+        if self.due("inbox"):
+            new += self.fetch_inbox(peers)
         self.save()
         return new
 
@@ -2257,7 +2280,7 @@ class Messenger:
         step("device keys", self.ensure_devkeys)
         step("history transfer", self.import_transfer)
         step("history backup", self.restore)
-        step("prekeys", self.replenish_prekeys)
+        step("prekeys", lambda: self.replenish_prekeys() if self.due("prekeys") else 0)
         read = []
         new = step("messages", lambda: read.append(1) or self.receive(list(peers)), [])
         if read and not any(p.startswith("messages:") for p in self.problems) \

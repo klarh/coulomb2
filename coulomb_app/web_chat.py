@@ -179,12 +179,14 @@ class Chat(Part):
 
     def watching(self, acct, query):
         """New messages for an open page (and, with a room open, the room's)."""
-        if time.time() - acct.received < WATCH_EVERY_S or acct.client is None:
+        now = time.time()
+        if now - acct.received < WATCH_EVERY_S or acct.client is None:
             return
-        acct.received = time.time()
+        acct.received = now
         what = query.get("c", "")
         try:
-            acct.pool.submit(self._check, acct)
+            if now - acct.synced >= self.web.sync_every:  # (else the background sync, due again soon, reads the same)
+                acct.pool.submit(self._check, acct)
             if what.startswith("room/"):
                 acct.pool.submit(self._read_room, acct, what[len("room/"):])
         except RuntimeError:  # (closed)

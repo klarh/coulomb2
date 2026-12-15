@@ -2030,3 +2030,33 @@ def test_a_draft_previewed(server):
     assert status == 200 and "<strong>hi</strong>" in out and "/tags/" not in out and "@bob" in out
     assert "<strong>hi</strong>" not in alice.get("/app/")[1]  # (nothing was posted)
     assert "data-preview hidden" in alice.get("/app/messages/" + urllib.parse.quote(bob_id))[1]
+
+
+def test_open_page_syncs_ask_the_inbox_only_when_woken(server, monkeypatch):
+    """An account woken here for each inbox item (its push mailbox on this server)
+    doesn't ask its inbox, notes and prekey count at every routine sync; a message
+    wakes it, and the next sync reads it."""
+    alice, bob = Browser(server), Browser(server)
+    alice.post("/app/signup", name="alice", password="correct horse")
+    bob.post("/app/signup", name="bob", password="battery staple")
+    a_id = follow_by_name(bob, "alice")
+    follow_by_name(alice, "bob")
+    server.web.sync_all(wait=True)
+    acct = server.web.accounts["alice"]
+    dm = acct.p.repo.dm
+    assert dm.woken_inbox
+    asked = []
+    for op in ("fetch_inbox", "replenish_prekeys"):
+        real = getattr(dm, op)
+        monkeypatch.setattr(dm, op, lambda *a, real=real, op=op, **k: asked.append(op) or real(*a, **k))
+    server.web.sync_all(wait=True)
+    server.web.sync_all(wait=True)
+    assert asked == []  # (nothing came: nothing asked)
+
+    bob.post("/app/send", identity=a_id, text="hi alice", back="/app/messages")
+    acct.pool.submit(lambda: None).result()
+    assert dm._woke_at > 0
+    server.web.sync_all(wait=True)
+    assert "fetch_inbox" in asked and "replenish_prekeys" in asked
+    _, page = alice.get("/app/")
+    assert "Chat</span> <b class=dot>1</b>" in page  # (unread, in the menu)

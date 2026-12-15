@@ -93,8 +93,9 @@ class Chat:
     def upkeep(self):
         self.receive()
         self.search.upkeep()  # (what's new, and some of what was held before: indexed)
-        with contextlib.suppress(Exception):  # (the inbox unreachable: at the next sync)
-            self.search.collect()  # (searches my other devices asked of this one: answered)
+        if self.search.hosts() and self.repo.dm.due("notes"):  # (notes come only from my other devices)
+            with contextlib.suppress(Exception):  # (the inbox unreachable: at the next sync)
+                self.search.collect()  # (searches my other devices asked of this one: answered)
         if self.fetcher is not None:
             self.rooms.read_logs(self.fetcher)
 

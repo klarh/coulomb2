@@ -42,6 +42,7 @@ web_chat.py (messages).
 from __future__ import annotations
 
 import base64
+import contextlib
 import contextvars
 import functools
 import hashlib
@@ -547,6 +548,8 @@ class Web:
         push.kv.delete(push.NS, "m/" + mid.hex())  # (taken: nobody else waits on it)
         acct = self.accounts.get(name)
         if acct is not None:
+            with contextlib.suppress(Exception):  # (locked meanwhile: its next sync asks anyway)
+                acct.p.repo.dm.woken()
             dev = self.devices.get(name)
             if dev is not None and dev.mailbox == mid:
                 acct.changed("chat")  # (the browser device's: open pages' devices sync and read their inbox)
@@ -616,6 +619,9 @@ class Web:
 
         info = acct.p.push_info()
         mailbox = info["mailbox"] if info and info["url"].startswith(self.public) else None
+        dm = acct.p.repo.dm
+        push = dm.st.get("push") or {}  # (woken here for each new inbox item and note: routine syncs ask on wake-ups)
+        dm.woken_inbox = mailbox is not None and push.get("channel") is None and bool(push.get("watched", {}).get("inbox"))
         if mailbox is None and acct.name in self.devices:  # (switched over: the browser device's)
             mailbox = self.devices[acct.name].mailbox
         prefix = self.host.sites_url if self.host is not None else None
