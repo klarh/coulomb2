@@ -2354,7 +2354,7 @@ LIVE_CSS = (  # (app.js's: a toast for what happened, "New posts", a message on 
     "max-width:90vw;transition:opacity .2s,transform .2s}.toast.on{opacity:1;transform:translate(-50%,0)}"
     ".toast.err{background:var(--err);color:#fff}"
     ".outbox{position:fixed;right:1rem;bottom:1rem;padding:.3rem .7rem;border-radius:1rem;font-size:.85rem;"
-    "background:var(--card,#eee);border:1px solid var(--line,#ccc);opacity:.9}"
+    "background:var(--card,#eee);border:1px solid var(--line,#ccc);opacity:.9}.waiting{opacity:.5}"
     "dialog.confirm{border:1px solid var(--line);border-radius:.6rem;background:var(--bg);color:var(--fg);"
     "padding:1rem 1.2rem;max-width:min(24rem,90vw)}dialog.confirm::backdrop{background:rgb(0 0 0/.4)}"
     "dialog.confirm p{margin:0 0 1rem}dialog.confirm .acts{display:flex;justify-content:flex-end;gap:.8rem}"

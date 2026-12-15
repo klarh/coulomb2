@@ -591,11 +591,12 @@
   }, true);
 
   // --- the outbox: posts and messages that haven't reached the server --------------------------
-  // A form marked data-outbox is kept in this browser (IndexedDB, with its images) before it's
+  // A form marked data-outbox (and every reaction) is kept in this browser (IndexedDB, with its images) before it's
   // sent, with an id of its own (client_id: the server does it once, however often it's sent),
   // and taken out once the server has answered. Not sent (offline, the server away or failing):
   // sent again when the connection's back, now and then, and when the app is opened again.
   const me = () => document.body.dataset.me || "";
+  const REACTS = at("((messages|rooms)/)?react$");
   let outboxDb = null;
   function openOutbox() {
     if (!outboxDb) outboxDb = new Promise((ok, no) => {
@@ -685,7 +686,8 @@
     if (busy.has(form)) return;
     busy.add(form);
     const data = new FormData(form, ev.submitter || undefined);
-    const kept = form.hasAttribute("data-outbox") ? await outboxSave(url.href, data) : null;
+    // (reactions too: each sets a state, so one sent again changes nothing)
+    const kept = form.hasAttribute("data-outbox") || REACTS.test(url.pathname) ? await outboxSave(url.href, data) : null;
     const typed = forget(form);  // (back if it doesn't go through)
     const body = form.enctype === "multipart/form-data" ? data : new URLSearchParams(data);
     const composer = form.classList.contains("chat-compose");
@@ -743,6 +745,7 @@
         if (box) box.open = false;
         const p = $(".msg.pending .meta");
         if (p) p.textContent = "waiting";
+        if (ev.submitter && ev.submitter.isConnected) ev.submitter.classList.add("waiting");
         outboxShow();
         return;
       }
