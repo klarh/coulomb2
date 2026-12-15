@@ -34,6 +34,7 @@ from .webpage import (
     pics_alts,
     pics_button,
     pics_list,
+    preview_button,
     stamp,
     withheld_note,
 )
@@ -281,7 +282,7 @@ class Social(Part):
         return (f"<form method=post action=/app/edit class=compose>{csrf(sess)}"
                 f"<input type=hidden name=id value='{_e(eid)}'><input type=hidden name=back value='{_e(back)}'>"
                 f"<textarea name=text rows=5 maxlength=5000 required autofocus>{_e(c.get('text') or '')}</textarea>"
-                f"<button>Save</button> <a href='{_e(back)}'>Cancel</a></form>")
+                f"{preview_button(True)} <button>Save</button> <a href='{_e(back)}'>Cancel</a></form>")
 
     def _compose(self, sess: Session, back: str, reply_to: str = "", quote: str = "",
                  placeholder: str = "What's happening?", circle: str = "") -> str:
@@ -292,7 +293,7 @@ class Social(Part):
         return (f"<form method=post action=/app/post enctype=multipart/form-data class=compose id=compose data-outbox>"
                 f"{csrf(sess)}{hidden}"
                 f"<textarea name=text rows=3 maxlength=5000 placeholder=\"{_e(placeholder)}\"></textarea>"
-                f"{pics_list()}<div class=compose-bar>{pics_button()}"
+                f"{pics_list()}<div class=compose-bar>{pics_button()}{preview_button(True)}"
                 f"<button>{'Reply' if reply_to else 'Post'}</button></div></form>")
 
     def _card(self, c: dict, sess: Session, back: str, nested: bool = False, acct: Account | None = None) -> str:
@@ -706,7 +707,7 @@ class Links(render.Links):
                      f"<input type=hidden name=reply_to value='{_e(cid)}'>"
                      f"<input type=hidden name=back value='{_e(here)}'>"
                      f"<textarea name=text rows=2 maxlength=5000 placeholder='Reply to {_e(c['name'])}'></textarea>"
-                     f"{pics_list()}<div class=compose-bar>{pics_button()}<button>Reply</button></div>"
+                     f"{pics_list()}<div class=compose-bar>{pics_button()}{preview_button(True)}<button>Reply</button></div>"
                      f"</form></details>")]
         else:
             k = render.replies(c)

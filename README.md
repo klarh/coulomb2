@@ -401,6 +401,10 @@ ciphertext is the sender's blob, published like any, and its key travels only in
 the message; deleting the message erases it. In rooms images are public, as the
 room is.
 
+Preview, beside Post, Reply and Send, shows a draft as it will look, drawn by the
+same renderer (`POST /app/preview`; a post's #tags and @mentions linked as they'll
+be); Edit goes back to the text.
+
 On the web, `coulomb_app/app.js` makes it feel like an app (every page still
 works without it): links and forms swap in the next page instead of loading
 it, and on the same page what's new is merged into what's there, element by

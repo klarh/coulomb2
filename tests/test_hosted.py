@@ -2006,3 +2006,23 @@ def test_sent_again_from_the_outbox(tmp_path):
         assert "bob&#x27;s own" in bob.get("/app/")[1]  # (an id is the account's own)
     finally:
         srv.web.stop()
+
+
+def test_a_draft_previewed(server):
+    """A compose form's Preview (app.js): the draft drawn by the posts' own renderer, with a
+    post's #tags and @mentions linked as they'll be; a message's plain, as messages are."""
+    alice, bob = Browser(server), Browser(server)
+    bob.post("/app/signup", name="bob", password="correct horse")
+    alice.post("/app/signup", name="alice", password="correct horse")
+    page = alice.get("/app/")[1]
+    assert re.search(r"<form [^>]*action=/app/post.*?data-preview=post hidden>Preview</button>", page, re.DOTALL)
+    bob_id = follow_by_name(alice, "bob")
+    draft = "**hi** #Rust @bob <script>x</script>\n\n> said"
+    status, out = alice.post("/app/preview", text=draft, **{"as": "post"})
+    assert status == 200 and "<strong>hi</strong>" in out and "&lt;script&gt;" in out and "<blockquote>" in out
+    assert f"href=\"/app/people/{urllib.parse.quote(bob_id)}\"" in out and "/tags/rust\"" in out
+    assert "<script>" not in out
+    status, out = alice.post("/app/preview", text=draft)
+    assert status == 200 and "<strong>hi</strong>" in out and "/tags/" not in out and "@bob" in out
+    assert "<strong>hi</strong>" not in alice.get("/app/")[1]  # (nothing was posted)
+    assert "data-preview hidden" in alice.get("/app/messages/" + urllib.parse.quote(bob_id))[1]

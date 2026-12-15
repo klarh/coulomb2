@@ -133,6 +133,12 @@ def pics_button(label: bool = True) -> str:
             + f"<input type=file name=images multiple accept='{PICS_ACCEPT}'></label>")
 
 
+def preview_button(post: bool = False) -> str:
+    """A compose form's Preview: the draft drawn as it will be (app.js shows it, and asks
+    /app/preview; `post`: its #tags and @mentions linked, as a post's are)."""
+    return f"<button type=button class=quiet data-preview{'=post' if post else ''} hidden>Preview</button>"
+
+
 def pics_alts(form: dict, n: int) -> list[str]:
     """Each chosen image's alt text (alt0, alt1, ...; or one `alt` for them all)."""
     every = form.get("alt", "").strip()

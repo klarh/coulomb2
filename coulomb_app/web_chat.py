@@ -48,6 +48,7 @@ from .webpage import (
     pics_alts,
     pics_button,
     pics_list,
+    preview_button,
     settings_page,
     stamp,
     withheld_note,
@@ -694,7 +695,7 @@ class Chat(Part):
                 f"{' autofocus' if banner else ''}>{_e(text)}</textarea>"
                 + ("" if editing is not None else
                    pics_button(label=False))
-                + f"<button>{'Save' if editing is not None else 'Send'}</button></form></div>")
+                + preview_button() + f"<button>{'Save' if editing is not None else 'Send'}</button></form></div>")
 
     @staticmethod
     def _image(acct: Account, conv: str, ref: str, i: str):

@@ -69,6 +69,7 @@ from coulomb.services import Push
 from coulomb.transport import MirrorFetcher
 from coulomb.vault import Vault, VaultError, write_atomic
 from microblog import render
+from microblog.text import render_text
 
 from . import choices, pwa, web_metrics
 from .browser_device import BrowserDevice, LeaseError, Reads
@@ -97,6 +98,7 @@ from .webpage import (
     _e,
     _multipart,
     _same_origin,
+    _text,
     _unb32,
     _when,
     acted,
@@ -867,6 +869,8 @@ class Web:
         acct.seen = time.time()
         if route == "logout":
             return self._logout(sess, acct)
+        if route == "preview":
+            return self._preview(acct, form)
         if route == "archive/export":
             return self._export_archive(acct, sess, form)
         if route == "move/rename":
@@ -937,6 +941,22 @@ class Web:
         if whose[route] is not None:
             whose[route].acted(route, form, acct)
         return 303, {"Location": acted(got, msg, form, sess)}, b""
+
+    def _preview(self, acct: Account, form: dict):
+        """A draft as it will be shown (microblog.text, as posts and messages are drawn): for
+        a compose form's Preview. A post's (as=post): its #tags and @mentions linked as they'll be."""
+        text = _text(form, "text")
+        if form.get("as") != "post":
+            out = render_text(text)
+        else:
+            try:
+                me, at = acct.run(lambda: (acct.p.about()["identity"], acct.p.mentions(text)))
+            except Exception:  # noqa: BLE001 -- (keys only in the browser, say: drawn without the links)
+                me, at = None, {}
+            tags = "/app/people/" + urllib.parse.quote(me or "") + "/tags/"
+            out = render_text(text, (lambda t: tags + urllib.parse.quote(t, safe="")) if me else None,
+                              at_href=lambda h: "/app/people/" + urllib.parse.quote(at[h]) if h in at else None)
+        return 200, {"Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store"}, out.encode()
 
     def _done_before(self, name: str, cid: str) -> bool:
         kv = getattr(self.host, "kv", None)
@@ -2389,6 +2409,9 @@ LIVE_CSS = (  # (app.js's: a toast for what happened, "New posts", a message on 
     ".chat-compose textarea{resize:none;max-height:220px}"
     "form.chat-compose{display:flex;gap:.5rem;align-items:flex-end}form.chat-compose textarea{flex:1;margin:0}"
     "form.chat-compose button{margin:0}"
+    "textarea[hidden]{display:none}.compose-bar [data-preview]{margin-left:auto}.draft-preview{min-height:3rem;padding:.3rem .6rem;margin:0 0 .5rem;border:1px dashed var(--line);"
+    "border-radius:.5rem;flex:1;overflow-wrap:anywhere}.draft-preview:empty::before{content:'…';color:var(--muted)}"
+    "form.chat-compose .draft-preview{margin:0}"
     "body.chat-app>main.wide{max-width:none;padding-left:1.5rem;padding-right:1.5rem}"  # (a chat: the whole column)
     "body.chat-app .msg{max-width:min(80%,44rem)}"
     "@media(min-width:56rem){body.app.chat-app{display:grid;grid-template-rows:minmax(0,1fr)}"

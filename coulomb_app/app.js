@@ -1241,7 +1241,7 @@
         let got;
         try {
           const res = await fetch(A + "events?" + q, {headers: H, credentials: "same-origin"});
-          if (!res.ok || !(res.headers.get("content-type") || "").startsWith("application/json")) throw 0;
+          if (!res.ok || res.redirected || !(res.headers.get("content-type") || "").startsWith("application/json")) throw 0;
           got = await res.json();
           fails = 0;
         } catch {
@@ -1287,6 +1287,42 @@
     document.body.appendChild(o);
   }, true);
 
+  // --- a draft, previewed: drawn as it will be (by /app/preview: the posts' own renderer) -------
+  function previews(root) {
+    const all = root.matches && root.matches("[data-preview]") ? [root] : [];
+    for (const b of [...all, ...root.querySelectorAll("[data-preview][hidden]")]) b.hidden = false;
+  }
+  function unpreview(form) {
+    const box = form.querySelector(".draft-preview"), b = form.querySelector("[data-preview]");
+    if (!box) return;
+    box.remove();
+    form.querySelector("textarea[name=text]").hidden = false;
+    b.textContent = "Preview";
+    b.setAttribute("aria-pressed", "false");
+  }
+  document.addEventListener("click", async ev => {
+    const b = ev.target.closest && ev.target.closest("[data-preview]");
+    const form = b && b.form, ta = form && form.querySelector("textarea[name=text]");
+    if (!ta) return;
+    if (form.querySelector(".draft-preview")) { unpreview(form); ta.focus(); return; }
+    const body = new URLSearchParams({csrf: (form.elements.csrf || {}).value || "", text: ta.value});
+    if (b.dataset.preview) body.set("as", b.dataset.preview);
+    const box = document.createElement("div");
+    box.className = "draft-preview text";
+    ta.after(box);
+    ta.hidden = true;
+    b.textContent = "Edit";
+    b.setAttribute("aria-pressed", "true");
+    try {
+      const res = await fetch(A + "preview", {method: "POST", body, headers: H, credentials: "same-origin"});
+      if (!res.ok || res.redirected || !(res.headers.get("content-type") || "").startsWith("text/html")) throw new Error();
+      box.innerHTML = await res.text();  // (built from escaped text only: microblog.text)
+    } catch {
+      box.innerHTML = "<p class=muted>Can't preview now.</p>";
+    }
+  });
+  document.addEventListener("submit", ev => unpreview(ev.target), true);
+
   document.addEventListener("visibilitychange", () => { if (!document.hidden && stale) refresh(); });
   setInterval(() => { if (stale) refresh(); }, 3000);
 
@@ -1296,11 +1332,13 @@
     for (const m of ms) for (const n of m.addedNodes) if (n.nodeType === 1) {
       localize(n);
       restore(n);
+      previews(n);
       const app = "[data-install], [data-push]";  // (itself, or inside it)
       if (n.matches && (n.matches(app) || n.querySelector(app))) showApp();
     }
   }).observe(document.body, {childList: true, subtree: true});
   restore(document);
+  previews(document);
   settle(location.hash);
   // (installable, and the offline page: sw.js; the static app has its own worker)
   if (!window.coulombBase && "serviceWorker" in navigator) navigator.serviceWorker.register("/app/sw.js", {scope: "/app/"});
