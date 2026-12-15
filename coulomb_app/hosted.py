@@ -137,6 +137,7 @@ def pyodide_worker(config: dict, worker: str) -> bytes:
 BROWSER_SYNC_S = 20  # (how often an open page's browser device syncs)
 BUNDLED = ("coulomb", "microblog", "chat", "coulomb_app")  # (the Python a browser device runs)
 PARTS = {"social": Social, "chat": Chat}  # (in the order they show)
+PUBLISH_DELAY_S = 0.3  # an action's changes go out this long after it (its page first; others with it)
 SYNC_EVERY_S = 20  # an account with a page open fetches this often (what's not woken: other servers' sites)
 IDLE_SYNC_S = 600  # with no page open: this often; a wake-up (push, a followed site here) syncs at once
 ACTIVE_S = 60  # a page counts as open this long after its last request (its long poll asks every ≤25 s)
@@ -218,6 +219,55 @@ class Account:
         self.page_rev = 0  # (its browser device's feed, as of the last sync: something new, open pages look)
         self.trust = "full"  # (how much it trusts this server: Web._server_trust)
         self.page_device = False  # (its pages run the browser device)
+        # (a publish coming, in the background: what its actions saved goes out after the page is
+        # served; several actions close together go out in one round)
+        self._plock = threading.Lock()
+        self._ptimer: threading.Timer | None = None
+
+    def publish_soon(self, delay: float):
+        """Publish what's saved, `delay` seconds from now, on the account's thread (once, for
+        every change until then). Saved already: an interruption leaves it to the next one."""
+        with self._plock:
+            if self._ptimer is not None:
+                return
+            self._ptimer = t = threading.Timer(delay, self._publish_now)
+            t.daemon = True
+            t.start()
+
+    def publishing(self) -> bool:
+        return self._ptimer is not None
+
+    def _publish_now(self):
+        with self._plock:
+            self._ptimer = None
+        try:
+            self.pool.submit(self._publish)
+        except RuntimeError:  # (closed meanwhile: it published what was pending as it closed)
+            pass
+
+    def _publish(self):
+        from coulomb import metrics
+
+        if self.client is None or self.pid is None:
+            return
+        with metrics.timed("publish.background"):
+            try:
+                self.p.flush()  # (trouble is in its status, shown; the background tries again)
+            except Exception as e:  # noqa: BLE001
+                import sys
+
+                print(f"web: publishing {self.name}: {e}", file=sys.stderr, flush=True)
+
+    def finish_publishing(self):
+        """A publish coming: now (before the account closes, or the server stops)."""
+        with self._plock:
+            t, self._ptimer = self._ptimer, None
+        if t is not None:
+            t.cancel()
+            try:
+                self.run(self._publish)
+            except Exception:  # noqa: BLE001, S110 -- closing anyway; saved, it goes at its next sign-in
+                pass
 
     def changed(self, what: str):
         """Something new of a kind ("chat", "posts"): wake the pages waiting."""
@@ -240,6 +290,7 @@ class Account:
         return self.client.profile(self.pid)
 
     def close(self):
+        self.finish_publishing()
         with self.changes:
             self.changes.notify_all()
 
@@ -274,14 +325,18 @@ class Web:
     def __init__(self, roles: dict, public_url: str, base: str | Path, remember_days: int = 30,
                  background: bool = True, sync_every: float = SYNC_EVERY_S, apps=tuple(PARTS),
                  browser_device: bool = False, pyodide: str = PYODIDE_CDN, archive_opener: list[str] | None = None,
-                 placement=None, bus=None):
+                 placement=None, bus=None, publish_delay: float | None = None):
         """browser_device: pages run each account's browser device (C.L.7: a
         SharedWorker with Pyodide from `pyodide`, a URL ending in /).
         archive_opener: a command of the version that opens accounts moved
         here from one whose data this version can't read (archive.open_account).
         placement, bus: one of several workers (coulomb.placement): it holds
-        the accounts it loads, and hears wake-ups from the others."""
+        the accounts it loads, and hears wake-ups from the others.
+        publish_delay: an action's changes are published this many seconds
+        after it, in the background (None: before its page is served; a
+        server runs with PUBLISH_DELAY_S)."""
         self.archive_opener = archive_opener
+        self.publish_delay = publish_delay
         self.place, self.bus = placement, bus
         self._session_seen: contextvars.ContextVar = contextvars.ContextVar("session_seen", default=None)
         self.worker = placement.worker if placement is not None else None
@@ -365,6 +420,7 @@ class Web:
         self._stop.set()
         self._waker.shutdown(wait=False, cancel_futures=True)
         for acct in list(self.accounts.values()):
+            acct.finish_publishing()
             acct.client = None  # (releases pages waiting for a change)
             acct.close()
         for part in self.parts:
@@ -373,6 +429,9 @@ class Web:
             d.close()
         if self.place is not None:
             self.place.stop()
+        spool = getattr(self.host.bucket, "spool", None)
+        if spool is not None:
+            spool.stop()  # (what's queued stays queued: uploaded when the server starts again)
 
     def _fenced(self):
         """This worker's heartbeat has lapsed: another may take its accounts, so it lets them go."""
@@ -595,6 +654,10 @@ class Web:
                 f.result()
         for part in self.parts:
             part.background(wait)
+        if wait:  # (and what's on its way to the sites' bucket, there)
+            spool = getattr(self.host.bucket, "spool", None)
+            if spool is not None:
+                spool.drain()
 
     def _sync(self, acct: Account) -> int:
         try:
@@ -852,7 +915,10 @@ class Web:
         def act():
             out = do()
             if route not in ("refresh", "devices/code", "devices/cancel", "password"):
-                acct.p.flush()  # (publishing trouble is shown as the status; the background retries)
+                if self.publish_delay is None:
+                    acct.p.flush()  # (publishing trouble is shown as the status; the background retries)
+                else:
+                    acct.publish_soon(self.publish_delay)  # (saved: it goes out after the page is served)
             return out
 
         got = acct.run(act)
@@ -1375,6 +1441,8 @@ class Web:
                     acct.p.relink_archive()  # (people who moved here since)
                 except Exception as e:  # noqa: BLE001 -- signing in doesn't wait on it
                     print(f"web: relinking {name}'s archive: {e!r}", file=sys.stderr, flush=True)
+                if self.publish_delay is not None:  # (saved, not published: the server stopped first)
+                    acct.publish_soon(self.publish_delay)
 
         try:
             acct.run(go)

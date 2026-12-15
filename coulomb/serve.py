@@ -89,6 +89,7 @@ import contextlib
 import os
 import tempfile
 import threading
+import time
 from http import HTTPStatus
 from pathlib import Path
 
@@ -243,8 +244,22 @@ def respond(roles: dict[str, Service], method: str, path: str, body: bytes = b""
     request's, lower-case names. `web`: the browser front end
     (coulomb_app.hosted), at / and /app/. `info`: what
     /.well-known/coulomb.json says (`server_info`)."""
+    from . import metrics
+
+    t = time.perf_counter()
     status, out_headers, out = _respond(roles, method, path, body, headers, web, info)
+    metrics.observe("request", (time.perf_counter() - t) * 1000, area=_area(path), method=method)
+    if status >= 500:
+        metrics.count("request.5xx", area=_area(path))
     return status, {"X-Content-Type-Options": "nosniff", **out_headers}, out
+
+
+def _area(path: str) -> str:
+    """A request's kind, for its timing: the first part of its path (two under /app/), not
+    anything a reader names (a site, a post)."""
+    parts = path.split("?", 1)[0].strip("/").split("/")
+    keep = parts[:2] if parts[0] == "app" else parts[:1]
+    return "/".join(p if p.replace("-", "").isalpha() and len(p) <= 20 else "*" for p in keep) or "/"
 
 
 def respond_sites(roles: dict[str, Service], method: str, path: str, headers: dict | None = None,
@@ -582,9 +597,10 @@ CONFIG = {
              "topic": ("apns_topic", str)},
     "fcm": {"account": ("fcm_account", str)},
     "sites": {"url": ("sites_url", str), "listen": ("sites_listen", str), "s3": ("sites_s3", str),
-              "s3_region": ("sites_s3_region", str), "copy": ("sites_copy", str)},
+              "s3_region": ("sites_s3_region", str), "copy": ("sites_copy", str), "spool": ("sites_spool", str)},
+    "metrics": {"listen": ("metrics_listen", str)},
 }
-PATHS = {"key", "web_dir", "sites_copy", "tls_cert", "tls_key", "apns_key", "fcm_account"}  # (relative to the config file's folder)
+PATHS = {"key", "web_dir", "sites_copy", "sites_spool", "tls_cert", "tls_key", "apns_key", "fcm_account"}  # (relative to the config file's folder)
 
 
 def platform_senders(apns_key: str | None = None, apns_key_id: str | None = None, apns_team: str | None = None,
@@ -767,6 +783,10 @@ def parse_args(argv=None):
                    help="also keep every site as plain files in DIR/<name>/, updated as they change "
                         "(to look at them as a static host serves them)")
     p.add_argument("--sites-s3-region", default="auto", help="the bucket's region (default: auto, as R2 wants)")
+    p.add_argument("--sites-spool", metavar="DIR", help="where writes to the bucket wait to be uploaded, in the "
+                   "background (default: spool/ beside the store; 'none': straight to the bucket)")
+    p.add_argument("--metrics-listen", metavar="HOST:PORT", help="serve timings and counts here (/metrics, in "
+                   "Prometheus's format; /stats, as text): keep it to this machine or a private network")
     p.add_argument("--cdn", metavar="SPEC", help="a CDN in front of the sites that this server purges as they "
                    "change, so it keeps them until then: cloudflare:ZONE_ID or bunny (its API token in "
                    "COULOMB_CDN_TOKEN)")
@@ -900,11 +920,12 @@ def build(a) -> dict[str, Service]:
         agg = Aggregator(trusted, fetcher, a.agg_dir, cache_media=a.cache_media,
                          blocked_hashes=[unb32(h) for h in a.block_hash], search=search)
     bucket = sites_bucket(a.sites_s3, a.sites_s3_region) if a.sites_s3 else None
+    bucket, cdn = spooled(kv, bucket, getattr(a, "sites_spool", None), a.store, _cdn(a.cdn), upload=True)
     platforms = platform_senders(a.apns_key and Path(a.apns_key).read_text(), a.apns_key_id, a.apns_team,
                                  a.apns_topic, a.fcm_account and Path(a.fcm_account).read_text())
     out = make_roles(server_key(a), kv, fetcher, roles, tenants, a.open, public_url=a.public_url, agg=agg,
                      quota=a.quota_mb * 1024 * 1024, open_signup=a.open_signup, sites_url=a.sites_url or None,
-                     bucket=bucket, platforms=platforms, owners=_owners(a.owner), cdn=_cdn(a.cdn),
+                     bucket=bucket, platforms=platforms, owners=_owners(a.owner), cdn=cdn,
                      copy=a.sites_copy)
     fetcher.roles = out
     if a.sites_copy and "/host" in out and a.worker_id in (None, "1"):  # (one worker of several does it)
@@ -913,6 +934,59 @@ def build(a) -> dict[str, Service]:
         host = out["/host"]
         agg.trusted.local = lambda: [(s["iid"], [host.site_url(s["name"])]) for s in host.sites() if s["published"]]
     return out
+
+
+def spooled(kv, bucket, spool: str | None, store: str, cdn=None, upload: bool = True):
+    """(bucket, cdn) as the host uses them: writes to the bucket through a spool on this disk
+    (`coulomb.spool`), uploaded in the background (`upload`: by this process too, taking turns),
+    and the CDN's purges after them. No bucket, or `spool` "none": as they are."""
+    if bucket is None or spool == "none":
+        return bucket, cdn
+    from .spool import AfterUpload, Spool
+
+    folder = spool or default_path(store, "spool") or "spool"
+
+    def purge(kind, what):
+        if cdn is not None:
+            (cdn.urls if kind == "urls" else cdn.prefix)(what)
+
+    s = Spool(kv, folder, bucket, upload=upload, purge=purge)
+    if upload:
+        s.cleanup()
+    return s.view(), AfterUpload(s) if cdn is not None else None
+
+
+def serve_metrics(kv, listen: tuple[str, int]):  # pragma: no cover -- a socket
+    """/metrics (Prometheus's text format) and /stats (a summary) of every process's numbers."""
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    from . import metrics
+
+    class M(BaseHTTPRequestHandler):
+        def do_GET(self):
+            snap = metrics.read(kv, metrics.snapshot())
+            if self.path.startswith("/metrics"):
+                out, ctype = metrics.prometheus(snap).encode(), "text/plain; version=0.0.4"
+            elif self.path.startswith("/stats"):
+                out, ctype = metrics.summary(snap).encode(), "text/plain; charset=utf-8"
+            else:
+                self.send_response(404)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(out)))
+            self.end_headers()
+            self.wfile.write(out)
+
+        def log_message(self, *a):
+            pass
+
+    srv = ThreadingHTTPServer(listen, M)
+    threading.Thread(target=srv.serve_forever, name="metrics-listen", daemon=True).start()
+    return srv
 
 
 def _owners(texts) -> list[bytes]:
@@ -942,6 +1016,20 @@ def hosted_invite(roles: dict[str, Service], public: str, code: bytes, name: str
 
 
 def admin(argv) -> int:
+    """(`_admin`; what it wrote to the bucket's spool is uploaded before it returns: by the
+    running server's uploader, or, with none running, its own.)"""
+    spools: list = []
+    try:
+        return _admin(argv, spools)
+    finally:
+        for s in spools:
+            if not s.drain(120):
+                print("coulomb-serve: some changes to the bucket are still waiting to be uploaded "
+                      "(the server uploads them when it runs)")
+            s.stop()
+
+
+def _admin(argv, spools: list) -> int:
     """`coulomb-serve invite NAME`, `sites`, `drop NAME`, `mod ...` (on the server's store)."""
     import argparse
 
@@ -963,6 +1051,7 @@ def admin(argv) -> int:
     p.add_argument("--roles", default="all")
     p.add_argument("--sites-s3", metavar="URL", help="the sites' bucket, as the server's (drop and mod change it)")
     p.add_argument("--sites-s3-region", default="auto")
+    p.add_argument("--sites-spool", metavar="DIR")
     p.add_argument("--config", metavar="FILE")
     _with_config(p, argv[1:])
     a = p.parse_args(argv[1:])
@@ -976,8 +1065,10 @@ def admin(argv) -> int:
     if argv[0] in ("drop", "mod"):  # (they change the sites' files: where readers read them too)
         from .host import SiteFiles
 
-        if a.sites_s3:
-            bucket = sites_bucket(a.sites_s3, a.sites_s3_region)
+        if a.sites_s3:  # (through the server's spool: in order with what it writes)
+            bucket, _ = spooled(kv, sites_bucket(a.sites_s3, a.sites_s3_region), a.sites_spool, a.store)
+            if hasattr(bucket, "spool"):
+                spools.append(bucket.spool)
         elif SiteFiles(kv).in_bucket():
             print("this server's sites are in a bucket: give --sites-s3 (or the --config that has it), "
                   "with COULOMB_S3_KEY and COULOMB_S3_SECRET in the environment")
@@ -1053,6 +1144,34 @@ def _mod(host: Host, a) -> int:
     return 0
 
 
+def stats(argv) -> int:
+    """`coulomb-serve stats`: the running server's timings and counts (every process's, as
+    they write them to its store every few seconds: `coulomb.metrics`)."""
+    import argparse
+
+    from . import metrics
+
+    p = argparse.ArgumentParser(prog="coulomb-serve stats")
+    p.add_argument("--dev", metavar="DIR")
+    p.add_argument("--store", default="memory:")
+    p.add_argument("--prometheus", action="store_true", help="in Prometheus's text format")
+    p.add_argument("--config", metavar="FILE")
+    _with_config(p, argv[1:])
+    a = p.parse_args(argv[1:])
+    if a.dev:
+        a.store = f"sqlite:///{Path(a.dev) / 'state.db'}"
+    if a.store.startswith("memory"):
+        print("give the server's --store (or --dev DIR, or --config)")
+        return 2
+    snap = metrics.read(open_kv(a.store, now_ms))
+    if not snap["processes"]:
+        print("no numbers: is the server running? (each process writes them every few seconds)")
+        return 1
+    print(metrics.prometheus(snap) if a.prometheus else
+          f"{snap['processes']} process(es), since each started\n\n" + metrics.summary(snap))
+    return 0
+
+
 def data(argv) -> int:
     """`coulomb-serve backup FILE`, `restore FILE`, `export-archives DIR` (a stopped server's data: coulomb.backup)."""
     import argparse
@@ -1077,6 +1196,7 @@ def data(argv) -> int:
         p.add_argument("--deep", action="store_true", help="with every site's files from the bucket, too")
     p.add_argument("--sites-s3", metavar="URL", help="the sites' bucket (as the server's; restore: where they go)")
     p.add_argument("--sites-s3-region", default="auto")
+    p.add_argument("--sites-spool", metavar="DIR", help="the server's spool (default: spool/ beside the store)")
     p.add_argument("--config", metavar="FILE", help="the server's config file (its key, store and web folder)")
     _with_config(p, argv[1:])
     a = p.parse_args(argv[1:])
@@ -1090,7 +1210,9 @@ def data(argv) -> int:
     try:
         if not a.key:
             raise BackupError("give the server's --dev DIR (or --key, --store and --web-dir)")
-        where = parts(a.key, a.store, a.web_dir)
+        spool_dir = None if a.sites_spool == "none" else a.sites_spool or default_path(a.store, "spool")
+        where = parts(a.key, a.store, a.web_dir,
+                      spool_dir if argv[0] == "restore" or (spool_dir and Path(spool_dir).is_dir()) else None)
         bucket = sites_bucket(a.sites_s3, a.sites_s3_region) if a.sites_s3 else None
         if argv[0] == "restore":
             got = restore(Path(a.file), where, bucket)
@@ -1104,7 +1226,8 @@ def data(argv) -> int:
             from .host import SiteFiles
             from .kv import open_kv
 
-            return SiteFiles(open_kv(a.store, now_ms), bucket)
+            kv = open_kv(a.store, now_ms)  # (the bucket as the server sees it: what its spool holds first)
+            return SiteFiles(kv, spooled(kv, bucket, spool_dir or "none", a.store, upload=False)[0])
 
         if argv[0] == "backup":
             how = ", ".join(x for x, on in (("live", a.live), ("deep", a.deep)) if on)
@@ -1177,6 +1300,8 @@ def main(argv=None):  # pragma: no cover -- a server entry point
         raise SystemExit(admin(argv))
     if argv and argv[0] in ("backup", "restore", "export-archives"):
         raise SystemExit(data(argv))
+    if argv and argv[0] == "stats":
+        raise SystemExit(stats(argv))
     a = parse_args(argv)
     if a.check_config:
         raise SystemExit(check_config(a))
@@ -1193,6 +1318,13 @@ def main(argv=None):  # pragma: no cover -- a server entry point
     roles = build(a)
     key = next(iter(roles.values())).key
     print(f"service key: {b32(key.public)}", flush=True)
+    from . import metrics
+
+    kv0 = next(iter(roles.values())).kv
+    metrics.publish_to(kv0, f"{a.worker_id or 'server'}-{os.getpid()}")
+    if a.metrics_listen and not a.worker_id:
+        serve_metrics(kv0, _listen(a.metrics_listen))
+        print(f"  {'metrics':10} http://{a.metrics_listen}/metrics", flush=True)
     for path, svc in roles.items():
         print(f"  {svc.kind:10} {a.public_url}{path.strip('/')}/", flush=True)
     if "/host" in roles:
@@ -1220,8 +1352,10 @@ def main(argv=None):  # pragma: no cover -- a server entry point
                                                Path(web_dir(a)) / "_owners",
                                                sites="unix:" + a.sites_unix if a.sites_unix else None)
                 extra["bus"] = Bus(kv, a.worker_id)
+            from coulomb_app.hosted import PUBLISH_DELAY_S
+
             web = Web(roles, a.public_url, web_dir(a), a.web_remember_days, apps=apps,
-                      browser_device=bool(a.web_browser_device), **extra)
+                      browser_device=bool(a.web_browser_device), publish_delay=PUBLISH_DELAY_S, **extra)
         except ValueError as e:
             raise SystemExit(f"coulomb-serve: --web-apps: {e}") from None
         print(f"\nin a browser (no app needed): {a.public_url}app/", flush=True)
@@ -1359,6 +1493,8 @@ def supervise(a, argv: list[str]) -> int:  # pragma: no cover -- processes
     signal.signal(signal.SIGTERM, stop)
     print(f"coulomb-serve: {a.workers} workers behind a router on {a.host}:{a.port}", flush=True)
     router = Router(open_kv(a.store, now_ms), trust_proxy=a.trust_proxy)
+    if a.metrics_listen:  # (every worker's numbers, as they write them to the store)
+        serve_metrics(router.kv, _listen(a.metrics_listen))
     try:
         asyncio.run(run(router, (a.host, a.port), _listen(a.sites_listen) if a.sites_listen else None,
                         (a.tls_cert, a.tls_key) if a.tls_cert else None))

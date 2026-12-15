@@ -1427,34 +1427,73 @@ def test_sync_when_due_or_woken(server):
 
 
 class FakeS3:
-    """Just enough S3 to keep objects: PUT, GET, DELETE (path style)."""
+    """Just enough S3 to keep objects: PUT, GET, DELETE, DeleteObjects (path style), over
+    kept-open connections (`connections`: how many were opened; `delay`: seconds each request
+    takes; `fail`: requests answered 500 while true)."""
 
     def __init__(self):
+        import re as _re
         import threading
+        import time as _time
         from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
         objects = self.objects = {}
+        fake = self
+        self.connections, self.requests, self.delay, self.fail = 0, [], 0.0, False
 
         class H(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def setup(self):
+                super().setup()
+                fake.connections += 1
+
             def _body(self):
                 return self.rfile.read(int(self.headers.get("Content-Length") or 0))
 
+            def _answer(self, status, body=b""):
+                self.send_response(status)
+                self.send_header("Content-Length", str(len(body)))
+                self._headers_buffer.append(b"\r\n" + body)  # (one write: no wait for a delayed ACK)
+                self.flush_headers()
+
+            def _start(self, method):
+                fake.requests.append((method, self.path))
+                if fake.delay:
+                    _time.sleep(fake.delay)
+                if fake.fail:
+                    self._body()
+                    self._answer(500, b"<Error>down</Error>")
+                    return False
+                return True
+
             def do_PUT(self):
+                if not self._start("PUT"):
+                    return
                 assert self.headers["Authorization"].startswith("AWS4-HMAC-SHA256 ")
                 objects[self.path] = (self._body(), self.headers.get("Cache-Control"), self.headers.get("Content-Type"))
-                self.send_response(200)
-                self.end_headers()
+                self._answer(200)
 
             def do_GET(self):
+                if not self._start("GET"):
+                    return
                 got = objects.get(self.path)
-                self.send_response(200 if got else 404)
-                self.end_headers()
-                self.wfile.write(got[0] if got else b"")
+                self._answer(200 if got else 404, got[0] if got else b"")
 
             def do_DELETE(self):
+                if not self._start("DELETE"):
+                    return
                 objects.pop(self.path, None)
-                self.send_response(204)
-                self.end_headers()
+                self._answer(204)
+
+            def do_POST(self):  # (?delete: DeleteObjects)
+                if not self._start("POST"):
+                    return
+                bucket = self.path.split("?")[0]
+                assert self.path.endswith("?delete") and self.headers.get("Content-MD5")
+                for key in _re.findall(r"<Key>([^<]+)</Key>", self._body().decode()):
+                    objects.pop(f"{bucket}/{key}", None)
+                self._answer(200, b"<DeleteResult/>")
 
             def log_message(self, *a):
                 pass

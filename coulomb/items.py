@@ -160,7 +160,10 @@ class Items:
     @contextmanager
     def tx(self):
         if self._depth == 0:
-            self.db.execute("BEGIN IMMEDIATE")
+            from . import metrics
+
+            with metrics.timed("db.lock_wait", db="items"):
+                self.db.execute("BEGIN IMMEDIATE")
             self._ops = {}
         self._depth += 1
         try:

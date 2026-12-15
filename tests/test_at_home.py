@@ -333,3 +333,52 @@ def test_without_a_sites_address_images_go_through_the_server(tmp_path):
         assert "/app/media/" in body.decode() and "img-src 'self' data: blob:;" in headers["Content-Security-Policy"]
     finally:
         srv.web.stop()
+
+
+def test_publishing_after_the_page(tmp_path):
+    """A server publishes an action's changes after its page is served (publish_delay): the
+    page shows them at once; the site has them a moment later, several actions in a round;
+    and stopping the server publishes what's still to go."""
+    import time
+
+    from coulomb import metrics
+    from coulomb.serve import respond
+
+    from .test_hosted import Server
+
+    class Later(Server):
+        def _web(self):
+            from coulomb_app.hosted import Web
+
+            return Web(self.roles, self.public, self.tmp / "web", self.remember, background=False, apps=self.apps,
+                       publish_delay=self.delay)
+
+    Later.delay = 0.2
+    srv = Later(tmp_path)
+    try:
+        alice = Browser(srv)
+        alice.post("/app/signup", name="alice", password="correct horse")
+        time.sleep(0.5)
+        before = sum(v for n, _, v in metrics.snapshot()["counters"] if n == "publish.rounds")
+        for i in range(3):
+            _, page = alice.post("/app/post", text=f"quick {i}", back="/app/")
+            assert f"quick {i}" in page  # (its own page has it at once)
+        assert b"quick 2" not in respond(srv.roles, "GET", "/s/alice/")[2]  # (not published yet)
+        deadline = time.time() + 10
+        while b"quick 2" not in respond(srv.roles, "GET", "/s/alice/")[2] and time.time() < deadline:
+            time.sleep(0.05)
+        site = respond(srv.roles, "GET", "/s/alice/")[2]
+        assert all(f"quick {i}".encode() in site for i in range(3))
+        rounds = sum(v for n, _, v in metrics.snapshot()["counters"] if n == "publish.rounds") - before
+        assert 1 <= rounds <= 2  # (the three in one round, or two)
+    finally:
+        srv.web.stop()
+
+    Later.delay = 60  # (stopped before it's due: published as it stops)
+    srv = Later(tmp_path / "b")
+    alice = Browser(srv)
+    alice.post("/app/signup", name="alice", password="correct horse")
+    alice.post("/app/post", text="just before the restart", back="/app/")
+    assert b"just before the restart" not in respond(srv.roles, "GET", "/s/alice/")[2]
+    srv.web.stop()
+    assert b"just before the restart" in respond(srv.roles, "GET", "/s/alice/")[2]

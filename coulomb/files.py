@@ -176,7 +176,10 @@ class HomeFiles(Files):
     def get(self, path):
         data = self.inner.get(path)
         if data is None and self.home is not None and self._away(path):
-            data = self.home(path)
+            from . import metrics
+
+            with metrics.timed("home.read"):
+                data = self.home(path)
         return data
 
     def put(self, path, data, derived=False):

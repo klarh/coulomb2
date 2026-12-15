@@ -39,6 +39,11 @@ and restore take it too -- unless the backup is live (`backup --live`,
   their write lock, whole.
 - The rest (keys, settings) is each written whole, and copied as it is.
 
+Writes to the bucket wait in a spool on the server's disk until they're
+uploaded (`coulomb.spool`): the spool is in the backup too, after the store
+that names it. Restored with a bucket, what's in it is uploaded there; with
+none, it goes into the store.
+
 Shallow and deep: a server with its sites in a bucket (S3, R2, B2) keeps
 their files only there -- its accounts don't keep a second copy of what
 they've published (`Store.leave_at_home`) -- so a backup holds the store
@@ -130,16 +135,22 @@ class Lock:
 # --- what's copied -------------------------------------------------------------------------
 
 
-def parts(key: str, store: str, web: str | None) -> dict[str, Path]:
+def parts(key: str, store: str, web: str | None, spool: str | None = None) -> dict[str, Path]:
     """{name in the backup: where it is}: the key, the store (a SQLite
-    file), and the web front end's folder."""
+    file), the web front end's folder, and the spool of writes to the
+    sites' bucket not uploaded yet (`coulomb.spool`)."""
     if store in ("memory:", "none", "") or ("://" in store and not store.startswith("sqlite:///")):
         raise BackupError("only a SQLite store can be backed up this way (with Postgres, back up the database "
                           "and copy the key and the web folder)")
     out = {"service.key": Path(key), "state.db": Path(store.removeprefix("sqlite:///"))}
     if web:
         out["web"] = Path(web)
+    if spool:
+        out["spool"] = Path(spool)
     return out
+
+
+ORDER = ("service.key", "state.db", "spool", "web")  # (the store first: what it names is in what follows)
 
 
 def _files(root: Path):
@@ -477,7 +488,7 @@ def backup(where: dict[str, Path], out: Path, by: str, live: bool = False, sites
             info.size, info.mode, info.mtime = len(data), 0o600, int(time.time())
             tar.addfile(info, io.BytesIO(data))
             homes = None
-            for name, p in sorted(where.items()):  # (service.key, state.db, web: the store first)
+            for name, p in sorted(where.items(), key=lambda x: ORDER.index(x[0])):
                 if live and name == "state.db":
                     homes = (_copy_store(tar, p, name, Path(tmp), sites), sites)
                     files += 1
@@ -570,7 +581,42 @@ def restore(src: Path, where: dict[str, Path], bucket=None) -> dict:
                     f.write(chunk)
         if later:
             _restore_bucket(tar, later, where["state.db"], bucket)
+        if bucket is None and "spool" in manifest["parts"]:
+            _spool_into_store(where["state.db"], where["spool"])
     return manifest
+
+
+def _spool_into_store(store: Path, folder: Path):
+    """Writes to a bucket not uploaded yet, restored where there's no bucket: into the store
+    (where a host without one keeps the sites' files), in order."""
+    from .codec import decode
+    from .host import valid_path
+    from .kv import open_kv
+    from .spool import NS
+
+    kv = open_kv(f"sqlite:///{store}", lambda: int(time.time() * 1000))
+    for k, raw in kv.scan(NS, "q/"):
+        e = decode(raw)
+        name, _, path = e.get("k", "").partition("/")
+        if e["op"] in ("put", "del") and valid_path(path):
+            if e["op"] == "put":
+                try:
+                    kv.put("site/" + name, path, (folder / k[2:]).read_bytes())
+                except FileNotFoundError:
+                    pass
+            elif not _mutable(path):
+                kv.delete("site/" + name, path)
+            kv.delete("size/" + name, path)
+        kv.delete(NS, k)
+    for k, _ in kv.scan(NS, "k/"):
+        kv.delete(NS, k)
+    shutil.rmtree(folder, ignore_errors=True)
+
+
+def _mutable(path: str) -> bool:
+    from . import layout
+
+    return layout.is_mutable(path)
 
 
 def _restore_bucket(tar, members, store: Path, bucket):

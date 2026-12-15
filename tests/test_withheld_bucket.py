@@ -122,6 +122,7 @@ def test_mod_act_from_the_command_line(tmp_path, monkeypatch):
         host = srv.roles["/host"]
         did = host.mod.decisions()[0]["id"]
         host.mod.lift(None, did, "appeal upheld")
+        assert host.bucket.spool.drain()  # (uploaded in the background)
         assert s3b.objects[f"/b/p/alice/{image}"][0] == PNG and _in_bucket(s3b, "alice", bad)
     finally:
         srv.web.stop()

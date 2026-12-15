@@ -2156,15 +2156,23 @@ class Repo:
     def publish_round(self, fetcher: Fetcher, target: Target, render=None, push=True) -> dict:
         """One round (steps of §10). Split for tests: `prepare_round` then
         `push_round` then `confirm_round`."""
-        prep = self.prepare_round(fetcher, render)
+        from . import metrics
+
+        with metrics.timed("publish.prepare"):  # (pull, merge, build, render)
+            prep = self.prepare_round(fetcher, render)
         if self.revoked:
             raise DeviceRevoked("this device was revoked: it can't publish for this identity any more")
         if not push:
             return prep
-        pushed = self.push_round(target, prep)
+        with metrics.timed("publish.push"):
+            pushed = self.push_round(target, prep)
+        metrics.count("publish.rounds")
+        metrics.count("publish.files_written", len(pushed.get("written") or []))
         if not pushed["head_written"]:
+            metrics.count("publish.lost")
             return {**prep, **pushed, "confirmed": False}
-        return {**prep, **pushed, **self.confirm_round(fetcher, target, prep)}
+        with metrics.timed("publish.confirm"):
+            return {**prep, **pushed, **self.confirm_round(fetcher, target, prep)}
 
     def prepare_round(self, fetcher: Fetcher, render=None) -> dict:
         """Pull every writer, merge the live head, build and render."""

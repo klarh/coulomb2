@@ -27,7 +27,7 @@ import sqlite3
 from contextlib import contextmanager
 from typing import Iterable
 
-from . import layout
+from . import layout, metrics
 from .codec import decode, encode
 from .files import Files, HomeFiles, MemFiles
 from .fold import AcceptedOp, fold
@@ -169,7 +169,8 @@ class Store:
     def tx(self):
         """Nested-safe transaction: only the outermost level commits."""
         if self._depth == 0:
-            self.db.execute("BEGIN IMMEDIATE")
+            with metrics.timed("db.lock_wait", db="index"):
+                self.db.execute("BEGIN IMMEDIATE")
             self.files.hold()
             self.cache.hold()
         self._depth += 1

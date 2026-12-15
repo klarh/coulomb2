@@ -158,6 +158,7 @@ class StaticWeb(Web):
         self.browser_device, self.aggregator, self._local, self.secure = False, None, (), True
         self.host = _Host("")
         self.html_headers = dict(HTML_HEADERS)
+        self.publish_delay = None  # (in a browser: no threads to publish from later)
         self.fetcher, self.net = client.fetcher, client.service_net
         self.admin = _NoAdmin()
         import threading

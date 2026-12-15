@@ -490,9 +490,93 @@ def sigv4_headers(method: str, url: str, headers: dict, payload_hash: str, regio
     return hdrs
 
 
+class _Pool:
+    """Connections to one host kept open and reused (a bucket: no new connection, nor TLS
+    handshake, per object). A connection that went stale while idle is replaced once."""
+
+    MAX_IDLE = 16
+
+    def __init__(self, scheme: str, netloc: str):
+        import threading
+
+        self.scheme, self.netloc = scheme, netloc
+        self.idle: list = []
+        self.lock = threading.Lock()
+
+    def _new(self, timeout: float):
+        import http.client
+
+        if self.scheme == "https":
+            import ssl
+
+            return http.client.HTTPSConnection(self.netloc, timeout=timeout, context=ssl.create_default_context())
+        return http.client.HTTPConnection(self.netloc, timeout=timeout)
+
+    def request(self, method: str, target: str, headers: dict, body: bytes | None,
+                timeout: float) -> tuple[int, bytes]:
+        import http.client
+
+        for attempt in (0, 1):
+            with self.lock:
+                conn = self.idle.pop() if self.idle else None
+            reused = conn is not None
+            if conn is None:
+                conn = self._new(timeout)
+            conn.timeout = timeout
+            if conn.sock is not None:
+                conn.sock.settimeout(timeout)
+            try:
+                conn.request(method, target, body=body, headers=headers)
+                r = conn.getresponse()
+                data = r.read(RESPONSE_MAX + 1)
+            except (http.client.RemoteDisconnected, ConnectionResetError, BrokenPipeError) as e:
+                conn.close()
+                if reused and attempt == 0:
+                    continue  # (closed by the other end while idle: once more, on a new one)
+                raise FetchError(f"{method} {self.scheme}://{self.netloc}{target}: {e}") from e
+            except (OSError, http.client.HTTPException) as e:
+                conn.close()
+                raise FetchError(f"{method} {self.scheme}://{self.netloc}{target}: {e}") from e
+            if len(data) > RESPONSE_MAX:
+                conn.close()
+                raise FetchError(f"{target}: response too large")
+            if r.will_close:
+                conn.close()
+            else:
+                with self.lock:
+                    if len(self.idle) < self.MAX_IDLE:
+                        self.idle.append(conn)
+                        conn = None
+                if conn is not None:
+                    conn.close()
+            return r.status, data
+        raise FetchError(f"{method} {target}: no connection")  # pragma: no cover
+
+
+_POOLS: dict[tuple[str, str], _Pool] = {}
+
+
+def pooled_request(method: str, url: str, headers: dict, body: bytes | None, timeout: float) -> tuple[int, bytes]:
+    """`http_request` over a kept-open connection to the URL's host (for one we talk to
+    all the time: a bucket). No redirects."""
+    import sys
+
+    if sys.platform == "emscripten":
+        return http_request(method, url, headers, body, timeout)
+    u = urllib.parse.urlsplit(url)
+    pool = _POOLS.get((u.scheme, u.netloc))
+    if pool is None:
+        pool = _POOLS.setdefault((u.scheme, u.netloc), _Pool(u.scheme, u.netloc))
+    return pool.request(method, (u.path or "/") + (f"?{u.query}" if u.query else ""), headers, body, timeout)
+
+
+DELETE_MANY = 1000  # (keys in one DeleteObjects request: S3's limit)
+
+
 class S3Target:
-    """S3-compatible object storage (AWS S3, Cloudflare R2, MinIO, ...), path-style
-    URLs: {endpoint}/{bucket}/{prefix}{path}. Sets Cache-Control per path class."""
+    """S3-compatible object storage (AWS S3, Cloudflare R2, B2, MinIO, ...), path-style
+    URLs: {endpoint}/{bucket}/{prefix}{path}. Sets Cache-Control per path class. Requests
+    go over kept-open connections, and are timed (`coulomb.metrics`: "bucket")."""
 
     def __init__(self, endpoint: str, bucket: str, access_key: str, secret_key: str, region: str = "us-east-1",
                  prefix: str = "", name: str | None = None, timeout: float = 60, clock=None):
@@ -517,7 +601,7 @@ class S3Target:
         if method == "PUT":
             headers["cache-control"] = layout.cache_control(path, self.edge)  # unsigned: proxies may rewrite
         headers.update(conditional or {})
-        status, out = http_request(method, url, headers, data if method == "PUT" else None, self.timeout)
+        status, out = self._send(method, url, headers, data if method == "PUT" else None, len(data))
         if status < 300 or (method == "DELETE" and status == 404):
             return True
         if conditional and status in (409, 412):
@@ -536,12 +620,43 @@ class S3Target:
         headers = sigv4_headers("GET", url, {}, hashlib.sha256(b"").hexdigest(), self.region, "s3", self.ak, self.sk,
                                 self.clock().strftime("%Y%m%dT%H%M%SZ"))
         headers.pop("host")
-        status, out = http_request("GET", url, headers, None, self.timeout)
+        status, out = self._send("GET", url, headers, None, 0)
         if status == 404:
             return None
         if status >= 300:
             raise HttpError(f"GET {url}: HTTP {status} {out[:200]!r}", status)
         return out
+
+    def _send(self, method: str, url: str, headers: dict, body: bytes | None, n: int) -> tuple[int, bytes]:
+        from . import metrics
+
+        with metrics.timed("bucket", op=method):
+            status, out = pooled_request(method, url, headers, body, self.timeout)
+        metrics.count("bucket.requests", op=method, status=status // 100 * 100)
+        metrics.count("bucket.bytes", n if method in ("PUT", "POST") else len(out), op=method)
+        return status, out
+
+    def delete_many(self, paths: list[str]) -> None:
+        """Delete several objects, up to DELETE_MANY in a request (S3's DeleteObjects)."""
+        import base64
+        from xml.sax.saxutils import escape
+
+        for i in range(0, len(paths), DELETE_MANY):
+            part = paths[i:i + DELETE_MANY]
+            body = ("<Delete><Quiet>true</Quiet>" + "".join(
+                f"<Object><Key>{escape(self.prefix + p)}</Key></Object>" for p in part) + "</Delete>").encode()
+            url = f"{self.endpoint}/{self.bucket}?delete"
+            extra = {"content-md5": base64.b64encode(hashlib.md5(body).digest()).decode(),
+                     "content-type": "application/xml"}
+            headers = sigv4_headers("POST", url, extra, hashlib.sha256(body).hexdigest(), self.region, "s3",
+                                    self.ak, self.sk, self.clock().strftime("%Y%m%dT%H%M%SZ"))
+            headers.pop("host")
+            status, out = self._send("POST", url, headers, body, len(body))
+            if status >= 300:
+                raise HttpError(f"POST {url} (delete {len(part)}): HTTP {status} {out[:200]!r}", status)
+            if b"<Error>" in out and b"NoSuchKey" not in out:
+                raise HttpError(f"POST {url} (delete {len(part)}): {out[:300]!r}", 500)
+            self.deletes += part
 
     def under(self, sub: str) -> S3Target:
         """The same bucket, below `sub` (e.g. one site's folder)."""

@@ -488,7 +488,15 @@ deletions are followed. Design: C.A.
 
 ## Deploying in pieces
 
-One `coulomb-serve` runs everything. To run each part where it's cheapest:
+One `coulomb-serve` runs everything. An action's changes are published a moment after its
+page is served (several close together in one round); stopping the server publishes what's
+still to go. To see where time goes (requests, publish rounds, bucket requests, waits for
+the store, the spool):
+
+    coulomb-serve stats --config FILE                  # (or --prometheus)
+    coulomb-serve … --metrics-listen 127.0.0.1:9108    # /metrics for Prometheus, /stats
+
+To run each part where it's cheapest:
 
 * **Sites in object storage** (S3, R2, B2, MinIO), read from the bucket or a CDN in front of it:
 
@@ -501,6 +509,13 @@ One `coulomb-serve` runs everything. To run each part where it's cheapest:
   copy, so back it up (versioning, or `backup --deep`). The web app's pages load public
   images straight from `--sites-url` (its CSP allows that one address for images); withheld
   and circle images still go through the server.
+
+  Writes to the bucket wait in a spool on the server's disk (`spool/` beside the store, or
+  `--sites-spool DIR`; `none` writes straight to the bucket) and are uploaded in the
+  background, several at once, over kept-open connections. A post waits for the disk, not the
+  bucket. Readers of the bucket see a head only after what it names, and the CDN is purged
+  after the upload. A bucket that's down: uploads are retried, and the spool grows until the
+  bucket is back. Live backups include the spool.
 * **A copy of every site as plain files**, kept up to date as they're published, to see them
   as any static host would serve them (with or without JavaScript):
 
