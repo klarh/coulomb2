@@ -22,7 +22,9 @@
 #                                          (and the slots'), and releases no deploy uses
 #
 # Settings: /etc/coulomb/switch.env (COULOMB_SWITCH_CONF), written by Ansible.
-set -euo pipefail
+set -Eeuo pipefail
+# (should a command fail where nothing expected it, say where, rather than end with nothing said)
+trap 'echo "coulomb-switch: stopped: line $LINENO: $BASH_COMMAND failed" >&2' ERR
 
 conf=${COULOMB_SWITCH_CONF:-/etc/coulomb/switch.env}
 if [ -r "$conf" ]; then . "$conf"; fi
@@ -104,12 +106,13 @@ print(len(v) if isinstance(v, list) else ("" if v is None else v))' "$1"
 
 active() { "${systemctl[@]}" is-active --quiet "$service"; }
 
-healthy() {
-	local i
+healthy() {  # (says only the last try's error: the first ones, just after a start, are expected)
+	local i err=""
 	for ((i = 0; i < tries; i++)); do
-		if active && "${health[@]}" "$health_url"; then return 0; fi
+		if active && err=$("${health[@]}" "$health_url" 2>&1 >/dev/null); then return 0; fi
 		sleep "$delay"
 	done
+	if [ -n "$err" ]; then echo "$err" >&2; fi
 	return 1
 }
 
@@ -276,18 +279,22 @@ cmd_prune() {
 	local keep d used
 	[ $# -eq 1 ] && [[ $1 =~ ^[0-9]+$ ]] || die "prune: KEEP (a number)"
 	keep=$1
-	used=$(for d in "$(slot current)" "$(slot previous)"; do [ -n "$d" ] && echo "$d"; done)
+	# (each of these lists may be empty, which grep and a failed [ ] report as
+	# failure: under set -e that would end the script with nothing said)
+	local -a old=()
+	used=$(slot current; slot previous)
 	if [ -d "$root/deploys" ]; then
 		rm -rf -- "$root"/deploys/*.part
-		ls -1td -- "$root"/deploys/*/ 2>/dev/null | sed 's:/$::' | grep -vxF -e "$used" -e "" |
-			tail -n +$(((keep > 2 ? keep - 2 : 0) + 1)) | while read -r d; do  # (the slots, and KEEP-2 more)
+		# deploys that aren't a slot, newest first: keep KEEP-2 of them (the slots make KEEP)
+		mapfile -t old < <(ls -1td -- "$root"/deploys/*/ 2>/dev/null | sed 's:/$::' | grep -vxF -e "$used" -e "" || true)
+		for d in "${old[@]:$((keep > 2 ? keep - 2 : 0))}"; do
 			rm -rf -- "$d" && echo "${d##*/}"
 		done
 	fi
 	# releases: the slots' and the deploys' that are left
 	used=$( {
 		echo "$used"
-		for d in "$root"/deploys/*/; do [ -L "$d/release" ] && readlink -f -- "$d/release"; done
+		for d in "$root"/deploys/*/; do if [ -L "$d/release" ]; then readlink -f -- "$d/release"; fi; done
 	} | grep -v '^$' || true)
 	for d in "$root"/releases/*/; do
 		[ -d "$d" ] || continue

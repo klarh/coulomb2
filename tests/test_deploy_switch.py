@@ -80,8 +80,10 @@ class World:
 
     def run(self, *args) -> subprocess.CompletedProcess:
         (self.d / "log").write_text("")
-        return subprocess.run(["bash", str(SWITCH), *map(str, args)], env=self.env, capture_output=True,
-                              text=True, timeout=60)
+        got = subprocess.run(["bash", str(SWITCH), *map(str, args)], env=self.env, capture_output=True,
+                             text=True, timeout=60)
+        assert "stopped: line" not in got.stderr, got.stderr  # (no failure the script didn't expect)
+        return got
 
     def log(self) -> list[str]:
         return (self.d / "log").read_text().splitlines()
@@ -263,4 +265,66 @@ def test_prune_keeps_the_slots_and_what_they_use(world):
     assert got.returncode == 0, got.stderr
     assert sorted(p.name for p in (world.root / "deploys").iterdir()) == sorted([mid.name, new.name])
     assert sorted(p.name for p in (world.root / "releases").iterdir()) == ["b", "c"]
-    assert world.run("prune", "2").stdout == ""  # (nothing more)
+    again = world.run("prune", "2")  # (nothing more, and that's fine)
+    assert again.returncode == 0 and again.stdout == "", again.stderr
+
+
+def test_the_first_deploy_after_plain_releases(world):
+    # (a server set up before deploys: its slots point at bare releases, its
+    # config in /etc/coulomb; this is what the first `./run setup` meets)
+    old = world.release("old", None)
+    assert world.run("to", old).returncode == 0
+    got = world.run("prune", "3")  # (no deploys yet)
+    assert got.returncode == 0 and got.stdout == "", got.stderr
+    new = stage(world, world.release("new", 0), "port = 1\n", "s")
+    got = world.run("to", new)
+    assert got.returncode == 0, got.stderr
+    assert world.slot("current") == new.name and world.slot("previous") == "old"
+    got = world.run("prune", "3")  # (the one deploy is a slot, and so is the bare release)
+    assert got.returncode == 0 and got.stdout == "", got.stderr
+    assert sorted(p.name for p in (world.root / "releases").iterdir()) == ["new", "old"]
+    assert world.run("back").returncode == 0 and world.running() == "old"  # (with the old config)
+
+
+def test_prune_on_a_new_server(world):
+    got = world.run("prune", "3")  # (nothing installed at all)
+    assert got.returncode == 0 and got.stdout == "", got.stderr
+    a = world.release("a", 0)
+    world.run("to", stage(world, a, "x = 1\n", "s"))  # (no previous slot yet)
+    got = world.run("prune", "3")
+    assert got.returncode == 0 and got.stdout == "", got.stderr
+    assert (world.root / "releases" / "a").exists()
+
+
+def test_a_health_check_that_answers_on_a_later_try_says_nothing(world):
+    # (curl can't connect for the first moment after a restart; that's not news)
+    p = world.d / "health-slow"
+    p.write_text('#!/bin/bash\nn=$(cat "$WORLD/tries" 2>/dev/null || echo 0); echo $((n + 1)) > "$WORLD/tries"\n'
+                 '[ "$n" -ge 1 ] || { echo "curl: (7) Failed to connect" >&2; exit 7; }\n')
+    p.chmod(0o755)
+    world.env["COULOMB_HEALTH"] = str(p)
+    got = world.run("to", world.release("a", 0))
+    assert got.returncode == 0 and "Failed to connect" not in got.stderr, got.stderr
+    assert "switched to a" in got.stdout
+
+
+def test_a_health_check_that_never_answers_shows_its_last_error(world):
+    p = world.d / "health-down"
+    p.write_text('#!/bin/bash\necho "curl: (7) Failed to connect" >&2; exit 7\n')
+    p.chmod(0o755)
+    world.env["COULOMB_HEALTH"] = str(p)
+    got = world.run("to", world.release("a", 0))
+    assert got.returncode == 1
+    assert got.stderr.count("Failed to connect") == 1 and "doesn't answer" in got.stderr
+
+
+def test_a_failure_nothing_expected_says_where(world):
+    world.run("to", world.release("a", 0))
+    world.run("to", world.release("b", 0))
+    p = world.d / "systemctl-broken"
+    p.write_text('#!/bin/bash\n[ "$1" != stop ] || exit 5\nexec "$WORLD/systemctl" "$@"\n')
+    p.chmod(0o755)
+    world.env["SYSTEMCTL"] = str(p)
+    got = subprocess.run(["bash", str(SWITCH), "back"], env=world.env, capture_output=True, text=True)
+    assert got.returncode != 0 and "coulomb-switch: stopped: line" in got.stderr and "stop" in got.stderr
+    assert world.slot("current") == "b"  # (and nothing switched)
