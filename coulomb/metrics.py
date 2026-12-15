@@ -38,10 +38,30 @@ EVERY_S = 10
 TTL_MS = 120_000  # (a process gone: its snapshot goes with it)
 
 MAX_SERIES = 200  # label sets per name, past which new ones count as {"labels": "other"}
+HISTORY_MIN = 60  # the last hour, by the minute, of these (all their labels together):
+TRACKED = ("request", "request.5xx", "bucket", "publish.push", "db.lock_wait", "home.read",
+           "spool.pending", "spool.oldest_s")
 
 WHO = f"{os.uname().nodename}-{os.getpid()}"  # (this process, among the snapshots)
 _lock = threading.Lock()
 _series: dict[str, int] = {}  # name -> label sets kept
+_minutes: dict[str, dict[int, list]] = {}  # tracked name -> {minute: [n, sum]} (a gauge: [1, last value])
+
+
+def _track(name: str, n: float, total: float, last: bool = False) -> None:
+    """(called with _lock)"""
+    m = int(time.time() // 60)
+    d = _minutes.setdefault(name, {})
+    row = d.get(m)
+    if row is None:
+        row = d[m] = [0, 0.0]
+        for old in [k for k in d if k <= m - HISTORY_MIN]:
+            del d[old]
+    if last:
+        row[0], row[1] = 1, total
+    else:
+        row[0] += n
+        row[1] += total
 _counters: dict[tuple, float] = {}
 _hists: dict[tuple, list] = {}  # key -> [count per bound..., +inf, sum ms, n]
 _gauges: dict[tuple, object] = {}
@@ -70,6 +90,8 @@ def count(name: str, n: float = 1, **labels) -> None:
     with _lock:
         k = _kept(_counters, k)
         _counters[k] = _counters.get(k, 0) + n
+        if name in TRACKED:
+            _track(name, n, 0.0)
 
 
 def observe(name: str, ms: float, **labels) -> None:
@@ -84,6 +106,8 @@ def observe(name: str, ms: float, **labels) -> None:
         h[i] += 1
         h[-2] += ms
         h[-1] += 1
+        if name in TRACKED:
+            _track(name, 1, ms)
 
 
 @contextlib.contextmanager
@@ -99,6 +123,21 @@ def timed(name: str, **labels):
         observe(name, (time.perf_counter() - t) * 1000, **labels)
 
 
+_waits = threading.local()
+
+
+def waiting() -> None:
+    """This request waits on purpose (a long poll): it's timed apart from the others."""
+    _waits.on = True
+
+
+def took_wait() -> bool:
+    """(and clears it: for the next request on this thread)"""
+    on = getattr(_waits, "on", False)
+    _waits.on = False
+    return on
+
+
 def gauge(name: str, fn, **labels) -> None:
     """A value read when a snapshot is taken (`fn()`; a number). Registered again: replaced."""
     with _lock:
@@ -110,6 +149,7 @@ def reset() -> None:
         _counters.clear()
         _hists.clear()
         _series.clear()
+        _minutes.clear()
         _gauges.clear()
 
 
@@ -127,13 +167,18 @@ def snapshot() -> dict:
             continue
         if v is not None:
             gauges.append([n, dict(lb), float(v)])
+    with _lock:
+        for n, _, v in gauges:
+            if n in TRACKED:
+                _track(n, 1, v, last=True)
+        minutes = {n: [[m, *row] for m, row in sorted(d.items())] for n, d in _minutes.items()}
     return {"counters": counters, "hists": hists, "gauges": gauges, "at": int(time.time() * 1000),
-            "bounds": list(BOUNDS_MS), "who": WHO}
+            "bounds": list(BOUNDS_MS), "who": WHO, "minutes": minutes}
 
 
 def merge(snaps: list[dict]) -> dict:
-    """Several processes' snapshots as one: counters and histograms added, gauges added too
-    (each process's share of a queue, say)."""
+    """Several processes' snapshots as one: counters and histograms added; gauges, the
+    largest (each process reads the same shared state: the spool's queue, say)."""
     counters: dict[tuple, float] = {}
     hists: dict[tuple, list] = {}
     gauges: dict[tuple, float] = {}
@@ -149,8 +194,18 @@ def merge(snaps: list[dict]) -> dict:
                 hists[k] = list(h)
         for n, lb, v in s.get("gauges", []):
             k = _key(n, lb)
-            gauges[k] = gauges.get(k, 0) + v
-    return {"counters": [[n, dict(lb), v] for (n, lb), v in sorted(counters.items())],
+            gauges[k] = max(gauges.get(k, v), v)
+    minutes: dict[str, dict[int, list]] = {}
+    for s in snaps:
+        for n, rows in (s.get("minutes") or {}).items():
+            d = minutes.setdefault(n, {})
+            gauge = any(g[0] == n for g in s.get("gauges", []))
+            for m, c, total in rows:
+                if m in d:
+                    d[m] = [1, max(d[m][1], total)] if gauge else [d[m][0] + c, d[m][1] + total]
+                else:
+                    d[m] = [c, total]
+    return {"minutes": {n: [[m, *r] for m, r in sorted(d.items())] for n, d in minutes.items()},"counters": [[n, dict(lb), v] for (n, lb), v in sorted(counters.items())],
             "hists": [[n, dict(lb), h] for (n, lb), h in sorted(hists.items())],
             "gauges": [[n, dict(lb), v] for (n, lb), v in sorted(gauges.items())],
             "processes": len(snaps), "bounds": list(BOUNDS_MS)}

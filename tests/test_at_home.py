@@ -353,7 +353,7 @@ def test_publishing_after_the_page(tmp_path):
             return Web(self.roles, self.public, self.tmp / "web", self.remember, background=False, apps=self.apps,
                        publish_delay=self.delay)
 
-    Later.delay = 0.2
+    Later.delay = 1.0
     srv = Later(tmp_path)
     try:
         alice = Browser(srv)
@@ -367,8 +367,9 @@ def test_publishing_after_the_page(tmp_path):
         deadline = time.time() + 10
         while b"quick 2" not in respond(srv.roles, "GET", "/s/alice/")[2] and time.time() < deadline:
             time.sleep(0.05)
-        site = respond(srv.roles, "GET", "/s/alice/")[2]
-        assert all(f"quick {i}".encode() in site for i in range(3))
+        host = srv.roles["/host"]  # (every post's page: the front page may hold only the newest, by its paging)
+        posts = b"".join(host._file("alice", p) for p in host._paths("alice") if p.startswith("post/"))
+        assert all(f"quick {i}".encode() in posts for i in range(3))
         rounds = sum(v for n, _, v in metrics.snapshot()["counters"] if n == "publish.rounds") - before
         assert 1 <= rounds <= 2  # (the three in one round, or two)
     finally:

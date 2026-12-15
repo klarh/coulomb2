@@ -341,3 +341,18 @@ def test_the_log_about_one_post(hosted):
     assert re.findall(r"<td>(withhold|open-preserved|lift)</td>", page) == ["lift", "open-preserved", "withhold"]
     assert "rule 2" not in page and "/app/post/" in page  # (and a link to the post itself)
     assert [e["what"] for e in mod.log_about(good)] == ["withhold"]
+
+
+def test_the_servers_numbers_for_owners_and_admins(hosted):
+    """Moderation → Server: the last hour's charts and the timings, for owners and admins only."""
+    s, a = hosted
+    mod = s.roles["/host"].mod
+    alice = s.roles["/host"].kv.getc("host", "site/alice")["iid"]
+    mod.grant(None, alice, "moderator")
+    assert a.get("/app/admin/server")[0] == 404 and "admin/server" not in a.get("/app/admin")[1]
+    mod.grant(None, alice, "admin")
+    status, page = a.get("/app/admin/server")
+    assert status == 200 and "href=/app/admin/server class=on" in page
+    assert "<div class=chart><h3>Requests</h3>" in page and "<polyline class=line" in page
+    assert "<td>request area=app/post method=POST</td>" in page and "<svg class=dist" in page
+    assert "style=" not in page.split("<main", 1)[1]  # (no inline styles: the CSP has none)

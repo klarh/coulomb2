@@ -711,6 +711,10 @@ class Push(Service):
         mid, timeout = a.get("id"), a.get("timeout", 0)
         if not (isinstance(mid, bytes) and len(mid) == 16 and isinstance(timeout, int)):
             raise ServiceError("bad request")
+        if timeout > 0:
+            from . import metrics
+
+            metrics.waiting()
         end = self.clock() + max(0, min(timeout, self.wait_max_ms))
         while True:
             if self.kv.delete(self.NS, "m/" + mid.hex()):

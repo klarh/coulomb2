@@ -495,6 +495,7 @@ server has them, and sent again when it's reachable; each carries an id, so the 
 once. To see where time goes (requests, publish rounds, bucket requests, waits for
 the store, the spool):
 
+    (in the app: Moderation → Server, for the server's owners and admins)
     coulomb-serve stats --config FILE                  # (or --prometheus)
     coulomb-serve … --metrics-listen 127.0.0.1:9108    # /metrics for Prometheus, /stats
 

@@ -247,10 +247,11 @@ def respond(roles: dict[str, Service], method: str, path: str, body: bytes = b""
     from . import metrics
 
     t = time.perf_counter()
+    metrics.took_wait()
     status, out_headers, out = _respond(roles, method, path, body, headers, web, info)
     area = _area(roles, path)
-    metrics.observe("request", (time.perf_counter() - t) * 1000, area=area,
-                    method=method if method in _METHODS else "other")
+    metrics.observe("request.wait" if metrics.took_wait() else "request",  # (a long poll: waiting, not work)
+                    (time.perf_counter() - t) * 1000, area=area, method=method if method in _METHODS else "other")
     if status >= 500:
         metrics.count("request.5xx", area=area)
     return status, {"X-Content-Type-Options": "nosniff", **out_headers}, out

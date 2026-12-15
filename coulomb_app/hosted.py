@@ -70,7 +70,7 @@ from coulomb.transport import MirrorFetcher
 from coulomb.vault import Vault, VaultError, write_atomic
 from microblog import render
 
-from . import choices, pwa
+from . import choices, pwa, web_metrics
 from .browser_device import BrowserDevice, LeaseError, Reads
 from .controller import Client
 from .secrets import (
@@ -830,6 +830,9 @@ class Web:
         """A long poll for an open page: {"chat": n, "posts": n, "unread": n},
         answered once a version differs from the ones it has (?chat=&posts=),
         or after a while. Waits on this request's thread, not the account's."""
+        from coulomb import metrics
+
+        metrics.waiting()
         for part in self.parts:
             part.watching(acct, query)
         try:
@@ -2427,4 +2430,5 @@ MOD_CSS = (  # (web_admin's: a report, a decision, a notice; their forms in a ro
 
 STYLE = (render.CSS + render.APP_CSS + "main h2{font-size:1.05rem;margin:1.2rem 0 .4rem}"
          "main>h2:first-child{margin-top:.8rem}" ".person-tabs{display:flex;gap:.9rem;margin:.2rem 0 .6rem}.person-tabs a{text-decoration:none}"
-         ".person-tabs a.on{font-weight:600}" + render.PICKER_CSS + CHAT_CSS + NAV_CSS + RAIL_CSS + LIVE_CSS + MOD_CSS).encode()
+         ".person-tabs a.on{font-weight:600}" + render.PICKER_CSS + CHAT_CSS + NAV_CSS + RAIL_CSS + LIVE_CSS + MOD_CSS
+         + web_metrics.CSS).encode()

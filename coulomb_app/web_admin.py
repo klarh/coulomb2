@@ -94,9 +94,14 @@ class Admin:
             body = self._log(query.get("about", ""))
         elif route.startswith("admin/kept/"):
             return self._kept(me, route[len("admin/kept/"):])
+        elif route == "admin/server" and self.mod.can(me, "staff"):  # (owners and admins)
+            from . import web_metrics
+
+            body = web_metrics.page(self.web.host.kv)
         else:
             return 404, {"Content-Type": "text/plain"}, b"not found"
-        tabs = "".join(f"<a href=/app/{r}{' class=on' if r == route else ''}>{label}</a>" for r, label in TABS)
+        shown = TABS + ((("admin/server", "Server"),) if self.mod.can(me, "staff") else ())
+        tabs = "".join(f"<a href=/app/{r}{' class=on' if r == route else ''}>{label}</a>" for r, label in shown)
         return page(sess, "Moderation", f"<nav class=tabs>{tabs}</nav>{body}", wide=True)
 
     def _link(self, s: dict, history: bool = False) -> str:
