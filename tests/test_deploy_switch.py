@@ -23,7 +23,7 @@ here=$(dirname "$(dirname "$(readlink -f "$0")")")
 if [ "$1" = upgrade ]; then
     if [ -f "$here/prestep" ]; then echo "usage: coulomb-serve ..." >&2; exit 2; fi
     if [ "$2" = --code-level ]; then cat "$here/level"; exit 0; fi
-    echo "$(basename "$here") ${*:2}" >> "$WORLD/log"
+    echo "$(basename "$here") ${*:2}${SECRET:+ [secret=$SECRET]}" >> "$WORLD/log"
     case " $* " in *" --status "*) cat "$WORLD/status.json"; exit 0 ;; esac
     case " $* " in *" --trial "*) if [ -f "$here/fail-trial" ]; then echo "step 4 failed" >&2; exit 1; fi; exit 0 ;; esac
     if [ -f "$here/fail-upgrade" ]; then echo "step 4 failed" >&2; exit 1; fi
@@ -42,7 +42,8 @@ esac
 """
 
 HEALTH = r"""#!/bin/bash
-[ -f "$(cat "$WORLD/running")/healthy" ]
+r=$(cat "$WORLD/running")
+[ -f "$r/healthy" ] || [ -f "$r/release/healthy" ]
 """
 
 
@@ -199,3 +200,67 @@ def test_steps_that_fail_on_a_copy_change_nothing(world):
     got = world.run("to", b)
     assert got.returncode == 0, got.stderr
     assert not any("--trial" in x for x in world.log()) and world.running() == "b"
+
+
+def stage(world, rel: Path, config: str, secret: str) -> Path:
+    etc = world.d / f"etc-{len(list(world.d.glob('etc-*')))}"
+    etc.mkdir(mode=0o750)
+    (etc / "config.toml").write_text(config)
+    (etc / "coulomb.env").write_text(f"SECRET={secret}\n")
+    (etc / "coulomb.env").chmod(0o600)
+    got = world.run("stage", rel, etc)
+    assert got.returncode == 0, got.stderr
+    assert not etc.exists()  # (moved into the deploy, or dropped for the one that has the same)
+    return Path(got.stdout.strip())
+
+
+def test_each_slot_has_its_own_config_and_secrets(world):
+    a = world.release("a", 2)
+    one = stage(world, a, "port = 1\n", "one")
+    assert one.parent.name == "deploys" and (one / "etc" / "config.toml").read_text() == "port = 1\n"
+    assert os.readlink(one / "release") == str(a.resolve()) and (one / "bin" / "coulomb-serve").exists()
+    assert ((one / "etc" / "coulomb.env").stat().st_mode & 0o777) == 0o600
+    assert world.run("to", one).returncode == 0 and world.running() == one.name
+
+    assert stage(world, a, "port = 1\n", "one") == one  # (nothing changed: the deploy that runs)
+    two = stage(world, a, "port = 2\n", "two")  # (a config change alone: a new deploy of the same code)
+    assert two != one and os.readlink(two / "release") == str(a.resolve())
+    got = world.run("to", two)
+    assert got.returncode == 0, got.stderr
+    # (its steps ran with its own config and secrets)
+    assert world.log()[0] == f"a --config {two}/etc/config.toml --trial --keep-readable-by 2 --served-by 2 [secret=two]"
+    assert world.slot("current") == two.name and world.slot("previous") == one.name
+
+    got = world.run("back")  # (the config and secrets go back with the code)
+    assert got.returncode == 0, got.stderr
+    assert (world.root / "current" / "etc" / "config.toml").read_text() == "port = 1\n"
+    assert world.slot("previous") == two.name
+
+
+def test_a_config_that_doesnt_start_goes_back_too(world):
+    a = world.release("a", 2)
+    world.run("to", stage(world, a, "port = 1\n", "one"))
+    bad = stage(world, a, "port = oops\n", "one")
+    (bad / "broken").touch()
+    world.env["COULOMB_HEALTH"] = str(world.d / "health-unless-broken")
+    p = world.d / "health-unless-broken"
+    p.write_text('#!/bin/bash\nr=$(cat "$WORLD/running"); [ ! -e "$r/broken" ]\n')
+    p.chmod(0o755)
+    got = world.run("to", bad)
+    assert got.returncode == 1 and "runs again" in got.stderr
+    assert (world.root / "current" / "etc" / "config.toml").read_text() == "port = 1\n"
+
+
+def test_prune_keeps_the_slots_and_what_they_use(world):
+    a, b, c = (world.release(n, 2) for n in "abc")
+    old = stage(world, a, "x = 1\n", "s")
+    world.run("to", old)
+    mid = stage(world, b, "x = 2\n", "s")
+    world.run("to", mid)
+    new = stage(world, c, "x = 3\n", "s")
+    world.run("to", new)  # (current: c's, previous: b's)
+    got = world.run("prune", "2")
+    assert got.returncode == 0, got.stderr
+    assert sorted(p.name for p in (world.root / "deploys").iterdir()) == sorted([mid.name, new.name])
+    assert sorted(p.name for p in (world.root / "releases").iterdir()) == ["b", "c"]
+    assert world.run("prune", "2").stdout == ""  # (nothing more)

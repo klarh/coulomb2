@@ -18,15 +18,18 @@ dir=/var/backups/coulomb
 mkdir -p "$dir"
 name="coulomb-$(date -u +%Y%m%dT%H%M%SZ).tar.gz"
 out="$dir/$name"
+# (the running deploy's config, or for a release from before deploys had one, the old one)
+config={{ coulomb_root }}/current/etc/config.toml
+[ -e "$config" ] || config={{ coulomb_etc }}/config.toml
 
 {% if coulomb_backup_live | bool %}
-{{ coulomb_root }}/current/bin/coulomb-serve backup "$out" --config {{ coulomb_etc }}/config.toml --live{{ deep }}
+{{ coulomb_root }}/current/bin/coulomb-serve backup "$out" --config "$config" --live{{ deep }}
 {% else %}
 if systemctl -q is-active coulomb; then
 	systemctl stop coulomb
 	trap 'systemctl start coulomb' EXIT
 fi
-{{ coulomb_root }}/current/bin/coulomb-serve backup "$out" --config {{ coulomb_etc }}/config.toml{{ deep }}
+{{ coulomb_root }}/current/bin/coulomb-serve backup "$out" --config "$config"{{ deep }}
 if [ -n "$(trap -p EXIT)" ]; then systemctl start coulomb; trap - EXIT; fi
 {% endif %}
 

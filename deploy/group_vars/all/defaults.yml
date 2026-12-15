@@ -45,8 +45,9 @@ coulomb_sites_front: caddy
 # to build. Only committed code is deployed.
 coulomb_src: "{{ playbook_dir }}/.."
 coulomb_version: HEAD
-# Releases kept installed. The running one and the one before it (the two
-# slots coulomb-switch moves between) are always kept; the rest are older.
+# Deploys kept (a release with its own config and secrets), and the releases
+# they use. The running one and the one before it (the two slots
+# coulomb-switch moves between) are always kept; the rest are older.
 coulomb_keep_releases: 3
 # How many times (2 seconds apart) a new release is asked whether it answers
 # before the deploy switches back to the one before it.

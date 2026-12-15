@@ -6,8 +6,9 @@ upgrades it later. One run does all of it:
 
 - installs coulomb from this checkout into `/opt/coulomb/releases/<commit>`,
   in its own virtualenv, and switches `/opt/coulomb/current` to it;
-- writes `/etc/coulomb/config.toml` from your settings, and checks it with
-  the new release's `coulomb-serve --check-config` before using it;
+- writes the config and secrets from your settings beside the release they
+  go with (`/opt/coulomb/deploys/<…>/etc`), and checks the config with the
+  new release's `coulomb-serve --check-config` before using it;
 - runs it as the `coulomb` user under a locked-down systemd unit, its data in
   `/var/lib/coulomb`;
 - puts Caddy in front, which gets HTTPS certificates for your names;
@@ -51,9 +52,14 @@ Commit, then `./run setup` again. It builds a wheel from the commit
 installs it next to the running release, backs up if backups are on, and
 hands over to `/usr/local/sbin/coulomb-switch` on the server.
 
-The server keeps two releases ready, like a phone's A and B system slots:
+The server keeps two deploys ready, like a phone's A and B system slots:
 `/opt/coulomb/current` and `/opt/coulomb/previous` point into
-`/opt/coulomb/releases`. Switching to a new release:
+`/opt/coulomb/deploys`. A deploy is a release's code (`release`, `bin`) with
+its own `etc/config.toml` and `etc/coulomb.env` (root-owned; the config
+readable by the `coulomb` group, the secrets by root only), so switching
+back puts back the config and secrets that went with that code. A change to
+the settings alone makes a new deploy of the same release, and goes through
+the same checks and switch back. Switching to a new deploy:
 
 1. tries the new release's upgrade steps on a copy of the store while
    coulomb runs, and stops there, changing nothing, if one fails (it
@@ -65,8 +71,12 @@ The server keeps two releases ready, like a phone's A and B system slots:
 4. starts coulomb and waits for it to answer. If it doesn't, `current` goes
    back to the old release and that starts again.
 
-Other releases beyond the last `coulomb_keep_releases` are removed; the two
-slots are always kept.
+Deploys beyond the last `coulomb_keep_releases` are removed, and releases
+none of the rest use; the two slots are always kept. A release installed
+before deploys had their own config runs with `/etc/coulomb/config.toml` and
+`coulomb.env`, so leave those until both slots are deploys, then remove them
+(until then a secret you take out of your settings still comes from the old
+`coulomb.env`).
 
     ./run switch status    both slots, the code level each reads, the data's
     ./run switch back      run the previous release again
@@ -180,8 +190,8 @@ To restore, on a fresh server after `./run setup`:
     age -d -i identity.txt coulomb-….tar.gz.age > backup.tar.gz
     systemctl stop coulomb
     mv /var/lib/coulomb /var/lib/coulomb.old && mkdir -m 700 /var/lib/coulomb
-    set -a; . /etc/coulomb/coulomb.env; set +a   # (the bucket's keys, for a deep backup)
-    /opt/coulomb/current/bin/coulomb-serve restore backup.tar.gz --config /etc/coulomb/config.toml
+    set -a; . /opt/coulomb/current/etc/coulomb.env; set +a   # (the bucket's keys, for a deep backup)
+    /opt/coulomb/current/bin/coulomb-serve restore backup.tar.gz --config /opt/coulomb/current/etc/config.toml
     chown -R coulomb:coulomb /var/lib/coulomb && systemctl start coulomb
 
 ## Sites in B2

@@ -21,4 +21,5 @@
     mode: "{{ item.mode }}"
   loop:
     - { path: "{{ coulomb_root }}/releases", mode: "0755" }
+    - { path: "{{ coulomb_root }}/deploys", mode: "0755" }
     - { path: "{{ coulomb_etc }}", group: "{{ coulomb_user }}", mode: "0750" }

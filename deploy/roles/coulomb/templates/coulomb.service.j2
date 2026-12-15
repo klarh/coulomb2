@@ -7,8 +7,11 @@ Wants=network-online.target
 [Service]
 User={{ coulomb_user }}
 Group={{ coulomb_user }}
-ExecStart={{ coulomb_root }}/current/bin/coulomb-serve --config {{ coulomb_etc }}/config.toml
-EnvironmentFile={{ coulomb_etc }}/coulomb.env
+# The running deploy's own config and secrets (current/etc), or for a release
+# from before deploys had them, the ones in {{ coulomb_etc }}.
+ExecStart=/bin/sh -c 'c={{ coulomb_root }}/current/etc/config.toml; [ -e "$$c" ] || c={{ coulomb_etc }}/config.toml; exec {{ coulomb_root }}/current/bin/coulomb-serve --config "$$c"'
+EnvironmentFile=-{{ coulomb_etc }}/coulomb.env
+EnvironmentFile=-{{ coulomb_root }}/current/etc/coulomb.env
 Restart=on-failure
 RestartSec=2
 LimitNOFILE=65536

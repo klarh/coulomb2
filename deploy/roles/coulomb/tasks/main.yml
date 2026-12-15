@@ -90,38 +90,80 @@
     group: root
     mode: "0600"
 
-- name: Which release is running?
+# Each switch goes to a "deploy": the release's code plus its own config and
+# secrets (deploys/X/etc), so switching back puts back the config that went
+# with the code. Write them to a fresh folder; coulomb-switch stage then makes
+# a deploy of them, or keeps the one that runs if nothing changed.
+- name: Make the deploys folder
+  file:
+    path: "{{ coulomb_root }}/deploys"
+    state: directory
+    mode: "0755"
+
+- name: Write the config and secrets for this deploy
+  block:
+    - name: Make a folder for them
+      tempfile:
+        state: directory
+        path: "{{ coulomb_root }}/deploys"
+        prefix: ".etc-"
+      register: _etc
+      changed_when: false
+
+    - name: Let the coulomb user into it (and no one else)
+      file:
+        path: "{{ _etc.path }}"
+        owner: root
+        group: "{{ coulomb_user }}"
+        mode: "0750"
+      changed_when: false
+
+    - name: Write the config file (checked by the new release before it's used)
+      environment: "{{ coulomb_env }}"
+      template:
+        src: config.toml.j2
+        dest: "{{ _etc.path }}/config.toml"
+        owner: root
+        group: "{{ coulomb_user }}"
+        mode: "0640"
+        validate: "{{ coulomb_release_dir }}/bin/coulomb-serve --config %s --check-config"
+      changed_when: false
+
+    - name: Write the secrets the service reads from its environment
+      template:
+        src: coulomb.env.j2
+        dest: "{{ _etc.path }}/coulomb.env"
+        owner: root
+        group: root
+        mode: "0600"
+      changed_when: false
+
+    - name: Make a deploy of the release and these (or find the same one)
+      command: >-
+        /usr/local/sbin/coulomb-switch stage
+        {{ coulomb_release_dir | quote }} {{ _etc.path | quote }}
+      register: _deploy
+      changed_when: false
+  always:
+    - name: Remove the folder if it's still there
+      file:
+        path: "{{ _etc.path }}"
+        state: absent
+      when: _etc.path is defined
+      changed_when: false
+
+- name: Which deploy is running?
   stat:
     path: "{{ coulomb_root }}/current"
   register: _current
 
-- name: Back up before switching releases
+- name: Back up before switching
   command: /usr/local/sbin/coulomb-backup
   when:
     - coulomb_backup | bool
     - coulomb_backup_before_upgrade | bool
     - _current.stat.exists
-    - _current.stat.lnk_target != coulomb_release_dir
-
-- name: Write the config file (checked by the new release before it's used)
-  environment: "{{ coulomb_env }}"
-  template:
-    src: config.toml.j2
-    dest: "{{ coulomb_etc }}/config.toml"
-    owner: root
-    group: "{{ coulomb_user }}"
-    mode: "0640"
-    validate: "{{ coulomb_release_dir }}/bin/coulomb-serve --config %s --check-config"
-  register: _config
-
-- name: Write the secrets the service reads from its environment
-  template:
-    src: coulomb.env.j2
-    dest: "{{ coulomb_etc }}/coulomb.env"
-    owner: root
-    group: root
-    mode: "0600"
-  register: _env
+    - _current.stat.lnk_target != _deploy.stdout
 
 - name: Write the systemd unit
   template:
@@ -136,13 +178,13 @@
     enabled: true
     daemon_reload: "{{ _unit is changed }}"
 
-# Upgrades the data only as far as the running release can still read it,
-# switches the two slots' links, restarts and checks it answers; if it
-# doesn't, switches back (files/coulomb-switch).
-- name: Switch to the release
+# Tries the upgrade steps on a copy, runs them only as far as the running
+# release can still read the data, switches the two slots' links, restarts and
+# checks it answers; if it doesn't, switches back (files/coulomb-switch).
+- name: Switch to the deploy
   command: >-
-    /usr/local/sbin/coulomb-switch to {{ coulomb_release_dir | quote }}
-    {{ '--restart' if (_config is changed or _env is changed or _unit is changed) else '' }}
+    /usr/local/sbin/coulomb-switch to {{ _deploy.stdout | quote }}
+    {{ '--restart' if _unit is changed else '' }}
   register: _switch
   changed_when: "'already running' not in _switch.stdout"
 
@@ -151,12 +193,7 @@
     msg: "{{ _switch.stdout_lines + _switch.stderr_lines }}"
   when: _switch is changed
 
-- name: Remove old releases (keeping {{ coulomb_keep_releases }}, always the current and previous ones)
-  shell: |
-    cd {{ (coulomb_root ~ '/releases') | quote }}
-    keep=$(for s in current previous; do [ -L ../$s ] && basename "$(readlink -f ../$s)"; done)
-    ls -1t | grep -vxF -e "$keep" -e {{ coulomb_release | quote }} | tail -n +{{ [coulomb_keep_releases | int - 1, 1] | max }} | while read -r old; do
-      rm -rf -- "$old" && echo "$old"
-    done
+- name: Remove old deploys (keeping {{ coulomb_keep_releases }}, always the current and previous ones) and the releases they no longer use
+  command: /usr/local/sbin/coulomb-switch prune {{ coulomb_keep_releases | int }}
   register: _pruned
   changed_when: _pruned.stdout | length > 0

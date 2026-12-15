@@ -1,10 +1,12 @@
 #!/bin/bash
 # Installed by Ansible (deploy/roles/coulomb).
 #
-# Two release slots, after Android's and ChromeOS's A/B updates: current is
-# the release that runs, previous the one before it, still installed and
-# still able to read the data, so going back is a switch of two links and a
-# restart (deploy/README.md, "Upgrading").
+# Two slots, after Android's and ChromeOS's A/B updates: current is what runs,
+# previous what ran before it, still installed and still able to read the
+# data, so going back is a switch of two links and a restart
+# (deploy/README.md, "Upgrading"). A slot points at a deploy: a release's
+# code (deploys/X/bin, deploys/X/release) with its own config and secrets
+# (deploys/X/etc/config.toml, coulomb.env), so going back puts both back.
 #
 #   coulomb-switch to RELEASE [--restart]  try RELEASE's upgrade steps on a copy of the store,
 #                                          then upgrade the data for it (only as far as the
@@ -13,6 +15,11 @@
 #   coulomb-switch back                    to the previous release, if it can read the data
 #   coulomb-switch commit                  the upgrade steps that waited for the previous release
 #   coulomb-switch status                  both slots, and where the data is
+#   coulomb-switch stage RELEASE ETC       (the deploy) a deploy of RELEASE with the config
+#                                          in ETC: the current one if it's the same, else a
+#                                          new one (ETC moves into it); prints its path
+#   coulomb-switch prune KEEP              (the deploy) remove all but the KEEP newest deploys
+#                                          (and the slots'), and releases no deploy uses
 #
 # Settings: /etc/coulomb/switch.env (COULOMB_SWITCH_CONF), written by Ansible.
 set -euo pipefail
@@ -20,8 +27,9 @@ set -euo pipefail
 conf=${COULOMB_SWITCH_CONF:-/etc/coulomb/switch.env}
 if [ -r "$conf" ]; then . "$conf"; fi
 root=${COULOMB_ROOT:-/opt/coulomb}
-config=${COULOMB_CONFIG:-/etc/coulomb/config.toml}
-envfile=${COULOMB_ENV_FILE:-/etc/coulomb/coulomb.env}
+if [ -d "$root" ]; then root=$(readlink -f -- "$root"); fi  # (so paths compare as the links resolve)
+config=${COULOMB_CONFIG:-/etc/coulomb/config.toml}   # (a deploy's own etc/ comes first: these are
+envfile=${COULOMB_ENV_FILE:-/etc/coulomb/coulomb.env}  # for a release installed before deploys had one)
 user=${COULOMB_USER:-coulomb}
 service=${COULOMB_SERVICE:-coulomb}
 health_url=${COULOMB_HEALTH_URL:-http://127.0.0.1:8080/.well-known/coulomb.json}
@@ -64,14 +72,27 @@ level() {  # a release's code level (coulomb.upgrade); 0 for one from before upg
 	echo "$n"
 }
 
-serve_as() {  # a release's coulomb-serve, as the service's user, with the service's environment
-	local rel=$1
+config_of() {  # the config file a slot's deploy runs with
+	if [ -e "$1/etc/config.toml" ]; then echo "$1/etc/config.toml"; else echo "$config"; fi
+}
+
+env_of() {  # the secrets it runs with
+	if [ -e "$1/etc/coulomb.env" ]; then echo "$1/etc/coulomb.env"; else echo "$envfile"; fi
+}
+
+serve_as() {  # REL ARGS...: a deploy's coulomb-serve, as the service's user, with its environment
+	local rel=$1 env  # (and for `upgrade`, its config)
 	shift
+	env=$(env_of "$rel")
 	(
 		set -a
-		if [ -r "$envfile" ]; then . "$envfile"; fi
+		if [ -r "$env" ]; then . "$env"; fi
 		set +a
-		"${runas[@]}" "$rel/bin/coulomb-serve" "$@"
+		if [ "${1:-}" = upgrade ]; then
+			"${runas[@]}" "$rel/bin/coulomb-serve" upgrade --config "$(config_of "$rel")" "${@:2}"
+		else
+			"${runas[@]}" "$rel/bin/coulomb-serve" "$@"
+		fi
 	)
 }
 
@@ -96,7 +117,7 @@ try_steps() {  # RELEASE ARGS...: its steps on a copy of the store, while the se
 	local rel=$1
 	shift
 	[ "$trial" = 1 ] || return 0
-	serve_as "$rel" upgrade --config "$config" --trial "$@"
+	serve_as "$rel" upgrade --trial "$@"
 }
 
 floor_for() {  # the code level the data needs, as the release that runs it says
@@ -105,7 +126,7 @@ floor_for() {  # the code level the data needs, as the release that runs it says
 		echo 0  # (a release from before steps never contracted anything)
 		return
 	fi
-	st=$(serve_as "$rel" upgrade --config "$config" --status) || die "couldn't read where the data is"
+	st=$(serve_as "$rel" upgrade --status) || die "couldn't read where the data is"
 	field floor <<<"$st"
 }
 
@@ -138,7 +159,7 @@ cmd_to() {
 		fi
 		if [ $was = 1 ]; then "${systemctl[@]}" stop "$service"; fi
 		# (every step the current release can live with: contract steps it couldn't wait)
-		if [ "$lnew" -gt 0 ] && ! serve_as "$new" upgrade --config "$config" \
+		if [ "$lnew" -gt 0 ] && ! serve_as "$new" upgrade \
 			--keep-readable-by "$lcur" --served-by "$lcur"; then
 			if [ $was = 1 ]; then "${systemctl[@]}" start "$service"; fi
 			die "upgrading the data for ${new##*/} failed, so ${cur##*/} is still the release (the steps that ran left the data readable by it)"
@@ -175,7 +196,7 @@ cmd_back() {
 	fi
 	"${systemctl[@]}" stop "$service"
 	if [ "$lcur" -gt 0 ]; then  # (what the steps above it changed may be written the old way again: they run again)
-		serve_as "$cur" upgrade --config "$config" --status --served-by "$lprev" >/dev/null ||
+		serve_as "$cur" upgrade --status --served-by "$lprev" >/dev/null ||
 			say "couldn't note that ${prev##*/} serves the data (the next upgrade notes it)"
 	fi
 	point current "$prev"
@@ -193,7 +214,7 @@ cmd_commit() {
 		say "nothing waits"
 		return
 	fi
-	st=$(serve_as "$cur" upgrade --config "$config" --status) || die "couldn't read where the data is"
+	st=$(serve_as "$cur" upgrade --status) || die "couldn't read where the data is"
 	waiting=$(field deferred <<<"$st")
 	if [ "$waiting" -eq 0 ]; then
 		say "nothing waits"
@@ -201,7 +222,7 @@ cmd_commit() {
 	fi
 	try_steps "$cur" || die "the waiting steps failed on a copy of the data, so nothing changed"
 	"${systemctl[@]}" stop "$service"
-	if ! serve_as "$cur" upgrade --config "$config"; then
+	if ! serve_as "$cur" upgrade; then
 		"${systemctl[@]}" start "$service"
 		die "the waiting steps failed (the ones that finished stay done); ${cur##*/} runs as before"
 	fi
@@ -217,8 +238,62 @@ cmd_status() {
 	echo "current:  ${cur:-(none)}${cur:+ (level $(level "$cur"))}"
 	echo "previous: ${prev:-(none)}${prev:+ (level $(level "$prev"))}"
 	if [ -n "$cur" ] && [ "$(level "$cur")" -gt 0 ]; then
-		serve_as "$cur" upgrade --config "$config" --status | python3 -m json.tool
+		serve_as "$cur" upgrade --status | python3 -m json.tool
 	fi
+}
+
+same_etc() {  # do two etc/ folders hold the same files?
+	[ -d "$1" ] && [ -d "$2" ] && diff -rq -- "$1" "$2" >/dev/null 2>&1
+}
+
+cmd_stage() {
+	local rel etc cur d n
+	[ $# -eq 2 ] || die "stage: RELEASE ETC"
+	rel=$(readlink -f -- "$1")
+	etc=$2
+	[ -x "$rel/bin/coulomb-serve" ] || die "no release at $1"
+	[ -f "$etc/config.toml" ] || die "no config.toml in $etc"
+	cur=$(slot current)
+	for d in "$cur" "$(slot previous)"; do  # (the same release and config as a slot: that deploy)
+		if [ -n "$d" ] && [ "$(readlink -f -- "$d/release" 2>/dev/null)" = "$rel" ] && same_etc "$d/etc" "$etc"; then
+			rm -rf -- "$etc"
+			echo "$d"
+			return
+		fi
+	done
+	mkdir -p -m 0755 "$root/deploys"
+	n="$root/deploys/${rel##*/}-$(date -u +%Y%m%dT%H%M%SZ)"
+	while [ -e "$n" ]; do n="$n-"; done
+	mkdir -m 0755 -- "$n.part"
+	ln -s -- "$rel" "$n.part/release"
+	ln -s -- "$rel/bin" "$n.part/bin"
+	mv -T -- "$etc" "$n.part/etc"
+	mv -T -- "$n.part" "$n"
+	echo "$n"
+}
+
+cmd_prune() {
+	local keep d used
+	[ $# -eq 1 ] && [[ $1 =~ ^[0-9]+$ ]] || die "prune: KEEP (a number)"
+	keep=$1
+	used=$(for d in "$(slot current)" "$(slot previous)"; do [ -n "$d" ] && echo "$d"; done)
+	if [ -d "$root/deploys" ]; then
+		rm -rf -- "$root"/deploys/*.part
+		ls -1td -- "$root"/deploys/*/ 2>/dev/null | sed 's:/$::' | grep -vxF -e "$used" -e "" |
+			tail -n +$(((keep > 2 ? keep - 2 : 0) + 1)) | while read -r d; do  # (the slots, and KEEP-2 more)
+			rm -rf -- "$d" && echo "${d##*/}"
+		done
+	fi
+	# releases: the slots' and the deploys' that are left
+	used=$( {
+		echo "$used"
+		for d in "$root"/deploys/*/; do [ -L "$d/release" ] && readlink -f -- "$d/release"; done
+	} | grep -v '^$' || true)
+	for d in "$root"/releases/*/; do
+		[ -d "$d" ] || continue
+		d=$(readlink -f -- "$d")
+		grep -qxF -- "$d" <<<"$used" || { rm -rf -- "$d" && echo "${d##*/}"; }
+	done
 }
 
 cmd=${1:-}
@@ -228,8 +303,10 @@ to) cmd_to "$@" ;;
 back) cmd_back ;;
 commit) cmd_commit ;;
 status) cmd_status ;;
+stage) cmd_stage "$@" ;;
+prune) cmd_prune "$@" ;;
 *)
-	sed -n '9,15s/^# \{0,1\}//p' "$0" >&2
+	sed -n '11,22s/^# \{0,1\}//p' "$0" >&2
 	exit 2
 	;;
 esac
