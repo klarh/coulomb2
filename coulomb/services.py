@@ -326,9 +326,11 @@ def role(name: str) -> Callable[[RoleContext], Service] | None:
 
 class IdentityService(Service):
     """An identity's own service (its inbox, its prekeys), for any number of
-    identities. Each is a tenant: configured by the operator (`tenants`), or,
-    when the service is `open`, enrolled by one of its devices (`enroll`)
-    once its authority lists this service. Device-signed requests are
+    identities. Each is a tenant: configured by the operator (`tenants`), or
+    enrolled by one of its devices (`enroll`) once its authority lists this
+    service, when the service is `open` or `admits` it (an identity with a
+    site on this server's content host: its invite listed these services).
+    Device-signed requests are
     checked against the tenant's authority, fetched from its locations and
     kept monotonic (the highest version seen is stored)."""
 
@@ -336,6 +338,9 @@ class IdentityService(Service):
                  tenants=(), open: bool = False, max_tenants: int = TENANTS_MAX, net=None):
         super().__init__(key, kv, clock, net)
         self.fetcher, self.open, self.max_tenants = fetcher, open, max_tenants
+        # Identities that may enroll without `open` (serve.make_roles: those with a site on the
+        # content host beside it, whose invite handed out these services). None: only tenants.
+        self.admits: Callable[[bytes], bool] | None = None
         self._auth: dict[bytes, tuple[VerifiedAuthority, None]] = {}
         for iid, locs in tenants:
             cur = self.kv.getc("tenants", iid.hex()) or {}
@@ -406,7 +411,7 @@ class IdentityService(Service):
                 and all(isinstance(u, str) and len(u) < 400 for u in locs)):
             raise ServiceError("bad enrollment")
         known = self.kv.getc("tenants", iid.hex())
-        if known is None and not self.open:
+        if known is None and not self.open and not (self.admits is not None and self.admits(iid)):
             raise ServiceError("this service doesn't take new identities")
         if known is None and self.kv.count("tenants") >= self.max_tenants:
             raise ServiceError("this service is full")

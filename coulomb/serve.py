@@ -14,8 +14,10 @@ Each role answers at its own path: POST /inbox, /prekeys, /sequencer,
 "https://svc.example/inbox/", "key": …}. All roles sign with the server's one
 key. Inbox and prekeys serve many identities: with --open, any identity
 whose authority lists the service enrolls itself (its devices do it on
-first use); --tenant ID=URL adds one by hand (and, without --open, only
-those are served). The content host takes identities by invite.
+first use); --tenant ID=URL adds one by hand. Without --open, only those
+are served, and those with a site on this server's content host (its
+invites list its inbox and prekeys). The content host takes identities by
+invite.
 
 --dev DIR is a self-contained server for trying things out with friends:
 every role, open enrollment, its key and its store (SQLite) in DIR. Delete
@@ -98,6 +100,7 @@ from .crypto import SigningKey
 from .host import Host, invite_link
 from .kv import KV, open_kv
 from .services import (
+    IdentityService,
     Inbox,
     Prekeys,
     Push,
@@ -173,6 +176,11 @@ def make_roles(key: SigningKey, kv: KV, fetcher, roles=ROLES, tenants=(), open: 
         svc.moderation = mod
     if agg is not None and agg.mod is None:
         agg.moderate(mod)
+    host_role = out.get("/host")
+    if isinstance(host_role, Host):  # (its invites hand out the inbox and prekeys: those it hosts may enroll)
+        for path in ("/inbox", "/prekeys"):
+            if isinstance(out.get(path), IdentityService):
+                out[path].admits = host_role.hosts
     if net is None:  # (calls between this server's own roles stay in-process; others go over HTTP)
         from .loopback import LoopNet
 

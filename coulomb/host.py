@@ -845,6 +845,10 @@ class Host(Service):
     def _public(self, name: str, path: str, data: bytes) -> bytes:
         return public_catalog(self.kv, name, path, data)
 
+    def hosts(self, iid: bytes) -> bool:
+        """Whether the identity has a site here (made with one of this server's invites)."""
+        return self._site_of(iid) is not None
+
     def _site_of(self, iid: bytes) -> tuple[str, dict] | None:
         mine = self.kv.get(self.NS, "iid/" + iid.hex())
         if mine is None:

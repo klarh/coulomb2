@@ -85,6 +85,7 @@ SYNCED_GRAIN_MS = 3600 * 1000  # `synced_at` moves on only this often (it's read
 AWAY_MS = 7 * 86400 * 1000  # away longer than this: some live-only messages may be gone (a relay keeps 7 days)
 GROUP_GRACE_MS = 86400 * 1000  # how long other members wait before doing a group's upkeep themselves
 TRANSFER_MAX = 200 * 1024
+REFUSED_WAIT_MS = 10 * 60 * 1000  # (one of our own services takes no new identities: not asked again for this long)
 POLL_ANYWAY_MS = 10 * 60 * 1000  # (a device woken for each inbox item, `woken_inbox`: asks its own services this often anyway)
 GAP_CHUNKS = 4  # (fills, of up to TRANSFER_MAX each, one device sends for one ask: the rest at the next)
 GAP_MARGIN_MS = 3600 * 1000  # (an away device asks from a little before it went)
@@ -157,6 +158,7 @@ class Messenger:
         # inbox, the notes and the prekey count only when woken, or every POLL_ANYWAY_MS.
         self.woken_inbox = False
         self._woke_at, self._asked = 0.0, {}
+        self._refused: dict[str, tuple[float, str]] = {}  # (service url -> (when, why) it refused to take us)
 
     def woken(self):
         """A wake-up came for this device (`woken_inbox`): the next routine sync asks its services."""
@@ -395,12 +397,21 @@ class Messenger:
         (it checks that our authority lists it) and try again."""
         from .services import ServiceError, call
 
+        refused = self._refused.get(svc["url"])
+        if refused is not None and time.monotonic() - refused[0] < REFUSED_WAIT_MS / 1000:
+            raise ServiceError(refused[1])  # (asking again every sync only repeats the refusal)
         try:
             return call(self._net(), svc, op, args or {}, self._signer())
         except ServiceError as e:
             if "not enrolled" not in str(e):
                 raise
-        call(self._net(), svc, "enroll", {"locations": list(self.repo.authority.locations)}, self._signer())
+        try:
+            call(self._net(), svc, "enroll", {"locations": list(self.repo.authority.locations)}, self._signer())
+        except ServiceError as e:
+            if "doesn't take new identities" in str(e):  # (its operator's choice; other refusals can be
+                self._refused[svc["url"]] = (time.monotonic(), str(e))  # a moment early: not yet published)
+            raise
+        self._refused.pop(svc["url"], None)
         return call(self._net(), svc, op, args or {}, self._signer())
 
     def _claim(self, iid: bytes, wid: bytes) -> list | None:

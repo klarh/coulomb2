@@ -7,6 +7,7 @@ with each account a real identity on the content host."""
 import base64
 import html
 import json
+import os
 import re
 import urllib.parse
 from datetime import UTC
@@ -66,11 +67,11 @@ class Browser:
 
 class Server:
     def __init__(self, tmp, open_signup=True, remember_days=30, public=BASE, apps=("social", "chat"),
-                 browser_device=False, **host):
+                 browser_device=False, open=True, **host):
         fetcher = LoopFetcher({}, public)
         self.tmp, self.remember, self.public, self.apps = tmp, remember_days, public, apps
         self.browser_device = browser_device
-        self.roles = make_roles(SigningKey.generate(), MemoryKV(now_ms), fetcher, open=True, public_url=public,
+        self.roles = make_roles(SigningKey.generate(), MemoryKV(now_ms), fetcher, open=open, public_url=public,
                                 open_signup=open_signup, **host)
         fetcher.roles = self.roles
         self.web = self._web()
@@ -2060,3 +2061,63 @@ def test_open_page_syncs_ask_the_inbox_only_when_woken(server, monkeypatch):
     assert "fetch_inbox" in asked and "replenish_prekeys" in asked
     _, page = alice.get("/app/")
     assert "Chat</span> <b class=dot>1</b>" in page  # (unread, in the menu)
+
+
+def test_accounts_enroll_on_a_server_without_open_enrollment(tmp_path):
+    """Its own accounts (a site on its content host) use its inbox and prekeys with
+    --open off, as a deploy has it by default; another identity still can't enroll."""
+    s = Server(tmp_path, open=False)
+    try:
+        alice, bob = Browser(s), Browser(s)
+        alice.post("/app/signup", name="alice", password="correct horse")
+        bob.post("/app/signup", name="bob", password="battery staple")
+        a_id = follow_by_name(bob, "alice")
+        s.web.sync_all(wait=True)
+        inbox, prekeys = s.roles["/inbox"], s.roles["/prekeys"]
+        hosted = {site["iid"].hex() for site in s.roles["/host"].sites()}
+        assert len(hosted) == 2
+        assert {k for k, _ in inbox.kv.scan("tenants")} == hosted
+        assert not inbox.admits(os.urandom(32)) and not prekeys.admits(os.urandom(32))
+        bob.post("/app/send", identity=a_id, text="by her inbox", back="/app/messages")
+        s.web.accounts["alice"].pool.submit(lambda: None).result()
+        _, page = alice.get("/app/messages")
+        assert "by her inbox" in page
+        acct = s.web.accounts["alice"]
+        assert acct.run(lambda: acct.p.repo.dm.st["push"]["watched"].get("inbox"))  # (woken for each item now)
+    finally:
+        s.web.stop()
+
+
+def test_a_refused_enrollment_isnt_asked_again_each_sync(tmp_path, monkeypatch):
+    s = Server(tmp_path, open=False)
+    try:
+        inbox, prekeys = s.roles["/inbox"], s.roles["/prekeys"]
+        inbox.admits = prekeys.admits = None  # (a server that doesn't take this account)
+        asked = []
+        for svc in (inbox, prekeys):
+            real = svc.enroll
+            monkeypatch.setattr(svc, "enroll", lambda req, real=real, kind=svc.kind: (asked.append(kind), real(req))[1])
+        alice = Browser(s)
+        alice.post("/app/signup", name="alice", password="correct horse")
+        s.web.sync_all(wait=True)
+        first = len(asked)
+        assert first and set(asked) == {"inbox", "prekeys"}
+        for _ in range(3):
+            s.web.sync_all(wait=True)
+        assert len(asked) == first  # (refused: not asked again for a while)
+    finally:
+        s.web.stop()
+
+
+def test_pages_and_events_name_the_build(server):
+    """An open page reloads itself (app.js) when the server's build is newer than the one that drew it."""
+    from coulomb_app.hosted import page_build
+
+    alice = Browser(server)
+    alice.post("/app/signup", name="alice", password="correct horse")
+    build = page_build()
+    assert re.fullmatch(r"[0-9a-f]{12}", build) and server.web.build == build == page_build()
+    assert f"<meta name=coulomb-build content={build}>" in alice.get("/app/")[1]
+    assert json.loads(alice.get("/app/events")[1])["build"] == build
+    server.web.build = "newer"  # (as after a deploy)
+    assert json.loads(alice.get("/app/events")[1])["build"] == "newer"

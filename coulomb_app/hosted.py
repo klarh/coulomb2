@@ -120,6 +120,30 @@ def _asset(name: str) -> bytes:
     return files(__package__).joinpath(name).read_bytes()
 
 
+PAGE_PACKAGES = (__package__, "microblog", "chat")  # (what draws the pages and runs in them)
+
+
+@functools.cache
+def page_build() -> str:
+    """A hash of the code that draws pages (this package, microblog's and chat's): a
+    new version, deployed, has a new one, and open pages of the old reload themselves
+    (app.js: /app/events says it)."""
+    h = hashlib.sha256()
+
+    def walk(t, at):
+        for c in sorted(t.iterdir(), key=lambda c: c.name):
+            if c.is_dir():
+                if c.name != "__pycache__":
+                    walk(c, f"{at}{c.name}/")
+            elif c.name.endswith((".py", ".js", ".css", ".html")):
+                h.update(f"{at}{c.name}\0".encode())
+                h.update(hashlib.sha256(c.read_bytes()).digest())
+
+    for pkg in PAGE_PACKAGES:
+        walk(files(pkg), pkg + "/")
+    return h.hexdigest()[:12]
+
+
 COOKIE = "coulomb_session"
 PYODIDE_CDN = "https://cdn.jsdelivr.net/pyodide/v0.27.7/full/"  # (--web-pyodide: where pages load Pyodide)
 PYODIDE_PINS = {  # (its files' hashes: a page loading it from the CDN checks them, pyodide_pinned.js)
@@ -331,7 +355,7 @@ class Web:
     def __init__(self, roles: dict, public_url: str, base: str | Path, remember_days: int = 30,
                  background: bool = True, sync_every: float = SYNC_EVERY_S, apps=tuple(PARTS),
                  browser_device: bool = False, pyodide: str = PYODIDE_CDN, archive_opener: list[str] | None = None,
-                 placement=None, bus=None, publish_delay: float | None = None):
+                 placement=None, bus=None, publish_delay: float | None = None, build: str | None = None):
         """browser_device: pages run each account's browser device (C.L.7: a
         SharedWorker with Pyodide from `pyodide`, a URL ending in /).
         archive_opener: a command of the version that opens accounts moved
@@ -340,7 +364,9 @@ class Web:
         the accounts it loads, and hears wake-ups from the others.
         publish_delay: an action's changes are published this many seconds
         after it, in the background (None: before its page is served; a
-        server runs with PUBLISH_DELAY_S)."""
+        server runs with PUBLISH_DELAY_S).
+        build: what pages say they're drawn by (`page_build`, by default)."""
+        self.build = build or page_build()
         self.archive_opener = archive_opener
         self.publish_delay = publish_delay
         self._done_ids: dict = {}
@@ -837,7 +863,7 @@ class Web:
         return 404, {"Content-Type": "text/plain"}, b"not found"
 
     def _events(self, acct: Account, query: dict):
-        """A long poll for an open page: {"chat": n, "posts": n, "unread": n},
+        """A long poll for an open page: {"chat": n, "posts": n, "unread": n, "build": the pages' build},
         answered once a version differs from the ones it has (?chat=&posts=),
         or after a while. Waits on this request's thread, not the account's."""
         from coulomb import metrics
@@ -853,7 +879,7 @@ class Web:
         wait = min(self.events_wait, DEVICES_EVERY_S) if devices else self.events_wait
         got = dict(acct.versions) if seen is None else acct.wait_for_change(seen, wait)
         acct.seen = time.time()
-        out = {**got, "unread": acct.unread, "unseen": acct.unseen}
+        out = {**got, "unread": acct.unread, "unseen": acct.unseen, "build": self.build}
         if devices:
             out["devices"] = len(acct.run(acct.p.device_requests))
         return 200, {"Content-Type": "application/json", "Cache-Control": "no-store",
@@ -2209,6 +2235,8 @@ class Web:
             meta += "<script src=/app/page.js defer></script>"
             if acct is not None and acct.page_device:  # (the session's token: the browser device runs)
                 meta += f"<meta name=csrf content='{_e(sess.csrf)}'>"
+        if getattr(self, "build", None):  # (an open page of an older build reloads: app.js; not the static app's)
+            meta += f"<meta name=coulomb-build content={self.build}>"
         page = (f"<!doctype html><html lang=en><head><meta charset=utf-8>{meta}"
                 f"<meta name=viewport content='width=device-width,initial-scale=1,interactive-widget=resizes-content'><title>{_e(title)} · Coulomb"
                 f"</title>{pwa.head()}<link rel=stylesheet href={_v('/app/style.css')}><script src={_v('/app/emoji.js')} defer></script><script src={_v('/app/kdf.js')} defer></script><script src={_v('/app/app.js')} defer></script></head><body{f" class='app{body_class}' data-me='{_e(acct.name)}'" if acct is not None else ''}>{header}<main{' class=wide' if wide else ''}>{flash}{body}</main>"

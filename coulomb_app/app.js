@@ -19,6 +19,8 @@
 //   thread or the notifications take in what's new, and a feed fetches its new
 //   posts and holds them behind "New posts" (so nothing moves while you read).
 //   A device code waiting for its device is checked the same way.
+//   It also names the server's build: a page drawn by an older one reloads itself
+//   when nobody's typing in it (once per build).
 // - A reaction asks for its post only (X-Part: "#p-<id>").
 // - On a chat page (and the list), these ask for pieces of the page only
 //   (X-Part: "<kind>/<id>|chat,aside,compose", "list|rows"); the server
@@ -1224,6 +1226,37 @@
 
   const sleep = ms => new Promise(r => setTimeout(r, ms));
 
+  // --- a new version on the server: an open page reloads itself, once nothing's being typed ------
+  //
+  // The page says which build drew it (<meta name=coulomb-build>), /app/events which one the
+  // server runs now. When they differ, the page reloads at the first moment nobody's busy with
+  // it: no field typed in or in use, nothing on its way, nothing selected (what's typed is kept
+  // in this tab anyway: `restore`). Once per build, so a page served old again doesn't loop.
+  const BUILD = ($("meta[name=coulomb-build]") || {}).content || "";
+  const RELOADED = "coulomb-reloaded-for";
+  let newer = "";
+  function typing() {
+    const on = document.activeElement;
+    if (on && on.matches && on.matches("input:not([type=hidden]), textarea, select, [contenteditable]")) return true;
+    for (const f of $$("input:not([type=hidden]), textarea")) {
+      if (f.type === "checkbox" || f.type === "radio" ? f.checked !== f.defaultChecked
+        : f.type === "file" ? f.files && f.files.length : f.value !== f.defaultValue) return true;
+    }
+    return $$("select").some(s => [...s.options].some(o => o.selected !== o.defaultSelected));
+  }
+  function upToDate() {
+    if (!newer || newer === BUILD) return;
+    try { if (sessionStorage.getItem(RELOADED) === newer) return; } catch { return; }  // (no storage: no reloads)
+    if (engaged() || typing() || $(".zoom") || $("[data-wait=device]") || String(getSelection() || "").trim()) return;
+    try { sessionStorage.setItem(RELOADED, newer); } catch { return; }
+    location.reload();
+  }
+  function serverBuild(b) {
+    if (b && BUILD && b !== BUILD) { newer = b; upToDate(); }
+  }
+  document.addEventListener("focusout", () => setTimeout(upToDate, 0));  // (left a field: maybe nothing's busy now)
+  document.addEventListener("visibilitychange", () => { if (document.hidden) upToDate(); });
+
   const listen = (() => {
     let seen = null, run = 0, watched = "";
     // What the page wants news of: its chat, or a device code's device.
@@ -1256,6 +1289,7 @@
           refresh();
         else if (got.devices && $("[data-wait=device]")) refresh();
         seen = {chat: got.chat, posts: got.posts};
+        serverBuild(got.build);
       }
     }
     return {
