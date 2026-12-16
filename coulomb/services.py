@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -166,6 +167,15 @@ def op(fn):
     return fn
 
 
+_last = threading.local()
+
+
+def took_op() -> str:
+    """The op the last request handled on this thread asked for ("other": none it knows); cleared."""
+    op, _last.op = getattr(_last, "op", None) or "other", None
+    return op
+
+
 class Service:
     """A service: `handle(request bytes) -> answer bytes`. Its state is in a
     key-value store (`coulomb.kv`, C.L.2), in small keys, so several
@@ -214,17 +224,21 @@ class Service:
         return {"kind": self.kind, "key": self.key.public}
 
     def handle(self, body: bytes) -> bytes:
+        op = None
         try:
             if len(body) > self.max_request:
                 raise ServiceError("request too large")
             req = decode(body)
             if not (isinstance(req, dict) and req.get("op") in self.ops and isinstance(req.get("args"), dict)):
                 raise ServiceError("unknown request")
-            result = getattr(self, self.ops[req["op"]])(req)
+            op = req["op"]
+            result = getattr(self, self.ops[op])(req)
         except ServiceError as e:
             return encode({"error": str(e)})
         except (ValueError, KeyError, TypeError, CryptoError) as e:
             return encode({"error": f"bad request: {e}"})
+        finally:
+            _last.op = op  # (once the op is done: the calls it made itself were counted before)
         return encode({"result": result,
                        "sig": self.key.sign("service-response", {"op": req["op"], "req": _h(body), "result": result})})
 

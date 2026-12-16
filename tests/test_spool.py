@@ -178,3 +178,26 @@ def test_metrics_stay_finite():
     assert {_area({"/host": 1}, f"/{w}/{i}") for w in ("zz", "app", "host", "s") for i in range(50)} == {
         "other", "app/other", "host", "s"}
     metrics.reset()
+
+
+def test_service_ops_counted_by_op_and_where_from():
+    """Each call to a role, by its op (one the role has, or "other") and by where it came from:
+    this server's own accounts, in-process (no headers), or the network."""
+    from coulomb.crypto import SigningKey
+    from coulomb.kv import MemoryKV
+    from coulomb.serve import make_roles, respond
+    from coulomb.services import encode, now_ms
+
+    roles = make_roles(SigningKey.generate(), MemoryKV(now_ms), None, roles=("inbox", "prekeys"))
+    metrics.reset()
+    asks = [("/inbox", "fetch", None), ("/inbox", "fetch", None), ("/inbox", "fetch", {}), ("/prekeys", "count", {}),
+            ("/inbox", "anything a client says", None)]
+    for path, op, headers in asks:
+        status, _, _ = respond(roles, "POST", path, encode({"op": op, "args": {}}), headers)
+        assert status == 200  # (an error, in the answer: unsigned)
+    got = {tuple(sorted(lb.items())): v for n, lb, v in metrics.snapshot()["counters"] if n == "service.op"}
+    assert got == {(("op", "fetch"), ("role", "inbox"), ("via", "here")): 2,
+                   (("op", "fetch"), ("role", "inbox"), ("via", "net")): 1,
+                   (("op", "count"), ("role", "prekeys"), ("via", "net")): 1,
+                   (("op", "other"), ("role", "inbox"), ("via", "here")): 1}
+    metrics.reset()

@@ -356,7 +356,13 @@ def _respond(roles, method, path, body, headers, web, info):
         return 405, {"Allow": "POST", **CORS}, b""
     if len(body) > svc.max_request:
         return 413, dict(CORS), b""
-    return 200, {"Content-Type": "application/cbor", **CORS}, svc.handle(body)
+    from . import metrics
+    from .services import took_op
+
+    took_op()
+    out = svc.handle(body)  # (which ops, and from where: this server's own accounts, in-process, or the network)
+    metrics.count("service.op", role=svc.kind or "other", op=took_op(), via="here" if headers is None else "net")
+    return 200, {"Content-Type": "application/cbor", **CORS}, out
 
 
 REQUEST_TIMEOUT_S = 60  # a socket idle this long is closed (waits inside the server, as long polls do, don't count)
