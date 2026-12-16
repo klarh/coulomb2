@@ -593,12 +593,11 @@ class Social(Part):
                 body = f"<h2>#{_e(tag)}</h2>" + body
         if older is not None:
             body += f"<nav class=pager><span></span><span><a href='{here}?before={older.hex()}'>older →</a></span></nav>"
-        following = {f["identity"]: f for f in acct.p.following()}
+        f = acct.p.followed(iid) if iid != me else None  # (that one account's follow, not the whole list)
         site = next((self.web.host.site_url(s["name"]) for s in self.web.host.sites() if s["iid"] == iid), None)
         if iid == me:
             acts = "<a href=/app/settings/profile>Edit profile</a>"
-        elif ident in following:
-            f = following[ident]
+        elif f is not None:
             acts = (button(sess, "unfollow", "Unfollow", base, identity=ident) + " "
                     + button(sess, "mute", "Unmute" if f.get("muted") else "Mute", base, identity=ident,
                              on="0" if f.get("muted") else "1"))
@@ -615,15 +614,26 @@ class Social(Part):
         if iid == me:
             locs = acct.p.whoami()["locations"]
         else:
-            locs = acct.p.app.following().get(iid) or ([site] if site else [])
-        where = "".join(f"<li><a href='{_e(u)}' rel='nofollow noopener noreferrer'>{_e(u)}</a></li>"
-                        for u in locs if u.startswith(("https://", "http://")))
+            locs = (f["locations"] if f is not None else None) or ([site] if site else [])
+        ours = tuple(u for u in (getattr(self.web, "public", ""), getattr(self.web.host, "sites_url", "")) if u)
+        where = "".join(_whereabout(u, ours) for u in locs)
         head = (f"<section class=profile><div class=who>{_avatar(prof, ident, 56)}<div><h2>{_e(prof['name'])}</h2>"
                 + (f"<p class=bio>{_e(prof['bio'])}</p>" if prof["bio"] else "") + "</div></div>"
                 + f"<dl class=whereabouts><dt>ID</dt><dd><code>{_e(ident)}</code></dd>"
                 + (f"<dt>Publishes to</dt><dd><ul class=plain>{where}</ul></dd>" if where else "") + "</dl>"
                 + f"<div class=profile-acts>{acts}</div></section><nav class=person-tabs>{tabs}</nav>")
         return head + body
+
+
+def _whereabout(u: str, ours: tuple[str, ...] = ()) -> str:
+    """One of the places someone says they publish (theirs to say: any address): https, or
+    this server's own addresses (`ours`, http on a test or local server), linked; other plain
+    http only shown, not a link to follow off the page; anything else left out."""
+    if u.startswith("https://") or (u.startswith("http://") and ours and u.startswith(ours)):
+        return f"<li><a href='{_e(u)}' rel='nofollow noopener noreferrer'>{_e(u)}</a></li>"
+    if u.startswith("http://"):
+        return f"<li><span class=muted>{_e(u)}</span> (not https)</li>"
+    return ""
 
 
 class Links(render.Links):

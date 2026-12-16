@@ -80,6 +80,26 @@ class Follows:
         out.pop(self.me, None)
         return out
 
+    def of_one(self, iid: bytes) -> tuple[list[str], bool] | None:
+        """Whether I follow `iid`: (locations, public) or None, as `following()` has it (the
+        box's locations over a public record's), reading only that account's public follow
+        records (an index range) and the box's follows -- no other account's records."""
+        if iid == self.me:
+            return None
+        public = private = None
+        store = self.repo.store
+        for k, _ in store.range("links", *prefix_range(links_prefix("follow", iid)), owner=self.me):
+            e = store.entity(entity_of_key(k))
+            if e and e.live and e.type == FOLLOW and e.record and \
+                    any(rel == "follow" and t == iid for rel, t in e.record.get("links") or []):
+                public = _locs(e.record)
+        for _, who, locs in self._private():
+            if who == iid:
+                private = locs
+        if public is None and private is None:
+            return None
+        return (private if private is not None else public), public is not None
+
     def public(self) -> bool:
         """Whether new follows are public ("publish who I follow")."""
         items = self._items(SETTINGS)

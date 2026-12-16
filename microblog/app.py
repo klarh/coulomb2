@@ -363,6 +363,11 @@ class Microblog:
         """Accounts I follow -> locations (the core's: `coulomb.follows`)."""
         return self.host.follows.following(public)
 
+    def follow_of(self, iid: bytes) -> tuple[list[str], bool] | None:
+        """Whether I follow `iid`: (locations, public), or None (`coulomb.follows`; one account's
+        records, not the whole list)."""
+        return self.host.follows.of_one(iid)
+
     def follow(self, iid: bytes, location: str, recent_days: int | None = None, public: bool | None = None):
         """Follow `iid` at `location` (`coulomb.follows`), reading `recent_days` of their posts
         (None: as this device keeps followed sites, `coulomb.keep`)."""

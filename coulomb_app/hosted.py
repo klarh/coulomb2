@@ -63,6 +63,7 @@ from pathlib import Path
 from coulomb.codec import CodecError, decode, encode
 from coulomb.durable import locked
 from coulomb.loopback import LoopFetcher, LoopNet, reachable
+from coulomb.mentions import written as written_handles
 from coulomb.moderation import ModerationError
 from coulomb.placement import OWNER_HEADER, NotOwner
 from coulomb.serve import PEER, hosted_invite, server_info
@@ -70,6 +71,7 @@ from coulomb.services import Push
 from coulomb.transport import MirrorFetcher
 from coulomb.vault import Vault, VaultError, write_atomic
 from microblog import render
+from microblog.schema import TEXT_MAX as PREVIEW_MAX
 from microblog.text import render_text
 
 from . import choices, pwa, web_metrics
@@ -950,19 +952,31 @@ class Web:
 
     def _preview(self, acct: Account, form: dict):
         """A draft as it will be shown (microblog.text, as posts and messages are drawn): for
-        a compose form's Preview. A post's (as=post): its #tags and @mentions linked as they'll be."""
-        text = _text(form, "text")
-        if form.get("as") != "post":
+        a compose form's Preview. A post's (as=post): its #tags and @mentions linked as they'll be.
+        Only as much as a post or message can hold is drawn (TEXT_MAX: a post's, and chat.app
+        keeps a message's first 4000 too; a longer draft says so),
+        and the account's worker is asked only when there are @handles to look up."""
+        text, post = _text(form, "text"), form.get("as") == "post"
+        note = ""
+        if len(text) > PREVIEW_MAX:
+            note = (f"<p class='flash err'>Too long to post: a post holds at most {PREVIEW_MAX:,} characters, "
+                    f"and this draft has {len(text):,}.</p>" if post else
+                    f"<p class=muted>Only the first {PREVIEW_MAX:,} characters are sent "
+                    f"(this draft has {len(text):,}).</p>")
+            text = text[:PREVIEW_MAX]
+        if not post:
             out = render_text(text)
         else:
-            try:
-                me, at = acct.run(lambda: (acct.p.about()["identity"], acct.p.mentions(text)))
-            except Exception:  # noqa: BLE001 -- (keys only in the browser, say: drawn without the links)
-                me, at = None, {}
+            me, at = acct.identity or None, {}
+            if me is None or written_handles(text):  # (else nothing to look up: no turn on its worker)
+                try:
+                    me, at = acct.run(lambda: (acct.p.about()["identity"], acct.p.mentions(text)))
+                except Exception:  # noqa: BLE001 -- (keys only in the browser, say: drawn without the links)
+                    at = {}
             tags = "/app/people/" + urllib.parse.quote(me or "") + "/tags/"
             out = render_text(text, (lambda t: tags + urllib.parse.quote(t, safe="")) if me else None,
                               at_href=lambda h: "/app/people/" + urllib.parse.quote(at[h]) if h in at else None)
-        return 200, {"Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store"}, out.encode()
+        return 200, {"Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store"}, (note + out).encode()
 
     def _done_before(self, name: str, cid: str) -> bool:
         kv = getattr(self.host, "kv", None)

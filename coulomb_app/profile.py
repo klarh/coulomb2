@@ -1283,6 +1283,19 @@ class Profile(ChatAPI, MicroblogAPI):
                for iid, locs in app.following().items()]
         return sorted(out, key=lambda f: (f["name"].lower(), f["identity"]))
 
+    @api(read_only=True, needs="read-private")
+    def followed(self, identity: IdentityId) -> dict | None:
+        """Whether this identity follows `identity`: {"identity", "name", "location",
+        "locations", "public", "muted"} (as `following`'s entries, with every location),
+        or None. Reads that one account's follow, not the whole list."""
+        app = self.app
+        got = app.follow_of(identity)
+        if got is None:
+            return None
+        locs, public = got
+        return {"identity": identity_text(identity), "name": app.name(identity) or "", "location": (locs or [""])[0],
+                "locations": list(locs), "public": public, "muted": identity in app.muted()}
+
     @api(needs="follow")
     def unfollow(self, identity: IdentityId):
         self.app.unfollow(identity)
