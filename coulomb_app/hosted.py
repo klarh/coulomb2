@@ -35,8 +35,8 @@ none with --open-signup.
 This module is the shell: accounts, signing in and up, sessions, devices,
 passwords, follows (the people both parts use) and the page around. What
 an account does with its identity comes from its parts, the projections
-the server runs (--web-apps): web_social.py (posts, sites, Everyone) and
-web_chat.py (messages).
+the server runs (--web-apps): web_social.py (posts, sites, Everyone),
+web_chat.py (messages) and web_gallery.py (picture posts: the gallery).
 """
 
 from __future__ import annotations
@@ -89,6 +89,8 @@ from .secrets import (
 )
 from .web_chat import CSS as CHAT_CSS
 from .web_chat import Chat
+from .web_gallery import CSS as GALLERY_CSS
+from .web_gallery import Gallery
 from .web_social import Social
 from .webpage import (
     ICON,
@@ -120,7 +122,7 @@ def _asset(name: str) -> bytes:
     return files(__package__).joinpath(name).read_bytes()
 
 
-PAGE_PACKAGES = (__package__, "microblog", "chat")  # (what draws the pages and runs in them)
+PAGE_PACKAGES = (__package__, "microblog", "chat", "gallery")  # (what draws the pages and runs in them)
 
 
 @functools.cache
@@ -165,7 +167,7 @@ def pyodide_worker(config: dict, worker: str) -> bytes:
 # how much an account trusts this server (C.L.7): its own choice, at sign-up and on Devices
 BROWSER_SYNC_S = 20  # (how often an open page's browser device syncs)
 BUNDLED = ("coulomb", "microblog", "chat", "coulomb_app")  # (the Python a browser device runs)
-PARTS = {"social": Social, "chat": Chat}  # (in the order they show)
+PARTS = {"social": Social, "chat": Chat, "gallery": Gallery}  # (in the order they show)
 DONE_NS, DONE_TTL_MS = "web_done", 14 * 86400 * 1000  # (actions sent with an id from a browser's outbox)
 PUBLISH_DELAY_S = 0.3  # an action's changes go out this long after it (its page first; others with it)
 SYNC_EVERY_S = 20  # an account with a page open fetches this often (what's not woken: other servers' sites)
@@ -1501,6 +1503,10 @@ class Web:
         reader = lambda path: BrowserDevice.read_file(self.base / name / "browser", path)
         c = Client(self.base / name, MirrorFetcher(self.fetcher, [self.inbox_url(name)], reader), master=None)
         c.parts.append(lambda app: Reads(self._device(name)))  # (what its browser device reads)
+        if self.has("gallery"):  # (the account's app has the gallery: its records, its pages at gallery/)
+            import gallery
+
+            c.parts.append(gallery.Gallery)
         c.service_net = self.net
         c.aggregator = self.aggregator
         host = self.host
@@ -2509,5 +2515,5 @@ MOD_CSS = (  # (web_admin's: a report, a decision, a notice; their forms in a ro
 
 STYLE = (render.CSS + render.APP_CSS + "main h2{font-size:1.05rem;margin:1.2rem 0 .4rem}"
          "main>h2:first-child{margin-top:.8rem}" ".person-tabs{display:flex;gap:.9rem;margin:.2rem 0 .6rem}.person-tabs a{text-decoration:none}"
-         ".person-tabs a.on{font-weight:600}" + render.PICKER_CSS + CHAT_CSS + NAV_CSS + RAIL_CSS + LIVE_CSS + MOD_CSS
+         ".person-tabs a.on{font-weight:600}" + render.PICKER_CSS + CHAT_CSS + GALLERY_CSS + NAV_CSS + RAIL_CSS + LIVE_CSS + MOD_CSS
          + web_metrics.CSS).encode()

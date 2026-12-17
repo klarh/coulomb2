@@ -374,7 +374,9 @@ followed, plus group members, privately).
 The web front end (`coulomb-serve --web`) is a shell (accounts, sign-in,
 devices, follows; `coulomb_app/hosted.py`) with parts: `social`
 (`web_social.py`) and `chat` (`web_chat.py`: conversations and groups, MLS when the
-server runs a sequencer, else on circles, and rooms), chosen with `--web-apps`.
+server runs a sequencer, else on circles, and rooms) and `gallery` (`web_gallery.py`: its
+own picture posts, with comments, reactions and a page each), chosen with `--web-apps` or
+`[web] apps` in the config; all three by default, and leaving one out turns it off.
 
 People's sites are shown as the front end's own pages, built from their
 verified posts (`/app/people/<id>`: posts, tags, a tag's posts), never their

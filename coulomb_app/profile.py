@@ -57,6 +57,7 @@ from .profile_common import (
     _unb64,
     normalize_location,
 )
+from .profile_gallery import GalleryAPI
 from .profile_microblog import MicroblogAPI
 
 
@@ -117,7 +118,7 @@ def browser_offline() -> bool:
         return False
 
 
-class Profile(ChatAPI, MicroblogAPI):
+class Profile(ChatAPI, MicroblogAPI, GalleryAPI):
     def __init__(self, client, pid: str):
         self.client, self.pid = client, pid
         self.base = client.base / "profiles" / pid
@@ -248,6 +249,10 @@ class Profile(ChatAPI, MicroblogAPI):
         attach(app)
         for make in self.client.parts:
             app.host.add(make(app.host))
+        from gallery import NAV, Gallery
+
+        if app.host.part(Gallery) is None:  # (turned off: the posts pages don't link to it)
+            repo.store.set_config(NAV, False)
         app.host.aggregator = self._aggregator_services()
         return app
 
@@ -975,7 +980,7 @@ class Profile(ChatAPI, MicroblogAPI):
         target = self.target(home)
         app = self.app
         f = round_fetcher(target, self.repo.authority.locations, self.client.fetcher)
-        done = self.repo.sync_publish(f, target, render=lambda _r: app.render(), backoff=0 if WEB else 0.05)
+        done = self.repo.sync_publish(f, target, render=lambda _r: app.host.render(), backoff=0 if WEB else 0.05)
         self.repo.store.leave_at_home(done["written"])  # (when it has a home to read them from)
 
     # --- everyday ----------------------------------------------------------------------------
@@ -1412,7 +1417,7 @@ class Profile(ChatAPI, MicroblogAPI):
         if changed and self.state() == "ready" and self.repo.is_publisher():  # (limited devices build no pages)
             # what arrived can change my pages (replies to my posts, reactions): render them, so the next
             # flush publishes them -- else they'd wait for my next change of my own
-            self.app.render()
+            self.app.host.render()  # (every part's pages: the microblog's, the gallery's)
         return sum(len(getattr(r, "added", ()) or ()) for r in reps.values())
 
 

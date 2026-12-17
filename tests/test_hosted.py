@@ -768,8 +768,54 @@ def test_only_social(tmp_path):
         s.web.stop()
 
 
+def test_the_gallery_tab(tmp_path):
+    s = Server(tmp_path, apps=("social", "chat", "gallery"))
+    try:
+        alice, bob = Browser(s), Browser(s)
+        _, page = alice.post("/app/signup", name="alice", display="Alice", password="correct horse")
+        assert "<span>Gallery</span></a>" in page
+        alice.post("/app/post", text="a feed post", alt="feed pic", files=[("f.png", PNG)])
+        _, page = alice.post("/app/gallery/post", text="a gallery post", alt="the dot", files=[("dot.png", PNG)])
+        assert "a gallery post" in page and "alt='the dot'" in page  # (its own page)
+        status, data = alice.get(re.search(r"<img [^>]*src='([^']+)'", page).group(1))
+        assert status == 200 and data == PNG
+        pid = re.search(r"action=/app/gallery/comment.*?name=on value='([^']+)'", page).group(1)
+        _, grid = alice.get("/app/gallery")
+        assert grid.count("class='g-tile") == 1 and "feed pic" not in grid  # (the feed's posts aren't here)
+        assert "a gallery post" not in alice.get("/app/")[1]  # (nor its posts in the feed)
+        bob.post("/app/signup", name="bob", display="Bob", password="battery staple")
+        follow_by_name(bob, "alice")
+        s.web.sync_all(wait=True)
+        _, grid = bob.get("/app/gallery")
+        assert f"/app/gallery/p/{pid}" in grid and "Alice" in grid
+        here = "/app/gallery/p/" + pid
+        bob.post("/app/gallery/comment", on=pid, text="nice dot", back=here)
+        _, page = bob.post("/app/gallery/react", id=pid, on="1", key="❤️", back=here)
+        assert "nice dot" in page and "❤️" in page
+        follow_by_name(alice, "bob")
+        s.web.sync_all(wait=True)
+        _, page = alice.get(here)
+        assert "nice dot" in page and "Bob" in page
+        _, page = alice.post("/app/gallery/delete", id=pid, photo="1", back=here)
+        assert "No pictures yet" in page
+    finally:
+        s.web.stop()
+
+
+def test_the_gallery_turned_off(server):
+    a = Browser(server)
+    _, page = a.post("/app/signup", name="alice", password="correct horse")  # (social and chat only)
+    assert "Gallery" not in page
+    assert a.get("/app/gallery")[0] == 404
+    assert a.go("POST", "/app/gallery/post", {"text": "hi"})[0] == 404
+    acct = server.web.accounts["alice"]
+    import gallery
+    assert acct.pool.submit(lambda: acct.p.app.host.part(gallery.Gallery)).result() is None
+    assert acct.pool.submit(lambda: acct.p.gallery_on()).result() is False
+
+
 def test_unknown_part(tmp_path):
-    with pytest.raises(ValueError, match="social, chat"):
+    with pytest.raises(ValueError, match="social, chat, gallery"):
         Server(tmp_path, apps=("forum",))
 
 

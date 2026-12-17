@@ -38,8 +38,10 @@ with no app: accounts sign up (with an invite, or none with
 an app as another device; each is an identity whose device lives on the
 server (coulomb_app/hosted.py). Signed-in accounts sync in the
 background; sign-ins are remembered across restarts (--web-remember-days).
---web-apps chooses its parts: social (posts, sites, Everyone) and chat
-(messages); both by default.
+--web-apps chooses its parts: social (posts, sites, Everyone), chat
+(messages) and gallery (picture posts, with their own pages at each
+site's gallery/); all three by default. A server without "gallery" shows
+no Gallery tab, and its accounts' sites have no gallery pages.
 
 --config FILE reads the same settings from a TOML file (flags given on the
 command line win; relative paths are from the file's folder):
@@ -70,7 +72,7 @@ command line win; relative paths are from the file's folder):
     enabled = true
     dir = "web"
     remember_days = 30
-    apps = ["social", "chat"]
+    apps = ["social", "chat", "gallery"]
 
     [tls]
     cert = "cert.pem"
@@ -784,8 +786,8 @@ def parse_args(argv=None):
                         "(e.g. 'uvx --from coulomb==0.9 coulomb-app'; coulomb_app.archive)")
     p.add_argument("--web-remember-days", type=int, default=30, metavar="N",
                    help="--web keeps browsers signed in for N days, across restarts (0: 12 hours, until a restart)")
-    p.add_argument("--web-apps", default="social,chat", metavar="A,B",
-                   help="--web's parts: social (posts, sites, Everyone), chat (messages)")
+    p.add_argument("--web-apps", default="social,chat,gallery", metavar="A,B",
+                   help="--web's parts: social (posts, sites, Everyone), chat (messages), gallery (picture posts)")
     p.add_argument("--web-browser-device", action="store_true",
                    help="--web's pages run each account's browser device (messages in the page, design C.L.7; "
                         "loads Pyodide, see --web-pyodide)")

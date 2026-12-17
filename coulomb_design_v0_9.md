@@ -4236,8 +4236,10 @@ is applied by the app at query time, over the built look, and never reaches a pu
 ### C.H.8 The gallery
 
 Its own projection, not a view of the microblog: a part (C.X.9) whose `site` is `gallery/`, with
-its own schema, settings and look rule. It reads the same post records, so a photo posted once
-appears in both. Its pages are an identity's images in a CSS grid
+its own record types, schema, settings and look rule. Its posts are picture posts
+(`coulomb.gallery.photo@1`), with their own comments (`comment@1`, answers one level deep) and
+reactions (`react@1`); a microblog post with pictures stays in the feed and is not in the gallery,
+and a picture post is not in the feed (2026-12-17, superseding the shared-records plan). Its pages are an identity's images in a CSS grid
 (`grid-auto-flow: dense`), with projection settings for columns, gap, default `fit` and order.
 
 | Key | Values | Guess |
@@ -4288,13 +4290,26 @@ appears in both. Its pages are an identity's images in a CSS grid
   as above. They are not separate versioned rules: the card rule's revision covers them, and
   `microblog.features_off` and `microblog.look_defaults` are `PAGE_CONFIG` keys, so changing either
   renders the site once rather than only the posts with that `syntax` link.
-- **Gallery listing:** a written item with an image carries `["media", "image"]`, and the gallery
-  pages over that link (boundary-keyed, as the feed). Posts written before this change join the
-  gallery when edited. The gallery renders with `sync_outputs` on every device (its pages are
-  memoized, so a change re-renders the pages it touches); it needs no routes of its own. While it
-  is attached the microblog's pages link to it (`microblog.nav_gallery`).
+- **Gallery listing (superseded 2026-12-17):** the first build paged over microblog posts with an
+  `["media", "image"]` link. The gallery now pages over its own picture posts instead (below); the
+  microblog still writes that link, which nothing reads now.
+- **Gallery as its own projection (2026-12-17):** `gallery/schema.py` holds the types
+  (`photo@1` with a caption, 1–10 images and hints; `comment@1` on a photo, `reply_to` a top-level
+  comment; `react@1` keyed like the microblog's) and links `gallery.on`, `gallery.reply`,
+  `gallery.react`. The part writes (`post`, `edit`, `comment`, `react`, `delete`), reads those three
+  types of everyone followed, and has views for an app (`feed`: me and those followed, or one
+  owner, newest first; `photo`: the images, reactions and comments with their answers). The site
+  has the grid (`gallery/index.html`, `gallery/page/*`) and a page per post (`gallery/p/<id>.html`)
+  with its comments. `Profile` (`GalleryAPI`) exposes `photo_post`, `photo_edit`, `photo_comment`,
+  `photo_react`, `photo_delete`, `photos` and `photo`, and renders every part on sync.
+- **On or off:** the hosted web app's parts are `social`, `chat` and `gallery`, set by `[web] apps`
+  in the config or `--web-apps`; all three by default. With `gallery` the app has a Gallery tab
+  (`/app/gallery`: grid and composer; `/app/gallery/p/<id>`; `/app/gallery/people/<id>`) and each
+  account's app attaches the part; without it there is no tab and no part, and the microblog's
+  pages drop their gallery link. Turning it off leaves pages already published under `gallery/`.
 - **Gallery look:** spans `1x1`, `2x1`, `1x2`, `2x2` (guessed `2x1` when `w ≥ 1.8 h`, `1x2` when
   `h ≥ 1.8 w`); `fit` defaults to `square`; `gallery.stack` defaults to true (one tile per post,
   its cover, with a count), false gives each image a tile. `feature` draws a tile at `2x2`.
-- **Not yet:** the `row` span, `srcset` from `variants`, `["hint", ...]` links, and the web
+- **Not yet:** gallery notifications, comments from people not followed, the gallery in the static
+  and browser-device shells, the `row` span, `srcset` from `variants`, `["hint", ...]` links, and the web
   composer's controls for hints, images' looks and articles (the API takes them).
