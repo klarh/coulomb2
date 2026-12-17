@@ -4075,3 +4075,182 @@ owner's devices), only until that time, and then forgets it (the owner may `revo
   in `udta` and `meta` boxes (and XMP in a `uuid` box). Each becomes a `free` box of the same size,
   zeroed, so nothing moves and the offsets into the media data stay right. Frames aren't decoded.
   WebM isn't taken yet.
+
+## C.H — How things look: hints, render features and layouts
+
+**Status: designed, not built.** Nothing here changes the wire format; every new field is an
+app field (§II.9) or a new record type.
+
+**The thesis.** How an item looks is built like everything else: a pure rule reads its inputs
+through `Ctx` and the engine rebuilds exactly what a change touches (§9, C.X). Five layers say
+how an item should look; one rule per projection resolves them into a small, checked map; and
+rendering turns that map into a fixed vocabulary of tags and CSS classes. No layer carries CSS,
+HTML or code, so the CSP (`microblog/views.py`: no inline style, scripts only from the site)
+stays as it is, and a projection that doesn't understand a key ignores it.
+
+### C.H.1 What exists today
+
+- **Text:** `microblog/text.py` renders one markdown subset for posts and messages (paragraphs,
+  emphasis, code, quotes, lists, links, tags, mentions), built from escaped text only: no tag or
+  attribute from user content reaches a page. No headings, inline images or math.
+- **Cards:** `microblog/render.py` draws a card the same way on the published site and in the web
+  front end; what differs is behind `Links`. One stylesheet.
+- **Images:** a post's `embeds` are its own blobs (`{"id", "mime", "alt"}`, with `chunks` and
+  `variants` per C.X.13); at most 4 images (`coulomb/media.py`) and 4,000 characters of text
+  (`microblog/schema.py`). Only `variants` carry `w` and `h`. `repo.put` accepts other keys on an
+  embed, but `microblog.card-data@1` keeps only `id`, `alt` and `mime`.
+- **Settings:** a site's settings are sealed in the own box and copied into engine config
+  (`MicroblogApp._set_setting`). On a shallow device a change to a `PAGE_CONFIG` key renders the
+  whole site once; otherwise routes follow index changes only (`views.routes`).
+- **Parts** (C.X.9) write under their own folder; "a gallery's could be `gallery/`".
+
+### C.H.2 Five layers, highest first
+
+| Layer | Who | Where it lives | Reaches |
+|---|---|---|---|
+| 1. Reader | the person reading | device state | the app's own views only: a static page can't know its reader |
+| 2. Curator | whoever shows the item | a `coulomb.presentation@1` record of their own | their own pages |
+| 3. Author, this item | the item's author | `hints` on the record, and keys on each embed | everywhere the item is shown |
+| 4. Author's defaults | the item's author | per-projection defaults in the box settings | the author's own site |
+| 5. Projection's guesses | code | the projection's schema (C.H.4) | everywhere |
+
+A curator is usually the site's owner restyling their own post without editing it, but it can be
+anyone showing anyone's item (a gallery of followed photographers). Another person's layer 3 is a
+suggestion on my pages: the projection caps it (C.H.7).
+
+### C.H.3 What the author writes
+
+**On the record** (signed with it, erased with it, sealed with it in a circle):
+
+```python
+{"type": "coulomb.microblog.post@1", "text": "...",
+ "hints": {"weight": "article", "feature": True, "gallery.span": "1x2"},
+ "links": [["syntax", "math"], ["hint", "weight=article"], ...],
+ "embeds": [{"id": oid, "mime": "image/jpeg", "alt": "...", "w": 6000, "h": 2000,
+             "fit": "original", "focus": [0.5, 0.3]}]}
+```
+
+- **`hints`:** a map of text keys to small values (text, integer, boolean, or a list of up to 4
+  of these), at most 32 keys. Two kinds of key:
+  - *shared vocabulary*, which each projection reads its own way: `weight` (`glance`, `note`,
+    `article`), `feature` (pin or hero), `tone`;
+  - *namespaced* keys only one projection reads: `gallery.span`, `gallery.stack`,
+    `microblog.collapse`. Others ignore them (as browsers ignore another vendor's CSS prefix).
+- **On each embed:** `w` and `h` (the device knows them from the canvas or image API that already
+  makes `variants`), `fit` (`original`, `square`, `4:5`, `16:9`), `focus` (`[x, y]` in 0..1), and
+  `role` (`cover`, `gallery`, `inline`).
+- **`syntax` links:** the render features the text uses beyond the base subset, as links
+  (`["syntax", "math"]`), so the core `links` index answers "every post of mine that uses math"
+  and a feature turned on or off re-renders only those (C.H.6). Searchable hints may be links too
+  (`["hint", "weight=article"]`), so "my long posts" is a range read.
+- **Long text:** `post@1` stays short. `coulomb.microblog.article@1` adds `title`, a larger text
+  limit, and inline images placed by markdown image syntax whose target is `embed:N` (an index into
+  `embeds`, so deletion and erasure stay as they are).
+- **Text first:** a record must read sensibly with every hint ignored: bridges (C.L.4), feed
+  readers and old clients see only the text and images.
+
+**Presentation records** (later):
+
+```python
+{"type": "coulomb.presentation@1", "links": [["style", target]],
+ "hints": {...}, "embeds_hints": [{...}, ...]}
+```
+
+Owned by the curator, published, deleted and routed like any record. The `style` link lets a
+projection read every presentation record about an item with one range read, and lets routes
+re-render the pages that show it.
+
+### C.H.4 Schemas and the look rule
+
+Each projection declares, as part of its declarations (C.X.4), a **schema**: for each key, its
+allowed values, its default, whether layers other than the author's may set it, its cap for others'
+items, and how to guess it (a function of the record, its embeds' `w`/`h`, text length, image
+count). The composer builds its controls from the schemas of the projections the site runs.
+
+One pure rule per projection resolves an item:
+
+```python
+@eng.rule("gallery.look@1")
+def look(ctx, eid) -> dict:          # e.g. {"span": "row", "fit": "original", "focus": "c-t"}
+    ...
+```
+
+It reads the record (layer 3), the presentation records linked to it (layer 2), the author's
+defaults (layer 4, config) and the schema's guesses (layer 5); drops unknown keys and values the
+schema doesn't allow; and applies caps. Cards and pages read the look, never the raw hints. A
+changed hint recomputes one look; early cutoff stops there when the result is the same. Layer 1
+is applied by the app at query time, over the built look, and never reaches a published page.
+
+### C.H.5 Rendering
+
+1. **Parse** with the base subset plus the features the item's `syntax` links name *and* the site
+   has on, into a fixed set of node types (paragraph, heading, list, quote, code, image, math,
+   footnote, ...).
+2. **Feature rules** turn nodes into HTML. A feature is a built-in rule with a versioned ID
+   (`md.headings@1`, `md.footnotes@1`, `md.math@1`), so turning one on or bumping it rebuilds what
+   used it (C.F's revisions and `touch_config`). Features are curated: §0 makes a standard
+   language for third-party build rules a non-goal. A sandboxed form (WASM) can come later.
+3. **Output** is built the way `text.py` builds it today: from escaped text and a fixed set of
+   tags and attributes, never by sanitizing HTML. Looks become classes from a fixed set
+   (`span-1x2`, `row`, `fit-square`, `focus-c-t`), all in `style.css`.
+4. **Math** renders to MathML at build time, in Python: no script, no fonts, the CSP unchanged,
+   and it runs on every device that builds (C.D), the Pyodide build included. KaTeX would need a
+   JS runtime at build time or `site.js` at read time.
+5. **A feature the site lacks** (an imported post uses math, my site doesn't run it): the source
+   of that node shows as code. Nothing is dropped silently.
+
+### C.H.6 Routes and rebuilds
+
+- Hints on the record change the record: the existing routes for an edited post cover them.
+- A presentation record is a new type with a `style` link: routes add the pages showing its
+  target.
+- A render feature turned on or off: the posts with that `syntax` link (one range read), not the
+  whole site. The author's defaults for a projection are a `PAGE_CONFIG` key of that projection.
+- A new page type gets a route, and `test_shallow_phone_renders_exactly_the_full_site` (or its
+  gallery twin) checks it.
+
+### C.H.7 Others' items
+
+- Another author's hints are suggestions on my pages: the schema caps them (no `feature`, no
+  `row` span in my feed unless I allow it), and my presentation records override them.
+- Their images show only where they do today (`SiteLinks.image`: the owner's own images on a
+  published site); a gallery of others' photos links to their sites or uses what a curator
+  mirrors with provenance (§8).
+- Hints in a sealed record stay sealed with it; a circle's projections resolve looks in their
+  sealed engine (C.C.6, C.X.3), so the private book holds them.
+
+### C.H.8 The gallery
+
+A part (C.X.9) whose `site` is `gallery/`: pages of an identity's images in a CSS grid
+(`grid-auto-flow: dense`), with projection settings for columns, gap, default `fit` and order.
+
+| Key | Values | Guess |
+|---|---|---|
+| `gallery.span` | `1x1`, `1x2`, `2x1`, `2x2`, `row` | `row` when `w/h ≥ 2`, `1x2` when `h/w ≥ 1.6`, else `1x1` |
+| `fit` | `original`, `square`, `4:5`, `16:9` | the projection's default |
+| `focus` | 3×3 grid: `l-t` … `r-b` | `c-c` |
+| `gallery.stack` | boolean: a post's images as one tile | false |
+
+- `focus` is snapped to the nearest of nine positions so it becomes a class; any finer and the
+  CSP would need inline styles.
+- Layout is per page: pages are boundary-keyed (C.F), so a span change changes one page, never the
+  pages after it.
+- Thumbnails are the record's `variants` (made by the posting device, C.X.13), used as `srcset`;
+  the build makes none.
+
+### C.H.9 Order of work
+
+1. `w` and `h` on embeds (set by the clients that already make `variants`); `card-data` passes
+   embed keys and `hints` through.
+2. `hints`, the schema shape, and the look rule for layers 3–5 in the microblog.
+3. The gallery part: spans, panoramas, fit and focus.
+4. `article@1`, headings and inline images; then footnotes; then math (MathML).
+5. Presentation records (layer 2); reader preferences in the app (layer 1).
+
+### C.H.10 Open
+
+- Long text as `article@1`, or a larger `post@1` with inline images?
+- MathML at build time (proposed), or KaTeX in the browser through `site.js`?
+- The gallery as its own part (proposed), or a view of the microblog?
+- An unknown feature in someone else's post: source as code (proposed), or plain text?
+- Caps on others' hints: per projection in its schema (proposed), or one site-wide setting?
