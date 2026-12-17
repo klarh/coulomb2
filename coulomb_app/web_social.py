@@ -333,7 +333,7 @@ class Social(Part):
         here = "/app/post/" + urllib.parse.quote(eid)
         links = Links(self, sess, here, acct, thread=True)
         anc = "".join(render.card_html(c, links) for c in v["ancestors"])
-        focus = render.card_html(v["focus"], Links(self, sess, here, acct)) if v["focus"] else ""
+        focus = render.card_html(v["focus"], Links(self, sess, here, acct), full=True) if v["focus"] else ""
         n = render.tree_size(v["tree"])
         tree = render.tree_html(v["tree"], links)
         return ((f"<div class=ancestors>{anc}</div>" if anc else "") + f"<div class=focus>{focus}</div>"

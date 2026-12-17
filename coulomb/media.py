@@ -24,6 +24,7 @@ import struct
 
 IMAGE_MAX = 8 * 1024 * 1024  # bytes per image
 IMAGES_PER_POST = 4
+ARTICLE_IMAGES = 16
 ALT_MAX = 1000
 MIMES = ("image/png", "image/jpeg", "image/gif", "image/webp")
 
@@ -66,6 +67,66 @@ def check_alt(alt) -> str:
     if len(alt) > ALT_MAX:
         raise MediaError(f"image descriptions can be at most {ALT_MAX} characters")
     return alt
+
+
+def dimensions(data: bytes) -> tuple[int, int] | None:
+    """(width, height) as the image is shown (a JPEG's EXIF orientation applied), read from its
+    header alone; None when the header doesn't say. Pages reserve the space before the image
+    loads, and layouts (a panorama row, a tall tile) are chosen from it."""
+    try:
+        mime = sniff(data)
+        if mime == "image/png" and data[12:16] == b"IHDR":
+            w, h = struct.unpack(">II", data[16:24])
+        elif mime == "image/gif":
+            w, h = struct.unpack("<HH", data[6:10])
+        elif mime == "image/webp":
+            w, h = _webp_size(data)
+        elif mime == "image/jpeg":
+            w, h = _jpeg_size(data)
+        else:
+            return None
+    except (IndexError, struct.error, ValueError):
+        return None
+    return (w, h) if 0 < w <= 1 << 16 and 0 < h <= 1 << 16 else None
+
+
+def _webp_size(d: bytes) -> tuple[int, int]:
+    kind = d[12:16]
+    if kind == b"VP8X":
+        return 1 + int.from_bytes(d[24:27], "little"), 1 + int.from_bytes(d[27:30], "little")
+    if kind == b"VP8L":
+        b = int.from_bytes(d[21:25], "little")
+        return 1 + (b & 0x3FFF), 1 + ((b >> 14) & 0x3FFF)
+    if kind == b"VP8 " and d[23:26] == b"\x9d\x01\x2a":
+        w, h = struct.unpack("<HH", d[26:30])
+        return w & 0x3FFF, h & 0x3FFF
+    raise ValueError("no size")
+
+
+def _jpeg_size(d: bytes) -> tuple[int, int]:
+    i, orient, size = 2, 1, None
+    while i + 4 <= len(d):
+        if d[i] != 0xFF:
+            raise ValueError("expected a marker")
+        m = d[i + 1]
+        if m == 0xFF:
+            i += 1
+            continue
+        if m in (0x01, *range(0xD0, 0xD8)):
+            i += 2
+            continue
+        if m in (0xD9, 0xDA):
+            break
+        (n,) = struct.unpack(">H", d[i + 2:i + 4])
+        if m == 0xE1:
+            orient = max(orient, _orientation(d[i + 4:i + 2 + n]))
+        elif m in (*range(0xC0, 0xC4), *range(0xC5, 0xC8), *range(0xC9, 0xCC), *range(0xCD, 0xD0)):
+            h, w = struct.unpack(">HH", d[i + 5:i + 9])
+            size = (w, h)
+        i += 2 + n
+    if size is None:
+        raise ValueError("no frame header")
+    return (size[1], size[0]) if orient >= 5 else size
 
 
 # --- PNG ----------------------------------------------------------------------------------

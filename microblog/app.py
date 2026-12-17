@@ -45,15 +45,17 @@ from coulomb.repo import Repo
 from coulomb.sync import ALL, Selection, subscriptions
 from coulomb.transport import Fetcher, FetchError
 
+from . import look as look_mod
 from . import schema, syndication
-from .schema import LIKE, POST, PROFILE, REACT, REPOST, first_oid, link_targets
+from .schema import ARTICLE, LIKE, POST, PRESENTATION, PROFILE, REACT, REPOST, WRITTEN, first_oid, link_targets
 
-PAGE_CONFIG = {"microblog.webmention", "microblog.bridgy"}  # (in every page: a change re-renders all, as a profile change does)
+PAGE_CONFIG = {"microblog.webmention", "microblog.bridgy", "microblog.features_off", "microblog.look_defaults"}  # (in every page: a change re-renders all, as a profile change does)
 SETTINGS, MUTE = "microblog.settings@1", "microblog.mute@1"
 DRAFT = "microblog.draft@1"  # {"text", "reply_to"?, "quote"?} in the box
 LABELER = "microblog.labeler@1"  # {"who", "locations", "actions": {value: action}} in the box (C.A.5)
 OWN_TYPES = (SETTINGS, MUTE, DRAFT, LABELER)  # (in the own box: `_mine`)
 from . import render
+from .text import FEATURES
 from .render import FEED_DEPTH, FEED_WIDTH, HEART, TREE_DEPTH
 from .views import ATOM_ENTRIES, make_engine, post_path
 
@@ -61,6 +63,19 @@ DAY_MS = 86_400_000
 KEPT = keep.Kind("public_text", "Posts you follow", False, sizes=False)  # (a time window read of each follow)
 MORE_TTL_S = 300  # replies from people not followed (an aggregator's): kept this long
 NOTIFY_RELS = ("reply", "quote", "mention", "like", "repost", "react", "follow")
+
+
+def _clean_images(images) -> list[tuple]:
+    """[(bytes, mime, alt[, look])] -> [(clean bytes, mime, alt, embed keys)]: metadata stripped
+    (`media.clean`), the size as shown read from the header, the look checked."""
+    out = []
+    for img in images:
+        data, _mime, alt, *rest = img
+        clean, mime = media.clean(data)
+        look = look_mod.check_embed_look(rest[0] if rest else None)
+        size = media.dimensions(clean)
+        out.append((clean, mime, media.check_alt(alt), {**({"w": size[0], "h": size[1]} if size else {}), **look}))
+    return out
 
 
 @dataclass
@@ -105,6 +120,7 @@ class Microblog:
         locs = repo.authority.locations
         self.store.set_config("microblog.base_url", locs[0] if locs else None)
         self._syndication_config(self.settings()["syndication"])
+        self._look_config(self.settings()["look"])
 
     # --- profile and posting --------------------------------------------------------------
 
@@ -125,17 +141,19 @@ class Microblog:
         return self.host.profiles.set(name, bio, avatar, remove_avatar)
 
     def post(self, text: str, reply_to: bytes | None = None, quote: bytes | None = None,
-             images: list[tuple[bytes, str, str]] = (), circle: bytes | None = None) -> bytes:
+             images: list[tuple] = (), circle: bytes | None = None, hints: dict | None = None) -> bytes:
         """Create a post. images: [(bytes, mime, alt)]: each is checked and
         stripped of metadata (`media.clean`; the type comes from the bytes,
         the given mime is ignored) and stored as a blob of this identity, so
         it's published with everything else. Replies inherit the parent's
         thread root when we hold the parent; @c1i… mentions become `mention`
         links. `circle`: sealed to that circle instead of public (C.C.6);
-        replies to and quotes of a circle post are in its circle."""
+        replies to and quotes of a circle post are in its circle. An image may
+        carry a fourth element, its look ({"fit", "focus", "role"}: microblog.look);
+        `hints`: how the post looks (design C.H)."""
         if len(images) > media.IMAGES_PER_POST:
             raise media.MediaError(f"at most {media.IMAGES_PER_POST} images per post")
-        cleaned = [(*media.clean(data), media.check_alt(alt)) for data, _mime, alt in images]
+        cleaned = _clean_images(images)
         if not text.strip() and not cleaned and quote is None:
             raise ValueError("empty post")
         mentions, at = self.resolve_mentions(text)
@@ -149,13 +167,29 @@ class Microblog:
             if reply_to is not None:
                 got = self.repo.circles.find(reply_to)
                 root = first_oid(got[1]["inner"], "root") if got else None
-            return cp.post(circle, text, reply_to, root, quote, mentions, cleaned, at)
+            return cp.post(circle, text, reply_to, root, quote, mentions, cleaned, at, hints)
         root = None
         if reply_to is not None:
             parent = self.store.entity(reply_to)
             root = first_oid(parent.record, "root") if parent and parent.record else None
-        embeds = [{"id": self.repo.put_blob(data), "mime": mime, "alt": alt} for data, mime, alt in cleaned]
-        return self.repo.create(schema.post(text, reply_to, root, quote, mentions, embeds, at))
+        embeds = [{"id": self.repo.put_blob(data), "mime": mime, "alt": alt, **look}
+                  for data, mime, alt, look in cleaned]
+        return self.repo.create(schema.post(text, reply_to, root, quote, mentions, embeds, at, hints))
+
+    def article(self, title: str, text: str, images: list[tuple] = (), hints: dict | None = None,
+                circle: bytes | None = None) -> bytes:
+        """Write an article: long text with a title, shown whole on its own page and collapsed
+        in feeds (`microblog.collapse`). Its images are placed in the text by
+        `![alt](embed:N)` (N counts from 0); ones not placed show after the text."""
+        if len(images) > media.ARTICLE_IMAGES:
+            raise media.MediaError(f"at most {media.ARTICLE_IMAGES} images per article")
+        cleaned = _clean_images(images)
+        mentions, at = self.resolve_mentions(text)
+        if circle is not None:
+            return self.circle_posts.article(circle, title, text, mentions, cleaned, at, hints)
+        embeds = [{"id": self.repo.put_blob(data), "mime": mime, "alt": alt, **look}
+                  for data, mime, alt, look in cleaned]
+        return self.repo.create(schema.article(title, text, mentions, embeds, at, hints))
 
     # --- mentions ---------------------------------------------------------------------------
 
@@ -170,21 +204,37 @@ class Microblog:
         """(identities, at map) for a text's @handles (`coulomb.mentions.resolve`)."""
         return core_mentions.resolve(text, self.handles, keep)
 
-    def edit_post(self, eid: bytes, text: str) -> bytes:
-        """Change a post's text, keeping what it replies to, quotes and shows
-        (tags and mentions follow the new text). Readers see "edited"."""
+    def edit_post(self, eid: bytes, text: str | None = None, hints: dict | None = None,
+                  images: list[dict] | None = None, title: str | None = None) -> bytes:
+        """Change a post's (or an article's) text, hints, images' looks ([{"fit", "focus",
+        "role"}], one per image, in order) or title, keeping what it replies to, quotes and
+        shows (tags and mentions follow the new text). Readers see "edited". None: unchanged."""
         cid = self.circle_posts.of(eid)
         if cid is not None:
-            return self.circle_posts.edit(cid, eid, text, *self.resolve_mentions(text, self.circle_posts.at(cid, eid)))
+            return self.circle_posts.edit(cid, eid, text, hints=hints, images=images, title=title)
         e = self.store.entity(eid)
-        if owner_of(eid) != self.me or e is None or not e.live or (e.record or {}).get("type") != POST:
+        if owner_of(eid) != self.me or e is None or not e.live or (e.record or {}).get("type") not in WRITTEN:
             raise ValueError("can only edit your own posts")
-        old = e.record
-        if not text.strip() and not old.get("embeds") and first_oid(old, "quote") is None:
-            raise ValueError("empty post")
+        return self.repo.edit(eid, self._edited(e.record, text, hints, images, title))
+
+    def _edited(self, old: dict, text, hints, images, title) -> dict:
+        text = old.get("text", "") if text is None else text
+        hints = old.get("hints") if hints is None else hints
+        embeds = list(old.get("embeds") or ())
+        if images is not None:
+            if len(images) != len(embeds):
+                raise ValueError(f"one look for each of the {len(embeds)} images")
+            embeds = [{**{k: v for k, v in emb.items() if k not in ("fit", "focus", "role")},
+                       **look_mod.check_embed_look(lk)} for emb, lk in zip(embeds, images)]
         mentions, at = self.resolve_mentions(text, at_map(old))
-        return self.repo.edit(eid, schema.post(text, first_oid(old, "reply"), first_oid(old, "root"),
-                                               first_oid(old, "quote"), mentions, old.get("embeds") or (), at))
+        if old.get("type") == ARTICLE:
+            return schema.article(old.get("title", "") if title is None else title, text, mentions, embeds, at, hints)
+        if title is not None:
+            raise ValueError("only an article has a title")
+        if not text.strip() and not embeds and first_oid(old, "quote") is None:
+            raise ValueError("empty post")
+        return schema.post(text, first_oid(old, "reply"), first_oid(old, "root"), first_oid(old, "quote"),
+                           mentions, embeds, at, hints)
 
     def react(self, target: bytes, key: str, on: bool = True) -> bytes | None:
         """Add (or, with on=False, take back) a reaction to a post."""
@@ -266,8 +316,63 @@ class Microblog:
             synd = syndication.clean(got.get("syndication"))
         except ValueError:  # (a device that set it in a newer way: off here)
             synd = {}
+        lk = got.get("look") if isinstance(got.get("look"), dict) else {}
+        off = lk.get("features_off")
         return {"labeling": bool(got.get("labeling")),
-                "syndication": synd}
+                "syndication": synd,
+                "look": {"defaults": look_mod.clean_hints(lk.get("defaults")),
+                         "features_off": sorted({f for f in off if f in FEATURES}) if isinstance(off, list) else []}}
+
+    # --- how things look (design C.H) -------------------------------------------------------
+
+    def set_look(self, defaults: dict | None = None, features_off: list | None = None):
+        """My site's look: hints for my own items that set none (`look.MICROBLOG`'s keys: the
+        defaults layer), and render features to leave off (text.FEATURES: drawn as plain text).
+        None: unchanged. Every page shows them, so a change re-renders the site."""
+        was = self.settings()["look"]
+        new = {"defaults": was["defaults"] if defaults is None else look_mod.check_hints(defaults),
+               "features_off": was["features_off"] if features_off is None else sorted(set(features_off))}
+        bad = set(new["features_off"]) - set(FEATURES)
+        if bad:
+            raise ValueError(f"unknown features: {', '.join(sorted(bad))}")
+        self._set_setting(look=new)
+        self._look_config(new)
+
+    def _look_config(self, lk: dict):
+        self.store.set_config("microblog.look_defaults", lk.get("defaults") or None)
+        self.store.set_config("microblog.features_off", lk.get("features_off") or None)
+
+    def reader_look(self) -> dict:
+        """How I like to read, on this device only (the reader layer: over everyone's hints)."""
+        return look_mod.clean_hints(self.store.state("microblog.reader_look"))
+
+    def set_reader_look(self, hints: dict | None):
+        self.store.set_state("microblog.reader_look", look_mod.check_hints(hints) if hints else None)
+
+    def present(self, target: bytes, hints: dict | None = None, images: list[dict] | None = None) -> bytes | None:
+        """How `target` (mine or anyone's) shows on my pages, over its author's hints (the
+        curator layer): hints, and a look for each image ([{"fit", "focus", "role"}], in order).
+        Nothing given: back to the author's. Keeps one record per item. Returns its id, or None."""
+        if self.circle_posts.of(target) is not None:
+            raise ValueError("a circle's posts show as their authors wrote them")
+        old = [e for e in self._mine("links", links_prefix("style", target), PRESENTATION)]
+        if not hints and not images:
+            with self.repo.batch():
+                for e in old:
+                    self.repo.delete(e.id)
+            self.engine.refresh()
+            return None
+        rec = schema.presentation(target, hints, images)
+        if old:
+            with self.repo.batch():
+                for e in old[1:]:
+                    self.repo.delete(e.id)
+                self.repo.edit(old[0].id, rec)
+                pid = old[0].id
+        else:
+            pid = self.repo.create(rec)
+        self.engine.refresh()
+        return pid
 
     # --- open-web syndication (optional, see `syndication`) ----------------------------------
 
@@ -289,9 +394,12 @@ class Microblog:
         self.store.set_config("microblog.bridgy", s.get("bridgy") or None)  # (None: as if never set)
 
     def _newest_post_ms(self) -> int:
-        rows = self.store.range("time", *prefix_range(time_prefix(POST)), owner=self.me, reverse=True, limit=1)
-        e = self.store.entity(entity_of_key(rows[0][0])) if rows else None
-        return e.entry["m"] if e else 0
+        out = 0
+        for t in WRITTEN:
+            rows = self.store.range("time", *prefix_range(time_prefix(t)), owner=self.me, reverse=True, limit=1)
+            e = self.store.entity(entity_of_key(rows[0][0])) if rows else None
+            out = max(out, e.entry["m"] if e else 0)
+        return out
 
     def syndicate(self, log=None) -> dict:
         """After a publish: ping the hub if the feed changed, and send webmentions
@@ -320,13 +428,15 @@ class Microblog:
             return out
         upto = self.store.state("syndication.sent_upto", 0)
         new = []
-        for k, _ in self.store.range("time", *prefix_range(time_prefix(POST)), owner=self.me, reverse=True,
-                                     limit=ATOM_ENTRIES):
-            e = self.store.entity(entity_of_key(k))
-            if e is None or e.entry["m"] <= upto:
-                break
-            if e.live and e.record:
-                new.append(e)
+        for t in WRITTEN:
+            for k, _ in self.store.range("time", *prefix_range(time_prefix(t)), owner=self.me, reverse=True,
+                                         limit=ATOM_ENTRIES):
+                e = self.store.entity(entity_of_key(k))
+                if e is None or e.entry["m"] <= upto:
+                    break
+                if e.live and e.record:
+                    new.append(e)
+        new.sort(key=lambda e: e.entry["m"], reverse=True)
         for e in reversed(new):
             source = base + post_path(e.id)
             sends = []
@@ -518,7 +628,7 @@ class Microblog:
     def _windowed(self, iid: bytes, days: int) -> list[Selection]:
         # day-aligned so the selection (and thus a re-walk) changes at most daily
         since = max(0, (self.repo.clock() - days * DAY_MS) // DAY_MS * DAY_MS)
-        sels = [Selection("time", time_prefix(t), ckey(t, since)) for t in (POST, REPOST)]
+        sels = [Selection("time", time_prefix(t), ckey(t, since)) for t in (*WRITTEN, REPOST)]
         sels.append(Selection("time", time_prefix(PROFILE)))
         sels += [Selection("links", links_prefix(rel, self.me)) for rel in NOTIFY_RELS]
         return sels
@@ -529,7 +639,7 @@ class Microblog:
         posts and reposts, and the profile. Older pages show what it holds.
         The personal box and the keyrings come whole (C.B.5: they're small)."""
         since = max(0, (self.repo.clock() - days * DAY_MS) // DAY_MS * DAY_MS)
-        sels = [Selection("time", time_prefix(t), ckey(t, since)) for t in (POST, REPOST)]
+        sels = [Selection("time", time_prefix(t), ckey(t, since)) for t in (*WRITTEN, REPOST)]
         return sels + [Selection("time", time_prefix(PROFILE)), *self.repo.private_selections()]
 
     # --- what's read (C.X.4: one reader among the host's parts) ----------------------------
@@ -698,7 +808,7 @@ class Microblog:
         locs = list(locs) or self._stranger_locs.get(owner, [])
         r = lookup(self.store, eid, self._fetcher(), locs, self.lookups)
         rec = r.record if r.status == LIVE and isinstance(r.record, dict) else None
-        if rec is None or rec.get("type") != POST:
+        if rec is None or rec.get("type") not in WRITTEN:
             return None
         if reply_to is not None and reply_to not in link_targets(rec, "reply"):
             return None  # (the pointer has to match what the author signed)
@@ -708,15 +818,16 @@ class Microblog:
         text = str(rec.get("text", ""))
         liked = bool(self._mine("links", links_prefix("like", eid), LIKE))
         card = {"id": object_text(eid), "owner": identity_text(owner), "state": "ok", "mine": False,
-                "url": locs[0] + post_path(eid) if locs else None, "kind": "post",
+                "url": locs[0] + post_path(eid) if locs else None, **look_mod.written_fields(rec),
+                "features": self.engine.get("microblog.features@1"),
+                "look": look_mod.card_look(rec, False, reader=self.reader_look()),
                 "name": self.stranger_name(owner, locs), "created": r.entry.get("c") or 0, "avatar": None,
                 "edited": False, "text": text, "tags": schema.tags_in(text),
                 "at": {h: identity_text(i) for h, i in at_map(rec).items()},
                 "reply_name": None, "reply_to": object_text(parent) if parent else None,
-                "embeds": [{"id": object_text(m["id"]), "alt": str(m.get("alt") or "")[:1000],
-                            "mime": str(m.get("mime") or ""), "held": False}
+                "embeds": [{**look_mod.embed_fields(m), "id": object_text(m["id"]), "held": False}
                            for m in rec.get("embeds") or [] if isinstance(m, dict) and isinstance(m.get("id"), bytes)
-                           and owner_of(m["id"]) == owner][:4],
+                           and owner_of(m["id"]) == owner][:media.ARTICLE_IMAGES],
                 "quote": None, "counts": self.engine.get("microblog.counts@1", eid), "thread": 0, "liked": liked,
                 "my_reactions": sorted({(e.record or {}).get("key") for e in
                                         self._mine("links", links_prefix("react", eid), REACT)} - {None}
@@ -740,7 +851,7 @@ class Microblog:
     def timeline(self, n: int = 50) -> list[Entity]:
         """Newest posts and reposts from me and everyone I follow."""
         rows = []
-        for t in (POST, REPOST):
+        for t in (*WRITTEN, REPOST):
             rows += [(k[len(time_prefix(t)):], entity_of_key(k))
                      for k, _ in self.store.range("time", *prefix_range(time_prefix(t)), reverse=True, limit=n)]
         rows.sort(reverse=True)
@@ -756,7 +867,7 @@ class Microblog:
         newest first, older than `before`; and where the next older page
         starts (None: no more). Cut at a (created, owner, digest) key."""
         rows = []
-        for t in (POST, REPOST):
+        for t in (*WRITTEN, REPOST):
             lo, hi = prefix_range(time_prefix(t))
             rows += [(k[len(time_prefix(t)):], entity_of_key(k)) for k, _ in
                      self.store.range("time", lo, time_prefix(t) + before if before is not None else hi,
@@ -942,7 +1053,7 @@ class Microblog:
         tagged so), newest first, older than `before`; and where the next
         older page starts (None: no more). Pages are cut at a (created,
         owner, digest) key, as on their site."""
-        prefixes = [links_prefix("tag", tag)] if tag is not None else [time_prefix(POST), time_prefix(REPOST)]
+        prefixes = [links_prefix("tag", tag)] if tag is not None else [time_prefix(POST), time_prefix(ARTICLE), time_prefix(REPOST)]
         rows = []
         for prefix in prefixes:
             lo, hi = prefix_range(prefix)
@@ -1000,11 +1111,18 @@ class Microblog:
         if d["kind"] == "repost":
             out["target"] = self.card(d["target"], nested, viewer) if d["target"] else None
             return out
-        out.update(edited=d["edited"], text=d["text"], tags=d["tags"], reply_name=d["reply_name"],
+        e = self.store.entity(eid)
+        rec = e.record if e is not None and e.live and e.record else {}
+        mine = owner_of(eid) == self.me
+        out.update(edited=d["edited"], title=d.get("title"), text=d["text"], tags=d["tags"], reply_name=d["reply_name"],
+                   syntax=d.get("syntax") or [], features=eng.get("microblog.features@1") if d.get("syntax") else [],
+                   look=look_mod.card_look(rec, mine, eng.get("microblog.presented@1", eid),
+                                           self.store.config("microblog.look_defaults") if mine else None,
+                                           reader=self.reader_look()),
                    at={h: identity_text(i) for h, i in (d.get("at") or {}).items()},
                    reply_to=object_text(d["reply_to"]) if d["reply_to"] else None,
-                   embeds=[{"id": object_text(m["id"]), "alt": m["alt"], "mime": m["mime"],
-                            "held": self.store.holds_object(m["id"])} for m in d["embeds"]],
+                   embeds=[{**m, "id": object_text(m["id"]), "held": self.store.holds_object(m["id"])}
+                           for m in d["embeds"]],
                    quote=self.card(d["quote"], True, viewer) if d["quote"] and not nested else None)
         if not nested:
             out["counts"] = eng.get("microblog.counts@1", eid)
@@ -1086,6 +1204,7 @@ class Microblog:
     def render(self) -> dict[str, bytes | None]:
         """Bring the rendered site in the device's files up to date; returns
         what changed. Only pages whose inputs changed are re-rendered."""
+        self._look_config(self.settings()["look"])  # (another device may have changed it)
         routed = self._routed()
         changes = self._render_routed() if routed else self.engine.sync_outputs("microblog.site@1")
         self.host.write_site(self, changes, remote_deletes=routed)

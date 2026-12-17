@@ -52,11 +52,15 @@ from coulomb.mentions import at_map
 from coulomb.pages import mark_level, page_name
 from coulomb.store import Store
 
+from . import look as look_mod
 from . import render
 from .render import FEED_DEPTH, FEED_WIDTH, HEART, TREE_DEPTH
 from .schema import (
+    ARTICLE,
     FOLLOW,
     POST,
+    PRESENTATION,
+    WRITTEN,
     PROFILE,
     REPOST,
     first_oid,
@@ -64,7 +68,7 @@ from .schema import (
     reaction_key,
 )
 from .site_js import SITE_JS
-from .text import esc, identicon, render_text
+from .text import FEATURES, esc, identicon, render_text
 
 PAGE_TARGET = 16  # power of two: pages are runs between keys with mark_level >= log2(target)
 ATOM_ENTRIES = 20
@@ -108,19 +112,19 @@ def _a(href: str | None, inner: str) -> str:
 
 def _sources(spec) -> list[tuple[str, bytes]]:
     if spec[0] == "feed":
-        return [("time", time_prefix(POST)), ("time", time_prefix(REPOST))]
+        return [("time", time_prefix(POST)), ("time", time_prefix(ARTICLE)), ("time", time_prefix(REPOST))]
     if spec[0] == "tag":
         return [("links", links_prefix("tag", spec[1]))]
     raise ValueError(f"unknown list {spec!r}")
 
 
 def _list_range(ctx: Ctx, spec, me: bytes, lo: bytes | None = None, hi: bytes | None = None,
-                limit: int | None = None, only: str | None = None):
+                limit: int | None = None, only=None):
     """[(suffix_key, entity)] for my items in [lo, hi) of the list, oldest first
     (with a limit: at least the first `limit` per source)."""
     out = []
     for map_, prefix in _sources(spec):
-        if only is not None and prefix != time_prefix(only):
+        if only is not None and prefix not in {time_prefix(t) for t in ((only,) if isinstance(only, str) else only)}:
             continue
         plo, phi = prefix_range(prefix)
         rows = ctx.range(map_, prefix + lo if lo is not None else plo, prefix + hi if hi is not None else phi,
@@ -194,13 +198,14 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
 
     # --- cards --------------------------------------------------------------------------
 
-    @eng.rule("microblog.card-data@1", revision=1)
+    @eng.rule("microblog.card-data@1", revision=2)
     def card_data(ctx: Ctx, eid: bytes):
-        """What a post (or repost) card shows, independent of where it's shown:
+        """What a post (or article, or repost) card shows, independent of where it's shown:
         the static pages render it as HTML (`card@1`), the app natively.
-        {"state": "ok" | "deleted" | "missing", "id", "owner", "kind": "post" |
-        "repost", "name", "avatar", "created", "edited", "text", "tags", "at" ({handle: identity}),
-        "embeds", "reply_to", "reply_name", "quote", "target" (a repost's post)}."""
+        {"state": "ok" | "deleted" | "missing", "id", "owner", "kind": "post" | "article" |
+        "repost", "name", "avatar", "created", "edited", "title", "text", "tags", "at" ({handle: identity}),
+        "embeds" (with their look keys), "hints", "syntax", "reply_to", "reply_name", "quote",
+        "target" (a repost's post)}."""
         e = ctx.entity(eid)
         base = {"id": eid, "owner": owner_of(eid)}
         if e is None or not e.live or e.record is None:
@@ -211,9 +216,9 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
             return {**out, "kind": "repost", "target": first_oid(e.record, "repost")}
         parent = first_oid(e.record, "reply")
         text = e.record.get("text", "")
-        embeds = [{"id": emb["id"], "alt": str(emb.get("alt") or ""), "mime": str(emb.get("mime") or "")}
+        embeds = [look_mod.embed_fields(emb)
                   for emb in e.record.get("embeds") or [] if isinstance(emb, dict) and isinstance(emb.get("id"), bytes)]
-        return {**out, "kind": "post", "edited": e.entry.get("m") != e.entry.get("c"),
+        return {**out, **look_mod.written_fields(e.record), "edited": e.entry.get("m") != e.entry.get("c"),
                 "text": text if isinstance(text, str) else "",
                 "tags": [t for t in link_targets(e.record, "tag") if isinstance(t, str)],
                 "at": at_map(e.record), "embeds": embeds, "reply_to": parent,
@@ -250,7 +255,10 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
         if d["kind"] == "repost":
             c["target"] = card_dict(ctx, d["target"], nested) if d["target"] else None
             return c
-        c.update(edited=d["edited"], text=d["text"], tags=d["tags"], _at=d.get("at") or {}, reply_name=d["reply_name"],
+        c.update(edited=d["edited"], title=d.get("title"), text=d["text"], tags=d["tags"], _at=d.get("at") or {},
+                 reply_name=d["reply_name"], syntax=d.get("syntax") or [],
+                 features=ctx.get("microblog.features@1") if d.get("syntax") else [],
+                 look=ctx.get("microblog.look@1", eid),
                  reply_to=object_text(d["reply_to"]) if d["reply_to"] else None,
                  embeds=[{**m, "id": object_text(m["id"]), "_oid": m["id"]} for m in d["embeds"]],
                  quote=card_dict(ctx, d["quote"], True) if d["quote"] is not None and not nested else None)
@@ -258,6 +266,38 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
             c["counts"] = ctx.get("microblog.counts@1", eid)
             c["thread"] = ctx.get("microblog.tree-size@1", [eid, 0])
         return c
+
+    # --- how things look (design C.H) ---------------------------------------------------
+
+    @eng.rule("microblog.features@1")
+    def features(ctx: Ctx, _=None):
+        """The render features this site runs (text.FEATURES unless its settings turn some off)."""
+        off = ctx.config("microblog.features_off") or []
+        return [f for f in FEATURES if f not in off]
+
+    @eng.rule("microblog.look@1")
+    def look(ctx: Ctx, eid: bytes):
+        """An item's look on this site (look.MICROBLOG): {"post": {...}, "embeds": [{...}]}.
+        Layers: my presentation record about it (curator), its hints (author), my defaults
+        (only for my own items: config) and the schema's guesses; another person's item is capped."""
+        e = ctx.entity(eid)
+        rec = e.record if e is not None and e.live and e.record else {}
+        mine = owner_of(eid) == me
+        return look_mod.card_look(rec, mine, ctx.get("microblog.presented@1", eid),
+                                  ctx.config("microblog.look_defaults") if mine else None)
+
+    @eng.rule("microblog.presented@1")
+    def presented(ctx: Ctx, eid: bytes):
+        """My newest presentation record about `eid` ({"hints", "embeds"}, cleaned; {} if none).
+        Only mine: another person's is about how they show things on their own pages."""
+        for k, _ in reversed(ctx.range("links", *prefix_range(links_prefix("style", eid)), owner=me)):
+            p = ctx.entity(entity_of_key(k))
+            if p is not None and p.live and p.record and p.record.get("type") == PRESENTATION:
+                embs = p.record.get("embeds_look")
+                return {"hints": look_mod.clean_hints(p.record.get("hints")),
+                        "embeds": [look_mod.embed_look(x) if isinstance(x, dict) else {}
+                                   for x in (embs if isinstance(embs, list) else [])[:16]]}
+        return {}
 
     class SiteLinks(render.Links):
         """The published site's links: relative within it, to followed
@@ -289,11 +329,13 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
         def avatar(self, c):
             return avatar_html(self.ctx, c["_owner"], self.depth)
 
-    @eng.rule("microblog.card@1", revision=3)
+    @eng.rule("microblog.card@1", revision=4)
     def card(ctx: Ctx, key):
-        """One post (or repost) as HTML. key = [entity, depth, nested(, in a reply tree)]."""
+        """One post (article, or repost) as HTML. key = [entity, depth, nested(, in a reply
+        tree(, full: on its own page, so never collapsed))]."""
         eid, depth, nested = key[:3]
-        return render.card_html(card_dict(ctx, eid, nested), SiteLinks(ctx, depth), nested, len(key) > 3 and key[3])
+        return render.card_html(card_dict(ctx, eid, nested), SiteLinks(ctx, depth), nested, len(key) > 3 and key[3],
+                                full=len(key) > 4 and key[4])
 
     # --- page chrome --------------------------------------------------------------------
 
@@ -420,7 +462,7 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
         threads = []
         for eid in eids:
             d = ctx.get("microblog.card-data@1", eid)
-            post = d["state"] == "ok" and d["kind"] == "post"
+            post = d["state"] == "ok" and d["kind"] in ("post", "article")
             tree = ctx.get("microblog.feed-tree@1", [eid, depth, 0]) if post else {"html": "", "ids": []}
             rest = max(0, len(ctx.get("microblog.replies@1", eid)) - FEED_WIDTH) if post else 0
             threads.append((eid, d, tree, rest))
@@ -430,7 +472,7 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
         while grew:  # (a reply to one of those is under it too)
             grew = False
             for eid, d, _, _ in threads:
-                if d.get("kind") == "post" and d.get("reply_to") in shown and eid not in under:
+                if d.get("kind") in ("post", "article") and d.get("reply_to") in shown and eid not in under:
                     under.add(eid)
                     shown.add(eid)
                     grew = True
@@ -531,18 +573,18 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
         return len(rs) + (sum(ctx.get("microblog.tree-size@1", [r, level + 1]) for r in rs)
                           if level + 1 < TREE_DEPTH else 0)
 
-    @eng.rule("microblog.post@1", revision=1)
+    @eng.rule("microblog.post@1", revision=2)
     def post_page(ctx: Ctx, eid: bytes):
         e = ctx.entity(eid)
         t = ctx.get("microblog.thread@1", eid)
         anc = "".join(ctx.get("microblog.card@1", [p, 1, False]) for p in t["ancestors"])
         title = ctx.get("microblog.profile@1", me)["name"]
         if e is not None and e.live and e.record:
-            title += ": " + str(e.record.get("text", ""))[:60]
+            title += ": " + str(e.record.get("title") or e.record.get("text", ""))[:60]
         n = ctx.get("microblog.tree-size@1", [eid, 0])
         tree = ctx.get("microblog.reply-tree@1", [eid, 0]) if t["replies"] else ""
         body = (f'<div class=ancestors>{anc}</div>' if anc else "") + \
-            f'<div class=focus>{ctx.get("microblog.card@1", [eid, 1, False])}</div>' + \
+            f'<div class=focus>{ctx.get("microblog.card@1", [eid, 1, False, False, True])}</div>' + \
             (f'<section class=replies-section><h2 class=replies-head>{render.plural(n, "reply", "replies")}</h2>'
              f'<div class=tree>{tree}</div></section>' if tree else "")
         return page(ctx, title, body, 1)
@@ -579,10 +621,14 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
     # --- Atom ---------------------------------------------------------------------------
 
     def feed_posts(ctx: Ctx):
-        """(the newest public posts, for the feeds): [(entity, iso time, text)]."""
-        rows = ctx.range("time", *prefix_range(time_prefix(POST)), owner=me, reverse=True, limit=ATOM_ENTRIES)
+        """(the newest public posts and articles, for the feeds): [(entity, iso time, text)]."""
+        rows = []
+        for t in WRITTEN:
+            p = time_prefix(t)
+            rows += [(k[len(p):], k) for k, _ in ctx.range("time", *prefix_range(p), owner=me, reverse=True,
+                                                         limit=ATOM_ENTRIES)]
         out = []
-        for k, _ in rows:
+        for _, k in sorted(rows, reverse=True)[:ATOM_ENTRIES]:
             e = ctx.entity(entity_of_key(k))
             if e and e.live and e.record:
                 out.append((e, datetime.fromtimestamp(e.entry["m"] / 1000, UTC).isoformat(),
@@ -598,7 +644,7 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
         for e, ts, text in feed_posts(ctx):
             updated = max(updated or ts, ts)
             entries.append(
-                f"<entry><id>urn:coulomb:{object_text(e.id)}</id><title>{esc(text[:80])}</title>"
+                f"<entry><id>urn:coulomb:{object_text(e.id)}</id><title>{esc(e.record.get('title') or text[:80])}</title>"
                 f'<link href="{esc(base + post_path(e.id))}"/><updated>{ts}</updated>'
                 f'<content type="html">{esc(render_text(text))}</content></entry>')
         return ('<?xml version="1.0" encoding="utf-8"?><feed xmlns="http://www.w3.org/2005/Atom">'
@@ -618,6 +664,7 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
         feed = {"version": "https://jsonfeed.org/version/1.1", "title": prof["name"],
                 "authors": [{"name": prof["name"], **({"url": base} if base else {})}],
                 "items": [{"id": f"urn:coulomb:{object_text(e.id)}", "url": base + post_path(e.id),
+                           **({"title": e.record["title"]} if e.record.get("title") else {}),
                            "content_html": render_text(text), "date_published": ts} for e, ts, text in feed_posts(ctx)]}
         if base:
             feed.update(home_page_url=base, feed_url=base + "feed.json")
@@ -627,7 +674,7 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
 
     # --- the site manifest --------------------------------------------------------------
 
-    @eng.rule("microblog.static@1", revision=2)
+    @eng.rule("microblog.static@1", revision=3)
     def static(ctx: Ctx, name: str):
         return {"style.css": CSS, "site.js": SITE_JS, ".nojekyll": ""}[name]
 
@@ -645,7 +692,7 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
         """One feed page's posts, {"posts": [[path, ms, text, tags]] newest first, "older": shard}."""
         b = ctx.get("microblog.bounds@1", [["feed"], start])
         out = []
-        for _, eid in reversed(_list_range(ctx, ["feed"], me, b[0], b[1], only=POST) if b else []):
+        for _, eid in reversed(_list_range(ctx, ["feed"], me, b[0], b[1], only=WRITTEN) if b else []):
             e = ctx.entity(eid)
             if e and e.live and e.record:
                 out.append([post_path(eid), e.entry["m"], str(e.record.get("text", "")),
@@ -672,7 +719,7 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
                  f"search/{page_name(start)}.json": ["microblog.search-shard@1", start]}
         b = ctx.get("microblog.bounds@1", [["feed"], start])
         if b is not None:
-            for _, eid in _list_range(ctx, ["feed"], me, b[0], b[1], only=POST):
+            for _, eid in _list_range(ctx, ["feed"], me, b[0], b[1], only=WRITTEN):
                 files[post_path(eid)] = ["microblog.post@1", eid]
         return {"files": files}
 
@@ -766,13 +813,13 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
 
         def time_suffixes(x):
             return [(k, t) for k, t in ((k, _time_type(k)) for k, _ in store.q(
-                "SELECT key, value FROM emissions WHERE map='time' AND entity=?", x)) if t in (POST, REPOST)]
+                "SELECT key, value FROM emissions WHERE map='time' AND entity=?", x)) if t in (*WRITTEN, REPOST)]
 
         def listed(x, e):
             """My pages listing x's card: its post page, and the feed and tag pages it's on."""
             if owner_of(x) != me or e is None:
                 return
-            if e.record is not None and e.record.get("type") == POST:
+            if e.record is not None and e.record.get("type") in WRITTEN:
                 add_file(post_path(x), "microblog.post@1", x)
             for k, t in time_suffixes(x):
                 page_file(["feed"], k[len(time_prefix(t)):])
@@ -840,10 +887,10 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
                         full = True  # every page's header
                     else:
                         author_cards(owner_of(eid))
-                elif t in (POST, REPOST):
+                elif t in (*WRITTEN, REPOST):
                     if own:
                         list_change(["feed"], time_prefix(t), k[len(time_prefix(t)):])
-                        if t == POST:
+                        if t in WRITTEN:
                             add_file("feed.xml", "microblog.atom@1", None)
                             add_file("feed.json", "microblog.jsonfeed@1", None)
                             ent = store.entity(eid)
@@ -859,6 +906,8 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
                 elif rel in ("reply", "like", "repost", "quote", "react") and len(el) >= 6 \
                         and isinstance(el[1], bytes) and isinstance(el[2], bytes):
                     card_locations(el[1] + el[2])
+                elif rel == "style" and own and len(el) >= 3 and isinstance(el[1], bytes) and isinstance(el[2], bytes):
+                    card_locations(el[1] + el[2])  # (my presentation record about it: its look)
                 elif rel == "follow" and own and isinstance(el[1], bytes):
                     author_cards(el[1])  # the followed author's cards link to its location
         for path in dels:
@@ -887,7 +936,7 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
         """Home timeline: the newest n posts and reposts from me and everyone
         synced (entity ids, newest first)."""
         items = []
-        for t in (POST, REPOST):
+        for t in (*WRITTEN, REPOST):
             items += [(k[len(time_prefix(t)):], entity_of_key(k))  # (created, owner, digest)
                       for k, _ in ctx.range("time", *prefix_range(time_prefix(t)), reverse=True, limit=n)]
         items.sort(reverse=True)

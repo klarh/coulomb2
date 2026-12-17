@@ -20,7 +20,8 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 
-from .text import esc, render_text
+from .look import classes as look_classes
+from .text import esc, first_paragraph, render_text
 
 TREE_DEPTH = 8
 FEED_DEPTH, FEED_WIDTH = 3, 3  # (a feed's reply trees: levels, and replies a level)
@@ -110,9 +111,29 @@ def replies(c: dict) -> int:
     return c.get("thread", (c.get("counts") or {}).get("reply") or 0)
 
 
-def card_html(c: dict, links: Links, nested: bool = False, tree: bool = False) -> str:
-    """A post (or repost) card. `nested`: inside a quote (no counts or
-    buttons); `tree`: in a reply tree (its parent is the branch above)."""
+def _img(c: dict, emb: dict, look: dict, links: Links) -> str | None:
+    src = links.image(c, emb)
+    if not src:
+        return None
+    shown = {k: v for k, v in look.items() if (k, v) not in (("fit", "original"), ("focus", "c-c")) and k in ("fit", "focus")}
+    if shown.get("fit", "original") == "original":
+        shown.pop("focus", None)  # (an uncropped picture has no focus)
+    cls = " ".join(["embed", "u-photo", *look_classes(shown, "l-")])
+    size = f' width={int(look["w"])} height={int(look["h"])}' if look.get("w") and look.get("h") else ""
+    return (f'<img class="{cls}" src="{esc(src)}" alt="{esc(emb.get("alt") or "")}" '
+            f'title="{esc(emb.get("alt") or "")}"{size} loading=lazy>')
+
+
+def collapsed(c: dict, full: bool) -> bool:
+    """Whether a card shows only its start (an article in a feed, by its `microblog.collapse` look)."""
+    how = ((c.get("look") or {}).get("post") or {}).get("microblog.collapse", "auto")
+    return not full and (how == "always" or (how == "auto" and c.get("kind") == "article"))
+
+
+def card_html(c: dict, links: Links, nested: bool = False, tree: bool = False, full: bool = False) -> str:
+    """A post (or article, or repost) card. `nested`: inside a quote (no counts or
+    buttons); `tree`: in a reply tree (its parent is the branch above); `full`: on the
+    item's own page (never collapsed)."""
     if c.get("state") != "ok":
         what = "deleted" if c.get("state") == "deleted" else "not available here"
         href = links.post(c["id"]) if c.get("state") == "missing" else None
@@ -136,14 +157,53 @@ def card_html(c: dict, links: Links, nested: bool = False, tree: bool = False) -
     if c.get("reply_to") and not tree:
         parts.append(f'<div class=meta>replying to '
                      f'{a(links.post(c["reply_to"]), esc(c.get("reply_name") or "a post"), "u-in-reply-to")}</div>')
-    if c.get("text"):
-        parts.append(f'<div class="text e-content">{render_text(c["text"], links.tag_href(c), at_href=links.at_href(c))}</div>')
+    look = c.get("look") or {}
+    embeds = c.get("embeds") or []
+    elooks = look.get("embeds") or []
+    elook = [{**{k: e[k] for k in ("w", "h") if k in e}, **(elooks[i] if i < len(elooks) else {})}
+             for i, e in enumerate(embeds)]
+    short = collapsed(c, full)
+    if c.get("title"):
+        title = esc(c["title"])
+        parts.append(f'<h2 class="title p-name">{a(links.post(c["id"]), title) if short else title}</h2>')
+    placed: set[int] = set()
+
+    def image(n: int, alt: str) -> str | None:
+        if not 0 <= n < len(embeds) or n in placed:
+            return None
+        got = _img(c, embeds[n], elook[n], links)
+        placed.add(n)
+        if got is None:
+            return None
+        said = alt or embeds[n].get("alt")  # (the text's words for it, else its own alt)
+        cap = f"<figcaption>{esc(said)}</figcaption>" if said else ""
+        return f"<figure class=inline>{got}{cap}</figure>"
+
+    if c.get("text") and short:
+        start = first_paragraph(c["text"])
+        more = a(links.post(c["id"]), "Read more →") if links.post(c["id"]) else ""
+        if start:
+            parts.append(f'<div class="text p-summary">{render_text(start, links.tag_href(c), at_href=links.at_href(c))}'
+                         f'</div>')
+        if more:
+            parts.append(f"<div class=more>{more}</div>")
+    elif c.get("text"):
+        feats = set(c.get("features") or ()) & set(c.get("syntax") or ())
+        body = render_text(c["text"], links.tag_href(c), at_href=links.at_href(c), features=feats, image=image,
+                           anchor=f'n{c["id"][-12:]}-')
+        parts.append(f'<div class="text e-content">{body}</div>')
     imgs = []
-    for emb in c.get("embeds") or []:
-        src = links.image(c, emb)
-        if src:
-            imgs.append(f'<img class="embed u-photo" src="{esc(src)}" alt="{esc(emb.get("alt") or "")}" '
-                        f'title="{esc(emb.get("alt") or "")}" loading=lazy>')
+    order = range(len(embeds))
+    if short:  # (a collapsed card shows one picture: its cover, else its first)
+        roles = [x.get("role") for x in elook]
+        order = [roles.index("cover")] if "cover" in roles else [0] if embeds else []
+    for i in order:
+        emb = embeds[i]
+        if i in placed:
+            continue
+        got = _img(c, emb, elook[i], links)
+        if got:
+            imgs.append(got)
         elif emb.get("alt"):
             imgs.append(f'<span class=noimg>[image: {esc(emb["alt"])}]</span>')
     if imgs:
@@ -164,7 +224,10 @@ def card_html(c: dict, links: Links, nested: bool = False, tree: bool = False) -
         elif add:  # (no reactions yet: the button goes with the others)
             acts = acts.replace("<div class=acts>", "<div class=acts>" + add, 1) if acts else f"<div class=acts>{add}</div>"
         parts.append(acts)
-    cls = "card mine h-entry" if c.get("mine") else "card h-entry"
+    post = look.get("post") or {}
+    shown = {k: v for k, v in post.items() if (k, v) in (("weight", "glance"), ("weight", "article"), ("feature", True))}
+    cls = " ".join(["card", *(["mine"] if c.get("mine") else []), *([c["kind"]] if c.get("kind") == "article" else []),
+                    *look_classes(shown, "l-"), *(["short"] if short else []), "h-entry"])
     return (f'<article class="{cls}" id="p-{esc(c["id"])}">{links.avatar(c)}'
             f'<div class=body>{"".join(parts)}</div></article>')
 
@@ -295,6 +358,15 @@ details.branch .replies>details.branch{padding-left:1.3rem;margin-left:-.1rem}
 details.branch article.card{padding:.6rem 0}.more{font-size:.85rem;padding:.2rem 0 .6rem}
 .post-thread{border-bottom:1px solid var(--line)}.post-thread>article.card,.post-thread>.repost>article.card{border-bottom:none}
 .post-thread>.tree{margin:-.5rem 0 .6rem 1.05rem;border-left:2px solid var(--line)}.post-thread>.tree>.more{padding-left:1.3rem}
+img.l-fit-square,img.l-fit-4x5,img.l-fit-16x9{object-fit:cover;width:100%;height:auto;max-height:none}
+img.l-fit-square{aspect-ratio:1}img.l-fit-4x5{aspect-ratio:4/5;max-width:24rem}img.l-fit-16x9{aspect-ratio:16/9}
+.l-focus-l-t{object-position:left top}.l-focus-c-t{object-position:center top}.l-focus-r-t{object-position:right top}.l-focus-l-c{object-position:left center}.l-focus-c-c{object-position:center center}.l-focus-r-c{object-position:right center}.l-focus-l-b{object-position:left bottom}.l-focus-c-b{object-position:center bottom}.l-focus-r-b{object-position:right bottom}
+article.card.l-feature{border-left:3px solid var(--accent);padding-left:.6rem}article.card.l-weight-glance .text{font-size:1.05rem}
+h2.title{font-size:1.25rem;margin:.3rem 0}.text h2,.text h3,.text h4,.text h5{margin:.8rem 0 .3rem;line-height:1.25}
+.text h2{font-size:1.2rem}.text h3{font-size:1.1rem}.text h4,.text h5{font-size:1rem}
+figure.inline{margin:.6rem 0}figure.inline img{display:block}figcaption{color:var(--muted);font-size:.85rem}
+math[display=block]{margin:.5rem 0;overflow-x:auto}ol.notes{font-size:.85rem;color:var(--muted);border-top:1px solid var(--line);padding-top:.3rem}
+sup.fn{font-size:.75rem}article.card.short .text{color:var(--fg)}
 """
 
 # What the web front end adds: forms and buttons.

@@ -4,12 +4,18 @@ All relationships are core `links` (rel, target), so the core `links` index
 answers "replies to X", "likes of my posts", "posts tagged t", "mentions of
 me", ... with verified range reads, and selective sync can subscribe to them.
 
-    post     {"text", ?"links", ?"embeds"}  rels: reply, root, quote, mention, tag
+    post     {"text", ?"links", ?"embeds", ?"hints"}  rels: reply, root, quote, mention, tag, syntax, media
+    article  {"title", "text", ?"links", ?"embeds", ?"hints"}  long text: the same rels (design C.H.3)
     repost   {"links": [["repost", post]]}
     like     {"links": [["like", post]]}
     react    {"links": [["react", post]], "key": emoji}   one per account, post and emoji
     follow   {"links": [["follow", identity]], "locations": [url]}
     profile  {"name", ?"bio", ?"avatar": blob id}   one entity per identity, edited in place
+
+`hints` and each embed's look keys (w, h, fit, focus, role) say how an item looks
+(microblog.look, design C.H); `syntax` links name the markdown features its text
+uses beyond the base subset (headings, images, footnotes, math), and a `media`
+link ("image") marks an item with pictures, so a gallery lists them with one range.
 
 Undo = delete the like/repost/follow entity (deletion is authenticated, so
 counts drop everywhere the source is synced).
@@ -27,12 +33,17 @@ from coulomb.profiles import PROFILE  # noqa: F401 (profiles are the core's)
 
 NS = "coulomb.microblog"
 POST = f"{NS}.post@1"
+ARTICLE = f"{NS}.article@1"
+WRITTEN = (POST, ARTICLE)  # (what a person writes: shown as cards, listed in the feed, replied to)
 REPOST = f"{NS}.repost@1"
+PRESENTATION = "coulomb.presentation@1"  # how I show an item on my pages (design C.H.3): {"links": [["style", item]], ...}
 LIKE = f"{NS}.like@1"
 REACT = f"{NS}.react@1"
 REACTION_MAX = 16  # characters in a reaction key: any emoji (the longest is 10), or a word or two (a poll)
 
 TEXT_MAX = 4000
+ARTICLE_MAX = 40000
+TITLE_MAX = 200
 TAG_RE = re.compile(r"(?<![\w&#])#([\w][\w-]{0,63})", re.UNICODE)
 
 
@@ -45,12 +56,24 @@ def _links(links: list) -> list:
     return sorted({encode(x): x for x in links}.values(), key=encode)
 
 
+def _written_links(text: str, embeds) -> list:
+    from .text import syntax_in
+
+    links = [["tag", t] for t in tags_in(text)] + [["syntax", f] for f in sorted(syntax_in(text))]
+    if any(str(e.get("mime") or "").startswith("image/") for e in embeds or ()):
+        links.append(["media", "image"])
+    return links
+
+
 def post(text: str, reply_to: bytes | None = None, root: bytes | None = None, quote: bytes | None = None,
-         mentions: list[bytes] = (), embeds: list[dict] = (), at: dict[str, bytes] | None = None) -> dict:
-    """`mentions`, `at`: the core's (`coulomb.mentions.attach`)."""
+         mentions: list[bytes] = (), embeds: list[dict] = (), at: dict[str, bytes] | None = None,
+         hints: dict | None = None) -> dict:
+    """`mentions`, `at`: the core's (`coulomb.mentions.attach`); `hints`: how it looks (look.py)."""
+    from .look import check_hints
+
     if not isinstance(text, str) or len(text) > TEXT_MAX:
         raise ValueError(f"post text must be a string of at most {TEXT_MAX} characters")
-    links = [["tag", t] for t in tags_in(text)]
+    links = _written_links(text, embeds)
     if reply_to is not None:
         links.append(["reply", reply_to])
         links.append(["root", root or reply_to])
@@ -61,7 +84,43 @@ def post(text: str, reply_to: bytes | None = None, root: bytes | None = None, qu
         rec["links"] = _links(links)
     if embeds:
         rec["embeds"] = list(embeds)
+    if hints:
+        rec["hints"] = check_hints(hints)
     return core_mentions.attach(rec, mentions, at)
+
+
+def article(title: str, text: str, mentions: list[bytes] = (), embeds: list[dict] = (),
+            at: dict[str, bytes] | None = None, hints: dict | None = None) -> dict:
+    """Long text with a title; images in it are placed by `![alt](embed:N)` (N: an index
+    into `embeds`), so deleting or erasing one works as for a post's."""
+    from .look import check_hints
+
+    if not isinstance(title, str) or not title.strip() or len(title) > TITLE_MAX or "\n" in title:
+        raise ValueError(f"an article's title is one line of at most {TITLE_MAX} characters")
+    if not isinstance(text, str) or len(text) > ARTICLE_MAX:
+        raise ValueError(f"article text must be a string of at most {ARTICLE_MAX} characters")
+    rec = {"type": ARTICLE, "title": title.strip(), "text": text}
+    links = _written_links(title + "\n" + text, embeds)
+    if links:
+        rec["links"] = _links(links)
+    if embeds:
+        rec["embeds"] = list(embeds)
+    if hints:
+        rec["hints"] = check_hints(hints)
+    return core_mentions.attach(rec, mentions, at)
+
+
+def presentation(target: bytes, hints: dict | None = None, embeds_look: list | None = None) -> dict:
+    """How I show `target` (mine or anyone's) on my own pages: its hints, and each image's
+    look ({"fit", "focus", "role"}), over the author's (look.py's curator layer)."""
+    from .look import check_embed_look, check_hints
+
+    rec = {"type": PRESENTATION, "links": [["style", target]]}
+    if hints:
+        rec["hints"] = check_hints(hints)
+    if embeds_look:
+        rec["embeds_look"] = [check_embed_look(x) for x in embeds_look[:16]]
+    return rec
 
 
 def repost(target: bytes) -> dict:

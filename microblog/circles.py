@@ -40,7 +40,8 @@ from coulomb.scope import rules as scope_rules
 
 from . import render, schema
 from .render import FEED_DEPTH, FEED_WIDTH, HEART, TREE_DEPTH
-from .schema import POST, REACT, first_oid, link_targets
+from . import look as look_mod
+from .schema import POST, REACT, WRITTEN, first_oid, link_targets
 
 BLOB_SLACK = 1 << 20  # (a sealed image is a little larger than the image: padding and the tag)
 NS = "microblog"
@@ -52,7 +53,7 @@ def rules(eng: Engine):
 
     def post(ctx, iid):
         x = ctx.item(iid)
-        return x if x is not None and x["inner"]["type"] == POST else None
+        return x if x is not None and x["inner"]["type"] in WRITTEN else None
 
     @eng.index("mb.cpost", circle)
     def top(ctx, iid):
@@ -79,7 +80,7 @@ class _Posts:
         if eid not in self._seen:
             x = self.items.get(eid, CIRCLE)
             self._seen[eid] = {**_record(x), "cid": x["circle"]} if (
-                x is not None and x["inner"]["type"] == POST and x["circle"] in self.names) else None
+                x is not None and x["inner"]["type"] in WRITTEN and x["circle"] in self.names) else None
         got = self._seen[eid]
         return default if got is None else got
 
@@ -166,28 +167,31 @@ class CirclePosts:
 
     # --- writing -----------------------------------------------------------------------
 
-    def post(self, cid: bytes, text: str, reply_to, root, quote, mentions, cleaned, at=None) -> bytes:
+    def _embeds(self, cleaned) -> list[dict]:
         embeds = []
-        for data, mime, alt in cleaned:
+        for data, mime, alt, look in cleaned:
             oid, key = self.app.repo.put_sealed_blob(data)
             self._keys[oid] = key
-            embeds.append({"id": oid, "key": key, "mime": mime, "alt": alt})
-        return self.circles.seal(cid, schema.post(text, reply_to, root, quote, mentions, embeds, at))
+            embeds.append({"id": oid, "key": key, "mime": mime, "alt": alt, **look})
+        return embeds
+
+    def post(self, cid: bytes, text: str, reply_to, root, quote, mentions, cleaned, at=None, hints=None) -> bytes:
+        return self.circles.seal(cid, schema.post(text, reply_to, root, quote, mentions, self._embeds(cleaned), at,
+                                                  hints))
+
+    def article(self, cid: bytes, title: str, text: str, mentions, cleaned, at=None, hints=None) -> bytes:
+        return self.circles.seal(cid, schema.article(title, text, mentions, self._embeds(cleaned), at, hints))
 
     def at(self, cid: bytes, eid: bytes) -> dict:
         """A circle post's {handle: identity} (what its @mentions meant)."""
         rec = self._record(cid, eid)
         return at_map(rec["inner"]) if rec else {}
 
-    def edit(self, cid: bytes, eid: bytes, text: str, mentions, at=None) -> bytes:
+    def edit(self, cid: bytes, eid: bytes, text: str | None, hints=None, images=None, title=None) -> bytes:
         rec = self._record(cid, eid)
-        if rec is None or rec["author"] != self.app.me or rec["inner"]["type"] != POST:
+        if rec is None or rec["author"] != self.app.me or rec["inner"]["type"] not in WRITTEN:
             raise ValueError("can only edit your own posts")
-        old = rec["inner"]
-        if not text.strip() and not old.get("embeds") and first_oid(old, "quote") is None:
-            raise ValueError("empty post")
-        return self.circles.edit(cid, eid, schema.post(text, first_oid(old, "reply"), first_oid(old, "root"),
-                                                       first_oid(old, "quote"), mentions, old.get("embeds") or (), at))
+        return self.circles.edit(cid, eid, self.app._edited(rec["inner"], text, hints, images, title))
 
     def delete(self, cid: bytes, eid: bytes):
         rec = self._record(cid, eid)
@@ -231,14 +235,14 @@ class CirclePosts:
         quote = first_oid(inner, "quote")
         av = app._avatar_id(author)
         out = {"id": object_text(eid), "owner": identity_text(author), "state": "ok", "mine": author == me,
-               "url": None, "kind": "post", "name": app.name(author), "created": r["created"] or 0,
+               "url": None, **look_mod.written_fields(inner), "name": app.name(author), "created": r["created"] or 0,
                "avatar": object_text(av) if av else None,
                "edited": r.get("edited") not in (None, r["created"]), "text": inner.get("text") or "",
                "tags": [t for t in link_targets(inner, "tag") if isinstance(t, str)], "at": {h: identity_text(i) for h, i in at_map(inner).items()},
                "reply_to": object_text(parent) if parent else None,
                "reply_name": app.name(owner_of(parent)) if parent else None,
-               "embeds": [{"id": object_text(m["id"]), "alt": m.get("alt") or "", "mime": m.get("mime"),
-                           "held": True} for m in inner.get("embeds") or [] if isinstance(m.get("id"), bytes)],
+               "embeds": [{**look_mod.embed_fields(m), "id": object_text(m["id"]), "held": True}
+                          for m in inner.get("embeds") or [] if isinstance(m, dict) and isinstance(m.get("id"), bytes)],
                "quote": self.card(quote, idx, True, viewer) if quote and not nested and quote in idx["posts"]
                else None,
                "circle": {"id": r["cid"].hex(), "name": idx["names"].get(r["cid"], "")}}
