@@ -4350,18 +4350,18 @@ and a picture post is not in the feed (2026-12-17, superseding the shared-record
 
 ## C.Q — Limits per account: attributes, groups and overrides
 
-**Status: proposed (2026-12-17); nothing here is built.** C.Q.1 is what the code does today
-(master `54ca3a8`); the rest is the plan.
+**Status: built (2026-12-17), first cut.** Two limits exist (`host.bytes`, `invites.month`);
+C.Q.9 lists the ones worth adding next. C.Q.1 records what the code did before, including the
+bug this work fixed.
 
 **The thesis.** On an open server, how much an account may store and do can't be one number in
-the config. Every limit becomes an *attribute* with a registered default; *groups* set attributes
-and carry a priority; an account's value is its own override if it has one, else the
-highest-priority group of its that sets it, else the server's default. It is the same cascade as
-C.H.2, run on the server: one small pure resolver, its answer cached per account, every change in
-the moderation log. Moderation decisions (C.M) stay separate and above it: a suspended account
-writes nothing whatever its limits say.
+the config. Every limit is an *attribute* with a registered default; *groups* set attributes;
+an account's value is its own override if staff set one, else the **most generous** value among
+its groups, else the attribute's default. Every account is in the group *Everyone*, so "change
+the default for everyone" is one form. Moderation decisions (C.M) stay separate and above it: a
+suspended account writes nothing whatever its limits say.
 
-### C.Q.1 What exists today
+### C.Q.1 What there was before (master `54ca3a8`)
 
 - **One limit, the host's bytes per site.** `Host.quota` (`QUOTA`, 1 GB; `--quota-mb`,
   `[host] quota_mb`, `COULOMB_QUOTA_MB` on Lambda) applies to every site alike. The site record
@@ -4403,179 +4403,161 @@ writes nothing whatever its limits say.
   moderator); the signed, hash-chained log with an index by subject (`log_about`); notices to
   authors; the keyed hash of a request's source address (C.M), already used to rate limit reports.
 
-### C.Q.2 Attributes
+### C.Q.2 Attributes (built)
 
-An attribute is declared once, in a registry in code (parts may add theirs, as they add keep
-kinds):
+Declared in `coulomb/limits.py` (`ATTRS`); whoever enforces one may register it with its own
+default (the host registers `host.bytes` with its configured quota):
 
-```python
-Attr("host.bytes",       kind="bytes", default=config.quota_mb,  where="host")
-Attr("host.files",       kind="count", default=100_000,          where="host")
-Attr("host.writes",      kind="rate",  default=(600, "hour"),    where="host")     # apply/put_if requests
-Attr("web.posts",        kind="rate",  default=(60, "hour"),     where="web")      # hosted accounts only
-Attr("web.media",        kind="rate",  default=(200 * MB, "day"), where="web")
-Attr("web.keep_mb",      kind="bytes", default=2_000 * MB,       where="web")      # the account's own folder's caches
-Attr("inbox.items",      kind="count", default=10_000,           where="inbox")
-Attr("room.posts",       kind="rate",  default=(30, "minute"),   where="sequencer") # per identity, under the room's
-Attr("invites.make",     kind="rate",  default=(0, "month"),     where="host")     # invites an ordinary account may make
-```
+| Attribute | Shown as | Kind | Default | Counted |
+|---|---|---|---|---|
+| `host.bytes` | Storage | bytes | the host's quota (`QUOTA`, 1 GB) | what the site keeps now |
+| `invites.month` | Invites a month | count | 0 | per calendar month, UTC |
 
-A value is one of: **unset** (absent: look further down the cascade), a **number** (0 means
-none allowed), or **`unlimited`** (an explicit "no limit", distinct from unset, so a group can
-lift a default rather than only lower it). A rate is a number per window (minute, hour, day,
-month). Values are checked against the attribute's kind when they're written, never at use.
+A value is **unset** (look further), a whole **number** (0: none), or **`unlimited`**. Staff type
+values as people say them: `2 GB`, `500 MB`, `500` (megabytes: nobody means 500 bytes), `5`,
+`unlimited`; blank is unset. Sizes are binary (1 GB = 1024³ bytes), as the quota always was.
 
-Per-post shape (`TEXT_MAX`, images per post) stays in code: it's part of the schema every
-reader agrees on, not a server's choice. A server that wants shorter posts limits rates instead.
+**What counts toward Storage (the 1 GB).** Every byte the site keeps on this host: its records
+and packs (the CBOR of posts, profiles, follows), its checkpoints, images and video, and the
+pages, feeds and styles it publishes. That is what the site costs the server's disk, and it's
+the only measure the host *can* take: any path may hold anything, packs mix kinds, and circle
+posts are sealed, so the host can't tell "post content" from rendered pages or images from text.
+The published pages are a small share (a few kB a post) beside media. Not counted: the server's
+own bookkeeping (indexes, moderation rows, preserved copies, withheld stand-ins), a hosted web
+account's private folder on the server (its device store and the copies it keeps of sites it
+follows; C.Q.9 `web.keep_mb`), and inbox or sequencer items (they're other people's). An app's
+posts are therefore limited by bytes, not counted as posts: a server can't count what it can't
+read.
 
-### C.Q.3 Groups, overrides and resolution
+**Invites a month.** Invites the account may make to sign up here, each calendar month. Owners'
+and admins' own invites aren't counted (they make as many as they like, as before). An account
+with 0 (the default) makes none, so today's servers behave as before.
 
-- **A group** is `{"id", "name", "priority": int, "attrs": {name: value}, "assignable":
-  bool, "auto": None | rule}`. `priority` is unique across the server (setting one already used
-  is refused), so there are never ties to break.
-- **Built-in groups:**
-  - `everyone`: priority 0, every account, its attrs the server's config. Today's `quota_mb`
-    lands here, so a server with no groups behaves exactly as now.
-  - `new`: an *auto* group, accounts younger than N days (default 7), at a priority above
-    `everyone`: smaller limits while an account is new, lifted by time alone.
-- **Membership:** `member/<iid>/<gid>` = `{"at", "by", "until"}`. `until` makes a temporary
-  restriction ("limited for a week") or a temporary grant; it's checked when resolving, and the
-  key's TTL tidies it. An invite may name groups the new account joins (an admin's "friends"
-  invite gives more room), recorded with the invite.
-- **Per-account overrides:** `user/<iid>` = `{"attrs": {name: value}, "until"?}`, set by staff.
-  They beat every group.
+Per-post shape (`TEXT_MAX`, images per post) stays in code: it's part of the schema every reader
+agrees on, not a server's choice.
 
-**Resolution of attribute A for account X:**
+### C.Q.3 Groups, overrides and resolution (built)
 
-1. If X is suspended (C.M), every write is refused: moderation isn't a limit.
-2. X's override for A, if set.
-3. Otherwise, of X's groups (explicit members, plus the auto groups it falls in, plus
-   `everyone`) that set A, the one with the highest priority.
-4. Otherwise the registry's default.
+- **A group**: `group/<id>` = `{"id", "name", "attrs", "at"}`; names are unique (case aside).
+  *Everyone* is the group with id `everyone`; it exists without a row until its values are set,
+  can't be renamed, deleted or joined, and holds every account.
+- **Membership**: `member/<iid>/<gid>` and `in/<gid>/<iid>` = `{"at", "by", "until"}` (an
+  account's groups; a group's members, paged by identity). `until` makes it temporary; it's
+  checked when resolving, and the rows' TTL tidies them.
+- **Overrides**: `user/<iid>` = `{attr: {"value", "until", "at", "by"}}`, changed with
+  compare-and-swap. An override wins over every group, more generous *or* less: it is how staff
+  give one account less than its groups.
 
-`unlimited` is a value like any other: a higher group's `5 GB` beats a lower group's
-`unlimited`. That's what makes restricting groups work: a high-priority `limited` group
-(`host.bytes` 50 MB, `web.posts` 5/hour) wins over `trusted` or `supporters` without anyone
-editing those. The alternative, "most generous group wins" (Discord's union of permissions), is
-simpler to explain but can't express a restriction short of an override; see C.Q.10.
+**Resolution of attribute A for account X:** X's override for A, if set and not ended;
+otherwise the most generous value for A among X's groups that set it (Everyone included):
+`unlimited` beats any number, a bigger number beats a smaller one; otherwise A's default.
 
-Resolution is a pure function of (registry, groups, X's memberships, X's override, X's age,
-now), so it's tested like the look rule (C.H.4) and a page can show *why* a value is what it is:
-"50 MB, from *limited* (until Jan 3)".
+Most generous wins because it's the rule people guess, and it means a group only ever gives: an
+account put in *Supporters* never loses something it had from *Everyone*. Restricting one
+account is an override, with an end date if it's temporary.
 
-### C.Q.4 Who changes what
+**Caching.** A process keeps `{iid: answer}` (up to 4,096), checked on each use against two
+counters, `ver` (bumped by any group change) and `uver/<iid>` (bumped by that account's
+memberships and overrides), and the earliest `until` among what it used, so another process's
+change or an end date is seen on the next request without anything being pushed.
+
+### C.Q.4 Who changes what (built)
 
 | Who | May |
 |---|---|
-| owners | everything, including the registry's defaults (config) and group priorities |
-| admins | make, edit and delete groups (not `everyone`'s priority); set any override; assign any group |
-| moderators | assign and remove groups marked `assignable`; set overrides that only *tighten* (never above what the account's groups give it) |
-| the account | see its own values, usage and where each comes from; change nothing |
+| owners, admins | make, rename, edit and delete groups; set Everyone's values; everything below |
+| moderators | put accounts in groups and take them out; set an account's own limits (either way) |
+| the account | see its limits and what it has used; nothing about where they come from |
 
-`Moderation.can` gains `"groups"` (owners, admins) and `"limits"` (owners, admins, moderators,
-with the tighten-only rule checked in `Moderation`, not in the page). Every change is a log
-entry like a decision's: `group` / `ungroup` (definitions), `assign` / `unassign`, `limit`
-(override), each with `by`, the subject (the identity, or the group), the values before and
-after, `until` and a reason; `log_about(iid)` then shows an account's whole history. A change
-that *lowers* an account's limits sends it a notice with the reason (as a decision does); a raise
-doesn't need one. The CLI acts as the operator, as for invites.
+`Moderation.can` has `"groups"` (owners, admins) and `"limits"` (owners, admins, moderators).
+Every change is a signed log entry: `group` (made or edited, with the values before and after),
+`ungroup`, `assign` / `unassign` (with the group and end date), `limit` (an override, with its
+value, end date and the value before). Entries about an account are in `log_about(iid)`; those
+about a group in its own history. The command line acts as the operator: `coulomb-serve mod
+everyone [LIMIT VALUE]`, `mod limits SITE`, `mod recount [SITE]`.
 
-### C.Q.5 Storage and caching
+### C.Q.5 Enforcement (built)
 
-- **Keys**, in a namespace "limits" beside "mod": `group/<id>`, `member/<iid>/<gid>`,
-  `user/<iid>`, and `ver`, a counter bumped (compare-and-swap) by every change to a group or the
-  registry. Per-account changes bump `uver/<iid>`.
-- **Per request:** a process keeps `{iid: (ver, uver, resolved)}` (LRU, a few thousand). A write
-  reads `ver` and `uver/<iid>`, two small gets; if both match it uses the cached map, else
-  resolves again (a group scan of tens of rows, members by prefix). With several processes the
-  counters are the invalidation; nothing is pushed.
-- **Counters live where they're enforced:** a site's `bytes` and `files` on its site record (as
-  `bytes` is now); a rate's window in the service's own KV, `rate/<attr>/<iid>/<window start>`
-  claimed with `add` and counted with a TTL of one window (as reports' are). The `new` group
-  needs an account's age: the site record gains `at` on claim; records without it are old.
+**Host bytes: reserve, write, settle.** Before a batch writes anything, the host works out its
+growth from the sizes it already has (the `site/` row or `size/` row; no file is read) and adds
+it to the site record's `bytes` with one compare-and-swap, refusing the batch ("this site is
+full") if that passes the account's limit. Then it writes, and afterwards settles the record by
+what was actually written minus what was reserved. So two batches at once see each other's
+reservations and the limit holds; a batch refused is refused before any write (no more
+uncounted files); a batch that fails partway is counted for what it wrote.
 
-### C.Q.6 Enforcement
+At the limit, deletes always go through, and growth of mutable paths (heads, the identity file,
+the catalog) is allowed up to 64 kB past the limit, so a full site can still publish its
+deletions and move its head. Lowering a limit never deletes anything: the site is served as it
+is and can only shrink until it fits. `coulomb-serve mod recount` rebuilds every site's count
+from its files, to repair counts left wrong by the old bug; run it once after upgrading.
 
-**Host bytes and files: reserve, write, settle.** Replace check-as-you-go with:
+**Invites.** `Moderation.invite` counts an account's invite against `invites.month` (compare-and-
+swap on `used/invites.month/<iid>/<YYYY-MM>`, kept two months), refuses past it, gives the count
+back if making the invite fails, and still requires the account to have a site here.
 
-1. Before writing anything, work out the batch's growth: for each op, its new size minus the
-   old (`size/<name>` in a bucket; for the store, keep the same `size/` row, so no file is read
-   to learn its length), and files added minus removed.
-2. Reserve: one compare-and-swap on the site record adding the positive growth to
-   `bytes`/`files`, refused if that passes the resolved limit. Concurrent batches now see each
-   other's reservations, so the limit holds exactly.
-3. Write the ops.
-4. Settle: one compare-and-swap moving the reservation to the real change (frees what deletes
-   freed). If a write fails partway, settle with what was actually written; nothing written is
-   ever left out of the count.
+### C.Q.6 Pages (built)
 
-That fixes both the race and the partial-batch bug in C.Q.1. A `coulomb-serve host recount`
-rebuilds each site's `bytes` and `files` from its `site/` and `size/` rows, to repair counts on
-servers that ran before it.
+**Moderation → Limits** (all staff; editing groups for owners and admins):
 
-**At the limit:** deletes always go through, and so do writes to mutable paths (heads, identity,
-catalog) up to a small slack past the limit (64 kB), so a full site can still publish its own
-deletions and new heads. Lowering a limit below what a site uses never deletes anything: the
-site is served as it is and can only shrink until it fits.
+- *Everyone*: a box per attribute (blank: the server's default, shown beside it).
+- *Groups*: each with what it gives and how many accounts it has; a form for a new group.
+- *An account*: type the start of its site name to find it (one indexed prefix read, 20 results;
+  renamed sites are found by their new name too).
+- *A group's page*: its name and values; **add accounts by typing their site names** (spaces,
+  commas or lines between them, up to 200 at once; if any name isn't a site here none are added
+  and the page says which), with an optional end date; its members 50 a page, each with Remove.
+- *An account's page*: each limit, what's used, and where it comes from (its own, a group's
+  name, or the server default); its groups with Remove and an end date; "add to group" (the one
+  list to pick from is the groups, which are few); its own limits with an end date and a reason.
 
-**Rates** are counted where the act happens: `host.writes` per request in `Host`, `web.posts`
-and `web.media` in the web app's actions (posts, replies, articles, gallery posts, uploads),
-`room.posts` in the sequencer beside the per-room limit, `inbox.items` in `Inbox`. A refusal says
-which limit and when it resets.
+No page asks staff to paste an identity, and none lists every account in a dropdown. The log
+shows each limits entry with what it changed ("into Supporters until 2027-01-31", "Storage:
+10 MB").
 
-**Hosted accounts' folders:** `web.keep_mb` becomes a ceiling on the account's keep policy
-(C.X.8): the account chooses within it, and its media is dropped past it the way the policy
-drops it now. The folder's own store and pages are bounded by its site's bytes, roughly.
-
-**Sign-up on an open server:** limits per account don't bound how many accounts there are, so
-`open_signup` also gets: sign-ups per source (the same keyed address hash as reports, e.g. 3 a
-day) and per server (e.g. 100 an hour), and an optional server budget, `host.total_bytes`, past
-which open sign-up closes (invites still work) and the admin page warns. The web front end's
-sign-in gets the same per-source limit.
-
-**Shown:** the account's Settings page shows each limit, its usage and where the value comes
-from; Moderation gets a Limits tab (groups, priorities, members) and an account's page shows its
-groups, overrides and usage beside its decisions. The host's `usage` op gives an app the same
-for its own site.
+**Settings → Limits** (every account): its storage, "X used of 1 GB (N%)"; its invites left this
+month when it has any, with a form to make one (the link is shown once, as an admin's is). It
+never says where a limit comes from; staff are pointed to Moderation → Invites for theirs.
 
 ### C.Q.7 What it doesn't do
 
 - It doesn't limit what anyone writes in their own repository, or publishes elsewhere: a server
-  limits what *it* carries and does (C.M's principle). An app user's posts are bounded on this
-  server by bytes, files and writes, not counted as posts.
+  limits what *it* carries and does (C.M's principle).
 - It doesn't see inside circles: sealed posts count only as bytes.
-- Per-post shape stays in the schemas (C.Q.2).
+- It doesn't bound how many accounts there are (C.Q.9).
 
 ### C.Q.8 Migration
 
-No data changes are needed. `quota_mb` (and `COULOMB_QUOTA_MB`) becomes `everyone`'s
-`host.bytes`; other attributes default to today's constants, so behaviour only changes for the
-two fixes (reservation, and the slack for heads) until an operator makes groups. Site records
-without `at` count as old accounts. Run `recount` once after upgrading.
+No data changes are needed. A server with no groups behaves as before, with the quota from its
+config as everyone's storage, except for the two fixes (the reservation, and the slack for
+heads). Run `coulomb-serve mod recount` once.
 
-### C.Q.9 Order of work
+### C.Q.9 Limits worth adding next (not built)
 
-1. Fix the host's accounting: reserve/settle, `size/` rows for store files, `files` on the site
-   record, `recount`. Tests: the partial-batch case above, two concurrent batches at the limit,
-   heads still writable when full. (Worth doing first, groups or not.)
-2. The registry, resolution and storage (`coulomb/limits.py`), with tests of the cascade:
-   priorities, `unlimited` vs unset, overrides, `until`, the `new` auto group.
-3. Host enforcement of `host.bytes`, `host.files`, `host.writes`; `at` on new sites.
-4. Moderation: `can("groups")`, `can("limits")`, the log entries, notices; CLI `coulomb-serve
-   limits ...`.
-5. Web: Limits tab, the account's usage on Settings, invites that name groups.
-6. Open sign-up limits and `host.total_bytes`.
-7. Rates in the web app, inbox and sequencer; `web.keep_mb` as a ceiling.
+In rough order of how much an open server needs them:
 
-### C.Q.10 Open questions
+- **Sign-ups** per source (the keyed address hash reports use, e.g. 3 a day) and per server (e.g.
+  100 an hour), and **a server budget** (`host.total_bytes`) past which open sign-up closes and
+  invites still work. Per-account limits don't bound how many accounts there are; this does.
+- **`host.files`**: files per site (e.g. 100,000). Each file costs index rows the byte count
+  doesn't see, so a gigabyte of tiny files costs far more than a gigabyte.
+- **`host.writes`**: write requests an hour per site (e.g. 600), against a client stuck in a loop.
+- **`web.posts` and `web.media`**: posts an hour and bytes uploaded a day, for hosted web
+  accounts only (the server writes their posts, so it can count them).
+- **`web.keep_mb`**: a ceiling on a hosted account's keep policy (C.X.8), which bounds its private
+  folder on the server.
+- **`inbox.items`** and **`room.posts`** (per identity, under the room's own limit): today's
+  constants, made per account.
+- **A "new accounts" group** that applies by age (smaller limits for the first week), and
+  **invites that put the new account in groups** ("an invite with more room").
 
-- Priority (proposed) or most-generous-wins? Priority lets a restricting group beat a generous
-  one; most-generous is easier to explain.
-- May moderators raise limits, or only tighten (proposed)?
-- Should an account see its group names, or only its limits and "set by staff"?
-- Which attributes in the first cut? Proposed: `host.bytes`, `host.files`, `host.writes`,
-  `web.posts`, plus sign-up limits.
-- The `new` group: on by default, and for how many days?
-- Defaults for the new limits (files per site, writes an hour, posts an hour).
-- Should invites carry groups, and may admins let ordinary accounts make invites
-  (`invites.make`)?
+Each is an `Attr` plus a check where the act happens; the resolver, the pages and the log need
+no change.
+
+### C.Q.10 Decided
+
+- Most generous wins (not priorities); restrictions are per-account overrides.
+- Moderators may assign groups and set overrides in either direction; groups themselves are for
+  owners and admins.
+- Accounts see only their limits, never where they come from.
+- First cut: storage (1 GB) and invites a month (0).

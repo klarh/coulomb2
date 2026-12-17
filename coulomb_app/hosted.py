@@ -1890,7 +1890,8 @@ class Web:
         """Settings, by what they're about: this identity's public face, its
         devices, labels, signing in here (and what the parts add)."""
         fns = {"profile": self._profile_tab, "devices": self._devices, "labels": self._labelers,
-               "sign-in": lambda a, s: self._password_form(s), "archive": self._archive_tab, "app": self._app_tab}
+               "sign-in": lambda a, s: self._password_form(s), "archive": self._archive_tab, "app": self._app_tab,
+               "limits": self._limits_tab}
         tabs = [(slug, label, fns[slug]) for slug, label in SETTINGS]
         for part in self.parts:
             tabs += part.settings(acct, sess)
@@ -1901,6 +1902,18 @@ class Web:
         body, waiting = got if isinstance(got, tuple) else (got, False)
         return self._page(sess, "Settings", settings_page([(s, label) for s, label, _ in tabs], tab, body),
                           refresh=5 if waiting else None)
+
+    def _limits_tab(self, acct: Account, sess: Session) -> str:
+        """What this account may keep and do here (coulomb.limits)."""
+        if self.admin.limits is not None:
+            return self.admin.limits.tab(acct, sess)
+        use = self.host.usage(acct.name)
+        if use is None:
+            return "<p class=muted>Nothing to show.</p>"
+        from coulomb.limits import size
+
+        limit = "no limit" if use["limit"] is None else size(use["limit"])
+        return f"<h2>Your limits here</h2><table><tr><td>Storage</td><td>{size(use['bytes'])} used of {limit}</td></tr></table>"
 
     def _profile_tab(self, acct: Account, sess: Session) -> str:
         me = acct.p.whoami()

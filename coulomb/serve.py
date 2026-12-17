@@ -1076,9 +1076,11 @@ def _admin(argv, spools: list) -> int:
         p.add_argument("name", nargs="?" if argv[0] == "invite" else None)
     if argv[0] == "mod":
         p.add_argument("what", choices=["staff", "grant", "revoke", "act", "lift", "decisions", "reports", "log",
-                                         "verify", "reindex", "purge-source", "unblock-source", "sources"])
+                                         "verify", "reindex", "purge-source", "unblock-source", "sources",
+                                         "recount", "limits", "everyone"])
         p.add_argument("args", nargs="*", help="grant ID ROLE | revoke ID | act ACTION SUBJECT | lift DECISION | "
-                                               "purge-source SOURCE | unblock-source SOURCE")
+                                               "purge-source SOURCE | unblock-source SOURCE | recount [SITE] | "
+                                               "limits SITE | everyone [LIMIT VALUE]")
         p.add_argument("--block", action="store_true", help="purge-source: and take no reports from it")
         p.add_argument("--days", type=int, default=30, help="purge-source --block: for this long")
         p.add_argument("--reason", default="")
@@ -1176,6 +1178,29 @@ def _mod(host: Host, a) -> int:
             return 0 if ok else 1
         elif a.what == "reindex":
             print(f"{host.reindex()} files indexed, {mod.index_log()} log entries")
+        elif a.what == "recount":
+            for name, was, now in host.recount(a.args[0] if a.args else None):
+                print(f"{name:20} {was // 1024:>10} KB -> {now // 1024} KB")
+        elif a.what == "limits":
+            from . import limits as lim
+
+            got = host._site_of_name(a.args[0])
+            if got is None:
+                raise ValueError(f"no site {a.args[0]}")
+            for k, (v, src) in mod.limits.explain(got["iid"]).items():
+                print(f"{k:16} {lim.show(mod.limits.attr(k), v):12} ({src})")
+        elif a.what == "everyone":
+            from . import limits as lim
+
+            g = mod.limits.group(lim.EVERYONE)
+            if a.args:
+                attr = mod.limits.attr(a.args[0])
+                attrs = {**g["attrs"], attr.name: lim.parse(attr, " ".join(a.args[1:]))}
+                mod.limits.edit_group(None, lim.EVERYONE, None, attrs, a.reason)
+                g = mod.limits.group(lim.EVERYONE)
+            for k, attr in mod.limits.attrs.items():
+                v = g["attrs"].get(k)
+                print(f"{k:16} {lim.show(attr, v) if v is not None else '(default: ' + lim.show(attr, attr.default) + ')'}")
     except (ModerationError, IndexError, ValueError) as e:
         print(f"coulomb-serve mod: {e or 'missing arguments'}")
         return 2

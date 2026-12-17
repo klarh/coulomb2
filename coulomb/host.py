@@ -24,6 +24,7 @@ gets an origin of its own, so it can't act as anything else on the server.
 
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import os
 import re
@@ -46,6 +47,7 @@ BATCH_BYTES = 4 * 1024 * 1024  # what the client sends per request (more, if one
 QUOTA = 1024 * 1024 * 1024  # bytes per site, by default
 RECENT_MAX = 256  # bulk files kept in memory after reading them back from a bucket
 INVITE_TTL_MS = 30 * 86400 * 1000
+SLACK = 64 * 1024  # how far heads, the identity and the catalog may take a full site past its limit
 
 
 def valid_path(p) -> bool:
@@ -554,8 +556,6 @@ class Host(Service):
             raw = self.kv.get("size/" + name, path)
             old_n = int(raw) if raw is not None else 0
             delta = (0 if data is None else len(data)) - old_n
-            if delta > 0 and site.get("bytes", 0) + delta > self.quota:
-                raise ServiceError("this site is full (its quota on this host)")
             self._recent.pop((name, path), None)
             if data is None or self._verdict(name, site, path, data) is not None:
                 self.bucket.under(name + "/").delete(path)  # (withheld: kept here, out of the bucket)
@@ -580,8 +580,6 @@ class Host(Service):
             return True
         old = self.kv.get(ns, path)
         delta = (0 if data is None else len(data)) - (0 if old is None else len(old))
-        if delta > 0 and site.get("bytes", 0) + delta > self.quota:
-            raise ServiceError("this site is full (its quota on this host)")
         if expect is not False:
             if not self.kv.cas(ns, path, data, expect):
                 return False
@@ -626,17 +624,95 @@ class Host(Service):
                               f'<link rel=canonical href="{to}"><a href="{to}">{to}</a>').encode(),
                         content_type="text/html; charset=utf-8")
 
-    def _done(self, name: str, site: dict):
-        """The site's record after writes: its byte count moved by what they changed
-        (compared and swapped: another process writing the same site at once isn't lost)."""
-        delta, claimed = site.pop("_delta", 0), self.kv.get("site/" + name, layout.IDENTITY) is not None
+    # -- what a site stores, against its limit (design C.Q) --
+    #
+    # A batch reserves what it adds before writing anything: one compare-and-swap adding its
+    # growth to the site's byte count, refused if that passes the site's limit. Writers at once
+    # see each other's reservations, so together they can't pass it. After writing, `_done`
+    # settles the count to what was actually written (deletes and shrinking files free their
+    # bytes), also when a write fails partway: nothing written is left out of the count.
+
+    def limit_of(self, iid: bytes) -> int | None:
+        """The bytes this identity's site may keep here (None: no limit)."""
+        from .limits import UNLIMITED
+
+        v = self.mod.limits.value(iid, "host.bytes") if self.mod is not None else self.quota
+        return None if v == UNLIMITED else v
+
+    def usage(self, name: str) -> dict | None:
+        """{"bytes": what the site keeps here, "limit": its limit (None: none)}; None: no such site."""
+        store = self.resolve(name)
+        site = self.kv.getc(self.NS, "site/" + store)
+        return None if site is None else {"bytes": site.get("bytes", 0), "limit": self.limit_of(site["iid"])}
+
+    def _size_now(self, name: str, path: str) -> int:
+        if self._bulk(path):
+            raw = self.kv.get("size/" + name, path)
+            return int(raw) if raw is not None else 0
+        old = self.kv.get("site/" + name, path)
+        return 0 if old is None else len(old)
+
+    def _reserve(self, name: str, site: dict, writes) -> int:
+        """Reserve what these writes ([(path, data or None)], in order) add to the site; returns
+        it. Refused (and nothing reserved) past the site's limit. Heads, the identity and the
+        catalog may go SLACK past it, so a full site can still publish its deletions."""
+        sizes: dict[str, int] = {}
+        grow = grow_files = 0
+        for path, data in writes:
+            old = sizes[path] if path in sizes else self._size_now(name, path)
+            new = 0 if data is None else len(data)
+            sizes[path] = new
+            if new > old:
+                grow += new - old
+                if not layout.is_mutable(path):
+                    grow_files += new - old
+        if grow == 0:
+            return 0
+        limit = self.limit_of(site["iid"])
         while True:
             raw = self.kv.get(self.NS, "site/" + name)
             cur = decode(raw)
-            new = {**cur, "bytes": max(0, cur.get("bytes", 0) + delta), "claim": None if claimed else cur.get("claim")}
-            if self.kv.cas(self.NS, "site/" + name, encode(new), raw):
+            have = cur.get("bytes", 0)
+            if limit is not None and (have + grow_files > limit or have + grow > limit + SLACK):
+                raise ServiceError("this site is full (its quota on this host)")
+            if self.kv.cas(self.NS, "site/" + name, encode({**cur, "bytes": have + grow}), raw):
+                return grow
+
+    def _done(self, name: str, site: dict, reserved: int = 0, ok: bool = True):
+        """The site's record after writes: its byte count settled from what was reserved to what
+        they changed (compared and swapped: another process writing the same site at once isn't
+        lost). `ok`: they all went through (else only the count is settled)."""
+        delta = site.pop("_delta", 0) - reserved
+        claimed = ok and self.kv.get("site/" + name, layout.IDENTITY) is not None
+        while True:
+            raw = self.kv.get(self.NS, "site/" + name)
+            cur = decode(raw)
+            new = {**cur, "bytes": max(0, cur.get("bytes", 0) + delta)}
+            if claimed:
+                new["claim"] = None
+            if new == cur or self.kv.cas(self.NS, "site/" + name, encode(new), raw):
                 break
-        self._authority(name, new)  # (verify and keep what's now there)
+        if ok:
+            self._authority(name, new)  # (verify and keep what's now there)
+
+    def recount(self, name: str | None = None) -> list[tuple[str, int, int]]:
+        """Count each site's bytes again from its files (or one site's): [(name, was, now)]. For
+        counts from before writes were reserved (a batch refused partway left its earlier files
+        out). Run it while the site isn't being written."""
+        out = []
+        for k, _ in list(self.kv.scan(self.NS, "site/")):
+            store = k[5:]
+            if name is not None and store != self.resolve(name):
+                continue
+            total = sum(len(v) for _, v in self.kv.scan("site/" + store)) + \
+                sum(int(v) for _, v in self.kv.scan("size/" + store))
+            while True:
+                raw = self.kv.get(self.NS, k)
+                cur = decode(raw)
+                if self.kv.cas(self.NS, k, encode({**cur, "bytes": total}), raw):
+                    break
+            out.append((self.public_name(store), cur.get("bytes", 0), total))
+        return out
 
     @op
     def apply(self, req):
@@ -652,10 +728,15 @@ class Host(Service):
             raise ServiceError("the identity file can't be deleted")
         name, site = self._writer(req, ident)
         self._writable(site)
-        for o in ops:
-            self._write(name, site, o[1], o[2] if o[0] == "put" else None)
-            self._screen(name, site, o[1], o[2] if o[0] == "put" else None)
-        self._done(name, site)
+        reserved = self._reserve(name, site, [(o[1], o[2] if o[0] == "put" else None) for o in ops])
+        ok = False
+        try:
+            for o in ops:
+                self._write(name, site, o[1], o[2] if o[0] == "put" else None)
+                self._screen(name, site, o[1], o[2] if o[0] == "put" else None)
+            ok = True
+        finally:
+            self._done(name, site, reserved, ok)
         self._purge(name, [o[1] for o in ops if o[0] == "delete" or not o[1].startswith(layout.ROOT)])
         if any(layout.is_mutable(o[1]) for o in ops):
             self._changed(name)
@@ -671,10 +752,15 @@ class Host(Service):
             raise ServiceError("bad request")
         name, site = self._writer(req, data if path == layout.IDENTITY else None)
         self._writable(site)
-        ok = self._write(name, site, path, data, expect)
+        reserved = self._reserve(name, site, [(path, data)])
+        ok = False
+        try:
+            ok = self._write(name, site, path, data, expect)
+            if ok:
+                self._screen(name, site, path, data)
+        finally:
+            self._done(name, site, reserved, ok)
         if ok:
-            self._screen(name, site, path, data)
-            self._done(name, site)
             if not path.startswith(layout.ROOT):
                 self._purge(name, [path])
             self._changed(name)
@@ -723,7 +809,11 @@ class Host(Service):
     # the author's next publish, or the decision being lifted, decides what's served.
 
     def moderate(self, mod) -> None:
+        from .limits import ATTRS
+
         self.mod = mod
+        base = next(a for a in ATTRS if a.name == "host.bytes")  # (the configured quota is its default)
+        mod.limits.register(dataclasses.replace(base, default=self.quota))
         mod.on_decision.append(self._decided)
 
     def withheld(self, name: str, path: str) -> bool:
@@ -872,6 +962,32 @@ class Host(Service):
     def hosts(self, iid: bytes) -> bool:
         """Whether the identity has a site here (made with one of this server's invites)."""
         return self._site_of(iid) is not None
+
+    def _site_of_name(self, name: str) -> dict | None:
+        """A site's record, by any name it has had."""
+        return self.kv.getc(self.NS, "site/" + self.resolve(name)) if isinstance(name, str) and NAME.match(name) else None
+
+    def find(self, prefix: str, limit: int = 20) -> list[dict]:
+        """Sites whose name (the one each was made with) starts with `prefix`, by name, `limit` at
+        most: [{"name", "store", "iid", "bytes"}] (one indexed read, however many there are)."""
+        prefix = (prefix or "").strip().lower()
+        if prefix and not re.fullmatch(r"[a-z0-9-]{1,32}", prefix):
+            return []
+        stores = [k[5:] for k, _ in self.kv.scan(self.NS, "site/" + prefix, limit=limit)]
+        stores += [v.decode() for _, v in self.kv.scan(self.NS, "alias/" + prefix, limit=limit)]  # (renamed ones)
+        out, seen = [], set()
+        for store in sorted(set(stores)):
+            s = self.kv.getc(self.NS, "site/" + store)
+            if s is not None and store not in seen:
+                seen.add(store)
+                out.append({"name": self.public_name(store), "store": store, "iid": s["iid"],
+                            "bytes": s.get("bytes", 0)})
+        return sorted(out, key=lambda x: x["name"])[:limit]
+
+    def site_name(self, iid: bytes) -> str | None:
+        """The name an identity's site here goes by now (None: none here)."""
+        got = self._site_of(iid)
+        return self.public_name(got[0]) if got else None
 
     def _site_of(self, iid: bytes) -> tuple[str, dict] | None:
         mine = self.kv.get(self.NS, "iid/" + iid.hex())

@@ -277,11 +277,11 @@ def test_a_sites_byte_count_holds_with_writers_at_once(world, tmp_path, monkeypa
     before = h.kv.getc(h.NS, "site/alice")["bytes"]
     real, once = h._done, []
 
-    def interleaved(name, site):  # (another writer finishes in between this one's read and its record)
+    def interleaved(name, site, *a):  # (another writer finishes in between this one's read and its record)
         if not once:
             once.append(1)
             real(name, {"_delta": 1000})
-        real(name, site)
+        real(name, site, *a)
 
     monkeypatch.setattr(h, "_done", interleaved)
     ta._call("apply", {"ops": [["put", "x.bin", bytes(500)]]})

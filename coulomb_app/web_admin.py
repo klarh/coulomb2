@@ -20,6 +20,7 @@ from coulomb.ids import (
     parse_identity,
     parse_object,
 )
+from coulomb.limits import LimitError
 from coulomb.moderation import ModerationError, parse_subject
 
 from .webpage import _e, button, csrf, stamp
@@ -39,6 +40,11 @@ class Admin:
     def __init__(self, web: Web):
         self.web = web
         self.mod = web.host.mod
+        self.limits = None
+        if self.mod is not None:
+            from .web_limits import LimitsPages
+
+            self.limits = LimitsPages(self)
 
     # --- who ---------------------------------------------------------------------------------
 
@@ -96,6 +102,11 @@ class Admin:
             body = self._staff(sess, me)
         elif route == "admin/log":
             body = self._log(query.get("about", ""))
+        elif route.startswith("admin/limits") and self.mod.can(me, "limits"):
+            body = self.limits.page(route, me, sess, query)
+            if body is None:
+                return 404, {"Content-Type": "text/plain"}, b"not found"
+            route = "admin/limits"
         elif route.startswith("admin/kept/"):
             return self._kept(me, route[len("admin/kept/"):])
         elif route == "admin/invites" and self.mod.can(me, "invite"):  # (owners and admins)
@@ -106,7 +117,8 @@ class Admin:
             body = web_metrics.page(self.web.host.kv)
         else:
             return 404, {"Content-Type": "text/plain"}, b"not found"
-        shown = TABS + ((("admin/invites", "Invites"),) if self.mod.can(me, "invite") else ()) \
+        shown = TABS + ((("admin/limits", "Limits"),) if self.mod.can(me, "limits") else ()) \
+            + ((("admin/invites", "Invites"),) if self.mod.can(me, "invite") else ()) \
             + ((("admin/server", "Server"),) if self.mod.can(me, "staff") else ())
         tabs = "".join(f"<a href=/app/{r}{' class=on' if r == route else ''}>{label}</a>" for r, label in shown)
         return page(sess, "Moderation", f"<nav class=tabs>{tabs}</nav>{body}", wide=True)
@@ -133,6 +145,13 @@ class Admin:
                 return f"report <code>{_e(sid.decode())}</code>"
             if kind == "invite":
                 return f"an invite for <b>{_e(s['name'])}</b>" if s.get("name") else "an invite (any name)"
+            if kind == "group":
+                gid = sid.decode()
+                name = _e(s.get("name") or gid)
+                if history:
+                    return f"<a href='/app/admin/log?about={sid.hex()}'>the group {name}</a>"
+                return f"the group <a href='/app/admin/limits/group/{_e(gid)}'>{name}</a>" \
+                    if gid != "everyone" else "Everyone"
         except (AttributeError, KeyError, ValueError):
             pass
         return f"<code>{_e(s.get('url', '?'))}</code>"
@@ -301,7 +320,7 @@ class Admin:
         rows = "".join(
             f"<tr><td>{e['seq']}</td><td>{stamp(e['at'])}</td><td>{_e(e['what'])}</td>"
             f"<td>{_e(identity_text(e['by'])[:16] + '…' if e['by'] else 'operator')}</td>"
-            f"<td>{self._link(e['subject'], subject is None)}</td><td>{_e(e['reason'])}</td></tr>"
+            f"<td>{self._link(e['subject'], subject is None)}{self._detail(e)}</td><td>{_e(e['reason'])}</td></tr>"
             for e in entries)
         if subject is not None:
             same = next((e["subject"] for e in entries if e["subject"].get("id") == subject), None)
@@ -311,6 +330,27 @@ class Admin:
         ok, n = self.mod.verify_log()
         state = "Intact" if ok else "<b class=err>Broken</b>"
         return f"<p>{n} entries · {state}</p><table>{rows}</table>"
+
+    def _detail(self, e: dict) -> str:
+        """What a limits entry changed (coulomb.limits), after its subject."""
+        from coulomb.limits import show
+
+        lim, what = self.mod.limits, e.get("what")
+        end = f" until {stamp(e['until'])}" if e.get("until") else ""
+        try:
+            if what in ("assign", "unassign"):
+                return f" · {'into' if what == 'assign' else 'out of'} {_e(e.get('group', '?'))}{end}"
+            if what == "limit":
+                a = lim.attr(e["attr"])
+                v = show(a, e.get("value")) or "none of its own"
+                return f" · {_e(a.label)}: {_e(v)}{end}"
+            if what == "group" and isinstance(e.get("attrs"), dict):
+                parts = [f"{_e(lim.attr(k).label)} {_e(show(lim.attr(k), v))}" for k, v in e["attrs"].items()
+                         if k in lim.attrs]
+                return " · " + (", ".join(parts) or "sets nothing")
+        except (KeyError, LimitError):
+            pass
+        return ""
 
     def _kept(self, me: bytes | None, rest: str):
         did, _, n = rest.partition("/")
@@ -405,6 +445,8 @@ class Admin:
             "admin/revoke": (lambda: mod.grant(me, parse_identity(form.get("identity", "")), None), "Removed."),
             "admin/invite": (lambda: self._make_invite(me, sess, form), "Invite made."),
             "admin/uninvite": (lambda: self._revoke_invite(me, form), "Invite revoked."),
+            **(self.limits.actions(me, form) if mod.can(me, "limits") else {}),
+            "limits/invite": (lambda: self.limits.make_invite(acct, sess, form), "Invite made."),
             "notices/appeal": (lambda: mod.report("appeal", {"kind": "decision", "decision": form.get("id", "")},
                                                   form.get("text", ""), reporter=me), "Sent."),
             "reports/server": (lambda: mod.report(form.get("kind", "other"),

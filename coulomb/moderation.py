@@ -99,6 +99,9 @@ class Moderation:
         # (preserved copies: sealed under a key of their own, derived from the server's)
         self._vault = Vault(hmac.new(key.seed, b"coulomb/moderation/keep", hashlib.sha256).digest())
         self._source_key = hmac.new(key.seed, b"coulomb/moderation/source", hashlib.sha256).digest()
+        from .limits import Limits
+
+        self.limits = Limits(kv, self.clock, self)  # (accounts' limits: groups and overrides, design C.Q)
 
     # --- staff ------------------------------------------------------------------------------
 
@@ -113,9 +116,11 @@ class Moderation:
 
     def can(self, iid: bytes | None, what: str) -> bool:
         """"moderate" (reports, decisions), "staff" (grant roles), "keep" (open preserved copies),
-        "invite" (make and revoke invites to sign up here)."""
+        "invite" (make and revoke invites to sign up here, as many as they like), "groups" (make and
+        change the groups that set accounts' limits, and everyone's), "limits" (put accounts in
+        groups; set an account's own limits) (coulomb.limits)."""
         r = self.role(iid)
-        if what == "moderate":
+        if what in ("moderate", "limits"):
             return r in ("owner", "admin", "moderator")
         return r in ("owner", "admin")
 
@@ -142,13 +147,30 @@ class Moderation:
 
     def invite(self, actor: bytes | None, host, name: str | None, ttl_ms: int, note: str = "") -> bytes:
         """A new invite code from `host` (coulomb.host.Host), made by `actor`
-        (None: the operator), and the log's entry for it."""
-        if actor is not None and not self.can(actor, "invite"):
-            raise ModerationError("only admins make invites")
+        (None: the operator), and the log's entry for it. Owners and admins make
+        as many as they like; an account hosted here, as many a month as its
+        "invites.month" limit gives it (coulomb.limits)."""
         note = (note or "").strip()
         if len(note) > NOTE_MAX:
             raise ModerationError(f"a note is at most {NOTE_MAX} characters")
-        code = host.invite(name, ttl_ms, by=actor, note=note or None)
+        counted = actor is not None and not self.can(actor, "invite")
+        if counted:
+            from .limits import LimitError
+
+            if not host.hosts(actor):
+                raise ModerationError("only admins make invites")
+            if self.limits.value(actor, "invites.month") == 0:
+                raise ModerationError("only admins make invites")
+            try:
+                self.limits.take(actor, "invites.month")
+            except LimitError as e:
+                raise ModerationError(str(e)) from None
+        try:
+            code = host.invite(name, ttl_ms, by=actor, note=note or None)
+        except ValueError:
+            if counted:
+                self.limits.give_back(actor, "invites.month")
+            raise
         self._log(actor, "invite", {"kind": "invite", "name": name}, note,
                   ref=hashlib.sha256(code).hexdigest()[:16], until=self.clock() + ttl_ms)
         return code
@@ -439,7 +461,7 @@ class Moderation:
         on a decision or a report, what that decision or report is about."""
         out = set()
         s = e.get("subject") or {}
-        if s.get("kind") in ("object", "room", "identity", "hash") and isinstance(s.get("id"), bytes):
+        if s.get("kind") in ("object", "room", "identity", "hash", "group") and isinstance(s.get("id"), bytes):
             out.add(s["id"].hex())
         d = self.decision(e["decision"]) if e.get("decision") else None
         if d is not None and isinstance(d.get("subject"), bytes):
