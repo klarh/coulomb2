@@ -114,11 +114,12 @@ ICON = {  # (drawn, not emoji: the same everywhere)
 ICON["everyone"] = ICON["pub"]
 
 
-def nav_link(href: str, label: str, icon: str, n: int = 0) -> str:
+def nav_link(href: str, label: str, icon: str, n: int = 0, key: str | None = None) -> str:
     """A link in the menu: its icon and its name (on a narrow screen, the icon alone), and how many
-    there are that are new."""
+    there are that are new. `key` (its icon's name unless given): how this browser's arrangement of
+    the menu names it (app.js)."""
     dot = f" <b class=dot>{n}</b>" if n else ""
-    return f"<a href={href} title='{label}'>{ICON[icon]}<span>{label}</span>{dot}</a>"
+    return f"<a href={href} title='{label}' data-key={key or icon}>{ICON[icon]}<span>{label}</span>{dot}</a>"
 PICS_ACCEPT = "image/png,image/jpeg,image/gif,image/webp"
 
 

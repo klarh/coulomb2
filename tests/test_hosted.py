@@ -2236,11 +2236,11 @@ def test_the_menu_marks_this_page(server):
     a = Browser(server)
     a.post("/app/signup", name="alice", password="correct horse")
     _, page = a.get("/app/")
-    assert "<a href=/app/ aria-current=page title='Home'><svg" in page and page.count("aria-current") == 1
+    assert "<a href=/app/ aria-current=page title='Home' data-key=home><svg" in page and page.count("aria-current") == 1
     _, page = a.get("/app/settings/app")
     assert "<a href=/app/settings aria-current=page " in page and "<a href=/app/ aria-current" not in page
     _, page = a.get("/app/people")
-    assert "<a href=/app/people aria-current=page title='People'>" in page and page.count("aria-current") == 1
+    assert "<a href=/app/people aria-current=page title='People' data-key=people>" in page and page.count("aria-current") == 1
 
 
 def test_the_site_front_page_shows_replies(server, monkeypatch):

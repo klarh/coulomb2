@@ -368,6 +368,7 @@
       return true;
     }
     const newHeader = $("header.site", doc), oldHeader = $("header.site");
+    if (newHeader) arrange($("nav.site", newHeader));  // (before it's in: nothing moves)
     if (newHeader && oldHeader) merge(oldHeader, newHeader);
     const newRail = $("nav.rail", doc), oldRail = $("nav.rail");  // (the spaces: which one is on)
     if (newRail && oldRail) merge(oldRail, newRail);
@@ -1246,6 +1247,83 @@
   }
 
   // A count beside a menu link (the chats', the notifications').
+  // --- the menu, as this browser arranges it (Settings › App › Menu) ----------------------------
+  //
+  // Each link carries a key (data-key); this browser keeps their order and which are hidden. A
+  // link it hasn't seen goes at the end, shown; Settings is never hidden, and a hidden link with
+  // something new shows while it has. The menu comes hidden (class arranging) and fades in once
+  // arranged; a page swapped in place is arranged before it's merged, so it never moves.
+  const MENU = "coulomb-menu";
+  const menuPrefs = () => {
+    try {
+      const m = JSON.parse(localStorage.getItem(MENU) || "{}");
+      return {order: Array.isArray(m.order) ? m.order : [], hidden: Array.isArray(m.hidden) ? m.hidden : []};
+    } catch { return {order: [], hidden: []}; }
+  };
+  const PINNED = "gear";
+  const menuLinks = nav => [...nav.children].filter(a => a.matches("a[data-key]"));
+
+  function arrange(nav) {
+    if (!nav) return;
+    const {order, hidden} = menuPrefs(), links = menuLinks(nav);
+    const rank = (a, i) => { const k = order.indexOf(a.dataset.key); return k < 0 ? order.length + i : k; };
+    const ranked = links.map((a, i) => [rank(a, i), a]).sort((x, y) => x[0] - y[0]).map(x => x[1]);
+    if (ranked.some((a, i) => a !== links[i])) nav.append(...ranked);
+    for (const a of ranked)
+      a.hidden = hidden.includes(a.dataset.key) && a.dataset.key !== PINNED && !$("b.dot", a);
+    nav.classList.remove("arranging");
+  }
+
+  function saveMenu(rows) {
+    const order = rows.map(r => r.dataset.key), hidden = rows.filter(r => !$("input", r).checked).map(r => r.dataset.key);
+    const old = menuPrefs();  // (keys this menu doesn't have: another space's, kept where they were)
+    const rest = old.order.filter(k => !order.includes(k));
+    try {
+      localStorage.setItem(MENU, JSON.stringify({order: [...order, ...rest],
+                                                 hidden: [...hidden, ...old.hidden.filter(k => !order.includes(k))]}));
+    } catch { /* (for this page only) */ }
+    arrange($("header.site nav.site"));
+  }
+
+  function menuEditor() {
+    const box = $("[data-menu-edit]"), nav = $("header.site nav.site");
+    if (!box || !nav) return;
+    const {hidden} = menuPrefs(), ol = document.createElement("ol");
+    const button = (label, what) => {
+      const b = document.createElement("button");
+      b.type = "button"; b.className = "quiet"; b.textContent = label; b.dataset.move = what;
+      b.setAttribute("aria-label", what === "up" ? "Move up" : "Move down");
+      return b;
+    };
+    for (const a of menuLinks(nav)) {
+      const li = document.createElement("li"), label = document.createElement("label");
+      const box_ = document.createElement("input");
+      box_.type = "checkbox"; box_.checked = !hidden.includes(a.dataset.key);
+      box_.disabled = a.dataset.key === PINNED;
+      label.append(box_, " ", a.title);
+      li.dataset.key = a.dataset.key;
+      li.append(label, button("↑", "up"), button("↓", "down"));
+      ol.append(li);
+    }
+    const ends = () => [...ol.children].forEach((li, i, all) => {
+      $("[data-move=up]", li).disabled = i === 0;
+      $("[data-move=down]", li).disabled = i === all.length - 1;
+    });
+    ol.addEventListener("change", () => saveMenu([...ol.children]));
+    ol.addEventListener("click", ev => {
+      const b = ev.target.closest("button[data-move]");
+      if (!b) return;
+      const li = b.closest("li"), other = b.dataset.move === "up" ? li.previousElementSibling : li.nextElementSibling;
+      if (!other) return;
+      if (b.dataset.move === "up") other.before(li); else other.after(li);
+      ends();
+      b.disabled ? $(`[data-move=${b.dataset.move === "up" ? "down" : "up"}]`, li).focus() : b.focus();
+      saveMenu([...ol.children]);
+    });
+    ends();
+    box.replaceChildren(ol);
+  }
+
   function dot(href, n) {
     for (const a of document.querySelectorAll(`header.site a[href='${href}']`)) {
       let b = $("b.dot", a);
@@ -1253,6 +1331,7 @@
       if (!b) { b = document.createElement("b"); b.className = "dot"; a.append(" ", b); }
       b.textContent = n;
     }
+    arrange($("header.site nav.site"));  // (a hidden link with something new shows)
   }
 
   const sleep = ms => new Promise(r => setTimeout(r, ms));
@@ -1401,8 +1480,10 @@
   document.addEventListener("visibilitychange", () => { if (!document.hidden && stale) refresh(); });
   setInterval(() => { if (stale) refresh(); }, 3000);
 
+  arrange($("header.site nav.site"));
   localize(document);
   showApp();
+  menuEditor();
   new MutationObserver(ms => {
     for (const m of ms) for (const n of m.addedNodes) if (n.nodeType === 1) {
       localize(n);
@@ -1410,6 +1491,7 @@
       previews(n);
       const app = "[data-install], [data-push]";  // (itself, or inside it)
       if (n.matches && (n.matches(app) || n.querySelector(app))) showApp();
+      if (n.matches && (n.matches("[data-menu-edit]") || n.querySelector("[data-menu-edit]"))) menuEditor();
     }
   }).observe(document.body, {childList: true, subtree: true});
   restore(document);

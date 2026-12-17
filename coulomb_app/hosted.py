@@ -2045,7 +2045,7 @@ class Web:
         """This browser: installing the app (app.js says how, here), notifications (web_notify)."""
         return ("<h2>Install</h2><div data-install><p class=muted data-install-state>…</p>"
                 "<p><button type=button data-install-go hidden>Install</button></p></div>"
-                + self.notifier.section(acct, sess))
+                + self.notifier.section(acct, sess) + "<h2>Menu</h2><div class=menu-edit data-menu-edit></div>")
 
     def _archive_tab(self, acct: Account, sess: Session) -> str:
         """Moving: a new name, another server, an archive (coulomb_app.web_move, archive)."""
@@ -2245,7 +2245,7 @@ class Web:
                         f"<a class='space add' href={self._circles_page()} title=Circles aria-label=Circles>{ICON['add']}</a>"
                         f"<a class='space gear' href=/app/settings title=Settings aria-label=Settings>{ICON['gear']}</a>"
                         f"{me}</span></nav>")
-            header = (f"{rail}<header class='site app'>{top}<nav class=site>{_here(navs)}</nav>"
+            header = (f"{rail}<header class='site app'>{top}<nav class='site arranging'>{_here(navs)}</nav>"
                       f"<span class=end>{button(sess, 'logout', 'Sign out', '/app/')}</span></header>")
         else:
             header = "<header class='site app'><a class=me href=/app/><b>Coulomb</b></a></header>"
@@ -2399,6 +2399,15 @@ NAV_CSS = (  # (the account and where to go: a bar on top; on a wide screen, a s
     "header.app .me:hover{text-decoration:none}header.app .me .avatar~b{display:none}"
     "header.app nav.site{margin:0;flex:1;min-width:0;flex-wrap:nowrap;overflow-x:auto;gap:.2rem;font-size:.92rem;"
     "justify-content:space-around}"
+    # (this browser's arrangement of it, app.js: hidden until arranged, then faded in; shown anyway
+    # after a moment, should the script not run)
+    "header.app nav.site{transition:opacity .15s ease-out}header.app nav.site a[hidden]{display:none}"
+    "header.app nav.site.arranging{opacity:0;animation:menu-show 0s .8s forwards}@keyframes menu-show{to{opacity:1}}"
+    "@media (prefers-reduced-motion:reduce){header.app nav.site{transition:none}}"
+    ".menu-edit ol{list-style:none;padding:0;margin:.4rem 0;max-width:24rem}"
+    ".menu-edit li{display:flex;align-items:center;gap:.3rem;padding:.15rem 0;border-bottom:1px solid var(--line)}"
+    ".menu-edit li label{flex:1;margin:0;display:flex;align-items:center;gap:.5rem}"
+    ".menu-edit li label input{width:auto;margin:0}.menu-edit li button{padding:.1rem .5rem;margin:0}"
     # (narrow: each link a square with its icon; its name for screen readers and as its tooltip)
     "header.app nav.site a{position:relative;flex:none;display:flex;align-items:center;justify-content:center;"
     "width:2.6rem;height:2.6rem;border-radius:.7rem;color:var(--muted);white-space:nowrap}"
