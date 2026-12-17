@@ -55,6 +55,7 @@ from .webpage import (
     button,
     csrf,
     nav_link,
+    person_tabs,
     pics_alts,
     pics_button,
     pics_list,
@@ -755,12 +756,13 @@ class Gallery(Part):
             acts += f" <a href='/app/messages/{_q(ident)}'>Message</a>"
         if not who["me"] and p.app.settings()["labeling"]:
             acts += f" <a href='{HOME}/label/{_q(ident)}?back={_q(base)}'>Label</a>"
-        if self._social():
-            acts += f" <a href='/app/people/{_q(ident)}'>Their posts</a>"
+        social = self._social()
+        tabs = person_tabs(ident, "pictures", social, True,
+                           social and bool(p.app.page_by(iid, 1, articles=True)[0]))
         head = (f"<section class=profile><div class=who>{_avatar(who, ident, 56)}<div><h2>{_e(who['name'])}</h2>"
                 + (f"<p class=bio>{_e(who['bio'])}</p>" if who.get("bio") else "") + "</div></div>"
                 + f"<dl class=whereabouts><dt>ID</dt><dd><code>{_e(ident)}</code></dd></dl>"
-                + f"<div class=profile-acts>{acts}</div></section>")
+                + f"<div class=profile-acts>{acts}</div></section>{tabs}")
         return head + grid
 
     # --- circles ------------------------------------------------------------------------------

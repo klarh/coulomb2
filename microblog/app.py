@@ -1057,12 +1057,13 @@ class Microblog:
         return self.page_by(owner, n)[0]
 
     def page_by(self, owner: bytes, n: int = 50, before: bytes | None = None,
-                tag: str | None = None) -> tuple[list[bytes], bytes | None]:
+                tag: str | None = None, articles: bool = False) -> tuple[list[bytes], bytes | None]:
         """A page of one account's posts and reposts (`tag`: their posts
-        tagged so), newest first, older than `before`; and where the next
-        older page starts (None: no more). Pages are cut at a (created,
-        owner, digest) key, as on their site."""
-        prefixes = [links_prefix("tag", tag)] if tag is not None else [time_prefix(POST), time_prefix(ARTICLE), time_prefix(REPOST)]
+        tagged so; `articles`: their articles only, as their site's Articles), newest first,
+        older than `before`; and where the next older page starts (None: no more). Pages are
+        cut at a (created, owner, digest) key, as on their site."""
+        prefixes = [links_prefix("tag", tag)] if tag is not None else [time_prefix(ARTICLE)] if articles else \
+            [time_prefix(POST), time_prefix(ARTICLE), time_prefix(REPOST)]
         rows = []
         for prefix in prefixes:
             lo, hi = prefix_range(prefix)

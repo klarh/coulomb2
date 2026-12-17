@@ -922,7 +922,9 @@ def test_the_gallery_in_full(tmp_path):
         base = f"/app/gallery/people/{urllib.parse.quote(a_id)}"
         _, page = bob.get(base)
         assert "<h2>Alice</h2>" in page and ">Unfollow</button>" in page and ">Mute</button>" in page
-        assert f"/app/gallery/p/{pid}" in page and ">Message</a>" in page and ">Their posts</a>" in page
+        assert f"/app/gallery/p/{pid}" in page and ">Message</a>" in page
+        assert f"<a href='/app/people/{urllib.parse.quote(a_id)}'>Posts</a>" in page
+        assert "class=on aria-current=page>Pictures</a>" in page
         bob.post("/app/gallery/mute", identity=a_id, on="1", back=base)
         assert f"/app/gallery/p/{pid}" not in bob.get("/app/gallery")[1]
         assert ">Unmute</button>" in bob.get(base)[1]
@@ -2494,10 +2496,18 @@ def test_each_parts_look_settings(tmp_path):
         s.web.stop()
 
 
-def test_an_article_written_previewed_and_edited(server):
+@pytest.fixture
+def every_part(tmp_path):
+    """A server with all its parts: social, chat and gallery."""
+    s = Server(tmp_path, apps=("social", "chat", "gallery"))
+    yield s
+    s.web.stop()
+
+
+def test_an_article_written_previewed_and_edited(every_part):
     """An article: a title, long text, its pictures placed in it; previewed with the site's
     formatting; collapsed in the feed, whole on its own page; its title edited."""
-    alice = Browser(server)
+    alice = Browser(every_part)
     alice.post("/app/signup", name="alice", password="correct horse")
     _, page = alice.get("/app/")
     assert "href='/app/write'>Article</a>" in page
@@ -2527,3 +2537,13 @@ def test_an_article_written_previewed_and_edited(server):
     assert "value='My long read'" in page and "data-preview=article" in page
     _, page = alice.post("/app/edit", id=aid, title="A shorter read", text=text, back=f"/app/post/{aid}")
     assert "A shorter read</h2>" in page and "My long read" not in page
+
+    # their sections, as their site's: Articles with only those
+    me = re.search(r"href='/app/people/([^'/]+)'", alice.get("/app/")[1]).group(1)
+    _, page = alice.get(f"/app/people/{me}")
+    assert f"<a href='/app/people/{me}/articles'>Articles</a>" in page and ">Pictures</a>" in page
+    alice.post("/app/post", text="just a post")
+    _, page = alice.get(f"/app/people/{me}/articles")
+    assert "class=on aria-current=page>Articles</a>" in page and "A shorter read" in page
+    assert "just a post" not in page
+    assert f"<a href='/app/people/{me}/articles'>Articles</a>" in alice.get(f"/app/gallery/people/{me}")[1]

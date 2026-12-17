@@ -142,6 +142,24 @@ def preview_button(post: bool = False) -> str:
     return f"<button type=button class=quiet data-preview{'=post' if post else ''} hidden>Preview</button>"
 
 
+def person_tabs(ident: str, here: str, social: bool, gallery: bool, articles: bool) -> str:
+    """Someone's sections, as their site's header has them: Posts, Articles (when they have
+    some), Pictures (the gallery's page of them), Tags; `here` marked."""
+    q = urllib.parse.quote(ident)
+    base = "/app/people/" + q
+    tabs = [("posts", "Posts", base)] if social else []
+    if social and articles:
+        tabs.append(("articles", "Articles", base + "/articles"))
+    if gallery:
+        tabs.append(("pictures", "Pictures", "/app/gallery/people/" + q))
+    if social:
+        tabs.append(("tags", "Tags", base + "/tags"))
+    if len(tabs) < 2:
+        return ""
+    return "<nav class=person-tabs>" + "".join(
+        f"<a href='{h}'{' class=on aria-current=page' if key == here else ''}>{label}</a>" for key, label, h in tabs) + "</nav>"
+
+
 def pics_alts(form: dict, n: int) -> list[str]:
     """Each chosen image's alt text (alt0, alt1, ...; or one `alt` for them all)."""
     every = form.get("alt", "").strip()

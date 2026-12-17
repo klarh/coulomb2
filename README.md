@@ -412,7 +412,19 @@ A post's look is picked as it's written, and changed with Edit: under Look, the
 post's own (in the feed its kind, collapsed in feeds, featured; in the gallery its
 tile, one tile or a tile each, featured), and beside each image its fit, focus and
 role (`coulomb_app/web_look.py`). Left at "As usual", the post says nothing and
-the site's defaults decide.
+the site's defaults decide. Those are in Settings, a tab per part: Posts (collapsed
+in feeds, the pictures' fit, and the formatting the site draws), Gallery (the
+grid's tiles and fit) and Chat (math in messages, pictures whole or cropped: the
+reader's own).
+
+Article, beside Images, writes an article (`/app/write`): a title, long text, and
+up to 16 pictures, each put in the text where the cursor is by its "Place in text"
+(`![alt](embed:N)`); its preview draws the site's formatting with the pictures
+chosen.
+
+A site's pages share one header, whichever part made them: who it is, then a tab
+per section (Posts; Articles, once there's one, at `articles.html`; Pictures, with
+the gallery; Tags). Someone's page in the app has the same tabs.
 
 On the web, `coulomb_app/app.js` makes it feel like an app (every page still
 works without it): links and forms swap in the next page instead of loading

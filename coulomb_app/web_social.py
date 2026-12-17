@@ -33,6 +33,7 @@ from .webpage import (
     csrf,
     media_src,
     nav_link,
+    person_tabs,
     pics_alts,
     pics_button,
     pics_list,
@@ -582,7 +583,7 @@ class Social(Part):
 
     def _person(self, acct: Account, sess: Session, arg: str, query: dict) -> str:
         """Someone's site, as our own pages (never their published HTML):
-        /app/people/<id> (posts), .../tags, .../tags/<tag>; ?before= pages."""
+        /app/people/<id> (posts), .../articles, .../tags, .../tags/<tag>; ?before= pages."""
         from coulomb.ids import parse_identity
 
         ident, _, rest = arg.partition("/")
@@ -591,7 +592,7 @@ class Social(Part):
             iid = parse_identity(ident)
         except ValueError:
             return "<p class=err>That isn't an identity.</p>"
-        if view not in ("", "tags"):
+        if view not in ("", "tags", "articles") or (view == "articles" and tag):
             return "<p class=err>No such page.</p>"
         mod = self.web.host.mod
         if mod is not None and mod.not_carried(iid):
@@ -603,14 +604,14 @@ class Social(Part):
             before = None
         read = self._reader(acct, iid)
         base = "/app/people/" + urllib.parse.quote(ident)
-        here = base + (f"/tags/{urllib.parse.quote(tag, safe='')}" if tag else "/tags" if view else "")
+        here = base + (f"/tags/{urllib.parse.quote(tag, safe='')}" if tag else f"/{view}" if view else "")
         older = None
         if view == "tags" and not tag:
             prof, tags = read(lambda app: (app.profile_of(iid), app.tags_of(iid)))
             items = "".join(f"<li><a href='{base}/tags/{urllib.parse.quote(t, safe='')}'>#{_e(t)}</a> ({n})</li>"
                             for t, n in tags.items())
             body = f"<ul class=tags>{items}</ul>" if items else "<p class=muted>No tags.</p>"
-        elif self.engine and not tag and iid != me and iid not in subscriptions(acct.p.app.store):
+        elif self.engine and not view and iid != me and iid not in subscriptions(acct.p.app.store):
             app = acct.p.app  # (not followed: their posts through the query service)
             cards, older = app.posts_of(iid, PAGE, before)
             prof = {**app.profile_of(iid), "name": app.stranger_name(iid)}
@@ -620,13 +621,14 @@ class Social(Part):
             muted = acct.p.app.muted()
 
             def go(app):
-                eids, nxt = app.page_by(iid, PAGE, before, tag or None)
+                eids, nxt = app.page_by(iid, PAGE, before, tag or None, articles=view == "articles")
                 return app.profile_of(iid), app.threads([app.card(e, viewer=me) for e in eids], me, muted), nxt
             prof, threads, older = read(go)
             v = {"threads": threads}
             if acct.p.hidden is not None:
                 v = _unhidden(v, acct.p.hidden)
-            body = self._feed(v, sess, here, acct) or "<p class=muted>No posts here.</p>"
+            body = self._feed(v, sess, here, acct) or \
+                f"<p class=muted>No {'articles' if view == 'articles' else 'posts'} here.</p>"
             if tag:
                 body = f"<h2>#{_e(tag)}</h2>" + body
         if older is not None:
@@ -647,8 +649,8 @@ class Social(Part):
             acts += f" <a href='/app/messages/{urllib.parse.quote(ident)}'>Message</a>"
         if iid != me and acct.p.app.settings()["labeling"]:
             acts += f" <a href='/app/label/{urllib.parse.quote(ident)}?back={urllib.parse.quote(base)}'>Label</a>"
-        tabs = "".join(f"<a href='{h}'{' class=on' if on else ''}>{label}</a>"
-                       for label, h, on in (("Posts", base, view == ""), ("Tags", base + "/tags", view == "tags")))
+        arts = view == "articles" or read(lambda app: bool(app.page_by(iid, 1, articles=True)[0]))
+        tabs = person_tabs(ident, view or "posts", True, self.web.has("gallery"), arts)
         if iid == me:
             locs = acct.p.whoami()["locations"]
         else:
@@ -659,7 +661,7 @@ class Social(Part):
                 + (f"<p class=bio>{_e(prof['bio'])}</p>" if prof["bio"] else "") + "</div></div>"
                 + f"<dl class=whereabouts><dt>ID</dt><dd><code>{_e(ident)}</code></dd>"
                 + (f"<dt>Publishes to</dt><dd><ul class=plain>{where}</ul></dd>" if where else "") + "</dl>"
-                + f"<div class=profile-acts>{acts}</div></section><nav class=person-tabs>{tabs}</nav>")
+                + f"<div class=profile-acts>{acts}</div></section>{tabs}")
         return head + body
 
 
