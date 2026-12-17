@@ -325,6 +325,12 @@ class ChatAPI:
         self.chat.set_rooms_in_list(mode)
         return self.preferences()
 
+    @api(needs="settings")
+    def set_chat_look(self, math: bool | None = None, fit: str | None = None) -> dict:
+        """How messages are drawn for me: math in them, and pictures whole or cropped square."""
+        self.chat.set_chat_look(math, fit)
+        return self.preferences()
+
     @api(needs="message")
     def mark_room_read(self, rid: ObjectId):
         self.chat.rooms.mark_read(rid)

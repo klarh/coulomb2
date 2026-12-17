@@ -199,20 +199,28 @@ class GalleryAPI:
         from gallery.part import SPANS
 
         d = self.app.settings()["look"]["defaults"]
-        return {"gallery.span": d.get("gallery.span"), "gallery.stack": d.get("gallery.stack"), "spans": list(SPANS)}
+        return {"gallery.span": d.get("gallery.span"), "gallery.stack": d.get("gallery.stack"),
+                "gallery.fit": d.get("gallery.fit"), "spans": list(SPANS)}
 
     @api(needs="settings")
-    def set_photo_look(self, span: str | None = None, stack: bool | None = None) -> dict:
-        """My picture posts' defaults (None: as each post's shape suggests; stacked)."""
+    def set_photo_look(self, span: str | None = None, stack: bool | None = None, fit: str | None = None) -> dict:
+        """My picture posts' defaults (None: as each post's shape suggests; stacked; cropped
+        square in the grid)."""
         from gallery.part import SPANS
+        from microblog.look import FITS
 
         if span is not None and span not in SPANS:
             raise ValueError(f"a tile is one of {', '.join(SPANS)}")
-        d = {k: v for k, v in self.app.settings()["look"]["defaults"].items() if k not in ("gallery.span", "gallery.stack")}
+        if fit is not None and fit not in FITS:
+            raise ValueError(f"fit: one of {', '.join(FITS)}")
+        d = {k: v for k, v in self.app.settings()["look"]["defaults"].items()
+             if k not in ("gallery.span", "gallery.stack", "gallery.fit")}
         if span is not None:
             d["gallery.span"] = span
         if stack is not None:
             d["gallery.stack"] = bool(stack)
+        if fit is not None:
+            d["gallery.fit"] = fit
         self.app.set_look(d)
         return self.photo_look()
 

@@ -111,6 +111,36 @@ class MicroblogAPI:
         self.app.set_look(defaults, features_off)
         return self.preferences()
 
+    @api(read_only=True, needs="read")
+    def post_look(self) -> dict:
+        """My posts' defaults (those that set none): {"microblog.collapse", "microblog.fit"}
+        (None: as the projection guesses), and "features_off" (render features left off)."""
+        lk = self.app.settings()["look"]
+        d = lk["defaults"]
+        return {"microblog.collapse": d.get("microblog.collapse"), "microblog.fit": d.get("microblog.fit"),
+                "features_off": lk["features_off"]}
+
+    @api(needs="settings")
+    def set_post_look(self, collapse: str | None = None, fit: str | None = None,
+                      features_off: list[str] | None = None) -> dict:
+        """My posts' defaults: collapsed in feeds, and their pictures' fit (None or "": as
+        guessed); `features_off`: render features to leave off (None: unchanged). The gallery's
+        defaults are kept."""
+        from microblog.look import COLLAPSE, FITS
+
+        if collapse and collapse not in COLLAPSE:
+            raise ValueError(f"collapsed: one of {', '.join(COLLAPSE)}")
+        if fit and fit not in FITS:
+            raise ValueError(f"fit: one of {', '.join(FITS)}")
+        d = {k: v for k, v in self.app.settings()["look"]["defaults"].items()
+             if k not in ("microblog.collapse", "microblog.fit")}
+        if collapse:
+            d["microblog.collapse"] = collapse
+        if fit:
+            d["microblog.fit"] = fit
+        self.app.set_look(d, features_off)
+        return self.post_look()
+
     @api(needs="settings")
     def set_reader_look(self, hints: dict | None = None):
         """How I like to read, on this device (over everyone's hints)."""

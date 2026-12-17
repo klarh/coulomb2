@@ -13,6 +13,7 @@ from coulomb.circle import DAY_MS
 from coulomb.ids import parse_object
 from coulomb.sync import subscriptions
 from microblog import render
+from microblog.look import COLLAPSE, FITS
 from microblog.schema import REACTION_MAX
 from microblog.text import esc
 
@@ -86,6 +87,21 @@ class Social(Part):
     def synced(self, acct):
         acct.unseen = acct.p.unseen()
 
+    def settings(self, acct, sess):
+        return [("posts", "Posts", self._settings)]
+
+    def _settings(self, acct: Account, sess: Session) -> str:
+        """How my posts look where they say nothing, and the formatting my site draws."""
+        lk = acct.p.post_look()
+        return ("<h2>Posts</h2><form method=post action=/app/post-look class=look-settings>"
+                f"{csrf(sess)}<input type=hidden name=back value=/app/settings/posts>"
+                "<div class=look-fields>"
+                f"<label>Collapsed in feeds {web_look.pick('collapse', COLLAPSE, web_look.COLLAPSE_NAMES, lk['microblog.collapse'] or '')}"
+                "</label>"
+                f"<label>Pictures {web_look.pick('fit', FITS, web_look.FIT_NAMES, lk['microblog.fit'] or '')}</label></div>"
+                f"<fieldset><legend>Formatting</legend><div class=look-fields>{web_look.features_fields(lk['features_off'])}"
+                "</div></fieldset><button>Save</button></form>")
+
     def page(self, parts, arg, acct, sess, query):
         route, page = "/".join(parts), self.web._page
         if route == "":
@@ -127,6 +143,8 @@ class Social(Part):
             "unrepost": (lambda: p().repost(form["id"], False), None),
             "delete": (lambda: p().delete(form["id"]), "Deleted."),
             "edit": (lambda: self._do_edit(acct, form), "Saved."),
+            "post-look": (lambda: p().set_post_look(form.get("collapse") or None, form.get("fit") or None,
+                                                    web_look.features_off(form)) and None, "Saved."),
             "mute": (lambda: p().mute(form["identity"], form.get("on") != "0"), None),
             "label": (lambda: p().label(form["subject"], form.get("value", ""), form.get("on") != "0",
                                         form.get("note") or None), None),

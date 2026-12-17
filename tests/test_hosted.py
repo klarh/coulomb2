@@ -2446,3 +2446,49 @@ def test_a_posts_look_chosen_when_drafted_and_edited(tmp_path):
         assert "<option value='1x2' selected>" not in page and "<option value='0' selected>" not in page
     finally:
         s.web.stop()
+
+
+def test_each_parts_look_settings(tmp_path):
+    """Settings for how things look where they say nothing: Posts (collapsed in feeds, the
+    pictures' fit, the site's formatting), Gallery (its tiles' fit) and Chat (math, pictures)."""
+    s = Server(tmp_path, apps=("social", "chat", "gallery"))
+    try:
+        alice, bob = Browser(s), Browser(s)
+        alice.post("/app/signup", name="alice", password="correct horse")
+        bob.post("/app/signup", name="bob", password="battery staple")
+        a_id, b_id = follow_by_name(bob, "alice"), follow_by_name(alice, "bob")
+        s.web.sync_all(wait=True)
+
+        _, page = alice.get("/app/settings/posts")
+        assert "action=/app/post-look" in page and "name=feature_math value=1 checked" in page
+        alice.post("/app/post-look", collapse="always", fit="square", feature_headings="1",
+                   back="/app/settings/posts")
+        _, page = alice.get("/app/settings/posts")
+        assert "<option value='always' selected>" in page and "<option value='square' selected>" in page
+        assert "name=feature_headings value=1 checked" in page and "name=feature_math value=1>" in page
+        _, page = alice.post("/app/post", text="pic", alt="dot", files=[("dot.png", PNG)])
+        card = card_of(page, first_id(page))
+        assert "l-fit-square" in card and " short " in card
+        _, page = alice.post("/app/post", text="mine", alt="dot", fit0="original", collapse="never",
+                             files=[("dot.png", PNG)])
+        card = card_of(page, first_id(page))
+        assert "l-fit-square" not in card and " short " not in card  # (the post says otherwise)
+
+        alice.post("/app/gallery/look", fit="original", stack="1", back="/app/settings/gallery")
+        assert "<option value='original' selected>" in alice.get("/app/settings/gallery")[1]
+        alice.post("/app/gallery/post", text="grid", alt="dot", files=[("dot.png", PNG)])
+        assert "g-fit-original" in alice.get("/app/gallery")[1]
+        assert alice.get("/app/settings/posts")[1].count(" selected>") == 2  # (the gallery's kept the posts')
+
+        alice.post("/app/chat/look", math="1", fit="square", back="/app/settings/chat")
+        _, page = alice.get("/app/settings/chat")
+        assert "name=math value=1 checked" in page and "<option value=square selected>" in page
+        bob.go("POST", "/app/send", {"identity": a_id, "text": "so $x^2$", "alt": "a dot",
+                                      "back": "/app/messages/" + a_id}, files=[("x.png", PNG)])
+        s.web.accounts["alice"].pool.submit(lambda: None).result()
+        _, page = alice.get("/app/messages/" + b_id)
+        assert "<math" in page and "class='msg-images fit-square'" in page
+        _, page = bob.get("/app/messages/" + a_id)
+        assert "<math" not in page and "fit-square" not in page  # (bob's own settings)
+    finally:
+        s.web.stop()

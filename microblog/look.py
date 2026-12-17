@@ -264,7 +264,17 @@ def card_look(rec: dict, mine: bool, curator: dict | None = None, defaults: dict
     item = {"type": rec.get("type") or "", "text": rec.get("text") if isinstance(rec.get("text"), str) else "",
             "embeds": embs}
     cur = curator.get("embeds") or []
+    own = image_defaults(defaults, schema) if mine else {}
     return {"post": resolve(schema, layers, item, others=not mine),
             "embeds": [resolve_embed(schema, [("curator", cur[i] if i < len(cur) else {}),
-                                              ("author", {k: v for k, v in x.items() if k in EMBED_KEYS})],
+                                              ("author", {k: v for k, v in x.items() if k in EMBED_KEYS}),
+                                              ("defaults", own)],
                                      x, others=not mine) for i, x in enumerate(embs)]}
+
+
+def image_defaults(defaults: dict | None, schema: Schema) -> dict:
+    """The author's defaults for their images in one projection: its namespaced image keys
+    (`microblog.fit`, `gallery.fit`), as image keys."""
+    pre = schema.name + "."
+    return {k[len(pre):]: v for k, v in clean_hints(defaults).items()
+            if k.startswith(pre) and k[len(pre):] in schema.embed_keys}

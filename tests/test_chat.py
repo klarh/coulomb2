@@ -16,9 +16,11 @@ def test_message_backup_setting_carries_over(world):
                                                                       "look": {"defaults": {}, "features_off": []}}
     assert app.host.follows.public()
     chat.set_message_backup(False)  # (now in chat's own)
-    assert chat.settings() == {"message_backup": False, "rooms_in_list": "all"}
+    assert chat.settings() == {"message_backup": False, "rooms_in_list": "all",
+                               "chat_look": {"math": False, "fit": "original"}}
     chat.set_rooms_in_list("to_me")
-    assert chat.settings() == {"message_backup": False, "rooms_in_list": "to_me"}
+    assert chat.settings() == {"message_backup": False, "rooms_in_list": "to_me",
+                               "chat_look": {"math": False, "fit": "original"}}
 
 
 def test_chat_reads_along_with_follows(world):

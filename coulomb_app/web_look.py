@@ -134,12 +134,32 @@ def gallery_hints(form: dict, old: dict | None = None) -> dict:
     return h
 
 
+FEATURE_NAMES = {"headings": "Headings", "images": "Pictures placed in the text", "footnotes": "Footnotes",
+                 "math": "Math"}
+
+
+def features_fields(off) -> str:
+    """The render features, each on or off (checked: drawn)."""
+    from microblog.text import FEATURES
+
+    return "".join(f"<label class=check><input type=checkbox name=feature_{f} value=1"
+                   f"{'' if f in off else ' checked'}> {FEATURE_NAMES[f]}</label>" for f in FEATURES)
+
+
+def features_off(form: dict) -> list[str]:
+    from microblog.text import FEATURES
+
+    return [f for f in FEATURES if form.get(f"feature_{f}") != "1"]
+
+
 CSS = (
     "details.look{margin:.3rem 0}details.look summary{cursor:pointer;color:var(--muted);font-size:.85rem}"
     ".look-fields{display:flex;flex-wrap:wrap;gap:.3rem .8rem;"
     "align-items:center;margin:.3rem 0}"
     ".look-fields label{display:flex;gap:.3rem;align-items:center;"
     "font-size:.85rem;margin:0}"
+    "form.look-settings fieldset{border:1px solid var(--line);border-radius:.3rem;margin:.6rem 0}"
+    "form.look-settings legend{font-size:.85rem;color:var(--muted)}"
     ".look-fields select{width:auto;margin:0}.look-fields label.check input{width:auto;display:inline;margin:0}"
     "fieldset.pic-look{border:1px solid var(--line);border-radius:.3rem;margin:.6rem 0}"
     "fieldset.pic-look img{max-width:8rem;max-height:8rem;display:block}"

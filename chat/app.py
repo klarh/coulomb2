@@ -45,6 +45,7 @@ POST_REF = re.compile(r"c1o[a-z2-7]{20,}\.[a-z2-7]{20,}")  # a post named in a m
 BLOB_SLACK = 1 << 20  # (a sealed image is a little larger than the image: padding and the tag)
 SETTINGS = "chat.settings@1"  # {"message_backup"} in the box
 OLD_SETTINGS = "microblog.settings@1"  # (where message_backup was kept before)
+CHAT_FITS = ("original", "square")  # (how pictures in messages show: whole, or cropped square)
 
 
 SCHEDULE_OF = {"circle": "epoch", "mls": "mls", "static": "pairwise"}  # (a group's kind: its key schedule, C.G.4)
@@ -128,8 +129,11 @@ class Chat:
         else:
             old = self._box(OLD_SETTINGS)
             got = {"message_backup": bool(old and old[-1][1].get("message_backup"))}
+        lk = got.get("chat_look") if isinstance(got.get("chat_look"), dict) else {}
         return {"message_backup": bool(got.get("message_backup")),
-                "rooms_in_list": "to_me" if got.get("rooms_in_list") == "to_me" else "all"}
+                "rooms_in_list": "to_me" if got.get("rooms_in_list") == "to_me" else "all",
+                "chat_look": {"math": lk.get("math") is True,
+                              "fit": lk["fit"] if lk.get("fit") in CHAT_FITS else "original"}}
 
     def _set(self, **kw):
         new = {**self.settings(), **kw, "type": SETTINGS}
@@ -151,6 +155,14 @@ class Chat:
         if mode not in ("all", "to_me"):
             raise ValueError("rooms in the list: all, or to_me")
         self._set(rooms_in_list=mode)
+
+    def set_chat_look(self, math: bool | None = None, fit: str | None = None):
+        """How messages are drawn for me (every device): `math` ($...$ as math, as a post's
+        is), `fit` of pictures ("original": whole; "square": cropped). None: unchanged."""
+        was = self.settings()["chat_look"]
+        if fit is not None and fit not in CHAT_FITS:
+            raise ValueError(f"pictures: {' or '.join(CHAT_FITS)}")
+        self._set(chat_look={"math": was["math"] if math is None else bool(math), "fit": fit or was["fit"]})
 
     # --- every chat, in one list ------------------------------------------------------------
 

@@ -36,7 +36,7 @@ from typing import TYPE_CHECKING
 
 from coulomb.ids import parse_identity, parse_object
 from microblog import render
-from microblog.look import FOCUS
+from microblog.look import FITS, FOCUS
 from microblog.render import HEART
 from microblog.schema import REACTION_MAX
 from microblog.text import render_text
@@ -314,7 +314,10 @@ class Gallery(Part):
         span = form.get("span") or None
         if span is not None and span not in SPANS:
             raise ValueError("not a tile's shape")
-        acct.p.set_photo_look(span, form.get("stack") == "1")
+        fit = form.get("fit") or None
+        if fit is not None and fit not in FITS:
+            raise ValueError("not a picture's fit")
+        acct.p.set_photo_look(span, form.get("stack") == "1", fit)
 
     # --- media --------------------------------------------------------------------------------
 
@@ -808,7 +811,9 @@ class Gallery(Part):
                 f"<label>My pictures' tiles <select name=span><option value=''>As each cover's shape suggests</option>"
                 f"{spans}</select></label>"
                 f"<label><input type=checkbox name=stack value=1{' checked' if stack else ''}> "
-                "A post with several pictures is one tile</label><button>Save</button></form>"
+                "A post with several pictures is one tile</label>"
+                f"<label>Pictures in the grid {web_look.pick('fit', FITS, web_look.FIT_NAMES, lk['gallery.fit'] or '', 'Square')}"
+                "</label><button>Save</button></form>"
                 "<p class=muted>Each post can say otherwise (Edit, on its page).</p>")
 
 

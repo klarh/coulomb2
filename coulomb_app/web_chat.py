@@ -134,6 +134,8 @@ class Chat(Part):
             "messages/dismiss": (lambda: p.dismiss_unopened(form["id"]) and None, None),
             "chat/away-seen": (lambda: p.dismiss_away(), None),
             "chat/rooms-in-list": (lambda: p.set_rooms_in_list(form.get("mode", "all")) and None, "Saved."),
+            "chat/look": (lambda: p.set_chat_look(form.get("math") == "1", form.get("fit") or "original") and None,
+                          "Saved."),
             "chat/search-index": (lambda: p.set_search_policy(**_policy_form(form)) and None, "Saved."),
             "chat/storage": (lambda: self._set_storage(p, form), "Saved."),
             "groups/new": (lambda: self._create(acct, form), None),
@@ -268,9 +270,21 @@ class Chat(Part):
                 f"<option value=all{' selected' if mode == 'all' else ''}>All of them</option>"
                 f"<option value=to_me{' selected' if mode == 'to_me' else ''}>Only with replies to me</option>"
                 "</select></label><button>Save</button></form>"
+                + self._look_form(sess, p.preferences()["chat_look"])
                 + self._index_form(sess, p.search_policy(), p.search_hosts())
                 + (self._storage_form(sess, p.storage()) if getattr(acct, "device", False) else "")
                 + self._notify())
+
+    @staticmethod
+    def _look_form(sess: Session, lk: dict) -> str:
+        """How messages are drawn for me: math in them, and pictures whole or cropped."""
+        fits = "".join(f"<option value={v}{' selected' if lk['fit'] == v else ''}>{n}</option>"
+                       for v, n in (("original", "Whole"), ("square", "Cropped square")))
+        return (f"<form method=post action=/app/chat/look class=look-settings>{csrf(sess)}"
+                "<input type=hidden name=back value=/app/settings/chat><div class=look-fields>"
+                f"<label class=check><input type=checkbox name=math value=1{' checked' if lk['math'] else ''}> "
+                "Math in messages</label>"
+                f"<label>Pictures <select name=fit>{fits}</select></label></div><button>Save</button></form>")
 
     @staticmethod
     def _search_form(q: str) -> str:
@@ -452,11 +466,14 @@ class Chat(Part):
             r = m["reply"]
             quote = (f"<div class=msg-reply>{_e(r.get('name') or '')}{': ' if r.get('name') else ''}"
                      f"{_e(_short(r.get('text') or '', 80))}</div>")
-        text = "<i>deleted</i>" if m.get("deleted") else render_text(m.get("text") or "")
+        look = d.get("look") or {}
+        text = "<i>deleted</i>" if m.get("deleted") else \
+            render_text(m.get("text") or "", features=("math",) if look.get("math") else ())
         if not m.get("deleted"):
             base = f"/app/chat-media/{urllib.parse.quote(d['cid'], safe='')}/{urllib.parse.quote(str(ref or ''))}/"
             imgs = "".join(f"<img src='{base}{i}' alt='{_e(img.get('alt') or '')}' loading=lazy>" for i, img in enumerate(m.get("images") or []) if ref is not None)
-            text += f"<div class=msg-images>{imgs}</div>" if imgs else ""
+            fit = " fit-square" if look.get("fit") == "square" else ""
+            text += f"<div class='msg-images{fit}'>{imgs}</div>" if imgs else ""
             if m.get("link"):
                 c = m["link"]
                 inner = f"<b>{_e(c.get('name') or '')}</b> {_e(_short(c.get('text') or '', 140))}"
@@ -519,6 +536,13 @@ class Chat(Part):
                 f"</div>{self._menu(m, d, acct, sess)}")
 
     def _load(self, acct: Account, sess: Session, kind: str, cid: str, query: dict) -> dict | str:
+        """(`_load_chat`, and "look": how messages are drawn for me: math, pictures' fit)"""
+        d = self._load_chat(acct, sess, kind, cid, query)
+        if isinstance(d, dict):
+            d["look"] = acct.p.preferences()["chat_look"]
+        return d
+
+    def _load_chat(self, acct: Account, sess: Session, kind: str, cid: str, query: dict) -> dict | str:
         """What a chat shows: {"kind", "cid", "msgs" (a page: `_page_of`),
         "older" (the cursor of the page before, or None), "find" (ref → a
         message, shown or not), "how" (a message's actions), "here", "names"
@@ -1046,6 +1070,7 @@ CSS = (".chat-health{margin:.2rem 0 .6rem;font-size:.9rem;color:var(--muted)}.ch
        "max-height:16rem;border-radius:.4rem;display:block}.msg-link{display:block;margin-top:.3rem;padding:.3rem .5rem;"
        "border:1px solid var(--line);border-radius:.4rem;color:inherit;text-decoration:none;font-size:.9rem}"
        "img.embed,.msg-images img{cursor:zoom-in}"
+       ".msg-images.fit-square img{width:8rem;height:8rem;object-fit:cover}"
        "form.chat-compose{flex-wrap:wrap}form.chat-compose textarea{min-width:0}"
        ".msg-reply{border-left:2px solid var(--accent);padding-left:.4rem;margin-bottom:.2rem;font-size:.85rem;"
        "color:var(--muted)}.msg .chips{display:flex;flex-wrap:wrap;gap:.25rem;margin-top:.25rem}"
