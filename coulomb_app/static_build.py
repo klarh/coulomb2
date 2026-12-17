@@ -2,7 +2,10 @@
 host and open it. `base` is the folder's path on its host ("/" at a site's
 root, "/coulomb/" for https://you.github.io/coulomb/).
 
-    python -m coulomb_app.static_build OUT [--base /coulomb/] [--pyodide URL]
+    python -m coulomb_app.static_build OUT [--base /coulomb/] [--pyodide URL] [--apps social,chat]
+
+--apps: the app's parts, as the server's --web-apps (social and chat always; gallery is on
+unless left out).
 
 404.html is the app too, so an address inside the app (a chat, a post)
 opens it on hosts that serve 404.html for what they don't have (GitHub
@@ -35,7 +38,7 @@ def page(base: str) -> str:
             "<main><p class=muted>Opening…</p></main></body></html>")
 
 
-def build(out: str | Path, base: str = "/", pyodide: str = PYODIDE_CDN) -> Path:
+def build(out: str | Path, base: str = "/", pyodide: str = PYODIDE_CDN, apps=None) -> Path:
     if not (base.startswith("/") and base.endswith("/")):
         raise ValueError("base: the folder's path on its host, from / to / (\"/\", \"/coulomb/\")")
     out = Path(out)
@@ -49,6 +52,13 @@ def build(out: str | Path, base: str = "/", pyodide: str = PYODIDE_CDN) -> Path:
         (out / path[len("/app/"):]).write_bytes(STATIC[path]()[1])
     (out / "static.js").write_bytes(_asset("static.js"))
     config = {"pyodide": pyodide.rstrip("/") + "/", "bundle": base + name, "every": EVERY_S}
+    if apps is not None:
+        from .static_web import APPS
+
+        apps = [a for a in apps if a]
+        if set(apps) - set(APPS) or not {"social", "chat"} <= set(apps):
+            raise ValueError(f"apps: social and chat, and gallery if wanted (not {', '.join(apps)})")
+        config["apps"] = apps
     (out / "worker.js").write_bytes(pyodide_worker(config, "static_worker.js"))
     for f in ("index.html", "404.html"):
         (out / f).write_text(page(base))
@@ -67,8 +77,9 @@ def main(argv=None) -> int:
     ap.add_argument("out")
     ap.add_argument("--base", default="/")
     ap.add_argument("--pyodide", default=PYODIDE_CDN)
+    ap.add_argument("--apps", default=None, help="the app's parts, comma-separated (default: social,chat,gallery)")
     a = ap.parse_args(argv)
-    print(build(a.out, a.base, a.pyodide))
+    print(build(a.out, a.base, a.pyodide, a.apps.split(",") if a.apps else None))
     return 0
 
 

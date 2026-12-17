@@ -887,6 +887,8 @@ class Microblog:
                 if owner_of(eid) == self.me or owner_of(eid) in muted:
                     continue
                 e = self.store.entity(eid)
+                if rel == "mention" and e is not None and (e.record or {}).get("type") not in WRITTEN:
+                    continue  # (another part's records that mention me: that part's to tell)
                 if e and e.live and (before is None or (e.created or 0, eid) < before):
                     tgt = next((t for t in link_targets(e.record, rel)
                                 if isinstance(t, bytes) and t[:len(self.me)] == self.me), self.me)

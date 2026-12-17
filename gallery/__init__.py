@@ -17,7 +17,7 @@ its views (`feed`, `photo`) are what an app's Gallery tab shows (coulomb_app.web
     gal = gallery.attach(app)   # optional: an app without it has no gallery and no Pictures link
 """
 
-from .part import GALLERY, NAV, Gallery, attach, photo_path
+from .part import GALLERY, NAV, Gallery, attach, photo_path, unpublish
 from .schema import COMMENT, PHOTO, REACT
 
-__all__ = ["COMMENT", "GALLERY", "NAV", "PHOTO", "REACT", "Gallery", "attach", "photo_path"]
+__all__ = ["COMMENT", "GALLERY", "NAV", "PHOTO", "REACT", "Gallery", "attach", "photo_path", "unpublish"]

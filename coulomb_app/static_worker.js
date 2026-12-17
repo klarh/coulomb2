@@ -23,7 +23,7 @@ const ready = (async () => {
   p.unpackArchive(zip, "zip", {extractDir: "/lib/coulomb-web"});
   p.runPython("import sys; sys.path.insert(0, '/lib/coulomb-web')");
   py = p.pyimport("coulomb_app.static_worker");
-  await py.start();
+  await py.start(JSON.stringify(CONFIG.apps || null));
 })();
 
 let queue = Promise.resolve();  // (one call at a time: the device isn't shared between calls)

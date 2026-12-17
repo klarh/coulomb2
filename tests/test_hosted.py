@@ -544,6 +544,40 @@ def test_replies_from_others_through_the_servers_aggregator(tmp_path):
         agg.close()
 
 
+def test_gallery_comments_from_others_through_the_servers_aggregator(tmp_path):
+    from coulomb.aggregate import Aggregator, TrustedSet
+    from coulomb.ids import parse_identity
+    from coulomb.serve import ROLES
+
+    agg = Aggregator(TrustedSet(), None)
+    s = Server(tmp_path, roles=(*ROLES, "heads", "query"), agg=agg, apps=("social", "chat", "gallery"))
+    agg.fetcher = s.web.fetcher
+    try:
+        alice, bob = Browser(s), Browser(s)
+        alice.post("/app/signup", name="alice", password="12345678")
+        bob.post("/app/signup", name="bob", display="Bob B", password="12345678")
+        _, page = alice.post("/app/gallery/post", text="a dot", alt="the dot", files=[("dot.png", PNG)])
+        pid = re.search(r"action=/app/gallery/comment.*?name=on value='([^']+)'", page).group(1)
+        here = "/app/gallery/p/" + pid
+        bob.post("/app/aggregate", level="index", back="/app/settings/devices")
+        bob.post("/app/gallery/comment", on=pid, text="a fine dot, from a stranger", back="/app/gallery")
+        bob.post("/app/gallery/react", id=pid, on="1", key="🔥", back="/app/gallery")
+        b = s.web.accounts["bob"]
+        agg.trusted.explicit = [(parse_identity(b.identity), [b.site])]
+        agg.run(agg.refresh_members, True)
+        agg.check_all()
+        a = s.web.accounts["alice"]
+        a.run(lambda: a.p.gallery._more.clear())  # (what the aggregator said a moment ago: none yet)
+        _, page = alice.get(here)
+        assert "a fine dot, from a stranger" in page and "Bob B" in page and "🔥 1" in page
+        cid = a.run(lambda: a.p.photo(pid)["thread"][0]["id"])
+        _, page = alice.post("/app/gallery/comment", on=pid, text="thank you", reply_to=cid, back=here)
+        assert "thank you" in page  # (an answer to someone not followed)
+    finally:
+        s.web.stop()
+        agg.close()
+
+
 def test_everyone_through_the_servers_query_service(tmp_path):
     """With a query service of its own, Everyone and people not followed
     come from it: only those who consented, nothing copied whole."""
@@ -796,6 +830,15 @@ def test_the_gallery_tab(tmp_path):
         s.web.sync_all(wait=True)
         _, page = alice.get(here)
         assert "nice dot" in page and "Bob" in page
+        assert "commented on your picture post" not in alice.get("/app/notifications")[1]  # (the gallery's own)
+        _, page = alice.get("/app/")
+        assert re.search(r"<span>Gallery</span> <b class=dot>2</b>", page)  # (its nav link's dot)
+        _, events = alice.get("/app/events")
+        assert json.loads(events)["dots"] == {"/app/gallery": 2}
+        _, page = alice.get("/app/gallery/notifications")
+        assert "commented on your picture post" in page and "nice dot" in page and f"/app/gallery/p/{pid}" in page
+        assert "reacted ❤️" in page
+        assert json.loads(alice.get("/app/events")[1])["dots"] == {"/app/gallery": 0}  # (seen)
         _, page = alice.post("/app/gallery/delete", id=pid, photo="1", back=here)
         assert "No pictures yet" in page
     finally:
@@ -812,6 +855,165 @@ def test_the_gallery_turned_off(server):
     import gallery
     assert acct.pool.submit(lambda: acct.p.app.host.part(gallery.Gallery)).result() is None
     assert acct.pool.submit(lambda: acct.p.gallery_on()).result() is False
+
+
+def test_the_gallery_in_full(tmp_path):
+    """The gallery has what the feed has, for pictures: #tags and @mentions linked to its own
+    pages, a draft's preview, edited comments and posts (and each picture's look), the whole
+    emoji set, people's pages with their follow and mute, labels and reports, and its settings."""
+    s = Server(tmp_path, apps=("social", "chat", "gallery"))
+    try:
+        alice, bob = Browser(s), Browser(s)
+        alice.post("/app/signup", name="alice", display="Alice", password="correct horse")
+        bob.post("/app/signup", name="bob", display="Bob", password="battery staple")
+        a_id, b_id = follow_by_name(bob, "alice"), follow_by_name(alice, "bob")
+        s.web.sync_all(wait=True)
+        _, page = alice.get("/app/gallery")
+        assert re.search(r"<form [^>]*action=/app/gallery/post [^>]*data-outbox>", page)
+        assert "data-preview=gallery hidden" in page and "<nav class=tabs>" in page
+        status, out = alice.post("/app/preview", text="sunset #Beach with @bob", **{"as": "gallery"})
+        assert status == 200 and 'href="/app/gallery/tag/beach"' in out
+        assert f'href="/app/gallery/people/{urllib.parse.quote(b_id)}"' in out
+        assert alice.get("/app/gallery")[1].count("class='g-tile") == 0  # (a preview posts nothing)
+
+        _, page = alice.post("/app/gallery/post", text="sunset #beach with @bob", alt="the sun",
+                             files=[("s.png", PNG)])
+        pid = re.search(r"action=/app/gallery/comment.*?name=on value='([^']+)'", page).group(1)
+        here = "/app/gallery/p/" + pid
+        assert 'href="/app/gallery/tag/beach"' in page
+        assert f'href="/app/gallery/people/{urllib.parse.quote(b_id)}"' in page
+        s.web.sync_all(wait=True)
+        _, page = bob.get("/app/gallery/notifications")
+        assert "mentioned you" in page and f"href='{here}'" in page
+        assert "#beach" in bob.get("/app/gallery/tags")[1]
+        assert f"/app/gallery/p/{pid}" in bob.get("/app/gallery/tag/beach")[1]
+
+        # comments: answered, edited, deleted; reactions from the whole set
+        bob.post("/app/gallery/comment", on=pid, text="lovely", back=here)
+        _, page = bob.get(here)
+        cid = re.search(r"\?edit=([^#']+)#", page).group(1)
+        _, page = bob.post("/app/gallery/edit-comment", id=cid, text="lovely light #gold", back=here)
+        assert "lovely light" in page and " · edited" in page and 'href="/app/gallery/tag/gold"' in page
+        status, page = bob.get(f"/app/gallery/emoji/{pid}?back={urllib.parse.quote(here)}")
+        assert status == 200 and "action=/app/gallery/react class=emoji-grid" in page and "Search emoji" in page
+        _, page = bob.post("/app/gallery/react", id=pid, on="1", key="🌅", back=here)
+        assert "🌅 1" in page
+        s.web.sync_all(wait=True)
+        _, page = alice.get(here)
+        assert "lovely light" in page and "🌅 1" in page
+        _, page = alice.post("/app/gallery/comment", on=pid, reply_to=cid, text="thanks!", back=here)
+        assert "thanks!" in page and "class=g-replies" in page
+        _, page = alice.get(here)
+        mine = re.findall(r"\?edit=([^#']+)#", page)
+        assert len(mine) == 1  # (only alice's own comment can be edited by her)
+        _, page = alice.post("/app/gallery/delete", id=mine[0], back=here)
+        assert "thanks!" not in page and "lovely light" in page
+
+        # the post itself: its caption, its tile, each picture's look
+        _, page = alice.get(f"/app/gallery/edit/{pid}")
+        assert "name=fit0" in page and "name=focus0" in page and "name=span" in page
+        assert "Not a picture post of yours" in bob.get(f"/app/gallery/edit/{pid}")[1]
+        _, page = alice.post("/app/gallery/edit", id=pid, text="sunset, again #beach", span="2x1", stack="1",
+                             fit0="original", focus0="l-t", back=here)
+        assert "sunset, again" in page and " · edited" in page and "g-fit-original g-focus-l-t" in page
+        assert "class='g-tile g-span-2x1'" in alice.get("/app/gallery")[1]
+
+        # people: their profile, follow and mute
+        base = f"/app/gallery/people/{urllib.parse.quote(a_id)}"
+        _, page = bob.get(base)
+        assert "<h2>Alice</h2>" in page and ">Unfollow</button>" in page and ">Mute</button>" in page
+        assert f"/app/gallery/p/{pid}" in page and ">Message</a>" in page and ">Their posts</a>" in page
+        bob.post("/app/gallery/mute", identity=a_id, on="1", back=base)
+        assert f"/app/gallery/p/{pid}" not in bob.get("/app/gallery")[1]
+        assert ">Unmute</button>" in bob.get(base)[1]
+        bob.post("/app/gallery/mute", identity=a_id, on="0", back=base)
+        assert f"/app/gallery/p/{pid}" in bob.get("/app/gallery")[1]
+        assert "Edit profile" in alice.get(base)[1]
+
+        # labels and reports
+        assert f"/app/gallery/report/{urllib.parse.quote(pid)}" in bob.get(here)[1]
+        bob.post("/app/labeling", on="1", back="/app/settings/labels")
+        _, page = bob.get(here)
+        assert f"/app/gallery/label/{urllib.parse.quote(pid)}" in page
+        lab = f"/app/gallery/label/{urllib.parse.quote(pid)}?back={urllib.parse.quote(here)}"
+        _, page = bob.post("/app/gallery/label", subject=pid, value="spoiler", back=lab)
+        assert "spoiler" in page and ">Withdraw</button>" in page and "class=g-grid" in page
+        status, page = bob.get(f"/app/gallery/report/{urllib.parse.quote(pid)}?back={urllib.parse.quote(here)}")
+        assert status == 200 and "class=g-grid" in page
+        assert "<button>Report</button>" in page or "No one to report to" in page
+
+        # settings: how my pictures' tiles show
+        _, page = alice.get("/app/settings/gallery")
+        assert "My pictures' tiles" in page and "/app/settings/gallery class=on" in page
+        _, page = alice.post("/app/gallery/look", span="2x2", stack="1", back="/app/settings/gallery")
+        assert "<option value='2x2' selected>" in page
+        alice.post("/app/gallery/post", text="another", alt="b", files=[("b.png", PNG)])
+        assert alice.get("/app/gallery")[1].count("class='g-tile g-span-2x2'") == 1  # (the new one's default)
+
+        _, page = alice.post("/app/gallery/delete", id=pid, photo="1", back=here)
+        assert f"/app/gallery/p/{pid}" not in page
+    finally:
+        s.web.stop()
+
+
+@pytest.mark.parametrize("social", [True, False])
+def test_the_gallerys_circles(tmp_path, social):
+    """A circle's picture posts: posted to it (sealed), in its own grid and space, opened only by
+    its members; with the social part off, circles are made and kept in the gallery."""
+    s = Server(tmp_path, apps=("social", "chat", "gallery") if social else ("chat", "gallery"))
+    try:
+        bs, ids = _three(s)
+        a, b, c = bs["alice"], bs["bob"], bs["carol"]
+        _, page = a.get("/app/gallery/circles")
+        if social:
+            assert "Make a circle, or join one" in page
+            _, page = a.post("/app/circles/create", name="Family Trip", back="/app/circles")
+        else:
+            assert "/app/circle/" not in page and "placeholder='New circle'" in page
+            _, page = a.post("/app/circles/create", name="Family Trip", back="/app/gallery/circles")
+            assert re.search(r"/app/gallery/circle/[0-9a-f]{32}", page)
+        cid = re.search(r"/app/(?:gallery/)?circle/([0-9a-f]{32})", page).group(1)
+        members = f"/app/circle/{cid}/members" if social else f"/app/gallery/circle/{cid}/members"
+        _, page = a.post("/app/circles/add", id=cid, pick=ids["bob"], history="1", back=members)
+        assert "2 members" in page
+        home = f"/app/gallery/circle/{cid}"
+        _, page = a.get(home)
+        side = re.search(r"<header class='site app'>.*?</header>", page, re.DOTALL).group(0)
+        assert f"href={home}" in side and "<span class=space-title>🔒 Family Trip</span>" in page
+        assert f"{members}" in side
+        assert "name=circle value='" + cid + "'" in page
+        _, page = a.get("/app/gallery")
+        assert f"<option value='{cid}'>🔒 Family Trip</option>" in page  # (or chosen on the grid's form)
+        _, page = a.post("/app/gallery/post", text="just us #trip", alt="us", circle=cid, files=[("u.png", PNG)])
+        pid = re.search(r"action=/app/gallery/comment.*?name=on value='([^']+)'", page).group(1)
+        here = f"{home}/p/{pid}"
+        assert "just us" in page and "🔒 Family Trip" in page
+        src = re.search(r"<img [^>]*src='(/app/gallery/sealed/[^']+)'", page).group(1)
+        assert a.get(src)[1] == PNG
+        s.web.sync_all(wait=True)
+        assert f"/p/{pid}" not in b.get("/app/gallery")[1]  # (the grid is public: the circle's are in its own)
+        _, page = b.get(home)
+        assert f"{here}'" in page and "Family Trip" in page
+        _, page = b.get(here)
+        assert "just us" in page and "🔒 Family Trip" in page and "/report/" not in page
+        assert b.get(src)[1] == PNG
+        assert "isn't here" in b.get(f"/app/gallery/p/{pid}")[1]  # (only under its circle)
+        b.post("/app/gallery/comment", on=pid, text="miss you", back=here)
+        b.post("/app/gallery/react", id=pid, on="1", key="❤️", back=here)
+        s.web.sync_all(wait=True)
+        _, page = a.get("/app/gallery/notifications")
+        assert "commented on your picture post" in page and f"href='{here}'" in page
+        _, page = a.get(here)
+        assert "miss you" in page and "❤️ 1" in page
+        _, page = a.post("/app/gallery/edit", id=pid, text="just us, edited", stack="1", back=here)
+        assert "just us, edited" in page
+        # carol isn't in it
+        assert "Not a circle of yours" in c.get(home)[1]
+        assert "isn't here" in c.get(here)[1] and c.get(src)[0] == 404
+        _, page = a.post("/app/gallery/delete", id=pid, photo="1", circle=cid, back=here)
+        assert f"/p/{pid}" not in page and "No pictures here yet" in page
+    finally:
+        s.web.stop()
 
 
 def test_unknown_part(tmp_path):
@@ -1417,7 +1619,7 @@ def test_signed_in_accounts_close_when_idle(server):
     assert web._closed["alice"]["woken"]
     web.sync_due(time.time(), wait=True)
     assert "alice" not in web.accounts and not web._closed["alice"]["woken"]
-    assert web.notifier._last["alice"][0] == 1  # (it counted the unread chat: a push would go)
+    assert web.notifier._last["alice"]["unread"] == 1  # (it counted the unread chat: a push would go)
 
     # her page opens it again, with the message already there
     assert "while away" in alice.get("/app/messages")[1]
@@ -1989,6 +2191,38 @@ def test_notifications_in_the_browser(server):
     alice.post("/app/notify/on", endpoint="https://push.example/alice-2", back="/app/settings/app")
     alice.post("/app/notify/off", back="/app/settings/app")  # (every browser)
     assert server.web.notifier.endpoints("alice") == []
+
+
+def test_gallery_notifications_in_the_browser(tmp_path):
+    """Something new in the gallery (a comment on my picture post) pushes too, and the
+    notification says it's the gallery's, linking to its notifications."""
+    s = Server(tmp_path, apps=("social", "chat", "gallery"))
+    try:
+        sent = []
+        s.roles["/push"].platforms["webpush"].request = \
+            lambda method, url, headers, body, timeout: (sent.append(url), (201, b""))[1]
+        alice, bob = Browser(s), Browser(s)
+        alice.post("/app/signup", name="alice", password="correct horse")
+        bob.post("/app/signup", name="bob", password="battery staple")
+        follow_by_name(bob, "alice")
+        follow_by_name(alice, "bob")
+        s.web.sync_all(wait=True)
+        alice.post("/app/notify/on", endpoint="https://push.example/alice-1", back="/app/settings/app")
+        _, page = alice.post("/app/gallery/post", text="a dot", alt="the dot", files=[("d.png", PNG)])
+        pid = re.search(r"action=/app/gallery/comment.*?name=on value='([^']+)'", page).group(1)
+        s.web.sync_all(wait=True)
+        assert sent == []
+        bob.post("/app/gallery/comment", on=pid, text="nice", back="/app/gallery/p/" + pid)
+        s.web.sync_all(wait=True)
+        assert sent == ["https://push.example/alice-1"]
+        assert json.loads(alice.get("/app/notify/what")[1]) == {
+            "title": "Gallery", "body": "1 new", "url": "/app/gallery/notifications"}
+        s.web.sync_all(wait=True)  # (nothing more: no push again)
+        assert len(sent) == 1
+        alice.get("/app/gallery/notifications")
+        assert json.loads(alice.get("/app/notify/what")[1]) == {}
+    finally:
+        s.web.stop()
 
 
 def test_the_menu_marks_this_page(server):

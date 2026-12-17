@@ -1,10 +1,11 @@
 """The web front end with no server (design C.L.8): the same pages as
-`hosted` (its shell, `web_social`, `web_chat`), drawn in the browser by
+`hosted` (its shell, `web_social`, `web_chat`, `web_gallery`), drawn in the browser by
 this browser's own device, which holds every key and publishes the site
 itself. A static host (GitHub Pages) serves the files; nothing else runs
 anywhere.
 
     web = StaticWeb(Client(base))           # in a worker (static_worker), over IndexedDB
+                                             # (apps=("social", "chat"): no gallery; the build's --apps)
     status, headers, body = web.handle("GET", "/app/", b"", {})
     web.tick()                               # every few seconds: sync, publish what's pending
 
@@ -33,6 +34,7 @@ from .hosted import (
 )
 from .page_shell import _Host
 from .web_chat import Chat
+from .web_gallery import Gallery
 from .web_social import Social
 from .webpage import Part, _back, _e, _multipart, _when, button, csrf, reader_zone, zone
 
@@ -150,8 +152,11 @@ def _github_form(sess, action: str, title: str, label: str, list_it: bool = Fals
             f"<input type=hidden name=back value=/app/settings/publish>{fields}<button>{label}</button></form>")
 
 
+APPS = ("social", "chat", "gallery")  # (the parts a static app can have; social and chat always)
+
+
 class StaticWeb(Web):
-    def __init__(self, client: Client):
+    def __init__(self, client: Client, apps=APPS):
         # (none of the server's: no accounts directory, sessions, content host, moderation)
         self.client, self.base, self.public = client, client.base, "/"
         self.roles, self.devices, self.sessions, self.failures = {}, {}, {}, {}
@@ -168,7 +173,14 @@ class StaticWeb(Web):
         social = Social.__new__(Social)  # (no directory of everyone here: what's followed is what's read)
         Part.__init__(social, self)
         social.engine, social.directory = None, None
-        self.parts = [social, Chat(self), Publish(self)]
+        self.parts = [social, Chat(self)]
+        if "gallery" in apps:  # (its own picture posts and pages at gallery/, in the account's app)
+            import gallery
+
+            self.parts.append(Gallery(self))
+            if gallery.Gallery not in client.parts:
+                client.parts.append(gallery.Gallery)
+        self.parts.append(Publish(self))
         self.sync_every, self.idle_every = SYNC_EVERY_S, IDLE_SYNC_S
         self.accounts: dict[str, Account] = {}
         self.sess = Session("me", "static", b"")
@@ -305,7 +317,7 @@ class StaticWeb(Web):
 
         for part in self.parts:
             part.watching(acct, query)
-        out = {**acct.versions, "unread": acct.unread, "unseen": acct.unseen}
+        out = {**acct.versions, "unread": acct.unread, "unseen": acct.unseen, "dots": acct.dots}
         if query.get("c") == "devices":
             out["devices"] = len(acct.p.device_requests())
         return 200, {"Content-Type": "application/json"}, json.dumps(out).encode()

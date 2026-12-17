@@ -49,11 +49,12 @@
   const mine = (u) => u.origin === location.origin && u.pathname.startsWith(A) && !asset(u);
 
   // (links and forms to our folder; images and links to them, opened by the device: data-app-*)
-  const MEDIA = /^\/app\/(?:chat-)?media\//;
+  const MEDIA = /^\/app\/(?:chat-media|gallery\/(?:media|sealed))\//;  // (what the device opens, as blobs)
   function rewrite(html) {
     return html
       .replace(/(<img\b[^>]*?)\ssrc=(['"]?)(\/app\/[^'"\s>]+)\2/g, "$1 data-app-src=$2$3$2")
-      .replace(/(<a\b[^>]*?)\shref=(['"]?)(\/app\/(?:chat-)?media\/[^'"\s>]+)\2/g, "$1 data-app-href=$2$3$2")
+      .replace(/(<a\b[^>]*?)\shref=(['"]?)(\/app\/(?:chat-|gallery\/)?media\/[^'"\s>]+|\/app\/gallery\/sealed\/[^'"\s>]+)\2/g,
+               "$1 data-app-href=$2$3$2")
       .replace(/(\s(?:href|action|formaction)=)(['"]?)\/app\//g, `$1$2${A}`);
   }
 

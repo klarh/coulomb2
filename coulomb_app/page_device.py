@@ -75,6 +75,7 @@ class PageDevice:
         self.repo: Repo | None = None
         self.app = None
         self.chat = None
+        self.gallery = None
         self.web: dict = {}
         self.vapid: str | None = None  # (the push service's key for Web Push, if it sends it)
         self.token = None
@@ -130,6 +131,11 @@ class PageDevice:
 
         self.app = App(repo, self.fetcher)
         self.chat = attach(self.app)
+        self.gallery = None
+        if "gallery" in (self.web.get("parts") or ()):  # (the server's accounts have it: its circles' are drawn here)
+            from gallery import Gallery
+
+            self.gallery = self.app.host.add(Gallery(self.app.host))
         self.chat.search.default = {**self.chat.search.default, "max_mb": 50}  # (its state is uploaded: smaller)
         svc = got.get("push")
         self.vapid = (svc or {}).get("vapid")

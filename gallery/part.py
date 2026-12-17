@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import dataclasses
 import time
+import typing
 
 from coulomb import layout, media
+from coulomb import mentions as core_mentions
+from coulomb.box import SEALED
 from coulomb.derive import Ctx, Engine
 from coulomb.ids import (
     entity_of_key,
@@ -14,6 +18,7 @@ from coulomb.ids import (
     prefix_range,
 )
 from coulomb.index import Entity, links_prefix, time_prefix
+from coulomb.mentions import at_map
 from coulomb.pages import page_name
 from coulomb.reading import Want
 from coulomb.sync import Selection
@@ -24,6 +29,7 @@ from microblog.text import esc, render_text
 from microblog.views import CSP
 
 from . import schema
+from .circles import GalleryCircles, Sealed
 from .schema import COMMENT, ON, PHOTO, REACT, REACTS, REPLY, TYPES
 
 SPANS = ("1x1", "2x1", "1x2", "2x2")
@@ -93,6 +99,12 @@ def _first(rec: dict, rel: str) -> bytes | None:
                  if isinstance(x, list) and len(x) == 2 and x[0] == rel and isinstance(x[1], bytes)), None)
 
 
+def _edited(e) -> bool:
+    """Whether a held entity was edited (its entry's modified time isn't its created one)."""
+    entry = getattr(e, "entry", None) or {}
+    return bool(entry) and entry.get("m") != entry.get("c")
+
+
 def _threaded(cs: list[Entity]) -> tuple[list[Entity], dict[bytes, list[Entity]]]:
     """Comments oldest first, as (the top level, {comment: its answers})."""
     cs = sorted(cs, key=lambda c: (c.created or 0, c.id))
@@ -104,8 +116,54 @@ def _threaded(cs: list[Entity]) -> tuple[list[Entity], dict[bytes, list[Entity]]
     return top, answers
 
 
+@dataclasses.dataclass
+class Note:
+    """One notification (`Gallery.notifications`)."""
+
+    kind: str  # "comment", "reply", "mention", "react"
+    entity: Entity  # the other account's comment, picture post or reaction
+    target: bytes  # what of mine it's about (my picture post or comment; my identity, for a mention)
+
+
+MORE_TTL_S = 300  # (comments and reactions of people not followed: kept this long)
+EMPTY_TTL_S = 30  # (none yet: asked again sooner)
+
+
+class _Far:
+    """A record of someone not followed, looked up and verified (never imported)."""
+
+    stranger = True
+
+    def __init__(self, eid: bytes, owner: bytes, created: int, record: dict, locations=()):
+        self.id, self.owner, self.created, self.record = eid, owner, created, record
+        self.locations = list(locations)
+
+
+def _targets(rec: dict, rel: str) -> set:
+    return {x[1] for x in rec.get("links") or [] if isinstance(x, list) and len(x) >= 2 and x[0] == rel}
+
+
 def attach(app) -> Gallery:
     return app.add(Gallery(app))
+
+
+OFF = "gallery.unpublished"  # (device config: its pages were taken down while it was off)
+
+
+def unpublish(app) -> list[str]:
+    """The gallery turned off on an identity's app (`coulomb.app.App`, the part not attached):
+    its pages taken off the site (deleted here and, at the next publish, from hosts), once.
+    Attached again, it publishes every page anew. Returns the paths deleted."""
+    st = app.repo.store
+    st.set_config(NAV, False)
+    if st.config(OFF):
+        return []
+    paths = set(st.files.list(Gallery.site))
+    paths |= {Gallery.site + p for p in make_engine(st, app.repo.iid).outputs("gallery.site@1")}
+    if paths:
+        app.repo.apply_outputs({p: None for p in sorted(paths)}, remote_deletes=True)
+    st.set_config(OFF, True)
+    return sorted(paths)
 
 
 class Gallery:
@@ -121,27 +179,55 @@ class Gallery:
         self.me = host.repo.iid
         self.engine = make_engine(self.store, self.me)
         self.store.set_config(NAV, True)
+        self._more: dict[bytes, tuple[float, list]] = {}  # (people not followed: in memory, briefly)
+        self.lookups = None
+        self.cp = GalleryCircles(self)
+
+    def entity(self, eid: bytes):
+        """A record of the gallery's I can read: held in the clear, or sealed to a circle I'm in
+        (`Sealed`, opened). None: neither."""
+        e = self.store.entity(eid)
+        if e is not None and e.live and e.record and e.record.get("type") != SEALED:
+            return e
+        return self.cp.entity(eid) if e is None or e.live else None
+
+    def circle_of(self, eid: bytes | None) -> bytes | None:
+        """The circle a record is sealed to (None: in the clear, or not one I can read)."""
+        if eid is None:
+            return None
+        e = self.store.entity(eid)
+        if e is not None and e.live and e.record and e.record.get("type") != SEALED:
+            return None
+        return self.cp.of(eid)
 
     # --- writing ----------------------------------------------------------------------------
 
-    def post(self, caption: str, images: list[tuple], hints: dict | None = None) -> bytes:
+    def post(self, caption: str, images: list[tuple], hints: dict | None = None,
+             circle: bytes | None = None) -> bytes:
         """A picture post: 1 to IMAGES_MAX images [(bytes, mime, alt[, look])], each checked
-        and stripped of metadata (as the microblog's), and a caption."""
+        and stripped of metadata (as the microblog's), and a caption. `circle`: sealed to that
+        circle (its pictures sealed too) instead of published."""
         from microblog.app import _clean_images
 
         if not images:
             raise ValueError("a picture post needs a picture")
         if len(images) > schema.IMAGES_MAX:
             raise media.MediaError(f"at most {schema.IMAGES_MAX} pictures in one post")
+        cleaned = _clean_images(images)
+        if circle is not None:
+            if circle not in self.cp.names():
+                raise ValueError("not a circle you're in")
+            return self.cp.seal(circle, schema.photo(caption, self.cp.embeds(cleaned), hints,
+                                                     *self._mentions(caption)))
         embeds = [{"id": self.repo.put_blob(data), "mime": mime, "alt": alt, **look}
-                  for data, mime, alt, look in _clean_images(images)]
-        return self.repo.create(schema.photo(caption, embeds, hints))
+                  for data, mime, alt, look in cleaned]
+        return self.repo.create(schema.photo(caption, embeds, hints, *self._mentions(caption)))
 
     def edit(self, eid: bytes, caption: str | None = None, hints: dict | None = None,
              images: list[dict] | None = None) -> bytes:
         """A picture post's caption, hints or pictures' looks ([{"fit", "focus", "role"}], one
         per picture). None: unchanged."""
-        e = self.store.entity(eid)
+        e = self.entity(eid)
         if owner_of(eid) != self.me or e is None or not e.live or (e.record or {}).get("type") != PHOTO:
             raise ValueError("not a picture post of yours")
         rec = e.record
@@ -151,26 +237,45 @@ class Gallery:
                 raise ValueError(f"one look for each of the {len(embeds)} pictures")
             embeds = [{**{k: v for k, v in emb.items() if k not in ("fit", "focus", "role")},
                        **look_mod.check_embed_look(lk)} for emb, lk in zip(embeds, images, strict=True)]
-        return self.repo.edit(eid, schema.photo(rec.get("text", "") if caption is None else caption, embeds,
-                                                rec.get("hints") if hints is None else hints))
+        caption = rec.get("text", "") if caption is None else caption
+        new = schema.photo(caption, embeds, rec.get("hints") if hints is None else hints,
+                           *self._mentions(caption, at_map(rec)))
+        return self.cp.edit(e.circle, eid, new) if isinstance(e, Sealed) else self.repo.edit(eid, new)
 
     def comment(self, on: bytes, text: str, reply_to: bytes | None = None) -> bytes:
         """A comment on a picture post (`reply_to`: an answer to one of its comments; answers
-        stay one level deep, under the comment that started them)."""
+        stay one level deep, under the comment that started them). A comment on a circle's
+        picture post is sealed to that circle."""
+        cid = self.circle_of(on)
         if reply_to is not None:
-            parent = self.store.entity(reply_to)
-            if parent is None or not parent.live or (parent.record or {}).get("type") != COMMENT \
-                    or _first(parent.record, ON) != on:
+            held = self.entity(reply_to)
+            rec = held.record if held is not None and held.live else \
+                next((c.record for c in self._more.get((ON, on), (0, []))[1] if c.id == reply_to), None)
+            if not rec or rec.get("type") != COMMENT or _first(rec, ON) != on:  # (held, or a stranger's just shown)
                 raise ValueError("not a comment on that picture post")
-            reply_to = _first(parent.record, REPLY) or reply_to
-        return self.repo.create(schema.comment(on, text, reply_to))
+            reply_to = _first(rec, REPLY) or reply_to
+        rec = schema.comment(on, text, reply_to, *self._mentions(text))
+        return self.cp.seal(cid, rec) if cid is not None else self.repo.create(rec)
+
+    def edit_comment(self, eid: bytes, text: str) -> bytes:
+        """A comment of mine, with new words (what it's on and answers stay; its mentions follow
+        the new text). Readers see "edited"."""
+        e = self.entity(eid)
+        if owner_of(eid) != self.me or e is None or not e.live or (e.record or {}).get("type") != COMMENT:
+            raise ValueError("not a comment of yours")
+        rec = e.record
+        new = schema.comment(_first(rec, ON), text, _first(rec, REPLY), *self._mentions(text, at_map(rec)))
+        return self.cp.edit(e.circle, eid, new) if isinstance(e, Sealed) else self.repo.edit(eid, new)
 
     def react(self, target: bytes, key: str, on: bool = True) -> bytes | None:
         """Add (or, with on=False, take back) a reaction to a picture post or a comment."""
         rec = schema.react(target, key)
         mine = [e for e in self._linking(REACTS, target, REACT) if e.owner == self.me and e.record.get("key") == rec["key"]]
         if on:
-            return mine[0].id if mine else self.repo.create(rec)
+            if mine:
+                return mine[0].id
+            cid = self.circle_of(target)
+            return self.cp.seal(cid, rec) if cid is not None else self.repo.create(rec)
         with self.repo.batch():
             for e in mine:
                 self.repo.delete(e.id)
@@ -178,12 +283,20 @@ class Gallery:
 
     def delete(self, eid: bytes):
         """A picture post or a comment of mine."""
-        e = self.store.entity(eid)
+        e = self.entity(eid)
         if owner_of(eid) != self.me or e is None or not e.live or (e.record or {}).get("type") not in (PHOTO, COMMENT):
             raise ValueError("can only delete your own pictures and comments")
-        self.repo.delete(eid)
+        if isinstance(e, Sealed):
+            self.cp.delete(eid)  # (and its sealed pictures)
+        else:
+            self.repo.delete(eid)
 
     def _linking(self, rel: str, target: bytes, type_: str) -> list[Entity]:
+        """Records of `type_` with a `rel` link to `target`, oldest first: in the clear, or (the
+        target sealed to a circle) in its circle."""
+        cid = self.circle_of(target)
+        if cid is not None:
+            return [s for s in self.cp.linking(rel, target, type_) if s.circle == cid]
         out = []
         for k, _ in self.store.range("links", *prefix_range(links_prefix(rel, target))):
             e = self.store.entity(entity_of_key(k))
@@ -208,57 +321,91 @@ class Gallery:
     # --- views (for an app's pages) ---------------------------------------------------------
 
     def feed(self, before: bytes | None = None, n: int = FEED_PAGE, owner: bytes | None = None,
-             skip=None) -> dict:
+             skip=None, circle: bytes | None = None) -> dict:
         """Picture posts, newest first: mine and those of the people I follow (`owner`: one
-        person's). `skip(eid)`: what not to show (mutes, what a server doesn't carry).
-        {"items": [summary], "older": the key to pass as `before`, or None}."""
-        people = None if owner is not None else {self.me, *self.host.follows.following()}
-        lo, hi = prefix_range(time_prefix(PHOTO))
-        items, older, at = [], None, before or hi
-        while len(items) < n:
-            rows = self.store.range("time", lo, at, owner=owner, limit=n * 2, reverse=True)
-            for k, _ in rows:
-                at = k
-                eid = entity_of_key(k)
-                if (people is not None and owner_of(eid) not in people) or (skip and skip(eid)):
-                    continue
-                e = self.store.entity(eid)
-                if e is None or not e.live or not e.record:
-                    continue
-                items.append(self.summary(e, skip))
-                if len(items) == n:
-                    older = k
+        person's), all public; or (`circle`) one circle's, as the microblog's Home and circles
+        are apart. `skip(eid)`: what not to show (mutes, what a server doesn't carry).
+        {"items": [summary], "older": the key to pass as `before` (created, owner, digest), or
+        None}."""
+        rows: list[tuple[bytes, typing.Any]] = []
+        if circle is None:
+            people = None if owner is not None else {self.me, *self.host.follows.following()}
+            prefix = time_prefix(PHOTO)
+            lo, hi = prefix_range(prefix)
+            at = prefix + before if before is not None else hi
+            while len(rows) <= n:
+                got = self.store.range("time", lo, at, owner=owner, limit=n * 2, reverse=True)
+                for k, _ in got:
+                    at = k
+                    eid = entity_of_key(k)
+                    if (people is not None and owner_of(eid) not in people) or (skip and skip(eid)):
+                        continue
+                    e = self.store.entity(eid)
+                    if e is None or not e.live or not e.record:
+                        continue
+                    rows.append((k[len(prefix):], e))
+                    if len(rows) > n:
+                        break
+                if len(got) < n * 2:
                     break
-            if len(rows) < n * 2:
-                break
-        if older is not None and not self.store.range("time", lo, older, owner=owner, limit=1, reverse=True):
-            older = None
-        return {"items": items, "older": older}
+        else:
+            rows += [(k, s) for k, s in self.cp.rows(circle, before, n, owner) if not (skip and skip(s.id))]
+        rows.sort(key=lambda r: r[0], reverse=True)
+        page = rows[:n]
+        return {"items": [self.summary(e, skip) for _, e in page], "older": page[-1][0] if len(rows) > n else None}
 
     def summary(self, e: Entity, skip=None) -> dict:
         """A picture post as a tile: {"id", "owner", "name", "created", "caption", "cover",
         "count", "span", "comments", "reactions", "mine"}."""
         rec = e.record
-        lk = look_mod.card_look(rec, e.owner == self.me, None, None, schema=GALLERY)
+        lk = self.look(e)
         imgs = _images(rec)
         looks = lk["embeds"]
         cover = next((i for i, l_ in enumerate(looks) if l_.get("role") == "cover"), 0)
         comments = [c for c in self._linking(ON, e.id, COMMENT) if not (skip and skip(c.id))]
-        return {"id": e.id, "owner": e.owner, "name": self.host.name(e.owner), "created": e.created,
-                "caption": rec.get("text") if isinstance(rec.get("text"), str) else "",
-                "cover": self._image(imgs[cover], looks[cover]) if imgs else None, "count": len(imgs),
-                "span": lk["post"]["gallery.span"], "comments": len(comments),
-                "reactions": self.reactions(e.id, skip), "mine": e.owner == self.me}
+        far = getattr(e, "stranger", False)
+        out = {"id": e.id, "owner": e.owner, "name": self._stranger_name(e.owner) if far else self.host.name(e.owner),
+               "created": e.created, "stranger": far, "url": None if isinstance(e, Sealed) else self.url(e.id, getattr(e, "locations", ())),
+               "caption": rec.get("text") if isinstance(rec.get("text"), str) else "",
+               "cover": self._image(imgs[cover], looks[cover]) if imgs else None, "count": len(imgs),
+               "span": lk["post"]["gallery.span"], "comments": len(comments),
+               "reactions": self.reactions(e.id, skip), "mine": e.owner == self.me,
+               "at": {h: identity_text(i) for h, i in at_map(rec).items()}, "tags": schema.tags_in(rec.get("text") or ""),
+               "edited": _edited(e)}
+        if isinstance(e, Sealed):
+            out["circle"] = {"id": e.circle.hex(), "name": self.cp.names().get(e.circle, "")}
+            if out["cover"]:
+                out["cover"]["sealed"] = True
+        return self._moderate(out, e.id)
+
+    def look(self, e) -> dict:
+        """A picture post's look in the app, as `card_look` layers it: how I like to read (this
+        device's reader look), how I show it (my presentation record, not for a circle's), its
+        author's hints, and my site's defaults (mine only)."""
+        mine = e.owner == self.me
+        curator = None if isinstance(e, Sealed) else self._presented(e.id)
+        return look_mod.card_look(e.record, mine, curator, self.store.config("microblog.look_defaults") if mine else None,
+                                  self.store.state("microblog.reader_look"), schema=GALLERY)
+
+    def _presented(self, eid: bytes) -> dict | None:
+        for k, _ in reversed(self.store.range("links", *prefix_range(links_prefix("style", eid)), owner=self.me)):
+            p = self.store.entity(entity_of_key(k))
+            if p is not None and p.live and p.record and p.record.get("type") == PRESENTATION:
+                embs = p.record.get("embeds_look")
+                return {"hints": look_mod.clean_hints(p.record.get("hints")),
+                        "embeds": [look_mod.embed_look(x) for x in (embs if isinstance(embs, list) else [])[:16]]}
+        return None
 
     @staticmethod
     def _image(x: dict, look: dict) -> dict:
         return {"id": x["id"], "alt": x["alt"], **{k: look[k] for k in ("w", "h") if k in look},
-                "fit": look.get("fit", "square"), "focus": look.get("focus", "c-c")}
+                "fit": look.get("fit", "square"), "focus": look.get("focus", "c-c"), "role": look.get("role", "gallery")}
 
-    def reactions(self, target: bytes, skip=None) -> list[dict]:
-        """[{"key", "n", "mine"}], the most used first."""
+    def reactions(self, target: bytes, skip=None, more: bool = False) -> list[dict]:
+        """[{"key", "n", "mine"}], the most used first (`more`: people not followed's too)."""
         got: dict[str, dict] = {}
-        for e in self._linking(REACTS, target, REACT):
+        far = self.more(REACTS, target, REACT) if more else []
+        for e in [*self._linking(REACTS, target, REACT), *far]:
             k = e.record.get("key")
             if isinstance(k, str) and not (skip and skip(e.id)):
                 r = got.setdefault(k, {"key": k, "n": 0, "mine": False})
@@ -266,31 +413,346 @@ class Gallery:
                 r["mine"] = r["mine"] or e.owner == self.me
         return sorted(got.values(), key=lambda r: (-r["n"], r["key"]))
 
-    def photo(self, eid: bytes, skip=None) -> dict | None:
+    def photo(self, eid: bytes, skip=None, more: bool = False) -> dict | None:
         """One picture post with every picture ("images") and its comments ("thread", each with
-        its answers), or None: not held, or not a picture post."""
-        e = self.store.entity(eid)
-        if e is None or not e.live or not e.record or e.record.get("type") != PHOTO:
+        its answers), or None: not held, or not a picture post. `more`: with the comments and
+        reactions of people not followed, as the aggregator's query service points to them
+        (looked up and verified, never imported: so never on my published pages)."""
+        e = self.entity(eid)
+        if e is None and more and owner_of(eid) != self.me:
+            e = self.stranger(eid)  # (someone not followed: looked up)
+        if e is None or not getattr(e, "live", True) or not e.record or e.record.get("type") != PHOTO:
             return None
         rec = e.record
-        lk = look_mod.card_look(rec, e.owner == self.me, None, None, schema=GALLERY)
+        lk = self.look(e)
         out = self.summary(e, skip)
-        out["images"] = [self._image(x, lk["embeds"][i]) for i, x in enumerate(_images(rec))]
+        out["images"] = [self._image(x, lk["embeds"][i]) | ({"sealed": True} if isinstance(e, Sealed) else {})
+                         for i, x in enumerate(_images(rec))]
+        more = more and not isinstance(e, Sealed)  # (a circle's: only its members, all held)
         out["hints"] = look_mod.clean_hints(rec.get("hints"))
-        top, answers = _threaded([c for c in self._linking(ON, eid, COMMENT) if not (skip and skip(c.id))])
+        if out["mine"]:  # (each picture's look as the post gives it, for its edit form)
+            out["own"] = [{k: x[k] for k in ("fit", "focus", "role") if isinstance(x, dict) and x.get(k)}
+                          for x in rec.get("embeds") or ()]
+        held = [c for c in self._linking(ON, eid, COMMENT) if not (skip and skip(c.id))]
+        strangers = [c for c in self.more(ON, eid, COMMENT) if not (skip and skip(c.id))] if more else []
+        top, answers = _threaded(sorted(held + strangers, key=lambda c: (c.created, c.id)))
+        if more:
+            out["reactions"] = self.reactions(eid, skip, more=True)
+            out["comments"] = len(held) + len(strangers)
 
-        def one(c: Entity) -> dict:
-            return {"id": c.id, "owner": c.owner, "name": self.host.name(c.owner), "created": c.created,
-                    "text": c.record.get("text") or "", "mine": c.owner == self.me,
-                    "reactions": self.reactions(c.id, skip), "replies": [one(r) for r in answers.get(c.id, [])]}
+        def one(c) -> dict:
+            far = getattr(c, "stranger", False)
+            return {"id": c.id, "owner": c.owner, "name": self._stranger_name(c.owner) if far else self.host.name(c.owner),
+                    "created": c.created, "text": c.record.get("text") or "", "mine": c.owner == self.me,
+                    "at": {h: identity_text(i) for h, i in at_map(c.record).items()}, "edited": _edited(c),
+                    "stranger": far, "reactions": self.reactions(c.id, skip, more=more and not far),
+                    "replies": [one(r) for r in answers.get(c.id, [])]} | self._moderate({"mine": c.owner == self.me}, c.id)
         out["thread"] = [one(c) for c in top]
         return out
+
+    def more(self, rel: str, target: bytes, type_: str, n: int = 50) -> list:
+        """What people not followed link to `target` by `rel` (records of `type_`), as the
+        aggregator's query service points to them: each looked up at its author's site and
+        verified (the link has to be in what the author signed). Kept a few minutes."""
+        import time
+
+        from coulomb.services import ServiceError, call
+        from coulomb.sync import LIVE, lookup
+        from coulomb.transport import FetchError
+
+        agg = self.host.aggregator or {}
+        if not agg.get("query"):
+            return []
+        hit = self._more.get((rel, target))
+        if hit is not None and time.monotonic() - hit[0] < (MORE_TTL_S if hit[1] else EMPTY_TTL_S):
+            return hit[1]
+        try:
+            got = call(agg["net"], agg["query"], "linked", {"rel": rel, "target": target, "n": n})
+        except (ServiceError, FetchError, OSError, ValueError):
+            return []
+        self._lookups()
+        out = []
+        for item in got.get("items") or []:
+            eid, owner = item.get("entity"), item.get("owner")
+            if not (isinstance(eid, bytes) and isinstance(owner, bytes)) or owner_of(eid) != owner:
+                continue
+            if self.store.entity(eid) is not None or owner in self.host.follows.following() or owner == self.me:
+                continue  # (held, or theirs to read in full)
+            locs = [u for u in item.get("locations") or [] if isinstance(u, str)]
+            try:
+                r = lookup(self.store, eid, self.host.reader(), locs, self.lookups)
+            except (FetchError, OSError, ValueError):
+                continue
+            rec = r.record if r.status == LIVE and isinstance(r.record, dict) else None
+            if rec is None or rec.get("type") != type_ or target not in _targets(rec, rel):
+                continue
+            self._met(owner, locs)
+            out.append(_Far(eid, owner, (r.entry or {}).get("c") or 0, rec, locs))
+        out.sort(key=lambda c: (c.created, c.id))
+        self._more[(rel, target)] = (time.monotonic(), out)
+        return out
+
+    def _microblog(self):
+        from microblog.app import Microblog
+
+        return self.host.part(Microblog)
+
+    def _stranger_name(self, owner: bytes, locs=()) -> str:
+        mb = self._microblog()
+        return mb.stranger_name(owner, locs) if mb is not None else self.host.name(owner)
+
+    def _lookups(self):
+        from coulomb.sync import LookupCache
+
+        if self.lookups is None:
+            mb = self._microblog()
+            self.lookups = mb.lookups if mb is not None else LookupCache()
+        return self.lookups
+
+    def _met(self, owner: bytes, locs: list[str]):
+        """Where someone not followed lives, as an aggregator said (their pictures are fetched there)."""
+        mb = self._microblog()
+        if mb is not None and locs:
+            mb._stranger_locs[owner] = list(locs)
+
+    def url(self, eid: bytes, locs=()) -> str | None:
+        """A picture post's page at its owner's site (None: not known where that is)."""
+        owner = owner_of(eid)
+        base = None
+        if owner == self.me:
+            base = next(iter(self.repo.authority.locations), None)
+        else:
+            env = self.store.envelope(owner)
+            base = next(iter(env["auth"]["locations"] if env else ()), None) or next(iter(locs), None)
+        if not base:
+            return None
+        return base.rstrip("/") + "/" + self.site + photo_path(eid)
+
+    # --- labels (C.A.5: the microblog's labelers, whose labels apply to any item) --------------
+
+    def _moderate(self, out: dict, eid: bytes) -> dict:
+        """An item's labels from my labelers and the strongest action they call for; whether
+        it can be reported (there's a labeler to tell) or labeled (I label)."""
+        from coulomb.aggregate import strongest
+
+        mb = self._microblog()
+        if mb is None:
+            return out
+        if not out.get("mine") and mb.labelers():
+            out["reportable"] = True
+        if not out.get("mine") and mb.settings()["labeling"]:
+            out["labelable"] = True
+        labels = mb.labels(eid)
+        if labels:
+            out["labels"] = labels
+            out["moderation"] = strongest(lb["action"] for lb in labels)
+        return out
+
+    # --- people not followed, and everyone (an aggregator's query service) -------------------
+
+    def stranger(self, eid: bytes, locs=()) -> _Far | None:
+        """A picture post not held, looked up at its author's site and verified (never kept)."""
+        from coulomb.sync import LIVE, lookup
+        from coulomb.transport import FetchError
+
+        owner = owner_of(eid)
+        mb = self._microblog()
+        locs = list(locs) or (mb._stranger_locs.get(owner, []) if mb is not None else [])
+        try:
+            r = lookup(self.store, eid, self.host.reader(), locs, self._lookups())
+        except (FetchError, OSError, ValueError):
+            return None
+        rec = r.record if r.status == LIVE and isinstance(r.record, dict) else None
+        if rec is None or rec.get("type") != PHOTO or not _images(rec):
+            return None
+        self._met(owner, locs)
+        return _Far(eid, owner, (r.entry or {}).get("c") or 0, rec, locs)
+
+    def _query(self, op: str, args: dict, n: int, before, skip=None, keep=None) -> dict:
+        """Picture posts an aggregator's query answers with, newest first: held ones as they
+        are, the rest looked up (`stranger`). `keep(record)`: which to show. {"items", "older"}."""
+        from coulomb.services import ServiceError, call
+        from coulomb.transport import FetchError
+
+        agg = self.host.aggregator or {}
+        if not agg.get("query"):
+            return {"items": [], "older": None}
+        try:
+            got = call(agg["net"], agg["query"], op, {**args, "n": n, **({"before": before} if before else {})})
+        except (ServiceError, FetchError, OSError, ValueError):
+            return {"items": [], "older": None}
+        muted, out = self._muted(), []
+        for item in got.get("items") or []:
+            eid, owner = item.get("entity"), item.get("owner")
+            if not (isinstance(eid, bytes) and isinstance(owner, bytes)) or owner_of(eid) != owner:
+                continue
+            if (owner != self.me and owner in muted) or (skip and skip(eid)):
+                continue
+            held = self.store.entity(eid)
+            if held is not None and held.live and held.record:
+                e = held if held.record.get("type") == PHOTO else None
+            else:
+                e = self.stranger(eid, [u for u in item.get("locations") or [] if isinstance(u, str)])
+            if e is not None and (keep is None or keep(e.record)):
+                out.append(self.summary(e, skip))
+        nxt = got.get("next")
+        return {"items": out, "older": nxt if isinstance(nxt, (bytes, list)) else None}
+
+    def everyone(self, before=None, n: int = FEED_PAGE, skip=None) -> dict:
+        """Picture posts across the aggregator's set, newest first (as `feed`)."""
+        return self._query("timeline", {"type": PHOTO}, n, before, skip)
+
+    def posts_of(self, iid: bytes, before=None, n: int = FEED_PAGE, skip=None) -> dict:
+        """Someone's picture posts: held, if I follow them (or they're me); else through the
+        aggregator."""
+        if iid == self.me or iid in self.host.follows.following():
+            return self.feed(before, n, iid, skip)
+        return self._query("author", {"iid": iid, "type": PHOTO}, n, before, skip)
+
+    def search(self, q: str, before=None, n: int = FEED_PAGE, skip=None) -> dict:
+        """Picture posts whose captions have every word of `q`, across the aggregator's set
+        (if it searches), newest first."""
+        if not (self.host.aggregator or {}).get("search") or not q.strip():
+            return {"items": [], "older": None}
+        return self._query("search", {"q": q, "type": PHOTO}, n, before, skip)
+
+    def tagged(self, tag: str, before=None, n: int = FEED_PAGE, skip=None, everyone: bool = False) -> dict:
+        """Picture posts with a #tag, newest first: held ones (mine and the people I follow);
+        `everyone`: across the aggregator's set instead."""
+        tag = tag.lower().lstrip("#")
+        if everyone:
+            return self._query("tag", {"tag": tag}, n, before, skip, keep=lambda r: r.get("type") == PHOTO)
+        rows = []
+        for k, _ in self.store.range("links", *prefix_range(links_prefix("tag", tag))):
+            e = self.store.entity(entity_of_key(k))
+            if e is None or not e.live or not e.record or e.record.get("type") != PHOTO:
+                continue
+            if (skip and skip(e.id)) or (e.owner != self.me and e.owner in self._muted()):
+                continue
+            rows.append(((e.created or 0, e.id), e))
+        rows.sort(key=lambda r: r[0], reverse=True)
+        if before is not None:
+            rows = [r for r in rows if r[0] < (int(before[0]), bytes(before[1]))]
+        page = rows[:n]
+        older = [page[-1][0][0], page[-1][0][1]] if len(rows) > n else None
+        return {"items": [self.summary(e, skip) for _, e in page], "older": older}
+
+    def tags(self, n: int = 100) -> list[dict]:
+        """The #tags of the picture posts held, the most used first: [{"tag", "n"}]."""
+        got: dict[str, int] = {}
+        lo, hi = prefix_range(time_prefix(PHOTO))
+        for k, _ in self.store.range("time", lo, hi):
+            e = self.store.entity(entity_of_key(k))
+            if e is not None and e.live and e.record:
+                for t in _targets(e.record, "tag"):
+                    if isinstance(t, str):
+                        got[t] = got.get(t, 0) + 1
+        return [{"tag": t, "n": c} for t, c in sorted(got.items(), key=lambda kv: (-kv[1], kv[0]))[:n]]
+
+    # --- mentions -----------------------------------------------------------------------------
+
+    def handles(self) -> dict[str, set[bytes]]:
+        """Who an @handle can mean (`coulomb.mentions.handles`): the microblog's table when it's
+        attached (me, the people I follow, a server's own sites), else me and the people I follow."""
+        mb = self._microblog()
+        if mb is not None:
+            return mb.handles()
+        people = {iid: (locs, self.host.name(iid)) for iid, locs in self.host.follows.following().items()}
+        people[self.me] = (list(self.repo.authority.locations), self.host.name(self.me))
+        return core_mentions.handles(people)
+
+    def _mentions(self, text: str, keep: dict[str, bytes] | None = None) -> tuple[list[bytes], dict]:
+        return core_mentions.resolve(text, self.handles, keep)
+
+    # --- notifications ------------------------------------------------------------------------
+    #
+    # The gallery's own, as the microblog's (`Microblog.notifications`) are its own: what others'
+    # records do to mine. A record shows once, as the first kind it is of NOTE_RELS.
+
+    NOTE_RELS: typing.ClassVar[tuple] = (("reply", REPLY, (COMMENT,)), ("comment", ON, (COMMENT,)),
+                                         ("mention", core_mentions.REL, (PHOTO, COMMENT)), ("react", REACTS, (REACT,)))
+    SEEN = "gallery.notifications_seen"  # (this device's: when they were last looked at)
+
+    def _muted(self) -> set[bytes]:
+        mb = self._microblog()
+        return mb.muted() if mb is not None else set()
+
+    def notifications(self, n: int | None = 50, before: tuple[int, bytes] | None = None,
+                      muted: set | None = None) -> list[Note]:
+        """Others' comments on my picture posts ("comment"), answers to my comments ("reply"),
+        captions and comments that mention me ("mention") and reactions to my posts or comments
+        ("react"), newest first; older than `before` ((created, entity id): where the previous
+        page ended). `muted`: whose to leave out (default: the microblog's mutes)."""
+        muted = self._muted() if muted is None else muted
+        out, seen = [], set()
+        for kind, rel, types in self.NOTE_RELS:
+            for k, _ in self.store.range("links", *prefix_range(links_prefix(rel, self.me))):
+                eid = entity_of_key(k)
+                if eid in seen or owner_of(eid) == self.me or owner_of(eid) in muted:
+                    continue
+                e = self.store.entity(eid)
+                if e is None or not e.live or not e.record or e.record.get("type") not in types:
+                    continue
+                if before is not None and (e.created or 0, eid) >= before:
+                    continue
+                tgt = next((t for t in _targets(e.record, rel)
+                            if isinstance(t, bytes) and t[:len(self.me)] == self.me), None)
+                if tgt is None:
+                    continue
+                seen.add(eid)
+                out.append(Note(kind, e, tgt))
+            if self.cp.joined():  # (and in my circles: sealed, so not in the links index)
+                for t in types:
+                    for tgt, s in self.cp.linking_mine(rel, t):
+                        if s.id in seen or s.owner in muted:
+                            continue
+                        if before is not None and (s.created or 0, s.id) >= before:
+                            continue
+                        seen.add(s.id)
+                        out.append(Note(kind, s, tgt))
+        out.sort(key=lambda x: (x.entity.created or 0, x.entity.id), reverse=True)
+        return out if n is None else out[:n]
+
+    def unseen(self, muted: set | None = None) -> int:
+        """How many notifications arrived since they were last looked at (`mark_seen`)."""
+        seen = self.store.state(self.SEEN, 0)
+        return sum(1 for x in self.notifications(None, muted=muted) if (x.entity.created or 0) > seen)
+
+    def mark_seen(self):
+        self.store.set_state(self.SEEN, self.repo.clock())
+
+    def note(self, x: Note) -> dict:
+        """What an app shows of one: {"kind", "owner", "name", "created", "id" (the record),
+        "key" (a reaction's), "text" (a comment's or a caption's words), "photo": the picture
+        post it's about ({"id", "caption", "cover"}, or None: not held)}."""
+        rec = x.entity.record or {}
+        if rec.get("type") == PHOTO:
+            photo = x.entity.id
+        elif rec.get("type") == COMMENT:
+            photo = _first(rec, ON)
+        else:  # (a reaction: to my picture post, or to my comment on one)
+            t = self.entity(x.target)
+            trec = (t.record if t is not None else None) or {}
+            photo = x.target if trec.get("type") == PHOTO else _first(trec, ON)
+        e = self.entity(photo) if photo is not None else None
+        summ = self.summary(e) if e is not None and e.record and e.record.get("type") == PHOTO else None
+        circle = e.circle.hex() if isinstance(e, Sealed) else None
+        owner = owner_of(x.entity.id)
+        return {"kind": x.kind, "owner": owner, "name": self._stranger_name(owner),
+                "created": x.entity.created or 0, "id": x.entity.id,
+                "key": rec.get("key") if x.kind == "react" else None,
+                "text": rec.get("text") if x.kind != "react" else None,
+                "at": {h: identity_text(i) for h, i in at_map(rec).items()},
+                "photo": summ and {"id": photo, "caption": summ["caption"], "cover": summ["cover"], "circle": circle}}
 
     # --- the site ---------------------------------------------------------------------------
 
     def render(self) -> dict[str, bytes | None]:
         """Bring gallery/ up to date (only pages whose inputs changed)."""
         changes = {self.site + p: v for p, v in self.engine.sync_outputs("gallery.site@1").items()}
+        if self.store.config(OFF):  # (on again after `unpublish`: every page, not only what changed)
+            changes = {**self.site_files(), **changes}
+            self.store.set_config(OFF, None)
         self.host.write_site(self, changes)
         return changes
 

@@ -5,6 +5,8 @@ import re
 import typing
 import urllib.parse
 
+import pytest
+
 from coulomb.crypto import SigningKey
 from coulomb.kv import MemoryKV
 from coulomb.serve import invite_for, make_roles, respond
@@ -149,6 +151,13 @@ def test_the_files_for_a_folder(tmp_path):
     assert zipped in names
     with zipfile.ZipFile(out / zipped) as z:
         assert "coulomb_app/static_worker.py" in z.namelist() and "coulomb/repo.py" in z.namelist()
+        assert "gallery/part.py" in z.namelist()
+    assert "apps" not in config  # (all of them)
+    out = build(tmp_path / "web2", base="/", apps=["social", "chat"])
+    config = json.loads((out / "worker.js").read_text().split("\n", 1)[0][len("const CONFIG = "):-1])
+    assert config["apps"] == ["social", "chat"]
+    with pytest.raises(ValueError):
+        build(tmp_path / "web3", apps=["gallery"])
 
 
 def post_files(w: StaticWeb, route: str, files: dict, **form) -> str:
@@ -229,3 +238,102 @@ def test_devices(tmp_path):
     page = post(a3, "devices/controller", key=recovery, back="/app/settings/devices")
     assert "Your recovery key" in page and recovery not in page  # (a new one)
     assert "admin" in re.search(r"<tr><td><b>phone</b>.*?</tr>", get(a3, "/app/settings/devices")).group(0)
+
+
+def _send_picture(w: StaticWeb, caption: str, data: bytes, alt: str) -> str:
+    bound = "xXbOuNdXx"
+    fields = {"csrf": w.sess.csrf, "back": "/app/gallery", "text": caption, "alt": alt}
+    body = b"".join(f'--{bound}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'.encode()
+                    for k, v in fields.items())
+    body += (f'--{bound}\r\nContent-Disposition: form-data; name="images"; filename="p.png"\r\n'
+             f"Content-Type: image/png\r\n\r\n").encode() + data + b"\r\n" + f"--{bound}--\r\n".encode()
+    status, h, out = w.handle("POST", "/app/gallery/post", body,
+                              {"Content-Type": f"multipart/form-data; boundary={bound}"})
+    assert status == 303, (status, out[:300])
+    return get(w, h["Location"])
+
+
+def test_the_gallery_in_a_static_app(tmp_path):
+    from tests.test_hosted import PNG
+
+    roles, net, web = server()
+    w = browser(tmp_path / "b", web, net)
+    post(w, "setup/create", name="Alice", invite=invite_for(roles, BASE, "alice"), passphrase=PASS, again=PASS)
+    assert "<span>Gallery</span></a>" in get(w, "/app/")
+    page = _send_picture(w, "a static picture", PNG, "the dot")
+    assert "a static picture" in page and "alt='the dot'" in page
+    src = re.search(r"<img [^>]*src='([^']+)'", page).group(1)
+    status, _, data = w.handle("GET", src, b"", {})
+    assert status == 200 and data == PNG
+    w.tick(now=10**10)
+    assert 'alt="the dot"' in web.get(BASE + "s/alice/gallery/index.html").decode()  # (published)
+
+
+def test_a_static_app_without_the_gallery(tmp_path):
+    roles, net, web = server()
+    c = Client(tmp_path / "b", web, None, master=None)
+    c.service_net = net
+    w = StaticWeb(c, apps=("social", "chat"))
+    post(w, "setup/create", name="Alice", invite=invite_for(roles, BASE, "alice"), passphrase=PASS, again=PASS)
+    assert "Gallery" not in get(w, "/app/")
+    assert w.handle("GET", "/app/gallery", b"", {})[0] == 404
+
+
+def test_the_gallery_in_full_in_a_static_app(tmp_path):
+    """The static app's gallery is the server's: its notifications (with the nav's dot and the
+    page's live counts), comments, reactions, and circles with their sealed pictures."""
+    import json
+
+    from tests.test_hosted import PNG
+
+    roles, net, web = server()
+    a = browser(tmp_path / "a", web, net)
+    post(a, "setup/create", name="Alice", invite=invite_for(roles, BASE, "alice"), passphrase=PASS, again=PASS)
+    b = browser(tmp_path / "b", web, net)
+    post(b, "setup/create", name="Bob", invite=invite_for(roles, BASE, "bob"), passphrase=PASS, again=PASS)
+    alice, bob = a.accounts["me"].identity, b.accounts["me"].identity
+    post(b, "follow", identity=alice, location=BASE + "s/alice/", back="/app/people")
+    post(a, "follow", identity=bob, location=BASE + "s/bob/", back="/app/people")
+    page = _send_picture(a, "a static picture", PNG, "the dot")
+    pid = re.search(r"action=/app/gallery/comment.*?name=on value='([^']+)'", page).group(1)
+    here = "/app/gallery/p/" + pid
+    b.tick(now=10**10)
+    assert here in get(b, "/app/gallery")
+    post(b, "gallery/comment", on=pid, text="lovely", back=here)
+    post(b, "gallery/react", id=pid, on="1", key="🌅", back=here)
+    a.tick(now=10**10)
+    events = lambda: json.loads(a.handle("GET", "/app/events", b"", {})[2])
+    assert events()["dots"] == {"/app/gallery": 2}
+    assert "<span>Gallery</span> <b class=dot>2</b>" in get(a, "/app/")
+    page = get(a, "/app/gallery/notifications")
+    assert "commented on your picture post" in page and "lovely" in page and "reacted 🌅" in page
+    assert events()["dots"] == {"/app/gallery": 0}
+    page = get(a, here)
+    assert "lovely" in page and "🌅 1" in page
+
+    # a circle: its picture posts sealed to it, opened by its members' own devices
+    page = post(a, "circles/create", name="Family", back="/app/circles")
+    cid = re.search(r"/app/circle/([0-9a-f]{32})", page).group(1)
+    post(a, "circles/add", id=cid, pick=bob, history="1", back=f"/app/circle/{cid}/members")
+    bound = "xXbOuNdXx"
+    fields = {"csrf": a.sess.csrf, "back": f"/app/gallery/circle/{cid}", "text": "just us", "alt": "us",
+              "circle": cid}
+    body = b"".join(f'--{bound}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'.encode()
+                    for k, v in fields.items())
+    body += (f'--{bound}\r\nContent-Disposition: form-data; name="images"; filename="p.png"\r\n'
+             f"Content-Type: image/png\r\n\r\n").encode() + PNG + b"\r\n" + f"--{bound}--\r\n".encode()
+    status, h, _ = a.handle("POST", "/app/gallery/post", body, {"Content-Type": f"multipart/form-data; boundary={bound}"})
+    assert status == 303 and h["Location"].startswith(f"/app/gallery/circle/{cid}/p/")
+    page = get(a, h["Location"])
+    assert "just us" in page and "🔒 Family" in page
+    src = re.search(r"<img [^>]*src='(/app/gallery/sealed/[^']+)'", page).group(1)
+    assert a.handle("GET", src, b"", {})[2] == PNG
+    assert "just us" not in get(a, "/app/gallery")  # (the grid is public: the circle's are in its own)
+    b.tick(now=10**10)
+    if cid in [v["id"] for v in b.accounts["me"].p.circle_invites()]:
+        b.accounts["me"].p.circle_join(cid)
+    b.tick(now=10**10)
+    page = get(b, f"/app/gallery/circle/{cid}")
+    assert h["Location"] in page
+    page = get(b, h["Location"])
+    assert "just us" in page and b.handle("GET", src, b"", {})[2] == PNG

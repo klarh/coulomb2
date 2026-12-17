@@ -4,7 +4,6 @@ The browser device is played here by an ordinary Repo."""
 
 import pytest
 
-from chat.history import of as history
 from coulomb.box import SEALED
 from coulomb.codec import decode, encode
 from coulomb.ids import b32
@@ -409,3 +408,128 @@ def test_rooms_from_the_browser_device(web, tmp_path):
     rooms = again.chat.rooms
     r = next(iter(rooms.joined()))
     assert rooms._log(r)["seq"] >= 2 and rooms.summary(r)["new"] == 0  # (read here before: still read)
+
+
+def test_the_gallery_with_a_browser_device(tmp_path):
+    """The gallery is the server's device's, as the posts are: its tab works the same."""
+    import re
+
+    from .test_hosted import PNG
+
+    s = Server(tmp_path, browser_device=True, apps=("social", "chat", "gallery"))
+    try:
+        b = signed_up(s)
+        assert "<span>Gallery</span></a>" in b.get("/app/")[1]
+        _, page = b.post("/app/gallery/post", text="from the gallery", alt="the dot", files=[("dot.png", PNG)])
+        assert "from the gallery" in page and "alt='the dot'" in page
+        pid = re.search(r"action=/app/gallery/comment.*?name=on value='([^']+)'", page).group(1)
+        _, page = b.post("/app/gallery/comment", on=pid, text="my own comment", back="/app/gallery/p/" + pid)
+        assert "my own comment" in page
+        assert f"/app/gallery/p/{pid}" in b.get("/app/gallery")[1]
+    finally:
+        s.web.stop()
+
+
+def test_a_gallery_circle_from_the_browser_device(tmp_path):
+    """A circle's picture posts are the browser device's, as its circles are: posted, drawn,
+    opened (its pictures too), answered and reacted to there; what isn't a circle's (the
+    public grid, posts to it) stays the server's. A member whose server opens circles
+    sees it on the server's pages."""
+    import base64
+    import re
+    import urllib.parse
+
+    from coulomb_app.page_shell import Shell
+
+    from .test_hosted import PNG, follow_by_name
+
+    s = Server(tmp_path, browser_device=True, apps=("social", "chat", "gallery"))
+    try:
+        alice, bob = signed_up(s, "alice"), signed_up(s, "bob", level="full")
+        alice.name, bob.name = "alice", "bob"
+        bob_id = follow_by_name(alice, "bob")
+        follow_by_name(bob, "alice")
+        a, z = s.web.accounts["alice"], s.web.accounts["bob"]
+        dev = page_device(s, alice, tmp_path / "page")
+        dev.start()
+        dev.sync()
+        a.run(lambda: s.web._sync(a))
+        dev.sync()
+        shell = Shell(dev, dev.web, alice.csrf)
+        assert shell.gallery is not None and dev.gallery is not None
+        assert shell.render("/app/gallery") is None  # (the public grid: the server's)
+        assert shell.render("/app/gallery/p/x") is None and shell.render("/app/settings/gallery") is None
+
+        went = shell.act("circles/create", {"name": "family", "back": "/app/circles"})
+        cid = went["go"].rsplit("/", 1)[1]
+        home = f"/app/gallery/circle/{cid}"
+        assert "data-device>" in alice.get(home)[1]  # (the server can't draw it: only the page's device)
+        assert home in shell.render("/app/gallery/circles")["main"]
+        got = shell.render(home)["main"]
+        assert "family" in got and f"name=circle value='{cid}'" in got and "No pictures here yet" in got
+        pic = [("images", "dot.png", base64.b64encode(PNG).decode())]
+        assert shell.act("gallery/post", {"text": "public", "back": "/app/gallery"}, pic) is None  # (the server's)
+        went = shell.act("gallery/post", {"text": "just us #home", "circle": cid, "back": home}, pic)
+        assert went["go"].startswith(home + "/p/")
+        here = went["go"]
+        pid = urllib.parse.unquote(here.rsplit("/", 1)[1])
+        got = shell.render(here)["main"]
+        assert "just us" in got and "🔒 family" in got
+        src = re.search(r"<img [^>]*src='(/app/gallery/sealed/[^']+)'", got).group(1)
+        opened = shell.media(src)
+        assert opened["type"] == "image/png" and base64.b64decode(opened["data"]) == PNG
+        assert here in shell.render(home)["main"]
+        shell.act("gallery/comment", {"on": pid, "text": "a note to us", "back": here})
+        shell.act("gallery/react", {"id": pid, "on": "1", "key": "🌅", "back": here})
+        got = shell.render(here)["main"]
+        assert "a note to us" in got and "🌅 1" in got
+        went = shell.act("gallery/edit", {"id": pid, "text": "just us, again", "stack": "1", "back": here})
+        assert went == {"go": here} and "just us, again" in shell.render(here)["main"]
+        assert "just us" not in alice.get("/app/gallery")[1]
+
+        # Bob, let in: his server opens circles, and draws it on its own pages
+        shell.act("circles/add", {"id": cid, "identity": bob_id, "history": "1", "back": home + "/members"})
+        a.run(lambda: (s.web._sync(a), a.p.sync(), a.p.flush()))
+        z.run(lambda: z.p.sync())
+        if cid in [v["id"] for v in z.run(lambda: z.p.circle_invites())]:
+            z.run(lambda: z.p.circle_join(cid))
+        dev.sync()
+        a.run(lambda: (s.web._sync(a), a.p.sync(), a.p.flush()))
+        z.run(lambda: z.p.sync())
+        _, page = bob.get(home)
+        assert "just us, again" in page
+        _, page = bob.get(f"{home}/p/{pid}")
+        assert "a note to us" in page
+        bob.post("/app/gallery/comment", on=pid, text="from bob", back=f"{home}/p/{pid}")
+        z.run(lambda: z.p.flush())
+        a.run(lambda: s.web._sync(a))
+        dev.sync()
+        assert "from bob" in shell.render(here)["main"]
+
+        went = shell.act("gallery/delete", {"id": pid, "photo": "1", "circle": cid, "back": here})
+        assert went == {"go": home} and here not in shell.render(home)["main"]
+    finally:
+        s.web.stop()
+
+
+def test_gallery_circles_without_the_social_part(tmp_path):
+    """With no social part, the gallery keeps the circles: made and drawn by the browser device there."""
+    from coulomb_app.page_shell import Shell
+
+    s = Server(tmp_path, browser_device=True, apps=("chat", "gallery"))
+    try:
+        alice = signed_up(s, "alice")
+        alice.name = "alice"
+        dev = page_device(s, alice, tmp_path / "page")
+        dev.start()
+        shell = Shell(dev, dev.web, alice.csrf)
+        assert "/app/circle/" not in shell.render("/app/gallery/circles")["main"]
+        went = shell.act("circles/create", {"name": "family", "back": "/app/gallery/circles"})
+        assert went["go"].startswith("/app/gallery/circle/")
+        cid = went["go"].rsplit("/", 1)[1]
+        assert "family" in shell.render("/app/gallery/circles")["main"]
+        assert "1 member" in shell.render(f"/app/gallery/circle/{cid}/members")["main"]
+        went = shell.act("circles/leave", {"id": cid, "back": f"/app/gallery/circle/{cid}"})
+        assert went["go"] == "/app/gallery/circles"
+    finally:
+        s.web.stop()

@@ -4310,6 +4310,38 @@ and a picture post is not in the feed (2026-12-17, superseding the shared-record
 - **Gallery look:** spans `1x1`, `2x1`, `1x2`, `2x2` (guessed `2x1` when `w ≥ 1.8 h`, `1x2` when
   `h ≥ 1.8 w`); `fit` defaults to `square`; `gallery.stack` defaults to true (one tile per post,
   its cover, with a count), false gives each image a tile. `feature` draws a tile at `2x2`.
-- **Not yet:** gallery notifications, comments from people not followed, the gallery in the static
-  and browser-device shells, the `row` span, `srcset` from `variants`, `["hint", ...]` links, and the web
-  composer's controls for hints, images' looks and articles (the API takes them).
+- **On par with the feed and chat (2026-12-17):** the gallery has what the other two parts have,
+  for picture posts:
+  - *Notifications* of its own (`Gallery.notifications`: comments on my picture posts, answers to
+    my comments, @mentions in captions and comments, reactions), on its own page
+    (`/app/gallery/notifications`), counted by a dot on its tab (`Part.synced` sets `acct.dots`,
+    which `/app/events` returns) and pushed to the browser like the feed's (`Part.alert`, asked by
+    `web_notify` after chats and the feed's). The feed's notifications leave out other parts'
+    mentions.
+  - *Circles:* a picture post (and its comments and reactions) sealed to a circle
+    (`gallery/circles.py`, the box's `coulomb.sealed@1` as the feed's circle posts), shown only in
+    the circle's own grid (`/app/gallery/circle/<cid>`), its pictures opened with the circle's key
+    (`/app/gallery/sealed/<id>`); the main grid, tags and search are public only, as the feed's.
+    Without the social part the gallery makes and keeps circles itself (`/app/gallery/circles`,
+    members, invites); with it, a circle's space has a Gallery link beside its posts.
+  - *Reading beyond those followed:* Everyone and full-text search of captions through the
+    aggregator (its search indexes `photo@1` too: a `type` column, asked by `type`), tags
+    (`/app/gallery/tags`, `/app/gallery/tag/<tag>`, with Everyone's), comments from people not
+    followed (the aggregator's `linked` op), and a person's page with follow, mute and message.
+  - *Writing:* @mentions and #tags linked to the gallery's own pages (and in the composer's
+    preview), comments edited and deleted, the whole emoji set, a post's caption and each
+    picture's `fit`, `focus` and `role` edited with its `gallery.span`, `gallery.stack` and
+    `feature`, a default look in Settings → Gallery, and the outbox for posting while offline.
+  - *Moderation:* labels and reports (the feed's labelers and the server's moderators), with
+    tiles hidden, blurred or warned of by the same labels as cards.
+  - *Turned off:* its pages come down from the site once (`gallery.unpublish`).
+  - *Static app:* the same part (`StaticWeb` is the hosted shell); `static_build --apps` chooses
+    the parts as `--web-apps` does.
+  - *Browser device:* what's sealed to a circle is the browser device's (C.L.7), so it attaches
+    the gallery when the server has it and draws the circles' gallery pages (`page_shell`:
+    `gallery/circles`, `gallery/circle/...`, `gallery/sealed/...`), opens their pictures and does
+    their actions; the rest of the gallery stays the server's, as the feed's posts do. A browser
+    device's account gets no push for the gallery's notifications, as for the feed's (only its
+    messages wake it).
+- **Not yet:** the `row` span, `srcset` from `variants`, `["hint", ...]` links, and the web
+  composer's controls for hints and articles (the API takes them).

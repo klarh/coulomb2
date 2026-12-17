@@ -1,7 +1,7 @@
 """The gallery's own records (design C.H.6): picture posts, comments on them, reactions.
 
-    photo    {"text": caption, "embeds": [image, ...], ?"hints"}   rels: tag, gallery.media
-    comment  {"text", "links": [["gallery.on", photo], ?["gallery.reply", comment]]}
+    photo    {"text": caption, "embeds": [image, ...], ?"hints", ?"handles"}   rels: tag, mention
+    comment  {"text", "links": [["gallery.on", photo], ?["gallery.reply", comment]], ?"handles"}   rels: mention
     react    {"links": [["gallery.react", photo or comment]], "key": emoji}   one per account, item and key
 
 They are the gallery's alone: the microblog doesn't list, count or notify them, and the
@@ -14,6 +14,7 @@ the same; a photo's `hints` are read through the gallery's look schema (part.GAL
 
 from __future__ import annotations
 
+from coulomb import mentions as core_mentions
 from microblog.schema import _links, reaction_key, tags_in
 
 NS = "coulomb.gallery"
@@ -28,7 +29,9 @@ COMMENT_MAX = 2000
 IMAGES_MAX = 10  # pictures in one photo post
 
 
-def photo(caption: str, embeds: list[dict], hints: dict | None = None) -> dict:
+def photo(caption: str, embeds: list[dict], hints: dict | None = None, mentions: list[bytes] = (),
+          at: dict[str, bytes] | None = None) -> dict:
+    """`mentions`, `at`: whom the caption's @handles name (`coulomb.mentions.attach`)."""
     from microblog.look import check_hints
 
     if not isinstance(caption, str) or len(caption) > CAPTION_MAX:
@@ -41,14 +44,15 @@ def photo(caption: str, embeds: list[dict], hints: dict | None = None) -> dict:
         rec["links"] = _links(links)
     if hints:
         rec["hints"] = check_hints(hints)
-    return rec
+    return core_mentions.attach(rec, mentions, at)
 
 
-def comment(on: bytes, text: str, reply_to: bytes | None = None) -> dict:
+def comment(on: bytes, text: str, reply_to: bytes | None = None, mentions: list[bytes] = (),
+            at: dict[str, bytes] | None = None) -> dict:
     if not isinstance(text, str) or not text.strip() or len(text) > COMMENT_MAX:
         raise ValueError(f"a comment is 1 to {COMMENT_MAX} characters")
     links = [[ON, on]] + ([[REPLY, reply_to]] if reply_to is not None else [])
-    return {"type": COMMENT, "text": text, "links": _links(links)}
+    return core_mentions.attach({"type": COMMENT, "text": text, "links": _links(links)}, mentions, at)
 
 
 def react(target: bytes, key: str) -> dict:

@@ -10,7 +10,8 @@ import json
 _web = None
 
 
-async def start() -> str:
+async def start(apps: str = "null") -> str:
+    """`apps`: the build's choice of parts, JSON (null: all of them)."""
     global _web
     from coulomb.webio import load
 
@@ -18,7 +19,8 @@ async def start() -> str:
     from .controller import Client
     from .static_web import StaticWeb
 
-    _web = StaticWeb(Client(base))
+    chosen = json.loads(apps)
+    _web = StaticWeb(Client(base), **({"apps": tuple(chosen)} if chosen else {}))
     return json.dumps({"ok": True})
 
 

@@ -50,6 +50,7 @@ class ShellAccount(Protocol):
     identity: str
     unread: int
     unseen: int
+    dots: dict
     received: float
     sync_error: str | None
     synced: float
@@ -194,7 +195,13 @@ class Part:
         """After one of its actions (not on the account's thread)."""
 
     def synced(self, acct):
-        """After the account's background sync (on the account's thread)."""
+        """After the account's background sync (on the account's thread). A part with its
+        own notifications counts them in `acct.dots[<its nav link>]` (the link's dot, kept up
+        to date on open pages by GET /app/events)."""
+
+    def alert(self, acct) -> dict | None:
+        """What a push about its new things says ({"title", "body", "url"}: web_notify), when
+        `acct.dots` has some of its; None: nothing new."""
 
     def watching(self, acct, query: dict):
         """A page of the account's is open and waiting for changes (GET

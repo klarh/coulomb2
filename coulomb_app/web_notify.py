@@ -4,7 +4,8 @@ A browser that turns them on (Settings -> App) subscribes with the server's
 VAPID key and gives the subscription's endpoint, which is kept in the
 account's folder (`notify.json`; a move to another server leaves it, as the
 subscription is to this server's key). After a sync, when the account has
-more unread chats or new notifications than at the last one, each browser
+more unread chats or new notifications than at the last one (the social part's, or another
+part's own: `Part.alert`, as the gallery's), each browser
 gets an empty push. Its service worker (sw.js) then asks `/app/notify/what`
 (with the browser's own cookie) and shows that, unless a page of the app is
 in view.
@@ -38,7 +39,7 @@ TEST_EVERY_S = 30  # one test per browser this often
 class Notifier:
     def __init__(self, web):
         self.web = web
-        self._last: dict[str, tuple[int, int]] = {}  # (name: (unread, unseen) at its last sync)
+        self._last: dict[str, dict] = {}  # (name: its counts at its last sync: chat's, social's, other parts')
         self._tests: dict[str, float] = {}  # (name: when a test push went)
         self._tested: dict[str, float] = {}  # (endpoint: when its last test went)
 
@@ -78,7 +79,7 @@ class Notifier:
             raise ValueError("This browser can't get notifications from this server.")
         eps = [e for e in self.endpoints(acct.name) if e != endpoint] + [endpoint]
         self._save(acct.name, eps[-MAX_BROWSERS:])
-        self._last.setdefault(acct.name, (acct.unread, acct.unseen))
+        self._last.setdefault(acct.name, self._counts(acct))
 
     def off(self, acct, endpoint: str | None):
         """This browser's (`endpoint`), or every browser's (None)."""
@@ -108,13 +109,17 @@ class Notifier:
             raise ValueError(f"The push service didn't take it: {e}") from None
         return "Test sent."
 
+    @staticmethod
+    def _counts(acct) -> dict:
+        return {"unread": acct.unread, "unseen": acct.unseen, **(getattr(acct, "dots", None) or {})}
+
     def synced(self, acct):
         """(After a sync, on the account's thread.) Push to its browsers if there's more than before."""
         if acct.page_device:
             return
-        now, before = (acct.unread, acct.unseen), self._last.get(acct.name)
+        now, before = self._counts(acct), self._last.get(acct.name)
         self._last[acct.name] = now
-        if before is None or not (now[0] > before[0] or now[1] > before[1]):
+        if before is None or not any(n > before.get(k, 0) for k, n in now.items()):
             return
         eps, sender = self.endpoints(acct.name), self.sender()
         if not eps or sender is None:
@@ -144,6 +149,10 @@ class Notifier:
                     "body": f"{n} unread chats" if n > 1 else "1 unread chat", "url": "/app/messages"}
         if m:
             return {"title": "Notifications", "body": f"{m} new" if m > 1 else "1 new", "url": "/app/notifications"}
+        for part in self.web.parts:  # (other parts' own: the gallery's)
+            got = part.alert(acct)
+            if got:
+                return got
         return {}
 
     def section(self, acct, sess) -> str:

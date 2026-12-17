@@ -166,7 +166,7 @@ def pyodide_worker(config: dict, worker: str) -> bytes:
             + b"\n" + _asset(worker))
 # how much an account trusts this server (C.L.7): its own choice, at sign-up and on Devices
 BROWSER_SYNC_S = 20  # (how often an open page's browser device syncs)
-BUNDLED = ("coulomb", "microblog", "chat", "coulomb_app")  # (the Python a browser device runs)
+BUNDLED = ("coulomb", "microblog", "chat", "gallery", "coulomb_app")  # (the Python a browser device runs)
 PARTS = {"social": Social, "chat": Chat, "gallery": Gallery}  # (in the order they show)
 DONE_NS, DONE_TTL_MS = "web_done", 14 * 86400 * 1000  # (actions sent with an id from a browser's outbox)
 PUBLISH_DELAY_S = 0.3  # an action's changes go out this long after it (its page first; others with it)
@@ -241,6 +241,7 @@ class Account:
         # (the parts': chat's unread count and last receive, social's recent reactions; in memory)
         self.unread = 0
         self.unseen = 0  # (the social part's: notifications since they were last looked at)
+        self.dots: dict[str, int] = {}  # (other parts' new things: {their nav link: how many}; Part.alert)
         self.received = 0.0
         self.recent: list[str] = []
         self.last_group: str | None = None
@@ -882,7 +883,7 @@ class Web:
         wait = min(self.events_wait, DEVICES_EVERY_S) if devices else self.events_wait
         got = dict(acct.versions) if seen is None else acct.wait_for_change(seen, wait)
         acct.seen = time.time()
-        out = {**got, "unread": acct.unread, "unseen": acct.unseen, "build": self.build}
+        out = {**got, "unread": acct.unread, "unseen": acct.unseen, "dots": acct.dots, "build": self.build}
         if devices:
             out["devices"] = len(acct.run(acct.p.device_requests))
         return 200, {"Content-Type": "application/json", "Cache-Control": "no-store",
@@ -984,15 +985,20 @@ class Web:
         a compose form's Preview. A post's (as=post): its #tags and @mentions linked as they'll be.
         Only as much as a post or message can hold is drawn (TEXT_MAX: a post's, and chat.app
         keeps a message's first 4000 too; a longer draft says so),
-        and the account's worker is asked only when there are @handles to look up."""
-        text, post = _text(form, "text"), form.get("as") == "post"
+        and the account's worker is asked only when there are @handles to look up. A picture
+        post's or a comment's (as=gallery): linked as the gallery's pages link them."""
+        from gallery.schema import CAPTION_MAX
+
+        gallery = form.get("as") == "gallery"
+        text, post = _text(form, "text"), form.get("as") in ("post", "gallery")
+        most = CAPTION_MAX if gallery else PREVIEW_MAX
         note = ""
-        if len(text) > PREVIEW_MAX:
-            note = (f"<p class='flash err'>Too long to post: a post holds at most {PREVIEW_MAX:,} characters, "
-                    f"and this draft has {len(text):,}.</p>" if post else
-                    f"<p class=muted>Only the first {PREVIEW_MAX:,} characters are sent "
+        if len(text) > most:
+            note = (f"<p class='flash err'>Too long to post: a {'caption' if gallery else 'post'} holds at most "
+                    f"{most:,} characters, and this draft has {len(text):,}.</p>" if post else
+                    f"<p class=muted>Only the first {most:,} characters are sent "
                     f"(this draft has {len(text):,}).</p>")
-            text = text[:PREVIEW_MAX]
+            text = text[:most]
         if not post:
             out = render_text(text)
         else:
@@ -1002,9 +1008,10 @@ class Web:
                     me, at = acct.run(lambda: (acct.p.about()["identity"], acct.p.mentions(text)))
                 except Exception:  # noqa: BLE001 -- (keys only in the browser, say: drawn without the links)
                     at = {}
-            tags = "/app/people/" + urllib.parse.quote(me or "") + "/tags/"
-            out = render_text(text, (lambda t: tags + urllib.parse.quote(t, safe="")) if me else None,
-                              at_href=lambda h: "/app/people/" + urllib.parse.quote(at[h]) if h in at else None)
+            people = "/app/gallery/people/" if gallery else "/app/people/"
+            tags = "/app/gallery/tag/" if gallery else "/app/people/" + urllib.parse.quote(me or "") + "/tags/"
+            out = render_text(text, (lambda t: tags + urllib.parse.quote(t, safe="")) if me or gallery else None,
+                              at_href=lambda h: people + urllib.parse.quote(at[h]) if h in at else None)
         return 200, {"Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store"}, (note + out).encode()
 
     def _done_before(self, name: str, cid: str) -> bool:
@@ -2197,7 +2204,8 @@ class Web:
                 q = space["id"]
                 navs = [nav_link(f"/app/circle/{q}", "Feed", "feed")] if self._part("social") else []
                 navs += [nav_link(f"/app/groups/circle-{q}", "Chat", "chat", space["unread"])] if self._part("chat") else []
-                navs += [nav_link(f"/app/circle/{q}/members", "Members", "people")]
+                navs += [nav_link(f"/app/gallery/circle/{q}", "Gallery", "image")] if self._part("gallery") else []
+                navs += [nav_link(f"{self._circle_home()}{q}/members", "Members", "people")]
                 top = f"<span class=space-title>🔒 {_e(space['name'])}</span>"
             else:
                 navs = [x for part in self.parts for x in part.nav(acct, sess)]
@@ -2209,10 +2217,10 @@ class Web:
                 if self.admin.staff(acct):
                     n = len(self.host.mod.reports())
                     navs += [nav_link("/app/admin", "Moderation", "shield", n)]
-                if self._part("social"):  # (no circles yet: where to start one; or one to join)
+                if self._part("social") or self._part("gallery"):  # (no circles yet: where to start one; or one to join)
                     n = invited
                     if n or not spaces:
-                        navs += [nav_link("/app/circles", "Circles", "circles", n)]
+                        navs += [nav_link(self._circles_page(), "Circles", "circles", n)]
                 if not spaces:  # (and the account's settings)
                     navs += [nav_link("/app/settings", "Settings", "gear")]
                 top = f"<span class=space-title>{ICON['pub']} Public</span>" if spaces else me
@@ -2220,12 +2228,12 @@ class Web:
             if spaces:  # (spaces: public and each circle; the account's own things at the bottom)
                 body_class = " spaces"
                 icons = "".join(
-                    f"<a class='space c{_hue(x['id'])}{' on' if x is space else ''}' href=/app/circle/{x['id']} "
+                    f"<a class='space c{_hue(x['id'])}{' on' if x is space else ''}' href={self._circle_home()}{x['id']} "
                     f"title='{_e(x['name'])}'>{_e(_initials(x['name']))}"
                     + (f"<b class=dot>{x['unread']}</b>" if x["unread"] else "") + "</a>" for x in spaces)
                 rail = (f"<nav class=rail aria-label=Spaces><a class='space pub{' on' if space is None else ''}' "
                         f"href=/app/ title=Public aria-label=Public>{ICON['pub']}</a>{icons}<span class=rail-end>"
-                        f"<a class='space add' href=/app/circles title=Circles aria-label=Circles>{ICON['add']}</a>"
+                        f"<a class='space add' href={self._circles_page()} title=Circles aria-label=Circles>{ICON['add']}</a>"
                         f"<a class='space gear' href=/app/settings title=Settings aria-label=Settings>{ICON['gear']}</a>"
                         f"{me}</span></nav>")
             header = (f"{rail}<header class='site app'>{top}<nav class=site>{_here(navs)}</nav>"
@@ -2253,17 +2261,24 @@ class Web:
     def _part(self, name: str):
         return next((p for p in self.parts if p.name == name), None)
 
+    def _circle_home(self) -> str:
+        """Where a circle's pages are: the social part's (its feed), else the gallery's."""
+        return "/app/circle/" if self._part("social") or not self._part("gallery") else "/app/gallery/circle/"
+
+    def _circles_page(self) -> str:
+        return "/app/circles" if self._part("social") or not self._part("gallery") else "/app/gallery/circles"
+
     def _spaces(self, acct: Account) -> tuple[list[dict], str | None, int]:
         """(the account's circles shown as spaces, the one this page is in, how
         many circles there are to join)."""
-        if self._part("social") is None:
+        if self._part("social") is None and self._part("gallery") is None:
             return [], None, 0
         path = current_path.get()
 
         def look():
             spaces = acct.p.spaces()
             here = None
-            m = re.match(r"/app/(?:circle/|groups/(?:new-room/)?circle-)([0-9a-f]{32})", path)
+            m = re.match(r"/app/(?:circle/|gallery/circle/|groups/(?:new-room/)?circle-)([0-9a-f]{32})", path)
             if m:
                 here = m.group(1)
                 if here not in {s["id"] for s in spaces}:  # (a space's private room: in the space)

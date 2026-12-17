@@ -29,7 +29,7 @@ MAX_TERMS = 8
 TERM_MAX = 64
 QUERY_CHARS = 200
 SCHEMA = """
-CREATE TABLE IF NOT EXISTS docs(id INTEGER PRIMARY KEY, entity BLOB UNIQUE, owner BLOB, created INT);
+CREATE TABLE IF NOT EXISTS docs(id INTEGER PRIMARY KEY, entity BLOB UNIQUE, owner BLOB, created INT, type TEXT);
 CREATE INDEX IF NOT EXISTS docs_created ON docs(created, id);
 CREATE INDEX IF NOT EXISTS docs_owner ON docs(owner);
 CREATE TABLE IF NOT EXISTS pending(entity BLOB PRIMARY KEY, owner BLOB, created INT);
@@ -64,6 +64,8 @@ class SearchIndex:
                 Path(self.path).parent.mkdir(parents=True, exist_ok=True)
             db = sqlite3.connect(self.path, isolation_level=None)
             db.executescript(SCHEMA)
+            if "type" not in {r[1] for r in db.execute("PRAGMA table_info(docs)")}:  # (an index from before types)
+                db.execute("ALTER TABLE docs ADD COLUMN type TEXT")
             try:
                 db.execute(FTS)
             except sqlite3.OperationalError as e:
@@ -91,13 +93,15 @@ class SearchIndex:
         return self.db.execute("SELECT entity, owner, created FROM pending WHERE created>=? ORDER BY created DESC "
                                "LIMIT ?", (self.oldest_kept(), self.fetch_per_round if n is None else n)).fetchall()
 
-    def add(self, entity: bytes, owner: bytes, created: int, text: str):
+    def add(self, entity: bytes, owner: bytes, created: int, text: str, type_: str | None = None):
+        """Index a record's text (`type_`: its record type, what a search can ask for)."""
         db = self.db
         db.execute("DELETE FROM pending WHERE entity=?", (entity,))
         if created < self.oldest_kept():
             return
         self.remove(entity)
-        cur = db.execute("INSERT INTO docs(entity, owner, created) VALUES(?,?,?)", (entity, owner, created))
+        cur = db.execute("INSERT INTO docs(entity, owner, created, type) VALUES(?,?,?,?)",
+                         (entity, owner, created, type_))
         db.execute("INSERT INTO terms(rowid, body) VALUES(?,?)", (cur.lastrowid, text[:8000]))
 
     def skip(self, entity: bytes):
@@ -179,13 +183,18 @@ class SearchIndex:
             quoted[-1] += "*"
         return " AND ".join(quoted)
 
-    def search(self, q: str, n: int, before: list | None = None) -> tuple[list[tuple[bytes, bytes, int]], list | None]:
-        """([(entity, owner, created)], the cursor for older), newest first."""
+    def search(self, q: str, n: int, before: list | None = None, type_: str | None = None,
+               untyped: bool = False) -> tuple[list[tuple[bytes, bytes, int]], list | None]:
+        """([(entity, owner, created)], the cursor for older), newest first. `type_`: only
+        records of that type (`untyped`: and those indexed with none, from before types)."""
         m = self.match(q)
         if m is None:
             return [], None
         args: list = [m, self.oldest_kept()]
         cond = ""
+        if type_ is not None:
+            cond = " AND (d.type = ?" + (" OR d.type IS NULL)" if untyped else ")")
+            args.append(type_)
         if before is not None:
             if not (isinstance(before, list) and len(before) == 2 and all(isinstance(x, int) for x in before)):
                 raise SearchError("bad cursor")

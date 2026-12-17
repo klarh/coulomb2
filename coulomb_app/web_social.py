@@ -131,15 +131,7 @@ class Social(Part):
                                         form.get("note") or None), None),
             "report": (lambda: p().report(form["subject"], form.get("reason", ""), form.get("note") or None),
                        "Reported."),
-            "circles/create": (lambda: {"go": "/app/circle/" + p().circle_create(form.get("name", "")),
-                                        "flash": None}, None),
-            "circles/add": (lambda: p().circle_add(form["id"], [form.get("identity") or form.get("pick") or ""],
-                                                   form.get("admin") == "1", form.get("history") == "1"), "Added."),
-            "circles/remove": (lambda: p().circle_remove(form["id"], form["identity"]), "Removed."),
-            "circles/join": (lambda: p().circle_join(form["id"]), "Joined."),
-            "circles/admin": (lambda: p().circle_admin(form["id"], form["identity"], form.get("on") == "1"), None),
-            "circles/rotation": (lambda: p().circle_rotation(form["id"], int(form.get("ms") or 0)), "Saved."),
-            "circles/leave": (lambda: {"go": "/app/circles", "flash": p().circle_leave(form["id"]) or "Left."}, None),
+            **circle_actions(acct, form),
         }
 
     def acted(self, route, form, acct):
@@ -416,20 +408,10 @@ class Social(Part):
         return focus
 
     def _circles(self, acct: Account, sess: Session) -> str:
-        rows = "".join(f"<li><a href='/app/circle/{_e(c['id'])}'>🔒 {_e(c['name'])}</a> "
-                       f"<span class=muted>{c['members']}</span></li>" for c in acct.p.circles())
-        invites = "".join(
-            f"<li>{esc(v['name'])} <span class=muted>from {esc(self.web.local_names().get(v['identity']) or v['by'])}"
-            f"</span> {button(sess, 'circles/join', 'Join', '/app/circles', id=v['id'])}</li>"
-            for v in acct.p.circle_invites())
-        return ((f"<ul class=circles>{invites}</ul>" if invites else "")
-                + (f"<ul class=circles>{rows}</ul>" if rows else "")
-                + f"<form method=post action=/app/circles/create class=row>{csrf(sess)}"
-                f"<input type=hidden name=back value='/app/circles'>"
-                f"<input name=name maxlength=100 required placeholder='New circle'><button>Create</button></form>")
+        return circles_html(self.web, acct, sess)
 
     def _mine(self, acct: Account, cid: str) -> bool:
-        return bool(re.fullmatch(r"[0-9a-f]{32}", cid)) and cid in {c["id"] for c in acct.p.circles()}
+        return is_mine(acct, cid)
 
     def _circle(self, acct: Account, sess: Session, cid: str, query: dict) -> str:
         """A circle's feed (its members and settings: `_members`)."""
@@ -450,44 +432,7 @@ class Social(Part):
                 + (cards or "<p class=muted>Nothing here yet.</p>") + pager)
 
     def _members(self, acct: Account, sess: Session, cid: str) -> str:
-        """Who's in a circle; for admins, adding, removing, admins and the key's schedule; leaving."""
-        p = acct.p
-        if not self._mine(acct, cid):
-            return "<p class=err>Not a circle of yours.</p>"
-        info = p.circle(cid)
-        here = f"/app/circle/{cid}/members"
-        admin = info["me_admin"]
-        people = []
-        for m in info["members"]:
-            who = f"<a href='/app/people/{urllib.parse.quote(m['identity'])}'>{_e(m['name'] or m['identity'][:12])}</a>"
-            tools = ""
-            if admin and not m["me"]:
-                tools = (button(sess, "circles/admin", "Remove admin" if m["admin"] else "Make admin", here,
-                                id=cid, identity=m["identity"], on="" if m["admin"] else "1")
-                         + button(sess, "circles/remove", "Remove", here, "danger", id=cid, identity=m["identity"],
-                                  confirm=f"Remove {m['name'] or 'them'} from the circle?"))
-            people.append(f"<li>{who}{' <span class=muted>admin</span>' if m['admin'] else ''} {tools}</li>")
-        manage = ""
-        if admin:
-            inside = {m["identity"] for m in info["members"]}
-            picks = "".join(f"<option value='{_e(f['identity'])}'>{_e(f['name'] or f['identity'][:12])}</option>"
-                            for f in p.following() if f["identity"] not in inside)
-            every = [("0", "Only when members change"), (str(DAY_MS), "Daily"), (str(7 * DAY_MS), "Weekly"),
-                     (str(30 * DAY_MS), "Monthly")]
-            opts = "".join(f"<option value={v}{' selected' if int(v) == info['rotate'] else ''}>{t}</option>"
-                           for v, t in every)
-            manage = (f"<h2>Add</h2><form method=post action=/app/circles/add class=row>{csrf(sess)}"
-                      f"<input type=hidden name=id value='{cid}'><input type=hidden name=back value='{here}'>"
-                      + (f"<select name=pick><option value=''>Someone you follow…</option>{picks}</select>" if picks
-                         else "")
-                      + "<input name=identity placeholder='or an identity (c1i…)'>"
-                      "<label><input type=checkbox name=history value=1 checked> sees earlier posts</label>"
-                      "<label><input type=checkbox name=admin value=1> admin</label><button>Add</button></form>"
-                      f"<h2>Key</h2><form method=post action=/app/circles/rotation class=row>{csrf(sess)}"
-                      f"<input type=hidden name=id value='{cid}'><input type=hidden name=back value='{here}'>"
-                      f"<label>A new key <select name=ms>{opts}</select></label><button>Save</button></form>")
-        return (f"<h2>{len(info['members'])} members</h2><ul class=members>{''.join(people)}</ul>{manage}"
-                f"<p>{button(sess, 'circles/leave', 'Leave this circle', '/app/circles', 'danger', id=cid, confirm='Leave this circle?')}</p>")
+        return members_html(acct, sess, cid)
 
     def _media(self, acct: Account, oid: str):
         from coulomb.media import sniff
@@ -501,6 +446,7 @@ class Social(Part):
         return 200, {"Content-Type": sniff(raw) or "application/octet-stream",
                      "Cache-Control": "private, max-age=31536000, immutable",
                      "X-Content-Type-Options": "nosniff"}, raw
+
 
     def _everyone(self, acct: Account, sess: Session, query: dict | None = None) -> str:
         older = None
@@ -623,6 +569,90 @@ class Social(Part):
                 + (f"<dt>Publishes to</dt><dd><ul class=plain>{where}</ul></dd>" if where else "") + "</dl>"
                 + f"<div class=profile-acts>{acts}</div></section><nav class=person-tabs>{tabs}</nav>")
         return head + body
+
+
+# --- circles (C.H.11): the social part's pages, and the gallery's when the social part is off ----
+
+CIRCLES = {"circle": "/app/circle/", "people": "/app/people/", "home": "/app/circles"}  # (the social part's links)
+
+
+def is_mine(acct, cid: str) -> bool:
+    return bool(re.fullmatch(r"[0-9a-f]{32}", cid)) and cid in {c["id"] for c in acct.p.circles()}
+
+
+def circle_actions(acct, form: dict, links: dict = CIRCLES) -> dict:
+    """The circles' actions (circles/create, …), going on to `links`' pages."""
+    p = lambda: acct.p
+    return {
+        "circles/create": (lambda: {"go": links["circle"] + p().circle_create(form.get("name", "")),
+                                    "flash": None}, None),
+        "circles/add": (lambda: p().circle_add(form["id"], [form.get("identity") or form.get("pick") or ""],
+                                               form.get("admin") == "1", form.get("history") == "1"), "Added."),
+        "circles/remove": (lambda: p().circle_remove(form["id"], form["identity"]), "Removed."),
+        "circles/join": (lambda: p().circle_join(form["id"]), "Joined."),
+        "circles/admin": (lambda: p().circle_admin(form["id"], form["identity"], form.get("on") == "1"), None),
+        "circles/rotation": (lambda: p().circle_rotation(form["id"], int(form.get("ms") or 0)), "Saved."),
+        "circles/leave": (lambda: {"go": links["home"], "flash": p().circle_leave(form["id"]) or "Left."}, None),
+    }
+
+
+def circles_html(web, acct, sess, links: dict = CIRCLES) -> str:
+    """My circles (each linked to `links["circle"]`), invitations to join, and a new one."""
+    home = links["home"]
+    rows = "".join(f"<li><a href='{links['circle']}{_e(c['id'])}'>🔒 {_e(c['name'])}</a> "
+                   f"<span class=muted>{c['members']}</span></li>" for c in acct.p.circles())
+    invites = "".join(
+        f"<li>{esc(v['name'])} <span class=muted>from {esc(web.local_names().get(v['identity']) or v['by'])}"
+        f"</span> {button(sess, 'circles/join', 'Join', home, id=v['id'])}</li>"
+        for v in acct.p.circle_invites())
+    return ((f"<ul class=circles>{invites}</ul>" if invites else "")
+            + (f"<ul class=circles>{rows}</ul>" if rows else "")
+            + f"<form method=post action=/app/circles/create class=row>{csrf(sess)}"
+            f"<input type=hidden name=back value='{_e(home)}'>"
+            f"<input name=name maxlength=100 required placeholder='New circle'><button>Create</button></form>")
+
+
+def members_html(acct, sess, cid: str, links: dict = CIRCLES) -> str:
+    """Who's in a circle; for admins, adding, removing, admins and the key's schedule; leaving."""
+    p = acct.p
+    if not is_mine(acct, cid):
+        return "<p class=err>Not a circle of yours.</p>"
+    info = p.circle(cid)
+    here = f"{links['circle']}{cid}/members"
+    home = links["home"]
+    admin = info["me_admin"]
+    people = []
+    for m in info["members"]:
+        who = f"<a href='{links['people']}{urllib.parse.quote(m['identity'])}'>{_e(m['name'] or m['identity'][:12])}</a>"
+
+        tools = ""
+        if admin and not m["me"]:
+            tools = (button(sess, "circles/admin", "Remove admin" if m["admin"] else "Make admin", here,
+                            id=cid, identity=m["identity"], on="" if m["admin"] else "1")
+                     + button(sess, "circles/remove", "Remove", here, "danger", id=cid, identity=m["identity"],
+                              confirm=f"Remove {m['name'] or 'them'} from the circle?"))
+        people.append(f"<li>{who}{' <span class=muted>admin</span>' if m['admin'] else ''} {tools}</li>")
+    manage = ""
+    if admin:
+        inside = {m["identity"] for m in info["members"]}
+        picks = "".join(f"<option value='{_e(f['identity'])}'>{_e(f['name'] or f['identity'][:12])}</option>"
+                        for f in p.following() if f["identity"] not in inside)
+        every = [("0", "Only when members change"), (str(DAY_MS), "Daily"), (str(7 * DAY_MS), "Weekly"),
+                 (str(30 * DAY_MS), "Monthly")]
+        opts = "".join(f"<option value={v}{' selected' if int(v) == info['rotate'] else ''}>{t}</option>"
+                       for v, t in every)
+        manage = (f"<h2>Add</h2><form method=post action=/app/circles/add class=row>{csrf(sess)}"
+                  f"<input type=hidden name=id value='{cid}'><input type=hidden name=back value='{here}'>"
+                  + (f"<select name=pick><option value=''>Someone you follow…</option>{picks}</select>" if picks
+                     else "")
+                  + "<input name=identity placeholder='or an identity (c1i…)'>"
+                  "<label><input type=checkbox name=history value=1 checked> sees earlier posts</label>"
+                  "<label><input type=checkbox name=admin value=1> admin</label><button>Add</button></form>"
+                  f"<h2>Key</h2><form method=post action=/app/circles/rotation class=row>{csrf(sess)}"
+                  f"<input type=hidden name=id value='{cid}'><input type=hidden name=back value='{here}'>"
+                  f"<label>A new key <select name=ms>{opts}</select></label><button>Save</button></form>")
+    return (f"<h2>{len(info['members'])} members</h2><ul class=members>{''.join(people)}</ul>{manage}"
+            f"<p>{button(sess, 'circles/leave', 'Leave this circle', home, 'danger', id=cid, confirm='Leave this circle?')}</p>")
 
 
 def _whereabout(u: str, ours: tuple[str, ...] = ()) -> str:

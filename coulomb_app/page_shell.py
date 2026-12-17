@@ -19,8 +19,10 @@ from .web_chat import Chat
 from .webpage import Fragment, _back, _e, acted, reader_zone, zone
 
 ROUTES = ("messages", "new-chat", "groups", "rooms", "menu", "info",  # (/app/<these>: the chat part's pages)
-          "circles", "circle")  # (and the social part's circles: their keys are the browser device's)
+          "circles", "circle",  # (and the social part's circles: their keys are the browser device's)
+          "gallery/circles", "gallery/circle", "gallery/sealed")  # (and the gallery's circles: their posts and pictures)
 CIRCLE_ROUTES = ("circles", "circle")
+GALLERY_ROUTES = ("gallery/circles", "gallery/circle/", "gallery/sealed/")
 SETTINGS_ROUTES = ("settings/chat",)  # (this device's search and storage: the browser device's own)
 
 
@@ -67,6 +69,7 @@ class _Account:
     def __init__(self, p: PageProfile, name: str):
         self.p, self.name, self.identity = p, name, p.whoami()["identity"]
         self.unread, self.unseen, self.received = 0, 0, 0.0
+        self.dots: dict[str, int] = {}
         self.sync_error, self.synced = None, 0.0
         self.versions = {"chat": 0}  # (what's changed, for the page's script to ask: page.js)
         self.recent: list[str] = []
@@ -130,7 +133,8 @@ class _Host:
 
 
 class Shell:
-    """The chat part over the browser device."""
+    """The chat part over the browser device, and the circles' pages of the social and
+    gallery parts (what's sealed to a circle only this device can open)."""
 
     def __init__(self, dev, info: dict, csrf: str):
         self.p = PageProfile(dev)
@@ -140,12 +144,19 @@ class Shell:
 
         self.social = Social.__new__(Social)  # (its circles only: no directory of Everyone here)
         self.social.web, self.social.engine, self.social.directory = self.web, None, None
+        self.gallery = None
+        if dev.gallery is not None:
+            from .web_gallery import Gallery
+
+            self.gallery = Gallery(self.web)
         self.acct = _Account(self.p, info.get("name", ""))
         self.sess = _Session(csrf)
 
     @staticmethod
     def takes(path: str) -> bool:
         route = path[len("/app/"):].strip("/") if path.startswith("/app/") else ""
+        if route.startswith("gallery/"):
+            return route == GALLERY_ROUTES[0] or route.startswith(GALLERY_ROUTES[1:])
         return (route.split("/", 1)[0] in ROUTES and not route.startswith("chat-media")) or route in SETTINGS_ROUTES
 
     def render(self, path: str, part: str = "", since: str = "", tz: str = "") -> dict | None:
@@ -163,7 +174,9 @@ class Shell:
         route = path[len("/app/"):].strip("/")
         parts = route.split("/", 1)
         arg = urllib.parse.unquote(parts[1]) if len(parts) > 1 else ""
-        part = self.social if parts[0] in CIRCLE_ROUTES else self.chat
+        part = self.social if parts[0] in CIRCLE_ROUTES else self.gallery if parts[0] == "gallery" else self.chat
+        if part is None:  # (the gallery: not on this server)
+            return None
         out = part.page(parts, arg, self.acct, self.sess, query)
         if isinstance(out, tuple):  # (a status answer: not a page, the server's)
             return None
@@ -172,15 +185,21 @@ class Shell:
         return out
 
     def media(self, path: str) -> dict | None:
-        """An image of a message (/app/chat-media/<conv>/<ref>/<i>), opened
-        here: {"type", "data" (base64)}, or None."""
+        """An image of a message (/app/chat-media/<conv>/<ref>/<i>), or a picture
+        of a circle's picture post (/app/gallery/sealed/<id>), opened here:
+        {"type", "data" (base64)}, or None."""
         import base64
 
-        arg = urllib.parse.unquote(path.partition("?")[0][len("/app/chat-media/"):])
-        if not path.startswith("/app/chat-media/") or arg.count("/") < 2:
-            return None
-        conv, ref, i = arg.rsplit("/", 2)
-        status, headers, body = self.chat._image(self.acct, conv, ref, i)
+        path = path.partition("?")[0]
+        if path.startswith("/app/gallery/sealed/") and self.gallery is not None:
+            oid = urllib.parse.unquote(path[len("/app/gallery/sealed/"):])
+            status, headers, body = self.gallery._sealed(self.acct, oid)
+        else:
+            arg = urllib.parse.unquote(path[len("/app/chat-media/"):])
+            if not path.startswith("/app/chat-media/") or arg.count("/") < 2:
+                return None
+            conv, ref, i = arg.rsplit("/", 2)
+            status, headers, body = self.chat._image(self.acct, conv, ref, i)
         if status != 200:
             return None
         return {"type": headers["Content-Type"], "data": base64.b64encode(body).decode()}
@@ -193,7 +212,14 @@ class Shell:
 
         got_files = [(f, name, base64.b64decode(data)) for f, name, data in files]
         actions = self.chat.actions(self.acct, self.sess, form, got_files)
-        if route.startswith("circles/") or form.get("circle") or str(form.get("back", "")).startswith("/app/circle/"):
+        back = str(form.get("back", ""))
+        if route.startswith("gallery/"):  # (the gallery's, for a circle's picture post: the rest are the server's)
+            if self.gallery is None or not (form.get("circle") or back.startswith("/app/gallery/circle/")):
+                return None
+            actions = self.gallery.actions(self.acct, self.sess, form, got_files)
+        elif route.startswith("circles/") and not self.web.has("social") and self.gallery is not None:
+            actions = {**self.gallery.actions(self.acct, self.sess, form, got_files), **actions}  # (kept by the gallery)
+        elif route.startswith("circles/") or form.get("circle") or back.startswith("/app/circle/"):
             actions = {**self.social.actions(self.acct, self.sess, form, got_files), **actions}  # (a circle's)
         if route not in actions:
             return None

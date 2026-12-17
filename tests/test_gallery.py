@@ -4,7 +4,8 @@ comments and reactions; its pages at gallery/; the app's Gallery tab reads its v
 import pytest
 
 import gallery
-from coulomb.ids import object_text
+from coulomb.ids import identity_text, object_text
+from coulomb.mentions import at_map
 from gallery import photo_path
 from microblog.app import App
 from microblog.views import post_path
@@ -67,7 +68,18 @@ def test_comments_reactions_and_the_feed(world):
     world.publish_app(a, "alice")
     page = (world.hosts["alice"].root / "gallery" / photo_path(p)).read_text()
     assert "lovely" in page and "thanks!" in page and "❤️ 1" in page and "Bob" in page
-    assert not a.notifications()  # (the microblog doesn't see the gallery's comments)
+    assert a.notifications() == [] and a.unseen() == 0  # (the gallery's are its own, not the feed's)
+    notes = ga.notifications()
+    assert sorted(x.kind for x in notes) == ["comment", "react"]
+    assert ga.unseen() == 2
+    shown = [ga.note(x) for x in notes]
+    assert {x["kind"]: x["text"] for x in shown} == {"comment": "lovely", "react": None}
+    assert all(x["photo"]["id"] == p and x["name"] == "Bob" for x in shown)
+    ga.mark_seen()
+    assert ga.unseen() == 0
+    assert ga.notifications(muted={b.me}) == []
+    b.sync()  # (Alice's answers to Bob's comment, and her reaction to it)
+    assert sorted(x.kind for x in gb.notifications()) == ["react", "reply", "reply"]
     assert ga.feed(skip=lambda eid: True)["items"] == []
     ga.delete(answer)
     gb.react(p, "❤️", on=False)
@@ -146,3 +158,118 @@ def test_a_shallow_phone_renders_the_same_gallery(world):
     bad = sorted(p for p in set(got) | set(want) if got.get(p) != want.get(p))
     assert not bad, bad
     assert object_text(gp.feed()["items"][0]["id"]) in "".join(got)
+
+
+def test_turned_off_its_pages_come_down_and_on_again_go_up(world):
+    a, g = setup(world)
+    p = g.post("sunset", [(png(8, 8), "image/png", "the sun")])
+    world.publish_app(a, "alice")
+    root = world.hosts["alice"].root
+    assert (root / "gallery/index.html").exists() and (root / "gallery" / photo_path(p)).exists()
+    off = App(a.repo, world.fetcher)  # (the same identity, the app built without the gallery)
+    gone = gallery.unpublish(off.host)
+    assert "gallery/index.html" in gone and "gallery/" + photo_path(p) in gone
+    assert gallery.unpublish(off.host) == []  # (once)
+    world.publish_app(off, "alice")
+    assert not (root / "gallery/index.html").exists() and not (root / "gallery" / photo_path(p)).exists()
+    assert "gallery/index.html" not in (root / "index.html").read_text()  # (no link to it)
+    on = App(a.repo, world.fetcher)
+    gallery.attach(on.host)
+    world.publish_app(on, "alice")
+    assert (root / "gallery/index.html").exists() and (root / "gallery" / photo_path(p)).exists()
+    assert "gallery/index.html" in (root / "index.html").read_text()
+
+
+def test_mentions_and_edited_comments(world):
+    a, ga = setup(world, "alice")
+    b, gb = setup(world, "bob")
+    world.publish_app(b, "bob")
+    a.follow(b.me, world.url("bob"))
+    b.follow(a.me, world.url("alice"))
+    p = ga.post("with @bob at the lake", [(png(8, 8), "image/png", "lake")])
+    assert at_map(a.store.entity(p).record) == {"bob": b.me}
+    assert ga.summary(a.store.entity(p))["at"] == {"bob": identity_text(b.me)}
+    world.publish_app(a, "alice")
+    b.sync()
+    assert [(x.kind, x.target) for x in gb.notifications()] == [("mention", b.me)]
+    assert b.notifications() == []  # (the feed's mentions are its own posts')
+    c = gb.comment(p, "nice, @alice")
+    gb.edit_comment(c, "very nice, @alice")
+    world.publish_app(b, "bob")
+    a.sync()
+    [top] = ga.photo(p)["thread"]
+    assert top["text"] == "very nice, @alice" and top["edited"] and top["at"] == {"alice": identity_text(a.me)}
+    assert sorted(x.kind for x in ga.notifications()) == ["comment"]  # (one record: its first kind)
+    with pytest.raises(ValueError):
+        ga.edit_comment(c, "not mine")
+
+
+def test_tags_and_search_of_the_held(world):
+    a, g = setup(world)
+    one = g.post("a #Sea and #sky", [(png(4, 4), "image/png", "1")])
+    two = g.post("more #sea", [(png(4, 4), "image/png", "2")])
+    a.post("a feed post #sea")
+    assert [x["id"] for x in g.tagged("sea")["items"]] == [two, one]
+    assert [x["id"] for x in g.tagged("#SKY")["items"]] == [one]
+    page = g.tagged("sea", n=1)
+    assert [x["id"] for x in page["items"]] == [two] and page["older"] is not None
+    assert [x["id"] for x in g.tagged("sea", page["older"], n=1)["items"]] == [one]
+    assert g.tags() == [{"tag": "sea", "n": 2}, {"tag": "sky", "n": 1}]
+    assert g.search("sea") == {"items": [], "older": None}  # (no aggregator: nothing to search)
+
+
+def test_picture_posts_to_a_circle(world):
+    apps = {}
+    for n in ("alice", "bob", "carol"):
+        x, gx = setup(world, n)
+        x.repo.dm.ensure_devkeys()
+        apps[n] = (x, gx)
+    (a, ga), (b, gb), (c, gc) = apps.values()
+    pub = lambda: [world.publish_app(x, n) for n, (x, _) in apps.items()]
+    pub()
+    for x in (b, c):
+        x.follow(a.me, world.url("alice"))
+    a.follow(b.me, world.url("bob"))
+    for x, _ in apps.values():
+        x.sync()
+    cid = a.repo.circles.create("Family")
+    a.repo.circles.add(cid, [b.me])
+    ga.post("public", [(png(4, 4), "image/png", "out")])
+    p = ga.post("just us #home", [(png(6, 6), "image/png", "inside")], circle=cid)
+
+    def rounds():
+        for _ in range(3):
+            pub()
+            for x, _ in apps.values():
+                x.sync()
+
+    rounds()
+    assert [x["caption"] for x in gb.feed()["items"]] == ["public"]  # (as the feed's Home: public)
+    feed = gb.feed(circle=cid)
+    assert [x["caption"] for x in feed["items"]] == ["just us #home"]
+    s = feed["items"][0]
+    assert s["circle"] == {"id": cid.hex(), "name": "Family"} and s["url"] is None and s["cover"]["sealed"]
+    assert gb.cp.blob(s["cover"]["id"], fetch=True) == ga.cp.blob(s["cover"]["id"]) is not None
+    assert gc.feed(circle=cid)["items"] == [] and gc.photo(p) is None  # (carol isn't in it)
+    # comments and reactions stay in the circle
+    k = gb.comment(p, "lovely, @alice")
+    gb.react(p, "🎉")
+    rounds()
+    v = ga.photo(p)
+    assert [t["text"] for t in v["thread"]] == ["lovely, @alice"] and v["reactions"][0]["key"] == "🎉"
+    assert ga.circle_of(k) == cid and a.store.entity(k).record.get("type") != "gallery.comment@1"
+    assert sorted(x.kind for x in ga.notifications()) == ["comment", "react"]
+    note = ga.note(ga.notifications()[0])
+    assert note["photo"]["id"] == p and note["photo"]["circle"] == cid.hex()
+    ans = ga.comment(p, "thanks", reply_to=k)
+    ga.edit(p, caption="just us, edited")
+    rounds()
+    assert gb.photo(p)["caption"] == "just us, edited" and gb.photo(p)["edited"]
+    assert [r["id"] for r in gb.photo(p)["thread"][0]["replies"]] == [ans]
+    assert "reply" in {x.kind for x in gb.notifications()}
+    world.publish_app(a, "alice")
+    site = "".join(v.decode() for v in ga.site_files().values())
+    assert "just us" not in site and "lovely" not in site and "gallery/" + photo_path(p) not in ga.site_files()  # (never published)
+    ga.delete(p)
+    rounds()
+    assert gb.feed(circle=cid)["items"] == []

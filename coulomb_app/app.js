@@ -598,7 +598,7 @@
   // and taken out once the server has answered. Not sent (offline, the server away or failing):
   // sent again when the connection's back, now and then, and when the app is opened again.
   const me = () => document.body.dataset.me || "";
-  const REACTS = at("((messages|rooms)/)?react$");
+  const REACTS = at("((messages|rooms|gallery)/)?react$");
   let outboxDb = null;
   function openOutbox() {
     if (!outboxDb) outboxDb = new Promise((ok, no) => {
@@ -1174,7 +1174,7 @@
 
   // Pages that take in what's new by themselves (a feed holds its new posts back).
   const isFeed = p => FEEDS.has(p) || at("circle/[0-9a-f]{32}$").test(p);
-  const LIVE = at("(post/|notifications|circle/|people/)");
+  const LIVE = at("(post/|notifications|circle/|people/|gallery(?!/media/))");
   let fresh = [];  // a feed's new posts, fetched and not shown yet
 
   // The posts of a page (not the ones quoted inside them; a feed's with their replies).
@@ -1284,6 +1284,7 @@
         if (me !== run) return;
         if (!(window.coulombPage && coulombPage.active())) badge(got.unread);  // (else the page's device counts)
         if ("unseen" in got) dot(A + "notifications", got.unseen);
+        for (const [href, n] of Object.entries(got.dots || {})) dot(href, n);  // (other parts': the gallery's)
         if (seen && got.chat !== seen.chat && ($(".chat-main") || $(".chat-rows"))) refresh();
         else if (seen && got.posts !== seen.posts && (isFeed(location.pathname) || LIVE.test(location.pathname)))
           refresh();

@@ -81,12 +81,16 @@
 
   // --- the message pages, drawn by the device ------------------------------------------------
 
-  let routes = null;  // (/app/<these> are drawn here, once the device runs)
+  let routes = null;  // (/app/<these> and below are drawn here, once the device runs)
+  const drawn = (path) => {  // (/app/<path>: one of those?)
+    const p = path.slice(5).replace(/^\/+|\/+$/g, "");
+    return routes.some((r) => p === r || p.startsWith(r + "/"));
+  };
   const tz = (() => { try { return Intl.DateTimeFormat().resolvedOptions().timeZone || ""; } catch { return ""; } })();
 
-  // Images in messages are opened by the device: the server can't. What it draws names them
-  // (data-media); they're filled in with blob: URLs, kept for the page.
-  const MEDIA = /(<img\b[^>]*?)\ssrc=(['"]?)(\/app\/chat-media\/[^'"\s>]+)\2/g;
+  // Images in messages, and a circle's pictures, are opened by the device: the server can't. What
+  // it draws names them (data-media); they're filled in with blob: URLs, kept for the page.
+  const MEDIA = /(<img\b[^>]*?)\ssrc=(['"]?)(\/app\/(?:chat-media|gallery\/sealed)\/[^'"\s>]+)\2/g;
   const local = (html) => html.replace(MEDIA, (_, head, q, src) => `${head} data-media=${q}${src}${q}`);
   const blobs = new Map();
   async function media(img) {
@@ -141,7 +145,7 @@
         const r = await call("render", at.pathname + at.search, headers["X-Part"] || "", headers["X-From"] || "", tz);
         return r ? page(r, at.href) : {html: "", fragment: false, url: at.href, server: true};
       }
-      if (!routes.includes(u.pathname.slice(5).split("/")[0])) return null;
+      if (!drawn(u.pathname)) return null;
       if (headers["X-Part"] && !(init && init.method)) await synced();  // (a live refresh: what's new first)
       const r = await call("render", u.pathname + u.search, headers["X-Part"] || "", headers["X-From"] || "", tz);
       return r ? page(r, u.href) : null;
@@ -220,8 +224,7 @@
     });
     new MutationObserver(() => { fill(); offer(); }).observe(document.body, {childList: true, subtree: true});
     notifications().catch((e) => console.warn("coulomb: notifications:", e));
-    const here = location.pathname.slice(5).split("/")[0];
-    if (location.pathname.startsWith("/app/") && routes.includes(here) && window.coulombApp) coulombApp.redraw();
+    if (location.pathname.startsWith("/app/") && drawn(location.pathname) && window.coulombApp) coulombApp.redraw();
   }
 
   window.coulombPage = {keep, kept, call, route, active,

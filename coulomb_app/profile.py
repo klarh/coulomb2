@@ -249,10 +249,10 @@ class Profile(ChatAPI, MicroblogAPI, GalleryAPI):
         attach(app)
         for make in self.client.parts:
             app.host.add(make(app.host))
-        from gallery import NAV, Gallery
+        from gallery import Gallery, unpublish
 
-        if app.host.part(Gallery) is None:  # (turned off: the posts pages don't link to it)
-            repo.store.set_config(NAV, False)
+        if app.host.part(Gallery) is None:  # (turned off: its pages come down; the posts pages don't link to it)
+            unpublish(app.host)
         app.host.aggregator = self._aggregator_services()
         return app
 

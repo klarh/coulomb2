@@ -72,7 +72,9 @@ CACHE_FILE_MAX = 1024 * 1024
 CACHE_MEDIA_MAX = 8 * 1024 * 1024
 DIRECT_EVERY_MS = 3_600_000  # readers using a relay still check each source directly this often
 
-POST_TYPE = "coulomb.microblog.post@1"  # (what full-text search indexes)
+POST_TYPE = "coulomb.microblog.post@1"
+PHOTO_TYPE = "coulomb.gallery.photo@1"
+SEARCHED = (POST_TYPE, PHOTO_TYPE)  # (what full-text search indexes: posts' text, picture posts' captions)
 LIST = "coulomb.list@1"
 LISTITEM = "coulomb.listitem@1"
 LABEL = "coulomb.label@1"
@@ -470,15 +472,16 @@ class Aggregator:
         return changed
 
     def _note_for_search(self, iid: bytes, rep):
-        """Posts that appeared or changed wait to be indexed; gone ones leave."""
+        """Posts (and picture posts: SEARCHED) that appeared or changed wait to be indexed;
+        gone ones leave."""
         store, s = self.index, self.search
-        lo, hi = prefix_range(time_prefix(POST_TYPE))
+        ranges = [prefix_range(time_prefix(t)) for t in SEARCHED]
         for eid in [*rep.deleted, *rep.dropped]:
             s.remove(eid)
         for eid in [*rep.added, *rep.updated]:
             e = store.entity(eid)
-            is_post = store.q1("SELECT 1 FROM sub_keys WHERE source=? AND entity=? AND key>=? AND key<? LIMIT 1",
-                               iid, eid, lo, hi) is not None
+            is_post = any(store.q1("SELECT 1 FROM sub_keys WHERE source=? AND entity=? AND key>=? AND key<? LIMIT 1",
+                                   iid, eid, lo, hi) is not None for lo, hi in ranges)
             if e is not None and e.live and is_post:
                 s.want(eid, iid, e.entry.get("c"))
             else:
@@ -501,8 +504,8 @@ class Aggregator:
             except (SyncError, FetchError):
                 continue  # (tried again next round)
             rec = decode(data) if data is not None else None
-            if isinstance(rec, dict) and rec.get("type") == POST_TYPE and isinstance(rec.get("text"), str):
-                s.add(eid, owner, created, rec["text"])
+            if isinstance(rec, dict) and rec.get("type") in SEARCHED and isinstance(rec.get("text"), str):
+                s.add(eid, owner, created, rec["text"], rec["type"])
                 done += 1
             else:
                 s.skip(eid)
@@ -701,7 +704,8 @@ class Query(Service):
     @op
     def search(self, req):
         """Posts whose text has every term (newest first), if this service
-        searches (--search): pointers, like every answer."""
+        searches (--search): pointers, like every answer. `type`: picture posts
+        (their captions) instead of posts: one of SEARCHED."""
         from .search import SearchError
 
         s = self.agg.search
@@ -709,11 +713,14 @@ class Query(Service):
             raise ServiceError("this service doesn't search")
         a = req["args"]
         n = max(1, min(int(a.get("n", 50)), QUERY_MAX))
+        t = a.get("type", POST_TYPE)
+        if t not in SEARCHED:
+            raise ServiceError("this service searches " + ", ".join(SEARCHED))
         try:
             s.limit()
 
             def go():
-                found, nxt = s.search(a.get("q", ""), n, a.get("before"))
+                found, nxt = s.search(a.get("q", ""), n, a.get("before"), t, untyped=t == POST_TYPE)
                 store, out = self.agg.index, []
                 for eid, owner, _ in found:
                     e = store.entity(eid)
@@ -762,6 +769,16 @@ class Query(Service):
     @op
     def reactions(self, req):
         return self._answer("links", links_prefix("react", req["args"]["target"]), req)
+
+    @op
+    def linked(self, req):
+        """What links to `target` by `rel` (any part's relation, e.g. a gallery's comments
+        on a picture post: "gallery.on"), newest first: pointers, like every answer."""
+        a = req["args"]
+        rel, target = a.get("rel"), a.get("target")
+        if not isinstance(rel, str) or not rel or len(rel) > 100 or not isinstance(target, (bytes, str)):
+            raise ServiceError("bad request")
+        return self._answer("links", links_prefix(rel, target), req)
 
     @op
     def mentions(self, req):
