@@ -408,14 +408,8 @@ class Gallery(Part):
         return grid + _pager(here, v["older"], extra)
 
     def _compose(self, acct: Account, sess: Session, circle: str | None = None, name: str = "") -> str:
-        back = base_of(circle)
-        if circle:
-            where = f"<input type=hidden name=circle value='{_e(circle)}'>"
-        else:
-            circles = acct.p.photo_circles()
-            where = ("<select name=circle aria-label='Who sees it'><option value=''>Everyone (public)</option>"
-                     + "".join(f"<option value='{_e(c['id'])}'>🔒 {_e(c['name'])}</option>" for c in circles)
-                     + "</select>") if circles else ""
+        back = base_of(circle)  # (a circle's posts are made in the circle: its page)
+        where = f"<input type=hidden name=circle value='{_e(circle)}'>" if circle else ""
         place = f"Add a caption for {name}" if circle else "Add a caption"
         return (f"<form method=post action=/app/gallery/post enctype=multipart/form-data class=compose id=compose "
                 f"data-outbox>{csrf(sess)}<input type=hidden name=back value='{_e(back)}'>"
@@ -836,9 +830,8 @@ class Gallery(Part):
         grid = self._grid(v, here, "No pictures here yet.")
         if before:
             return grid
-        members = f"{here}/members" if not self._social() else f"/app/circle/{cid}/members"
-        feed = f" · <a href='/app/circle/{cid}'>Its posts</a>" if self._social() else ""
-        return (f"<h2>🔒 {_e(names[cid])}</h2><p class=muted><a href='{members}'>Members</a>{feed}</p>"
+        # (its feed, chat and members: the circle's own navigation)
+        return (f"<h2>🔒 {_e(names[cid])}</h2>"
                 + self._compose(acct, sess, cid, names[cid]) + grid)
 
     def _members(self, acct: Account, sess: Session, cid: str) -> str:

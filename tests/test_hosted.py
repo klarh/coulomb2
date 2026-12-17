@@ -983,7 +983,9 @@ def test_the_gallerys_circles(tmp_path, social):
         assert f"{members}" in side
         assert "name=circle value='" + cid + "'" in page
         _, page = a.get("/app/gallery")
-        assert f"<option value='{cid}'>🔒 Family Trip</option>" in page  # (or chosen on the grid's form)
+        main = re.search(r"<main.*?</main>", page, re.DOTALL).group(0)
+        assert "name=circle" not in main and "Family Trip" not in main  # (made in the circle, not chosen here)
+        assert "Its posts" not in a.get(home)[1]  # (the space's own navigation has its feed and members)
         _, page = a.post("/app/gallery/post", text="just us #trip", alt="us", circle=cid, files=[("u.png", PNG)])
         pid = re.search(r"action=/app/gallery/comment.*?name=on value='([^']+)'", page).group(1)
         here = f"{home}/p/{pid}"
