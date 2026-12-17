@@ -14,7 +14,7 @@ from coulomb.ids import parse_object
 from coulomb.sync import subscriptions
 from microblog import render
 from microblog.look import COLLAPSE, FITS
-from microblog.schema import REACTION_MAX
+from microblog.schema import ARTICLE_MAX, REACTION_MAX, TITLE_MAX
 from microblog.text import esc
 
 from . import web_look
@@ -108,6 +108,8 @@ class Social(Part):
             return page(sess, "Home", acct.run(self._home, acct, sess, query))
         if route == "notifications":
             return page(sess, "Notifications", acct.run(self._notifications, acct, sess, query))
+        if route == "write":
+            return page(sess, "Article", acct.run(self._write, acct, sess, query))
         if parts[0] == "edit" and arg:
             return page(sess, "Edit", acct.run(self._edit_form, acct, sess, arg, query))
         if parts[0] == "post" and arg:
@@ -138,6 +140,7 @@ class Social(Part):
         p = lambda: acct.p
         return {
             "post": (lambda: self._do_post(acct, form, files), "Posted."),
+            "article": (lambda: self._do_article(acct, form, files), None),
             "react": (lambda: self._react(acct, form), None),
             "repost": (lambda: p().repost(form["id"], True), None),
             "unrepost": (lambda: p().repost(form["id"], False), None),
@@ -182,13 +185,42 @@ class Social(Part):
                      for (_, _, d), a, lk in zip(images, alts, looks, strict=True)],
                     circle=form.get("circle") or None, hints=web_look.feed_hints(form) or None)
 
+    def _images(self, files: list, most: int) -> list:
+        from coulomb.media import IMAGE_MAX, sniff
+
+        images = [f for f in files if f[0] == "images"]
+        if len(images) > most:
+            raise ValueError(f"at most {most} images")
+        for _, fname, data in images:
+            if sniff(data) is None or len(data) > IMAGE_MAX:
+                raise ValueError(f"{fname}: only PNG, JPEG, GIF and WebP images up to "
+                                 f"{IMAGE_MAX // (1024 * 1024)} MB")
+        return images
+
+    def _do_article(self, acct: Account, form: dict, files: list):
+        from coulomb.media import ARTICLE_IMAGES
+
+        title, text = " ".join(form.get("title", "").split()), _text(form, "text")
+        if not title or not text.strip():
+            raise ValueError("an article needs a title and some text")
+        images = self._images(files, ARTICLE_IMAGES)
+        alts, looks = pics_alts(form, len(images)), web_look.image_looks(form, len(images), feed=True)
+        circle = form.get("circle") or None
+        if circle is not None and not re.fullmatch(r"[0-9a-f]{1,64}", circle):
+            raise ValueError("not a circle")
+        eid = acct.p.article(title, text, [{"data": base64.b64encode(d).decode(), "alt": a, **({"look": lk} if lk else {})}
+                                           for (_, _, d), a, lk in zip(images, alts, looks, strict=True)],
+                             web_look.feed_hints(form) or None, circle=circle)
+        return {"go": "/app/post/" + urllib.parse.quote(eid), "flash": "Published."}
+
     def _do_edit(self, acct: Account, form: dict):
         c = acct.p.view(["post", form["id"]])["focus"]
         if not c or c.get("state") != "ok" or not c.get("mine") or c.get("kind") == "repost":
             raise ValueError("not a post of yours")
         n = len(c.get("embeds") or [])
+        title = " ".join(form.get("title", "").split()) if c.get("kind") == "article" else None
         acct.p.edit_post(form["id"], _text(form, "text"), web_look.feed_hints(form, c.get("hints")),
-                         web_look.image_looks(form, n, feed=True) if n else None)
+                         web_look.image_looks(form, n, feed=True) if n else None, title)
 
     def _react(self, acct: Account, form: dict):
         key, on = _reaction(form), form.get("on") == "1"
@@ -304,12 +336,32 @@ class Social(Part):
         pics = web_look.edit_images(embeds, [{k: e[k] for k in ("fit", "focus", "role") if e.get(k)} for e in embeds],
                                     lambda i, e: render._img(c, e, {}, links) or f"<i>{_e(e.get('alt') or '')}</i>",
                                     feed=True)
+        article = c.get("kind") == "article"
+        title = (f"<input name=title class=title maxlength={TITLE_MAX} required aria-label=Title "
+                 f"value='{_e(c.get('title') or '')}'>" if article else "")
         return (f"<form method=post action=/app/edit class=compose>{csrf(sess)}"
                 f"<input type=hidden name=id value='{_e(eid)}'><input type=hidden name=back value='{_e(back)}'>"
-                f"<textarea name=text rows=5 maxlength=5000 autofocus>{_e(c.get('text') or '')}</textarea>"
-                f"{web_look.feed_fields(c.get('hints'), folded=False)}{pics}"
-                f"<div class=compose-bar>{preview_button(True)}<button>Save</button> <a href='{_e(back)}'>Cancel</a></div>"
-                "</form>")
+                f"{title}<textarea name=text rows={16 if article else 5} maxlength={ARTICLE_MAX if article else 5000} "
+                f"autofocus>{_e(c.get('text') or '')}</textarea>"
+                f"{web_look.feed_fields(c.get('hints'), folded=False, kind=not article)}{pics}"
+                f"<div class=compose-bar>{_preview_for(article)}<button>Save</button> "
+                f"<a href='{_e(back)}'>Cancel</a></div></form>")
+
+    def _write(self, acct: Account, sess: Session, query: dict) -> str:
+        """An article: a title, long text, its pictures (each placed in the text, or after it)."""
+        from coulomb.media import ARTICLE_IMAGES
+
+        circle = query.get("circle", "")
+        circle = circle if re.fullmatch(r"[0-9a-f]{1,64}", circle) else ""
+        back = f"/app/circle/{circle}" if circle else "/app/"
+        hidden = f"<input type=hidden name=circle value='{circle}'>" if circle else ""
+        return (f"<h2>Article</h2><form method=post action=/app/article enctype=multipart/form-data "
+                f"class='compose article' data-outbox>{csrf(sess)}<input type=hidden name=back value='{back}'>{hidden}"
+                f"<input name=title class=title maxlength={TITLE_MAX} required placeholder=Title aria-label=Title>"
+                f"<textarea name=text rows=16 maxlength={ARTICLE_MAX} aria-label=Text></textarea>"
+                f"{pics_list()}{web_look.image_template(feed=True, place=True)}{web_look.feed_fields(kind=False)}"
+                f"<div class=compose-bar>{pics_button(most=ARTICLE_IMAGES)}{_preview_for(True)}"
+                f"<a href='{back}'>Cancel</a><button>Publish</button></div></form>")
 
     def _compose(self, sess: Session, back: str, reply_to: str = "", quote: str = "",
                  placeholder: str = "What's happening?", circle: str = "") -> str:
@@ -321,7 +373,10 @@ class Social(Part):
                 f"{csrf(sess)}{hidden}"
                 f"<textarea name=text rows=3 maxlength=5000 placeholder=\"{_e(placeholder)}\"></textarea>"
                 f"{pics_list()}{web_look.image_template(feed=True)}{'' if reply_to else web_look.feed_fields()}"
-                f"<div class=compose-bar>{pics_button()}{preview_button(True)}"
+                f"<div class=compose-bar>{pics_button()}"
+                + ("" if reply_to else f"<a class=write href='/app/write{'?circle=' + _e(circle) if circle else ''}'>"
+                   "Article</a>")
+                + f"{preview_button(True)}"
                 f"<button>{'Reply' if reply_to else 'Post'}</button></div></form>")
 
     def _card(self, c: dict, sess: Session, back: str, nested: bool = False, acct: Account | None = None) -> str:
@@ -701,6 +756,11 @@ def _whereabout(u: str, ours: tuple[str, ...] = ()) -> str:
     if u.startswith("http://"):
         return f"<li><span class=muted>{_e(u)}</span> (not https)</li>"
     return ""
+
+
+def _preview_for(article: bool) -> str:
+    """Preview, for a post (#tags and @mentions linked) or an article (and its formatting)."""
+    return preview_button(True).replace("data-preview=post", "data-preview=article", 1) if article else preview_button(True)
 
 
 class Links(render.Links):

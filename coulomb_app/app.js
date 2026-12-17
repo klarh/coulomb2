@@ -876,6 +876,7 @@
   const picsOf = form => form && form.querySelector && form.querySelector("label.add-pics input[type=file]");
   let picSize = (() => { try { return localStorage.getItem(SIZE_KEY); } catch { return null; } })();
   if (!PIC_SIZES.some(s => s[0] === picSize)) picSize = "large";
+  const most = input => +(input && input.dataset.max) || PICS;  // (an article's or the gallery's: more)
   const sideOf = key => PIC_SIZES.find(s => s[0] === key)[2];
 
   const encoded = (c, type, q) => new Promise(r => c.toBlob(r, type, q));
@@ -986,6 +987,8 @@
         look.className = "look-fields";
         look.append(tpl.content.cloneNode(true));
         p.look = p.look || {};
+        const place = look.querySelector("[data-place]");
+        if (place) place.dataset.place = String(i);
         for (const sel of look.querySelectorAll("select")) {
           const key = sel.name;
           sel.name = key + i;
@@ -998,14 +1001,27 @@
       return row;
     }));
     if (list.some(p => p.orig.type !== "image/gif")) box.prepend(sizeBar(form, list));
-    input.closest("label").classList.toggle("full", list.length >= PICS);
+    input.closest("label").classList.toggle("full", list.length >= most(input));
   }
+
+  document.addEventListener("click", ev => {  // (an article's picture, put in the text where the cursor is)
+    const b = ev.target.closest && ev.target.closest("button[data-place]");
+    const ta = b && b.form && b.form.querySelector("textarea[name=text]");
+    if (!ta || b.dataset.place === "") return;
+    const alt = ((b.form.elements["alt" + b.dataset.place] || {}).value || "").replace(/[\[\]\n]/g, " ").trim();
+    const at = ta.selectionStart ?? ta.value.length, before = ta.value.slice(0, at), after = ta.value.slice(ta.selectionEnd ?? at);
+    const md = (before && !before.endsWith("\n\n") ? (before.endsWith("\n") ? "\n" : "\n\n") : "") +
+      "![" + alt + "](embed:" + b.dataset.place + ")" + (after.startsWith("\n") ? "\n" : "\n\n");
+    ta.value = before + md + after;
+    ta.selectionStart = ta.selectionEnd = before.length + md.length;
+    ta.focus();
+  });
 
   async function addPics(form, files) {
     const list = picked.get(form) || [];
     picked.set(form, list);
     for (const f of files) {
-      if (list.length >= PICS) break;
+      if (list.length >= most(picsOf(form))) break;
       if (!PIC_TYPES.includes(f.type)) continue;
       const p = {orig: f, alt: ""};
       while (!await sized(p));  // (the size changed meanwhile: again at the new one)
@@ -1367,6 +1383,15 @@
       const res = await fetch(A + "preview", {method: "POST", body, headers: H, credentials: "same-origin"});
       if (!res.ok || res.redirected || !(res.headers.get("content-type") || "").startsWith("text/html")) throw new Error();
       box.innerHTML = await res.text();  // (built from escaped text only: microblog.text)
+      for (const f of box.querySelectorAll("figure[data-embed]")) {  // (an article's pictures: those chosen)
+        const p = (picked.get(form) || [])[+f.dataset.embed];
+        if (!p) continue;
+        const img = document.createElement("img");
+        img.src = p.url;
+        img.alt = p.alt;
+        img.className = "embed";
+        f.replaceChildren(img);
+      }
     } catch {
       box.innerHTML = "<p class=muted>Can't preview now.</p>";
     }

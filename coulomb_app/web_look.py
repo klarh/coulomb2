@@ -52,9 +52,11 @@ def image_fields(suffix: str = "", own: dict | None = None, feed: bool = False) 
             f"<label>Shown as {pick('role' + suffix, roles, rnames, own.get('role', ''))}</label>")
 
 
-def image_template(feed: bool = False) -> str:
-    """For a compose form: what app.js puts in each chosen image's row (it numbers the names)."""
-    return f"<template class=pic-look>{image_fields(feed=feed)}</template>"
+def image_template(feed: bool = False, place: bool = False) -> str:
+    """For a compose form: what app.js puts in each chosen image's row (it numbers the names);
+    `place`: a button that puts the image in the text where the cursor is (an article's)."""
+    button = "<button type=button class=quiet data-place>Place in text</button>" if place else ""
+    return f"<template class=pic-look>{image_fields(feed=feed)}{button}</template>"
 
 
 def image_looks(form: dict, n: int, feed: bool = False) -> list[dict]:
@@ -85,11 +87,12 @@ def _shown(fields: str, folded: bool, open_: bool) -> str:
     return f"<details class=look{' open' if open_ else ''}><summary>Look</summary>{fields}</details>" if folded else fields
 
 
-def feed_fields(hints: dict | None = None, folded: bool = True) -> str:
-    """A feed post's choices: its weight, featured, collapsed in feeds."""
+def feed_fields(hints: dict | None = None, folded: bool = True, kind: bool = True) -> str:
+    """A feed post's choices: its weight (`kind`: not an article's, which is one), featured,
+    collapsed in feeds."""
     h = hints or {}
-    fields = (f"<label>Kind {pick('weight', WEIGHTS, WEIGHT_NAMES, h.get('weight', ''))}</label>"
-              f"<label>Collapsed in feeds {pick('collapse', COLLAPSE, COLLAPSE_NAMES, h.get('microblog.collapse', ''))}"
+    fields = ((f"<label>Kind {pick('weight', WEIGHTS, WEIGHT_NAMES, h.get('weight', ''))}</label>" if kind else "")
+              + f"<label>Collapsed in feeds {pick('collapse', COLLAPSE, COLLAPSE_NAMES, h.get('microblog.collapse', ''))}"
               "</label>"
               f"<label class=check><input type=checkbox name=feature value=1{' checked' if h.get('feature') else ''}>"
               " Featured</label>")
@@ -161,6 +164,9 @@ CSS = (
     "form.look-settings fieldset{border:1px solid var(--line);border-radius:.3rem;margin:.6rem 0}"
     "form.look-settings legend{font-size:.85rem;color:var(--muted)}"
     ".look-fields select{width:auto;margin:0}.look-fields label.check input{width:auto;display:inline;margin:0}"
-    "fieldset.pic-look{border:1px solid var(--line);border-radius:.3rem;margin:.6rem 0}"
+    ".compose input.title{font-size:1.15rem;font-weight:600;margin-bottom:.4rem}"
+    ".compose-bar a.write{font-size:.9rem;align-self:center;margin-left:.6rem}"
+    ".look-fields button[data-place]{font-size:.85rem}"
+        "fieldset.pic-look{border:1px solid var(--line);border-radius:.3rem;margin:.6rem 0}"
     "fieldset.pic-look img{max-width:8rem;max-height:8rem;display:block}"
 )

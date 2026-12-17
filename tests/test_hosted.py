@@ -2492,3 +2492,38 @@ def test_each_parts_look_settings(tmp_path):
         assert "<math" not in page and "fit-square" not in page  # (bob's own settings)
     finally:
         s.web.stop()
+
+
+def test_an_article_written_previewed_and_edited(server):
+    """An article: a title, long text, its pictures placed in it; previewed with the site's
+    formatting; collapsed in the feed, whole on its own page; its title edited."""
+    alice = Browser(server)
+    alice.post("/app/signup", name="alice", password="correct horse")
+    _, page = alice.get("/app/")
+    assert "href='/app/write'>Article</a>" in page
+    _, page = alice.get("/app/write")
+    assert "action=/app/article" in page and "name=title" in page and "data-preview=article" in page
+    assert "data-place>Place in text</button>" in page and "data-max=16" in page and "name=weight" not in page
+
+    text = "The start.\n\n## Part two\n\n![the dot](embed:0)\n\nMore, with $x^2$."
+    status, out = alice.post("/app/preview", text=text, **{"as": "article"})
+    assert status == 200 and "<h3>Part two</h3>" in out and "<math" in out
+    assert "<figure class=inline data-embed=0>" in out
+    alice.post("/app/post-look", feature_headings="1", feature_images="1", feature_footnotes="1",
+               back="/app/settings/posts")  # (math off)
+    assert "<math" not in alice.post("/app/preview", text=text, **{"as": "article"})[1]
+
+    _, page = alice.post("/app/article", title="My long read", text=text, alt0="the dot", fit0="square",
+                         back="/app/", files=[("dot.png", PNG)])
+    assert "<h2 class=\"title p-name\">My long read</h2>" in page and "Published." in page
+    assert '<figure class=inline><img class="embed u-photo l-fit-square"' in page and "Part two</h3>" in page
+    aid = first_id(page)
+    card = card_of(alice.get("/app/")[1], aid)
+    assert "Read more" in card and "Part two" not in card  # (collapsed in the feed)
+    _, page = alice.post("/app/article", title=" ", text="x", back="/app/")
+    assert "needs a title" in page
+
+    _, page = alice.get(f"/app/edit/{aid}")
+    assert "value='My long read'" in page and "data-preview=article" in page
+    _, page = alice.post("/app/edit", id=aid, title="A shorter read", text=text, back=f"/app/post/{aid}")
+    assert "A shorter read</h2>" in page and "My long read" not in page

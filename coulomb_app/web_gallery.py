@@ -35,6 +35,7 @@ import urllib.parse
 from typing import TYPE_CHECKING
 
 from coulomb.ids import parse_identity, parse_object
+from gallery.schema import IMAGES_MAX
 from microblog import render
 from microblog.look import FITS, FOCUS
 from microblog.render import HEART
@@ -392,7 +393,7 @@ class Gallery(Part):
                 f"data-outbox>{csrf(sess)}<input type=hidden name=back value='{_e(back)}'>"
                 f"<textarea name=text rows=2 maxlength=2200 placeholder='{_e(place)}'></textarea>"
                 f"{pics_list()}{web_look.image_template()}{web_look.gallery_fields()}"
-                f"<div class=compose-bar>{pics_button()}{where}{preview_button_gallery()}"
+                f"<div class=compose-bar>{pics_button(most=IMAGES_MAX)}{where}{preview_button_gallery()}"
                 "<button>Post</button></div></form>")
 
     def _home(self, acct: Account, sess: Session, query: dict) -> str:

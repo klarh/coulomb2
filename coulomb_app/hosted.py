@@ -986,15 +986,20 @@ class Web:
         Only as much as a post or message can hold is drawn (TEXT_MAX: a post's, and chat.app
         keeps a message's first 4000 too; a longer draft says so),
         and the account's worker is asked only when there are @handles to look up. A picture
-        post's or a comment's (as=gallery): linked as the gallery's pages link them."""
+        post's or a comment's (as=gallery): linked as the gallery's pages link them. An article's
+        (as=article): as a post's, with the formatting the site draws (each picture placed is a
+        figure[data-embed=N]: app.js shows the one chosen, which isn't sent until the article is)."""
         from gallery.schema import CAPTION_MAX
+        from microblog.schema import ARTICLE_MAX
+        from microblog.text import FEATURES
 
-        gallery = form.get("as") == "gallery"
-        text, post = _text(form, "text"), form.get("as") in ("post", "gallery")
-        most = CAPTION_MAX if gallery else PREVIEW_MAX
+        gallery, article = form.get("as") == "gallery", form.get("as") == "article"
+        text, post = _text(form, "text"), form.get("as") in ("post", "gallery", "article")
+        most = CAPTION_MAX if gallery else ARTICLE_MAX if article else PREVIEW_MAX
         note = ""
         if len(text) > most:
-            note = (f"<p class='flash err'>Too long to post: a {'caption' if gallery else 'post'} holds at most "
+            note = (f"<p class='flash err'>Too long to post: a {'caption' if gallery else 'article' if article else 'post'}"
+                    " holds at most "
                     f"{most:,} characters, and this draft has {len(text):,}.</p>" if post else
                     f"<p class=muted>Only the first {most:,} characters are sent "
                     f"(this draft has {len(text):,}).</p>")
@@ -1002,16 +1007,20 @@ class Web:
         if not post:
             out = render_text(text)
         else:
-            me, at = acct.identity or None, {}
-            if me is None or written_handles(text):  # (else nothing to look up: no turn on its worker)
+            me, at, off = acct.identity or None, {}, []
+            if me is None or written_handles(text) or article:  # (else nothing to look up: no turn on its worker)
                 try:
-                    me, at = acct.run(lambda: (acct.p.about()["identity"], acct.p.mentions(text)))
+                    me, at, off = acct.run(lambda: (acct.p.about()["identity"], acct.p.mentions(text),
+                                                    acct.p.post_look()["features_off"] if article else []))
                 except Exception:  # noqa: BLE001 -- (keys only in the browser, say: drawn without the links)
                     at = {}
             people = "/app/gallery/people/" if gallery else "/app/people/"
             tags = "/app/gallery/tag/" if gallery else "/app/people/" + urllib.parse.quote(me or "") + "/tags/"
             out = render_text(text, (lambda t: tags + urllib.parse.quote(t, safe="")) if me or gallery else None,
-                              at_href=lambda h: people + urllib.parse.quote(at[h]) if h in at else None)
+                              at_href=lambda h: people + urllib.parse.quote(at[h]) if h in at else None,
+                              features=[f for f in FEATURES if f not in off] if article else (),
+                              image=(lambda n, alt: f"<figure class=inline data-embed={n}><span class=noimg>"
+                                     f"[{_e(alt or f'image {n + 1}')}]</span></figure>") if article else None)
         return 200, {"Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store"}, (note + out).encode()
 
     def _done_before(self, name: str, cid: str) -> bool:

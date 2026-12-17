@@ -127,11 +127,13 @@ def pics_list() -> str:
     return "<div class=pic-list></div>"
 
 
-def pics_button(label: bool = True) -> str:
-    """A compose form's button for adding images (its file field, out of sight, holds them)."""
+def pics_button(label: bool = True, most: int | None = None) -> str:
+    """A compose form's button for adding images (its file field, out of sight, holds them);
+    `most`: how many it takes (app.js: else a post's)."""
     return (f"<label class=add-pics title='Add images'>{ICON['image']}"
             + ("<span>Images</span>" if label else "<span class=sr>Add images</span>")
-            + f"<input type=file name=images multiple accept='{PICS_ACCEPT}'></label>")
+            + f"<input type=file name=images multiple accept='{PICS_ACCEPT}'"
+            + (f" data-max={int(most)}" if most else "") + "></label>")
 
 
 def preview_button(post: bool = False) -> str:
