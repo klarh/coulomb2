@@ -122,6 +122,12 @@ class Microblog:
         self.store.set_config("microblog.base_url", locs[0] if locs else None)
         self._syndication_config(self.settings()["syndication"])
         self._look_config(self.settings()["look"])
+        if self.store.state("microblog.has_articles") is None:  # (as the site was published: before a change here)
+            self.store.set_state("microblog.has_articles", self._has_articles())
+
+    def _has_articles(self) -> bool:
+        """Whether my site has an Articles section (its tab is in every page's header)."""
+        return bool(self.store.range("time", *prefix_range(time_prefix(ARTICLE)), owner=self.me, limit=1))
 
     # --- profile and posting --------------------------------------------------------------
 
@@ -1230,9 +1236,16 @@ class Microblog:
         eng.refresh()
         mans, files, dels, full = eng.routes(changed)
         full = full or any(kind == "config" and m in PAGE_CONFIG for _r, kind, m, _k in log)  # (in every page)
+        # the Articles tab, in every page's header, comes with the first article and goes with the last
+        # (were it not known here: any change to my articles may have been one)
+        arts, was = self._has_articles(), st.state("microblog.has_articles")
+        if arts != was and (was is not None or any(m == "time" and k.startswith(time_prefix(ARTICLE)) for m, k in changed)):
+            full = True
+        out = eng.sync_routed(mans, files, dels)  # (also when full: what's gone goes, which only routes know here)
         if full:  # a change every page shows (profile): the whole site, once
-            return eng.sync_outputs("microblog.site@1")
-        return eng.sync_routed(mans, files, dels)
+            out.update(eng.sync_outputs("microblog.site@1"))
+        st.set_state("microblog.has_articles", arts)
+        return out
 
     def after_publish(self):
         self.syndicate()

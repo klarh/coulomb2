@@ -273,3 +273,47 @@ def test_picture_posts_to_a_circle(world):
     ga.delete(p)
     rounds()
     assert gb.feed(circle=cid)["items"] == []
+
+
+def test_one_header_across_the_sites_sections(world):
+    """Every page of the site, the feed's and the gallery's, has the same header: who it is,
+    then a tab for each section (Posts, Articles once there are any, Pictures, Tags), the
+    current one marked; the gallery's pages read the site's stylesheet, then their own."""
+    a, g = setup(world)
+    a.set_profile("Alice", "takes pictures")
+    a.post("hello #sun")
+    p = g.post("a wide one", [(png(40, 10), "image/png", "wide")])
+    world.publish_app(a, "alice")
+    root = world.hosts["alice"].root
+
+    def tabs(path):
+        html = (root / path).read_text()
+        nav = html[html.index("<nav class=site"):html.index("</nav>", html.index("<nav class=site"))]
+        return html, nav
+
+    html, nav = tabs("index.html")
+    assert 'href="index.html" aria-current=page>Posts</a>' in nav and "Articles" not in nav
+    assert 'href="gallery/index.html">Pictures</a>' in nav and 'href="tags.html">Tags</a>' in nav
+    assert "takes pictures" in html
+    html, nav = tabs("gallery/index.html")
+    assert 'href="../gallery/index.html" aria-current=page>Pictures</a>' in nav and 'href="../index.html">Posts</a>' in nav
+    assert "takes pictures" in html and '<header class="site h-card">' in html
+    assert html.index('href="../style.css"') < html.index('href="../gallery/style.css"')
+    _, nav = tabs("gallery/" + photo_path(p))
+    assert 'href="../../gallery/index.html" aria-current=page>Pictures</a>' in nav
+    _, nav = tabs("tags.html")
+    assert 'aria-current=page>Tags</a>' in nav
+    _, nav = tabs("tag/sun.html")
+    assert 'href="../tags.html" aria-current=page>Tags</a>' in nav
+
+    art = a.article("A long read", "Words.\n\n## And more")
+    world.publish_app(a, "alice")
+    for path in ("index.html", "tags.html", "gallery/index.html"):
+        assert ">Articles</a>" in tabs(path)[1], path
+    html, nav = tabs("articles.html")
+    assert 'href="articles.html" aria-current=page>Articles</a>' in nav and "A long read" in html
+    _, nav = tabs(post_path(art))
+    assert 'aria-current=page>Articles</a>' in nav
+    a.post("not an article")
+    world.publish_app(a, "alice")
+    assert "not an article" not in tabs("articles.html")[0]

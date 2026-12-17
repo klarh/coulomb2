@@ -115,6 +115,8 @@ def _sources(spec) -> list[tuple[str, bytes]]:
         return [("time", time_prefix(POST)), ("time", time_prefix(ARTICLE)), ("time", time_prefix(REPOST))]
     if spec[0] == "tag":
         return [("links", links_prefix("tag", spec[1]))]
+    if spec[0] == "articles":
+        return [("time", time_prefix(ARTICLE))]
     raise ValueError(f"unknown list {spec!r}")
 
 
@@ -136,7 +138,14 @@ def _list_range(ctx: Ctx, spec, me: bytes, lo: bytes | None = None, hi: bytes | 
 def _list_path(spec, name: str | None) -> str:
     if spec[0] == "feed":
         return f"page/{name}.html"
+    if spec[0] == "articles":
+        return f"articles/{name}.html"
     return f"tag/{tag_slug(spec[1])}/{name}.html"
+
+
+def _head_path(spec) -> str:
+    """Where a list's newest page is."""
+    return {"feed": "index.html", "articles": "articles.html"}.get(spec[0]) or f"tag/{tag_slug(spec[1])}.html"
 
 
 def _time_type(key: bytes):
@@ -339,10 +348,18 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
 
     # --- page chrome --------------------------------------------------------------------
 
-    def page(ctx: Ctx, title: str, body: str, depth: int) -> str:
+    @eng.rule("microblog.has-articles@1")
+    def has_articles(ctx: Ctx, _=None) -> bool:
+        """Whether my site has an Articles section (every page's header shows its tab)."""
+        return bool(ctx.range("time", *prefix_range(time_prefix(ARTICLE)), owner=me, limit=1))
+
+    def sections(ctx: Ctx) -> list[str]:
+        return ["posts", *(["articles"] if ctx.get("microblog.has-articles@1") else []),
+                *(["pictures"] if ctx.config("microblog.nav_gallery") else []), "tags"]
+
+    def page(ctx: Ctx, title: str, body: str, depth: int, here: str = "posts") -> str:
         rel = _rel(depth)
         prof = ctx.get("microblog.profile@1", me)
-        bio = f'<p class="bio p-note">{esc(prof["bio"])}</p>' if prof["bio"] else ""
         # discovery for the open web (microblog.syndication): where webmentions go, and a
         # bridge's link when the site is bridged
         wm = ctx.config("microblog.webmention")
@@ -358,11 +375,8 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
             f'<script defer src="{rel}site.js"></script>'
             f'<link rel=alternate type="application/atom+xml" href="{rel}feed.xml">'
             f'<link rel=alternate type="application/feed+json" href="{rel}feed.json">{extra}'
-            f'<header class="site h-card"><div class=who>{avatar}<div><h1>'
-            f'<a class="p-name u-url" href="{rel}index.html">{esc(prof["name"])}</a></h1></div></div>{bio}'
-            f'<nav class=site><a href="{rel}index.html">Posts</a><a href="{rel}tags.html">Tags</a>'
-            + (f'<a href="{rel}gallery/index.html">Pictures</a>' if ctx.config("microblog.nav_gallery") else "")
-            + f'<a href="{rel}feed.xml">Atom</a></nav></header><main>{body}{bridge}</main></html>'
+            + render.site_header(rel, prof["name"], avatar, prof["bio"], sections(ctx), here)
+            + f'<main>{body}{bridge}</main></html>'
         )
 
     # --- paged lists --------------------------------------------------------------------
@@ -511,7 +525,10 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
         if spec[0] == "tag":
             title += f" · #{spec[1]}"
             head = f"<h2>#{esc(spec[1])}</h2>"
-        return page(ctx, title, f"<div class=page>{head}{body}</div>", depth)
+        elif spec[0] == "articles":
+            title += " · Articles"
+        here = {"feed": "posts", "tag": "tags", "articles": "articles"}[spec[0]]
+        return page(ctx, title, f"<div class=page>{head}{body}</div>", depth, here)
 
     @eng.rule("microblog.page@1", revision=1)
     def list_page(ctx: Ctx, key):
@@ -525,7 +542,8 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
         depth = 1 if spec[0] == "tag" else 0
         start = ctx.get("microblog.list-start@1", spec)
         if start is None:
-            return list_chrome(ctx, spec, "<p class=gone>No posts yet.</p>", depth)
+            return list_chrome(ctx, spec, f"<p class=gone>No {'articles' if spec[0] == 'articles' else 'posts'} yet.</p>",
+                               depth)
         return list_chrome(ctx, spec, list_body(ctx, spec, start, depth), depth)
 
     # --- post pages ---------------------------------------------------------------------
@@ -588,7 +606,8 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
             f'<div class=focus>{ctx.get("microblog.card@1", [eid, 1, False, False, True])}</div>' + \
             (f'<section class=replies-section><h2 class=replies-head>{render.plural(n, "reply", "replies")}</h2>'
              f'<div class=tree>{tree}</div></section>' if tree else "")
-        return page(ctx, title, body, 1)
+        article = e is not None and e.live and (e.record or {}).get("type") == ARTICLE
+        return page(ctx, title, body, 1, "articles" if article else "posts")
 
     # --- tags ---------------------------------------------------------------------------
 
@@ -617,7 +636,7 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
     def tags_page(ctx: Ctx, _):
         ts = ctx.get("microblog.tags@1")
         items = "".join(f'<li><a href="tag/{tag_slug(t)}.html">#{esc(t)}</a> ({n})</li>' for t, n in ts.items())
-        return page(ctx, "Tags", f'<div class=page><h2>Tags</h2><ul class=tags>{items}</ul></div>', 0)
+        return page(ctx, "Tags", f'<div class=page><h2>Tags</h2><ul class=tags>{items}</ul></div>', 0, "tags")
 
     # --- Atom ---------------------------------------------------------------------------
 
@@ -711,7 +730,18 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
                  ".nojekyll": ["microblog.static@1", ".nojekyll"]}
         subs = [["microblog.feed-files@1", start] for _n, start in ctx.get("microblog.pages@1", ["feed"])]
         subs += [["microblog.tag-files@1", t] for t in ctx.get("microblog.tags@1")]
+        if ctx.get("microblog.has-articles@1"):
+            subs.append(["microblog.articles-files@1", None])
         return {"files": files, "subs": subs}
+
+    @eng.rule("microblog.articles-files@1")
+    def articles_files(ctx: Ctx, _=None):
+        """The Articles section: its newest page and the rest (each article's own page is its feed page's)."""
+        spec = ["articles"]
+        files = {"articles.html": ["microblog.list-head@1", spec]}
+        for n, start in ctx.get("microblog.pages@1", spec):
+            files[_list_path(spec, n)] = ["microblog.page@1", [spec, start]]
+        return {"files": files}
 
     @eng.rule("microblog.feed-files@1")
     def feed_files(ctx: Ctx, start: bytes):
@@ -757,9 +787,11 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
         def add_file(path, rule, key):
             files[path] = (path, rule, key)
 
+        def spec_map(spec) -> str:
+            return _sources(spec)[0][0]
+
         def head(spec):
-            path = "index.html" if spec[0] == "feed" else f"tag/{tag_slug(spec[1])}.html"
-            add_file(path, "microblog.list-head@1", spec)
+            add_file(_head_path(spec), "microblog.list-head@1", spec)
             if spec[0] == "feed":
                 add_file("search.json", "microblog.search-list@1", None)  # (memoized: unchanged unless a page starts)
 
@@ -793,9 +825,9 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
 
         def list_change(spec, prefix, suffix):
             """`suffix` was added to, removed from, or changed in list `spec`."""
-            if spec[0] == "tag" and not store.range("links", *prefix_range(prefix), owner=me, limit=1):
-                # the tag is gone: its files go (pages started at removed boundaries go below)
-                dels.add(f"tag/{tag_slug(spec[1])}.html")
+            if spec[0] != "feed" and not store.range(spec_map(spec), *prefix_range(prefix), owner=me, limit=1):
+                # the tag (or every article) is gone: its files go (pages started at removed boundaries go below)
+                dels.add(_head_path(spec))
                 dels.add(_list_path(spec, page_name(b"")))
             else:
                 start = eng.get("microblog.page-of@1", [spec, suffix])
@@ -824,6 +856,8 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
                 add_file(post_path(x), "microblog.post@1", x)
             for k, t in time_suffixes(x):
                 page_file(["feed"], k[len(time_prefix(t)):])
+                if t == ARTICLE:
+                    page_file(["articles"], k[len(time_prefix(t)):])
             for k, _ in store.q("SELECT key, value FROM emissions WHERE map='links' AND entity=?", x):
                 el = unckey(k)
                 if el[0] == "tag" and isinstance(el[1], str):
@@ -891,6 +925,8 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
                 elif t in (*WRITTEN, REPOST):
                     if own:
                         list_change(["feed"], time_prefix(t), k[len(time_prefix(t)):])
+                        if t == ARTICLE:
+                            list_change(["articles"], time_prefix(t), k[len(time_prefix(t)):])
                         if t in WRITTEN:
                             add_file("feed.xml", "microblog.atom@1", None)
                             add_file("feed.json", "microblog.jsonfeed@1", None)

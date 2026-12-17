@@ -52,7 +52,8 @@ async function go(url, push) {
   let doc;
   try { doc = await get(url); } catch (e) { location.href = url; return; }
   const main = doc.querySelector("main"), head = doc.querySelector("header.site");
-  if (!main || !head) { location.href = url; return; }
+  const sheets = (d, base) => [...d.querySelectorAll("link[rel=stylesheet]")].map((l) => new URL(l.getAttribute("href"), base).href).join(" ");
+  if (!main || !head || sheets(doc, url) !== sheets(document, location.href)) { location.href = url; return; }  // (another part's pages)
   if (push) history.pushState({}, "", url);
   here = location.pathname;
   document.title = doc.title;

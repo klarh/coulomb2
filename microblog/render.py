@@ -307,6 +307,22 @@ def tree_html(nodes: list, links: Links) -> str:
                           links, n.get("more", False), n.get("rest", 0)) for n in nodes)
 
 
+# A site's sections, as its header's tabs (the same on every part's pages): (key, label, path)
+SECTIONS = (("posts", "Posts", "index.html"), ("articles", "Articles", "articles.html"),
+            ("pictures", "Pictures", "gallery/index.html"), ("tags", "Tags", "tags.html"))
+
+
+def site_header(rel: str, name: str, avatar: str, bio: str | None, shown, here: str) -> str:
+    """A site page's header (every part's): who it is, then a tab for each section `shown`
+    (`here` marked as the current one), and the Atom feed. site.js adds the search box."""
+    tabs = "".join(f'<a href="{rel}{path}"{" aria-current=page" if key == here else ""}>{label}</a>'
+                   for key, label, path in SECTIONS if key in shown)
+    note = f'<p class="bio p-note">{esc(bio)}</p>' if bio else ""
+    return (f'<header class="site h-card"><div class=who>{avatar}<div><h1>'
+            f'<a class="p-name u-url" href="{rel}index.html">{esc(name)}</a></h1></div></div>{note}'
+            f'<nav class=site aria-label=Sections>{tabs}<a class=feed href="{rel}feed.xml">Atom</a></nav></header>')
+
+
 CSS = """\
 :root{--fg:#1d2329;--muted:#66717c;--line:#e3e7eb;--bg:#fff;--accent:#2a6fdb;--card:#f7f9fa;
 --chip:#eef2f6;--chip-mine:#dce8fb;--err:#b42318;--ok:#256c37}
@@ -319,6 +335,11 @@ a:hover{text-decoration:underline}header.site{padding-top:1.5rem;padding-bottom:
 .who{display:flex;gap:.75rem;align-items:center}.who h1{font-size:1.3rem;margin:0}.bio{color:var(--muted);margin:.4rem 0}
 .who .bio{margin:0;font-size:.9rem}
 nav.site{display:flex;gap:1rem;font-size:.9rem;margin-top:.5rem;flex-wrap:wrap;align-items:center}
+header.site nav.site{gap:.25rem;font-size:.95rem;margin-top:.7rem}
+header.site nav.site a{padding:.3rem .75rem;border-radius:1rem;color:var(--muted)}
+header.site nav.site a:hover{background:var(--chip);color:var(--fg);text-decoration:none}
+header.site nav.site a[aria-current=page]{background:var(--chip-mine);color:var(--fg);font-weight:600}
+header.site nav.site a.feed{font-size:.8rem}
 nav.site .end{margin-left:auto}nav.site input[type=search]{margin-left:auto;font:inherit;padding:.2rem .5rem;
 border:1px solid var(--line);border-radius:1rem;background:transparent;color:inherit;width:10rem}
 mark{background:color-mix(in srgb,var(--accent) 25%,transparent);color:inherit}.avatar{border-radius:50%;flex:none;object-fit:cover}

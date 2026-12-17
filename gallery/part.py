@@ -24,8 +24,9 @@ from coulomb.reading import Want
 from coulomb.sync import Selection
 from microblog import look as look_mod
 from microblog.look import FITS, FOCUS, ROLES, Key, Schema
-from microblog.schema import PRESENTATION, PROFILE
-from microblog.text import esc, render_text
+from microblog.render import site_header
+from microblog.schema import ARTICLE, PRESENTATION, PROFILE
+from microblog.text import esc, identicon, render_text
 from microblog.views import CSP
 
 from . import schema
@@ -61,11 +62,7 @@ _X = {"l": "left", "c": "center", "r": "right"}
 _Y = {"t": "top", "c": "center", "b": "bottom"}
 
 CSS = """\
-:root{--fg:#1d2329;--muted:#66717c;--line:#e3e7eb;--bg:#fff;--accent:#2a6fdb}
-@media (prefers-color-scheme:dark){:root{--fg:#e6e9ec;--muted:#98a2ad;--line:#2b3238;--bg:#14181c;--accent:#6aa5ff}}
-*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.5 system-ui,-apple-system,Segoe UI,sans-serif}
-header,main{max-width:64rem;margin:0 auto;padding:0 1rem}header{padding-top:1.5rem;padding-bottom:.5rem}
-h1{font-size:1.3rem;margin:0}a{color:var(--accent);text-decoration:none}nav{display:flex;gap:1rem;font-size:.9rem}
+main,header.site{max-width:64rem}
 .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(10rem,1fr));grid-auto-rows:10rem;grid-auto-flow:dense;
 gap:.3rem;margin:1rem 0}
 .tile{position:relative;display:block;overflow:hidden;border-radius:.3rem;background:var(--line)}
@@ -897,16 +894,36 @@ def make_engine(store, me: bytes, page_target: int = PAGE_TARGET) -> Engine:
         return (f'<a class="{cls}" href="{esc(rel + "gallery/" + t["post"])}"><img class="{icls}" '
                 f'src="{esc(rel + im["src"])}" alt="{esc(im["alt"])}"{size} loading=lazy>{n}{cap}</a>')
 
+    @eng.rule("gallery.me@1")
+    def about_me(ctx: Ctx, _=None) -> dict:
+        """What the header shows: {"name", "bio", "avatar" (its path on the site, or None)},
+        and "articles": whether the site has an Articles section."""
+        out = {"name": ctx.get("gallery.name@1", me), "bio": None, "avatar": None}
+        for k, _ in reversed(ctx.range("time", *prefix_range(time_prefix(PROFILE)), owner=me)):
+            e = ctx.entity(entity_of_key(k))
+            if e and e.live and e.record and isinstance(e.record.get("name"), str):
+                bio, av = e.record.get("bio"), e.record.get("avatar")
+                out.update(bio=bio[:400] if isinstance(bio, str) else None,
+                           avatar=layout.obj(av) if isinstance(av, bytes) else None)
+                break
+        out["articles"] = bool(ctx.range("time", *prefix_range(time_prefix(ARTICLE)), owner=me, limit=1))
+        return out
+
     def shell(ctx: Ctx, title: str, depth: int, body: str) -> str:
+        """A gallery page: the site's own header (as its other sections' pages: Pictures is
+        the current tab), and the site's stylesheet with the gallery's after it."""
         rel = "../" * depth  # (to the site's root)
-        who = ctx.get("gallery.name@1", me)
+        who = ctx.get("gallery.me@1")
+        avatar = (f'<img class="avatar u-photo" src="{esc(rel + who["avatar"])}" width=56 height=56 alt="">'
+                  if who["avatar"] else identicon(me, 56))
+        shown = ["posts", *(["articles"] if who["articles"] else []), "pictures", "tags"]
         return (f'<!doctype html><html lang=en><meta charset=utf-8>'
                 f'<meta name=viewport content="width=device-width,initial-scale=1">'
                 f'<meta http-equiv="Content-Security-Policy" content="{CSP}">'
-                f'<title>{esc(title or who)} · Pictures</title><link rel=stylesheet href="{rel}gallery/style.css">'
-                f'<header><h1><a href="{rel}gallery/index.html">{esc(who)}</a></h1>'
-                f'<nav><a href="{rel}index.html">Posts</a><a href="{rel}gallery/index.html">Pictures</a></nav></header>'
-                f"<main>{body}</main></html>")
+                f'<title>{esc(title or who["name"])} · Pictures</title><link rel=stylesheet href="{rel}style.css">'
+                f'<link rel=stylesheet href="{rel}gallery/style.css"><script defer src="{rel}site.js"></script>'
+                + site_header(rel, who["name"], avatar, who["bio"], shown, "pictures")
+                + f"<main>{body}</main></html>")
 
     def grid_html(ctx: Ctx, start: bytes | None, depth: int) -> str:
         rel = "../" * depth

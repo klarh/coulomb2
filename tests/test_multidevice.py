@@ -326,3 +326,56 @@ def test_shallow_phone_renders_exactly_the_full_site(world):
             bob.publish(world.host("bob"))
     nested = [p for p, v in want.items() if b"<div class=replies>" in v and b"bob " in v]
     assert nested  # (threads did nest, with bob's replies in them)
+
+
+def test_shallow_phone_renders_articles_exactly(world):
+    """Articles on a shallow device: the Articles section (articles.html and its pages) and its
+    tab in every page's header; each change rendered by routes alone, to exactly what a full
+    render gives. The section goes with the last article (every page's header: the whole site)."""
+    from microblog.app import App
+
+    lap = App(world.identity("alice"), world.fetcher)
+    lap.set_profile("Alice", "bio")
+    host = world.host("alice")
+    render = (lambda app: lambda _repo: app.render())
+    for i in range(20):
+        lap.post(f"post {i} #t{i % 2}")
+    first = [lap.article(f"Old {i}", f"Old words {i}.") for i in range(2)]
+    lap.repo.sync_publish(world.fetcher, host, render=render(lap), backoff=0)
+
+    phone = join(world, lap.repo, "phone")
+    phone.bootstrap(world.fetcher)
+    papp = App(phone, world.fetcher)
+    arts = list(first)
+
+    def check(label):
+        lap.repo.refresh(world.fetcher)
+        lap.sync()
+        lap.render()
+        got, want = site_on_host(world, "alice"), lap.site_files()
+        bad = sorted(p for p in set(got) | set(want) if got.get(p) != want.get(p))
+        assert not bad, (label, [(p, p in got, p in want) for p in bad])
+        assert ("articles.html" in want) == bool(arts) and (b">Articles</a>" in want["index.html"]) == bool(arts)
+        return want
+
+    for rnd, op in enumerate(["add", "post", "edit", "del"] + ["add"] * 18 + ["del", "edit"]):
+        papp.sync()
+        if op == "add":
+            arts.append(papp.article(f"Article {rnd}", f"Long words {rnd}.\n\n## More\n\nAnd more #t{rnd % 2}."))
+        elif op == "post":
+            papp.post(f"a post {rnd}")
+        elif op == "edit":
+            papp.edit_post(arts[-1], title=f"Renamed {rnd}")
+        else:
+            papp.repo.delete(arts.pop(0))
+        phone.sync_publish(world.fetcher, host, render=render(papp), backoff=0)
+        assert papp._routed(), (rnd, op)
+        want = check(f"round {rnd} {op}")
+    assert any(p.startswith("articles/") for p in want)  # (the section did page)
+
+    for eid in arts[:]:  # (the last one goes: the section, and its tab everywhere)
+        papp.repo.delete(eid)
+        arts.remove(eid)
+    phone.sync_publish(world.fetcher, host, render=render(papp), backoff=0)
+    want = check("none left")
+    assert not any(p.startswith("articles/") for p in want)
