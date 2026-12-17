@@ -1249,23 +1249,23 @@
   // A count beside a menu link (the chats', the notifications').
   // --- the menu, as this browser arranges it (Settings › App › Menu) ----------------------------
   //
+  // Each menu (data-menu: the account's, "main"; every circle's, "circle") is arranged on its own.
   // Each link carries a key (data-key); this browser keeps their order and which are hidden. A
   // link it hasn't seen goes at the end, shown; Settings is never hidden, and a hidden link with
   // something new shows while it has. The menu comes hidden (class arranging) and fades in once
   // arranged; a page swapped in place is arranged before it's merged, so it never moves.
   const MENU = "coulomb-menu";
-  const menuPrefs = () => {
-    try {
-      const m = JSON.parse(localStorage.getItem(MENU) || "{}");
-      return {order: Array.isArray(m.order) ? m.order : [], hidden: Array.isArray(m.hidden) ? m.hidden : []};
-    } catch { return {order: [], hidden: []}; }
+  const allMenus = () => { try { return JSON.parse(localStorage.getItem(MENU) || "{}") || {}; } catch { return {}; } };
+  const menuPrefs = menu => {
+    const m = allMenus()[menu] || {};
+    return {order: Array.isArray(m.order) ? m.order : [], hidden: Array.isArray(m.hidden) ? m.hidden : []};
   };
   const PINNED = "gear";
   const menuLinks = nav => [...nav.children].filter(a => a.matches("a[data-key]"));
 
   function arrange(nav) {
     if (!nav) return;
-    const {order, hidden} = menuPrefs(), links = menuLinks(nav);
+    const {order, hidden} = menuPrefs(nav.dataset.menu || "main"), links = menuLinks(nav);
     const rank = (a, i) => { const k = order.indexOf(a.dataset.key); return k < 0 ? order.length + i : k; };
     const ranked = links.map((a, i) => [rank(a, i), a]).sort((x, y) => x[0] - y[0]).map(x => x[1]);
     if (ranked.some((a, i) => a !== links[i])) nav.append(...ranked);
@@ -1274,21 +1274,29 @@
     nav.classList.remove("arranging");
   }
 
-  function saveMenu(rows) {
+  function saveMenu(menu, rows) {
     const order = rows.map(r => r.dataset.key), hidden = rows.filter(r => !$("input", r).checked).map(r => r.dataset.key);
-    const old = menuPrefs();  // (keys this menu doesn't have: another space's, kept where they were)
-    const rest = old.order.filter(k => !order.includes(k));
-    try {
-      localStorage.setItem(MENU, JSON.stringify({order: [...order, ...rest],
-                                                 hidden: [...hidden, ...old.hidden.filter(k => !order.includes(k))]}));
-    } catch { /* (for this page only) */ }
+    const old = menuPrefs(menu);  // (keys not in the menu now, as an admin's: kept where they were)
+    const all = allMenus();
+    all[menu] = {order: [...order, ...old.order.filter(k => !order.includes(k))],
+                 hidden: [...hidden, ...old.hidden.filter(k => !order.includes(k))]};
+    try { localStorage.setItem(MENU, JSON.stringify(all)); } catch { /* (for this page only) */ }
     arrange($("header.site nav.site"));
   }
 
-  function menuEditor() {
-    const box = $("[data-menu-edit]"), nav = $("header.site nav.site");
-    if (!box || !nav) return;
-    const {hidden} = menuPrefs(), ol = document.createElement("ol");
+  function menuEditors() {
+    for (const box of $$("[data-menu-edit]")) menuEditor(box);
+  }
+
+  function menuEditor(box) {
+    const menu = box.dataset.menuEdit, tpl = $("template", box);
+    const nav = tpl ? $("nav", tpl.content) : $(`header.site nav.site[data-menu=${menu}]`);
+    if (!nav) return;
+    if (tpl) {  // (a menu not on this page: the template's, arranged as it would be)
+      nav.dataset.menu = menu;
+      arrange(nav);
+    }
+    const {hidden} = menuPrefs(menu), ol = document.createElement("ol");
     const button = (label, what) => {
       const b = document.createElement("button");
       b.type = "button"; b.className = "quiet"; b.textContent = label; b.dataset.move = what;
@@ -1309,7 +1317,7 @@
       $("[data-move=up]", li).disabled = i === 0;
       $("[data-move=down]", li).disabled = i === all.length - 1;
     });
-    ol.addEventListener("change", () => saveMenu([...ol.children]));
+    ol.addEventListener("change", () => saveMenu(menu, [...ol.children]));
     ol.addEventListener("click", ev => {
       const b = ev.target.closest("button[data-move]");
       if (!b) return;
@@ -1318,10 +1326,10 @@
       if (b.dataset.move === "up") other.before(li); else other.after(li);
       ends();
       b.disabled ? $(`[data-move=${b.dataset.move === "up" ? "down" : "up"}]`, li).focus() : b.focus();
-      saveMenu([...ol.children]);
+      saveMenu(menu, [...ol.children]);
     });
     ends();
-    box.replaceChildren(ol);
+    box.replaceChildren(...(tpl ? [tpl] : []), ol);
   }
 
   function dot(href, n) {
@@ -1483,7 +1491,7 @@
   arrange($("header.site nav.site"));
   localize(document);
   showApp();
-  menuEditor();
+  menuEditors();
   new MutationObserver(ms => {
     for (const m of ms) for (const n of m.addedNodes) if (n.nodeType === 1) {
       localize(n);
@@ -1491,7 +1499,7 @@
       previews(n);
       const app = "[data-install], [data-push]";  // (itself, or inside it)
       if (n.matches && (n.matches(app) || n.querySelector(app))) showApp();
-      if (n.matches && (n.matches("[data-menu-edit]") || n.querySelector("[data-menu-edit]"))) menuEditor();
+      if (n.matches && (n.matches("[data-menu-edit]") || n.querySelector("[data-menu-edit]"))) menuEditors();
     }
   }).observe(document.body, {childList: true, subtree: true});
   restore(document);

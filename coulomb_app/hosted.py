@@ -2041,11 +2041,24 @@ class Web:
                            remove_avatar=form.get("remove") == "1" and pic is None)
         self._about(acct)  # (the header's name and picture)
 
+    def _circle_navs(self, q: str, unread: int = 0) -> list[str]:
+        """A circle's menu: its feed, its chat, its pictures, its members."""
+        navs = [nav_link(f"/app/circle/{q}", "Feed", "feed")] if self._part("social") else []
+        navs += [nav_link(f"/app/groups/circle-{q}", "Chat", "chat", unread)] if self._part("chat") else []
+        navs += [nav_link(f"/app/gallery/circle/{q}", "Gallery", "image")] if self._part("gallery") else []
+        return navs + [nav_link(f"{self._circle_home()}{q}/members", "Members", "people", key="members")]
+
     def _app_tab(self, acct: Account, sess: Session) -> str:
-        """This browser: installing the app (app.js says how, here), notifications (web_notify)."""
+        """This browser: installing the app (app.js says how, here), notifications (web_notify), and
+        how its menus are arranged (app.js: the account's menu, from the page's; a circle's, from
+        the template)."""
+        spaces = self._spaces(acct)[0]
+        circle = (f"<h3>In a circle</h3><div class=menu-edit data-menu-edit=circle><template>"
+                  f"<nav>{''.join(self._circle_navs(spaces[0]['id']))}</nav></template></div>") if spaces else ""
         return ("<h2>Install</h2><div data-install><p class=muted data-install-state>…</p>"
                 "<p><button type=button data-install-go hidden>Install</button></p></div>"
-                + self.notifier.section(acct, sess) + "<h2>Menu</h2><div class=menu-edit data-menu-edit></div>")
+                + self.notifier.section(acct, sess) + "<h2>Menu</h2><div class=menu-edit data-menu-edit=main></div>"
+                + circle)
 
     def _archive_tab(self, acct: Account, sess: Session) -> str:
         """Moving: a new name, another server, an archive (coulomb_app.web_move, archive)."""
@@ -2210,13 +2223,10 @@ class Web:
             spaces, here, invited = self._spaces(acct)
             space = next((x for x in spaces if x["id"] == here), None)
             if space is not None:  # (a circle: its feed, its chat, its members; nothing of the account's)
-                q = space["id"]
-                navs = [nav_link(f"/app/circle/{q}", "Feed", "feed")] if self._part("social") else []
-                navs += [nav_link(f"/app/groups/circle-{q}", "Chat", "chat", space["unread"])] if self._part("chat") else []
-                navs += [nav_link(f"/app/gallery/circle/{q}", "Gallery", "image")] if self._part("gallery") else []
-                navs += [nav_link(f"{self._circle_home()}{q}/members", "Members", "people")]
+                navs, menu = self._circle_navs(space["id"], space["unread"]), "circle"
                 top = f"<span class=space-title>🔒 {_e(space['name'])}</span>"
             else:
+                menu = "main"
                 navs = [x for part in self.parts for x in part.nav(acct, sess)]
                 navs += [nav_link("/app/people", "People", "people")]
                 notices = self.admin.notices(acct)
@@ -2245,7 +2255,7 @@ class Web:
                         f"<a class='space add' href={self._circles_page()} title=Circles aria-label=Circles>{ICON['add']}</a>"
                         f"<a class='space gear' href=/app/settings title=Settings aria-label=Settings>{ICON['gear']}</a>"
                         f"{me}</span></nav>")
-            header = (f"{rail}<header class='site app'>{top}<nav class='site arranging'>{_here(navs)}</nav>"
+            header = (f"{rail}<header class='site app'>{top}<nav class='site arranging' data-menu={menu}>{_here(navs)}</nav>"
                       f"<span class=end>{button(sess, 'logout', 'Sign out', '/app/')}</span></header>")
         else:
             header = "<header class='site app'><a class=me href=/app/><b>Coulomb</b></a></header>"
