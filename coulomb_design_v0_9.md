@@ -4078,8 +4078,8 @@ owner's devices), only until that time, and then forgets it (the owner may `revo
 
 ## C.H — How things look: hints, render features and layouts
 
-**Status: designed, not built.** Nothing here changes the wire format; every new field is an
-app field (§II.9) or a new record type.
+**Status: built (2026-12-17), with the differences C.H.11 lists.** Nothing here changes the
+wire format; every new field is an app field (§II.9) or a new record type.
 
 **The thesis.** How an item looks is built like everything else: a pure rule reads its inputs
 through `Ctx` and the engine rebuilds exactly what a change touches (§9, C.X). Five layers say
@@ -4127,7 +4127,7 @@ suggestion on my pages: the projection caps it (C.H.7).
  "hints": {"weight": "article", "feature": True, "gallery.span": "1x2"},
  "links": [["syntax", "math"], ["hint", "weight=article"], ...],
  "embeds": [{"id": oid, "mime": "image/jpeg", "alt": "...", "w": 6000, "h": 2000,
-             "fit": "original", "focus": [0.5, 0.3]}]}
+             "fit": "original", "focus": [50, 30]}]}
 ```
 
 - **`hints`:** a map of text keys to small values (text, integer, boolean, or a list of up to 4
@@ -4137,8 +4137,9 @@ suggestion on my pages: the projection caps it (C.H.7).
   - *namespaced* keys only one projection reads: `gallery.span`, `gallery.stack`,
     `microblog.collapse`. Others ignore them (as browsers ignore another vendor's CSS prefix).
 - **On each embed:** `w` and `h` (the device knows them from the canvas or image API that already
-  makes `variants`), `fit` (`original`, `square`, `4:5`, `16:9`), `focus` (`[x, y]` in 0..1), and
-  `role` (`cover`, `gallery`, `inline`).
+  makes `variants`), `fit` (`original`, `square`, `4:5`, `16:9`), `focus` (`[x, y]`, whole
+  percents 0..100 from the left and top, since records hold no floats; or one of the nine names
+  below), and `role` (`cover`, `gallery`, `inline`).
 - **`syntax` links:** the render features the text uses beyond the base subset, as links
   (`["syntax", "math"]`), so the core `links` index answers "every post of mine that uses math"
   and a feature turned on or off re-renders only those (C.H.6). Searchable hints may be links too
@@ -4155,11 +4156,11 @@ suggestion on my pages: the projection caps it (C.H.7).
 - **Text first:** a record must read sensibly with every hint ignored: bridges (C.L.4), feed
   readers and old clients see only the text and images.
 
-**Presentation records** (later):
+**Presentation records:**
 
 ```python
 {"type": "coulomb.presentation@1", "links": [["style", target]],
- "hints": {...}, "embeds_hints": [{...}, ...]}
+ "hints": {...}, "embeds_look": [{...}, ...]}
 ```
 
 Owned by the curator, published, deleted and routed like any record. The `style` link lets a
@@ -4271,3 +4272,29 @@ appears in both. Its pages are an identity's images in a CSS grid
 - What a projection can't render is ignored: presentation records about items it doesn't show or
   types it doesn't render (C.H.7), and syntax features the site doesn't run (C.H.5).
 - Caps on others' hints are per projection, in its schema (C.H.7).
+
+### C.H.11 As built (2026-12-17)
+
+- **Modules:** `coulomb/media.py` reads `w`/`h` from an image's header (`dimensions`: PNG, GIF,
+  WebP, JPEG with its EXIF turn); `microblog/look.py` holds hints, the cascade, caps and the
+  microblog's schema (`weight`, `feature`, `microblog.collapse`; `fit`, `focus`, `role`);
+  `microblog/tex.py` is the TeX-to-MathML converter (an unknown command shows as `merror`, never
+  as an exception); `gallery/` is the gallery part.
+- **Calls:** `post(..., hints=)`, `article(title, text, images, hints)`, `edit_post(eid, text,
+  hints=, images=, title=)`, `present(target, hints, images)` (one record per item; nothing given
+  deletes it), `set_look(defaults=, features_off=)` and `set_reader_look(hints)`, with the same
+  names in the app's API, and `look_schema` for a composer.
+- **Features** are named `headings`, `images`, `footnotes` and `math`, declared by `syntax` links
+  as above. They are not separate versioned rules: the card rule's revision covers them, and
+  `microblog.features_off` and `microblog.look_defaults` are `PAGE_CONFIG` keys, so changing either
+  renders the site once rather than only the posts with that `syntax` link.
+- **Gallery listing:** a written item with an image carries `["media", "image"]`, and the gallery
+  pages over that link (boundary-keyed, as the feed). Posts written before this change join the
+  gallery when edited. The gallery renders with `sync_outputs` on every device (its pages are
+  memoized, so a change re-renders the pages it touches); it needs no routes of its own. While it
+  is attached the microblog's pages link to it (`microblog.nav_gallery`).
+- **Gallery look:** spans `1x1`, `2x1`, `1x2`, `2x2` (guessed `2x1` when `w ≥ 1.8 h`, `1x2` when
+  `h ≥ 1.8 w`); `fit` defaults to `square`; `gallery.stack` defaults to true (one tile per post,
+  its cover, with a count), false gives each image a tile. `feature` draws a tile at `2x2`.
+- **Not yet:** the `row` span, `srcset` from `variants`, `["hint", ...]` links, and the web
+  composer's controls for hints, images' looks and articles (the API takes them).

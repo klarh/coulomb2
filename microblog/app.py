@@ -49,7 +49,8 @@ from . import look as look_mod
 from . import schema, syndication
 from .schema import ARTICLE, LIKE, POST, PRESENTATION, PROFILE, REACT, REPOST, WRITTEN, first_oid, link_targets
 
-PAGE_CONFIG = {"microblog.webmention", "microblog.bridgy", "microblog.features_off", "microblog.look_defaults"}  # (in every page: a change re-renders all, as a profile change does)
+PAGE_CONFIG = {"microblog.webmention", "microblog.bridgy", "microblog.features_off", "microblog.look_defaults",
+               "microblog.nav_gallery"}  # (in every page: a change re-renders all, as a profile change does)
 SETTINGS, MUTE = "microblog.settings@1", "microblog.mute@1"
 DRAFT = "microblog.draft@1"  # {"text", "reply_to"?, "quote"?} in the box
 LABELER = "microblog.labeler@1"  # {"who", "locations", "actions": {value: action}} in the box (C.A.5)

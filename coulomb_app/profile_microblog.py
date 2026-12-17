@@ -19,18 +19,31 @@ from .profile_common import (
 )
 
 
+def _images(images) -> list[tuple]:
+    return [(_unb64(i.get("data")), "", i.get("alt") or "", *([i["look"]] if i.get("look") else []))
+            for i in images or ()]
+
+
 class MicroblogAPI:
     @api(needs="post")
     def post(self, text: str, reply_to: ObjectId | None = None, quote: ObjectId | None = None,
-             images: list[dict] = (), circle: str | None = None) -> str:
+             images: list[dict] = (), circle: str | None = None, hints: dict | None = None) -> str:
         """Commit a post on this device (instant, offline-safe); `flush`
-        publishes it. images: [{"data": base64, "alt"}] -- checked and
-        stripped of metadata, stored in this identity's repo (published to
-        its own destinations like everything else)."""
-        imgs = [(_unb64(i.get("data")), "", i.get("alt") or "") for i in images]
+        publishes it. images: [{"data": base64, "alt", "look": {"fit", "focus",
+        "role"}}] -- checked and stripped of metadata, stored in this identity's
+        repo (published to its own destinations like everything else).
+        hints: how it looks ({key: value}; `look_schema` lists the keys)."""
         return object_text(self.app.post(text, reply_to,
-                                         quote, imgs,
-                                         circle=_cid(circle) if circle else None))
+                                         quote, _images(images),
+                                         circle=_cid(circle) if circle else None, hints=hints or None))
+
+    @api(needs="post")
+    def article(self, title: str, text: str, images: list[dict] = (), hints: dict | None = None,
+                circle: str | None = None) -> str:
+        """Write an article: a titled long text, collapsed in feeds and whole on its own page.
+        `![alt](embed:N)` in the text places image N (from 0); images as in `post`."""
+        return object_text(self.app.article(title, text, _images(images), hints or None,
+                                            circle=_cid(circle) if circle else None))
 
     @api(read_only=True, needs="read-private")
     def view(self, route: list) -> dict:
@@ -71,8 +84,37 @@ class MicroblogAPI:
         return {h: identity_text(i) for h, i in self.app.resolve_mentions(text)[1].items()}
 
     @api(needs="post")
-    def edit_post(self, eid: ObjectId, text: str):
-        self.app.edit_post(eid, text)
+    def edit_post(self, eid: ObjectId, text: str | None = None, hints: dict | None = None,
+                  images: list[dict] | None = None, title: str | None = None):
+        """Change a post's text, hints, images' looks ([{"fit", "focus", "role"}], one per
+        image) or an article's title; what's left out stays."""
+        self.app.edit_post(eid, text, hints=hints, images=images, title=title)
+
+    @api(read_only=True, needs="read")
+    def look_schema(self) -> dict:
+        """The keys a post's look takes here, and their values (a composer's choices)."""
+        from microblog.look import MICROBLOG
+
+        return MICROBLOG.describe()
+
+    @api(needs="post")
+    def present(self, eid: ObjectId, hints: dict | None = None, images: list[dict] | None = None) -> str | None:
+        """How a post (mine or anyone's) shows on my pages, over its author's look;
+        nothing given: as its author wrote it."""
+        got = self.app.present(eid, hints or None, images or None)
+        return object_text(got) if got is not None else None
+
+    @api(needs="settings")
+    def set_look(self, defaults: dict | None = None, features_off: list[str] | None = None):
+        """My site's look: hints for my posts that set none, and render features to leave
+        off (headings, images, footnotes, math)."""
+        self.app.set_look(defaults, features_off)
+        return self.preferences()
+
+    @api(needs="settings")
+    def set_reader_look(self, hints: dict | None = None):
+        """How I like to read, on this device (over everyone's hints)."""
+        self.app.set_reader_look(hints or None)
 
     @api(needs="post")
     def react(self, eid: ObjectId, key: str, on: bool = True):

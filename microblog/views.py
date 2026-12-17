@@ -361,7 +361,8 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
             f'<header class="site h-card"><div class=who>{avatar}<div><h1>'
             f'<a class="p-name u-url" href="{rel}index.html">{esc(prof["name"])}</a></h1></div></div>{bio}'
             f'<nav class=site><a href="{rel}index.html">Posts</a><a href="{rel}tags.html">Tags</a>'
-            f'<a href="{rel}feed.xml">Atom</a></nav></header><main>{body}{bridge}</main></html>'
+            + (f'<a href="{rel}gallery/index.html">Pictures</a>' if ctx.config("microblog.nav_gallery") else "")
+            + f'<a href="{rel}feed.xml">Atom</a></nav></header><main>{body}{bridge}</main></html>'
         )
 
     # --- paged lists --------------------------------------------------------------------
