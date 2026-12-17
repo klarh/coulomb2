@@ -1,7 +1,7 @@
 """The web front end's moderation pages (coulomb.moderation): the staff's
 (reports, decisions, staff, the log, preserved copies), an author's (what was
 decided about their content, and an appeal), and a report form anyone can
-use, signed in or not.
+use, signed in or not; and invites to sign up here, for owners and admins.
 
 Staff act as themselves: their identity is in the log. Nothing here touches
 anyone's repository; decisions change what this server carries."""
@@ -11,6 +11,7 @@ from __future__ import annotations
 import urllib.parse
 from typing import TYPE_CHECKING
 
+from coulomb.host import invite_link
 from coulomb.ids import (
     identity_text,
     object_text,
@@ -29,6 +30,8 @@ ACTIONS = {"object": ("withhold",), "room": ("withhold",), "identity": ("suspend
 VERBS = {"withhold": "Withheld", "suspend": "Suspended", "block": "Blocked"}
 TABS = (("admin", "Reports"), ("admin/decisions", "Decisions"), ("admin/act", "Act"), ("admin/staff", "Staff"),
         ("admin/log", "Log"))
+INVITE_DAYS = (1, 7, 30)  # (how long a new invite lasts: the choices; the middle one first)
+DAY_MS = 86400 * 1000
 
 
 class Admin:
@@ -94,13 +97,16 @@ class Admin:
             body = self._log(query.get("about", ""))
         elif route.startswith("admin/kept/"):
             return self._kept(me, route[len("admin/kept/"):])
+        elif route == "admin/invites" and self.mod.can(me, "invite"):  # (owners and admins)
+            body = self._invites(sess)
         elif route == "admin/server" and self.mod.can(me, "staff"):  # (owners and admins)
             from . import web_metrics
 
             body = web_metrics.page(self.web.host.kv)
         else:
             return 404, {"Content-Type": "text/plain"}, b"not found"
-        shown = TABS + ((("admin/server", "Server"),) if self.mod.can(me, "staff") else ())
+        shown = TABS + ((("admin/invites", "Invites"),) if self.mod.can(me, "invite") else ()) \
+            + ((("admin/server", "Server"),) if self.mod.can(me, "staff") else ())
         tabs = "".join(f"<a href=/app/{r}{' class=on' if r == route else ''}>{label}</a>" for r, label in shown)
         return page(sess, "Moderation", f"<nav class=tabs>{tabs}</nav>{body}", wide=True)
 
@@ -124,6 +130,8 @@ class Admin:
                 return f"a source <code>{sid.hex()[:8]}</code>"
             if kind == "report":
                 return f"report <code>{_e(sid.decode())}</code>"
+            if kind == "invite":
+                return f"an invite for <b>{_e(s['name'])}</b>" if s.get("name") else "an invite (any name)"
         except (AttributeError, KeyError, ValueError):
             pass
         return f"<code>{_e(s.get('url', '?'))}</code>"
@@ -231,6 +239,50 @@ class Admin:
                      "<button>Add</button></form>")
         return f"<table>{rows}</table>{grant}"
 
+    def _invites(self, sess: Session) -> str:
+        """A new invite's link (shown once: it isn't kept), a form for another, and the unused ones."""
+        made, sess.invite = sess.invite, None
+        shown = ""
+        if made:
+            shown = ("<section class=mod-item><h2>New invite</h2><p>Send this link to the person it's for. "
+                     "It works once, and it can't be shown again.</p>"
+                     f"<pre class=key>{_e(made)}</pre></section>")
+        days = "".join(f"<option value={d}{' selected' if d == INVITE_DAYS[1] else ''}>"
+                       f"{d} day{'s' if d > 1 else ''}</option>" for d in INVITE_DAYS)
+        form = (f"<form method=post action=/app/admin/invite>{csrf(sess)}"
+                "<input type=hidden name=back value=/app/admin/invites>"
+                "<label>Site name <input name=name maxlength=32 "
+                "placeholder='Optional: they choose'></label>"
+                f"<label>Lasts <select name=days>{days}</select></label>"
+                "<label>Note <input name=note maxlength=200 placeholder='Optional: who it’s for'></label>"
+                "<button>Make an invite</button></form>")
+        rows = "".join(
+            f"<tr><td>{_e(i['name']) if i.get('name') else '<span class=muted>any</span>'}</td>"
+            f"<td>{_e(identity_text(i['by'])[:16] + '…') if i.get('by') else 'operator'}</td>"
+            f"<td>{stamp(i['at']) if i.get('at') else ''}</td>"
+            f"<td>{'until ' + stamp(i['until']) if i.get('until') else ''}</td>"
+            f"<td>{_e(i.get('note') or '')}</td></tr>"
+            for i in self.web.host.invites())
+        pending = (f"<h2>Unused invites</h2><table><tr><th>Name</th><th>Made by</th><th>Made</th><th>Expires</th>"
+                   f"<th>Note</th></tr>{rows}</table>") if rows else "<p class=muted>No unused invites.</p>"
+        return shown + form + pending
+
+    def _make_invite(self, me: bytes | None, sess: Session | None, form: dict) -> None:
+        """An admin's new invite (checked here and again by moderation), its link kept on
+        the session to be shown once."""
+        if sess is None or not self.mod.can(me, "invite"):
+            raise ModerationError("only admins make invites")
+        name = form.get("name", "").strip().lower() or None
+        try:
+            days = int(form.get("days", INVITE_DAYS[1]))
+        except ValueError:
+            days = 0
+        if days not in INVITE_DAYS:
+            raise ModerationError(f"an invite lasts {', '.join(map(str, INVITE_DAYS))} days")
+        host = self.web.host
+        code = self.mod.invite(me, host, name, days * DAY_MS, form.get("note", ""))
+        sess.invite = invite_link(self.web.public, host.key.public, code, name)
+
     def _log(self, about: str = "") -> str:
         try:
             subject = bytes.fromhex(about) if about else None
@@ -312,7 +364,7 @@ class Admin:
 
     # --- actions ------------------------------------------------------------------------------
 
-    def actions(self, acct: Account, form: dict) -> dict:
+    def actions(self, acct: Account, form: dict, sess: Session | None = None) -> dict:
         """{route: (do, flash)}: run on the request's thread (none publishes)."""
         if self.mod is None:
             return {}
@@ -342,6 +394,7 @@ class Admin:
             "admin/grant": (lambda: mod.grant(me, parse_identity(form.get("identity", "").strip()),
                                               form.get("role")), "Added."),
             "admin/revoke": (lambda: mod.grant(me, parse_identity(form.get("identity", "")), None), "Removed."),
+            "admin/invite": (lambda: self._make_invite(me, sess, form), "Invite made."),
             "notices/appeal": (lambda: mod.report("appeal", {"kind": "decision", "decision": form.get("id", "")},
                                                   form.get("text", ""), reporter=me), "Sent."),
             "reports/server": (lambda: mod.report(form.get("kind", "other"),

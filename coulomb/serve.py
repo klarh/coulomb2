@@ -97,7 +97,7 @@ from http import HTTPStatus
 from pathlib import Path
 
 from .crypto import SigningKey
-from .host import Host, invite_link
+from .host import INVITE_TTL_MS, Host, invite_link
 from .kv import KV, open_kv
 from .services import (
     IdentityService,
@@ -1036,7 +1036,9 @@ def invite_for(roles: dict[str, Service], public: str, name: str | None) -> str:
     """A new invite link (for a site called `name`, or any free name)."""
     host = roles["/host"]
     assert isinstance(host, Host)
-    return invite_link(public, host.key.public, host.invite(name), name)
+    # (in the moderation log, as the operator's, where there is one)
+    code = host.mod.invite(None, host, name, INVITE_TTL_MS) if host.mod is not None else host.invite(name)
+    return invite_link(public, host.key.public, code, name)
 
 
 def hosted_invite(roles: dict[str, Service], public: str, code: bytes, name: str | None) -> dict:

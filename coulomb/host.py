@@ -284,15 +284,28 @@ class Host(Service):
 
     # -- operator side (the CLI calls these directly on the store) --
 
-    def invite(self, name: str | None = None, ttl_ms: int = INVITE_TTL_MS) -> bytes:
-        """A one-time invite code (for `name`, or any free name)."""
+    def invite(self, name: str | None = None, ttl_ms: int = INVITE_TTL_MS, by: bytes | None = None,
+               note: str | None = None) -> bytes:
+        """A one-time invite code (for `name`, or any free name). `by`: the
+        identity that made it (None: the operator); `note`: who it's for."""
         if name is not None and not NAME.match(name):
             raise ValueError("a site name is 1-32 of a-z, 0-9 and -")
         if name is not None and self.taken(name):
             raise ValueError(f"{name} is taken")
-        code = os.urandom(16)
-        self.kv.putc(self.NS, "inv/" + _h(code), {"name": name}, ttl_ms)
+        code, at = os.urandom(16), self.clock()
+        inv = {"name": name, "at": at, "until": at + ttl_ms}
+        if by is not None:
+            inv["by"] = by
+        if note:
+            inv["note"] = note
+        self.kv.putc(self.NS, "inv/" + _h(code), inv, ttl_ms)
         return code
+
+    def invites(self) -> list[dict]:
+        """The unused invites, newest first: [{"ref": a short reference (not the
+        code), "name", "at", "until", "by", "note"}] (what's known of each)."""
+        out = [{"ref": k[4:20], **v} for k, v in self.kv.scanc(self.NS, "inv/")]
+        return sorted(out, key=lambda i: i.get("at") or 0, reverse=True)
 
     def pending(self, code: bytes) -> dict | None:
         """An unused invite: {"name": the site's name, or None}; None if
@@ -417,7 +430,8 @@ class Host(Service):
         site = {"iid": iid, "claim": {"wid": wid, "key": dev}, "seen": None, "bytes": 0}
         if self.kv.get(self.NS, "alias/" + name) is not None or not self.kv.addc(self.NS, "site/" + name, site):
             if inv is not None:
-                self.kv.putc(self.NS, "inv/" + _h(code), inv, INVITE_TTL_MS)  # (not spent)
+                left = inv["until"] - self.clock() if "until" in inv else INVITE_TTL_MS
+                self.kv.putc(self.NS, "inv/" + _h(code), inv, max(left, 1))  # (not spent)
             raise ServiceError(f"the name {name} is taken")
         self.kv.put(self.NS, "iid/" + iid.hex(), name.encode())
         return {"location": self.site_url(name), "name": name}

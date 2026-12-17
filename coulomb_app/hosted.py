@@ -28,9 +28,9 @@ any account that's signed in. Real use is the app, where the keys never
 leave your devices; a web account can move there (Devices → Make a code,
 then scan it in the app).
 
-Signing up takes an invite link (`coulomb-serve invite`, opened at
-/app/join/...), or none with
---open-signup.
+Signing up takes an invite link (`coulomb-serve invite`, or Moderation →
+Invites for the server's owners and admins; opened at /app/join/...), or
+none with --open-signup.
 
 This module is the shell: accounts, signing in and up, sessions, devices,
 passwords, follows (the people both parts use) and the page around. What
@@ -347,6 +347,7 @@ class Session:
         self.pairing: dict | None = None  # an add-device code being shown
         self.recovery: list[str] | None = None  # (shown once after signing up; never stored here)
         self.box_key: str | None = None  # (a new box backup key: shown once)
+        self.invite: str | None = None  # (a new invite's link, made by an admin: shown once)
 
 
 class Web:
@@ -911,7 +912,7 @@ class Web:
             return self.moves.rename(acct, sess, form)
         if route == "move/away":
             return self.moves.move_away(acct, sess, form)
-        staff = self.admin.actions(acct, form)
+        staff = self.admin.actions(acct, form, sess)
         if route in staff:  # (moderation: the server's own records, not the account's)
             do, msg = staff[route]
             do()

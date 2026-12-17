@@ -23,8 +23,10 @@ each look at preserved copies is a signed entry of an append-only,
 hash-chained log (`log`, `verify_log`).
 
 Staff: identities with a role, granted by the operator (the `owners`, or
-the command line, which acts as nobody) or by an admin. "admin": staff and
-everything a moderator does; "moderator": reports and decisions.
+the command line, which acts as nobody) or by an admin. "admin": staff,
+invites, and everything a moderator does; "moderator": reports and
+decisions. An invite made by staff (`invite`) is in the log too: who made
+it, for what name, until when (never its code).
 
 Reports come from anyone (a signed-in account, or a form that needs none):
 a kind, a subject, what's wrong, and a contact if they want an answer. A
@@ -65,6 +67,7 @@ SUBJECTS = {"object": ("withhold",), "hash": ("withhold",), "room": ("withhold",
 KINDS = {"illegal": None, "child-safety": 24, "intimate-imagery": 48, "copyright": None, "harassment": None,
          "spam": None, "impersonation": None, "other": None, "appeal": None}
 REASON_MAX = 2000
+NOTE_MAX = 200  # (an invite's: who it's for)
 REPORTS_PER_HOUR = 60  # from anyone without an account, together
 SOURCE_REPORTS_PER_HOUR = 10  # from one address without an account
 SOURCE_BLOCK_DAYS = 30  # (addresses change hands: a block lapses)
@@ -108,7 +111,8 @@ class Moderation:
         return r["role"] if r else None
 
     def can(self, iid: bytes | None, what: str) -> bool:
-        """"moderate" (reports, decisions), "staff" (grant roles), "keep" (open preserved copies)."""
+        """"moderate" (reports, decisions), "staff" (grant roles), "keep" (open preserved copies),
+        "invite" (make invites to sign up here)."""
         r = self.role(iid)
         if what == "moderate":
             return r in ("owner", "admin", "moderator")
@@ -132,6 +136,21 @@ class Moderation:
         else:
             self.kv.putc(NS, "role/" + _hx(iid), {"iid": iid, "role": role, "at": self.clock()})
         self._log(actor, "grant" if role else "revoke", {"kind": "identity", "id": iid}, note, role=role)
+
+    # --- invites ----------------------------------------------------------------------------
+
+    def invite(self, actor: bytes | None, host, name: str | None, ttl_ms: int, note: str = "") -> bytes:
+        """A new invite code from `host` (coulomb.host.Host), made by `actor`
+        (None: the operator), and the log's entry for it."""
+        if actor is not None and not self.can(actor, "invite"):
+            raise ModerationError("only admins make invites")
+        note = (note or "").strip()
+        if len(note) > NOTE_MAX:
+            raise ModerationError(f"a note is at most {NOTE_MAX} characters")
+        code = host.invite(name, ttl_ms, by=actor, note=note or None)
+        self._log(actor, "invite", {"kind": "invite", "name": name}, note,
+                  ref=hashlib.sha256(code).hexdigest()[:16], until=self.clock() + ttl_ms)
+        return code
 
     # --- decisions --------------------------------------------------------------------------
 

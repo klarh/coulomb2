@@ -4,6 +4,7 @@ repository -- and every one is in a signed, chained log."""
 
 import html
 import re
+import urllib.parse
 
 import pytest
 
@@ -356,3 +357,134 @@ def test_the_servers_numbers_for_owners_and_admins(hosted):
     assert "<div class=chart><h3>Requests</h3>" in page and "<polyline class=line" in page
     assert "<td>request area=app/post method=POST</td>" in page and "<svg class=dist" in page
     assert "style=" not in page.split("<main", 1)[1]  # (no inline styles: the CSP has none)
+
+
+def _invite_page_link(page):
+    m = re.search(r"<pre class=key>([^<]+)</pre>", page)
+    return html.unescape(m.group(1)) if m else None
+
+
+def test_admins_make_invites_from_the_web(hosted):
+    """Moderation → Invites: an owner or admin makes an invite link (shown
+    once), for a name or any; it's in the log as theirs, never its code."""
+    from coulomb.host import parse_invite
+    from coulomb.ids import identity_text
+
+    from .test_hosted import BASE
+
+    s, alice = hosted
+    host, mod = s.roles["/host"], s.roles["/host"].mod
+    me = host.kv.getc("host", "site/alice")["iid"]
+    mod.grant(None, me, "admin")
+    status, page = alice.get("/app/admin/invites")
+    assert status == 200 and "href=/app/admin/invites class=on" in page and "No unused invites." in page
+    assert "href=/app/admin/invites" in alice.get("/app/admin")[1]
+
+    _, page = alice.post("/app/admin/invite", name="Dana", days="7", note="my sister", back="/app/admin/invites")
+    link = _invite_page_link(page)
+    assert "Invite made." in page and link.startswith(BASE + "app/join/") and "?name=dana#" in link
+    assert "style=" not in page.split("<main", 1)[1]  # (no inline styles: the CSP has none)
+    inv = parse_invite(link)
+    [made] = host.invites()
+    assert made["name"] == "dana" and made["by"] == me and made["note"] == "my sister"
+    assert made["until"] - made["at"] == 7 * 86400 * 1000
+    entry = mod.log(newest=True, limit=1)[0]
+    assert entry["what"] == "invite" and entry["by"] == me and entry["subject"] == {"kind": "invite", "name": "dana"}
+    assert entry["ref"] == made["ref"] and entry["reason"] == "my sister"
+    assert inv["code"].hex() not in repr(entry) and mod.verify_log()[0]
+    _, log = alice.get("/app/admin/log")
+    assert "an invite for <b>dana</b>" in log
+
+    # shown once; the list says who made it, never the link
+    _, page = alice.get("/app/admin/invites")
+    assert _invite_page_link(page) is None and "my sister" in page and identity_text(me)[:16] in page
+    assert link.split("/app/join/")[1].split("?")[0] not in page
+
+    # any name, and the shortest
+    _, page = alice.post("/app/admin/invite", days="1", back="/app/admin/invites")
+    assert "?name=" not in _invite_page_link(page)
+    assert {i["until"] - i["at"] for i in host.invites()} == {86400 * 1000, 7 * 86400 * 1000}
+    # what isn't offered, or is taken, isn't made
+    for bad in ({"days": "365"}, {"days": "x"}, {"name": "alice"}, {"name": "no spaces"},
+                {"note": "x" * 201}):
+        _, page = alice.post("/app/admin/invite", **{"days": "7", **bad}, back="/app/admin/invites")
+        assert "flash err" in page and _invite_page_link(page) is None
+    assert len(host.invites()) == 2
+
+    # the link signs Dana up, once
+    dana = Browser(s)
+    _, page = dana.get(link.split(BASE.rstrip("/"))[1].split("#")[0])
+    assert "name=code" in page
+    dana.post("/app/signup", name="dana", password="dana's password", code=link.split("/app/join/")[1].split("?")[0])
+    assert host.kv.getc("host", "site/dana") is not None and len(host.invites()) == 1
+
+
+def test_only_admins_make_invites(hosted):
+    """The invite endpoint checks the role on the server for every request:
+    a moderator, an account that isn't staff, a request with no session,
+    one from another site and one without the form's token are all refused,
+    and nothing is made."""
+    from .test_hosted import respond
+
+    s, alice = hosted
+    host, mod = s.roles["/host"], s.roles["/host"].mod
+    me = host.kv.getc("host", "site/alice")["iid"]
+    form = {"name": "eve", "days": "7", "back": "/app/"}  # (where an error is shown, whoever asks)
+
+    # a moderator: no page, no tab, and the action refused
+    mod.grant(None, me, "moderator")
+    assert alice.get("/app/admin/invites")[0] == 404
+    assert "admin/invites" not in alice.get("/app/admin")[1]
+    _, page = alice.post("/app/admin/invite", **form)
+    assert "only admins make invites" in page and host.invites() == []
+    with pytest.raises(ModerationError, match="only admins"):
+        mod.invite(me, host, "eve", 86400 * 1000)
+
+    # an account that isn't staff
+    carol = Browser(s)
+    carol.post("/app/signup", name="carol", password="horse battery")
+    assert carol.get("/app/admin/invites")[0] == 404
+    _, page = carol.post("/app/admin/invite", **form)
+    assert "only admins make invites" in page and host.invites() == []
+
+    # no session at all
+    status, h, _ = respond(s.roles, "POST", "/app/admin/invite",
+                           urllib.parse.urlencode(form).encode(),
+                           {"content-type": "application/x-www-form-urlencoded"}, s.web)
+    assert status == 303 and h["Location"] == "/app/" and host.invites() == []
+    assert Browser(s).get("/app/admin/invites")[1].count("Make an invite") == 0
+
+    # an admin, but the form came from elsewhere, or without its token
+    mod.grant(None, me, "admin")
+    alice.get("/app/admin/invites")
+    for headers in ({"origin": "https://evil.example"}, {"origin": "null"}, {"sec-fetch-site": "cross-site"}):
+        status, _ = alice.go("POST", "/app/admin/invite", form, headers=headers)
+        assert status == 403
+    for token in ("", "not-the-token"):
+        status, _ = alice.go("POST", "/app/admin/invite", {**form, "csrf": token})
+        assert status == 403
+    assert host.invites() == []
+
+    # and once it's all in order, it works; a demoted admin can't any more
+    _, page = alice.post("/app/admin/invite", **form)
+    assert "Invite made." in page and len(host.invites()) == 1
+    assert _invite_page_link(alice.get("/app/admin/invites")[1]) is not None
+    mod.grant(None, me, None)
+    _, page = alice.post("/app/admin/invite", **{**form, "name": "frank"})
+    assert "only admins make invites" in page and alice.get("/app/admin/invites")[0] == 404
+    assert len(host.invites()) == 1
+
+
+def test_operator_invites_are_logged(hosted):
+    """`coulomb-serve invite` makes the invite as the operator, in the log too."""
+    from coulomb.serve import invite_for
+
+    from .test_hosted import BASE
+
+    s, _ = hosted
+    host, mod = s.roles["/host"], s.roles["/host"].mod
+    invite_for(s.roles, BASE, "gina")
+    [inv] = host.invites()
+    entry = mod.log(newest=True, limit=1)[0]
+    assert inv["name"] == "gina" and "by" not in inv
+    assert entry["what"] == "invite" and entry["by"] is None and entry["ref"] == inv["ref"]
