@@ -1,7 +1,8 @@
 """The web front end's moderation pages (coulomb.moderation): the staff's
 (reports, decisions, staff, the log, preserved copies), an author's (what was
 decided about their content, and an appeal), and a report form anyone can
-use, signed in or not; and invites to sign up here, for owners and admins.
+use, signed in or not; and invites to sign up here (made and revoked), for
+owners and admins.
 
 Staff act as themselves: their identity is in the log. Nothing here touches
 anyone's repository; decisions change what this server carries."""
@@ -261,10 +262,12 @@ class Admin:
             f"<td>{_e(identity_text(i['by'])[:16] + '…') if i.get('by') else 'operator'}</td>"
             f"<td>{stamp(i['at']) if i.get('at') else ''}</td>"
             f"<td>{'until ' + stamp(i['until']) if i.get('until') else ''}</td>"
-            f"<td>{_e(i.get('note') or '')}</td></tr>"
+            f"<td>{_e(i.get('note') or '')}</td><td>"
+            + button(sess, "admin/uninvite", "Revoke", "/app/admin/invites", ref=i["ref"],
+                     confirm="Revoke this invite? Its link stops working.") + "</td></tr>"
             for i in self.web.host.invites())
         pending = (f"<h2>Unused invites</h2><table><tr><th>Name</th><th>Made by</th><th>Made</th><th>Expires</th>"
-                   f"<th>Note</th></tr>{rows}</table>") if rows else "<p class=muted>No unused invites.</p>"
+                   f"<th>Note</th><th></th></tr>{rows}</table>") if rows else "<p class=muted>No unused invites.</p>"
         return shown + form + pending
 
     def _make_invite(self, me: bytes | None, sess: Session | None, form: dict) -> None:
@@ -282,6 +285,12 @@ class Admin:
         host = self.web.host
         code = self.mod.invite(me, host, name, days * DAY_MS, form.get("note", ""))
         sess.invite = invite_link(self.web.public, host.key.public, code, name)
+
+    def _revoke_invite(self, me: bytes | None, form: dict) -> None:
+        """An admin takes back an unused invite (checked here and again by moderation)."""
+        if not self.mod.can(me, "invite"):
+            raise ModerationError("only admins revoke invites")
+        self.mod.revoke_invite(me, self.web.host, form.get("ref", "").strip())
 
     def _log(self, about: str = "") -> str:
         try:
@@ -395,6 +404,7 @@ class Admin:
                                               form.get("role")), "Added."),
             "admin/revoke": (lambda: mod.grant(me, parse_identity(form.get("identity", "")), None), "Removed."),
             "admin/invite": (lambda: self._make_invite(me, sess, form), "Invite made."),
+            "admin/uninvite": (lambda: self._revoke_invite(me, form), "Invite revoked."),
             "notices/appeal": (lambda: mod.report("appeal", {"kind": "decision", "decision": form.get("id", "")},
                                                   form.get("text", ""), reporter=me), "Sent."),
             "reports/server": (lambda: mod.report(form.get("kind", "other"),

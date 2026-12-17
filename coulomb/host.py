@@ -307,6 +307,16 @@ class Host(Service):
         out = [{"ref": k[4:20], **v} for k, v in self.kv.scanc(self.NS, "inv/")]
         return sorted(out, key=lambda i: i.get("at") or 0, reverse=True)
 
+    def revoke_invite(self, ref: str) -> dict | None:
+        """Take back an unused invite by its `ref` (as `invites` gives it): its
+        link stops working. The invite as it was; None if there's no such one."""
+        if not (isinstance(ref, str) and len(ref) == 16 and all(c in "0123456789abcdef" for c in ref)):
+            return None
+        got = self.kv.scanc(self.NS, "inv/" + ref)
+        if len(got) != 1 or not self.kv.delete(self.NS, got[0][0]):
+            return None
+        return {"ref": ref, **got[0][1]}
+
     def pending(self, code: bytes) -> dict | None:
         """An unused invite: {"name": the site's name, or None}; None if
         there's no such invite (used, expired)."""

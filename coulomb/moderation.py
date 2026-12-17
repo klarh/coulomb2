@@ -26,7 +26,8 @@ Staff: identities with a role, granted by the operator (the `owners`, or
 the command line, which acts as nobody) or by an admin. "admin": staff,
 invites, and everything a moderator does; "moderator": reports and
 decisions. An invite made by staff (`invite`) is in the log too: who made
-it, for what name, until when (never its code).
+it, for what name, until when (never its code); and so is one taken back
+before it's used (`revoke_invite`).
 
 Reports come from anyone (a signed-in account, or a form that needs none):
 a kind, a subject, what's wrong, and a contact if they want an answer. A
@@ -112,7 +113,7 @@ class Moderation:
 
     def can(self, iid: bytes | None, what: str) -> bool:
         """"moderate" (reports, decisions), "staff" (grant roles), "keep" (open preserved copies),
-        "invite" (make invites to sign up here)."""
+        "invite" (make and revoke invites to sign up here)."""
         r = self.role(iid)
         if what == "moderate":
             return r in ("owner", "admin", "moderator")
@@ -151,6 +152,18 @@ class Moderation:
         self._log(actor, "invite", {"kind": "invite", "name": name}, note,
                   ref=hashlib.sha256(code).hexdigest()[:16], until=self.clock() + ttl_ms)
         return code
+
+    def revoke_invite(self, actor: bytes | None, host, ref: str, note: str = "") -> dict:
+        """Take back an unused invite (`ref`: from `host.invites()`), made by
+        anyone; in the log as `actor`'s. The invite as it was."""
+        if actor is not None and not self.can(actor, "invite"):
+            raise ModerationError("only admins revoke invites")
+        inv = host.revoke_invite(ref)
+        if inv is None:
+            raise ModerationError("there's no such unused invite (used, expired or revoked)")
+        self._log(actor, "uninvite", {"kind": "invite", "name": inv.get("name")}, (note or "").strip()[:NOTE_MAX],
+                  ref=ref)
+        return inv
 
     # --- decisions --------------------------------------------------------------------------
 

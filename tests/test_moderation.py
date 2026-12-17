@@ -488,3 +488,69 @@ def test_operator_invites_are_logged(hosted):
     entry = mod.log(newest=True, limit=1)[0]
     assert inv["name"] == "gina" and "by" not in inv
     assert entry["what"] == "invite" and entry["by"] is None and entry["ref"] == inv["ref"]
+
+
+def test_admins_revoke_unused_invites(hosted):
+    """Moderation → Invites → Revoke: an owner or admin takes back an unused
+    invite (anyone's); its link stops working, and it's in the log. Nobody
+    else can, and a forged or stale form can't either."""
+    from coulomb.serve import invite_for
+
+    from .test_hosted import BASE, respond
+
+    s, alice = hosted
+    host, mod = s.roles["/host"], s.roles["/host"].mod
+    me = host.kv.getc("host", "site/alice")["iid"]
+    mod.grant(None, me, "admin")
+    _, page = alice.post("/app/admin/invite", name="hana", days="7", back="/app/admin/invites")
+    link = _invite_page_link(page)
+    code = link.split("/app/join/")[1].split("?")[0]
+    invite_for(s.roles, BASE, "ivan")  # (the operator's, from the command line)
+    hana, ivan = sorted(host.invites(), key=lambda i: i["name"])
+    _, page = alice.get("/app/admin/invites")
+    assert page.count("action=/app/admin/uninvite") == 2 and f"value='{hana['ref']}'" in page
+    assert "data-confirm=" in page
+
+    # refused: a moderator, an account that isn't staff, no session, another site, no or a wrong token
+    form = {"ref": hana["ref"], "back": "/app/"}
+    mod.grant(None, me, "moderator")
+    _, page = alice.post("/app/admin/uninvite", **form)
+    assert "only admins revoke invites" in page
+    with pytest.raises(ModerationError, match="only admins"):
+        mod.revoke_invite(me, host, hana["ref"])
+    carol = Browser(s)
+    carol.post("/app/signup", name="carol", password="horse battery")
+    _, page = carol.post("/app/admin/uninvite", **form)
+    assert "only admins revoke invites" in page
+    status, h, _ = respond(s.roles, "POST", "/app/admin/uninvite", urllib.parse.urlencode(form).encode(),
+                           {"content-type": "application/x-www-form-urlencoded"}, s.web)
+    assert status == 303 and h["Location"] == "/app/"
+    mod.grant(None, me, "admin")
+    alice.get("/app/admin/invites")
+    for headers in ({"origin": "https://evil.example"}, {"origin": "null"}, {"sec-fetch-site": "cross-site"}):
+        assert alice.go("POST", "/app/admin/uninvite", form, headers=headers)[0] == 403
+    for token in ("", "not-the-token"):
+        assert alice.go("POST", "/app/admin/uninvite", {**form, "csrf": token})[0] == 403
+    assert len(host.invites()) == 2
+
+    # what isn't an unused invite's reference changes nothing
+    for bad in ("", "zz", "0" * 16, hana["ref"][:8], hana["ref"] + "00"):
+        _, page = alice.post("/app/admin/uninvite", ref=bad, back="/app/admin/invites")
+        assert "flash err" in page
+    assert len(host.invites()) == 2
+
+    # an admin revokes one (the operator's too): gone, logged, and the link no longer signs up
+    _, page = alice.post("/app/admin/uninvite", ref=hana["ref"], back="/app/admin/invites")
+    assert "Invite revoked." in page and [i["name"] for i in host.invites()] == ["ivan"]
+    entry = mod.log(newest=True, limit=1)[0]
+    assert entry["what"] == "uninvite" and entry["by"] == me and entry["ref"] == hana["ref"]
+    assert entry["subject"] == {"kind": "invite", "name": "hana"} and mod.verify_log()[0]
+    assert "an invite for <b>hana</b>" in alice.get("/app/admin/log")[1]
+    dana = Browser(s)
+    assert "has been used or has expired" in dana.get(f"/app/join/{code}")[1]
+    _, page = dana.post("/app/signup", name="hana", password="hana's password", code=code)
+    assert "has been used or has expired" in page and host.kv.getc("host", "site/hana") is None
+    _, page = alice.post("/app/admin/uninvite", ref=hana["ref"], back="/app/admin/invites")
+    assert "no such unused invite" in page  # (twice: nothing more)
+    alice.post("/app/admin/uninvite", ref=ivan["ref"], back="/app/admin/invites")
+    assert host.invites() == [] and "No unused invites." in alice.get("/app/admin/invites")[1]
