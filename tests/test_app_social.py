@@ -91,12 +91,12 @@ def test_views_and_actions(tmp_path):
     lap.flush()
     assert "post/" + reply + ".html" not in gh.files()
 
-    # profile, with an avatar (stripped too), on every page's header
+    # profile, with an avatar (stripped too): the header's (its picture from style.css)
     prof = lap.set_profile(a, "Alice A.", "sailing", avatar=b64(jpeg(1)))
     assert prof["name"] == "Alice A." and prof["avatar"] and lap.whoami(a)["name"] == "Alice A."
     lap.flush()
     index = gh.files()["index.html"].decode()
-    assert "Alice A." in index and layout.obj(parse_object(prof["avatar"])) in index
+    assert "Alice A." in index and layout.obj(parse_object(prof["avatar"])) in gh.files()["style.css"].decode()
     assert lap.set_profile(a, remove_avatar=True)["avatar"] is None
 
 

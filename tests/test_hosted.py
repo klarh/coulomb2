@@ -248,7 +248,8 @@ def test_reply_tree_reactions_repost_quote_and_images(server):
     assert re.search(r"<div class=\"text e-content\">.*?</div>", web_card).group(0) == \
         re.search(r"<div class=\"text e-content\">.*?</div>", site_card).group(0)
     status, css = alice.get("/app/style.css")
-    assert status == 200 and css.decode().startswith(respond(server.roles, "GET", "/s/alice/style.css")[2].decode())
+    site_css = respond(server.roles, "GET", "/s/alice/style.css")[2].decode()
+    assert status == 200 and css.decode().startswith(site_css.split("span.avatar.me{background-image")[0])
 
 
 def test_the_whole_emoji_set_and_words(server):

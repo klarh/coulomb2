@@ -25,9 +25,9 @@ from coulomb.sync import Selection
 from microblog import look as look_mod
 from microblog.look import FITS, FOCUS, ROLES, Key, Schema
 from microblog.render import site_header
-from microblog.schema import ARTICLE, PRESENTATION, PROFILE
-from microblog.text import esc, identicon, render_text
-from microblog.views import CSP
+from microblog.schema import PRESENTATION, PROFILE
+from microblog.text import esc, render_text
+from microblog.views import CSP, HEADER, ME_NAME
 
 from . import schema
 from .circles import GalleryCircles, Sealed
@@ -894,28 +894,22 @@ def make_engine(store, me: bytes, page_target: int = PAGE_TARGET) -> Engine:
         return (f'<a class="{cls}" href="{esc(rel + "gallery/" + t["post"])}"><img class="{icls}" '
                 f'src="{esc(rel + im["src"])}" alt="{esc(im["alt"])}"{size} loading=lazy>{n}{cap}</a>')
 
-    @eng.rule("gallery.me@1")
-    def about_me(ctx: Ctx, _=None) -> dict:
-        """What the header shows: {"name", "bio", "avatar" (its path on the site, or None)},
-        and "articles": whether the site has an Articles section."""
-        out = {"name": ctx.get("gallery.name@1", me), "bio": None, "avatar": None}
-        for k, _ in reversed(ctx.range("time", *prefix_range(time_prefix(PROFILE)), owner=me)):
-            e = ctx.entity(entity_of_key(k))
-            if e and e.live and e.record and isinstance(e.record.get("name"), str):
-                bio, av = e.record.get("bio"), e.record.get("avatar")
-                out.update(bio=bio[:400] if isinstance(bio, str) else None,
-                           avatar=layout.obj(av) if isinstance(av, bytes) else None)
-                break
-        out["articles"] = bool(ctx.range("time", *prefix_range(time_prefix(ARTICLE)), owner=me, limit=1))
-        return out
+    def about_me(ctx: Ctx, fresh: bool) -> dict:
+        """What the header shows, as the site's other pages do (microblog.views.site_me: as of
+        when the page is drawn, but for `fresh`, the grid's newest page): {"name", "bio",
+        "articles"}."""
+        h = ctx.config(HEADER, None, lazy=not fresh)
+        h = h if isinstance(h, dict) else {}
+        return {"name": str(h.get("name") or ctx.get("gallery.name@1", me))[:80],
+                "bio": h["bio"][:400] if isinstance(h.get("bio"), str) else None, "articles": bool(h.get("articles"))}
 
-    def shell(ctx: Ctx, title: str, depth: int, body: str) -> str:
+    def shell(ctx: Ctx, title: str, depth: int, body: str, fresh: bool = False) -> str:
         """A gallery page: the site's own header (as its other sections' pages: Pictures is
-        the current tab), and the site's stylesheet with the gallery's after it."""
+        the current tab; my picture from the site's style.css), and the site's stylesheet with
+        the gallery's after it."""
         rel = "../" * depth  # (to the site's root)
-        who = ctx.get("gallery.me@1")
-        avatar = (f'<img class="avatar u-photo" src="{esc(rel + who["avatar"])}" width=56 height=56 alt="">'
-                  if who["avatar"] else identicon(me, 56))
+        who = about_me(ctx, fresh)
+        avatar = '<span class="avatar me av56" aria-hidden=true></span>'
         shown = ["posts", *(["articles"] if who["articles"] else []), "pictures", "tags"]
         return (f'<!doctype html><html lang=en><meta charset=utf-8>'
                 f'<meta name=viewport content="width=device-width,initial-scale=1">'
@@ -923,7 +917,7 @@ def make_engine(store, me: bytes, page_target: int = PAGE_TARGET) -> Engine:
                 f'<title>{esc(title or who["name"])} · Pictures</title><link rel=stylesheet href="{rel}style.css">'
                 f'<link rel=stylesheet href="{rel}gallery/style.css"><script defer src="{rel}site.js"></script>'
                 + site_header(rel, who["name"], avatar, who["bio"], shown, "pictures")
-                + f"<main>{body}</main></html>")
+                + f"<main>{body.replace(ME_NAME, esc(who['name']))}</main></html>")  # (my name: as this page says it)
 
     def grid_html(ctx: Ctx, start: bytes | None, depth: int) -> str:
         rel = "../" * depth
@@ -939,7 +933,7 @@ def make_engine(store, me: bytes, page_target: int = PAGE_TARGET) -> Engine:
                 if d["older"] is not None else ""
             body = (f'<div class=grid>{"".join(tile_html(t, rel) for t in d["tiles"])}</div>'
                     f"<nav class=pager><span>{newer_a}</span><span>{older_a}</span></nav>")
-        return shell(ctx, "", depth, body)
+        return shell(ctx, "", depth, body, depth == 1)  # (the newest page follows who the site is)
 
     @eng.rule("gallery.head@1")
     def head(ctx: Ctx, _=None):
@@ -984,7 +978,7 @@ def make_engine(store, me: bytes, page_target: int = PAGE_TARGET) -> Engine:
         def comment_html(c: Entity) -> str:
             sub = "".join(comment_html(r) for r in answers.get(c.id, []))
             return (f"<div class=comment id=c{object_text(c.id)[-12:]}><span class=who>"
-                    f"{esc(ctx.get('gallery.name@1', c.owner))}</span> {when(c.created)}"
+                    f"{ME_NAME if c.owner == me else esc(ctx.get('gallery.name@1', c.owner))}</span> {when(c.created)}"
                     f"{render_text(c.record.get('text') or '')}{reactions_html(ctx, c.id)}"
                     + (f"<div class=replies>{sub}</div>" if sub else "") + "</div>")
 

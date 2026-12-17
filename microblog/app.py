@@ -24,7 +24,7 @@ from __future__ import annotations
 import hashlib
 from dataclasses import dataclass
 
-from coulomb import keep, media
+from coulomb import keep, layout, media
 from coulomb import mentions as core_mentions
 from coulomb.app import App as Host
 from coulomb.box import BoxError
@@ -49,8 +49,8 @@ from . import look as look_mod
 from . import schema, syndication
 from .schema import ARTICLE, LIKE, POST, PRESENTATION, PROFILE, REACT, REPOST, WRITTEN, first_oid, link_targets
 
-PAGE_CONFIG = {"microblog.webmention", "microblog.bridgy", "microblog.features_off", "microblog.look_defaults",
-               "microblog.nav_gallery"}  # (in every page: a change re-renders all, as a profile change does)
+PAGE_CONFIG = {"microblog.webmention", "microblog.bridgy", "microblog.features_off",
+               "microblog.look_defaults"}  # (in every page: a change re-renders all)
 SETTINGS, MUTE = "microblog.settings@1", "microblog.mute@1"
 DRAFT = "microblog.draft@1"  # {"text", "reply_to"?, "quote"?} in the box
 LABELER = "microblog.labeler@1"  # {"who", "locations", "actions": {value: action}} in the box (C.A.5)
@@ -58,7 +58,7 @@ OWN_TYPES = (SETTINGS, MUTE, DRAFT, LABELER)  # (in the own box: `_mine`)
 from . import render
 from .text import FEATURES
 from .render import FEED_DEPTH, FEED_WIDTH, HEART, TREE_DEPTH
-from .views import ATOM_ENTRIES, make_engine, post_path
+from .views import ATOM_ENTRIES, HEADER, make_engine, post_path
 
 DAY_MS = 86_400_000
 KEPT = keep.Kind("public_text", "Posts you follow", False, sizes=False)  # (a time window read of each follow)
@@ -122,8 +122,20 @@ class Microblog:
         self.store.set_config("microblog.base_url", locs[0] if locs else None)
         self._syndication_config(self.settings()["syndication"])
         self._look_config(self.settings()["look"])
-        if self.store.state("microblog.has_articles") is None:  # (as the site was published: before a change here)
-            self.store.set_state("microblog.has_articles", self._has_articles())
+
+    def _header_config(self):
+        """Who the site is, as its pages' headers say (views.HEADER): my name, bio and picture,
+        and its sections. Pages read it lazily (as of when each is drawn); only the lists'
+        newest pages, the feeds and style.css follow it, so changing it re-renders those."""
+        e = self.profile_entity()
+        rec = (e.record if e is not None else None) or {}
+        av = rec.get("avatar")
+        h = {"name": rec["name"][:80] if isinstance(rec.get("name"), str) else None,
+             "bio": rec["bio"][:400] if isinstance(rec.get("bio"), str) else None,
+             "avatar": layout.obj(av) if isinstance(av, bytes) else None,
+             "articles": self._has_articles(), "gallery": bool(self.store.config("microblog.nav_gallery"))}
+        if self.store.config(HEADER) != h:
+            self.store.set_config(HEADER, h)
 
     def _has_articles(self) -> bool:
         """Whether my site has an Articles section (its tab is in every page's header)."""
@@ -1116,7 +1128,9 @@ class Microblog:
         if d["state"] != "ok":
             return out
         self._moderate(out, eid)
-        out.update(kind=d["kind"], name=d["name"], created=d["created"] or 0,
+        # (the site draws my name as of each page; the app, as it is now)
+        out.update(kind=d["kind"], name=self.name(self.me) if d["owner"] == self.me else d["name"],
+                   created=d["created"] or 0,
                    avatar=object_text(self._avatar_id(d["owner"])) if self._avatar_id(d["owner"]) else None)
         if d["kind"] == "repost":
             out["target"] = self.card(d["target"], nested, viewer) if d["target"] else None
@@ -1124,7 +1138,9 @@ class Microblog:
         e = self.store.entity(eid)
         rec = e.record if e is not None and e.live and e.record else {}
         mine = owner_of(eid) == self.me
-        out.update(edited=d["edited"], title=d.get("title"), text=d["text"], tags=d["tags"], reply_name=d["reply_name"],
+        reply_name = self.name(self.me) if d["reply_to"] is not None and owner_of(d["reply_to"]) == self.me \
+            else d["reply_name"]
+        out.update(edited=d["edited"], title=d.get("title"), text=d["text"], tags=d["tags"], reply_name=reply_name,
                    hints=d.get("hints") or {}, syntax=d.get("syntax") or [], features=eng.get("microblog.features@1") if d.get("syntax") else [],
                    look=look_mod.card_look(rec, mine, eng.get("microblog.presented@1", eid),
                                            self.store.config("microblog.look_defaults") if mine else None,
@@ -1215,6 +1231,7 @@ class Microblog:
         """Bring the rendered site in the device's files up to date; returns
         what changed. Only pages whose inputs changed are re-rendered."""
         self._look_config(self.settings()["look"])  # (another device may have changed it)
+        self._header_config()
         routed = self._routed()
         changes = self._render_routed() if routed else self.engine.sync_outputs("microblog.site@1")
         self.host.write_site(self, changes, remote_deletes=routed)
@@ -1237,15 +1254,11 @@ class Microblog:
         eng.refresh()
         mans, files, dels, full = eng.routes(changed)
         full = full or any(kind == "config" and m in PAGE_CONFIG for _r, kind, m, _k in log)  # (in every page)
-        # the Articles tab, in every page's header, comes with the first article and goes with the last
-        # (were it not known here: any change to my articles may have been one)
-        arts, was = self._has_articles(), st.state("microblog.has_articles")
-        if arts != was and (was is not None or any(m == "time" and k.startswith(time_prefix(ARTICLE)) for m, k in changed)):
-            full = True
+        if any(kind == "config" and m == HEADER for _r, kind, m, _k in log):  # (who the site is: what follows it)
+            files = [*files, *eng.head_files()]
         out = eng.sync_routed(mans, files, dels)  # (also when full: what's gone goes, which only routes know here)
-        if full:  # a change every page shows (profile): the whole site, once
+        if full:  # a change every page shows: the whole site, once
             out.update(eng.sync_outputs("microblog.site@1"))
-        st.set_state("microblog.has_articles", arts)
         return out
 
     def after_publish(self):

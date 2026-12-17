@@ -2,6 +2,8 @@
 rounds, parallel pushes with and without compare-and-swap, shallow phones that
 build and publish, and readers that tolerate sibling checkpoints."""
 
+import re
+
 import pytest
 
 from coulomb import layout
@@ -263,6 +265,14 @@ def site_on_host(world, name):
             if p.is_file() and not str(p.relative_to(root)).startswith(("coulomb/", ".coulomb"))}
 
 
+def differing(got: dict, want: dict) -> list[str]:
+    """The paths whose files differ, a page's header aside: it's who the site was when the
+    page was drawn (microblog.views.site_me), so it may be older on one device than another."""
+    def body(b):
+        return re.sub(rb'<header class="site[^>]*>.*?</header>', b"", b, count=1, flags=re.S) if b is not None else None
+    return sorted(p for p in set(got) | set(want) if body(got.get(p)) != body(want.get(p)))
+
+
 def test_shallow_phone_renders_exactly_the_full_site(world):
     import random
 
@@ -316,7 +326,7 @@ def test_shallow_phone_renders_exactly_the_full_site(world):
         lap.sync()
         lap.render()
         got, want = site_on_host(world, "alice"), lap.site_files()
-        bad = sorted(p for p in set(got) | set(want) if got.get(p) != want.get(p))
+        bad = differing(got, want)
         assert not bad, (f"round {rnd}", ops, [(p, p in got, p in want) for p in bad])
         bob.sync()  # bob answers deep in a thread: the phone's next sync must re-render the pages above it
         if mine:
@@ -330,8 +340,8 @@ def test_shallow_phone_renders_exactly_the_full_site(world):
 
 def test_shallow_phone_renders_articles_exactly(world):
     """Articles on a shallow device: the Articles section (articles.html and its pages) and its
-    tab in every page's header; each change rendered by routes alone, to exactly what a full
-    render gives. The section goes with the last article (every page's header: the whole site)."""
+    tab in the headers; each change rendered by routes alone, to exactly what a full render
+    gives, the last article's going too (articles.html stays: older pages' tabs link to it)."""
     from microblog.app import App
 
     lap = App(world.identity("alice"), world.fetcher)
@@ -353,9 +363,9 @@ def test_shallow_phone_renders_articles_exactly(world):
         lap.sync()
         lap.render()
         got, want = site_on_host(world, "alice"), lap.site_files()
-        bad = sorted(p for p in set(got) | set(want) if got.get(p) != want.get(p))
+        bad = differing(got, want)
         assert not bad, (label, [(p, p in got, p in want) for p in bad])
-        assert ("articles.html" in want) == bool(arts) and (b">Articles</a>" in want["index.html"]) == bool(arts)
+        assert "articles.html" in want and (b">Articles</a>" in want["index.html"]) == bool(arts)
         return want
 
     for rnd, op in enumerate(["add", "post", "edit", "del"] + ["add"] * 18 + ["del", "edit"]):
@@ -377,5 +387,51 @@ def test_shallow_phone_renders_articles_exactly(world):
         papp.repo.delete(eid)
         arts.remove(eid)
     phone.sync_publish(world.fetcher, host, render=render(papp), backoff=0)
+    assert papp._routed()
     want = check("none left")
-    assert not any(p.startswith("articles/") for p in want)
+    assert not any(p.startswith("articles/") for p in want) and b"No articles yet." in want["articles.html"]
+
+
+def test_a_profile_change_renders_only_what_follows_it(world):
+    """Who the site is (name, bio, picture) is in every page's header, but a change to it
+    re-renders only the lists' newest pages, the feeds and style.css (the picture: every page
+    draws it from there); other pages keep what they had until drawn again for another reason."""
+    from microblog.app import App
+
+    from .test_look import png
+
+    lap = App(world.identity("alice"), world.fetcher)
+    lap.set_profile("Alice", "first bio")
+    host = world.host("alice")
+    for i in range(40):
+        lap.post(f"post {i} #t{i % 3}")
+    world.publish_app(lap, "alice")
+    before = site_on_host(world, "alice")
+    lap.set_profile("Alicia", "second bio", png(8, 8))
+    world.publish_app(lap, "alice")
+    after = site_on_host(world, "alice")
+    changed = sorted(p for p in after if after[p] != before.get(p) and not p.startswith("coulomb/"))
+    assert changed == ["articles.html", "feed.json", "feed.xml", "index.html", "style.css", "tags.html"], changed
+    assert b"Alicia" in after["index.html"] and b"second bio" in after["index.html"]
+    old = next(p for p in after if p.startswith("page/"))
+    assert b"Alice" in after[old] and b"Alicia" not in after[old]  # (as it was drawn)
+    assert b'<span class="avatar me av56"' in after[old] and b"<img class=avatar" not in after[old]
+    css = after["style.css"].decode()
+    assert "span.avatar.me{background-image:url(" in css and "data:image/svg" not in css
+    pic = css.split("span.avatar.me{background-image:url(\"")[1].split("\"")[0]
+    assert (world.hosts["alice"].root / pic).read_bytes()[:4] == b"\x89PNG"  # (the picture's published there)
+
+    phone = join(world, lap.repo, "phone")  # (a shallow device: routes alone)
+    phone.bootstrap(world.fetcher)
+    papp = App(phone, world.fetcher)
+    papp.sync()
+    papp.set_profile("Ally")
+    phone.sync_publish(world.fetcher, host, render=lambda _r: papp.render(), backoff=0)
+    assert papp._routed()
+    lap.repo.refresh(world.fetcher)
+    lap.sync()
+    lap.render()
+    got, want = site_on_host(world, "alice"), lap.site_files()
+    bad = sorted(p for p in set(got) | set(want) if got.get(p) != want.get(p))
+    assert not bad, bad
+    assert b"Ally" in got["index.html"] and b"Ally" not in got[old]

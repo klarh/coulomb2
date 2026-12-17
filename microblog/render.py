@@ -21,7 +21,7 @@ from __future__ import annotations
 from datetime import UTC, datetime
 
 from .look import classes as look_classes
-from .text import esc, first_paragraph, render_text
+from .text import esc, first_paragraph, identicon, render_text
 
 TREE_DEPTH = 8
 FEED_DEPTH, FEED_WIDTH = 3, 3  # (a feed's reply trees: levels, and replies a level)
@@ -323,6 +323,19 @@ def site_header(rel: str, name: str, avatar: str, bio: str | None, shown, here: 
             f'<nav class=site aria-label=Sections>{tabs}<a class=feed href="{rel}feed.xml">Atom</a></nav></header>')
 
 
+
+def my_avatar_css(path: str | None, me: bytes) -> str:
+    """How every page draws the site's own picture (`<span class="avatar me">`): the picture of
+    the moment, from style.css (a new one changes this file only), or its identicon."""
+    from urllib.parse import quote
+
+    if path:
+        src = f'url("{path}")'
+    else:
+        svg = identicon(me, 56).replace("<svg class=avatar ", "<svg ", 1)
+        src = f'url("data:image/svg+xml,{quote(svg, safe="")}")'
+    return f"span.avatar.me{{background-image:{src}}}"
+
 CSS = """\
 :root{--fg:#1d2329;--muted:#66717c;--line:#e3e7eb;--bg:#fff;--accent:#2a6fdb;--card:#f7f9fa;
 --chip:#eef2f6;--chip-mine:#dce8fb;--err:#b42318;--ok:#256c37}
@@ -342,6 +355,8 @@ header.site nav.site a[aria-current=page]{background:var(--chip-mine);color:var(
 header.site nav.site a.feed{font-size:.8rem}
 nav.site .end{margin-left:auto}nav.site input[type=search]{margin-left:auto;font:inherit;padding:.2rem .5rem;
 border:1px solid var(--line);border-radius:1rem;background:transparent;color:inherit;width:10rem}
+span.avatar.me{display:inline-block;background:center/cover no-repeat var(--line)}
+.av40{width:40px;height:40px}.av56{width:56px;height:56px}.av32{width:32px;height:32px}
 mark{background:color-mix(in srgb,var(--accent) 25%,transparent);color:inherit}.avatar{border-radius:50%;flex:none;object-fit:cover}
 article.card{display:flex;gap:.7rem;padding:.9rem 0;border-bottom:1px solid var(--line)}
 article.card .body{min-width:0;flex:1}.meta{color:var(--muted);font-size:.85rem}.meta b{color:var(--fg)}

@@ -14,7 +14,7 @@ from microblog.app import App
 from microblog.text import first_paragraph, render_text, syntax_in
 from microblog.views import post_path
 
-from .test_multidevice import join, site_on_host
+from .test_multidevice import differing, join, site_on_host
 
 
 def png(w, h):
@@ -231,5 +231,5 @@ def test_shallow_phone_renders_looks_like_the_full_site(world):
         lap.sync()
         lap.render()
         got, want = site_on_host(world, "alice"), lap.site_files()
-        bad = sorted(p for p in set(got) | set(want) if got.get(p) != want.get(p))
+        bad = differing(got, want)
         assert not bad, (i, bad)

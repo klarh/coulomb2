@@ -70,6 +70,9 @@ from .schema import (
 from .site_js import SITE_JS
 from .text import FEATURES, esc, identicon, render_text
 
+ME_NAME = "\ue000me\ue000"  # (my name in a card: the page it's on puts in its own, `page`)
+HEADER = "microblog.site_header"  # (config: who the site is, as its pages' headers say: App sets it)
+_SAFE_PATH = re.compile(r"[A-Za-z0-9._/-]{1,200}")
 PAGE_TARGET = 16  # power of two: pages are runs between keys with mark_level >= log2(target)
 ATOM_ENTRIES = 20
 BRIDGY_FED = "https://fed.brid.gy/"  # (bridges a site to the fediverse and Bluesky: see syndication)
@@ -192,7 +195,21 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
                     return locs[0]
         return None
 
+    def site_me(ctx: Ctx, fresh: bool = False) -> dict:
+        """Who the site is, as its pages say ({"name", "bio", "articles", "gallery"}: App sets
+        HEADER). Read lazily, so a page keeps what it was drawn with until it's drawn again for
+        another reason; `fresh`: the pages that follow it (the lists' newest pages, the feeds)."""
+        h = ctx.config(HEADER, None, lazy=not fresh)
+        if not isinstance(h, dict):  # (an engine without an app to set it: from the profile)
+            prof = ctx.get("microblog.profile@1", me)
+            return {"name": prof["name"], "bio": prof["bio"], "articles": False, "gallery": False}
+        return {"name": str(h.get("name") or identity_text(me)[:12] + "…")[:80],
+                "bio": h["bio"][:400] if isinstance(h.get("bio"), str) else None,
+                "articles": bool(h.get("articles")), "gallery": bool(h.get("gallery"))}
+
     def avatar_html(ctx: Ctx, owner: bytes, depth: int, size: int = 40) -> str:
+        if owner == me:  # (mine: drawn by style.css, which names the picture of the moment)
+            return f'<span class="avatar me av{size}" aria-hidden=true></span>'
         av = ctx.get("microblog.profile@1", owner)["avatar"]
         if av:
             return f'<img class=avatar src="{_rel(depth)}{esc(av)}" width={size} height={size} alt="">'
@@ -207,7 +224,7 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
 
     # --- cards --------------------------------------------------------------------------
 
-    @eng.rule("microblog.card-data@1", revision=2)
+    @eng.rule("microblog.card-data@1", revision=3)
     def card_data(ctx: Ctx, eid: bytes):
         """What a post (or article, or repost) card shows, independent of where it's shown:
         the static pages render it as HTML (`card@1`), the app natively.
@@ -219,7 +236,7 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
         base = {"id": eid, "owner": owner_of(eid)}
         if e is None or not e.live or e.record is None:
             return {**base, "state": "deleted" if e is not None and not e.live else "missing"}
-        prof = ctx.get("microblog.profile@1", e.owner)
+        prof = {"name": ME_NAME, "avatar": None} if e.owner == me else ctx.get("microblog.profile@1", e.owner)
         out = {**base, "state": "ok", "name": prof["name"], "avatar": prof["avatar"], "created": e.created}
         if e.record.get("type") == REPOST:
             return {**out, "kind": "repost", "target": first_oid(e.record, "repost")}
@@ -231,7 +248,8 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
                 "text": text if isinstance(text, str) else "",
                 "tags": [t for t in link_targets(e.record, "tag") if isinstance(t, str)],
                 "at": at_map(e.record), "embeds": embeds, "reply_to": parent,
-                "reply_name": ctx.get("microblog.profile@1", owner_of(parent))["name"] if parent else None,
+                "reply_name": (ME_NAME if owner_of(parent) == me else
+                               ctx.get("microblog.profile@1", owner_of(parent))["name"]) if parent else None,
                 "quote": first_oid(e.record, "quote")}
 
     @eng.rule("microblog.counts@1", revision=3)
@@ -348,24 +366,19 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
 
     # --- page chrome --------------------------------------------------------------------
 
-    @eng.rule("microblog.has-articles@1")
-    def has_articles(ctx: Ctx, _=None) -> bool:
-        """Whether my site has an Articles section (every page's header shows its tab)."""
-        return bool(ctx.range("time", *prefix_range(time_prefix(ARTICLE)), owner=me, limit=1))
-
-    def sections(ctx: Ctx) -> list[str]:
-        return ["posts", *(["articles"] if ctx.get("microblog.has-articles@1") else []),
-                *(["pictures"] if ctx.config("microblog.nav_gallery") else []), "tags"]
-
-    def page(ctx: Ctx, title: str, body: str, depth: int, here: str = "posts") -> str:
+    def page(ctx: Ctx, title: str, body: str, depth: int, here: str = "posts", fresh: bool = False) -> str:
+        """A page's chrome. Its header (who, the sections' tabs) is as of when it's drawn
+        (`site_me`), but for the picture (style.css's)."""
         rel = _rel(depth)
-        prof = ctx.get("microblog.profile@1", me)
+        prof = site_me(ctx, fresh)
+        shown = ["posts", *(["articles"] if prof["articles"] else []), *(["pictures"] if prof["gallery"] else []),
+                 "tags"]
         # discovery for the open web (microblog.syndication): where webmentions go, and a
         # bridge's link when the site is bridged
         wm = ctx.config("microblog.webmention")
         extra = f'<link rel=webmention href="{esc(wm)}">' if wm else ""
         bridge = f'<a class=u-bridgy-fed href="{BRIDGY_FED}" hidden></a>' if ctx.config("microblog.bridgy") else ""
-        avatar = avatar_html(ctx, me, depth, 56).replace("<img class=avatar", '<img class="avatar u-photo"', 1)
+        avatar = avatar_html(ctx, me, depth, 56)
         return (
             f'<!doctype html><html lang=en><meta charset=utf-8>'
             f'<meta name=viewport content="width=device-width,initial-scale=1">'
@@ -375,8 +388,8 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
             f'<script defer src="{rel}site.js"></script>'
             f'<link rel=alternate type="application/atom+xml" href="{rel}feed.xml">'
             f'<link rel=alternate type="application/feed+json" href="{rel}feed.json">{extra}'
-            + render.site_header(rel, prof["name"], avatar, prof["bio"], sections(ctx), here)
-            + f'<main>{body}{bridge}</main></html>'
+            + render.site_header(rel, prof["name"], avatar, prof["bio"], shown, here)
+            + f'<main>{body.replace(ME_NAME, esc(prof["name"]))}{bridge}</main></html>'
         )
 
     # --- paged lists --------------------------------------------------------------------
@@ -519,8 +532,8 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
                                      rest=max(0, len(kids) - FEED_WIDTH) if deeper else 0))
         return {"html": "".join(out), "ids": ids}
 
-    def list_chrome(ctx: Ctx, spec, body: str, depth: int) -> str:
-        title = ctx.get("microblog.profile@1", me)["name"]
+    def list_chrome(ctx: Ctx, spec, body: str, depth: int, fresh: bool = False) -> str:
+        title = site_me(ctx, fresh)["name"]
         head = ""
         if spec[0] == "tag":
             title += f" · #{spec[1]}"
@@ -528,7 +541,7 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
         elif spec[0] == "articles":
             title += " · Articles"
         here = {"feed": "posts", "tag": "tags", "articles": "articles"}[spec[0]]
-        return page(ctx, title, f"<div class=page>{head}{body}</div>", depth, here)
+        return page(ctx, title, f"<div class=page>{head}{body}</div>", depth, here, fresh)
 
     @eng.rule("microblog.page@1", revision=1)
     def list_page(ctx: Ctx, key):
@@ -543,8 +556,8 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
         start = ctx.get("microblog.list-start@1", spec)
         if start is None:
             return list_chrome(ctx, spec, f"<p class=gone>No {'articles' if spec[0] == 'articles' else 'posts'} yet.</p>",
-                               depth)
-        return list_chrome(ctx, spec, list_body(ctx, spec, start, depth), depth)
+                               depth, spec[0] != "tag")
+        return list_chrome(ctx, spec, list_body(ctx, spec, start, depth), depth, spec[0] != "tag")  # (a tag's: lazily)
 
     # --- post pages ---------------------------------------------------------------------
 
@@ -597,7 +610,7 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
         e = ctx.entity(eid)
         t = ctx.get("microblog.thread@1", eid)
         anc = "".join(ctx.get("microblog.card@1", [p, 1, False]) for p in t["ancestors"])
-        title = ctx.get("microblog.profile@1", me)["name"]
+        title = site_me(ctx)["name"]
         if e is not None and e.live and e.record:
             title += ": " + str(e.record.get("title") or e.record.get("text", ""))[:60]
         n = ctx.get("microblog.tree-size@1", [eid, 0])
@@ -636,7 +649,7 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
     def tags_page(ctx: Ctx, _):
         ts = ctx.get("microblog.tags@1")
         items = "".join(f'<li><a href="tag/{tag_slug(t)}.html">#{esc(t)}</a> ({n})</li>' for t, n in ts.items())
-        return page(ctx, "Tags", f'<div class=page><h2>Tags</h2><ul class=tags>{items}</ul></div>', 0, "tags")
+        return page(ctx, "Tags", f'<div class=page><h2>Tags</h2><ul class=tags>{items}</ul></div>', 0, "tags", True)
 
     # --- Atom ---------------------------------------------------------------------------
 
@@ -659,7 +672,7 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
     def atom(ctx: Ctx, _):
         base = ctx.config("microblog.base_url") or ""
         hub = ctx.config("microblog.websub_hub")
-        prof = ctx.get("microblog.profile@1", me)
+        prof = site_me(ctx, True)
         entries, updated = [], None
         for e, ts, text in feed_posts(ctx):
             updated = max(updated or ts, ts)
@@ -680,7 +693,7 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
         """JSON Feed 1.1 (jsonfeed.org): the Atom feed's posts, for readers that prefer JSON."""
         base = ctx.config("microblog.base_url") or ""
         hub = ctx.config("microblog.websub_hub")
-        prof = ctx.get("microblog.profile@1", me)
+        prof = site_me(ctx, True)
         feed = {"version": "https://jsonfeed.org/version/1.1", "title": prof["name"],
                 "authors": [{"name": prof["name"], **({"url": base} if base else {})}],
                 "items": [{"id": f"urn:coulomb:{object_text(e.id)}", "url": base + post_path(e.id),
@@ -694,9 +707,13 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
 
     # --- the site manifest --------------------------------------------------------------
 
-    @eng.rule("microblog.static@1", revision=3)
+    @eng.rule("microblog.static@1", revision=4)
     def static(ctx: Ctx, name: str):
-        return {"style.css": CSS, "site.js": SITE_JS, ".nojekyll": ""}[name]
+        if name == "style.css":  # (and my picture of the moment: every page draws it from here)
+            h = ctx.config(HEADER, None)
+            av = h.get("avatar") if isinstance(h, dict) and isinstance(h.get("avatar"), str) else None
+            return CSS + render.my_avatar_css(av if av and _SAFE_PATH.fullmatch(av) else None, me)
+        return {"site.js": SITE_JS, ".nojekyll": ""}[name]
 
     # --- search data (site.js reads it; the pages work without) ---------------------------
 
@@ -730,8 +747,7 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
                  ".nojekyll": ["microblog.static@1", ".nojekyll"]}
         subs = [["microblog.feed-files@1", start] for _n, start in ctx.get("microblog.pages@1", ["feed"])]
         subs += [["microblog.tag-files@1", t] for t in ctx.get("microblog.tags@1")]
-        if ctx.get("microblog.has-articles@1"):
-            subs.append(["microblog.articles-files@1", None])
+        subs.append(["microblog.articles-files@1", None])  # (articles.html always: old pages' tabs link to it)
         return {"files": files, "subs": subs}
 
     @eng.rule("microblog.articles-files@1")
@@ -825,8 +841,8 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
 
         def list_change(spec, prefix, suffix):
             """`suffix` was added to, removed from, or changed in list `spec`."""
-            if spec[0] != "feed" and not store.range(spec_map(spec), *prefix_range(prefix), owner=me, limit=1):
-                # the tag (or every article) is gone: its files go (pages started at removed boundaries go below)
+            if spec[0] == "tag" and not store.range(spec_map(spec), *prefix_range(prefix), owner=me, limit=1):
+                # the tag is gone: its files go (pages started at removed boundaries go below)
                 dels.add(_head_path(spec))
                 dels.add(_list_path(spec, page_name(b"")))
             else:
@@ -918,8 +934,9 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
             if map_ == "time":
                 t = _time_type(k)
                 if t == PROFILE:
-                    if own:
-                        full = True  # every page's header
+                    if own:  # (its pages draw it as of when they're drawn: only those that follow it)
+                        for path, rule, key in head_files():
+                            add_file(path, rule, key)
                     else:
                         author_cards(owner_of(eid))
                 elif t in (*WRITTEN, REPOST):
@@ -964,7 +981,15 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
         """Start of the page holding the keys just below `suffix`."""
         return eng.get("microblog.page-of@1", [spec, suffix, True]) if suffix else b""
 
+    def head_files() -> list[tuple]:
+        """The files that follow who the site is (HEADER) as it changes: the lists' newest
+        pages, the feeds, and style.css (its picture); every other page keeps what it had."""
+        return [("index.html", "microblog.list-head@1", ["feed"]), ("articles.html", "microblog.list-head@1", ["articles"]),
+                ("tags.html", "microblog.tags-page@1", None), ("feed.xml", "microblog.atom@1", None),
+                ("feed.json", "microblog.jsonfeed@1", None), ("style.css", "microblog.static@1", "style.css")]
+
     eng.routes = routes
+    eng.head_files = head_files
 
     # --- private, local-only views (never published) ------------------------------------
 
