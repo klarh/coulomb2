@@ -74,7 +74,7 @@ from microblog import render
 from microblog.schema import TEXT_MAX as PREVIEW_MAX
 from microblog.text import render_text
 
-from . import choices, pwa, web_metrics
+from . import choices, pwa, web_look, web_metrics
 from .browser_device import BrowserDevice, LeaseError, Reads
 from .controller import Client
 from .secrets import (
@@ -2531,4 +2531,4 @@ MOD_CSS = (  # (web_admin's: a report, a decision, a notice; their forms in a ro
 STYLE = (render.CSS + render.APP_CSS + "main h2{font-size:1.05rem;margin:1.2rem 0 .4rem}"
          "main>h2:first-child{margin-top:.8rem}" ".person-tabs{display:flex;gap:.9rem;margin:.2rem 0 .6rem}.person-tabs a{text-decoration:none}"
          ".person-tabs a.on{font-weight:600}" + render.PICKER_CSS + CHAT_CSS + GALLERY_CSS + NAV_CSS + RAIL_CSS + LIVE_CSS + MOD_CSS
-         + web_metrics.CSS).encode()
+         + web_look.CSS + web_metrics.CSS).encode()

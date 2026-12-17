@@ -1118,7 +1118,7 @@ class Microblog:
         rec = e.record if e is not None and e.live and e.record else {}
         mine = owner_of(eid) == self.me
         out.update(edited=d["edited"], title=d.get("title"), text=d["text"], tags=d["tags"], reply_name=d["reply_name"],
-                   syntax=d.get("syntax") or [], features=eng.get("microblog.features@1") if d.get("syntax") else [],
+                   hints=d.get("hints") or {}, syntax=d.get("syntax") or [], features=eng.get("microblog.features@1") if d.get("syntax") else [],
                    look=look_mod.card_look(rec, mine, eng.get("microblog.presented@1", eid),
                                            self.store.config("microblog.look_defaults") if mine else None,
                                            reader=self.reader_look()),

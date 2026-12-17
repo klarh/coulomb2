@@ -16,6 +16,7 @@ from microblog import render
 from microblog.schema import REACTION_MAX
 from microblog.text import esc
 
+from . import web_look
 from .directory import Directory
 from .profile_common import _unhidden
 from .webpage import (
@@ -125,7 +126,7 @@ class Social(Part):
             "repost": (lambda: p().repost(form["id"], True), None),
             "unrepost": (lambda: p().repost(form["id"], False), None),
             "delete": (lambda: p().delete(form["id"]), "Deleted."),
-            "edit": (lambda: p().edit_post(form["id"], _text(form, "text")), "Saved."),
+            "edit": (lambda: self._do_edit(acct, form), "Saved."),
             "mute": (lambda: p().mute(form["identity"], form.get("on") != "0"), None),
             "label": (lambda: p().label(form["subject"], form.get("value", ""), form.get("on") != "0",
                                         form.get("note") or None), None),
@@ -157,9 +158,19 @@ class Social(Part):
                 raise ValueError(f"{fname}: only PNG, JPEG, GIF and WebP images up to "
                                  f"{IMAGE_MAX // (1024 * 1024)} MB")
         alts = pics_alts(form, len(images))
+        looks = web_look.image_looks(form, len(images), feed=True)
         acct.p.post(text, form.get("reply_to") or None, form.get("quote") or None,
-                    [{"data": base64.b64encode(d).decode(), "alt": a} for (_, _, d), a in zip(images, alts, strict=True)],
-                    circle=form.get("circle") or None)
+                    [{"data": base64.b64encode(d).decode(), "alt": a, **({"look": lk} if lk else {})}
+                     for (_, _, d), a, lk in zip(images, alts, looks, strict=True)],
+                    circle=form.get("circle") or None, hints=web_look.feed_hints(form) or None)
+
+    def _do_edit(self, acct: Account, form: dict):
+        c = acct.p.view(["post", form["id"]])["focus"]
+        if not c or c.get("state") != "ok" or not c.get("mine") or c.get("kind") == "repost":
+            raise ValueError("not a post of yours")
+        n = len(c.get("embeds") or [])
+        acct.p.edit_post(form["id"], _text(form, "text"), web_look.feed_hints(form, c.get("hints")),
+                         web_look.image_looks(form, n, feed=True) if n else None)
 
     def _react(self, acct: Account, form: dict):
         key, on = _reaction(form), form.get("on") == "1"
@@ -270,10 +281,17 @@ class Social(Part):
         if not c or c.get("state") != "ok" or not c.get("mine") or c.get("kind") == "repost":
             return "<p class=err>Not a post of yours.</p>"
         back = _back(query) if query.get("back") else "/app/post/" + urllib.parse.quote(eid)
+        links = Links(self, sess, back, acct)
+        embeds = c.get("embeds") or []
+        pics = web_look.edit_images(embeds, [{k: e[k] for k in ("fit", "focus", "role") if e.get(k)} for e in embeds],
+                                    lambda i, e: render._img(c, e, {}, links) or f"<i>{_e(e.get('alt') or '')}</i>",
+                                    feed=True)
         return (f"<form method=post action=/app/edit class=compose>{csrf(sess)}"
                 f"<input type=hidden name=id value='{_e(eid)}'><input type=hidden name=back value='{_e(back)}'>"
-                f"<textarea name=text rows=5 maxlength=5000 required autofocus>{_e(c.get('text') or '')}</textarea>"
-                f"{preview_button(True)} <button>Save</button> <a href='{_e(back)}'>Cancel</a></form>")
+                f"<textarea name=text rows=5 maxlength=5000 autofocus>{_e(c.get('text') or '')}</textarea>"
+                f"{web_look.feed_fields(c.get('hints'), folded=False)}{pics}"
+                f"<div class=compose-bar>{preview_button(True)}<button>Save</button> <a href='{_e(back)}'>Cancel</a></div>"
+                "</form>")
 
     def _compose(self, sess: Session, back: str, reply_to: str = "", quote: str = "",
                  placeholder: str = "What's happening?", circle: str = "") -> str:
@@ -284,7 +302,8 @@ class Social(Part):
         return (f"<form method=post action=/app/post enctype=multipart/form-data class=compose id=compose data-outbox>"
                 f"{csrf(sess)}{hidden}"
                 f"<textarea name=text rows=3 maxlength=5000 placeholder=\"{_e(placeholder)}\"></textarea>"
-                f"{pics_list()}<div class=compose-bar>{pics_button()}{preview_button(True)}"
+                f"{pics_list()}{web_look.image_template(feed=True)}{'' if reply_to else web_look.feed_fields()}"
+                f"<div class=compose-bar>{pics_button()}{preview_button(True)}"
                 f"<button>{'Reply' if reply_to else 'Post'}</button></div></form>")
 
     def _card(self, c: dict, sess: Session, back: str, nested: bool = False, acct: Account | None = None) -> str:
@@ -754,7 +773,8 @@ class Links(render.Links):
                      f"<input type=hidden name=reply_to value='{_e(cid)}'>"
                      f"<input type=hidden name=back value='{_e(here)}'>"
                      f"<textarea name=text rows=2 maxlength=5000 placeholder='Reply to {_e(c['name'])}'></textarea>"
-                     f"{pics_list()}<div class=compose-bar>{pics_button()}{preview_button(True)}<button>Reply</button></div>"
+                     f"{pics_list()}{web_look.image_template(feed=True)}"
+                     f"<div class=compose-bar>{pics_button()}{preview_button(True)}<button>Reply</button></div>"
                      f"</form></details>")]
         else:
             k = render.replies(c)

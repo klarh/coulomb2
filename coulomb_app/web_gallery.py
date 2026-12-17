@@ -36,11 +36,13 @@ from typing import TYPE_CHECKING
 
 from coulomb.ids import parse_identity, parse_object
 from microblog import render
-from microblog.look import FITS, FOCUS, ROLES
+from microblog.look import FOCUS
 from microblog.render import HEART
 from microblog.schema import REACTION_MAX
 from microblog.text import render_text
 
+from . import web_look
+from .web_look import SPAN_NAMES
 from .webpage import (
     SETTINGS,
     Part,
@@ -70,13 +72,6 @@ CID = re.compile(r"[0-9a-f]{32}")
 CURSOR = re.compile(r"[0-9a-f]+|l[ib0-9a-f-]+")  # (profile_gallery.cursor_text)
 NOTE = {"comment": "commented on your picture post", "reply": "answered your comment",
         "mention": "mentioned you", "react": "reacted"}
-SPAN_NAMES = {"1x1": "Square", "2x1": "Wide", "1x2": "Tall", "2x2": "Large"}
-FIT_NAMES = {"original": "Whole picture", "square": "Square", "4:5": "4:5", "16:9": "16:9"}
-ROLE_NAMES = {"cover": "Cover", "gallery": "In the post", "inline": "Not in the grid"}
-FOCUS_NAMES = {f"{x}-{y}": f"{yn} {xn}".replace("middle middle", "middle")
-               for x, xn in (("l", "left"), ("c", "middle"), ("r", "right"))
-               for y, yn in (("t", "top"), ("c", "middle"), ("b", "bottom"))}
-
 _POS = {"l": "left", "c": "center", "r": "right", "t": "top", "b": "bottom"}
 CSS = """
 .g-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(9rem,1fr));grid-auto-rows:9rem;grid-auto-flow:dense;
@@ -97,8 +92,6 @@ border-radius:.3rem}
 .g-comment{margin:.6rem 0}.g-comment .g-replies{margin-left:1.5rem}.g-comment .who{font-weight:600}
 .g-note{display:flex;gap:.6rem;align-items:flex-start;margin:.6rem 0}.g-note .g-thumb{flex:none;width:3.5rem;height:3.5rem}
 .g-note .g-thumb img{width:100%;height:100%;object-fit:cover;border-radius:.25rem}
-.g-look fieldset{border:1px solid var(--line,#e3e7eb);border-radius:.3rem;margin:.6rem 0}
-.g-look fieldset img{max-width:8rem;max-height:8rem;display:block}
 """ + "".join(f".g-tile img.g-focus-{f}{{object-position:{_POS[f[0]]} {_POS[f[2]]}}}" for f in FOCUS)
 
 
@@ -287,38 +280,19 @@ class Gallery(Part):
         if circle is not None and not CID.fullmatch(circle):
             raise ValueError("not a circle")
         alts = pics_alts(form, len(images))
-        eid = acct.p.photo_post(_text(form, "text"), [{"data": base64.b64encode(d).decode(), "alt": a}
-                                                      for (_, _, d), a in zip(images, alts, strict=True)],
-                                circle=circle)
+        looks = web_look.image_looks(form, len(images))
+        eid = acct.p.photo_post(_text(form, "text"),
+                                [{"data": base64.b64encode(d).decode(), "alt": a, **({"look": lk} if lk else {})}
+                                 for (_, _, d), a, lk in zip(images, alts, looks, strict=True)],
+                                web_look.gallery_hints(form) or None, circle=circle)
         return {"go": base_of(circle) + "/p/" + _q(eid), "flash": "Posted."}
 
     def _edit_photo(self, acct: Account, form: dict):
-        from gallery.part import SPANS
-
         v = acct.p.photo(form["id"])
         if v is None or not v["mine"]:
             raise ValueError("not a picture post of yours")
-        hints = {k: x for k, x in v["hints"].items() if k not in ("gallery.span", "gallery.stack", "feature")}
-        span = form.get("span", "")
-        if span:
-            if span not in SPANS:
-                raise ValueError("not a tile's shape")
-            hints["gallery.span"] = span
-        if form.get("stack") != "1":
-            hints["gallery.stack"] = False
-        if form.get("feature") == "1":
-            hints["feature"] = True
-        looks = []
-        for i in range(len(v["images"])):
-            lk = {}
-            for key, ok in (("fit", FITS), ("focus", FOCUS), ("role", ROLES)):
-                x = form.get(f"{key}{i}", "")
-                if x:
-                    if x not in ok:
-                        raise ValueError(f"not a picture's {key}")
-                    lk[key] = x
-            looks.append(lk)
-        acct.p.photo_edit(form["id"], _text(form, "text"), hints, looks)
+        acct.p.photo_edit(form["id"], _text(form, "text"), web_look.gallery_hints(form, v["hints"]),
+                          web_look.image_looks(form, len(v["images"])))
 
     def _react(self, acct: Account, form: dict):
         key = " ".join((form.get("key") or form.get("custom") or "").split())[:REACTION_MAX] or HEART
@@ -414,7 +388,8 @@ class Gallery(Part):
         return (f"<form method=post action=/app/gallery/post enctype=multipart/form-data class=compose id=compose "
                 f"data-outbox>{csrf(sess)}<input type=hidden name=back value='{_e(back)}'>"
                 f"<textarea name=text rows=2 maxlength=2200 placeholder='{_e(place)}'></textarea>"
-                f"{pics_list()}<div class=compose-bar>{pics_button()}{where}{preview_button_gallery()}"
+                f"{pics_list()}{web_look.image_template()}{web_look.gallery_fields()}"
+                f"<div class=compose-bar>{pics_button()}{where}{preview_button_gallery()}"
                 "<button>Post</button></div></form>")
 
     def _home(self, acct: Account, sess: Session, query: dict) -> str:
@@ -622,8 +597,6 @@ class Gallery(Part):
 
     def _edit(self, acct: Account, sess: Session, eid: str, query: dict, cid: str | None) -> str:
         """A picture post of mine: its caption, its tile and each picture's look."""
-        from gallery.part import SPANS
-
         try:
             v = acct.p.photo(eid)
         except ValueError:
@@ -631,32 +604,12 @@ class Gallery(Part):
         if v is None or not v["mine"] or ((v.get("circle") or {}).get("id")) != cid:
             return "<p class=err>Not a picture post of yours.</p>"
         back = f"{base_of(cid)}/p/{_q(eid)}"
-        hints = v["hints"]
-        span = hints.get("gallery.span", "")
-        spans = "".join(f"<option value='{s}'{' selected' if s == span else ''}>{SPAN_NAMES[s]}</option>"
-                        for s in SPANS)
-
-        def pick(name: str, opts, names: dict, now: str) -> str:
-            return (f"<select name={name}><option value=''>As usual</option>"
-                    + "".join(f"<option value='{o}'{' selected' if o == now else ''}>{_e(names.get(o, o))}</option>"
-                              for o in opts) + "</select>")
-
         own = v.get("own") or [{} for _ in v["images"]]
-        pics = "".join(
-            f"<fieldset><legend>Picture {i + 1}</legend>{_img(im, lazy=False)}"
-            f"<label>Fit {pick(f'fit{i}', FITS, FIT_NAMES, own[i].get('fit', ''))}</label>"
-            f"<label>Focus {pick(f'focus{i}', FOCUS, FOCUS_NAMES, own[i].get('focus', ''))}</label>"
-            f"<label>Shown as {pick(f'role{i}', ROLES, ROLE_NAMES, own[i].get('role', ''))}</label></fieldset>"
-            for i, im in enumerate(v["images"]))
-        return (f"<form method=post action=/app/gallery/edit class='compose g-look'>{csrf(sess)}"
+        pics = web_look.edit_images(v["images"], own, lambda i, im: _img(im, lazy=False))
+        return (f"<form method=post action=/app/gallery/edit class=compose>{csrf(sess)}"
                 f"<input type=hidden name=id value='{_e(eid)}'><input type=hidden name=back value='{_e(back)}'>"
                 f"<textarea name=text rows=3 maxlength=2200 autofocus>{_e(v['caption'])}</textarea>"
-                f"<label>Tile <select name=span><option value=''>As the cover's shape suggests</option>{spans}"
-                f"</select></label> "
-                f"<label><input type=checkbox name=stack value=1{'' if hints.get('gallery.stack') is False else ' checked'}>"
-                f" One tile for all its pictures</label> "
-                f"<label><input type=checkbox name=feature value=1{' checked' if hints.get('feature') else ''}>"
-                f" Featured (large in the grid)</label>{pics}"
+                f"{web_look.gallery_fields(v['hints'], folded=False)}{pics}"
                 f"<div class=compose-bar>{preview_button_gallery()}<button>Save</button> "
                 f"<a href='{_e(back)}'>Cancel</a></div></form>")
 

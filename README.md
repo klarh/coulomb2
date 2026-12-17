@@ -408,6 +408,12 @@ Preview, beside Post, Reply and Send, shows a draft as it will look, drawn by th
 same renderer (`POST /app/preview`; a post's #tags and @mentions linked as they'll
 be); Edit goes back to the text.
 
+A post's look is picked as it's written, and changed with Edit: under Look, the
+post's own (in the feed its kind, collapsed in feeds, featured; in the gallery its
+tile, one tile or a tile each, featured), and beside each image its fit, focus and
+role (`coulomb_app/web_look.py`). Left at "As usual", the post says nothing and
+the site's defaults decide.
+
 On the web, `coulomb_app/app.js` makes it feel like an app (every page still
 works without it): links and forms swap in the next page instead of loading
 it, and on the same page what's new is merged into what's there, element by

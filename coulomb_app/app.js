@@ -980,6 +980,20 @@
       info.textContent = (p.w ? p.w + "×" + p.h + " · " : "") + bytes(p.file.size);
       const text = document.createElement("div");
       text.append(alt, info);
+      const tpl = $("template.pic-look", form);
+      if (tpl) {  // (its look: the form's choices, numbered as its alt text is)
+        const look = document.createElement("div");
+        look.className = "look-fields";
+        look.append(tpl.content.cloneNode(true));
+        p.look = p.look || {};
+        for (const sel of look.querySelectorAll("select")) {
+          const key = sel.name;
+          sel.name = key + i;
+          sel.value = p.look[key] || "";
+          sel.addEventListener("change", () => { p.look[key] = sel.value; });
+        }
+        text.append(look);
+      }
       row.append(img, text, x);
       return row;
     }));
@@ -1006,6 +1020,7 @@
     addPics(f.form, [...f.files]);  // (the field holds only what was just chosen: drawPics puts back the rest)
   });
   document.addEventListener("reset", ev => {
+    for (const d of ev.target.querySelectorAll("details.look")) d.open = false;  // (a new draft: as usual)
     const list = picked.get(ev.target);
     if (!list) return;
     for (const p of list) URL.revokeObjectURL(p.url);

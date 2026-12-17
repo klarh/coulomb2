@@ -2403,3 +2403,46 @@ def test_pages_and_events_name_the_build(server):
     assert json.loads(alice.get("/app/events")[1])["build"] == build
     server.web.build = "newer"  # (as after a deploy)
     assert json.loads(alice.get("/app/events")[1])["build"] == "newer"
+
+
+def test_a_posts_look_chosen_when_drafted_and_edited(tmp_path):
+    """A post's look (feed and gallery): chosen in the compose form (the post's under Look,
+    each image's in its row: the form's template) and changed on its Edit page."""
+    s = Server(tmp_path, apps=("social", "chat", "gallery"))
+    try:
+        alice = Browser(s)
+        alice.post("/app/signup", name="alice", password="correct horse")
+        _, page = alice.get("/app/")
+        assert "<details class=look><summary>Look</summary>" in page and "<template class=pic-look>" in page
+        assert "name=weight" in page and "name=fit>" in page and "Not in the grid" not in page
+
+        _, page = alice.post("/app/post", text="a big one", alt="dot", weight="glance", feature="1",
+                             fit0="square", focus0="r-b", role0="cover", files=[("dot.png", PNG)])
+        pid = first_id(page)
+        card = card_of(page, pid)
+        assert "l-feature" in card and "l-weight-glance" in card and "l-fit-square l-focus-r-b" in card
+        _, page = alice.post("/app/post", text="x", weight="huge")
+        assert "not a kind of post" in page
+
+        _, page = alice.get(f"/app/edit/{pid}")
+        assert "<option value='glance' selected>" in page and "name=feature value=1 checked" in page
+        assert "<option value='square' selected>" in page and "<option value='r-b' selected>" in page
+        _, page = alice.post("/app/edit", id=pid, text="a big one", collapse="always", fit0="", back="/app/")
+        card = card_of(page, pid)
+        assert "l-feature" not in card and "l-fit-square" not in card and "short" in card
+        _, page = alice.get(f"/app/edit/{pid}")
+        assert "<option value='always' selected>" in page and "<option value='cover' selected>" not in page
+
+        _, page = alice.get("/app/gallery")
+        assert "name=span" in page and "<template class=pic-look>" in page and "Not in the grid" in page
+        _, page = alice.post("/app/gallery/post", text="tall", alt="dot", span="1x2", stack="0",
+                             fit0="16:9", files=[("dot.png", PNG)])
+        gid = re.search(r"action=/app/gallery/comment.*?name=on value='([^']+)'", page).group(1)
+        assert "g-fit-16x9" in page and "class='g-tile g-span-1x2'" in alice.get("/app/gallery")[1]
+        _, page = alice.get(f"/app/gallery/edit/{gid}")
+        assert "<option value='1x2' selected>" in page and "<option value='0' selected>" in page
+        alice.post("/app/gallery/edit", id=gid, text="tall", span="", stack="", back="/app/gallery")
+        _, page = alice.get(f"/app/gallery/edit/{gid}")
+        assert "<option value='1x2' selected>" not in page and "<option value='0' selected>" not in page
+    finally:
+        s.web.stop()
