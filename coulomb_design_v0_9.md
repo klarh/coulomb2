@@ -4145,7 +4145,13 @@ suggestion on my pages: the projection caps it (C.H.7).
   (`["hint", "weight=article"]`), so "my long posts" is a range read.
 - **Long text:** `post@1` stays short. `coulomb.microblog.article@1` adds `title`, a larger text
   limit, and inline images placed by markdown image syntax whose target is `embed:N` (an index into
-  `embeds`, so deletion and erasure stay as they are).
+  `embeds`, so deletion and erasure stay as they are). It is its own type, so a feed can treat it
+  as one (below) and old clients that know only `post@1` skip it rather than show a wall of text.
+- **Collapsing articles:** `microblog.collapse` takes `auto`, `always` or `never`. The guess
+  (`auto`) collapses an article on every list page (feed, tag, month) to its title, cover image and
+  first paragraph, linked to the article's own page, which never collapses. The author can set the
+  key on the article or as a default (layers 3–4), and a curator can set it for their own pages with
+  a presentation record (layer 2), like any other look.
 - **Text first:** a record must read sensibly with every hint ignored: bridges (C.L.4), feed
   readers and old clients see only the text and images.
 
@@ -4193,11 +4199,14 @@ is applied by the app at query time, over the built look, and never reaches a pu
 3. **Output** is built the way `text.py` builds it today: from escaped text and a fixed set of
    tags and attributes, never by sanitizing HTML. Looks become classes from a fixed set
    (`span-1x2`, `row`, `fit-square`, `focus-c-t`), all in `style.css`.
-4. **Math** renders to MathML at build time, in Python: no script, no fonts, the CSP unchanged,
-   and it runs on every device that builds (C.D), the Pyodide build included. KaTeX would need a
-   JS runtime at build time or `site.js` at read time.
-5. **A feature the site lacks** (an imported post uses math, my site doesn't run it): the source
-   of that node shows as code. Nothing is dropped silently.
+4. **Math** renders to MathML at build time, in Python, because it is the lighter of the two:
+   readers get no script and no fonts (browsers draw MathML themselves), the CSP is unchanged, and
+   a small pure-Python TeX-to-MathML converter runs on every device that builds (C.D), the Pyodide
+   build included. KaTeX would ship a script and its fonts to every reader through `site.js`, or
+   need a JS runtime at build time.
+5. **A feature the site lacks** (an imported post uses math, my site doesn't run it) is ignored:
+   the node's source shows as ordinary text, as it would to a client that knows only the base
+   subset.
 
 ### C.H.6 Routes and rebuilds
 
@@ -4212,7 +4221,11 @@ is applied by the app at query time, over the built look, and never reaches a pu
 ### C.H.7 Others' items
 
 - Another author's hints are suggestions on my pages: the schema caps them (no `feature`, no
-  `row` span in my feed unless I allow it), and my presentation records override them.
+  `row` span in my feed unless I allow it), and my presentation records override them. Each
+  projection sets its own caps in its schema (C.H.4); there is no site-wide cap.
+- A presentation record from someone else is used only when the projection renders its target.
+  One about an item I don't show, a type I don't render, or with keys my projection's schema
+  doesn't have is ignored, not shown and not kept waiting for a later match.
 - Their images show only where they do today (`SiteLinks.image`: the owner's own images on a
   published site); a gallery of others' photos links to their sites or uses what a curator
   mirrors with provenance (§8).
@@ -4221,7 +4234,9 @@ is applied by the app at query time, over the built look, and never reaches a pu
 
 ### C.H.8 The gallery
 
-A part (C.X.9) whose `site` is `gallery/`: pages of an identity's images in a CSS grid
+Its own projection, not a view of the microblog: a part (C.X.9) whose `site` is `gallery/`, with
+its own schema, settings and look rule. It reads the same post records, so a photo posted once
+appears in both. Its pages are an identity's images in a CSS grid
 (`grid-auto-flow: dense`), with projection settings for columns, gap, default `fit` and order.
 
 | Key | Values | Guess |
@@ -4244,13 +4259,15 @@ A part (C.X.9) whose `site` is `gallery/`: pages of an identity's images in a CS
    embed keys and `hints` through.
 2. `hints`, the schema shape, and the look rule for layers 3–5 in the microblog.
 3. The gallery part: spans, panoramas, fit and focus.
-4. `article@1`, headings and inline images; then footnotes; then math (MathML).
+4. `article@1`, headings, inline images and collapsing in feeds; then footnotes; then math (MathML).
 5. Presentation records (layer 2); reader preferences in the app (layer 1).
 
-### C.H.10 Open
+### C.H.10 Decided (2026-12-17)
 
-- Long text as `article@1`, or a larger `post@1` with inline images?
-- MathML at build time (proposed), or KaTeX in the browser through `site.js`?
-- The gallery as its own part (proposed), or a view of the microblog?
-- An unknown feature in someone else's post: source as code (proposed), or plain text?
-- Caps on others' hints: per projection in its schema (proposed), or one site-wide setting?
+- Long text is its own type, `article@1`, and collapses in feeds by the `microblog.collapse` look
+  (C.H.3), which authors and curators can set.
+- Math is MathML at build time, as the lighter choice (C.H.5).
+- The gallery is its own projection (C.H.8).
+- What a projection can't render is ignored: presentation records about items it doesn't show or
+  types it doesn't render (C.H.7), and syntax features the site doesn't run (C.H.5).
+- Caps on others' hints are per projection, in its schema (C.H.7).
