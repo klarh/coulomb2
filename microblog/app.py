@@ -47,7 +47,7 @@ from coulomb.transport import Fetcher, FetchError
 
 from . import look as look_mod
 from . import schema, syndication
-from .schema import ARTICLE, LIKE, POST, PRESENTATION, PROFILE, REACT, REPOST, WRITTEN, first_oid, link_targets
+from .schema import ARTICLE, LIKE, POST, PRESENTATION, PROFILE, REACT, REPOST, SITE, WRITTEN, first_oid, link_targets
 
 PAGE_CONFIG = {"microblog.webmention", "microblog.bridgy", "microblog.features_off",
                "microblog.look_defaults"}  # (in every page: a change re-renders all)
@@ -153,6 +153,26 @@ class Microblog:
 
     def profile_entity(self) -> Entity | None:
         return self.host.profiles.entity()
+
+    # --- how my site is laid out (public: readers' apps show it alike) --------------------------
+
+    def articles_in_posts(self, owner: bytes | None = None) -> bool:
+        """Whether an account's (mine) articles are among its posts, on its site and in apps
+        (else only in Articles). Its public SITE record says; yes unless it does."""
+        self.engine.refresh()
+        return self.engine.get("microblog.site-prefs@1", owner or self.me)["articles_in_posts"]
+
+    def set_articles_in_posts(self, on: bool) -> bytes:
+        """Keep my articles among my posts, or apart (only in Articles). The site's Posts and
+        its feeds change with it: every page of them is laid out anew."""
+        rec = schema.site_record(on)
+        for k, _ in self.store.range("time", *prefix_range(time_prefix(SITE)), owner=self.me, reverse=True, limit=4):
+            e = self.store.entity(entity_of_key(k))
+            if e is not None and e.live:
+                if e.record != rec:
+                    self.repo.edit(e.id, rec)
+                return e.id
+        return self.repo.create(rec)
 
     def set_profile(self, name: str | None = None, bio: str | None = None, avatar: bytes | None = None,
                     avatar_mime: str | None = None, remove_avatar: bool = False) -> bytes:
@@ -648,7 +668,7 @@ class Microblog:
         # day-aligned so the selection (and thus a re-walk) changes at most daily
         since = max(0, (self.repo.clock() - days * DAY_MS) // DAY_MS * DAY_MS)
         sels = [Selection("time", time_prefix(t), ckey(t, since)) for t in (*WRITTEN, REPOST)]
-        sels.append(Selection("time", time_prefix(PROFILE)))
+        sels += [Selection("time", time_prefix(PROFILE)), Selection("time", time_prefix(SITE))]
         sels += [Selection("links", links_prefix(rel, self.me)) for rel in NOTIFY_RELS]
         return sels
 
@@ -659,7 +679,8 @@ class Microblog:
         The personal box and the keyrings come whole (C.B.5: they're small)."""
         since = max(0, (self.repo.clock() - days * DAY_MS) // DAY_MS * DAY_MS)
         sels = [Selection("time", time_prefix(t), ckey(t, since)) for t in (*WRITTEN, REPOST)]
-        return sels + [Selection("time", time_prefix(PROFILE)), *self.repo.private_selections()]
+        return sels + [Selection("time", time_prefix(PROFILE)), Selection("time", time_prefix(SITE)),
+                       *self.repo.private_selections()]
 
     # --- what's read (C.X.4: one reader among the host's parts) ----------------------------
 
@@ -882,17 +903,37 @@ class Microblog:
         return out
 
     def home_page(self, n: int = 50, before: bytes | None = None) -> tuple[list[bytes], bytes | None]:
-        """A page of Home (posts and reposts from me and everyone synced),
-        newest first, older than `before`; and where the next older page
-        starts (None: no more). Cut at a (created, owner, digest) key."""
+        """A page of Home (posts and reposts from me and everyone synced, and the articles of
+        those who keep them among their posts), newest first, older than `before`; and where
+        the next older page starts (None: no more). Cut at a (created, owner, digest) key."""
         rows = []
-        for t in (*WRITTEN, REPOST):
-            lo, hi = prefix_range(time_prefix(t))
-            rows += [(k[len(time_prefix(t)):], entity_of_key(k)) for k, _ in
-                     self.store.range("time", lo, time_prefix(t) + before if before is not None else hi,
-                                      reverse=True, limit=n + 1)]
+        for t in (POST, REPOST):
+            rows += self._newest(t, n + 1, before)
+        self.engine.refresh()
+        rows += self._newest(ARTICLE, n + 1, before,
+                             lambda eid: self.engine.get("microblog.site-prefs@1", owner_of(eid))["articles_in_posts"])
         rows.sort(reverse=True)
         return [eid for _, eid in rows[:n]], rows[n - 1][0] if len(rows) > n else None
+
+    def articles_page(self, n: int = 50, before: bytes | None = None) -> tuple[list[bytes], bytes | None]:
+        """A page of everyone's articles (mine and those synced), as `home_page`."""
+        rows = self._newest(ARTICLE, n + 1, before)
+        return [eid for _, eid in rows[:n]], rows[n - 1][0] if len(rows) > n else None
+
+    def _newest(self, t: str, n: int, before: bytes | None, keep=None) -> list[tuple[bytes, bytes]]:
+        """The newest n [(sort key, entity)] of type t older than `before` (those `keep` keeps)."""
+        prefix = time_prefix(t)
+        lo, hi = prefix_range(prefix)
+        hi = prefix + before if before is not None else hi
+        out = []
+        while len(out) < n:
+            got = self.store.range("time", lo, hi, reverse=True, limit=n)
+            out += [(k[len(prefix):], entity_of_key(k)) for k, _ in got
+                    if keep is None or keep(entity_of_key(k))]
+            if len(got) < n:
+                break
+            hi = got[-1][0]
+        return out[:n]
 
     def notifications(self, n: int | None = 50, before: tuple[int, bytes] | None = None) -> list[Notification]:
         """Others' replies, quotes, mentions, likes, reposts and follows that
@@ -1003,8 +1044,15 @@ class Microblog:
                 out["older"] = ["notifications", f"{last.created or 0}-{last.id.hex()}"]
             if before is None:
                 self.mark_seen()
+        elif kind == "articles":  # private, like Home: everyone's articles
+            muted = self.muted()
+            before = bytes.fromhex(route[1]) if len(route) > 1 else None
+            got, older = self.articles_page(n, before)
+            out.update(title="Articles", cards=[self.card(e) for e in got if owner_of(e) not in muted],
+                       older=["articles", older.hex()] if older is not None else None)
+            out["threads"] = self.threads(out["cards"], muted=muted)
         elif kind in ("feed", "tag"):
-            spec = ["feed"] if kind == "feed" else ["tag", str(route[1])]
+            spec = (["feed"] if self.articles_in_posts() else ["posts"]) if kind == "feed" else ["tag", str(route[1])]
             at = 1 if kind == "feed" else 2
             start = bytes.fromhex(route[at]) if len(route) > at else eng.get("microblog.list-start@1", spec)
             page = eng.get("microblog.list@1", [spec, start]) if start is not None else None
@@ -1070,12 +1118,13 @@ class Microblog:
 
     def page_by(self, owner: bytes, n: int = 50, before: bytes | None = None,
                 tag: str | None = None, articles: bool = False) -> tuple[list[bytes], bytes | None]:
-        """A page of one account's posts and reposts (`tag`: their posts
-        tagged so; `articles`: their articles only, as their site's Articles), newest first,
+        """A page of one account's posts and reposts, and their articles if they keep them among
+        their posts, as their site's Posts (`tag`: their posts tagged so; `articles`: their
+        articles only, as their site's Articles), newest first,
         older than `before`; and where the next older page starts (None: no more). Pages are
         cut at a (created, owner, digest) key, as on their site."""
         prefixes = [links_prefix("tag", tag)] if tag is not None else [time_prefix(ARTICLE)] if articles else \
-            [time_prefix(POST), time_prefix(ARTICLE), time_prefix(REPOST)]
+            [time_prefix(POST), time_prefix(REPOST)] + ([time_prefix(ARTICLE)] if self.articles_in_posts(owner) else [])
         rows = []
         for prefix in prefixes:
             lo, hi = prefix_range(prefix)

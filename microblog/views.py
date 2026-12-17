@@ -34,6 +34,7 @@ import hashlib
 import json
 import re
 from datetime import UTC, datetime
+from types import SimpleNamespace
 
 from coulomb import layout
 from coulomb.codec import encode
@@ -63,6 +64,7 @@ from .schema import (
     WRITTEN,
     PROFILE,
     REPOST,
+    SITE,
     first_oid,
     link_targets,
     reaction_key,
@@ -108,7 +110,8 @@ def _a(href: str | None, inner: str) -> str:
 
 # --- list specs -----------------------------------------------------------------------
 #
-# A paged list is ["feed"] (my posts and reposts) or ["tag", t] (my posts tagged t).
+# A paged list is ["feed"] (my posts, articles and reposts), ["posts"] (the same without the
+# articles: the site's Posts when they're apart), ["articles"], or ["tag", t] (my posts tagged t).
 # Its sort key is the (created, owner, digest) suffix of the underlying index
 # keys, so posts and reposts interleave by time.
 
@@ -116,6 +119,8 @@ def _a(href: str | None, inner: str) -> str:
 def _sources(spec) -> list[tuple[str, bytes]]:
     if spec[0] == "feed":
         return [("time", time_prefix(POST)), ("time", time_prefix(ARTICLE)), ("time", time_prefix(REPOST))]
+    if spec[0] == "posts":
+        return [("time", time_prefix(POST)), ("time", time_prefix(REPOST))]
     if spec[0] == "tag":
         return [("links", links_prefix("tag", spec[1]))]
     if spec[0] == "articles":
@@ -139,7 +144,7 @@ def _list_range(ctx: Ctx, spec, me: bytes, lo: bytes | None = None, hi: bytes | 
 
 
 def _list_path(spec, name: str | None) -> str:
-    if spec[0] == "feed":
+    if spec[0] in ("feed", "posts"):  # (one or the other is the site's Posts)
         return f"page/{name}.html"
     if spec[0] == "articles":
         return f"articles/{name}.html"
@@ -148,7 +153,13 @@ def _list_path(spec, name: str | None) -> str:
 
 def _head_path(spec) -> str:
     """Where a list's newest page is."""
-    return {"feed": "index.html", "articles": "articles.html"}.get(spec[0]) or f"tag/{tag_slug(spec[1])}.html"
+    return {"feed": "index.html", "posts": "index.html", "articles": "articles.html"}.get(spec[0]) \
+        or f"tag/{tag_slug(spec[1])}.html"
+
+
+def _shard_path(spec, name: str) -> str:
+    """A list's search shard (the site's Posts', and Articles' when apart)."""
+    return f"search/articles/{name}.json" if spec[0] == "articles" else f"search/{name}.json"
 
 
 def _time_type(key: bytes):
@@ -392,6 +403,29 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
             + f'<main>{body.replace(ME_NAME, esc(prof["name"]))}{bridge}</main></html>'
         )
 
+    # --- how the site is laid out (its public SITE record) ------------------------------
+
+    @eng.rule("microblog.site-prefs@1")
+    def site_prefs(ctx: Ctx, owner: bytes) -> dict:
+        """An account's public choices for its site: {"articles_in_posts"} (yes unless it says)."""
+        for k, _ in ctx.range("time", *prefix_range(time_prefix(SITE)), owner=owner, reverse=True, limit=4):
+            e = ctx.entity(entity_of_key(k))
+            if e is not None and e.live and isinstance(e.record, dict):
+                v = e.record.get("articles_in_posts")
+                return {"articles_in_posts": v if isinstance(v, bool) else True}
+        return {"articles_in_posts": True}
+
+    def main_spec(ctx) -> list:
+        """The site's Posts: everything, or (articles apart) all but the articles. `ctx`: a
+        rule's, or the engine (routes)."""
+        return ["feed"] if ctx.get("microblog.site-prefs@1", me)["articles_in_posts"] else ["posts"]
+
+    def carries(ctx, spec) -> bool:
+        """Whether a list's manifest carries its items' post pages and search shards: the
+        site's Posts list, and Articles when apart (each item in exactly one)."""
+        main = main_spec(ctx)
+        return spec == main or (spec[0] == "articles" and main[0] == "posts")
+
     # --- paged lists --------------------------------------------------------------------
 
     marks = page_target.bit_length() - 1
@@ -540,7 +574,7 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
             head = f"<h2>#{esc(spec[1])}</h2>"
         elif spec[0] == "articles":
             title += " · Articles"
-        here = {"feed": "posts", "tag": "tags", "articles": "articles"}[spec[0]]
+        here = {"feed": "posts", "posts": "posts", "tag": "tags", "articles": "articles"}[spec[0]]
         return page(ctx, title, f"<div class=page>{head}{body}</div>", depth, here, fresh)
 
     @eng.rule("microblog.page@1", revision=1)
@@ -653,10 +687,12 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
 
     # --- Atom ---------------------------------------------------------------------------
 
-    def feed_posts(ctx: Ctx):
-        """(the newest public posts and articles, for the feeds): [(entity, iso time, text)]."""
+    def feed_posts(ctx: Ctx, which=None):
+        """(the newest public posts and articles, for the feeds: the site's Posts', or with
+        `which` "articles", its Articles'): [(entity, iso time, text)]."""
         rows = []
-        for t in WRITTEN:
+        types = (ARTICLE,) if which == "articles" else WRITTEN if main_spec(ctx) == ["feed"] else (POST,)
+        for t in types:
             p = time_prefix(t)
             rows += [(k[len(p):], k) for k, _ in ctx.range("time", *prefix_range(p), owner=me, reverse=True,
                                                          limit=ATOM_ENTRIES)]
@@ -668,39 +704,47 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
                             str(e.record.get("text", ""))))
         return out
 
+    def feed_file(which, ext: str) -> str:
+        return f"{'articles' if which == 'articles' else 'feed'}.{ext}"
+
     @eng.rule("microblog.atom@1", revision=1)
-    def atom(ctx: Ctx, _):
+    def atom(ctx: Ctx, which):
+        """The Atom feed: of the site's Posts (key None: feed.xml), or its Articles ("articles")."""
         base = ctx.config("microblog.base_url") or ""
         hub = ctx.config("microblog.websub_hub")
         prof = site_me(ctx, True)
+        title = prof["name"] + (" · Articles" if which == "articles" else "")
         entries, updated = [], None
-        for e, ts, text in feed_posts(ctx):
+        for e, ts, text in feed_posts(ctx, which):
             updated = max(updated or ts, ts)
             entries.append(
                 f"<entry><id>urn:coulomb:{object_text(e.id)}</id><title>{esc(e.record.get('title') or text[:80])}</title>"
                 f'<link href="{esc(base + post_path(e.id))}"/><updated>{ts}</updated>'
                 f'<content type="html">{esc(render_text(text))}</content></entry>')
         return ('<?xml version="1.0" encoding="utf-8"?><feed xmlns="http://www.w3.org/2005/Atom">'
-                f"<id>urn:coulomb:{identity_text(me)}</id><title>{esc(prof['name'])}</title>"
+                f"<id>urn:coulomb:{identity_text(me)}{':articles' if which == 'articles' else ''}</id>"
+                f"<title>{esc(title)}</title>"
                 f"<author><name>{esc(prof['name'])}</name>{f'<uri>{esc(base)}</uri>' if base else ''}</author>"
                 f'<link href="{esc(base)}"/>'
-                + (f'<link rel="self" href="{esc(base)}feed.xml"/>' if base else "")
+                + (f'<link rel="self" href="{esc(base)}{feed_file(which, "xml")}"/>' if base else "")
                 + (f'<link rel="hub" href="{esc(hub)}"/>' if hub else "")
                 + f'<updated>{updated or "1970-01-01T00:00:00+00:00"}</updated>{"".join(entries)}</feed>')
 
     @eng.rule("microblog.jsonfeed@1")
-    def jsonfeed(ctx: Ctx, _):
+    def jsonfeed(ctx: Ctx, which):
         """JSON Feed 1.1 (jsonfeed.org): the Atom feed's posts, for readers that prefer JSON."""
         base = ctx.config("microblog.base_url") or ""
         hub = ctx.config("microblog.websub_hub")
         prof = site_me(ctx, True)
-        feed = {"version": "https://jsonfeed.org/version/1.1", "title": prof["name"],
+        feed = {"version": "https://jsonfeed.org/version/1.1",
+                "title": prof["name"] + (" · Articles" if which == "articles" else ""),
                 "authors": [{"name": prof["name"], **({"url": base} if base else {})}],
                 "items": [{"id": f"urn:coulomb:{object_text(e.id)}", "url": base + post_path(e.id),
                            **({"title": e.record["title"]} if e.record.get("title") else {}),
-                           "content_html": render_text(text), "date_published": ts} for e, ts, text in feed_posts(ctx)]}
+                           "content_html": render_text(text), "date_published": ts}
+                          for e, ts, text in feed_posts(ctx, which)]}
         if base:
-            feed.update(home_page_url=base, feed_url=base + "feed.json")
+            feed.update(home_page_url=base, feed_url=base + feed_file(which, "json"))
         if hub:
             feed["hubs"] = [{"type": "WebSub", "url": hub}]
         return json.dumps(feed, ensure_ascii=False, separators=(",", ":"))
@@ -717,58 +761,75 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
 
     # --- search data (site.js reads it; the pages work without) ---------------------------
 
-    @eng.rule("microblog.search-list@1", revision=1)
+    @eng.rule("microblog.search-list@1", revision=2)
     def search_list(ctx: Ctx, _):
-        """The newest shard (one per feed page, each naming the next older one, so a
-        new post rewrites its page's shard, and this only when a page starts: a seek)."""
-        start = ctx.get("microblog.list-start@1", ["feed"])
-        return json.dumps({"newest": f"search/{page_name(start)}.json" if start is not None else None})
+        """The newest shard (one per page of the site's Posts, each naming the next older one,
+        so a new post rewrites its page's shard, and this only when a page starts: a seek);
+        "articles": Articles' newest, when they're apart (a chain of its own)."""
+        out = {}
+        for name, spec in (("newest", main_spec(ctx)), ("articles", ["articles"])):
+            if carries(ctx, spec):
+                start = ctx.get("microblog.list-start@1", spec)
+                out[name] = _shard_path(spec, page_name(start)) if start is not None else None
+        return json.dumps(out)
 
-    @eng.rule("microblog.search-shard@1")
-    def search_shard(ctx: Ctx, start: bytes):
-        """One feed page's posts, {"posts": [[path, ms, text, tags]] newest first, "older": shard}."""
-        b = ctx.get("microblog.bounds@1", [["feed"], start])
+    @eng.rule("microblog.search-shard@2")
+    def search_shard(ctx: Ctx, key):
+        """One page's posts, {"posts": [[path, ms, text, tags]] newest first, "older": shard}.
+        key = [spec, start]."""
+        spec, start = key
+        b = ctx.get("microblog.bounds@1", [spec, start])
         out = []
-        for _, eid in reversed(_list_range(ctx, ["feed"], me, b[0], b[1], only=WRITTEN) if b else []):
+        for _, eid in reversed(_list_range(ctx, spec, me, b[0], b[1], only=WRITTEN) if b else []):
             e = ctx.entity(eid)
             if e and e.live and e.record:
                 out.append([post_path(eid), e.entry["m"], str(e.record.get("text", "")),
                             [t for t in link_targets(e.record, "tag") if isinstance(t, str)]])
-        older = f"search/{page_name(b[2])}.json" if b and b[2] is not None else None
+        older = _shard_path(spec, page_name(b[2])) if b and b[2] is not None else None
         return json.dumps({"posts": out, "older": older}, ensure_ascii=False, separators=(",", ":"))
 
     @eng.rule("microblog.site@1", revision=1)
     def site(ctx: Ctx, _):
         """Root manifest: fixed files plus one sub-manifest per feed page and per tag."""
-        files = {"index.html": ["microblog.list-head@1", ["feed"]], "tags.html": ["microblog.tags-page@1", None],
+        main = main_spec(ctx)
+        files = {"index.html": ["microblog.list-head@1", main], "tags.html": ["microblog.tags-page@1", None],
                  "feed.xml": ["microblog.atom@1", None], "feed.json": ["microblog.jsonfeed@1", None],
+                 "articles.xml": ["microblog.atom@1", "articles"], "articles.json": ["microblog.jsonfeed@1", "articles"],
                  "search.json": ["microblog.search-list@1", None],
                  "style.css": ["microblog.static@1", "style.css"], "site.js": ["microblog.static@1", "site.js"],
                  ".nojekyll": ["microblog.static@1", ".nojekyll"]}
-        subs = [["microblog.feed-files@1", start] for _n, start in ctx.get("microblog.pages@1", ["feed"])]
+        subs = [["microblog.feed-files@1", start] for _n, start in ctx.get("microblog.pages@1", main)]
         subs += [["microblog.tag-files@1", t] for t in ctx.get("microblog.tags@1")]
         subs.append(["microblog.articles-files@1", None])  # (articles.html always: old pages' tabs link to it)
         return {"files": files, "subs": subs}
 
-    @eng.rule("microblog.articles-files@1")
+    def list_page_files(ctx: Ctx, spec, start: bytes) -> dict:
+        """One page of a list, and when the list carries them (`carries`), its search shard and
+        the post pages of the posts on it."""
+        name = page_name(start)
+        files = {_list_path(spec, name): ["microblog.page@1", [spec, start]]}
+        if carries(ctx, spec):
+            files[_shard_path(spec, name)] = ["microblog.search-shard@2", [spec, start]]
+            b = ctx.get("microblog.bounds@1", [spec, start])
+            if b is not None:
+                for _, eid in _list_range(ctx, spec, me, b[0], b[1], only=WRITTEN):
+                    files[post_path(eid)] = ["microblog.post@1", eid]
+        return files
+
+    @eng.rule("microblog.articles-files@1", revision=1)
     def articles_files(ctx: Ctx, _=None):
-        """The Articles section: its newest page and the rest (each article's own page is its feed page's)."""
+        """The Articles section: its newest page and the rest (and when apart from the Posts,
+        its articles' own pages and search shards)."""
         spec = ["articles"]
         files = {"articles.html": ["microblog.list-head@1", spec]}
-        for n, start in ctx.get("microblog.pages@1", spec):
-            files[_list_path(spec, n)] = ["microblog.page@1", [spec, start]]
+        for _n, start in ctx.get("microblog.pages@1", spec):
+            files.update(list_page_files(ctx, spec, start))
         return {"files": files}
 
-    @eng.rule("microblog.feed-files@1")
+    @eng.rule("microblog.feed-files@1", revision=1)
     def feed_files(ctx: Ctx, start: bytes):
-        """One feed page, its search shard, and the post pages of the posts on it."""
-        files = {_list_path(["feed"], page_name(start)): ["microblog.page@1", [["feed"], start]],
-                 f"search/{page_name(start)}.json": ["microblog.search-shard@1", start]}
-        b = ctx.get("microblog.bounds@1", [["feed"], start])
-        if b is not None:
-            for _, eid in _list_range(ctx, ["feed"], me, b[0], b[1], only=WRITTEN):
-                files[post_path(eid)] = ["microblog.post@1", eid]
-        return {"files": files}
+        """One page of the site's Posts, its search shard, and the post pages of the posts on it."""
+        return {"files": list_page_files(ctx, main_spec(ctx), start)}
 
     @eng.rule("microblog.tag-files@1")
     def tag_files(ctx: Ctx, t: str):
@@ -806,9 +867,12 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
         def spec_map(spec) -> str:
             return _sources(spec)[0][0]
 
+        main = main_spec(eng)
+        reads = SimpleNamespace(get=eng.get, range=store.range)  # (what a rule's ctx would read)
+
         def head(spec):
             add_file(_head_path(spec), "microblog.list-head@1", spec)
-            if spec[0] == "feed":
+            if carries(eng, spec):
                 add_file("search.json", "microblog.search-list@1", None)  # (memoized: unchanged unless a page starts)
 
         def exists(spec, start) -> bool:
@@ -817,8 +881,8 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
             first boundary)."""
             if eng.get("microblog.bounds@1", [spec, start]) is None:
                 dels.add(_list_path(spec, page_name(start)))
-                if spec[0] == "feed":
-                    dels.add(f"search/{page_name(start)}.json")
+                if carries(eng, spec):
+                    dels.add(_shard_path(spec, page_name(start)))
                 return False
             return True
 
@@ -828,10 +892,11 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
             (all of the tag's pages, an O(list) boundary scan here) isn't used."""
             if not exists(spec, start):
                 return
-            if spec[0] == "feed":
+            if spec == main:
                 mans[("microblog.feed-files@1", encode(start))] = ("microblog.feed-files@1", start)
             else:
-                add_file(_list_path(spec, page_name(start)), "microblog.page@1", [spec, start])
+                for path, (rule, key) in list_page_files(reads, spec, start).items():
+                    add_file(path, rule, key)
 
         def page_file(spec, suffix):
             start = eng.get("microblog.page-of@1", [spec, suffix])
@@ -871,7 +936,8 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
             if e.record is not None and e.record.get("type") in WRITTEN:
                 add_file(post_path(x), "microblog.post@1", x)
             for k, t in time_suffixes(x):
-                page_file(["feed"], k[len(time_prefix(t)):])
+                if main == ["feed"] or t != ARTICLE:
+                    page_file(main, k[len(time_prefix(t)):])
                 if t == ARTICLE:
                     page_file(["articles"], k[len(time_prefix(t)):])
             for k, _ in store.q("SELECT key, value FROM emissions WHERE map='links' AND entity=?", x):
@@ -933,7 +999,12 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
             own = owner_of(eid) == me
             if map_ == "time":
                 t = _time_type(k)
-                if t == PROFILE:
+                if t == SITE:
+                    if own:  # (the site's Posts and Articles are laid out anew: every list page)
+                        full = True
+                    else:
+                        author_cards(owner_of(eid))
+                elif t == PROFILE:
                     if own:  # (its pages draw it as of when they're drawn: only those that follow it)
                         for path, rule, key in head_files():
                             add_file(path, rule, key)
@@ -941,9 +1012,12 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
                         author_cards(owner_of(eid))
                 elif t in (*WRITTEN, REPOST):
                     if own:
-                        list_change(["feed"], time_prefix(t), k[len(time_prefix(t)):])
+                        if main == ["feed"] or t != ARTICLE:
+                            list_change(main, time_prefix(t), k[len(time_prefix(t)):])
                         if t == ARTICLE:
                             list_change(["articles"], time_prefix(t), k[len(time_prefix(t)):])
+                            add_file("articles.xml", "microblog.atom@1", "articles")
+                            add_file("articles.json", "microblog.jsonfeed@1", "articles")
                         if t in WRITTEN:
                             add_file("feed.xml", "microblog.atom@1", None)
                             add_file("feed.json", "microblog.jsonfeed@1", None)
@@ -984,9 +1058,11 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
     def head_files() -> list[tuple]:
         """The files that follow who the site is (HEADER) as it changes: the lists' newest
         pages, the feeds, and style.css (its picture); every other page keeps what it had."""
-        return [("index.html", "microblog.list-head@1", ["feed"]), ("articles.html", "microblog.list-head@1", ["articles"]),
-                ("tags.html", "microblog.tags-page@1", None), ("feed.xml", "microblog.atom@1", None),
-                ("feed.json", "microblog.jsonfeed@1", None), ("style.css", "microblog.static@1", "style.css")]
+        return [("index.html", "microblog.list-head@1", main_spec(eng)),
+                ("articles.html", "microblog.list-head@1", ["articles"]), ("tags.html", "microblog.tags-page@1", None),
+                ("feed.xml", "microblog.atom@1", None), ("feed.json", "microblog.jsonfeed@1", None),
+                ("articles.xml", "microblog.atom@1", "articles"), ("articles.json", "microblog.jsonfeed@1", "articles"),
+                ("style.css", "microblog.static@1", "style.css")]
 
     eng.routes = routes
     eng.head_files = head_files

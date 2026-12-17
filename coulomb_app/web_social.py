@@ -83,7 +83,8 @@ class Social(Part):
 
     def nav(self, acct, sess) -> list[str]:
         return [nav_link("/app/", "Home", "home"), nav_link("/app/notifications", "Notifications", "bell", acct.unseen)] + \
-            ([nav_link("/app/everyone", "Everyone", "everyone")] if self.engine or self.directory else [])  # (a server's)
+            ([nav_link("/app/everyone", "Everyone", "everyone")] if self.engine or self.directory else []) + \
+            [nav_link("/app/articles", "Articles", "article")]
 
     def synced(self, acct):
         acct.unseen = acct.p.unseen()
@@ -99,7 +100,11 @@ class Social(Part):
                 "<div class=look-fields>"
                 f"<label>Collapsed in feeds {web_look.pick('collapse', COLLAPSE, web_look.COLLAPSE_NAMES, lk['microblog.collapse'] or '')}"
                 "</label>"
-                f"<label>Pictures {web_look.pick('fit', FITS, web_look.FIT_NAMES, lk['microblog.fit'] or '')}</label></div>"
+                f"<label>Pictures {web_look.pick('fit', FITS, web_look.FIT_NAMES, lk['microblog.fit'] or '')}</label>"
+                "<label>Articles <select name=articles>"
+                f"<option value=in{'' if not lk['articles_in_posts'] else ' selected'}>Among posts</option>"
+                f"<option value=apart{' selected' if not lk['articles_in_posts'] else ''}>Only in Articles</option>"
+                "</select></label></div>"
                 f"<fieldset><legend>Formatting</legend><div class=look-fields>{web_look.features_fields(lk['features_off'])}"
                 "</div></fieldset><button>Save</button></form>")
 
@@ -111,6 +116,8 @@ class Social(Part):
             return page(sess, "Notifications", acct.run(self._notifications, acct, sess, query))
         if route == "write":
             return page(sess, "Article", acct.run(self._write, acct, sess, query))
+        if route == "articles":
+            return page(sess, "Articles", acct.run(self._articles, acct, sess, query))
         if parts[0] == "edit" and arg:
             return page(sess, "Edit", acct.run(self._edit_form, acct, sess, arg, query))
         if parts[0] == "post" and arg:
@@ -148,7 +155,9 @@ class Social(Part):
             "delete": (lambda: p().delete(form["id"]), "Deleted."),
             "edit": (lambda: self._do_edit(acct, form), "Saved."),
             "post-look": (lambda: p().set_post_look(form.get("collapse") or None, form.get("fit") or None,
-                                                    web_look.features_off(form)) and None, "Saved."),
+                                                    web_look.features_off(form),
+                                                    {"in": True, "apart": False}.get(form.get("articles", ""))) and None,
+                          "Saved."),
             "mute": (lambda: p().mute(form["identity"], form.get("on") != "0"), None),
             "label": (lambda: p().label(form["subject"], form.get("value", ""), form.get("on") != "0",
                                         form.get("note") or None), None),
@@ -302,6 +311,21 @@ class Social(Part):
                 + f"<div class=bar>{button(sess, 'refresh', 'Refresh', '/app/')}"
                 f"<span class=muted>{_ago(acct.synced)}</span></div>"
                 + (cards or "<p class=muted>Nothing yet: post something, or follow people (People).</p>") + pager)
+
+    def _articles(self, acct: Account, sess: Session, query: dict) -> str:
+        """Everyone's articles (mine and those I follow), newest first, and writing one."""
+        before = query.get("before", "")
+        if before and not re.fullmatch(r"[0-9a-f]+", before):
+            before = ""
+        v = acct.p.view(["articles", before] if before else ["articles"])
+        here = f"/app/articles?before={before}" if before else "/app/articles"
+        cards = self._feed(v, sess, here, acct)
+        pager = (f"<nav class=pager><span></span><span><a href='/app/articles?before={v['older'][1]}'>older →</a>"
+                 "</span></nav>" if v["older"] else "")
+        if before:
+            return (cards or "<p class=muted>No older articles.</p>") + pager
+        return ("<div class=bar><a class=button href=/app/write>Write</a></div>"
+                + (cards or "<p class=muted>No articles yet.</p>") + pager)
 
     def _notifications(self, acct: Account, sess: Session, query: dict) -> str:
         before = query.get("before", "")

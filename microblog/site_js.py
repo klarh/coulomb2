@@ -146,26 +146,34 @@ async function search(q) {
   main.replaceChildren(list);
   let n = 0;
   try {
-    let shard = (await get(new URL("search.json", root).href, true)).newest;
-    while (shard) {
-      const got = await get(new URL(shard, root).href, true);
-      if (me !== run) return;
-      shard = got.older;
-      if (shard) get(new URL(shard, root).href, true).catch(() => {});  // (the next one, while this is read)
-      for (const [path, ms, text, ptags] of got.posts) {
-        const low = text.toLowerCase(), pt = (ptags || []).map((t) => t.toLowerCase());
-        if (!words.every((w) => low.includes(w)) || !tags.every((t) => pt.includes(t))) continue;
-        const card = el("article", "card"), body = el("div", "body"), meta = el("div", "meta");
-        const a = el("a", "", new Date(ms).toISOString().slice(0, 16).replace("T", " "));
-        a.href = new URL(path, root).href;
-        meta.append(a);
-        body.append(meta, excerpt(text, words));
-        card.append(body);
-        status.before(card);
-        if (++n >= MAX) break;
+    // (the Posts' shards, and the Articles' when they're kept apart: each chain newest first,
+    // read in turn; what's found goes in by time)
+    const idx = await get(new URL("search.json", root).href, true);
+    for (let shard of [idx.newest, idx.articles]) {
+      let found = 0;
+      while (shard && found < MAX) {
+        const got = await get(new URL(shard, root).href, true);
+        if (me !== run) return;
+        shard = got.older;
+        if (shard) get(new URL(shard, root).href, true).catch(() => {});  // (the next one, while this is read)
+        for (const [path, ms, text, ptags] of got.posts) {
+          const low = text.toLowerCase(), pt = (ptags || []).map((t) => t.toLowerCase());
+          if (!words.every((w) => low.includes(w)) || !tags.every((t) => pt.includes(t))) continue;
+          const card = el("article", "card"), body = el("div", "body"), meta = el("div", "meta");
+          const a = el("a", "", new Date(ms).toISOString().slice(0, 16).replace("T", " "));
+          a.href = new URL(path, root).href;
+          card.dataset.ms = ms;
+          meta.append(a);
+          body.append(meta, excerpt(text, words));
+          card.append(body);
+          const later = [...list.querySelectorAll("article.card")].find((c) => Number(c.dataset.ms) < ms);
+          (later || status).before(card);
+          if (++found >= MAX) break;
+        }
       }
-      if (n >= MAX) break;
+      n += found;
     }
+    for (const extra of [...list.querySelectorAll("article.card")].slice(MAX)) extra.remove();
   } catch (e) {
     if (me === run) status.textContent = "Search isn't available here.";
     return;

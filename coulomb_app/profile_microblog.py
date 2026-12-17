@@ -118,14 +118,15 @@ class MicroblogAPI:
         lk = self.app.settings()["look"]
         d = lk["defaults"]
         return {"microblog.collapse": d.get("microblog.collapse"), "microblog.fit": d.get("microblog.fit"),
-                "features_off": lk["features_off"]}
+                "features_off": lk["features_off"], "articles_in_posts": self.app.articles_in_posts()}
 
     @api(needs="settings")
     def set_post_look(self, collapse: str | None = None, fit: str | None = None,
-                      features_off: list[str] | None = None) -> dict:
+                      features_off: list[str] | None = None, articles_in_posts: bool | None = None) -> dict:
         """My posts' defaults: collapsed in feeds, and their pictures' fit (None or "": as
         guessed); `features_off`: render features to leave off (None: unchanged). The gallery's
-        defaults are kept."""
+        defaults are kept. `articles_in_posts`: my articles among my posts, or only in Articles
+        (None: unchanged; public, so readers' apps show them alike)."""
         from microblog.look import COLLAPSE, FITS
 
         if collapse and collapse not in COLLAPSE:
@@ -139,6 +140,8 @@ class MicroblogAPI:
         if fit:
             d["microblog.fit"] = fit
         self.app.set_look(d, features_off)
+        if articles_in_posts is not None and articles_in_posts != self.app.articles_in_posts():
+            self.app.set_articles_in_posts(articles_in_posts)
         return self.post_look()
 
     @api(needs="settings")

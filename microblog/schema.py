@@ -36,6 +36,7 @@ POST = f"{NS}.post@1"
 ARTICLE = f"{NS}.article@1"
 WRITTEN = (POST, ARTICLE)  # (what a person writes: shown as cards, listed in the feed, replied to)
 REPOST = f"{NS}.repost@1"
+SITE = f"{NS}.site@1"  # (public: how my site is laid out, so readers' apps show it alike; one entity, edited)
 PRESENTATION = "coulomb.presentation@1"  # how I show an item on my pages (design C.H.3): {"links": [["style", item]], ...}
 LIKE = f"{NS}.like@1"
 REACT = f"{NS}.react@1"
@@ -181,3 +182,8 @@ def link_targets(record: dict | None, rel: str) -> list:
 
 def first_oid(record: dict | None, rel: str) -> bytes | None:
     return next((t for t in link_targets(record, rel) if isinstance(t, bytes) and is_oid(t)), None)
+
+
+def site_record(articles_in_posts: bool) -> dict:
+    """My site's public choices: whether my articles are among my posts (else only in Articles)."""
+    return {"type": SITE, "articles_in_posts": bool(articles_in_posts)}

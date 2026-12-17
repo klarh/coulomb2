@@ -2481,7 +2481,8 @@ def test_each_parts_look_settings(tmp_path):
         assert "<option value='original' selected>" in alice.get("/app/settings/gallery")[1]
         alice.post("/app/gallery/post", text="grid", alt="dot", files=[("dot.png", PNG)])
         assert "g-fit-original" in alice.get("/app/gallery")[1]
-        assert alice.get("/app/settings/posts")[1].count(" selected>") == 2  # (the gallery's kept the posts')
+        page = alice.get("/app/settings/posts")[1]
+        assert page.count("' selected>") == 2 and "<option value=in selected>" in page  # (the gallery's kept the posts')
 
         alice.post("/app/chat/look", math="1", fit="square", back="/app/settings/chat")
         _, page = alice.get("/app/settings/chat")
@@ -2548,3 +2549,14 @@ def test_an_article_written_previewed_and_edited(every_part):
     assert "class=on aria-current=page>Articles</a>" in page and "A shorter read" in page
     assert "just a post" not in page
     assert f"<a href='/app/people/{me}/articles'>Articles</a>" in alice.get(f"/app/gallery/people/{me}")[1]
+
+    # everyone's articles, under Articles in the menu; kept apart from the posts, as on the site
+    _, page = alice.get("/app/articles")
+    assert "href=/app/articles title='Articles' data-key=article aria-current=page" not in page  # (marked in order)
+    assert "data-key=article" in page and "A shorter read" in page and "just a post" not in page
+    assert "href=/app/write>Write</a>" in page
+    assert "A shorter read" in alice.get(f"/app/people/{me}")[1] and "A shorter read" in alice.get("/app/")[1]
+    alice.post("/app/post-look", articles="apart", back="/app/settings/posts")
+    assert "<option value=apart selected>" in alice.get("/app/settings/posts")[1]
+    assert "A shorter read" not in alice.get(f"/app/people/{me}")[1] and "A shorter read" not in alice.get("/app/")[1]
+    assert "A shorter read" in alice.get("/app/articles")[1] and "A shorter read" in alice.get(f"/app/people/{me}/articles")[1]

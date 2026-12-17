@@ -422,9 +422,21 @@ up to 16 pictures, each put in the text where the cursor is by its "Place in tex
 (`![alt](embed:N)`); its preview draws the site's formatting with the pictures
 chosen.
 
+Articles are among the posts unless Settings › Posts keeps them apart ("Only in
+Articles"). That choice is public (a `coulomb.microblog.site@1` record), so the
+site and everyone's apps agree: apart, the site's Posts, `feed.xml` and Home leave
+them out, while Articles, `articles.xml` (always just the articles) and the
+app's Articles (everyone's, in the menu, with Write) have them.
+
 A site's pages share one header, whichever part made them: who it is, then a tab
 per section (Posts; Articles, once there's one, at `articles.html`; Pictures, with
-the gallery; Tags). Someone's page in the app has the same tabs.
+the gallery; Tags). Someone's page in the app has the same tabs. A page's header
+is as of when it was drawn (only the lists' newest pages and the feeds follow a
+new name or bio); the site's own picture comes from `style.css`, so a new one
+changes that file alone.
+
+Settings › App › Menu arranges the app's menu in this browser (show or hide each
+link, move it up or down), and a circle's menu on its own.
 
 On the web, `coulomb_app/app.js` makes it feel like an app (every page still
 works without it): links and forms swap in the next page instead of loading

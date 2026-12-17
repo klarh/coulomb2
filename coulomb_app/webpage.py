@@ -110,6 +110,7 @@ ICON = {  # (drawn, not emoji: the same everywhere)
     "flag": _SVG.format("<path d='M5 21V4h12l-2.5 4 2.5 4H5'/>"),
     "shield": _SVG.format("<path d='M12 3l8 3v6c0 4.5-3.4 8-8 9-4.6-1-8-4.5-8-9V6z'/>"),
     "feed": _SVG.format("<path d='M4 6h16M4 12h16M4 18h10'/>"),
+    "article": _SVG.format("<path d='M6 3h9l4 4v14H6z'/><path d='M14 3v5h5M9 12h7M9 16h7'/>"),
 }
 ICON["everyone"] = ICON["pub"]
 

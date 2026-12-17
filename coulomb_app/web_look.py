@@ -166,7 +166,9 @@ CSS = (
     ".look-fields select{width:auto;margin:0}.look-fields label.check input{width:auto;display:inline;margin:0}"
     ".compose input.title{font-size:1.15rem;font-weight:600;margin-bottom:.4rem}"
     ".compose-bar a.write{font-size:.9rem;align-self:center;margin-left:.6rem}"
+    ".bar a.button{padding:.35rem .9rem;border-radius:.4rem;background:var(--accent);color:#fff}"
+    ".bar a.button:hover{text-decoration:none;opacity:.9}"
     ".look-fields button[data-place]{font-size:.85rem}"
-        "fieldset.pic-look{border:1px solid var(--line);border-radius:.3rem;margin:.6rem 0}"
+    "fieldset.pic-look{border:1px solid var(--line);border-radius:.3rem;margin:.6rem 0}"
     "fieldset.pic-look img{max-width:8rem;max-height:8rem;display:block}"
 )

@@ -269,7 +269,7 @@ def differing(got: dict, want: dict) -> list[str]:
     """The paths whose files differ, a page's header aside: it's who the site was when the
     page was drawn (microblog.views.site_me), so it may be older on one device than another."""
     def body(b):
-        return re.sub(rb'<header class="site[^>]*>.*?</header>', b"", b, count=1, flags=re.S) if b is not None else None
+        return re.sub(rb'<header class="site[^>]*>.*?</header>', b"", b, count=1, flags=re.DOTALL) if b is not None else None
     return sorted(p for p in set(got) | set(want) if body(got.get(p)) != body(want.get(p)))
 
 
@@ -338,14 +338,22 @@ def test_shallow_phone_renders_exactly_the_full_site(world):
     assert nested  # (threads did nest, with bob's replies in them)
 
 
-def test_shallow_phone_renders_articles_exactly(world):
+@pytest.mark.parametrize("apart", [False, True])
+def test_shallow_phone_renders_articles_exactly(world, apart):
     """Articles on a shallow device: the Articles section (articles.html and its pages) and its
     tab in the headers; each change rendered by routes alone, to exactly what a full render
-    gives, the last article's going too (articles.html stays: older pages' tabs link to it)."""
+    gives, the last article's going too (articles.html stays: older pages' tabs link to it).
+    `apart`: the articles kept out of the Posts (then the Articles list carries their pages,
+    and their search shards, a chain of its own)."""
+    import json
+
     from microblog.app import App
+    from microblog.views import post_path
 
     lap = App(world.identity("alice"), world.fetcher)
     lap.set_profile("Alice", "bio")
+    if apart:
+        lap.set_articles_in_posts(False)
     host = world.host("alice")
     render = (lambda app: lambda _repo: app.render())
     for i in range(20):
@@ -366,6 +374,16 @@ def test_shallow_phone_renders_articles_exactly(world):
         bad = differing(got, want)
         assert not bad, (label, [(p, p in got, p in want) for p in bad])
         assert "articles.html" in want and (b">Articles</a>" in want["index.html"]) == bool(arts)
+        posts = b"".join(v for p, v in want.items() if p == "index.html" or p.startswith("page/"))
+        assert (b"words" in posts) == (bool(arts) and not apart)  # (an article's text: in the Posts or not)
+        assert (b"words" in want["feed.xml"]) == (bool(arts) and not apart) and b"post " not in want["articles.xml"]
+        assert (b"words" in want["articles.xml"]) == bool(arts)
+        idx = json.loads(want["search.json"])
+        assert ("articles" in idx) == apart
+        shards = [p for p in want if p.startswith("search/articles/")]
+        assert bool(shards) == (apart and bool(arts))
+        for eid in arts:  # (each article's page, whichever list carries it)
+            assert post_path(eid) in want
         return want
 
     for rnd, op in enumerate(["add", "post", "edit", "del"] + ["add"] * 18 + ["del", "edit"]):
@@ -411,7 +429,8 @@ def test_a_profile_change_renders_only_what_follows_it(world):
     world.publish_app(lap, "alice")
     after = site_on_host(world, "alice")
     changed = sorted(p for p in after if after[p] != before.get(p) and not p.startswith("coulomb/"))
-    assert changed == ["articles.html", "feed.json", "feed.xml", "index.html", "style.css", "tags.html"], changed
+    assert changed == ["articles.html", "articles.json", "articles.xml", "feed.json", "feed.xml", "index.html",
+                       "style.css", "tags.html"], changed
     assert b"Alicia" in after["index.html"] and b"second bio" in after["index.html"]
     old = next(p for p in after if p.startswith("page/"))
     assert b"Alice" in after[old] and b"Alicia" not in after[old]  # (as it was drawn)
@@ -435,3 +454,53 @@ def test_a_profile_change_renders_only_what_follows_it(world):
     bad = sorted(p for p in set(got) | set(want) if got.get(p) != want.get(p))
     assert not bad, bad
     assert b"Ally" in got["index.html"] and b"Ally" not in got[old]
+
+
+def test_articles_kept_apart_on_the_site_and_in_readers_apps(world):
+    """Keeping articles out of the Posts: the site's Posts, feeds and search change all at once
+    (and back); a reader's app shows them as the site does (their Posts, and Home, without
+    them; Articles, everyone's, with them)."""
+    import json
+
+    from coulomb.ids import object_text
+    from microblog.app import App
+    from microblog.views import post_path
+
+    a, b = App(world.identity("alice"), world.fetcher), App(world.identity("bob"), world.fetcher)
+    a.set_profile("Alice")
+    b.set_profile("Bob")
+    posts = [a.post(f"post {i}") for i in range(20)]
+    art = a.article("An essay", "Long words.")
+    world.publish_app(a, "alice")
+    site = site_on_host(world, "alice")
+    assert b"Long words" in site["index.html"] and "articles" not in json.loads(site["search.json"])
+    assert a.articles_in_posts()
+
+    eid = a.set_articles_in_posts(False)
+    assert a.set_articles_in_posts(False) == eid and not a.articles_in_posts()  # (one record, edited)
+    world.publish_app(a, "alice")
+    site = site_on_host(world, "alice")
+    assert not differing(site, a.site_files())  # (and nothing of the old layout left over)
+    assert b"Long words" not in site["index.html"] and b"Long words" in site["articles.html"]
+    assert b"Long words" not in site["feed.xml"] and b"Long words" in site["articles.xml"]
+    assert post_path(art) in site and post_path(posts[0]) in site
+    idx = json.loads(site["search.json"])
+    assert b"Long words" in site[idx["articles"]] and b"Long words" not in site[idx["newest"]]
+
+    b.follow(a.me, world.url("alice"))
+    b.sync()
+    assert not b.articles_in_posts(a.me)
+    home = [c["id"] for c in b.view(["home"])["cards"]]
+    theirs, _ = b.page_by(a.me)
+    arts = [c["id"] for c in b.view(["articles"])["cards"]]
+    assert object_text(art) not in home and art not in theirs and object_text(art) in arts
+    assert object_text(posts[-1]) in home and posts[-1] in theirs
+    assert b.page_by(a.me, articles=True)[0] == [art]
+
+    a.set_articles_in_posts(True)  # (and back)
+    world.publish_app(a, "alice")
+    site = site_on_host(world, "alice")
+    assert b"Long words" in site["index.html"] and "articles" not in json.loads(site["search.json"])
+    assert not any(p.startswith("search/articles/") for p in site)
+    b.sync()
+    assert object_text(art) in [c["id"] for c in b.view(["home"])["cards"]] and art in b.page_by(a.me)[0]
