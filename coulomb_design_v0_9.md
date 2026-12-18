@@ -4511,6 +4511,17 @@ back if making the invite fails, and still requires the account to have a site h
   name, or the server default); its groups with Remove and an end date; "add to group" (the one
   list to pick from is the groups, which are few); its own limits with an end date and a reason.
 
+*Near their limits*: at the top of the Limits tab, how many accounts are at a limit, at 80% of it or
+more, or were refused by it this month (a write that didn't fit, an invite past the month's), and
+a page listing them, fullest first, each linked to its account page. The list is kept as accounts
+write, not found by going through every account: `Limits.watch` writes `near/<attr>/<iid>` (or
+`near/<attr>/<YYYY-MM>/<iid>` for a counted limit) when a write or an invite leaves an account at
+80% or more or refuses it, and deletes it when the account falls back below. The host only calls
+it when a site's count is near its limit before or after the write, so most writes cost nothing
+more. The page checks each listed account against its limit now, so one whose limit was raised
+since drops out at once; one pushed near by a lowered limit appears at its next write, or after
+`coulomb-serve mod recount`, which refreshes the list for every site.
+
 No page asks staff to paste an identity, and none lists every account in a dropdown. The log
 shows each limits entry with what it changed ("into Supporters until 2027-01-31", "Storage:
 10 MB").

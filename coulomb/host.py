@@ -674,6 +674,8 @@ class Host(Service):
             cur = decode(raw)
             have = cur.get("bytes", 0)
             if limit is not None and (have + grow_files > limit or have + grow > limit + SLACK):
+                if self.mod is not None:  # (staff see who's hitting their limit)
+                    self.mod.limits.watch(site["iid"], "host.bytes", have, limit, refused=True)
                 raise ServiceError("this site is full (its quota on this host)")
             if self.kv.cas(self.NS, "site/" + name, encode({**cur, "bytes": have + grow}), raw):
                 return grow
@@ -692,8 +694,19 @@ class Host(Service):
                 new["claim"] = None
             if new == cur or self.kv.cas(self.NS, "site/" + name, encode(new), raw):
                 break
+        self._watch(cur, new)
         if ok:
             self._authority(name, new)  # (verify and keep what's now there)
+
+    def _watch(self, was: dict, now: dict, always: bool = False):
+        """Keep staff's list of sites near their limit: only when the count is near it before or
+        after (crossing in or out), so most writes cost nothing more."""
+        if self.mod is None or "iid" not in now:
+            return
+        limit = self.limit_of(now["iid"])
+        lim = self.mod.limits
+        if always or lim.close(was.get("bytes", 0), limit) or lim.close(now.get("bytes", 0), limit):
+            lim.watch(now["iid"], "host.bytes", now.get("bytes", 0), limit)
 
     def recount(self, name: str | None = None) -> list[tuple[str, int, int]]:
         """Count each site's bytes again from its files (or one site's): [(name, was, now)]. For
@@ -711,6 +724,7 @@ class Host(Service):
                 cur = decode(raw)
                 if self.kv.cas(self.NS, k, encode({**cur, "bytes": total}), raw):
                     break
+            self._watch(cur, {**cur, "bytes": total}, always=True)
             out.append((self.public_name(store), cur.get("bytes", 0), total))
         return out
 

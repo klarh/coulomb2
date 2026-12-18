@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING
 
 from coulomb.host import invite_link
 from coulomb.ids import identity_text, parse_identity
-from coulomb.limits import EVERYONE, UNLIMITED, LimitError, parse, show, size
+from coulomb.limits import EVERYONE, NEAR, UNLIMITED, LimitError, parse, show, size
 from coulomb.moderation import ModerationError
 
 from .webpage import _e, button, csrf, stamp
@@ -113,14 +113,72 @@ class LimitsPages:
             return self._group(me, sess, arg, query.get("after"))
         if kind == "account" and arg:
             return self._account_page(me, sess, arg)
+        if kind == "near" and not arg:
+            return self._near_page()
         return None
+
+    # --- who's near their limits ------------------------------------------------------------
+
+    def _near(self, name: str) -> list[dict]:
+        """The accounts listed as near a limit, checked against what holds now (a limit raised
+        since, or a site that shrank, drops out), fullest first: [{"iid", "used", "limit",
+        "refused", "refused_at", "share"}]."""
+        lim, a = self.lim, self.lim.attr(name)
+        out = []
+        for e in lim.near(name):
+            limit = lim.value(e["iid"], name)
+            if name == "host.bytes":
+                got = self.host._site_of(e["iid"])
+                if got is None:
+                    continue
+                used = got[1].get("bytes", 0)
+            else:
+                used = lim.used(e["iid"], name) if a.per else e["used"]
+            if not (e["refused"] or lim.close(used, limit)):
+                continue
+            share = used / limit if isinstance(limit, int) and limit > 0 else 0.0
+            out.append({**e, "used": used, "limit": limit, "share": share})
+        return sorted(out, key=lambda x: (-x["share"], -x["refused"]))
+
+    def _near_summary(self) -> str:
+        parts = []
+        for a in self.lim.attrs.values():
+            rows = self._near(a.name)
+            if not rows:
+                continue
+            full = sum(1 for r in rows if r["share"] >= 1)
+            refused = sum(1 for r in rows if r["refused"])
+            bits = [f"{full} at the limit"] if full else []
+            bits += [f"{len(rows) - full} near it"] if len(rows) > full else []
+            bits += [f"{refused} refused this month"] if refused else []
+            parts.append(f"<li>{_e(a.label)}: {', '.join(bits)}</li>")
+        if not parts:
+            return "<h2>Near their limits</h2><p class=muted>No account is near any of its limits.</p>"
+        return f"<h2>Near their limits</h2><ul>{''.join(parts)}</ul><p><a href={HOME}/near>See who</a></p>"
+
+    def _near_page(self) -> str:
+        out = (f"<p><a href={HOME}>Limits</a></p><p class=muted>Accounts at {int(100 * NEAR)}% of a limit or "
+               "more, or refused by one this month (a site too full for a write, invites used up).</p>")
+        for a in self.lim.attrs.values():
+            rows = self._near(a.name)
+            when = " this month" if a.per else ""
+            body = "".join(
+                f"<tr><td>{self._who(r['iid'])}</td><td>{_e(show(a, r['used']) if a.kind == 'bytes' else str(r['used']))}"
+                f"{when}</td><td>{_e(show(a, r['limit']))}</td>"
+                f"<td>{int(100 * r['share'])}%</td><td>{r['refused'] or ''}"
+                f"{' (last ' + stamp(r['refused_at']) + ')' if r['refused'] and r.get('refused_at') else ''}</td></tr>"
+                for r in rows)
+            out += f"<h2>{_e(a.label)}</h2>" + (
+                f"<table><tr><th>Account</th><th>Used</th><th>Limit</th><th></th><th>Refused</th></tr>{body}</table>"
+                if body else "<p class=muted>None.</p>")
+        return out
 
     def _home(self, me: bytes | None, sess: Session, q: str) -> str:
         admin = self.mod.can(me, "groups")
         lim = self.lim
         every = lim.group(EVERYONE)
         defaults = " · ".join(f"{_e(a.label)} {_e(show(a, a.default))}" for a in lim.attrs.values())
-        out = ("<p>Every account here has a limit for each of these. An account gets the most generous of its "
+        out = self._near_summary() + ("<p>Every account here has a limit for each of these. An account gets the most generous of its "
                "groups' values (everyone is in Everyone), unless it has its own. Groups only ever give more; to "
                "give one account less, set its own limit.</p>")
         if admin:

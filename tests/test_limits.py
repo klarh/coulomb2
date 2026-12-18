@@ -285,3 +285,55 @@ def test_invites_beyond_the_month_are_refused(web):
     mod.invite(me, host, None, DAY, "")
     with pytest.raises(ModerationError, match="used"):
         mod.invite(me, host, None, DAY, "")
+
+
+def test_staff_see_who_is_near_their_limits(world, tmp_path):
+    """The list of accounts near a limit is kept as they write: in at 80%, out again below it,
+    and a refusal (a site too full for a write) is counted for the month."""
+    srv = Server(world, kv=open_kv(f"sqlite:///{tmp_path}/host.db", world.clock), quota=200_000)
+    _, ta = host_site(world, srv, "alice")
+    h, lim = srv.host, srv.host.mod.limits
+    iid = h.kv.getc(h.NS, "site/alice")["iid"]
+    have = h.kv.getc(h.NS, "site/alice")["bytes"]
+    assert lim.near("host.bytes") == []
+    ta._call("apply", {"ops": [["put", "a.bin", bytes(170_000 - have)]]})
+    [e] = lim.near("host.bytes")
+    assert e["iid"] == iid and e["used"] == 170_000 and e["limit"] == 200_000 and e["refused"] == 0
+    ta._call("apply", {"ops": [["delete", "a.bin"]]})
+    assert lim.near("host.bytes") == []
+    with pytest.raises(ServiceError, match="full"):
+        ta._call("apply", {"ops": [["put", "big.bin", bytes(300_000)]]})
+    [e] = lim.near("host.bytes")
+    assert e["refused"] == 1 and e["refused_at"]
+    # invites: in when most are used, and refusals counted
+    lim.set_override(None, iid, "invites.month", 2)
+    lim.take(iid, "invites.month")
+    assert lim.near("invites.month") == []
+    lim.take(iid, "invites.month")
+    with pytest.raises(LimitError):
+        lim.take(iid, "invites.month")
+    [e] = lim.near("invites.month")
+    assert e["used"] == 2 and e["refused"] == 1
+    world.clock.t += 32 * DAY  # (a new month: this month's list starts empty)
+    assert lim.near("invites.month") == []
+
+
+def test_the_near_limits_page(web):
+    s, alice, _ = web
+    host, mod = s.roles["/host"], s.roles["/host"].mod
+    lim = mod.limits
+    mod.grant(None, iid_of(s, "alice"), "moderator")
+    _, page = alice.get("/app/admin/limits")
+    assert "No account is near any of its limits." in page
+    bob = iid_of(s, "bob")
+    used = host.kv.getc("host", "site/bob")["bytes"]
+    lim.set_override(None, bob, "host.bytes", used)  # (full)
+    host._watch({}, host.kv.getc("host", "site/bob"), always=True)
+    _, page = alice.get("/app/admin/limits")
+    assert "Storage: 1 at the limit" in page and "/app/admin/limits/near" in page
+    _, page = alice.get("/app/admin/limits/near")
+    assert "/app/admin/limits/account/bob" in page and "100%" in page
+    # its limit raised since: not near any more, though the list hasn't been written since
+    lim.set_override(None, bob, "host.bytes", None)
+    _, page = alice.get("/app/admin/limits/near")
+    assert "/account/bob" not in page

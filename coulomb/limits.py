@@ -21,6 +21,10 @@ group with id "everyone"), "member/<iid>/<id>" and "in/<id>/<iid>" {"at", "by", 
 account's groups; a group's members), "user/<iid>" {attr: {"value", "until"}}, "ver" and
 "uver/<iid>" (counters: a process's cached answers are checked against them), and
 "used/<attr>/<iid>/<period>" (what a counted attribute has used this period).
+
+For staff, "near/<attr>/<iid>" (a standing amount) and "near/<attr>/<period>/<iid>" (counted per
+period) list the accounts at NEAR of a limit or past it, or refused by it this month: kept as
+they write (`watch`), so the list is read without going through every account.
 """
 
 from __future__ import annotations
@@ -42,6 +46,7 @@ CACHE_MAX = 4096
 GROUP_ID = re.compile(r"^[0-9a-f]{16}$")
 KB, MB, GB = 1024, 1024 * 1024, 1024 * 1024 * 1024
 MONTH_KEEP_MS = 62 * 86400 * 1000  # (a month's count is kept a while past the month)
+NEAR = 0.8  # (an account at this share of a limit is listed for staff as near it)
 
 
 class LimitError(ValueError):
@@ -404,14 +409,17 @@ class Limits:
             raw = self.kv.get(NS, key)
             cur = int(raw) if raw is not None else 0
             if limit != UNLIMITED and cur + n > limit:
+                if limit:
+                    self.watch(iid, name, cur, limit, refused=True)
                 raise LimitError(f"you've used your {a.label.lower()} ({show(a, limit)} a month)"
                                  if limit else f"your account can't use this ({a.label.lower()}: none)")
             new = str(cur + n).encode()
             if raw is None:
                 if self.kv.add(NS, key, new, MONTH_KEEP_MS):
-                    return
+                    break
             elif self.kv.cas(NS, key, new, raw):
-                return
+                break
+        self.watch(iid, name, cur + n, limit)
 
     def give_back(self, iid: bytes, name: str, n: int = 1) -> None:
         """Undo a `take` (what it was for didn't happen)."""
@@ -421,4 +429,50 @@ class Limits:
             if raw is None:
                 return
             if self.kv.cas(NS, key, str(max(0, int(raw) - n)).encode(), raw):
-                return
+                break
+        self.watch(iid, name, max(0, int(raw) - n), self.value(iid, name))
+
+    # --- near their limits (for staff) ------------------------------------------------------
+
+    def _near_key(self, name: str, iid: bytes | None = None) -> str:
+        a = self.attr(name)
+        base = f"near/{name}/" + (f"{period(self.clock())}/" if a.per else "")
+        return base + (_hx(iid) if iid is not None else "")
+
+    @staticmethod
+    def close(used: int, limit) -> bool:
+        """Whether `used` is near `limit` (at NEAR of it or past it)."""
+        return limit is not None and limit != UNLIMITED and limit > 0 and used >= NEAR * limit
+
+    def watch(self, iid: bytes, name: str, used: int, limit, refused: bool = False) -> None:
+        """Note where an account stands against a limit after it used some (or was refused):
+        listed while it's near the limit (or was refused this month), dropped when it isn't."""
+        key = self._near_key(name, iid)
+        old = self.kv.getc(NS, key)
+        now, this = self.clock(), period(self.clock())
+        n = (old or {}).get("refused", 0) if (old or {}).get("period") == this else 0
+        if refused:
+            n += 1
+        if not (refused or n or self.close(used, limit)):
+            if old is not None:
+                self.kv.delete(NS, key)
+            return
+        entry = {"used": used, "limit": limit, "at": now, "refused": n, "period": this,
+                 "refused_at": now if refused else (old or {}).get("refused_at")}
+        if old is not None and {**old, "at": now} == entry:
+            return
+        self.kv.putc(NS, key, entry, MONTH_KEEP_MS if self.attr(name).per or n else None)
+
+    def near(self, name: str, limit: int = 500) -> list[dict]:
+        """Accounts listed as near this limit (this period's, for a counted one): [{"iid",
+        "used", "limit", "at", "refused" (this month), "refused_at"}], `limit` at most."""
+        prefix, this = self._near_key(name), period(self.clock())
+        out = []
+        for k, e in self.kv.scanc(NS, prefix, limit=limit):
+            if e.get("period") != this:
+                e = {**e, "refused": 0}
+            out.append({**e, "iid": bytes.fromhex(k.rsplit("/", 1)[1])})
+        return out
+
+    def near_count(self, name: str) -> int:
+        return self.kv.count(NS, self._near_key(name))
