@@ -504,3 +504,39 @@ def test_articles_kept_apart_on_the_site_and_in_readers_apps(world):
     assert not any(p.startswith("search/articles/") for p in site)
     b.sync()
     assert object_text(art) in [c["id"] for c in b.view(["home"])["cards"]] and art in b.page_by(a.me)[0]
+
+
+def test_home_reads_articles_no_further_than_its_page(world):
+    """Home skips the articles of those who keep them apart, reading them no further back than
+    the page's last post; a refresh with nothing new keeps what was read."""
+    from coulomb.index import time_prefix
+    from microblog.app import App
+    from microblog.schema import ARTICLE
+
+    a, b = App(world.identity("alice"), world.fetcher), App(world.identity("bob"), world.fetcher)
+    a.set_profile("Alice")
+    b.set_profile("Bob")
+    b.set_articles_in_posts(False)
+    for i in range(30):
+        b.article(f"apart {i}", "x")
+    world.publish_app(b, "bob")
+    a.follow(b.me, world.url("bob"))
+    a.sync()
+    posts = [a.post(f"post {i}") for i in range(10)]
+
+    seen, rng = [], a.store.range
+
+    def counting(map_, lo=None, hi=None, **kw):
+        out = rng(map_, lo, hi, **kw)
+        seen.extend(k for k, _ in out if k.startswith(time_prefix(ARTICLE)))
+        return out
+    a.store.range = counting
+    got, before = a.home_page(4)
+    assert got == posts[::-1][:4] and before is not None and not seen  # (all older than the page)
+    a.store.range = rng
+
+    a.engine.refresh()
+    a.engine.get("microblog.site-prefs@1", b.me)
+    fresh = dict(a.engine._fresh)
+    a.engine.refresh()
+    assert fresh and a.engine._fresh == fresh  # (nothing new: kept)

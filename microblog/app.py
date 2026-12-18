@@ -909,9 +909,17 @@ class Microblog:
         rows = []
         for t in (POST, REPOST):
             rows += self._newest(t, n + 1, before)
+        rows.sort(reverse=True)
         self.engine.refresh()
-        rows += self._newest(ARTICLE, n + 1, before,
-                             lambda eid: self.engine.get("microblog.site-prefs@1", owner_of(eid))["articles_in_posts"])
+        among: dict[bytes, bool] = {}
+
+        def keep(eid):
+            o = owner_of(eid)
+            if o not in among:
+                among[o] = self.engine.get("microblog.site-prefs@1", o)["articles_in_posts"]
+            return among[o]
+        # (no older than the page's last post: an article past it can't be on this page)
+        rows += self._newest(ARTICLE, n + 1, before, keep, rows[n][0] if len(rows) > n else None)
         rows.sort(reverse=True)
         return [eid for _, eid in rows[:n]], rows[n - 1][0] if len(rows) > n else None
 
@@ -920,10 +928,13 @@ class Microblog:
         rows = self._newest(ARTICLE, n + 1, before)
         return [eid for _, eid in rows[:n]], rows[n - 1][0] if len(rows) > n else None
 
-    def _newest(self, t: str, n: int, before: bytes | None, keep=None) -> list[tuple[bytes, bytes]]:
-        """The newest n [(sort key, entity)] of type t older than `before` (those `keep` keeps)."""
+    def _newest(self, t: str, n: int, before: bytes | None, keep=None,
+                after: bytes | None = None) -> list[tuple[bytes, bytes]]:
+        """The newest n [(sort key, entity)] of type t older than `before` and newer than
+        `after` (those `keep` keeps)."""
         prefix = time_prefix(t)
         lo, hi = prefix_range(prefix)
+        lo = prefix + after if after is not None else lo
         hi = prefix + before if before is not None else hi
         out = []
         while len(out) < n:

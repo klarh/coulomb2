@@ -463,16 +463,18 @@ class Engine:
         """Consume this engine's unread change-log entries and mark what they
         affect. Cost: O(changes × matching deps + transitively marked memos).
         Marks are kept before the cursors move: a crash marks twice, never misses."""
-        self._fresh.clear()
-        self._icache.clear()
         self.recomputed = []
         self.visited = 0
-        self._new_index_revs()
+        new_ix = self._new_index_revs()
         st, ns, sealed = self.store, self.ns, self.book.sealed
         cur = st.consumer_rev(ns) or 0
         lost = sealed and st.lost_changes(cur)
         changes = [] if lost else st.changes_since(cur)
         ichanges = self.items.changes_since(self.items.consumer_rev(ns) or 0) if self.items is not None else []
+        if not changes and not ichanges and not lost and not new_ix:
+            return  # (nothing new: what was read since the last refresh still holds; a repeat is cheap)
+        self._fresh.clear()
+        self._icache.clear()
         if not changes and not ichanges and not lost:
             return
         with self.book.tx():
@@ -865,16 +867,19 @@ class Engine:
                             raise ValueError(f"{name}: a group key must be its entries' key prefix")
                         self._want(name, tuple(g))
 
-    def _new_index_revs(self):
-        """An index rule new to this book, or at a new revision: every key of its domain is built."""
-        ns = self.ns
+    def _new_index_revs(self) -> bool:
+        """An index rule new to this book, or at a new revision: every key of its domain is built.
+        Whether there was one."""
+        ns, new = self.ns, False
         for name, ix in self.indexes.items():
             r = self._x("SELECT rev FROM index_revs WHERE ns=? AND rule=?", ns, name).fetchone()
             if r is not None and r[0] == ix.rev:
                 continue
+            new = True
             with self.book.tx():
                 self._want_all(name)
                 self._x("INSERT OR REPLACE INTO index_revs VALUES(?,?,?)", ns, name, ix.rev)
+        return new
 
     def _domain_keys(self, d) -> Iterable:
         if isinstance(d, Items):
