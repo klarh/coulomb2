@@ -358,10 +358,10 @@ class Social(Part):
         back = _back(query) if query.get("back") else "/app/post/" + urllib.parse.quote(eid)
         links = Links(self, sess, back, acct)
         embeds = c.get("embeds") or []
+        article = c.get("kind") == "article"
         pics = web_look.edit_images(embeds, [{k: e[k] for k in ("fit", "focus", "role") if e.get(k)} for e in embeds],
                                     lambda i, e: render._img(c, e, {}, links) or f"<i>{_e(e.get('alt') or '')}</i>",
-                                    feed=True)
-        article = c.get("kind") == "article"
+                                    feed=True, place=article)
         title = (f"<input name=title class=title maxlength={TITLE_MAX} required aria-label=Title "
                  f"value='{_e(c.get('title') or '')}'>" if article else "")
         return (f"<form method=post action=/app/edit class=compose>{csrf(sess)}"

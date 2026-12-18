@@ -2429,6 +2429,7 @@ def test_a_posts_look_chosen_when_drafted_and_edited(tmp_path):
 
         _, page = alice.get(f"/app/edit/{pid}")
         assert "<option value='glance' selected>" in page and "name=feature value=1 checked" in page
+        assert "data-embed" not in page  # (a post's images aren't in its text)
         assert "<option value='square' selected>" in page and "<option value='r-b' selected>" in page
         _, page = alice.post("/app/edit", id=pid, text="a big one", collapse="always", fit0="", back="/app/")
         card = card_of(page, pid)
@@ -2537,6 +2538,7 @@ def test_an_article_written_previewed_and_edited(every_part):
 
     _, page = alice.get(f"/app/edit/{aid}")
     assert "value='My long read'" in page and "data-preview=article" in page
+    assert "<fieldset class=pic-look data-embed=0 data-alt='the dot'>" in page  # (dragged into the text)
     _, page = alice.post("/app/edit", id=aid, title="A shorter read", text=text, back=f"/app/post/{aid}")
     assert "A shorter read</h2>" in page and "My long read" not in page
 

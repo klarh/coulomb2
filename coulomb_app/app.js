@@ -973,7 +973,9 @@
       x.setAttribute("aria-label", "Remove image " + (i + 1));
       x.addEventListener("click", () => {
         URL.revokeObjectURL(p.url);
-        list.splice(list.indexOf(p), 1);
+        const at = list.indexOf(p);
+        list.splice(at, 1);
+        renumber(form, at);
         drawPics(form);
         input.focus();
       });
@@ -989,7 +991,7 @@
         look.append(tpl.content.cloneNode(true));
         p.look = p.look || {};
         const place = look.querySelector("[data-place]");
-        if (place) place.dataset.place = String(i);
+        if (place) { place.dataset.place = String(i); row.dataset.embed = String(i); }
         for (const sel of look.querySelectorAll("select")) {
           const key = sel.name;
           sel.name = key + i;
@@ -1005,17 +1007,46 @@
     input.closest("label").classList.toggle("full", list.length >= most(input));
   }
 
-  document.addEventListener("click", ev => {  // (an article's picture, put in the text where the cursor is)
-    const b = ev.target.closest && ev.target.closest("button[data-place]");
-    const ta = b && b.form && b.form.querySelector("textarea[name=text]");
-    if (!ta || b.dataset.place === "") return;
-    const alt = ((b.form.elements["alt" + b.dataset.place] || {}).value || "").replace(/[\[\]\n]/g, " ").trim();
-    const at = ta.selectionStart ?? ta.value.length, before = ta.value.slice(0, at), after = ta.value.slice(ta.selectionEnd ?? at);
+  // An article's picture in its text: `![alt](embed:N)`, N its place among the post's images.
+  const EMBED_LINE = /^!\[[^\]\n]*\]\(embed:(\d+)\)$/;
+  function embedText(form, n, alt) {
+    const a = alt ?? ((form.elements["alt" + n] || {}).value || "");
+    return "![" + a.replace(/[\[\]\n]/g, " ").trim() + "](embed:" + n + ")";
+  }
+  function placeLine(ta, start, end, line) {  // (on a line of its own: a blank line either side)
+    const before = ta.value.slice(0, start), after = ta.value.slice(end);
     const md = (before && !before.endsWith("\n\n") ? (before.endsWith("\n") ? "\n" : "\n\n") : "") +
-      "![" + alt + "](embed:" + b.dataset.place + ")" + (after.startsWith("\n") ? "\n" : "\n\n");
+      line + (after.startsWith("\n") ? "\n" : "\n\n");
     ta.value = before + md + after;
     ta.selectionStart = ta.selectionEnd = before.length + md.length;
     ta.focus();
+  }
+  function renumber(form, gone) {  // (a chosen image removed: the text's places for the ones after it move up)
+    const ta = form.querySelector("textarea[name=text]");
+    const tpl = $("template.pic-look", form);
+    if (!ta || !tpl || !tpl.content.querySelector("[data-place]")) return;
+    ta.value = ta.value.replace(/^(\s*!\[[^\]\n]*\]\(embed:)(\d+)(\)[ \t]*(?:\n|$))/gm, (m, head, n, tail) =>
+      +n === gone ? "" : +n > gone ? head + (n - 1) + tail : m);
+  }
+  document.addEventListener("click", ev => {  // (put in the text where the cursor is)
+    const b = ev.target.closest && ev.target.closest("button[data-place]");
+    const ta = b && b.form && b.form.querySelector("textarea[name=text]");
+    if (!ta || b.dataset.place === "") return;
+    placeLine(ta, ta.selectionStart ?? ta.value.length, ta.selectionEnd ?? ta.value.length, embedText(b.form, b.dataset.place));
+  });
+  document.addEventListener("dragstart", ev => {  // (or dragged there: the text area takes it as text)
+    const row = ev.target.closest && ev.target.closest("img") && ev.target.closest("[data-embed]");
+    const form = row && row.closest("form");
+    if (!form || !form.querySelector("textarea[name=text]")) return;
+    ev.dataTransfer.clearData();
+    ev.dataTransfer.setData("text/plain", embedText(form, row.dataset.embed, row.dataset.alt));
+    ev.dataTransfer.effectAllowed = "copy";
+  });
+  document.addEventListener("input", ev => {  // (where it was dropped: on a line of its own)
+    const ta = ev.target;
+    if (ev.inputType !== "insertFromDrop" || !ta.matches("textarea[name=text]")) return;
+    const s = ta.selectionStart, e = ta.selectionEnd, got = ta.value.slice(s, e);
+    if (s !== e && EMBED_LINE.test(got)) placeLine(ta, s, e, got);
   });
 
   async function addPics(form, files) {

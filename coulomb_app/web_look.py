@@ -73,9 +73,12 @@ def image_looks(form: dict, n: int, feed: bool = False) -> list[dict]:
     return out
 
 
-def edit_images(images: list, own: list, img, feed: bool = False) -> str:
-    """An Edit page's images, each with its choices (`img(i, image)`: its thumbnail)."""
-    return "".join(f"<fieldset class=pic-look><legend>Picture {i + 1}</legend>{img(i, im)}"
+def edit_images(images: list, own: list, img, feed: bool = False, place: bool = False) -> str:
+    """An Edit page's images, each with its choices (`img(i, image)`: its thumbnail); `place`:
+    each can be dragged into the text (an article's)."""
+    def drag(i, im):
+        return f" data-embed={i} data-alt='{_e(im.get('alt') or '')}'" if place else ""
+    return "".join(f"<fieldset class=pic-look{drag(i, im)}><legend>Picture {i + 1}</legend>{img(i, im)}"
                    f"<div class=look-fields>{image_fields(str(i), own[i] if i < len(own) else {}, feed)}</div></fieldset>"
                    for i, im in enumerate(images))
 
