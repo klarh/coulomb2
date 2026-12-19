@@ -4572,3 +4572,228 @@ no change.
   owners and admins.
 - Accounts see only their limits, never where they come from.
 - First cut: storage (1 GB) and invites a month (0).
+
+---
+
+## C.AP — The fediverse: what federates today, and two-way integration (proposal)
+
+**Status:** proposal (2026-12-19), nothing built. Written against master `c06e8b7`. C.L.4's table
+lists native ActivityPub as "not started"; this section says what that would take and how it fits.
+
+### C.AP.1 What federates today
+
+There is no ActivityPub code in the repository: no actor, WebFinger, inbox, outbox or HTTP
+signatures. Everything goes through **Bridgy Fed**, opt-in per identity (C.L.4).
+
+| Direction | What happens | Where |
+|---|---|---|
+| Out: the site as an account | With Bridgy on, every page carries a hidden `<a class=u-bridgy-fed href=https://fed.brid.gy/>`, and the site's microformats (h-card, h-entry, `u-in-reply-to`, `u-photo`) are what Bridgy Fed turns into an actor and Notes. | `microblog/views.py` (`BRIDGY_FED`, `page`), `microblog/render.py` (`card_html`) |
+| Out: new posts | After a publish, `syndicate()` sends one webmention per new public post to `fed.brid.gy/webmention`. Bridgy Fed then fetches the page and delivers a `Create` to followers. | `microblog/app.py` (`syndicate`), `microblog/syndication.py`, called from `coulomb_app/profile.py` after each publish |
+| Out: edits | **Mostly not sent.** `syndicate()` walks the `time` index (creation order) newest first and stops at the first post whose modified time is already sent, so an edit reaches Bridgy only if it's to the newest posts. Bridgy Fed needs a new webmention per edit. | `microblog/app.py` (`syndicate`) |
+| Out: deletes | **Not sent.** Only live posts are walked. Bridgy Fed needs the page to answer 404/410 *and* a webmention, so a deleted coulomb post stays on Mastodon. Moderation's withholds (C.M) don't reach the fediverse either. | same |
+| Out: circle posts | Never (only public posts). | `syndication.py` |
+| In: replies, likes, boosts, follows | Bridgy Fed turns them into **webmentions to the site's `rel=webmention` endpoint**, if it has one; otherwise they're only on Bridgy Fed's own notifications page for the site. Coulomb can *advertise* an endpoint the user picks (e.g. webmention.io) but never reads what it received (C.L.4: "showing received mentions not started"). | `views.py` (`<link rel=webmention>`), `hosted.py` Open web settings |
+| In: following fediverse accounts, replying to or liking their posts | **Not possible.** A reply's `reply` link must be a coulomb entity id, so there is no way to reply to a URL; nothing reads a fediverse account. | `microblog/schema.py`, `microblog/app.py` (`post`) |
+
+So the guess is right: the fediverse can see coulomb posts (through Bridgy, if turned on), but
+nothing anyone there does comes back into coulomb. A coulomb reader sees replies only from coulomb
+accounts: those they follow on the published site (`microblog.replies@1` reads the local `links`
+index), plus strangers' coulomb replies in the app via the query service (`more_replies`, C.A),
+looked up and never imported.
+
+Two smaller gaps in today's path, independent of everything below:
+- **Edits and deletes** should be sent (C.AP.6 step 0).
+- **Handle.** Without `/.well-known/webfinger` redirects, the site's fediverse handle is
+  `@domain@web.brid.gy`. A custom one needs host-meta and WebFinger redirected to Bridgy Fed,
+  which GitHub Pages can't do; our content host could.
+
+### C.AP.2 What "two-way" can mean, in order of cost
+
+1. **See** what the fediverse does with your posts: replies, likes, boosts, follows, mentions, in
+   the app (under the post, in notifications).
+2. **Show** chosen replies on the published site, next to coulomb replies.
+3. **Act** on fediverse posts: reply to, like or boost a fediverse post from coulomb.
+4. **Follow** fediverse accounts and read them in the app's timeline.
+5. **Be** a fediverse server: our own actor, inbox and delivery, instead of Bridgy Fed.
+
+1 and 2 are where most of the value is, and they work with Bridgy Fed. 3 works through Bridgy Fed
+too (a post with `u-in-reply-to` / `u-like-of` / `u-repost-of` a fediverse URL, plus a
+webmention). 4 needs a live inbox that accepts pushed posts: Bridgy Fed can follow on the site's
+behalf (`u-follow-of`), but delivers followed posts to nothing a static site can read, so 4 really
+needs 5.
+
+### C.AP.3 Where inbound content lives
+
+The rule from C.A.8 holds: **others' content is looked up, not imported**. Fediverse content isn't
+signed by a coulomb identity, so it can't be verified the way a stranger's coulomb reply is. What
+we can verify is the transport: a webmention's source page links to the target, or an
+ActivityPub request is signed by the actor's key (C.AP.5). So:
+
+- **Inbound items live on a live service, per account, bounded and expiring**, like the inbox's
+  items (C.B.9). They are never in anyone's repository by default, never on published pages by
+  default, and never counted against `host.bytes` (C.Q.2: other people's items aren't).
+- **The app reads them** the way it reads `more_replies`: under each post, with the post's count
+  shown as "n from the fediverse", and in notifications. That's projection-free: a reader-side
+  lookup, kept for a few minutes.
+- **Showing one on the published site is the author's act.** "Show on my site" publishes a record
+  in the author's own repository:
+  ```python
+  coulomb.microblog.remote@1  {"links": [["reply", post], ["root", root]],
+                               "url": the remote object's id, "kind": "reply" | "like" | "repost",
+                               "who": {"name", "handle", "url"}, ?"text": plain text, ?"at": ms}
+  ```
+  It is the author's record, signed by their device, so it syncs, renders and routes like any
+  reply: `microblog.replies@1` and the counts pick it up through the ordinary `reply` link, it works
+  in circles (a circle post can show approved remote replies to members only), and a shallow
+  device routes it as a new reply. `text` is the remote content reduced to plain text (HTML
+  stripped, then rendered by `render_text`, so no remote markup reaches a page). Remote avatars
+  and images are **not** copied or hot-linked: the site CSP is `img-src 'self'`, so the card
+  shows the name, handle and a link.
+  Likes and boosts could be counted rather than listed: one record per remote like would be
+  noisy, so "show counts on my site" could be one record per post, `{"likes": n, "reposts": n}`,
+  updated by the author's device (open question).
+- **Deletes follow.** When the source sends a `Delete` (or a webmention source starts answering
+  410), the author's devices delete the matching `remote@1` record on their next sync, without
+  asking: it was only ever a copy of someone else's words.
+- **Policy per account**, in the personal box like the Open web settings: show nothing; show
+  everything in the app (default); auto-publish replies from accounts I follow on the fediverse;
+  hold the rest for approval.
+
+### C.AP.4 Step one: reading what Bridgy Fed already sends
+
+Bridgy Fed already turns replies, likes, boosts and follows into webmentions. Two ways to read
+them, both small:
+
+- **A receiver of our own: a `webmention` role** on `coulomb-serve`. On a hosted server it's
+  advertised automatically when Bridgy is on (the account can still name another receiver).
+  - `POST /wm/<site>`: `source`, `target`. The target must be a page of that site. Accept with
+    202, verify asynchronously: fetch `source` with `public_request` (https, public addresses only,
+    checked on the connection, no redirects or each redirect re-checked), cap the size, check it
+    links to `target`, parse its microformats for kind, author and text. Bridgy Fed's sources are
+    `fed.brid.gy/convert/...` pages, so its replies parse like any IndieWeb reply.
+  - Store `{kind, source, author, text, at}` per site and target, capped (C.AP.7). Re-sending the
+    same source updates it; a source that 404s/410s on re-check deletes it.
+  - Wake the account's devices (layer 1) so the app shows it at once.
+- **Or read a service the user picked** (webmention.io's JSON API) from the app, for static-only
+  identities with no live server at all. Same display, polled when the app polls.
+
+Either way this also covers ordinary IndieWeb webmentions, which C.L.4 left at "advertising done".
+
+### C.AP.5 Native ActivityPub: an `activitypub` role
+
+Worth doing once 1 and 2 have shown what's wanted, or for 4. It's the C.L.4 row that was "a future
+`activitypub` role". It's a live service by nature (an inbox that's pushed to, and delivery to
+every follower's server), so it's an optional layer like the push service: without it, Bridgy Fed
+still works and the static site is unchanged.
+
+**Consent and keys.** An identity opts in with an authority field, like `aggregate` (C.A.1):
+```python
+"activitypub": {"server": "https://coulomb.example/", "handle": "alice"}
+```
+signed by its admins, naming the one server that may speak for it. The server makes an actor key
+of its own for the account (RSA-2048 for Mastodon's HTTP signatures; Ed25519 alongside later). It's
+not the identity's key and can't sign coulomb records: a compromised AP role can post to the
+fediverse as alice, but can't touch her repository. Withdrawing the field makes the server send
+`Delete` for the actor and stop.
+
+**Outbound as a projection.** What the fediverse fetches is derived, like the feeds:
+- a `activitypub` part (C.X.9) whose rules render `ap/actor.json`, `ap/outbox/<page>.json` and
+  `ap/post/<id>.json` (an AS2 `Note`, or `Article` for `article@1`) from the same records the HTML
+  comes from, O(change) like every other page. Public posts only; circle posts never.
+- The live role serves WebFinger (`/.well-known/webfinger?resource=acct:alice@server`) and the
+  actor's `inbox`, `followers` and `sharedInbox`, and serves the derived JSON with
+  `Content-Type: application/activity+json` (a static host serves `.json` as `application/json`,
+  which some servers refuse: one reason the role, not the static host, answers fetches).
+- **Delivery follows writes.** The content host already knows each batch's changed paths (the CDN
+  purger uses them). A changed `ap/post/<id>.json` becomes `Create` or `Update`; a removed one
+  becomes `Delete`; a moderation withhold or suspension (C.M) becomes `Delete` too. One delivery
+  per distinct shared inbox, queued in the KV store, retried with backoff for a few days, then
+  dropped (and that follower's server marked unreachable after repeated failures).
+- **Handles.** `@alice@server` by default. A personal domain can point at it with a static
+  `/.well-known/webfinger` file (one user per domain, so the query string doesn't matter), which
+  GitHub Pages can serve.
+
+**Inbound.** `POST` to the inbox:
+- **Signatures.** Require an HTTP signature (draft-cavage `rsa-sha256` today; RFC 9421 as servers
+  adopt it) covering `(request-target)`, `host`, `date` and `digest`; check the `Digest` against
+  the body, `Date` within a few minutes, and that the key's owner is the activity's `actor`. Fetch
+  and cache actor keys by `keyId`; refetch once on failure (key rotation). Ignore LD signatures.
+  For an activity relayed by a third party (inbox forwarding), or an `object` whose id's host
+  isn't the actor's, fetch the object from its own id instead of trusting the body.
+- **What's taken.** `Create(Note)` with `inReplyTo` one of our objects, or mentioning the
+  account; `Like`, `Announce` and `EmojiReact` of our objects; `Follow`, `Undo`; `Update` and
+  `Delete` of things already stored; `Delete` of an actor (drop all its items). Everything else is
+  answered 202 and dropped. Follows are accepted automatically by default, or held for approval
+  (`manuallyApprovesFollowers`), per account.
+- **Following them (step 4).** `Follow` sent from the app; their `Create`s then arrive in the
+  inbox and go to the account's bounded store; the app shows a "fediverse" timeline next to the
+  coulomb one. Nothing of theirs goes into the repository unless the user replies or approves
+  (C.AP.3). The follow list itself is a box record (private, as coulomb follows are by default).
+- **Acting on their posts (step 3).** Needs one schema change: a reply, like or boost whose target
+  is a URL, not an entity id. Proposed: keep `reply`/`root` for entity ids and add
+  `"reply_url": url` (and `like@1`/`repost@1` with `"url"`), rendered with `u-in-reply-to` /
+  `u-like-of` / `u-repost-of` the URL, so it also works through Bridgy Fed. Mentions of
+  `@user@instance` resolve through WebFinger when posting and render as links to their profile.
+
+### C.AP.6 Order of work
+
+0. **Fix today's Bridgy path** (small, no new services): send a webmention for edits (track the
+   last-sent modified time per post, or walk changed posts from the publish round rather than the
+   `time` index) and for deletes and withholds, after the page answers 404/410. Make sure a
+   deleted post's page is removed from the site, not left as a stale file.
+1. **See** (C.AP.4): the `webmention` role on hosted servers, a webmention.io reader for static
+   identities, display in the app (under posts, counts, notifications).
+2. **Show** (C.AP.3): `remote@1` records, the per-account policy, delete-following.
+3. **Act** through Bridgy Fed: `reply_url`, URL likes and boosts, `@user@instance` mentions.
+4. **`activitypub` role**, outbound first (actor, WebFinger, delivery of Create/Update/Delete),
+   then inbound (signatures, the store, moderation hooks), replacing Bridgy Fed for hosted accounts
+   that opt in. Migration from a Bridgy Fed actor: send `Move` from the old actor if Bridgy Fed
+   supports it, else announce the new handle.
+5. **Follow** fediverse accounts: the fediverse timeline in the app.
+
+### C.AP.7 Limits, moderation and abuse
+
+- **Limits** (new C.Q attributes, enforced by the role that stores or sends):
+  `fedi.items` (inbound items kept per account; default e.g. 10,000, oldest dropped),
+  `fedi.days` (how long they're kept; e.g. 90), `fedi.follows` (fediverse accounts followed),
+  `fedi.deliveries.day` (outbound deliveries a day; a 10,000-follower account costs one delivery
+  per *server*, not per follower, through shared inboxes). Approved `remote@1` records are the
+  author's own and count toward `host.bytes`.
+- **Rate limits** per remote actor and per remote domain on the inbox (like the inbox's 20
+  strangers an hour), and on the webmention receiver per source domain. Request bodies capped
+  (e.g. 256 kB); text kept capped at `TEXT_MAX`.
+- **Media.** Remote images are never fetched or stored by default. Later, a tap-to-load through
+  the cache role (C.A.3) with its size caps and hash blocklists.
+- **Server moderation (C.M).** New subjects: a remote actor and a remote domain, each *block*
+  (refused at the inbox, nothing stored, existing items dropped) or *silence* (stored, shown only
+  to accounts that follow them). Optional import of a shared domain blocklist chosen by the
+  operator. Reports on remote items go to the C.M queue with the remote id, and optionally a
+  `Flag` to the remote server. Withholding one of our posts sends `Delete`.
+- **Per account.** Block or mute a remote actor or domain (box records, like coulomb mutes);
+  default "replies from people I don't follow need a tap to see" in the app.
+- **SSRF.** Every fetch of a URL named by a remote party (actor documents, keys, objects,
+  webmention sources) goes through `public_request` (https, public addresses checked on the
+  connection itself, redirects re-checked), with size and time caps. Today's webmention sending
+  uses `http_request` with the URL-level `allow` check, which resolves names separately from the
+  connection; moving it to `public_request` closes the DNS-rebinding gap.
+- **Spoofing.** Never trust an `actor` or `attributedTo` that doesn't match the signing key's
+  owner; never take an object's content from a third party's body (fetch by id); refuse
+  activities whose ids are on a different host from their actor. Webmention sources are
+  re-fetched before any update or delete takes effect.
+- **Privacy.** Followers-only and direct fediverse posts addressed to the account are kept, but
+  never shown on published pages and never offered for "Show on my site". Our outbound posts are
+  `Public` only; circle posts never federate.
+
+### C.AP.8 Open questions
+
+1. Is seeing replies in the app (steps 0–2, Bridgy-based) enough for now, or is a native
+   `activitypub` role (steps 4–5) wanted soon?
+2. On the published site, should approved remote replies show their text, or only a link and the
+   author's name?
+3. Default inbound policy: show everything in the app, or hold replies from people you don't
+   follow?
+4. Likes and boosts on the site: counts only, a list of names, or nothing?
+5. Handles: `@name@server`, or personal domains by a static WebFinger file, or both?
+6. Should the `activitypub` role be opt-in per account (like Bridgy now) or on by default for
+   hosted accounts?
+7. Should the operator be able to subscribe to a shared domain blocklist, and which?
