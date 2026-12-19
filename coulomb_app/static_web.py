@@ -36,7 +36,18 @@ from .page_shell import _Host
 from .web_chat import Chat
 from .web_gallery import Gallery
 from .web_social import Social
-from .webpage import Part, _back, _e, _multipart, _when, button, csrf, reader_zone, zone
+from .webpage import (
+    Part,
+    _back,
+    _e,
+    _multipart,
+    _when,
+    button,
+    copyable,
+    csrf,
+    reader_zone,
+    zone,
+)
 
 SYNC_EVERY_S = 20  # a page open: fetch what's new this often
 IDLE_SYNC_S = 120  # (the tab hidden: the browser slows the worker anyway)
@@ -447,8 +458,7 @@ class StaticWeb(Web):
             j = self.joining or {}
             words = f"<p class=check-words>{_e(j['words'])}</p>" if j.get("words") else ""
             req = ("" if j.get("sent", True) else
-                   f"<p>Paste this on your other device:</p><textarea readonly rows=4>{_e(j.get('request', ''))}"
-                   "</textarea>")
+                   f"<p>Paste this on your other device:</p>{copyable(j.get('request', ''), 'textarea')}")
             return (flash + "<h2>Waiting for your other device</h2><p>Approve this browser there; check it shows "
                     f"the same:</p>{words}{req}<p class=muted data-wait=device>Waiting…</p>")
         pw = ("<label>Passphrase <input name=passphrase type=password minlength=8 autocomplete=new-password "

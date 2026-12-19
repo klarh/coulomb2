@@ -19,7 +19,7 @@ from coulomb.ids import identity_text, parse_identity
 from coulomb.limits import EVERYONE, NEAR, UNLIMITED, LimitError, parse, show, size
 from coulomb.moderation import ModerationError
 
-from .webpage import _e, button, csrf, stamp
+from .webpage import _e, button, copyable, csrf, stamp
 
 if TYPE_CHECKING:
     from .hosted import Account, Session
@@ -394,7 +394,7 @@ class LimitsPages:
         out = "<h2>Invite someone</h2>"
         if made:
             out += ("<section class=mod-item><p>Send this link to the person it's for. It works once, and it "
-                    f"can't be shown again.</p><pre class=key>{_e(made)}</pre></section>")
+                    f"can't be shown again.</p>{copyable(made, 'pre')}</section>")
         if v != UNLIMITED and self.lim.used(me, "invites.month") >= v:
             return out + "<p class=muted>You've made all your invites for this month.</p>"
         days = "".join(f"<option value={d}{' selected' if d == INVITE_DAYS[1] else ''}>{d} day{'s' if d > 1 else ''}"

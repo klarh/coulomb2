@@ -144,6 +144,28 @@
     t.timer = setTimeout(() => t.classList.remove("on"), err ? 6000 : 2500);
   }
 
+  // A link or code to pass on: its button copies it (webpage.copyable), and shows it did.
+  document.addEventListener("click", async ev => {
+    const b = ev.target.closest && ev.target.closest("button[data-copy]");
+    const el = b && b.parentElement.firstElementChild;
+    if (!el || el === b) return;
+    const text = el.tagName === "TEXTAREA" ? el.value : el.tagName === "A" ? el.href : el.textContent;
+    try {
+      await navigator.clipboard.writeText(text);
+    } catch {  // (no clipboard here, as over plain http: copied by selecting it)
+      const r = document.createRange();
+      if (el.tagName === "TEXTAREA") el.select(); else { r.selectNodeContents(el); getSelection().removeAllRanges(); getSelection().addRange(r); }
+      if (!document.execCommand("copy")) { toast("Couldn't copy: it's selected", true); return; }
+    }
+    const was = b.innerHTML;
+    b.innerHTML = DONE_ICON;
+    b.classList.add("done");
+    toast("Copied");
+    setTimeout(() => { b.innerHTML = was; b.classList.remove("done"); }, 1500);
+  });
+  const DONE_ICON = '<svg class=icon viewBox="0 0 24 24" fill=none stroke=currentColor stroke-width=2 ' +
+    'stroke-linecap=round stroke-linejoin=round aria-hidden=true><path d="M5 12.5l4.5 4.5L19 7"/></svg>';
+
   // The page's .flash, as a toast (so it's seen wherever you are on the page). Returns it.
   function takeFlash(main) {
     const f = $(".flash", main);

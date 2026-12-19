@@ -378,7 +378,7 @@ def test_rooms_from_the_browser_device(web, tmp_path):
     _, page = bob.post("/app/rooms/new", name="Lobby", about="", back="/app/rooms/new")
     rid = re.search(r"name=room value='([^']+)'", page).group(1)
     bob.post("/app/rooms/say", room=rid, text="welcome", back="/app/rooms/" + rid)
-    code = html.unescape(re.search(r"<p><code>([^<]+)</code>", bob.get("/app/info/room/" + rid)[1]).group(1))
+    code = html.unescape(re.search(r"<p><span class=copyable><code>([^<]+)</code>", bob.get("/app/info/room/" + rid)[1]).group(1))
 
     dev = page_device(web, alice, tmp_path / "page")
     dev.start()

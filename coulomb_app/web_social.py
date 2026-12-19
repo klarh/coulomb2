@@ -30,6 +30,7 @@ from .webpage import (
     _n,
     _text,
     button,
+    copyable,
     csrf,
     media_src,
     nav_link,
@@ -683,7 +684,7 @@ class Social(Part):
         where = "".join(_whereabout(u, ours) for u in locs)
         head = (f"<section class=profile><div class=who>{_avatar(prof, ident, 56)}<div><h2>{_e(prof['name'])}</h2>"
                 + (f"<p class=bio>{_e(prof['bio'])}</p>" if prof["bio"] else "") + "</div></div>"
-                + f"<dl class=whereabouts><dt>ID</dt><dd><code>{_e(ident)}</code></dd>"
+                + f"<dl class=whereabouts><dt>ID</dt><dd>{copyable(ident)}</dd>"
                 + (f"<dt>Publishes to</dt><dd><ul class=plain>{where}</ul></dd>" if where else "") + "</dl>"
                 + f"<div class=profile-acts>{acts}</div></section>{tabs}")
         return head + body

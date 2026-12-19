@@ -1171,7 +1171,7 @@ def test_public_rooms(server):
     assert "<h2>Lobby <span" in page and "say hi" in page
     rid = re.search(r"name=room value='([^']+)'", page).group(1)
     alice.post("/app/rooms/say", room=rid, text="welcome, everyone", back="/app/rooms/" + rid)
-    code = html.unescape(re.search(r"<p><code>([^<]+)</code>", alice.get("/app/info/room/" + rid)[1]).group(1))
+    code = html.unescape(re.search(r"<p><span class=copyable><code>([^<]+)</code>", alice.get("/app/info/room/" + rid)[1]).group(1))
 
     _, page = bob.get("/app/rooms/join?" + urllib.parse.urlencode({"code": code}))
     assert html.escape(code, quote=True) in page

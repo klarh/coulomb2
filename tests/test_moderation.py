@@ -224,7 +224,7 @@ def test_a_room_and_its_messages_in_the_app(hosted):
     rid = re.search(r"name=room value='([^']+)'", page).group(1)
     alice.post("/app/rooms/say", room=rid, text="welcome", back="/app/rooms/" + rid)
     alice.post("/app/rooms/say", room=rid, text="not this one", back="/app/rooms/" + rid)
-    code = html.unescape(re.search(r"<p><code>([^<]+)</code>", alice.get("/app/info/room/" + rid)[1]).group(1))
+    code = html.unescape(re.search(r"<p><span class=copyable><code>([^<]+)</code>", alice.get("/app/info/room/" + rid)[1]).group(1))
     bob = Browser(s)
     bob.post("/app/signup", name="bob", password="battery staple")
     bob.post("/app/rooms/join", code=code, back="/app/rooms/join")

@@ -40,6 +40,7 @@ from .webpage import (
     _who,
     at_label,
     button,
+    copyable,
     csrf,
     day_label,
     day_of,
@@ -945,7 +946,7 @@ class Chat(Part):
                    "<select name=identity>" + "".join(
                        f"<option value='{_e(f['identity'])}'>{_e(_who(f['name'], f['identity'], local))}</option>"
                        for f in others) + "</select><button>Add</button></form>") if others else ""
-            code = (f"<p class=muted>Group code: <code>{_e(g['code'])}</code></p>"
+            code = (f"<p class=muted>Group code: {copyable(g['code'])}</p>"
                     if g.get("code") else "")
             return (top + f"<h2>{_e(g['name'] or 'Unnamed group')} {LOCK}</h2>"
                     f"<h3>{len(g['members'])} in the group</h3><table>{rows}</table>{add}{code}"
@@ -957,8 +958,8 @@ class Chat(Part):
         join = f"{self.web.public}app/rooms/join?" + urllib.parse.urlencode({"code": r["code"]})
         return (top + f"<h2>{_e(r['name'] or 'A room')} {GLOBE}</h2>"
                 + (f"<p class=bio>{_e(r['about'])}</p>" if r["about"] else "")
-                + f"<h3>Its address</h3><p><code>{_e(r['code'])}</code></p>"
-                f"<p class=muted>On this server: <a href='{_e(join)}'>{_e(join)}</a></p>"
+                + f"<h3>Its address</h3><p>{copyable(r['code'])}</p>"
+                f"<p class=muted>On this server: {copyable(join, href=join)}</p>"
                 + (self._moderating(r, sess, here) if r["mod"] else "")
                 + button(sess, "rooms/leave", "Leave the room", "/app/messages", room=cid, confirm="Leave this room?"))
 

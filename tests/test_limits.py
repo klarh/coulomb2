@@ -268,7 +268,7 @@ def test_an_account_sees_its_limits_and_makes_its_invites(web):
     _, page = bob.get("/app/settings/limits")
     assert "1 left this month" in page and "Friends" not in page
     _, page = bob.post("/app/limits/invite", days="7", note="for my sister", back="/app/settings/limits")
-    link = html.unescape(re.search(r"<pre class=key>([^<]+)</pre>", page).group(1))
+    link = html.unescape(re.search(r"<pre class=key>([^<]+)</pre><button type=button class=copy data-copy", page).group(1))
     assert "/app/join/" in link and "all your invites for this month" in page
     _, page = bob.post("/app/limits/invite", days="7", back="/app/settings/limits")
     assert "used your invites" in html.unescape(page)

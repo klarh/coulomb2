@@ -108,6 +108,7 @@ from .webpage import (
     _when,
     acted,
     button,
+    copyable,
     csrf,
     nav_link,
     reader_zone,
@@ -1918,8 +1919,8 @@ class Web:
     def _profile_tab(self, acct: Account, sess: Session) -> str:
         me = acct.p.whoami()
         return (self._profile_form(acct, sess)
-                + f"<p class=muted>Your identity is <code>{_e(me['identity'])}</code> and your site is "
-                f"<code>{_e(me['location'])}</code>.</p>"
+                + f"<p class=muted>Your identity is {copyable(me['identity'])} and your site is "
+                f"{copyable(me['location'])}.</p>"
                 + self._consent_form(acct, sess) + self._open_web(acct, sess))
 
     def _devices(self, acct: Account, sess: Session) -> tuple[str, bool]:
@@ -1946,7 +1947,7 @@ class Web:
         out += ("<p>The code works once, for an hour; it holds what's needed to publish your site, so show it "
                 "only to your own devices.</p>"
                 f"<img class=qr src='data:image/png;base64,{png}' alt='add-device code'>"
-                f"<details><summary>The code as text</summary><textarea readonly rows=4>{_e(code)}</textarea>"
+                f"<details><summary>The code as text</summary>{copyable(code, 'textarea')}"
                 "</details>")
         if not reqs:
             out += "<p class=muted data-wait=device>Waiting for the new device…</p>"
@@ -2494,6 +2495,11 @@ LIVE_CSS = (  # (app.js's: a toast for what happened, "New posts", a message on 
     "background:var(--fg);color:var(--bg);padding:.5rem .9rem;border-radius:.5rem;font-size:.9rem;z-index:10;"
     "max-width:90vw;transition:opacity .2s,transform .2s}.toast.on{opacity:1;transform:translate(-50%,0)}"
     ".toast.err{background:var(--err);color:#fff}"
+    ".copyable{display:inline-flex;align-items:center;gap:.25rem;max-width:100%;vertical-align:bottom}"
+    ".copyable>code,.copyable>a{overflow-wrap:anywhere}div.copyable{display:flex;align-items:flex-start}"
+    "div.copyable>pre,div.copyable>textarea{flex:1;min-width:0;margin:0}"
+    "button.copy{background:none;border:0;padding:.2rem;color:var(--muted);line-height:0;flex:none;cursor:pointer}"
+    "button.copy:hover,button.copy.done{color:var(--fg)}button.copy .icon{width:1rem;height:1rem}"
     ".outbox{position:fixed;right:1rem;bottom:1rem;padding:.3rem .7rem;border-radius:1rem;font-size:.85rem;"
     "background:var(--card,#eee);border:1px solid var(--line,#ccc);opacity:.9}.waiting{opacity:.5}"
     "dialog.confirm{border:1px solid var(--line);border-radius:.6rem;background:var(--bg);color:var(--fg);"

@@ -23,7 +23,7 @@ from coulomb.ids import (
 from coulomb.limits import LimitError
 from coulomb.moderation import ModerationError, parse_subject
 
-from .webpage import _e, button, csrf, stamp
+from .webpage import _e, button, copyable, csrf, stamp
 
 if TYPE_CHECKING:
     from .hosted import Account, Session, Web
@@ -266,7 +266,7 @@ class Admin:
         if made:
             shown = ("<section class=mod-item><h2>New invite</h2><p>Send this link to the person it's for. "
                      "It works once, and it can't be shown again.</p>"
-                     f"<pre class=key>{_e(made)}</pre></section>")
+                     f"{copyable(made, 'pre')}</section>")
         days = "".join(f"<option value={d}{' selected' if d == INVITE_DAYS[1] else ''}>"
                        f"{d} day{'s' if d > 1 else ''}</option>" for d in INVITE_DAYS)
         form = (f"<form method=post action=/app/admin/invite>{csrf(sess)}"

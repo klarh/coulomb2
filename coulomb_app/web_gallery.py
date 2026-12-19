@@ -53,6 +53,7 @@ from .webpage import (
     _iid,
     _text,
     button,
+    copyable,
     csrf,
     nav_link,
     person_tabs,
@@ -761,7 +762,7 @@ class Gallery(Part):
                            social and bool(p.app.page_by(iid, 1, articles=True)[0]))
         head = (f"<section class=profile><div class=who>{_avatar(who, ident, 56)}<div><h2>{_e(who['name'])}</h2>"
                 + (f"<p class=bio>{_e(who['bio'])}</p>" if who.get("bio") else "") + "</div></div>"
-                + f"<dl class=whereabouts><dt>ID</dt><dd><code>{_e(ident)}</code></dd></dl>"
+                + f"<dl class=whereabouts><dt>ID</dt><dd>{copyable(ident)}</dd></dl>"
                 + f"<div class=profile-acts>{acts}</div></section>{tabs}")
         return head + grid
 

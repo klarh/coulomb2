@@ -111,8 +111,20 @@ ICON = {  # (drawn, not emoji: the same everywhere)
     "shield": _SVG.format("<path d='M12 3l8 3v6c0 4.5-3.4 8-8 9-4.6-1-8-4.5-8-9V6z'/>"),
     "feed": _SVG.format("<path d='M4 6h16M4 12h16M4 18h10'/>"),
     "article": _SVG.format("<path d='M6 3h9l4 4v14H6z'/><path d='M14 3v5h5M9 12h7M9 16h7'/>"),
+    "copy": _SVG.format("<rect x=9 y=9 width=11 height=11 rx=2 /><path d='M5 15V6a2 2 0 0 1 2-2h8'/>"),
 }
 ICON["everyone"] = ICON["pub"]
+
+
+def copyable(text: str, tag: str = "code", href: str | None = None) -> str:
+    """Something to pass on (a link, a code, an ID), with a button that copies it (app.js).
+    `tag`: code, pre or textarea (a block: the button after it); `href`: shown as a link."""
+    inner = (f"<a href='{_e(href)}'>{_e(text)}</a>" if href is not None else
+             f"<textarea readonly rows=4>{_e(text)}</textarea>" if tag == "textarea" else
+             f"<{tag}{' class=key' if tag == 'pre' else ''}>{_e(text)}</{tag}>")
+    box = "div" if tag in ("pre", "textarea") else "span"
+    return (f"<{box} class=copyable>{inner}<button type=button class=copy data-copy title=Copy "
+            f"aria-label=Copy>{ICON['copy']}</button></{box}>")
 
 
 def nav_link(href: str, label: str, icon: str, n: int = 0, key: str | None = None) -> str:
