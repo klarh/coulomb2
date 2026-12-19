@@ -4930,3 +4930,123 @@ After a first real test on `social.mspells.app` (a gist sent by curl):
   target's address, as the Webmention spec suggests for plain text (`webmention.parse_text`); an
   HTML source must still link to it.
 
+
+---
+
+## C.LK — Talking about links: its own projection, or the microblog? (proposal)
+
+**Status: proposal (2026-12-19); nothing built.** Matthew asked whether a Reddit-style "comment on
+links" mode should be its own projection, or whether targeting and quote-replying a page on the
+web should be a feature of the microblog. Short answer: the microblog, plus one view in the app
+(C.LK.4). Describes master `90ff61d`.
+
+### C.LK.1 What exists
+
+- **Acting on a page by its address** (C.AP.9, C.AP.10): `post(text, web=(what, url))` adds one
+  `reply-url`, `like-url` or `repost-url` link, rendered `u-in-reply-to` / `u-like-of` /
+  `u-repost-of`. Such a post is a top-level card in the feed, with "replying to <url>". At most one
+  per post, and not together with a coulomb `reply`. Public only. The app's From elsewhere has a
+  form for any address; like is API-only.
+- **Telling the page:** with "telling linked pages" on, a webmention goes to the page for new and
+  edited posts.
+- **Grouping is already in the index.** The `links` key is `ckey(rel, url, created, entity)`, so
+  "posts on this address" is one range read, by creation time. The aggregator follows each
+  indexed account's whole `links` map, and its `linked` op takes a text target, so
+  `linked {"rel": "reply-url", "target": url}` already answers "every indexed account's posts
+  on this page, newest first", as verifiable pointers. Only the gallery calls `linked` today.
+- **Missing:** quoting a page (`quote` takes an entity id only); a preview of the page (title,
+  site); URLs are matched exactly as typed (`web_url` only trims); no page per address; nothing
+  lists addresses by activity.
+
+### C.LK.2 The two shapes
+
+| | A. Its own projection (a part, like the gallery) | B. The microblog, plus a link view |
+|---|---|---|
+| Records | new: `links.submit@1 {url, title, ?text}`, `links.comment@1` (a tree), `links.vote@1` | none new for comments: a post with `reply-url` (comment on it) or a new `quote-url` (share it, with commentary); replies to those are ordinary replies |
+| Grouping | an index on the submission's url | the existing `links` key (C.LK.1) |
+| Votes | a vote record per account per item | the existing reactions (one per account, post and emoji) |
+| Moderation | labels, reports, withholds, hides redone for new types | unchanged: they're posts |
+| Feed | separate; a submission isn't a post | the feed shows them already |
+| Cost | gallery-sized: types, part, pages, notifications, circles, search, labels, outbox, static app, browser device (C.H.11's "on par" list), plus votes | about a week for steps 1–4 of C.LK.5 |
+
+What a Reddit-style page adds over the microblog is a *view*: one address at the top, everyone's
+posts on it under it, each with its reply tree, ranked. Every piece of that is already a microblog
+record, so C.H's rule for when a projection earns its own types (different records and a
+different page layout: the gallery) doesn't apply.
+
+### C.LK.3 The questions either shape has to answer
+
+- **Same page, many addresses.** Canonicalize when writing: lowercase scheme and host, drop the
+  default port and the fragment, drop known tracking parameters (`utm_*`, `fbclid`, `gclid`,
+  `mc_eid`, ...), keep everything else (a trailing slash or `www.` can be a different page). Old
+  posts keep the string they have; the link view asks for the canonical form and the form as typed.
+- **Ranking.** Among people followed: the device's own held posts, by time and reactions. Among
+  everyone: a new aggregator op, `link_activity {rels, since, n}`, giving addresses by the number
+  of posts on them in a window (a grouped read over the `reply-url`/`quote-url` keys, or a small
+  table kept as they're indexed), with label blocks and C.M applied. Hot-style decay can be
+  computed by the client from those counts and times. No downvotes: a public negative record per
+  person invites piling on; hide, mute and labels cover what downvotes are for.
+- **Previews, SSRF and privacy.**
+  - The author's device fetches once, when posting, and keeps title (200), site name and
+    description (300) as plain text on the record (`web_card`), signed with it. Readers never
+    fetch: the linked site never sees readers, and a page that changes later can't change the
+    post (it reads as stale, not swapped).
+  - A browser can't read another site's page, so the hosted app asks its server: the same
+    `public_fetch` the webmention receiver uses (https, public addresses checked on the
+    connection, each redirect re-checked, size and time caps), HTML only, signed-in accounts only,
+    rate-limited per account and per host, cached a day by canonical address. That keeps it from
+    being an open fetch proxy. It does show the linked site the server's address and when someone
+    posted (the webmention does that anyway). A device with Python fetches for itself.
+  - No images: the site CSP is `img-src 'self'`. Copying `og:image` into the author's repository
+    would count toward `host.bytes` and copy someone else's picture; leave it out, or opt-in later.
+  - The author can edit or clear the card: it's their record.
+- **Moderation.** Posts keep labels, reports and withholds. New: an address or a domain as a
+  subject of a server block (C.M) and of labels, so a blocked domain's link page is empty and it
+  drops out of `link_activity`. Link spam is the main abuse; per-account post limits (C.Q) already
+  bound it.
+- **Storage.** A post plus a card of under 1 kB, toward `host.bytes` as now. In A, every vote is
+  also a published record, a commit and a checkpoint in the voter's repository: votes are most
+  of what a Reddit-like system writes.
+- **Static sites.** A static site holds only its owner's records, so there is no cross-account
+  link page on it in either shape (as with strangers' replies today). The author's site shows their
+  posts with the card and the address. The link page lives in the app, and an aggregator could
+  render one later.
+- **Webmentions.** Both shapes tell the linked page: `reply-url` as `u-in-reply-to`, `quote-url`
+  as `u-quotation-of` in an `h-cite` (receivers treat it as a mention). Replies to those posts are
+  coulomb replies and aren't sent.
+
+### C.LK.4 Recommendation: B
+
+Quote-replying a link is a microblog feature, and the Reddit-like part is a view in the app over
+the same records. A separate projection would duplicate what the gallery took to reach par, for
+no record the microblog can't already hold, and would split the conversation: a comment on a
+link would be invisible to the feed, and a feed post about the link invisible to the link page.
+
+If communities are wanted later (subreddit-like places with their own moderators, members and
+order), that's closer to a public room (C.O, C.G.3) whose messages name addresses than to a new
+projection: the room's log gives order and moderation, and the posts can still be posts.
+
+### C.LK.5 Order of work (rough cost)
+
+1. **`quote-url`:** a fourth web relation (sharing a page with commentary), its card and
+   `u-quotation-of`, a "Link" field in the composer next to reply. Half a day to a day.
+2. **Canonical addresses** in `web_url` for new posts, both forms asked when reading. Half a day.
+3. **Link cards:** the server's preview endpoint with its limits, `web_card` on the record, its
+   rendering, the composer showing it before posting. One to two days, most of it tests of the
+   fetch's limits.
+4. **The link page** (`/app/link?u=`): the card, then posts on the address from people followed
+   (held posts) and an Everyone tab (aggregator `linked`, for each web relation), merged by time,
+   each with its replies; reached from any card's address. One to two days.
+5. **Later, if wanted:** `link_activity` and a Links tab (busiest addresses among people followed,
+   or everyone), and addresses and domains as moderation subjects. About two days.
+
+### C.LK.6 Open questions
+
+1. One "Post about a link" in the composer, with reply or quote as a choice, or two separate
+   actions? (`u-in-reply-to` and `u-quotation-of` look different on the receiving site.)
+2. Previews fetched by the server for the hosted app: fine, or only by devices that fetch for
+   themselves, with a title typed by hand otherwise?
+3. The link page: everyone by default, or people followed with an Everyone tab, as the gallery?
+4. Ranking: reactions and reply counts only, or a score? Downvotes: none (recommended)?
+5. Communities: now, later, or never?
+6. Tracking parameters: a fixed list, or also rules per site (e.g. YouTube's `si=`)?
