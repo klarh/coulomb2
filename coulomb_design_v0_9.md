@@ -4958,4 +4958,7 @@ A post about a page is a post; finding the others about the same page is a looku
   relation, canonical and as-typed addresses), or Everyone (a hosted server's own sites through the
   directory, else the aggregator's `linked` op, each card checked to name that page). Every card's
   page links there. A published site lists only its owner's posts.
-- **Not done:** a preview of the card before posting; ranking (the order is by time); communities.
+- **Preview and drafts.** The composer's Preview shows the card the post will carry (`/app/preview`
+  with `link`, read through `link_card`, so posting then finds it kept). A draft keeps the page and
+  Quote or Reply: in the tab, with the rest of the form, and in the box (`save_draft(link=, link_as=)`).
+- **Not done:** ranking (the order is by time); communities.

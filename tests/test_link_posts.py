@@ -189,3 +189,29 @@ def test_the_link_button_and_the_link_page(server):
     assert "name=link_on value=1 checked" in linked  # (the box below posts about this page)
     _, bad = b.get("/app/link?u=javascript:alert(1)")
     assert "isn't a page's address" in bad
+
+
+def test_the_preview_shows_the_card(server):
+    b = Browser(server)
+    b.post("/app/signup", name="alice", display="Alice", password="correct horse alice")
+    status, out = b.post("/app/preview", text="worth a read", link=PAGE + "?utm_source=x", link_as="quote",
+                         **{"as": "post"})
+    assert status == 200 and "worth a read" in out
+    assert '<div class="link-card h-cite u-quotation-of">' in out and "<b class=p-name>Some notes</b>" in out
+    assert f'href="{PAGE}"' in out and "Other posts on this link" not in out
+    _, out = b.post("/app/preview", text="no", link=PAGE, link_as="reply", **{"as": "post"})
+    assert '<div class="link-card">' in out
+    _, out = b.post("/app/preview", text="x", link="javascript:alert(1)", **{"as": "post"})
+    assert "isn't a page's http(s) address" in out and "link-card" not in out
+    _, out = b.post("/app/preview", text="a message", link=PAGE)  # (not a post: no card)
+    assert "link-card" not in out
+
+
+def test_a_draft_keeps_its_link(ab):
+    _, alice, _ = ab
+    d = alice.save_draft("later", link=PAGE + "#x", link_as="reply")
+    assert alice.drafts() == [(d, {"type": "microblog.draft@1", "text": "later", "link": PAGE, "link_as": "reply"})]
+    with pytest.raises(ValueError):
+        alice.save_draft("x", link="ftp://nope.example/")
+    alice.save_draft("plain", draft=d)
+    assert "link" not in alice.drafts()[0][1]

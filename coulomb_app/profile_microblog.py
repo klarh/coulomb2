@@ -245,17 +245,26 @@ class MicroblogAPI:
 
     @api(needs="post")
     def save_draft(self, text: str, reply_to: ObjectId | None = None, quote: ObjectId | None = None,
-                   draft: HexBytes | None = None) -> str:
-        """Keep an unpublished post in the personal box (all your devices)."""
+                   draft: HexBytes | None = None, link: str | None = None, link_as: str = "quote") -> str:
+        """Keep an unpublished post in the personal box (all your devices), with the page a
+        link post is about (`link`, `link_as` as in `post`)."""
         d = self.app.save_draft(text, reply_to,
-                                quote, draft)
+                                quote, draft, link or None, link_as)
         return d.hex()
+
+    @api(read_only=True, needs="post")
+    def link_card(self, url: str) -> dict | None:
+        """The card a link post about `url` would carry ({"title", "site", "description"}, or
+        None), read now as posting would read it (and kept: posting reads it again from there)."""
+        return linkcard.CARDS.card(url, self.app.me)
 
     @api(read_only=True, needs="read-private")
     def drafts(self) -> list[dict]:
         return [{"id": d.hex(), "text": r.get("text", ""),
                  "reply_to": object_text(r["reply_to"]) if isinstance(r.get("reply_to"), bytes) else None,
-                 "quote": object_text(r["quote"]) if isinstance(r.get("quote"), bytes) else None}
+                 "quote": object_text(r["quote"]) if isinstance(r.get("quote"), bytes) else None,
+                 **({"link": r["link"], "link_as": r.get("link_as", "quote")} if isinstance(r.get("link"), str)
+                    else {})}
                 for d, r in self.app.drafts()]
 
     @api(needs="post")

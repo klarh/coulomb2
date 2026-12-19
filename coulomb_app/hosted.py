@@ -1020,6 +1020,22 @@ class Web:
                               features=[f for f in FEATURES if f not in off] if article else (),
                               image=(lambda n, alt: f"<figure class=inline data-embed={n}><span class=noimg>"
                                      f"[{_e(alt or f'image {n + 1}')}]</span></figure>") if article else None)
+        link = (form.get("link") or "").strip() if form.get("as") == "post" else ""
+        if link:  # (a link post: its card, as it'll be kept on the post)
+            from microblog import render
+            from microblog.syndication import canonical_url
+
+            url = canonical_url(link)
+            if url is None:
+                out += "<p class='flash err'>The link isn't a page's http(s) address.</p>"
+            else:
+                try:
+                    card = acct.run(lambda: acct.p.link_card(url))
+                except Exception:  # noqa: BLE001 -- (no card to show: the post can still go)
+                    card = None
+                web = {"rel": "reply" if form.get("link_as") == "reply" else "quote", "url": url,
+                       **({"card": card} if card else {})}
+                out += render.link_card_html(web, render.Links())
         return 200, {"Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store"}, (note + out).encode()
 
     def _done_before(self, name: str, cid: str) -> bool:

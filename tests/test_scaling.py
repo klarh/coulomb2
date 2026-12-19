@@ -200,7 +200,14 @@ def test_lazy_config_and_rule_revisions(world):
 # --- the microblog site at scale --------------------------------------------------------------
 
 
-def test_microblog_new_post_work_is_bounded(world):
+def test_microblog_new_post_work_is_bounded(world, monkeypatch):
+    # Keys and nonces from a seeded source, so where the posts' keys fall is the same every run:
+    # with random ones, the new post starts a page one time in eight or so, and a post that
+    # starts a page rightly does more (the page list and two pages' bounds).
+    import os
+    import random
+
+    monkeypatch.setattr(os, "urandom", random.Random(1).randbytes)
     alice = App(world.identity("alice"), world.fetcher)
     alice.set_profile("Alice")
     for i in range(400):

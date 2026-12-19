@@ -84,7 +84,8 @@
   function draftKey(el) {
     const f = el.form, action = f && f.getAttribute("action") || "";
     if (!f || (f.getAttribute("method") || "").toLowerCase() !== "post" || !el.name) return null;
-    if (!el.matches("textarea, input[type=text], input:not([type])") || el.matches("[data-emoji-search]")) return null;
+    if (!el.matches("textarea, input[type=text], input[type=url], input[type=radio][name=link_as], input:not([type])")
+        || el.matches("[data-emoji-search]")) return null;
     if (at("(login|signup|password|devices|passphrase|setup/)").test(action)) return null;
     const ctx = [...f.querySelectorAll("input[type=hidden]")]
       .filter(h => h.name !== "csrf" && h.name !== "back").map(h => `${h.name}=${h.value}`).join("&");
@@ -94,8 +95,9 @@
   document.addEventListener("input", ev => {
     const k = draftKey(ev.target);
     if (!k) return;
-    const d = drafts(), v = ev.target.value;
-    if (v.trim() && v !== ev.target.defaultValue) d[k] = v; else delete d[k];
+    const d = drafts(), el = ev.target, v = el.value;
+    if (el.type === "radio" ? el.checked && !el.defaultChecked : v.trim() && v !== el.defaultValue) d[k] = v;
+    else delete d[k];
     saveDrafts(d);
   });
 
@@ -106,8 +108,15 @@
     const all = root.matches && root.matches("textarea, input") ? [root] : [];
     for (const el of [...all, ...root.querySelectorAll("textarea, input")]) {
       const k = draftKey(el);
-      if (!k || !(k in d) || el.value !== el.defaultValue) continue;
+      if (!k || !(k in d)) continue;
+      if (el.type === "radio") {  // (the choice made, say a link post's Reply)
+        if (el.checked === el.defaultChecked) el.checked = el.value === d[k];
+        continue;
+      }
+      if (el.value !== el.defaultValue) continue;
       el.value = d[k];
+      const tick = el.name === "link" && el.form && el.form.querySelector("input[name=link_on]");
+      if (tick) tick.checked = true;  // (a link post's address: it's a link post again)
       const box = el.closest("details");
       if (box) box.open = true;  // (a reply box: it's open again, with your words)
     }
@@ -1513,6 +1522,11 @@
     if (form.querySelector(".draft-preview")) { unpreview(form); ta.focus(); return; }
     const body = new URLSearchParams({csrf: (form.elements.csrf || {}).value || "", text: ta.value});
     if (b.dataset.preview) body.set("as", b.dataset.preview);
+    const linked = form.querySelector("input[name=link_on]:checked") && form.elements.link;
+    if (linked && linked.value.trim()) {  // (a link post: the server reads the page's card)
+      body.set("link", linked.value.trim());
+      body.set("link_as", (form.querySelector("input[name=link_as]:checked") || {}).value || "quote");
+    }
     const box = document.createElement("div");
     box.className = "draft-preview text";
     ta.after(box);

@@ -66,7 +66,7 @@ from .schema import (
 PAGE_CONFIG = {"microblog.webmention", "microblog.bridgy", "microblog.features_off",
                "microblog.look_defaults"}  # (in every page: a change re-renders all)
 SETTINGS, MUTE = "microblog.settings@1", "microblog.mute@1"
-DRAFT = "microblog.draft@1"  # {"text", "reply_to"?, "quote"?} in the box
+DRAFT = "microblog.draft@1"  # {"text", "reply_to"?, "quote"?, "link"?, "link_as"?} in the box
 LABELER = "microblog.labeler@1"  # {"who", "locations", "actions": {value: action}} in the box (C.A.5)
 OWN_TYPES = (SETTINGS, MUTE, DRAFT, LABELER)  # (in the own box: `_mine`)
 from . import render
@@ -784,10 +784,16 @@ class Microblog:
         return {r["who"] for _, r in self._box(MUTE) if isinstance(r.get("who"), bytes)}
 
     def save_draft(self, text: str, reply_to: bytes | None = None, quote: bytes | None = None,
-                   draft: bytes | None = None) -> bytes:
+                   draft: bytes | None = None, link: str | None = None, link_as: str = "quote") -> bytes:
         """Save (or update `draft`) an unpublished post in the box: every
-        device of mine sees it, nobody else does. Images aren't kept."""
+        device of mine sees it, nobody else does. Images aren't kept; the page a
+        link post is about (`link`, and whether it quotes or replies to it) is."""
         rec = {"type": DRAFT, "text": text[:10000]}
+        if link:
+            url = syndication.canonical_url(link)
+            if url is None or link_as not in ("quote", "reply"):
+                raise ValueError("a link post quotes or replies to a page, by its http(s) address")
+            rec["link"], rec["link_as"] = url, link_as
         if reply_to is not None:
             rec["reply_to"] = reply_to
         if quote is not None:
@@ -798,7 +804,7 @@ class Microblog:
         return self._private().put(rec)
 
     def drafts(self) -> list[tuple[bytes, dict]]:
-        """[(draft id, {"text", "reply_to"?, "quote"?})], newest first."""
+        """[(draft id, {"text", "reply_to"?, "quote"?, "link"?, "link_as"?})], newest first."""
         return list(reversed(self._box(DRAFT)))
 
     def delete_draft(self, draft: bytes):
