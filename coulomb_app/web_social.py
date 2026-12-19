@@ -33,6 +33,8 @@ from .webpage import (
     button,
     copyable,
     csrf,
+    link_button,
+    link_fields,
     media_src,
     nav_link,
     person_tabs,
@@ -122,6 +124,8 @@ class Social(Part):
             return page(sess, "Article", acct.run(self._write, acct, sess, query))
         if route == "articles":
             return page(sess, "Articles", acct.run(self._articles, acct, sess, query))
+        if route == "link":
+            return page(sess, "Link", acct.run(self._link, acct, sess, query))
         if parts[0] == "edit" and arg:
             return page(sess, "Edit", acct.run(self._edit_form, acct, sess, arg, query))
         if parts[0] == "post" and arg:
@@ -193,7 +197,11 @@ class Social(Part):
 
         text = _text(form, "text")
         images = [f for f in files if f[0] == "images"]
-        if not text.strip() and not images:
+        link = (form.get("link") or "").strip() if form.get("link_on") == "1" else ""
+        link_as = form.get("link_as") or "quote"
+        if form.get("link_on") == "1" and not link:
+            raise ValueError("the link's address first (or untick Link)")
+        if not text.strip() and not images and not (link and link_as == "quote"):
             raise ValueError("write something first")
         if len(images) > IMAGES_PER_POST:
             raise ValueError(f"at most {IMAGES_PER_POST} images per post")
@@ -206,7 +214,8 @@ class Social(Part):
         acct.p.post(text, form.get("reply_to") or None, form.get("quote") or None,
                     [{"data": base64.b64encode(d).decode(), "alt": a, **({"look": lk} if lk else {})}
                      for (_, _, d), a, lk in zip(images, alts, looks, strict=True)],
-                    circle=form.get("circle") or None, hints=web_look.feed_hints(form) or None)
+                    circle=form.get("circle") or None, hints=web_look.feed_hints(form) or None,
+                    link=link or None, link_as=link_as)
 
     def _images(self, files: list, most: int) -> list:
         from coulomb.media import IMAGE_MAX, sniff
@@ -339,6 +348,36 @@ class Social(Part):
             return (cards or "<p class=muted>No older articles.</p>") + pager
         return ("<div class=bar><a class=button href=/app/write>Write</a></div>"
                 + (cards or "<p class=muted>No articles yet.</p>") + pager)
+
+    # --- posts about a page elsewhere (design C.LK) ---------------------------------------------
+
+    def _link(self, acct: Account, sess: Session, query: dict) -> str:
+        """A page elsewhere: its card, posts about it (by people followed, or everyone), and a
+        box to post about it."""
+        from microblog.syndication import canonical_url
+
+        url = canonical_url(query.get("u", ""))
+        if url is None:
+            return "<p class=muted>That isn't a page's address.</p>"
+        app, q = acct.p.app, urllib.parse.quote(url, safe="")
+        here = f"/app/link?u={q}"
+        can_all = bool(self.directory or (app.aggregator or {}).get("query"))
+        everyone = can_all and query.get("all") == "1"
+        if everyone and self.directory:
+            got = self.directory.about_link(url, *self._viewer(acct), PAGE)
+        else:
+            got = app.about_link(url, PAGE, everyone=everyone)
+        card = next(((c.get("web") or {}).get("card") for c in got if (c.get("web") or {}).get("card")), None)
+        head = render.link_card_html({"rel": "", "url": url, **({"card": card} if card else {})}, render.Links())
+        tabs = ""
+        if can_all:
+            tabs = ("<nav class=tabs>" + "".join(
+                f"<a href='{here}{x}'{' class=on aria-current=page' if on else ''}>{label}</a>"
+                for x, label, on in (("", "People you follow", not everyone), ("&all=1", "Everyone", everyone)))
+                + "</nav>")
+        cards = "".join(self._card(c, sess, here + ("&all=1" if everyone else ""), acct=acct) for c in got)
+        return (head + self._compose(sess, here, placeholder="What do you think of it?", link=url) + tabs
+                + (cards or "<p class=muted>No posts about it yet.</p>"))
 
     # --- from elsewhere: other sites, by webmention (design C.AP) --------------------------------
 
@@ -493,16 +532,18 @@ class Social(Part):
                 f"<a href='{back}'>Cancel</a><button>Publish</button></div></form>")
 
     def _compose(self, sess: Session, back: str, reply_to: str = "", quote: str = "",
-                 placeholder: str = "What's happening?", circle: str = "") -> str:
-        """`circle`: posts go to that circle."""
+                 placeholder: str = "What's happening?", circle: str = "", link: str = "") -> str:
+        """`circle`: posts go to that circle; `link`: a post about that page (Link ticked)."""
+        about = not (reply_to or quote or circle)  # (a link post is public, and about its page alone)
         hidden = "".join(f"<input type=hidden name={k} value='{_e(v)}'>"
                          for k, v in (("reply_to", reply_to), ("quote", quote), ("back", back), ("circle", circle))
                          if v)
         return (f"<form method=post action=/app/post enctype=multipart/form-data class=compose id=compose data-outbox>"
                 f"{csrf(sess)}{hidden}"
                 f"<textarea name=text rows=3 maxlength=5000 placeholder=\"{_e(placeholder)}\"></textarea>"
+                f"{link_fields(link) if about else ''}"
                 f"{pics_list()}{web_look.image_template(feed=True)}{'' if reply_to else web_look.feed_fields()}"
-                f"<div class=compose-bar>{pics_button()}"
+                f"<div class=compose-bar>{pics_button()}{link_button(bool(link)) if about else ''}"
                 + ("" if reply_to else f"<a class=write href='/app/write{'?circle=' + _e(circle) if circle else ''}'>"
                    "Article</a>")
                 + f"{preview_button(True)}"
@@ -960,6 +1001,9 @@ class Links(render.Links):
 
     def when(self, ms):
         return stamp(ms) if ms is not None else ""
+
+    def about(self, url: str) -> str | None:
+        return "/app/link?u=" + urllib.parse.quote(url, safe="")
 
     def post(self, cid):
         return "/app/post/" + urllib.parse.quote(cid)

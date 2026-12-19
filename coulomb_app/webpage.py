@@ -112,6 +112,8 @@ ICON = {  # (drawn, not emoji: the same everywhere)
     "feed": _SVG.format("<path d='M4 6h16M4 12h16M4 18h10'/>"),
     "article": _SVG.format("<path d='M6 3h9l4 4v14H6z'/><path d='M14 3v5h5M9 12h7M9 16h7'/>"),
     "copy": _SVG.format("<rect x=9 y=9 width=11 height=11 rx=2 /><path d='M5 15V6a2 2 0 0 1 2-2h8'/>"),
+    "link": _SVG.format("<path d='M10 14a4.5 4.5 0 0 0 6.4 0l3-3a4.5 4.5 0 0 0-6.4-6.4l-1 1'/>"
+                        "<path d='M14 10a4.5 4.5 0 0 0-6.4 0l-3 3a4.5 4.5 0 0 0 6.4 6.4l1-1'/>"),
 }
 ICON["everyone"] = ICON["pub"]
 
@@ -148,6 +150,25 @@ def pics_button(label: bool = True, most: int | None = None) -> str:
             + ("<span>Images</span>" if label else "<span class=sr>Add images</span>")
             + f"<input type=file name=images multiple accept='{PICS_ACCEPT}'"
             + (f" data-max={int(most)}" if most else "") + "></label>")
+
+
+def link_button(on: bool = False) -> str:
+    """A compose form's Link: makes the post one about a page elsewhere (design C.LK). Ticked,
+    it shows `link_fields` (CSS), so it works without scripts."""
+    return (f"<label class='add-pics add-link' title='About a link'>{ICON['link']}<span>Link</span>"
+            f"<input type=checkbox name=link_on value=1{' checked' if on else ''}></label>")
+
+
+def link_fields(url: str = "") -> str:
+    """The page a link post is about, and whether it quotes it (shared with my followers: the
+    other site may list it as a mention) or replies to it (a comment on it there)."""
+    v = f" value='{_e(url)}'" if url else ""
+    return ("<div class=link-fields><input type=url name=link maxlength=2000 placeholder='https://… (the page)' "
+            f"aria-label='The page this post is about'{v}>"
+            "<span class=link-as><label title='Share it with your followers'>"
+            "<input type=radio name=link_as value=quote checked> Quote</label>"
+            "<label title='A comment on that page: its site may show it under the page'>"
+            "<input type=radio name=link_as value=reply> Reply</label></span></div>")
 
 
 def preview_button(post: bool = False) -> str:

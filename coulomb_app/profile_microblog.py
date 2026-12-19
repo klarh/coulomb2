@@ -6,6 +6,7 @@ from __future__ import annotations
 import base64
 
 from coulomb.ids import identity_text, object_text
+from microblog import linkcard
 
 from .api import HexBytes, IdentityId, ObjectId, api
 from .models import Post
@@ -27,15 +28,27 @@ def _images(images) -> list[tuple]:
 class MicroblogAPI:
     @api(needs="post")
     def post(self, text: str, reply_to: ObjectId | None = None, quote: ObjectId | None = None,
-             images: list[dict] = (), circle: str | None = None, hints: dict | None = None) -> str:
+             images: list[dict] = (), circle: str | None = None, hints: dict | None = None,
+             link: str | None = None, link_as: str = "quote") -> str:
         """Commit a post on this device (instant, offline-safe); `flush`
         publishes it. images: [{"data": base64, "alt", "look": {"fit", "focus",
         "role"}}] -- checked and stripped of metadata, stored in this identity's
         repo (published to its own destinations like everything else).
-        hints: how it looks ({key: value}; `look_schema` lists the keys)."""
+        hints: how it looks ({key: value}; `look_schema` lists the keys).
+        link: a page elsewhere this post is about, by its address (public only), which it
+        quotes (`link_as` "quote": shared with my followers) or replies to ("reply"); its
+        title, site and description are read once now and kept on the post (design C.LK)."""
+        web = card = None
+        if link:
+            if link_as not in ("quote", "reply"):
+                raise ValueError("a link post quotes or replies to its page")
+            if circle or reply_to or (quote and link_as == "quote"):
+                raise ValueError("a link post is public, and about its page alone")
+            web, card = (link_as, link), linkcard.CARDS.card(link, self.app.me)
         return object_text(self.app.post(text, reply_to,
                                          quote, _images(images),
-                                         circle=_cid(circle) if circle else None, hints=hints or None))
+                                         circle=_cid(circle) if circle else None, hints=hints or None,
+                                         web=web, card=card))
 
     @api(needs="post")
     def article(self, title: str, text: str, images: list[dict] = (), hints: dict | None = None,
@@ -227,7 +240,8 @@ class MicroblogAPI:
         """Reply to ("reply"), like ("like") or repost ("repost") a post elsewhere, such as
         someone's blog post, by its address: a public post of mine that names it (sent there
         as a webmention when sending webmentions to linked pages is turned on)."""
-        return object_text(self.app.post(text, web=(what, url)))
+        card = linkcard.CARDS.card(url, self.app.me) if what in ("reply", "quote") else None
+        return object_text(self.app.post(text, web=(what, url), card=card))
 
     @api(needs="post")
     def save_draft(self, text: str, reply_to: ObjectId | None = None, quote: ObjectId | None = None,

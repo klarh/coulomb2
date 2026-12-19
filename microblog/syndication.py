@@ -91,6 +91,37 @@ def web_url(url) -> str | None:
     return url
 
 
+# Query parameters that only say where a click came from, dropped from an address a post is about,
+# so posts about one page find each other (design C.LK): a fixed list, and any `utm_*`.
+TRACKING = frozenset({"fbclid", "gclid", "dclid", "gbraid", "wbraid", "msclkid", "yclid", "twclid", "ttclid",
+                      "li_fat_id", "mc_cid", "mc_eid", "igshid", "_hsenc", "_hsmi", "mkt_tok", "oly_anon_id",
+                      "oly_enc_id", "vero_id", "rb_clickid", "s_kwcid"})
+
+
+def canonical_url(url) -> str | None:
+    """`web_url`, the same page always written one way: scheme and host in lower case, no
+    default port, no fragment, an empty path as "/", and no tracking parameters (`TRACKING`).
+    Everything else stays as it was (a trailing slash or "www." can be another page)."""
+    url = web_url(url)
+    if url is None:
+        return None
+    try:
+        p = urllib.parse.urlsplit(url)
+        port = p.port
+    except ValueError:
+        return url
+    if p.username is not None or p.password is not None or not p.hostname:
+        return url.split("#", 1)[0]
+    scheme = p.scheme.lower()
+    host = p.hostname if ":" not in p.hostname else f"[{p.hostname}]"
+    if port is not None and port != {"https": 443, "http": 80}[scheme]:
+        host += f":{port}"
+    query = "&".join(x for x in p.query.split("&")
+                     if x and (k := urllib.parse.unquote_plus(x.split("=", 1)[0]).lower()) not in TRACKING
+                     and not k.startswith("utm_"))
+    return urllib.parse.urlunsplit((scheme, host, p.path or "/", query, ""))
+
+
 def form_body(fields: dict) -> bytes:
     return urllib.parse.urlencode(fields).encode()
 

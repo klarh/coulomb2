@@ -21,6 +21,7 @@ from __future__ import annotations
 from datetime import UTC, datetime
 
 from .look import classes as look_classes
+from .schema import CARDED
 from .text import esc, first_paragraph, identicon, render_text
 
 TREE_DEPTH = 8
@@ -35,6 +36,23 @@ NOTE = {"reply": "replied", "quote": "quoted you", "mention": "mentioned you", "
 
 WEB_NOTE = {"reply": ("replying to", "u-in-reply-to"), "like": ("❤️ liked", "u-like-of"),
             "repost": ("↻ reposted", "u-repost-of")}  # (a post acting on a page elsewhere: C.AP)
+
+
+def link_card_html(web: dict, links: Links) -> str:
+    """The page a reply or a quote of a page elsewhere is about (design C.LK): its title, site
+    and description as the author's device read them, else its address; a quote's card is the
+    post's `u-quotation-of` (a reply's page is already its `u-in-reply-to`). Text only."""
+    url, card = web["url"], web.get("card") or {}
+    host = short_url(url).split("/", 1)[0]
+    site = esc(card["site"]) + " · " + esc(host) if card.get("site") else esc(host)
+    title = (f'<b class=p-name>{esc(card["title"])}</b>' if card.get("title")
+             else f"<b>{esc(short_url(url))}</b>")
+    desc = f'<p class=p-summary>{esc(card["description"])}</p>' if card.get("description") else ""
+    about = links.about(url)
+    more = f'<div class=link-more>{a(about, "Other posts on this link")}</div>' if about else ""
+    cls = "link-card h-cite u-quotation-of" if web.get("rel") == "quote" else "link-card"
+    return (f'<div class="{cls}"><a class=u-url href="{esc(url)}" rel="nofollow noopener noreferrer">'
+            f'{title}<span class=site>{site}</span></a>{desc}{more}</div>')
 
 
 def short_url(url: str) -> str:
@@ -120,6 +138,10 @@ class Links:
     def note(self, c: dict) -> str:
         """Anything the viewer should know about this post (a server's decision on it)."""
         return ""
+
+    def about(self, url: str) -> str | None:
+        """Where other posts on a page elsewhere are listed (None: nowhere; a published site)."""
+        return None
 
     def actions(self, c: dict, tree: bool) -> str:
         n = c.get("counts") or {}
@@ -241,6 +263,8 @@ def card_html(c: dict, links: Links, nested: bool = False, tree: bool = False, f
         shown = f'<div class=imgs>{"".join(imgs)}</div>'
         parts.append(f"<details class=blur><summary>Media: {why}</summary>{shown}</details>" if mod == "blur"
                      else shown)
+    if web.get("url") and web.get("rel") in CARDED:
+        parts.append(link_card_html(web, links))
     if c.get("quote") and not nested:
         parts.append(f'<div class=quote>{card_html(c["quote"], links, nested=True)}</div>')
     if mod == "warn":
@@ -398,6 +422,10 @@ article.card .body{min-width:0;flex:1}.meta{color:var(--muted);font-size:.85rem}
 .text ul,.text ol,.msg ul,.msg ol{margin:.3rem 0;padding-left:1.3rem}
 .msg p{margin:0 0 .2rem;overflow-wrap:anywhere}.msg p:last-of-type{margin-bottom:0}
 .acts{color:var(--muted);font-size:.85rem;display:flex;flex-wrap:wrap;gap:.2rem 1rem;align-items:center;margin-top:.2rem}
+.link-card{border:1px solid var(--line);border-radius:.6rem;padding:.45rem .7rem;margin:.4rem 0;background:var(--card)}
+.link-card>a{display:block;text-decoration:none;color:inherit}.link-card>a b{display:block}
+.link-card .site{display:block;color:var(--muted);font-size:.85em}.link-card p{margin:.3rem 0 0;font-size:.92em}
+.link-card .link-more{margin-top:.3rem;font-size:.85em}
 .quote{border:1px solid var(--line);border-radius:.6rem;padding:.2rem .7rem;margin:.4rem 0;background:var(--card)}
 .quote article.card{border:0;padding:.4rem 0}.repost-note{color:var(--muted);font-size:.85rem;padding-top:.6rem}
 .repost article.card{padding-top:.3rem}
@@ -465,6 +493,11 @@ label.add-pics:hover,label.add-pics:focus-within{border-color:var(--accent)}
 label.add-pics .icon{width:1.2rem;height:1.2rem}
 label.add-pics input{position:absolute;inset:0;width:100%;height:100%;opacity:0;cursor:pointer;margin:0;padding:0}
 label.add-pics.full{display:none}.sr{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
+label.add-link:has(input:checked){background:var(--chip-mine);border-color:var(--accent)}
+.link-fields{display:none;flex-wrap:wrap;gap:.4rem .8rem;align-items:center;margin-top:.4rem}
+.compose:has(label.add-link input:checked) .link-fields{display:flex}
+.link-fields input[type=url]{flex:1 1 16rem;margin:0}.link-as{display:inline-flex;gap:.8rem}
+.link-as label{display:inline-flex;align-items:center;gap:.25rem;margin:0}
 .pic-list{display:flex;flex-direction:column;gap:.4rem;margin-top:.4rem}.pic-list:empty{display:none}
 .pic{display:flex;align-items:center;gap:.5rem;margin:0}
 .pic img{width:4rem;height:4rem;object-fit:cover;border-radius:.4rem;border:1px solid var(--line);flex:none}

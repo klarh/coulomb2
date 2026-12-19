@@ -104,6 +104,10 @@ class Directory:
                     if e.owner not in muted][:n]
         return self.run(go)
 
+    def about_link(self, url: str, viewer: bytes, muted: set, n: int = 50) -> list[dict]:
+        """Posts here (every site this server holds) about a page elsewhere (design C.LK)."""
+        return self.run(lambda app: app.about_link(url, n, viewer=viewer, muted=muted))
+
     def person(self, iid: bytes, viewer: bytes, n: int = 50) -> tuple[dict, list[dict]]:
         def go(app: App):
             return app.profile_of(iid), [app.card(e, viewer=viewer) for e in app.posts_by(iid, n)]

@@ -4930,3 +4930,32 @@ After a first real test on `social.mspells.app` (a gist sent by curl):
   target's address, as the Webmention spec suggests for plain text (`webmention.parse_text`); an
   HTML source must still link to it.
 
+
+---
+
+## C.LK — Posts about a page elsewhere (built, 2026-12-19)
+
+Decided with Matthew: talking about links is a microblog feature, not a projection of its own.
+A post about a page is a post; finding the others about the same page is a lookup.
+
+- **Quote or reply.** `post(text, web=("quote" | "reply", url), card=...)`: a `quote-url` link (new)
+  or a `reply-url` link, rendered as `u-quotation-of` (an `h-cite` card: receivers list it as a
+  mention) or `u-in-reply-to` (a comment on that page). A quote may have no text. Like and repost by
+  address are unchanged. Edits keep the page and its card (they used to drop the link).
+- **Canonical addresses** (`syndication.canonical_url`): scheme and host in lower case, no default
+  port or fragment, an empty path as `/`, and a fixed list of tracking parameters dropped (`utm_*`,
+  `fbclid`, `gclid`, ...). Everything else is kept: `www.` and a trailing slash can be other pages.
+- **Cards** (`microblog/linkcard.py`): the page's title, site name and description, read once by the
+  posting device and kept on the post as `web_card` (plain text, cut to 200/100/300 characters, the
+  same cut applied to others' records). Readers never fetch. On the hosted app the server fetches:
+  https only, public addresses checked on the connection, each of up to 3 redirects checked again,
+  512 kB, HTML only, 30 cards an hour per account and 10 fetches a minute per site, each address
+  kept a day. Never a picture. Any failure: the post goes without a card.
+- **Composer.** A Link button beside Images makes the post a link post: the page's address, and
+  Quote (the default) or Reply.
+- **Other posts on a page** (`App.about_link`; `/app/link?u=`): the posts that quote, reply to or
+  repost it, newest first: those held here (mine and those followed: a `links` range read per
+  relation, canonical and as-typed addresses), or Everyone (a hosted server's own sites through the
+  directory, else the aggregator's `linked` op, each card checked to name that page). Every card's
+  page links there. A published site lists only its owner's posts.
+- **Not done:** a preview of the card before posting; ranking (the order is by time); communities.

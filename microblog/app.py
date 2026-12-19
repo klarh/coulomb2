@@ -197,7 +197,7 @@ class Microblog:
 
     def post(self, text: str, reply_to: bytes | None = None, quote: bytes | None = None,
              images: list[tuple] = (), circle: bytes | None = None, hints: dict | None = None,
-             web: tuple[str, str] | None = None) -> bytes:
+             web: tuple[str, str] | None = None, card: dict | None = None) -> bytes:
         """Create a post. images: [(bytes, mime, alt)]: each is checked and
         stripped of metadata (`media.clean`; the type comes from the bytes,
         the given mime is ignored) and stored as a blob of this identity, so
@@ -206,12 +206,13 @@ class Microblog:
         links. `circle`: sealed to that circle instead of public (C.C.6);
         replies to and quotes of a circle post are in its circle. An image may
         carry a fourth element, its look ({"fit", "focus", "role"}: microblog.look);
-        `hints`: how the post looks (design C.H); `web`: ("reply" | "like" | "repost", url):
-        it acts on a page elsewhere, such as a fediverse post (public only; C.AP)."""
+        `hints`: how the post looks (design C.H); `web`: ("reply" | "quote" | "like" | "repost",
+        url): it acts on a page elsewhere, such as someone's blog post (public only; C.AP, C.LK),
+        with `card` (`schema.check_card`) the page as read when posting (`microblog.linkcard`)."""
         if len(images) > media.IMAGES_PER_POST:
             raise media.MediaError(f"at most {media.IMAGES_PER_POST} images per post")
         cleaned = _clean_images(images)
-        if not text.strip() and not cleaned and quote is None and not (web and web[0] in ("like", "repost")):
+        if not text.strip() and not cleaned and quote is None and not (web and web[0] in ("quote", "like", "repost")):
             raise ValueError("empty post")
         if web is not None and (circle is not None or self.circle_posts.of(reply_to) or self.circle_posts.of(quote)):
             raise ValueError("a reply, like or repost of a page elsewhere is public")
@@ -233,7 +234,7 @@ class Microblog:
             root = first_oid(parent.record, "root") if parent and parent.record else None
         embeds = [{"id": self.repo.put_blob(data), "mime": mime, "alt": alt, **look}
                   for data, mime, alt, look in cleaned]
-        return self.repo.create(schema.post(text, reply_to, root, quote, mentions, embeds, at, hints, web))
+        return self.repo.create(schema.post(text, reply_to, root, quote, mentions, embeds, at, hints, web, card))
 
     def article(self, title: str, text: str, images: list[tuple] = (), hints: dict | None = None,
                 circle: bytes | None = None) -> bytes:
@@ -290,10 +291,13 @@ class Microblog:
             return schema.article(old.get("title", "") if title is None else title, text, mentions, embeds, at, hints)
         if title is not None:
             raise ValueError("only an article has a title")
-        if not text.strip() and not embeds and first_oid(old, "quote") is None:
+        web = web_of(old)  # (the page it acts on, and its card, stay as they were)
+        if not text.strip() and not embeds and first_oid(old, "quote") is None and \
+                not (web and web["rel"] in ("quote", "like", "repost")):
             raise ValueError("empty post")
         return schema.post(text, first_oid(old, "reply"), first_oid(old, "root"), first_oid(old, "quote"),
-                           mentions, embeds, at, hints)
+                           mentions, embeds, at, hints, (web["rel"], web["url"]) if web else None,
+                           (web or {}).get("card"))
 
     def react(self, target: bytes, key: str, on: bool = True) -> bytes | None:
         """Add (or, with on=False, take back) a reaction to a post."""
@@ -914,6 +918,41 @@ class Microblog:
         muted = {identity_text(m) for m in muted}
         return [c for c in cards if c["id"] not in known and c["owner"] not in muted]
 
+    LINK_RELS = ("quote", "reply", "repost")  # (posts about a page elsewhere that the link page lists)
+
+    def about_link(self, url: str, n: int = 50, everyone: bool = False, viewer: bytes | None = None,
+                   muted: set | None = None) -> list[dict]:
+        """Cards of posts about a page elsewhere (that quote, reply to or repost it: design
+        C.LK), newest first: those held here (mine and those followed: one range read per
+        relation in the `links` index), or (`everyone`) those the aggregator points to, each
+        looked up and checked to name that page. Muted people's are left out. `viewer`,
+        `muted`: whose cards these are, when not this identity's (the server's directory)."""
+        targets = {syndication.canonical_url(url), syndication.web_url(url)} - {None}
+        canon = syndication.canonical_url(url)
+        if not targets:
+            return []
+        muted, out = self.muted() if muted is None else muted, {}
+        if not everyone:
+            for what in self.LINK_RELS:
+                for t in targets:
+                    for k, _ in self.store.range("links", *prefix_range(links_prefix(schema.WEB_RELS[what], t))):
+                        eid = entity_of_key(k)
+                        e = self.store.entity(eid)
+                        if e and e.live and (e.record or {}).get("type") in WRITTEN and owner_of(eid) not in muted:
+                            out[eid] = e.created or 0
+            top = sorted(out, key=lambda eid: (out[eid], eid), reverse=True)[:n]
+            return [self.card(eid, viewer=viewer) for eid in top]
+        cards: dict[str, dict] = {}
+        for what in self.LINK_RELS:
+            for t in targets:
+                got, _ = self._query_cards("linked", {"rel": schema.WEB_RELS[what], "target": t}, n, None)
+                for c in got:
+                    web = c.get("web") or {}
+                    if c.get("state") == "ok" and web.get("rel") == what and \
+                            syndication.canonical_url(web.get("url")) == canon:  # (what the author signed)
+                        cards[c["id"]] = c
+        return sorted(cards.values(), key=lambda c: (c.get("created") or 0, c["id"]), reverse=True)[:n]
+
     def stranger_name(self, owner: bytes, locs=()) -> str:
         """Someone's name: theirs if I hold their profile, else from the
         aggregator (their profile, looked up and verified; kept a while)."""
@@ -1015,7 +1054,8 @@ class Microblog:
                 "embeds": [{**look_mod.embed_fields(m), "id": object_text(m["id"]), "held": False}
                            for m in rec.get("embeds") or [] if isinstance(m, dict) and isinstance(m.get("id"), bytes)
                            and owner_of(m["id"]) == owner][:media.ARTICLE_IMAGES],
-                "quote": None, "counts": self.engine.get("microblog.counts@1", eid), "thread": 0, "liked": liked,
+                "quote": None, "web": web_of(rec), "counts": self.engine.get("microblog.counts@1", eid), "thread": 0,
+                "liked": liked,
                 "my_reactions": sorted({(e.record or {}).get("key") for e in
                                         self._mine("links", links_prefix("react", eid), REACT)} - {None}
                                        | ({HEART} if liked else set())),

@@ -1,0 +1,191 @@
+"""Posts about a page elsewhere (design C.LK): quoting or replying to a page by its address,
+its canonical form, the card kept on the post, and finding other posts about the same page."""
+
+import re
+import urllib.parse
+
+import pytest
+
+from coulomb.ids import parse_object
+from microblog import linkcard, schema, syndication
+from microblog.app import App
+from microblog.views import post_path
+from tests.test_hosted import Browser, Server
+
+PAGE = "https://blog.example/2026/notes.html"
+HTML = ('<html><head><title>Notes &amp; more</title><meta property="og:title" content="Some notes">'
+        '<meta property="og:site_name" content="A blog"><meta name="description" content="What I '
+        'think\n  about   things"></head><body><meta property="og:title" content="not this"></body>')
+
+
+def page(world, name, path):
+    p = world.hosts[name].root / path
+    return p.read_text() if p.exists() else None
+
+
+@pytest.fixture
+def ab(world):
+    alice, bob = App(world.identity("alice"), world.fetcher), App(world.identity("bob"), world.fetcher)
+    alice.set_profile("Alice", None)
+    bob.set_profile("Bob", None)
+    return world, alice, bob
+
+
+# --- addresses -------------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("given, canonical", [
+    ("https://Blog.Example/a?utm_source=x&b=1&fbclid=2#top", "https://blog.example/a?b=1"),
+    ("https://blog.example:443", "https://blog.example/"),
+    ("http://blog.example:80/a/?UTM_Medium=m", "http://blog.example/a/"),
+    ("https://blog.example:8443/a?ref=1&gclid=x", "https://blog.example:8443/a?ref=1"),  # (ref: not on the list)
+    ("https://www.blog.example/a/", "https://www.blog.example/a/"),  # (www and the slash may be other pages)
+    ("https://[2001:db8::1]:443/x", "https://[2001:db8::1]/x"),
+])
+def test_canonical_addresses(given, canonical):
+    assert syndication.canonical_url(given) == canonical
+    assert syndication.canonical_url(canonical) == canonical
+
+
+def test_not_addresses():
+    for bad in ("javascript:alert(1)", "ftp://x.example/", "https://x.example/a b", "", None):
+        assert syndication.canonical_url(bad) is None
+
+
+# --- the record and the published site --------------------------------------------------------------
+
+def test_quote_and_reply_to_a_page_with_its_card(ab):
+    world, alice, _ = ab
+    card = {"title": "Some notes", "site": "A blog", "description": "x" * 400, "extra": "dropped"}
+    q = alice.post("", web=("quote", PAGE + "?utm_campaign=z"), card=card)  # (a quote may say nothing)
+    r = alice.post("I disagree", web=("reply", PAGE), card={"title": "Some notes"})
+    lk = alice.post("", web=("like", PAGE), card=card)  # (a like shows no card)
+    with pytest.raises(ValueError):
+        alice.post("", web=("reply", PAGE))  # (a reply says something)
+    with pytest.raises(ValueError):
+        alice.post("x", web=("quote", PAGE), quote=q)  # (a post quotes one thing)
+    rec = alice.store.entity(q).record
+    assert schema.link_targets(rec, "quote-url") == [PAGE]  # (the canonical address)
+    assert rec["web_card"] == {"title": "Some notes", "site": "A blog", "description": "x" * 300}
+    assert "web_card" not in alice.store.entity(lk).record
+    assert alice.card(q)["web"] == {"rel": "quote", "url": PAGE, "card": rec["web_card"]}
+
+    world.publish_app(alice, "alice")
+    html = page(world, "alice", post_path(q))
+    assert re.search(r'<div class="link-card h-cite u-quotation-of"><a class=u-url href="' + re.escape(PAGE), html)
+    assert "<b class=p-name>Some notes</b>" in html and "A blog · blog.example" in html
+    assert "Other posts on this link" not in html  # (a published site lists only its owner's)
+    html = page(world, "alice", post_path(r))
+    assert f'class="u-in-reply-to" href="{PAGE}"' in html and '<div class="link-card">' in html
+    assert "u-quotation-of" not in html
+
+
+def test_editing_a_link_post_keeps_its_page_and_card(ab):
+    _, alice, _ = ab
+    q = alice.post("first", web=("quote", PAGE), card={"title": "Some notes"})
+    alice.edit_post(q, "second")
+    rec = alice.store.entity(q).record
+    assert rec["text"] == "second" and schema.link_targets(rec, "quote-url") == [PAGE]
+    assert rec["web_card"] == {"title": "Some notes"}
+    lk = alice.post("", web=("repost", PAGE))
+    alice.edit_post(lk, "")  # (a repost of a page has no words, edited or not)
+    assert schema.link_targets(alice.store.entity(lk).record, "repost-url") == [PAGE]
+
+
+def test_a_card_from_someone_else_is_cut_short_too():
+    rec = {"links": [["quote-url", PAGE]], "web_card": {"title": "t\n" * 500, "site": 3, "evil": "<script>"}}
+    assert schema.web_of(rec) == {"rel": "quote", "url": PAGE, "card": {"title": ("t " * 100)[:200]}}
+
+
+# --- other posts about the same page -----------------------------------------------------------
+
+def test_posts_about_a_page_from_me_and_those_i_follow(ab):
+    world, alice, bob = ab
+    a1 = alice.post("worth reading", web=("quote", PAGE + "?utm_source=feed"))
+    a2 = alice.post("no", web=("reply", PAGE))
+    alice.post("", web=("like", PAGE))  # (likes aren't listed)
+    alice.post("another page", web=("quote", "https://blog.example/other.html"))
+    world.publish_app(alice, "alice")
+    bob.follow(alice.me, world.url("alice"))
+    bob.sync()
+    b1 = bob.post("me too", web=("quote", PAGE))
+    got = [c["id"] for c in bob.about_link("https://BLOG.example/2026/notes.html#x")]
+    ids = [parse_object(x) for x in got]
+    assert ids == [b1, a2, a1]  # (newest first)
+    bob.mute(alice.me)
+    assert [parse_object(c["id"]) for c in bob.about_link(PAGE)] == [b1]
+    assert bob.about_link("not an address") == []
+
+
+# --- fetching cards -------------------------------------------------------------------------------
+
+def test_parsing_a_pages_card():
+    assert linkcard.parse(HTML) == {"title": "Some notes", "site": "A blog", "description": "What I think about things"}
+    assert linkcard.parse("<title> Just a\n  title </title>") == {"title": "Just a title"}
+    assert linkcard.parse("<p>nothing") is None
+    assert linkcard.parse("<html><head><title>x") == {"title": "x"}  # (cut off: what was read)
+
+
+def test_cards_are_kept_and_limited():
+    fetched, now = [], [0.0]
+
+    def fetch(url):
+        fetched.append(url)
+        return HTML
+
+    cards = linkcard.Cards(fetch, clock=lambda: now[0])
+    assert cards.card(PAGE + "?utm_source=x", b"alice")["title"] == "Some notes"
+    assert cards.card(PAGE, b"bob")["title"] == "Some notes"  # (kept, by its canonical address)
+    assert fetched == [PAGE]
+    assert cards.card("http://blog.example/plain", b"alice") is None and len(fetched) == 1  # (https only)
+
+    n, per = linkcard.PER_SITE
+    for i in range(n - 1):
+        assert cards.card(f"https://blog.example/{i}", b"alice") is not None
+    assert cards.card("https://blog.example/one-too-many", b"alice") is None  # (that site, for now)
+    now[0] += per
+    assert cards.card("https://blog.example/later", b"alice") is not None
+
+    n, per = linkcard.PER_ACCOUNT
+    got = [cards.card(f"https://site{i}.example/", b"carol") for i in range(n + 1)]
+    assert all(got[:n]) and got[n] is None  # (that account, for now)
+    assert cards.card("https://site0.example/", b"carol") is not None  # (kept: no fetch, no limit)
+
+    def broken(url):
+        raise OSError("no network here")
+
+    assert linkcard.Cards(broken).card(PAGE, b"alice") is None  # (best effort: no card)
+
+
+# --- the web app ----------------------------------------------------------------------------------
+
+@pytest.fixture
+def server(tmp_path, monkeypatch):
+    monkeypatch.setattr(linkcard, "CARDS", linkcard.Cards(lambda url: HTML))
+    s = Server(tmp_path)
+    yield s
+    s.web.stop()
+
+
+def test_the_link_button_and_the_link_page(server):
+    b = Browser(server)
+    b.post("/app/signup", name="alice", display="Alice", password="correct horse alice")
+    _, home = b.get("/app/")
+    assert "name=link_on" in home and "name=link_as value=quote checked" in home
+    b.post("/app/post", text="worth a read", link_on="1", link=PAGE + "?fbclid=1", link_as="quote")
+    b.post("/app/post", text="", link_on="1", link=PAGE, link_as="quote")  # (a quote needs no words)
+    b.post("/app/post", text="", link_on="1", link=PAGE, link_as="reply")  # (a reply does: refused)
+    b.post("/app/post", text="unticked", link_on="", link=PAGE)  # (Link not ticked: an ordinary post)
+    acct = server.web.accounts["alice"]
+    posts = acct.run(lambda: [e.record for e in acct.p.app.timeline(10)])
+    assert [schema.web_of(r) and schema.web_of(r)["rel"] for r in posts] == [None, "quote", "quote"]
+    assert posts[1]["web_card"]["title"] == "Some notes"
+
+    _, home = b.get("/app/")
+    about = "/app/link?u=" + urllib.parse.quote(PAGE, safe="")
+    assert "Other posts on this link" in home and f"href=\"{about}\"" in home
+    _, linked = b.get(about)
+    assert linked.count('class="link-card h-cite u-quotation-of"') == 2  # (each post's card)
+    assert "<b class=p-name>Some notes</b>" in linked and "worth a read" in linked
+    assert "name=link_on value=1 checked" in linked  # (the box below posts about this page)
+    _, bad = b.get("/app/link?u=javascript:alert(1)")
+    assert "isn't a page's address" in bad
