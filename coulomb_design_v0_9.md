@@ -2532,8 +2532,8 @@ Each optional piece is off until the identity turns it on (`MicroblogApp.set_syn
 | microformats2 (h-card, h-entry) | Classes in the HTML that mark the author, each post, its link, time, text and photos. | Class names on the existing markup. | **Done**, always on |
 | WebSub | Push for feeds (below). | One POST to a hub after a publish that changed the feed. | **Done** (opt-in) |
 | Webmention, sending | Notify pages a post links to (below). | Fetch each linked page, POST to its endpoint. | **Done** (opt-in) |
-| Webmention, receiving | Accept replies and mentions from other sites. | Needs a live endpoint. We advertise one the user chose (e.g. webmention.io). | Advertising **done**; showing received mentions not started |
-| Bridgy Fed | Makes the site a fediverse (ActivityPub) and Bluesky account. | `u-bridgy-fed` link plus a webmention per new post. Replies and follows come back through Bridgy Fed. | **Done** (opt-in) |
+| Webmention, receiving | Accept replies and mentions from other sites. | A live endpoint: this server's `webmention` role, or webmention.io; the app reads either one's jf2 feed (C.AP.9). | **Done** (opt-in) |
+| Bridgy Fed | Makes the site a fediverse (ActivityPub) and Bluesky account. | `u-bridgy-fed` link plus a webmention per new, edited or deleted post. Replies, likes and boosts come back as webmentions (above). | **Done** (opt-in) |
 | ActivityPub, native | Be a fediverse server ourselves. | An actor, inbox, outbox, WebFinger and signed HTTP delivery to every follower's server: a live service with per-follower state. It also needs moderation. | Not started (a future `activitypub` role); Bridgy Fed covers it for now |
 | AT Protocol (Bluesky) | Bluesky's network. | A PDS and repository signing: a parallel identity. | Bridgy Fed covers it |
 | Nostr | Signed events sent to relays. | Its own keys (secp256k1) and a relay connection on each post. | Not started; a bridge (e.g. Bridgy Fed's Nostr support) is the cheap way |
@@ -4577,8 +4577,9 @@ no change.
 
 ## C.AP — The fediverse: what federates today, and two-way integration (proposal)
 
-**Status:** proposal (2026-12-19), nothing built. Written against master `c06e8b7`. C.L.4's table
-lists native ActivityPub as "not started"; this section says what that would take and how it fits.
+**Status:** steps 0–3 of C.AP.6 built (2026-12-19, C.AP.9), on top of Bridgy Fed; the native
+`activitypub` role (C.AP.5, steps 4–5) is not, by choice: it costs a live service with per-follower
+state and its own moderation. C.AP.1 describes master `c06e8b7`, before this work.
 
 ### C.AP.1 What federates today
 
@@ -4797,3 +4798,65 @@ fediverse as alice, but can't touch her repository. Withdrawing the field makes 
 6. Should the `activitypub` role be opt-in per account (like Bridgy now) or on by default for
    hosted accounts?
 7. Should the operator be able to subscribe to a shared domain blocklist, and which?
+
+### C.AP.9 As built (2026-12-19)
+
+Decided with Matthew: no native ActivityPub for now. Bridgy Fed stays the bridge, and each
+account chooses where what comes back is received: **this server's own receiver** (the
+operator pays for it) or **webmention.io** (a free outside service, which the account signs in to
+itself). Both answer the same jf2 feed, so the app reads either alike.
+
+**Out.**
+- Each render notes the post pages it wrote or removed (device state `syndication.queue`), and
+  `syndicate` sends a webmention for each post that is new or edited since the last one sent (its
+  modified time is newer), and for each removed page (it answers 404, so Bridgy Fed sends a
+  `Delete`). A page re-rendered for another reason (a reply arrived, the profile changed) isn't
+  sent: its post's time hasn't changed. Webmentions to linked pages (`mentions`) are sent for edits
+  too, not for deletes (what it linked to went with it). `microblog/app.py` (`render`,
+  `_note_for_syndication`, `syndicate`).
+- A post can reply to, like or boost a page elsewhere: `post(text, web=("reply" | "like" |
+  "repost", url))`, stored as a `reply-url`, `like-url` or `repost-url` link and rendered as
+  `u-in-reply-to`, `u-like-of` or `u-repost-of`, so Bridgy Fed delivers it to the fediverse post.
+  A like or boost has no text and is a small card on the site (Bridgy Fed reads its page);
+  deleting it is the undo. Public only. `microblog/schema.py` (`post`, `web_of`),
+  `microblog/render.py`.
+
+**In: the receiver** (`coulomb/webmention.py`, role `webmention`, in `--roles all`).
+- `POST /wm/<site>` takes `source` and `target`. The target must be a page of a site hosted here,
+  whose account isn't suspended. The source is fetched at once (https only; public addresses
+  checked on the connection with `transport.public_fetch`; each of at most 3 redirects checked
+  again; 1 MB): it must link to the target, and its microformats say what it is (reply, like,
+  boost, bookmark, mention), by whom, and its plain text (2,000 characters). Sent again, it's
+  checked again: changed, it's replaced; 404/410 or no longer linking, it's deleted.
+- `GET /wm/<site>/mentions.jf2` (`since`, `sort-dir`, `per-page` up to 100, `target`) answers in
+  webmention.io's jf2 shape. It's public, like Bridgy Fed's own notifications page: it holds
+  what the sources publish.
+- Limits: 5,000 items a site for a year (oldest dropped), 120 webmentions a site an hour and 30
+  from one source host. Items aren't counted toward the site's storage (C.Q.2). Verification is
+  done while the sender waits (Bridgy Fed allows that); a queue is a later improvement.
+
+**In: the app** (`microblog/fediverse.py`).
+- Settings (`set_syndication(..., receive, feed, token)`, in the box with the rest):
+  `syndication.own_receiver(server, site)` or `syndication.webmention_io(domain, token)` give the
+  receiver to advertise, its feed and the read token. The web app's Open web settings offer both
+  (the server's only where it runs the role), or naming any other receiver as before.
+- `refresh` reads what's new since the last read (at most every 30 s) into device state, never
+  published: the newest 500. `for_post` reads one post's items when it's looked at (cached 2
+  minutes), so what senders deleted is gone too.
+- Web app: Notifications shows the newest from elsewhere; a post of mine lists its replies, likes,
+  boosts and mentions from elsewhere; **From elsewhere** (`/app/elsewhere`) lists them all, with
+  Like, Boost and Reply on each, and a form to reply to, like or boost any post by its address.
+
+**Showing a reply on my site** (`fediverse.show`): a `coulomb.microblog.remote@1` record of mine,
+linked `["reply", post]`, holding the reply's address, author's name and link, plain text and time,
+and which receiver it came from. It renders as a reply in the post's tree (`card remote h-cite`,
+an identicon, no picture: the CSP stays `img-src 'self'`), counts as a reply, routes like one on a
+shallow device, and works on every page that shows replies. When the receiver no longer has it
+for that post (its sender deleted it), the app deletes the record the next time it reads that
+post. **Hide** deletes it. Likes and boosts are shown in the app only.
+
+**Not done:** a wake-up when something arrives (the app reads when a page is opened); counting
+fediverse items in the unread badge; `@user@instance` mentions in posts; showing likes and boosts
+on the site; checking shown replies that nobody looks at again; a server-wide domain blocklist
+for the receiver; the native `activitypub` role (C.AP.5).
+

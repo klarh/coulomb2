@@ -4,7 +4,10 @@ All relationships are core `links` (rel, target), so the core `links` index
 answers "replies to X", "likes of my posts", "posts tagged t", "mentions of
 me", ... with verified range reads, and selective sync can subscribe to them.
 
-    post     {"text", ?"links", ?"embeds", ?"hints"}  rels: reply, root, quote, mention, tag, syntax, media
+    post     {"text", ?"links", ?"embeds", ?"hints"}  rels: reply, root, quote, mention, tag, syntax, media,
+             and at most one of reply-url, like-url, repost-url (a page elsewhere: a fediverse post)
+    remote   {"links": [["reply", post], ["root", root]], "url", "source", "who", "text", "at", "via"}
+             a reply from elsewhere that I chose to show on my site (design C.AP.3)
     article  {"title", "text", ?"links", ?"embeds", ?"hints"}  long text: the same rels (design C.H.3)
     repost   {"links": [["repost", post]]}
     like     {"links": [["like", post]]}
@@ -40,6 +43,9 @@ SITE = f"{NS}.site@1"  # (public: how my site is laid out, so readers' apps show
 PRESENTATION = "coulomb.presentation@1"  # how I show an item on my pages (design C.H.3): {"links": [["style", item]], ...}
 LIKE = f"{NS}.like@1"
 REACT = f"{NS}.react@1"
+REMOTE = f"{NS}.remote@1"  # (someone elsewhere's reply, shown on my site because I chose to: C.AP.3)
+WEB_RELS = {"reply": "reply-url", "like": "like-url", "repost": "repost-url"}  # (acting on a page elsewhere)
+REMOTE_TEXT_MAX = 2000
 REACTION_MAX = 16  # characters in a reaction key: any emoji (the longest is 10), or a word or two (a poll)
 
 TEXT_MAX = 4000
@@ -68,13 +74,24 @@ def _written_links(text: str, embeds) -> list:
 
 def post(text: str, reply_to: bytes | None = None, root: bytes | None = None, quote: bytes | None = None,
          mentions: list[bytes] = (), embeds: list[dict] = (), at: dict[str, bytes] | None = None,
-         hints: dict | None = None) -> dict:
-    """`mentions`, `at`: the core's (`coulomb.mentions.attach`); `hints`: how it looks (look.py)."""
+         hints: dict | None = None, web: tuple[str, str] | None = None) -> dict:
+    """`mentions`, `at`: the core's (`coulomb.mentions.attach`); `hints`: how it looks (look.py);
+    `web`: (what, url): this post replies to, likes or boosts ("reply", "like", "repost") a
+    page elsewhere, such as a fediverse post (rendered as u-in-reply-to, u-like-of or
+    u-repost-of, so Bridgy Fed sends it there: design C.AP)."""
     from .look import check_hints
+    from .syndication import web_url
 
     if not isinstance(text, str) or len(text) > TEXT_MAX:
         raise ValueError(f"post text must be a string of at most {TEXT_MAX} characters")
     links = _written_links(text, embeds)
+    if web is not None:
+        what, url = web
+        if what not in WEB_RELS or web_url(url) is None:
+            raise ValueError("a reply, like or boost of a page names it by its http(s) address")
+        if reply_to is not None:
+            raise ValueError("a post replies to one thing")
+        links.append([WEB_RELS[what], web_url(url)])
     if reply_to is not None:
         links.append(["reply", reply_to])
         links.append(["root", root or reply_to])
@@ -169,6 +186,45 @@ def profile(name: str, bio: str | None = None, avatar: bytes | None = None) -> d
     from coulomb.profiles import record
 
     return record(name, bio, avatar)
+
+
+def web_of(record: dict | None) -> dict | None:
+    """{"rel": "reply" | "like" | "repost", "url"}: the page elsewhere a post acts on, or None."""
+    from .syndication import web_url
+
+    for what, rel in WEB_RELS.items():
+        for t in link_targets(record, rel):
+            if web_url(t):
+                return {"rel": what, "url": web_url(t)}
+    return None
+
+
+def _short(value, most: int) -> str:
+    return " ".join(value.split())[:most] if isinstance(value, str) else ""
+
+
+def remote(post_id: bytes, root: bytes | None, item: dict) -> dict:
+    """A reply from elsewhere (a received webmention's item: `microblog.fediverse`) to show
+    under my post `post_id` on my site. Only its plain text, its author's name and address,
+    and where it is: never its markup or pictures (the site's CSP shows only its own)."""
+    from .syndication import web_url
+
+    url = web_url(item.get("url")) or web_url(item.get("source"))
+    if url is None:
+        raise ValueError("a reply from elsewhere needs its address")
+    who = item.get("author") if isinstance(item.get("author"), dict) else {}
+    text = item.get("text") if isinstance(item.get("text"), str) else ""
+    rec = {"type": REMOTE, "links": _links([["reply", post_id], ["root", root or post_id]]), "url": url,
+           "who": {"name": _short(who.get("name"), 100) or "someone", **({"url": web_url(who["url"])}
+                                                                         if web_url(who.get("url")) else {})},
+           "text": text.strip()[:REMOTE_TEXT_MAX]}
+    if web_url(item.get("source")):
+        rec["source"] = web_url(item["source"])
+    if isinstance(item.get("at"), int) and item["at"] > 0:
+        rec["at"] = item["at"]
+    if isinstance(item.get("via"), str) and item["via"]:
+        rec["via"] = _short(item["via"], 100)
+    return rec
 
 
 def link_targets(record: dict | None, rel: str) -> list:

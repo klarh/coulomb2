@@ -33,6 +33,31 @@ NOTE = {"reply": "replied", "quote": "quoted you", "mention": "mentioned you", "
         "repost": "reposted", "react": "reacted", "follow": "followed you"}  # (a notification: "<name> <this>")
 
 
+WEB_NOTE = {"reply": ("replying to", "u-in-reply-to"), "like": ("❤️ liked", "u-like-of"),
+            "repost": ("↻ boosted", "u-repost-of")}  # (a post acting on a page elsewhere: C.AP)
+
+
+def short_url(url: str) -> str:
+    """An address as a link's words: its host and path, cut short."""
+    rest = url.split("://", 1)[-1].split("?", 1)[0].split("#", 1)[0].rstrip("/")
+    return rest if len(rest) <= 60 else rest[:57] + "…"
+
+
+def remote_html(c: dict, links: Links) -> str:
+    """A reply from elsewhere that the site's owner chose to show (design C.AP.3): its
+    author's name and link, its plain text, and a link to where it is. No picture, no markup:
+    the text is rendered like any post's, from escaped text."""
+    r = c.get("remote") or {}
+    who = a(r.get("author_url"), esc(c.get("name") or "someone"), "p-author h-card")
+    at = r.get("at") or c.get("created")
+    meta = [f"<b>{who}</b>", a(r.get("url"), links.when(at) or "original", "u-url"), "from elsewhere"]
+    text = render_text(r.get("text") or "", None) if r.get("text") else ""
+    body = f'<div class="text e-content">{text}</div>' if text else ""
+    return (f'<article class="card remote h-cite" id="p-{esc(c["id"])}">'
+            f'{identicon((r.get("author_url") or c.get("name") or "").encode())}'
+            f'<div class=body><div class=meta>{" · ".join(meta)}</div>{body}</div></article>')
+
+
 def when(ms: int | None) -> str:
     """UTC, the same wherever it's shown (a page can't know its reader's zone)."""
     if ms is None:
@@ -141,6 +166,8 @@ def card_html(c: dict, links: Links, nested: bool = False, tree: bool = False, f
     if c.get("kind") == "repost":
         inner = card_html(c["target"], links, nested) if c.get("target") else ""
         return f'<div class=repost><div class=repost-note>↻ {esc(c["name"])} reposted</div>{inner}</div>'
+    if c.get("kind") == "remote":
+        return remote_html(c, links)
     mod = c.get("moderation")  # (an app's labels: never on a published page)
     why = esc(", ".join(dict.fromkeys(lb["value"] for lb in c.get("labels") or [] if lb["action"] == mod)))
     if mod == "hide":
@@ -157,6 +184,10 @@ def card_html(c: dict, links: Links, nested: bool = False, tree: bool = False, f
     if c.get("reply_to") and not tree:
         parts.append(f'<div class=meta>replying to '
                      f'{a(links.post(c["reply_to"]), esc(c.get("reply_name") or "a post"), "u-in-reply-to")}</div>')
+    web = c.get("web") or {}
+    if web.get("url") and web.get("rel") in WEB_NOTE:
+        parts.append(f'<div class=meta>{WEB_NOTE[web["rel"]][0]} '
+                     f'{a(web["url"], esc(short_url(web["url"])), WEB_NOTE[web["rel"]][1])}</div>')
     look = c.get("look") or {}
     embeds = c.get("embeds") or []
     elooks = look.get("embeds") or []

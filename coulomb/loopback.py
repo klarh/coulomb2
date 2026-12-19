@@ -99,7 +99,9 @@ class LoopFetcher:
             status, _, out = respond_sites(self.roles, "GET", "/" + url[len(host.sites_url):].split("?")[0])
             return out if status == 200 else None
         if url.startswith(self.public):
-            status, _, out = respond(self.roles, "GET", "/" + url[len(self.public):].split("?")[0])
+            rest = url[len(self.public):]
+            keep = rest.startswith("wm/")  # (a receiver's feed reads its query; sites' files don't)
+            status, _, out = respond(self.roles, "GET", "/" + (rest if keep else rest.split("?")[0]))
             return out if status == 200 else None
         out = self.http.get(url, mutable)
         self.http.log.clear()

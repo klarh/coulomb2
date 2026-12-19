@@ -45,9 +45,22 @@ from coulomb.repo import Repo
 from coulomb.sync import ALL, Selection, subscriptions
 from coulomb.transport import Fetcher, FetchError
 
+from . import fediverse, schema, syndication
 from . import look as look_mod
-from . import schema, syndication
-from .schema import ARTICLE, LIKE, POST, PRESENTATION, PROFILE, REACT, REPOST, SITE, WRITTEN, first_oid, link_targets
+from .schema import (
+    ARTICLE,
+    LIKE,
+    POST,
+    PRESENTATION,
+    PROFILE,
+    REACT,
+    REPOST,
+    SITE,
+    WRITTEN,
+    first_oid,
+    link_targets,
+    web_of,
+)
 
 PAGE_CONFIG = {"microblog.webmention", "microblog.bridgy", "microblog.features_off",
                "microblog.look_defaults"}  # (in every page: a change re-renders all)
@@ -58,9 +71,10 @@ OWN_TYPES = (SETTINGS, MUTE, DRAFT, LABELER)  # (in the own box: `_mine`)
 from . import render
 from .text import FEATURES
 from .render import FEED_DEPTH, FEED_WIDTH, HEART, TREE_DEPTH
-from .views import ATOM_ENTRIES, HEADER, make_engine, post_path
+from .views import HEADER, make_engine, post_path
 
 DAY_MS = 86_400_000
+QUEUE, QUEUE_MAX = "syndication.queue", 5000  # post pages written or removed since the last send: {path: "live" | "gone"}
 KEPT = keep.Kind("public_text", "Posts you follow", False, sizes=False)  # (a time window read of each follow)
 MORE_TTL_S = 300  # replies from people not followed (an aggregator's): kept this long
 NOTIFY_RELS = ("reply", "quote", "mention", "like", "repost", "react", "follow")
@@ -118,6 +132,7 @@ class Microblog:
         from .circles import CirclePosts
 
         self.circle_posts = CirclePosts(self)
+        self.fediverse = fediverse.Fediverse(self)  # (replies, likes and boosts from elsewhere: C.AP)
         locs = repo.authority.locations
         self.store.set_config("microblog.base_url", locs[0] if locs else None)
         self._syndication_config(self.settings()["syndication"])
@@ -180,7 +195,8 @@ class Microblog:
         return self.host.profiles.set(name, bio, avatar, remove_avatar)
 
     def post(self, text: str, reply_to: bytes | None = None, quote: bytes | None = None,
-             images: list[tuple] = (), circle: bytes | None = None, hints: dict | None = None) -> bytes:
+             images: list[tuple] = (), circle: bytes | None = None, hints: dict | None = None,
+             web: tuple[str, str] | None = None) -> bytes:
         """Create a post. images: [(bytes, mime, alt)]: each is checked and
         stripped of metadata (`media.clean`; the type comes from the bytes,
         the given mime is ignored) and stored as a blob of this identity, so
@@ -189,12 +205,15 @@ class Microblog:
         links. `circle`: sealed to that circle instead of public (C.C.6);
         replies to and quotes of a circle post are in its circle. An image may
         carry a fourth element, its look ({"fit", "focus", "role"}: microblog.look);
-        `hints`: how the post looks (design C.H)."""
+        `hints`: how the post looks (design C.H); `web`: ("reply" | "like" | "repost", url):
+        it acts on a page elsewhere, such as a fediverse post (public only; C.AP)."""
         if len(images) > media.IMAGES_PER_POST:
             raise media.MediaError(f"at most {media.IMAGES_PER_POST} images per post")
         cleaned = _clean_images(images)
-        if not text.strip() and not cleaned and quote is None:
+        if not text.strip() and not cleaned and quote is None and not (web and web[0] in ("like", "repost")):
             raise ValueError("empty post")
+        if web is not None and (circle is not None or self.circle_posts.of(reply_to) or self.circle_posts.of(quote)):
+            raise ValueError("a reply, like or boost of a page elsewhere is public")
         mentions, at = self.resolve_mentions(text)
         cp = self.circle_posts
         inherited = cp.of(reply_to) or cp.of(quote)
@@ -213,7 +232,7 @@ class Microblog:
             root = first_oid(parent.record, "root") if parent and parent.record else None
         embeds = [{"id": self.repo.put_blob(data), "mime": mime, "alt": alt, **look}
                   for data, mime, alt, look in cleaned]
-        return self.repo.create(schema.post(text, reply_to, root, quote, mentions, embeds, at, hints))
+        return self.repo.create(schema.post(text, reply_to, root, quote, mentions, embeds, at, hints, web))
 
     def article(self, title: str, text: str, images: list[tuple] = (), hints: dict | None = None,
                 circle: bytes | None = None) -> bytes:
@@ -416,14 +435,24 @@ class Microblog:
     # --- open-web syndication (optional, see `syndication`) ----------------------------------
 
     def set_syndication(self, websub: str | None = None, webmention: str | None = None,
-                        bridgy: bool = False, mentions: bool = False):
+                        bridgy: bool = False, mentions: bool = False, receive: str | None = None,
+                        feed: str | None = None, token: str | None = None):
         """Turn the open-web pieces on or off (all off by default): a WebSub hub
-        to ping, a webmention receiver to name, sending new posts to Bridgy Fed,
-        and webmentions to the pages posts link to (`mentions`)."""
-        new = syndication.clean({"websub": websub, "webmention": webmention, "bridgy": bridgy, "mentions": mentions})
+        to ping, a webmention receiver to name, sending new, edited and deleted
+        posts to Bridgy Fed, and webmentions to the pages posts link to
+        (`mentions`). `receive`: where replies that come back are read from
+        ("own": this server's receiver, "webmention.io"; None: nowhere), with
+        its jf2 `feed` and read `token` (`syndication.own_receiver`,
+        `syndication.webmention_io` give all three with the receiver's address)."""
+        new = syndication.clean({"websub": websub, "webmention": webmention, "bridgy": bridgy, "mentions": mentions,
+                                 "receive": receive, "feed": feed, "token": token})
         was = self.settings()["syndication"]
         if (new.get("bridgy") or new.get("mentions")) and not (was.get("bridgy") or was.get("mentions")):
             self.store.set_state("syndication.sent_upto", self._newest_post_ms())  # (from now on, not the past)
+            self.store.set_state(QUEUE, None)
+        if new.get("feed") != was.get("feed"):  # (another receiver: read it from its start)
+            self.store.set_state(fediverse.SINCE, None)
+            self.store.set_state(fediverse.ITEMS, None)
         self._set_setting(syndication=new)
         self._syndication_config(new)
 
@@ -440,10 +469,30 @@ class Microblog:
             out = max(out, e.entry["m"] if e else 0)
         return out
 
+    def _note_for_syndication(self, changes: dict):
+        """After a render: the post pages it wrote or removed, for `syndicate` to send
+        (a new or edited post, or one deleted). Pages re-rendered for another reason
+        (a reply came, the profile changed) are told apart there by the post's own time."""
+        s = self.settings()["syndication"]
+        if not (s.get("bridgy") or s.get("mentions")):
+            return
+        paths = [p for p in changes if p.startswith("post/") and p.endswith(".html")]
+        if not paths:
+            return
+        q = self.store.state(QUEUE) or {}
+        for path in paths:
+            q[path] = "gone" if changes[path] is None else "live"
+        if len(q) > QUEUE_MAX:  # (a whole site re-rendered: the newest keys are kept, old ones are sent already)
+            q = dict(list(q.items())[-QUEUE_MAX:])
+        self.store.set_state(QUEUE, q)
+
     def syndicate(self, log=None) -> dict:
         """After a publish: ping the hub if the feed changed, and send webmentions
-        for public posts newer than the last ones sent. Best effort: what fails is
-        logged ({"pinged", "sent", "failed"}). O(new posts)."""
+        for public posts written, edited or deleted since the last ones sent: to
+        Bridgy Fed (so the fediverse gets Create, Update and Delete), and to the
+        pages a post links to or acts on (`mentions`; not for deletes: what it
+        linked to is gone with it). Best effort: what fails is logged ({"pinged",
+        "sent", "failed"}). O(posts changed)."""
         import sys
 
         log = log or (lambda m: print(f"syndication: {m}", file=sys.stderr))
@@ -466,34 +515,50 @@ class Microblog:
         if not (s.get("bridgy") or s.get("mentions")):
             return out
         upto = self.store.state("syndication.sent_upto", 0)
-        new = []
-        for t in WRITTEN:
-            for k, _ in self.store.range("time", *prefix_range(time_prefix(t)), owner=self.me, reverse=True,
-                                         limit=ATOM_ENTRIES):
-                e = self.store.entity(entity_of_key(k))
-                if e is None or e.entry["m"] <= upto:
-                    break
-                if e.live and e.record:
-                    new.append(e)
-        new.sort(key=lambda e: e.entry["m"], reverse=True)
-        for e in reversed(new):
+        queue = self.store.state(QUEUE) or {}
+        live, gone = [], []
+        for path, how in queue.items():
+            try:
+                eid = parse_object(path[len("post/"):-len(".html")])
+            except ValueError:
+                continue
+            if owner_of(eid) != self.me:
+                continue
+            e = self.store.entity(eid)
+            if how == "gone" and (e is None or not e.live):
+                gone.append(path)
+            elif e is not None and e.live and e.record and e.record.get("type") in WRITTEN and e.entry["m"] > upto:
+                live.append(e)  # (new, or edited since it was sent)
+        live.sort(key=lambda e: e.entry["m"])
+
+        def send(source, target, endpoint):
+            try:
+                syndication.send(source, target, endpoint, allow)
+                out["sent"] += 1
+            except FetchError as ex:
+                out["failed"] += 1
+                log(f"webmention to {target}: {ex}")
+
+        for path in gone:  # (its page now answers 404: Bridgy Fed sends a Delete)
+            if s.get("bridgy"):
+                send(base + path, syndication.BRIDGY_FED, syndication.BRIDGY_WEBMENTION)
+        for e in live:
             source = base + post_path(e.id)
             sends = []
             if s.get("bridgy"):
                 sends.append((syndication.BRIDGY_FED, syndication.BRIDGY_WEBMENTION))
             if s.get("mentions"):
-                for target in syndication.links_in(str(e.record.get("text", ""))):
+                web = web_of(e.record)
+                links = syndication.links_in(str(e.record.get("text", "")))
+                for target in dict.fromkeys(([web["url"]] if web else []) + links):
                     endpoint = syndication.discover(target, self.fetcher)
                     if endpoint:
                         sends.append((target, endpoint))
             for target, endpoint in sends:
-                try:
-                    syndication.send(source, target, endpoint, allow)
-                    out["sent"] += 1
-                except FetchError as ex:
-                    out["failed"] += 1
-                    log(f"webmention to {target}: {ex}")
-            self.store.set_state("syndication.sent_upto", e.entry["m"])
+                send(source, target, endpoint)
+            upto = max(upto, e.entry["m"])
+            self.store.set_state("syndication.sent_upto", upto)
+        self.store.set_state(QUEUE, None)
         return out
 
     def set_labeling(self, on: bool):
@@ -1195,6 +1260,9 @@ class Microblog:
         if d["kind"] == "repost":
             out["target"] = self.card(d["target"], nested, viewer) if d["target"] else None
             return out
+        if d["kind"] == "remote":  # (a reply from elsewhere I show on my site: C.AP.3)
+            out.update(name=d["name"], avatar=None, remote=d["remote"], mine=False, shown_by_me=d["owner"] == me)
+            return out
         e = self.store.entity(eid)
         rec = e.record if e is not None and e.live and e.record else {}
         mine = owner_of(eid) == self.me
@@ -1209,7 +1277,8 @@ class Microblog:
                    reply_to=object_text(d["reply_to"]) if d["reply_to"] else None,
                    embeds=[{**m, "id": object_text(m["id"]), "held": self.store.holds_object(m["id"])}
                            for m in d["embeds"]],
-                   quote=self.card(d["quote"], True, viewer) if d["quote"] and not nested else None)
+                   quote=self.card(d["quote"], True, viewer) if d["quote"] and not nested else None,
+                   web=d.get("web"))
         if not nested:
             out["counts"] = eng.get("microblog.counts@1", eid)
             out["thread"] = eng.get("microblog.tree-size@1", [eid, 0])  # (replies at every level)
@@ -1295,6 +1364,7 @@ class Microblog:
         routed = self._routed()
         changes = self._render_routed() if routed else self.engine.sync_outputs("microblog.site@1")
         self.host.write_site(self, changes, remote_deletes=routed)
+        self._note_for_syndication(changes)
         return changes
 
     def _routed(self) -> bool:

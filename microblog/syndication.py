@@ -7,7 +7,10 @@ turns it on (`MicroblogApp.set_syndication`):
     webmention.io: a static site can't receive), and new posts notify the pages
     they link to, which can show the post as a reply or mention.
   * Bridgy Fed: the site becomes a fediverse (ActivityPub) and Bluesky account;
-    each new post is sent to it by webmention.
+    each new, edited or deleted post is sent to it by webmention (design C.AP).
+  * Receiving: replies, likes and boosts come back as webmentions to a receiver,
+    either this server's own (`coulomb.webmention`) or webmention.io; the app
+    reads what it got from the receiver's jf2 feed (`microblog.fediverse`).
 
 Everything here runs after a publish, best effort: a failure is logged and the
 post stays sent to everyone else. Only public posts are ever sent."""
@@ -27,22 +30,66 @@ _ATTR_RE = re.compile(r'([a-z-]+)\s*=\s*(?:"([^"]*)"|\'([^\']*)\'|([^\s>]+))', r
 _URL_RE = re.compile(r"\bhttps?://[^\s<>\"']+[^\s<>\"'.,;:!?)\]]", re.IGNORECASE)
 
 
+RECEIVERS = ("own", "webmention.io")  # where replies are read from (None: nowhere)
+TOKEN_RE = re.compile(r"[A-Za-z0-9_-]{1,200}")
+URL_MAX = 2000
+
+
 def clean(value: dict | None) -> dict:
     """The settings as stored: {"websub": hub URL, "webmention": receiver URL, "bridgy",
-    "mentions": bool (send webmentions to linked pages)}; what's off is left out."""
+    "mentions": bool (send webmentions to linked pages), "receive": "own" | "webmention.io"
+    (where the app reads what came back), "feed": the receiver's jf2 feed, "token": its
+    read token (webmention.io's)}; what's off is left out. The own receiver may be on
+    plain http (the account's own server, e.g. on a LAN); everything else is https."""
     value = value or {}
     out = {}
-    for k in ("websub", "webmention"):
+    receive = value.get("receive") if value.get("receive") in RECEIVERS else None
+    for k in ("websub", "webmention", "feed"):
         u = value.get(k)
         if isinstance(u, str) and u.strip():
             u = u.strip()
-            if not u.startswith("https://"):
+            own = receive == "own" and k in ("webmention", "feed")
+            if not (u.startswith("https://") or own and u.startswith("http://")) or len(u) > URL_MAX \
+                    or any(c.isspace() for c in u):
                 raise ValueError(f"{k}: an https:// URL")
             out[k] = u
     for k in ("bridgy", "mentions"):
         if value.get(k):
             out[k] = True
+    if receive and out.get("feed"):
+        out["receive"] = receive
+        token = value.get("token")
+        if isinstance(token, str) and token.strip():
+            if not TOKEN_RE.fullmatch(token.strip()):
+                raise ValueError("token: letters, digits, - and _")
+            out["token"] = token.strip()
     return out
+
+
+def webmention_io(domain: str, token: str = "") -> dict:
+    """The settings for receiving at webmention.io: its endpoint for the site's domain (as
+    it names it once you sign in there), and its feed, read with the account's API token."""
+    domain = (domain or "").strip().lower()
+    if not re.fullmatch(r"[a-z0-9.-]{1,253}", domain):
+        raise ValueError("a domain such as example.com")
+    return {"receive": "webmention.io", "webmention": f"https://webmention.io/{domain}/webmention",
+            "feed": f"https://webmention.io/api/mentions.jf2?domain={domain}", "token": token}
+
+
+def own_receiver(server: str, site: str) -> dict:
+    """The settings for receiving at this server's own receiver (`coulomb.webmention`)."""
+    server = server.rstrip("/") + "/"
+    return {"receive": "own", "webmention": f"{server}wm/{site}", "feed": f"{server}wm/{site}/mentions.jf2"}
+
+
+def web_url(url) -> str | None:
+    """A post's address elsewhere (what a reply, like or boost of a web page names), or None."""
+    if not isinstance(url, str):
+        return None
+    url = url.strip()
+    if not url.startswith(("https://", "http://")) or len(url) > URL_MAX or any(c.isspace() for c in url):
+        return None
+    return url
 
 
 def form_body(fields: dict) -> bytes:

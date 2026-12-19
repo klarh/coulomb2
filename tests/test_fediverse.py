@@ -1,0 +1,305 @@
+"""The fediverse, two ways (design C.AP): new, edited and deleted posts go to
+Bridgy Fed; replies, likes and boosts that come back are received (this
+server's own receiver, or webmention.io's feed), shown in the app, and the
+ones the author chooses are shown on the site; posts can reply to, like and
+boost a post elsewhere."""
+
+import json
+import re
+import urllib.parse
+
+import pytest
+
+from coulomb.ids import object_text, parse_object
+from coulomb.webmention import parse
+from microblog import syndication
+from microblog.app import App
+from microblog.views import post_path
+from tests.test_hosted import BASE, Browser, Server
+
+
+def page(world, path):
+    p = world.hosts["alice"].root / path
+    return p.read_text() if p.exists() else None
+
+
+@pytest.fixture
+def alice(world, monkeypatch):
+    sent = []
+
+    def request(method, url, headers, body, timeout, allow=None):
+        sent.append((url, dict(urllib.parse.parse_qsl(body.decode()))))
+        return 202, b""
+
+    monkeypatch.setattr(syndication, "http_request", request)
+    a = App(world.identity("alice"), world.fetcher)
+    a.set_profile("Alice", "hi")
+    a.sent = sent
+    return a
+
+
+def bridgy(sent):
+    return [x[1]["source"] for x in sent if x[0] == syndication.BRIDGY_WEBMENTION]
+
+
+# --- out: edits and deletes too -------------------------------------------------------------
+
+def test_new_edited_and_deleted_posts_go_to_bridgy(world, alice):
+    old = alice.post("before the bridge")
+    world.publish_app(alice, "alice")
+    alice.set_syndication(bridgy=True)
+    a, b = alice.post("first"), alice.post("second")
+    world.publish_app(alice, "alice")
+    base = world.url("alice")
+    assert bridgy(alice.sent) == [base + post_path(a), base + post_path(b)]
+    alice.sent.clear()
+    world.publish_app(alice, "alice")
+    assert alice.sent == []  # (nothing changed)
+
+    alice.edit_post(a, "first, edited")  # (an older post: not the newest)
+    world.publish_app(alice, "alice")
+    assert bridgy(alice.sent) == [base + post_path(a)]  # (an Update)
+    alice.sent.clear()
+
+    alice.post("a reply to myself", reply_to=b)  # (b's page changes, but b didn't)
+    world.publish_app(alice, "alice")
+    assert base + post_path(b) not in bridgy(alice.sent)
+    alice.sent.clear()
+
+    alice.delete(b)
+    world.publish_app(alice, "alice")
+    assert page(world, post_path(b)) is None  # (it answers 404 now) ...
+    assert bridgy(alice.sent) == [base + post_path(b)]  # (... and Bridgy Fed is told: a Delete)
+    alice.sent.clear()
+    alice.edit_post(old, "from before, edited")
+    world.publish_app(alice, "alice")
+    assert bridgy(alice.sent) == [base + post_path(old)]  # (edited since it was turned on)
+
+
+# --- out: acting on posts elsewhere -----------------------------------------------------------
+
+def test_reply_like_and_boost_a_post_elsewhere(world, alice):
+    alice.set_syndication(bridgy=True)
+    there = "https://mastodon.example/@bob/1"
+    r = alice.post("good point", web=("reply", there))
+    lk = alice.post("", web=("like", there))
+    bo = alice.post("", web=("repost", there))
+    with pytest.raises(ValueError):
+        alice.post("", web=("reply", there))  # (a reply says something)
+    with pytest.raises(ValueError):
+        alice.post("x", web=("like", "javascript:alert(1)"))
+    world.publish_app(alice, "alice")
+    assert f'class="u-in-reply-to" href="{there}"' in page(world, post_path(r))
+    assert f'class="u-like-of" href="{there}"' in page(world, post_path(lk))
+    assert f'class="u-repost-of" href="{there}"' in page(world, post_path(bo))
+    base = world.url("alice")
+    assert bridgy(alice.sent) == [base + post_path(x) for x in (r, lk, bo)]
+    card = alice.card(r)
+    assert card["web"] == {"rel": "reply", "url": there}
+    alice.sent.clear()
+    alice.delete(lk)  # (unlike: its page goes, Bridgy Fed sends an Undo)
+    world.publish_app(alice, "alice")
+    assert bridgy(alice.sent) == [base + post_path(lk)]
+
+
+def test_webmentions_go_to_the_page_acted_on(world, alice):
+    target = world.url("bob") + "note.html"
+    (world.host("bob").root / "note.html").write_text('<html><link rel="webmention" href="/wm"><p>bob')
+    alice.set_syndication(mentions=True)
+    p = alice.post("", web=("like", target))
+    world.publish_app(alice, "alice")
+    assert (world.url("bob") + "wm", {"source": world.url("alice") + post_path(p), "target": target}) in alice.sent
+
+
+# --- in: microformats ---------------------------------------------------------------------------
+
+T = "https://alice.example/post/x.html"
+
+
+def test_parsing_what_a_source_says():
+    html = (f'<div class="h-entry"><a class="u-url" href="/r/1">#</a>'
+            '<span class="p-author h-card"><a class="u-url p-name" href="https://m.example/@bob">Bob</a></span>'
+            f'<a class="u-in-reply-to" href="{T}">re</a><div class="e-content"><p>Nice <b>post</b></p></div>'
+            '<time class="dt-published" datetime="2026-12-01T10:00:00Z">then</time></div>')
+    got = parse(html, "https://bridge.example/c/1", T)
+    assert got["wm-property"] == "in-reply-to" and got["in-reply-to"] == T
+    assert got["author"] == {"type": "card", "name": "Bob", "url": "https://m.example/@bob"}
+    assert got["content"]["text"] == "Nice post" and got["url"] == "https://bridge.example/r/1"
+    assert got["published"] == "2026-12-01T10:00:00Z"
+    like = parse(f'<div class=h-entry><a class=u-like-of href="{T}/">♥</a></div>', "https://b.example/l", T)
+    assert like["wm-property"] == "like-of"  # (a trailing slash is the same page)
+    assert parse('<a href="https://elsewhere.example/">x</a>', "https://b.example/l", T) is None
+    plain = parse(f'<p>see <a href="{T}">this</a></p>', "https://b.example/m", T)
+    assert plain["wm-property"] == "mention-of"
+
+
+# --- in: this server's receiver, shown in the app and on the site ------------------------------------
+
+REPLY = ('<div class="h-entry"><span class="p-author h-card"><a class="u-url p-name" '
+         'href="https://m.example/@bob">Bob</a></span><a class="u-in-reply-to" href="{t}">re</a>'
+         '<a class="u-url" href="https://m.example/@bob/9">#</a><div class="e-content">Hi <script>x</script>'
+         'there</div></div>')
+
+
+@pytest.fixture
+def server(tmp_path):
+    s = Server(tmp_path)
+    yield s
+    s.web.stop()
+
+
+def signup(server, name):
+    b = Browser(server)
+    b.post("/app/signup", name=name, display=name.title(), password="correct horse " + name)
+    return b
+
+
+def test_the_servers_receiver_from_receiving_to_the_site(server):
+    alice = signup(server, "alice")
+    alice.post("/app/post", text="what do you think?")
+    _, home = alice.get("/app/")
+    pid = re.search(r'id="p-(c1o[^"]+)"', home).group(1)
+    alice.post("/app/syndication", bridgy="1", receive="own", back="/app/settings/profile")
+    acct = server.web.accounts["alice"]
+    s = acct.run(lambda: acct.p.app.settings()["syndication"])
+    assert s["receive"] == "own" and s["feed"] == BASE + "wm/alice/mentions.jf2"
+    assert s["webmention"] == BASE + "wm/alice"
+    target = BASE + "s/alice/" + post_path(parse_object(pid))
+    acct.run(acct.p.flush)
+    assert f'<link rel=webmention href="{BASE}wm/alice">' in server.roles["/host"].serve("alice/")[2].decode()
+
+    pages = {}
+    wm = server.roles["/webmention"]
+    wm.fetch = lambda url: (200, pages[url].encode()) if url in pages else (410, b"")
+    src = "https://fed.example/convert/1"
+
+    def send(source, tgt):
+        from coulomb.serve import respond
+
+        body = urllib.parse.urlencode({"source": source, "target": tgt}).encode()
+        return respond(server.roles, "POST", "/wm/alice", body, {"content-type": "application/x-www-form-urlencoded"})
+
+    assert send(src, "https://elsewhere.example/x")[0] == 400  # (not a page of this site)
+    assert send(src, BASE + "s/bob/post/x.html")[0] == 400
+    assert send("https://fed.example/none", target)[0] == 200  # (gone: nothing to keep)
+    pages[src] = "<p>no link here</p>"
+    assert send(src, target)[0] == 400
+    pages[src] = REPLY.format(t=target)
+    status, _, msg = send(src, target)
+    assert status == 202, msg
+    feed = json.loads(respond_get(server, "/wm/alice/mentions.jf2?sort-dir=up"))
+    (e,) = feed["children"]
+    assert e["wm-property"] == "in-reply-to" and e["content"]["text"] == "Hi there"  # (no script, no markup)
+    assert e["author"]["name"] == "Bob" and e["wm-target"] == target
+
+    _, notes = alice.get("/app/notifications")
+    assert "From elsewhere" in notes and "Bob</a> replied" in notes and "Hi there" in notes
+    _, thread = alice.get("/app/post/" + pid)
+    assert "From elsewhere" in thread and "Show on my site" in thread
+    alice.post("/app/fedi-show", id=pid, item=e["wm-id"], back="/app/post/" + pid)
+    _, thread = alice.get("/app/post/" + pid)
+    assert "Hide from my site" in thread and 'class="card remote h-cite"' in thread
+    acct.run(acct.p.flush)
+    site = server.roles["/host"].serve("alice/" + target.split("/s/alice/")[1])[2].decode()
+    assert 'class="card remote h-cite"' in site and "Hi there" in site and "https://m.example/@bob/9" in site
+    assert "1 reply" in site
+
+    # its sender deletes it: Bridgy Fed sends the webmention again, the source answers 410
+    del pages[src]
+    assert send(src, target)[2] == b"deleted"
+    assert json.loads(respond_get(server, "/wm/alice/mentions.jf2"))["children"] == []
+    acct.run(acct.p.app.fediverse._cache.clear)
+    _, thread = alice.get("/app/post/" + pid)  # (looked at again: it's gone from my site too)
+    assert 'class="card remote' not in thread
+    acct.run(acct.p.flush)
+    assert "Hi there" not in server.roles["/host"].serve("alice/" + target.split("/s/alice/")[1])[2].decode()
+
+
+def respond_get(server, path):
+    from coulomb.serve import respond
+
+    status, _, out = respond(server.roles, "GET", path)
+    assert status == 200
+    return out
+
+
+def test_the_receiver_limits_what_one_source_can_make_it_fetch(server):
+    signup(server, "alice")
+    wm = server.roles["/webmention"]
+    fetched = []
+    wm.fetch = lambda url: fetched.append(url) or (410, b"")
+    for i in range(40):
+        status, _ = wm.receive("alice", f"https://spam.example/{i}", BASE + "s/alice/")
+    assert len(fetched) == 30 and status == 429  # (WM_SOURCE_HOUR from one source host an hour)
+    assert wm.receive("nobody", "https://a.example/", BASE + "s/nobody/")[0] == 404  # (no such site here)
+    assert respond_get_status(server, "/wm/nobody/mentions.jf2") == 404
+
+
+def respond_get_status(server, path):
+    from coulomb.serve import respond
+
+    return respond(server.roles, "GET", path)[0]
+
+
+# --- in: webmention.io's feed -----------------------------------------------------------------------
+
+def test_reading_webmention_io(world, alice, monkeypatch):
+    base = world.url("alice")
+    p = alice.post("hello fediverse")
+    world.publish_app(alice, "alice")
+    alice.set_syndication(bridgy=True, **syndication.webmention_io("alice.example", "SeCrEt"))
+    s = alice.settings()["syndication"]
+    assert s["webmention"] == "https://webmention.io/alice.example/webmention" and s["token"] == "SeCrEt"
+    world.publish_app(alice, "alice")
+    assert '<link rel=webmention href="https://webmention.io/alice.example/webmention">' in page(world, "index.html")
+    target = base + post_path(p)
+    entries = [
+        {"type": "entry", "author": {"name": "Bob", "url": "https://m.example/@bob"}, "url": "https://m.example/@bob/1",
+         "content": {"text": "nice", "html": "<b>nice</b>"}, "in-reply-to": target, "wm-id": 1,
+         "wm-property": "in-reply-to", "wm-received": "2026-12-19T10:00:00Z", "wm-source": "https://fed.example/r/1",
+         "wm-target": target, "wm-private": False},
+        {"type": "entry", "author": {"name": "Carol"}, "like-of": target, "wm-id": 2, "wm-property": "like-of",
+         "wm-received": "2026-12-19T11:00:00Z", "wm-source": "https://fed.example/l/2", "wm-target": target},
+        {"wm-id": 3, "wm-property": "in-reply-to", "wm-private": True, "wm-source": "https://x.example/",
+         "wm-target": target},  # (private: never shown here)
+    ]
+    asked = []
+
+    class Fetcher:
+        def get(self, url, mutable=False):
+            asked.append(url)
+            q = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(url).query))
+            got = [e for e in entries if q.get("target") in (None, e["wm-target"])
+                   and e.get("wm-received", "") > (q.get("since") or "")] if "since" in q or "target" in q else entries
+            return json.dumps({"type": "feed", "children": got}).encode()
+
+    monkeypatch.setattr(type(alice), "fetcher", property(lambda self: Fetcher()))
+    assert alice.fediverse.refresh() == 2
+    assert alice.fediverse.refresh() == 0 and len(asked) == 1  # (not read again so soon)
+    assert all("token=SeCrEt" in u and "domain=alice.example" in u for u in asked)
+    recent = alice.fediverse.recent()
+    assert [(x["kind"], x["author"]["name"]) for x in recent] == [("like", "Carol"), ("reply", "Bob")]
+    assert alice.fediverse.refresh(force=True) == 0  # (read since the last: nothing new)
+    items = alice.fediverse.for_post(p)
+    assert [x["kind"] for x in items] == ["reply", "like"] and not items[0]["shown"]
+    rid = alice.fediverse.show(p, "1")
+    world.publish_app(alice, "alice")
+    assert "nice" in page(world, post_path(p)) and "&lt;b&gt;" not in page(world, post_path(p))
+    assert alice.fediverse.for_post(p)[0]["shown"] == rid
+    with pytest.raises(ValueError):
+        alice.fediverse.show(p, "2")  # (a like isn't shown as a reply)
+    alice.fediverse.hide(rid)
+    world.publish_app(alice, "alice")
+    assert "nice" not in page(world, post_path(p))
+    assert object_text(p)  # (still there)
+
+
+def test_settings_check_what_they_are_given():
+    with pytest.raises(ValueError):
+        syndication.clean({"receive": "webmention.io", "feed": "https://webmention.io/api/mentions.jf2",
+                           "token": "bad token!"})
+    with pytest.raises(ValueError):
+        syndication.clean({"webmention": "http://wm.example/"})  # (only one's own receiver may be http)
+    own = syndication.clean(syndication.own_receiver("http://localhost:8080", "alice"))
+    assert own["receive"] == "own" and own["feed"] == "http://localhost:8080/wm/alice/mentions.jf2"
+    assert syndication.clean({"receive": "own"}) == {}  # (no feed: nothing to read)

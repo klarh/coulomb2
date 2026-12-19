@@ -10,7 +10,7 @@ import urllib.parse
 from typing import TYPE_CHECKING
 
 from coulomb.circle import DAY_MS
-from coulomb.ids import parse_object
+from coulomb.ids import owner_of, parse_object
 from coulomb.sync import subscriptions
 from microblog import render
 from microblog.look import COLLAPSE, FITS
@@ -115,6 +115,8 @@ class Social(Part):
             return page(sess, "Home", acct.run(self._home, acct, sess, query))
         if route == "notifications":
             return page(sess, "Notifications", acct.run(self._notifications, acct, sess, query))
+        if route == "elsewhere":
+            return page(sess, "From elsewhere", acct.run(self._elsewhere, acct, sess))
         if route == "write":
             return page(sess, "Article", acct.run(self._write, acct, sess, query))
         if route == "articles":
@@ -164,6 +166,9 @@ class Social(Part):
                                         form.get("note") or None), None),
             "report": (lambda: p().report(form["subject"], form.get("reason", ""), form.get("note") or None),
                        "Reported."),
+            "fedi-show": (lambda: p().show_fediverse(form["id"], form["item"]) and None, "Shown on your site."),
+            "fedi-hide": (lambda: p().hide_fediverse(form["remote"]), "No longer on your site."),
+            "elsewhere": (lambda: self._elsewhere_post(acct, form), "Posted."),
             **circle_actions(acct, form),
         }
 
@@ -328,6 +333,70 @@ class Social(Part):
         return ("<div class=bar><a class=button href=/app/write>Write</a></div>"
                 + (cards or "<p class=muted>No articles yet.</p>") + pager)
 
+    # --- from elsewhere: the fediverse (through Bridgy Fed) and other sites (design C.AP) -------
+
+    def _elsewhere_post(self, acct: Account, form: dict):
+        what, url = form.get("what", ""), (form.get("url") or "").strip()
+        if what not in ("reply", "like", "repost"):
+            raise ValueError("reply, like or boost")
+        if what == "reply" and not _text(form, "text").strip():
+            raise ValueError("write something first")
+        acct.p.post_elsewhere(what, url, _text(form, "text") if what == "reply" else "")
+
+    def _item_html(self, x: dict, sess: Session, here: str, mine_post: str = "") -> str:
+        """One reply, like, boost or mention from elsewhere, with what I can do with it."""
+        who = x["author"].get("name") or "someone"
+        name = (f"<a href='{_e(x['author']['url'])}' rel=nofollow>{_e(who)}</a>" if x["author"].get("url")
+                else _e(who))
+        what = {"reply": "replied", "like": "liked", "repost": "boosted", "mention": "mentioned",
+                "bookmark": "bookmarked"}.get(x["kind"], x["kind"])
+        target = ""
+        if not mine_post:
+            m = re.search(r"/post/(c1o[0-9a-z]+)\.html$", x["target"])
+            target = (f" <a href='/app/post/{urllib.parse.quote(m.group(1))}'>your post</a>" if m
+                      else f" <a href='{_e(x['target'])}' rel=nofollow>{_e(render.short_url(x['target']))}</a>")
+        text = f"<div class=text>{render.render_text(x['text'], None)}</div>" if x.get("text") else ""
+        acts = [f"<a href='{_e(x['url'])}' rel='nofollow noopener noreferrer'>original</a>"]
+        if mine_post and x["kind"] == "reply":
+            acts.append(button(sess, "fedi-hide", "Hide from my site", here, remote=x["shown"]) if x.get("shown")
+                        else button(sess, "fedi-show", "Show on my site", here, id=mine_post, item=x["id"]))
+        if x["kind"] in ("reply", "mention"):
+            acts.append(button(sess, "elsewhere", "Like", here, what="like", url=x["url"]))
+            acts.append(button(sess, "elsewhere", "Boost", here, what="repost", url=x["url"]))
+            acts.append(f"<details class=inline><summary>Reply</summary>{self._elsewhere_form(sess, here, x['url'])}"
+                        "</details>")
+        when = f" <span class=muted>{stamp(x['at'])}</span>" if x.get("at") else ""
+        return (f"<section class='note elsewhere'><p>{name} {what}{target}{when}</p>{text}"
+                f"<div class=acts>{' '.join(acts)}</div></section>")
+
+    def _elsewhere_form(self, sess: Session, back: str, url: str = "") -> str:
+        """Reply to, like or boost a post elsewhere (the fediverse, a site) by its address."""
+        fixed = f"<input type=hidden name=url value='{_e(url)}'><input type=hidden name=what value=reply>" if url else (
+            "<label>Its address <input name=url required placeholder=https://…></label>"
+            "<label>What <select name=what><option value=reply>Reply</option><option value=like>Like</option>"
+            "<option value=repost>Boost</option></select></label>")
+        return (f"<form method=post action=/app/elsewhere class=compose>{csrf(sess)}"
+                f"<input type=hidden name=back value='{_e(back)}'>{fixed}"
+                "<textarea name=text rows=2 maxlength=5000 placeholder='Your reply (a like or boost needs none)'>"
+                "</textarea><div class=compose-bar><button>Post</button></div></form>")
+
+    def _elsewhere(self, acct: Account, sess: Session) -> str:
+        """Everything that came back from elsewhere, newest first, and a way to answer anything."""
+        s = acct.p.app.settings()["syndication"]
+        if not s.get("feed"):
+            intro = ("<p class=muted>Replies, likes and boosts from the fediverse show here once you choose a "
+                     "receiver under <a href='/app/settings/profile'>Open web</a> (and bridge to the "
+                     "fediverse there).</p>")
+            items = []
+        else:
+            intro = ""
+            items = acct.p.fediverse(50)
+        here = "/app/elsewhere"
+        body = "".join(self._item_html(x, sess, here) for x in items) or (
+            "" if intro else "<p class=muted>Nothing yet.</p>")
+        return (intro + body + "<h2>Reply to, like or boost a post elsewhere</h2>"
+                + self._elsewhere_form(sess, here))
+
     def _notifications(self, acct: Account, sess: Session, query: dict) -> str:
         before = query.get("before", "")
         if before and not re.fullmatch(r"\d+-[0-9a-f]+", before):
@@ -350,7 +419,16 @@ class Social(Part):
                        f"{card}</section>")
         pager = (f"<nav class=pager><span></span><span><a href='/app/notifications?before={v['older'][1]}'>"
                  "older →</a></span></nav>" if v["older"] else "")
-        return "".join(out) + pager or "<p class=muted>Nothing yet.</p>"
+        elsewhere = ""
+        if not before and acct.p.app.settings()["syndication"].get("feed"):
+            try:
+                got = acct.p.fediverse(5)
+            except Exception:  # noqa: BLE001 -- the receiver is someone else's service: never fail the page
+                got = []
+            if got:
+                elsewhere = ("<h2>From elsewhere</h2>" + "".join(self._item_html(x, sess, here) for x in got)
+                             + "<p><a href='/app/elsewhere'>All from elsewhere →</a></p><h2>Here</h2>")
+        return elsewhere + ("".join(out) + pager or "<p class=muted>Nothing yet.</p>")
 
     def _edit_form(self, acct: Account, sess: Session, eid: str, query: dict) -> str:
         c = acct.p.view(["post", eid])["focus"]
@@ -427,8 +505,18 @@ class Social(Part):
         return _iid(acct.identity), acct.p.app.muted()
 
     def _thread(self, acct: Account, sess: Session, eid: str) -> str:
-        v = acct.p.view(["post", eid])
         app = acct.p.app
+        got = False  # (what my post got from elsewhere: read first, so replies deleted there are gone below)
+        try:
+            mine = owner_of(parse_object(eid)) == app.me
+        except ValueError:
+            mine = False
+        if mine and app.settings()["syndication"].get("feed"):
+            try:
+                got = acct.p.fediverse_of(eid)
+            except Exception:  # noqa: BLE001 -- the receiver is someone else's service: never fail the page
+                got = None
+        v = acct.p.view(["post", eid])
         if (v["focus"] or {}).get("state") != "ok":  # (someone not followed: the directory may hold it)
             other = self.directory.thread(eid, *self._viewer(acct)) if self.directory else {"focus": None}
             if (other["focus"] or {}).get("state") == "ok":
@@ -446,6 +534,12 @@ class Social(Part):
         focus = render.card_html(v["focus"], Links(self, sess, here, acct), full=True) if v["focus"] else ""
         n = render.tree_size(v["tree"])
         tree = render.tree_html(v["tree"], links)
+        elsewhere = ""
+        if got:
+            elsewhere = ("<section class='replies-section elsewhere'><h2 class=replies-head>From elsewhere</h2>"
+                         + "".join(self._item_html(x, sess, here, eid) for x in reversed(got)) + "</section>")
+        elif got is None:
+            elsewhere = "<p class=muted>Replies from elsewhere can't be read just now.</p>"
         return ((f"<div class=ancestors>{anc}</div>" if anc else "") + f"<div class=focus>{focus}</div>"
                 + (self._compose(sess, here, reply_to=eid, placeholder="Write a reply")
                    if (v["focus"] or {}).get("state") == "ok" else "")
@@ -453,7 +547,7 @@ class Social(Part):
                    f"</h2><div class=tree>{tree}</div></section>" if tree else "")
                 + ("<section class='replies-section more'><h2 class=replies-head>From others</h2>"
                    + "".join(render.card_html(c, links) for c in v.get("more") or []) + "</section>"
-                   if v.get("more") else ""))
+                   if v.get("more") else "") + elsewhere)
 
     def _label_form(self, acct: Account, sess: Session, subject: str, query: dict) -> str:
         """My labels on a post (c1o…) or an account (c1i…): add one, withdraw one."""

@@ -112,7 +112,7 @@ from .services import (
     now_ms,
 )
 
-ROLES = ("inbox", "prekeys", "sequencer", "witness", "push", "host", "release")
+ROLES = ("inbox", "prekeys", "sequencer", "witness", "push", "host", "release", "webmention")
 AGG_ROLES = ("heads", "query", "cache")  # aggregation (C.A): only when named, with a trusted set
 CORS = {"Access-Control-Allow-Origin": "*", "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
         "Access-Control-Allow-Headers": "Content-Type", "Access-Control-Max-Age": "86400"}
@@ -157,6 +157,10 @@ def make_roles(key: SigningKey, kv: KV, fetcher, roles=ROLES, tenants=(), open: 
                 push.add(sender)
         elif r == "host":
             out["/host"] = Host(key, kv, clock, net, base_url=public_url, fetcher=fetcher, **host)
+        elif r == "webmention":
+            from .webmention import Webmentions
+
+            out["/webmention"] = Webmentions(key, kv, clock, net)
         elif r in AGG_ROLES:
             from . import aggregate
 
@@ -179,6 +183,8 @@ def make_roles(key: SigningKey, kv: KV, fetcher, roles=ROLES, tenants=(), open: 
     if agg is not None and agg.mod is None:
         agg.moderate(mod)
     host_role = out.get("/host")
+    if "/webmention" in out:  # (it receives for the sites hosted here: none without a host)
+        out["/webmention"].host = host_role if isinstance(host_role, Host) else None
     if isinstance(host_role, Host):  # (its invites hand out the inbox and prekeys: those it hosts may enroll)
         for path in ("/inbox", "/prekeys"):
             if isinstance(out.get(path), IdentityService):
@@ -273,7 +279,7 @@ _APP_AREAS = frozenset((  # (the rest: "app/other"; a script or style: "app/stat
     "events", "media", "post", "react", "messages", "rooms", "chats", "circle", "circles", "groups", "settings",
     "devices", "login", "logout", "signup", "follow", "unfollow", "emoji", "notifications", "notices", "search",
     "profile", "thread", "edit", "people", "inbox", "join", "move-in", "recovery", "reports", "admin", "private",
-    "page", "offline", "archive", "password", "refresh"))
+    "page", "offline", "archive", "password", "refresh", "elsewhere"))
 
 
 def _area(roles: dict, path: str) -> str:
@@ -288,6 +294,8 @@ def _area(roles: dict, path: str) -> str:
         return "app/" + (second if second in _APP_AREAS else "other" if second else "")
     if "/" + first in roles:
         return first
+    if first == "wm" and "/webmention" in roles:
+        return "webmention"
     return (first or "/") if first in ("s", ".well-known", "") else "other"
 
 
@@ -353,6 +361,9 @@ def _respond(roles, method, path, body, headers, web, info):
             return 303, {"Location": view}, b""
         status, headers, out = host.serve(path[3:])
         return status, {**headers, **CORS}, out if method == "GET" else b""
+    wm = roles.get("/webmention")
+    if path.startswith("/wm/") and wm is not None:
+        return wm.http(method, full, body, headers or {})
     cache = roles.get("/cache")
     if path.startswith("/c/") and cache is not None:
         if method not in ("GET", "HEAD"):

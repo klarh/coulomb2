@@ -946,9 +946,7 @@ class Web:
             "labeler": (lambda: p().set_labeler(form["identity"], self._followable(form["location"])), "Added."),
             "unlabeler": (lambda: p().set_labeler(form["identity"], on=False), "Removed."),
             "labeling": (lambda: p().set_labeling(form.get("on") == "1"), "Saved."),
-            "syndication": (lambda: p().set_syndication(form.get("websub", ""), form.get("webmention", ""),
-                                                        form.get("bridgy") == "1", form.get("mentions") == "1"),
-                            "Saved."),
+            "syndication": (lambda: self._set_syndication(acct, form), "Saved."),
         }
         whose = {route: None for route in own}
         actions = dict(own)
@@ -1846,16 +1844,53 @@ class Web:
                 f"<button>Follow</button></form>")
 
     def _open_web(self, acct: Account, sess: Session) -> str:
-        """Open-web syndication (microblog.syndication), each piece off until turned on."""
+        """Open-web syndication (microblog.syndication), each piece off until turned on, and
+        where replies from the fediverse and other sites are read from (design C.AP)."""
         s = acct.p.app.settings()["syndication"]
         box = lambda name, label: (f"<label class=check><input type=checkbox name={name} value=1"
                                    f"{' checked' if s.get(name) else ''}> {label}</label>")
+        got = s.get("receive") or ""
+        radio = lambda value, label: (f"<label class=check><input type=radio name=receive value='{value}'"
+                                      f"{' checked' if got == value else ''}> {label}</label>")
+        domain = urllib.parse.urlsplit(acct.site).hostname or ""
+        if got == "webmention.io":
+            domain = urllib.parse.parse_qs(urllib.parse.urlsplit(s.get("feed", "")).query).get("domain", [domain])[0]
+        own = radio("own", "This server receives them") if "/webmention" in self.roles and self.host else ""
         return (f"<h2>Open web</h2><form method=post action=/app/syndication>{csrf(sess)}"
                 "<input type=hidden name=back value=/app/settings/profile>"
-                + box("bridgy", "Bridge to the fediverse and Bluesky") + box("mentions", "Send webmentions to linked pages")
+                + box("bridgy", "Bridge to the fediverse and Bluesky (new, edited and deleted posts)")
+                + box("mentions", "Send webmentions to linked pages")
                 + f"<label>WebSub hub <input name=websub value='{_e(s.get('websub') or '')}' placeholder=https://…></label>"
-                f"<label>Webmention receiver <input name=webmention value='{_e(s.get('webmention') or '')}' "
-                "placeholder=https://…></label><button>Save</button></form>")
+                "<fieldset><legend>Replies, likes and boosts that come back</legend>"
+                + radio("", "Don't read them") + own
+                + radio("webmention.io", "webmention.io receives them (sign in there with your site first)")
+                + f"<label>Your domain at webmention.io <input name=domain value='{_e(domain)}'></label>"
+                "<label>webmention.io API token <input name=token type=password autocomplete=off "
+                f"placeholder='{'(saved: leave blank to keep it)' if s.get('token') else ''}'></label>"
+                f"<label>Or name another receiver <input name=webmention value='"
+                f"{_e(s.get('webmention') or '') if not got else ''}' placeholder=https://…></label>"
+                "</fieldset><button>Save</button></form>")
+
+    def _set_syndication(self, acct: Account, form: dict):
+        from coulomb.ids import parse_identity
+        from microblog import syndication
+
+        p, was = acct.p, acct.p.app.settings()["syndication"]
+        how = form.get("receive") or ""
+        got = {"webmention": form.get("webmention", "")}
+        if how == "own":
+            if self.host is None or "/webmention" not in self.roles:
+                raise ValueError("this server doesn't receive webmentions")
+            name = self.host.site_name(parse_identity(acct.identity)) or acct.name
+            got = syndication.own_receiver(self.public, name)
+        elif how == "webmention.io":
+            token = (form.get("token") or "").strip()
+            if not token and was.get("receive") == "webmention.io":
+                token = was.get("token", "")
+            got = syndication.webmention_io(form.get("domain") or urllib.parse.urlsplit(acct.site).hostname or "",
+                                            token)
+        p.set_syndication(form.get("websub", ""), got["webmention"], form.get("bridgy") == "1",
+                          form.get("mentions") == "1", got.get("receive"), got.get("feed"), got.get("token"))
 
     def _labelers(self, acct: Account, sess: Session) -> str:
         p = acct.p

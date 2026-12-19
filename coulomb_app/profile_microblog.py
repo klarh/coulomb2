@@ -156,11 +156,50 @@ class MicroblogAPI:
 
     @api(needs="settings")
     def set_syndication(self, websub: str = "", webmention: str = "", bridgy: bool = False,
-                        mentions: bool = False):
+                        mentions: bool = False, receive: str | None = None, feed: str | None = None,
+                        token: str | None = None):
         """Open-web pieces (all off by default): a WebSub hub, a webmention
-        receiver, Bridgy Fed, and sending webmentions to linked pages."""
-        self.app.set_syndication(websub or None, webmention or None, bool(bridgy), bool(mentions))
+        receiver, Bridgy Fed, and sending webmentions to linked pages. `receive`:
+        where replies from the fediverse and other sites are read from ("own":
+        the server's receiver, "webmention.io"), with its jf2 `feed` and read `token`."""
+        self.app.set_syndication(websub or None, webmention or None, bool(bridgy), bool(mentions),
+                                 receive or None, feed or None, token or None)
         return self.preferences()
+
+    @api(needs="read-private")
+    def fediverse(self, n: int = 50, refresh: bool = True) -> list[dict]:
+        """Replies, likes, boosts and mentions from elsewhere (the fediverse through Bridgy
+        Fed, other sites), newest first: [{"id", "kind", "target", "source", "url", "author":
+        {"name", "url"}, "text", "at", "shown"}]. `refresh`: read the receiver first."""
+        if refresh:
+            self.app.fediverse.refresh()
+        return self.app.fediverse.recent(int(n))
+
+    @api(needs="read-private")
+    def fediverse_of(self, eid: ObjectId) -> list[dict] | None:
+        """What one of my posts got from elsewhere, oldest first ("shown": the id of the record
+        showing it on my site); None if the receiver can't be read now."""
+        got = self.app.fediverse.for_post(eid)
+        return None if got is None else [{**x, "shown": object_text(x["shown"]) if x["shown"] else None}
+                                         for x in got]
+
+    @api(needs="post")
+    def show_fediverse(self, eid: ObjectId, item: str) -> str:
+        """Show a reply from elsewhere under my post, on my site (deleted again if its sender
+        deletes it)."""
+        return object_text(self.app.fediverse.show(eid, item))
+
+    @api(needs="post")
+    def hide_fediverse(self, remote: ObjectId):
+        """Stop showing a reply from elsewhere on my site."""
+        self.app.fediverse.hide(remote)
+
+    @api(needs="post")
+    def post_elsewhere(self, what: str, url: str, text: str = "") -> str:
+        """Reply to ("reply"), like ("like") or boost ("repost") a post elsewhere, such as on
+        the fediverse, by its address: a public post of mine that names it (Bridgy Fed sends
+        it there when it's turned on)."""
+        return object_text(self.app.post(text, web=(what, url)))
 
     @api(needs="post")
     def save_draft(self, text: str, reply_to: ObjectId | None = None, quote: ObjectId | None = None,

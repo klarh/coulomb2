@@ -78,6 +78,14 @@ def public_request(method: str, url: str, headers: dict | None = None, body: byt
     webhook): https only, no redirects, and only to a public address, checked
     on the connection itself (so a name that resolves elsewhere at connect
     time, or a redirect, can't point this server at itself or its network)."""
+    status, _, data = public_fetch(method, url, headers, body, timeout)
+    return status, data
+
+
+def public_fetch(method: str, url: str, headers: dict | None = None, body: bytes | None = None,
+                 timeout: float = 10, most: int = RESPONSE_MAX) -> tuple[int, dict, bytes]:
+    """`public_request`, with the answer's headers (lower-case names) and at most `most`
+    bytes of its body (more: FetchError)."""
     import http.client
     import ipaddress
     import socket
@@ -114,7 +122,10 @@ def public_request(method: str, url: str, headers: dict | None = None, body: byt
         path = (u.path or "/") + (f"?{u.query}" if u.query else "")
         conn.request(method, path, body=body, headers=headers or {})
         r = conn.getresponse()
-        return r.status, _read(r, url)
+        data = r.read(most + 1)
+        if len(data) > most:
+            raise FetchError(f"{url}: response too large")
+        return r.status, {k.lower(): v for k, v in r.getheaders()}, data
     except (http.client.HTTPException, OSError) as e:
         if isinstance(e, FetchError):
             raise

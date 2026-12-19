@@ -63,11 +63,13 @@ from .schema import (
     PRESENTATION,
     WRITTEN,
     PROFILE,
+    REMOTE,
     REPOST,
     SITE,
     first_oid,
     link_targets,
     reaction_key,
+    web_of,
 )
 from .site_js import SITE_JS
 from .text import FEATURES, esc, identicon, render_text
@@ -84,6 +86,16 @@ CSS = render.CSS
 
 CSP = ("default-src 'none'; img-src 'self' data:; style-src 'self'; script-src 'self'; connect-src 'self'; "
        "base-uri 'none'; form-action 'none'")
+
+
+def remote_fields(rec: dict) -> dict:
+    """card-data of a reply from elsewhere that I show (schema.remote): its author by name."""
+    who = rec.get("who") if isinstance(rec.get("who"), dict) else {}
+    text = rec.get("text") if isinstance(rec.get("text"), str) else ""
+    return {"kind": "remote", "name": str(who.get("name") or "someone")[:100], "avatar": None,
+            "remote": {"url": rec.get("url") if isinstance(rec.get("url"), str) else None,
+                       "author_url": who.get("url") if isinstance(who.get("url"), str) else None,
+                       "text": text, "at": rec.get("at") if isinstance(rec.get("at"), int) else None}}
 
 
 def post_path(eid: bytes) -> str:
@@ -235,14 +247,16 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
 
     # --- cards --------------------------------------------------------------------------
 
-    @eng.rule("microblog.card-data@1", revision=3)
+    @eng.rule("microblog.card-data@1", revision=4)
     def card_data(ctx: Ctx, eid: bytes):
         """What a post (or article, or repost) card shows, independent of where it's shown:
         the static pages render it as HTML (`card@1`), the app natively.
         {"state": "ok" | "deleted" | "missing", "id", "owner", "kind": "post" | "article" |
         "repost", "name", "avatar", "created", "edited", "title", "text", "tags", "at" ({handle: identity}),
         "embeds" (with their look keys), "hints", "syntax", "reply_to", "reply_name", "quote",
-        "target" (a repost's post)}."""
+        "target" (a repost's post), "web" (a page elsewhere it replies to, likes or boosts:
+        {"rel", "url"})}; a reply from elsewhere I show ("kind": "remote") has "remote":
+        {"url", "author_url", "text", "at"} instead (design C.AP.3)."""
         e = ctx.entity(eid)
         base = {"id": eid, "owner": owner_of(eid)}
         if e is None or not e.live or e.record is None:
@@ -251,6 +265,8 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
         out = {**base, "state": "ok", "name": prof["name"], "avatar": prof["avatar"], "created": e.created}
         if e.record.get("type") == REPOST:
             return {**out, "kind": "repost", "target": first_oid(e.record, "repost")}
+        if e.record.get("type") == REMOTE:
+            return {**out, **remote_fields(e.record)}
         parent = first_oid(e.record, "reply")
         text = e.record.get("text", "")
         embeds = [look_mod.embed_fields(emb)
@@ -261,7 +277,7 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
                 "at": at_map(e.record), "embeds": embeds, "reply_to": parent,
                 "reply_name": (ME_NAME if owner_of(parent) == me else
                                ctx.get("microblog.profile@1", owner_of(parent))["name"]) if parent else None,
-                "quote": first_oid(e.record, "quote")}
+                "quote": first_oid(e.record, "quote"), "web": web_of(e.record)}
 
     @eng.rule("microblog.counts@1", revision=3)
     def counts(ctx: Ctx, eid: bytes):
@@ -293,13 +309,17 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
         if d["kind"] == "repost":
             c["target"] = card_dict(ctx, d["target"], nested) if d["target"] else None
             return c
+        if d["kind"] == "remote":
+            c.update(remote=d["remote"], mine=False)
+            return c
         c.update(edited=d["edited"], title=d.get("title"), text=d["text"], tags=d["tags"], _at=d.get("at") or {},
                  reply_name=d["reply_name"], syntax=d.get("syntax") or [],
                  features=ctx.get("microblog.features@1") if d.get("syntax") else [],
                  look=ctx.get("microblog.look@1", eid),
                  reply_to=object_text(d["reply_to"]) if d["reply_to"] else None,
                  embeds=[{**m, "id": object_text(m["id"]), "_oid": m["id"]} for m in d["embeds"]],
-                 quote=card_dict(ctx, d["quote"], True) if d["quote"] is not None and not nested else None)
+                 quote=card_dict(ctx, d["quote"], True) if d["quote"] is not None and not nested else None,
+                 web=d.get("web"))
         if not nested:
             c["counts"] = ctx.get("microblog.counts@1", eid)
             c["thread"] = ctx.get("microblog.tree-size@1", [eid, 0])
