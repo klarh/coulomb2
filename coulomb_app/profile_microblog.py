@@ -197,6 +197,12 @@ class MicroblogAPI:
         self.app.fediverse.hide(remote)
 
     @api(needs="settings")
+    def hide_reply(self, eid: ObjectId, on: bool = True):
+        """Hide someone's reply to one of my posts: my site and my app leave it out (it stays
+        theirs). Private; `on=False` shows it again."""
+        self.app.hide_reply(eid, bool(on))
+
+    @api(needs="settings")
     def hide_fediverse_item(self, item: str, eid: ObjectId | None = None, author: bool = False):
         """Hide a reply, like, boost or mention from elsewhere (`author`: everything from its
         author's address): out of the app, off my site, and not shown there again. Private."""

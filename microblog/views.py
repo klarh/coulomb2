@@ -279,13 +279,14 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
                                ctx.get("microblog.profile@1", owner_of(parent))["name"]) if parent else None,
                 "quote": first_oid(e.record, "quote"), "web": web_of(e.record)}
 
-    @eng.rule("microblog.counts@1", revision=3)
+    @eng.rule("microblog.counts@1", revision=4)
     def counts(ctx: Ctx, eid: bytes):
         """{"reply", "repost", "like", "react": {emoji: n}}: replies count
         entities; reposts, likes and each reaction count distinct accounts.
         Likes are shown as ❤️ reactions (an account that did both counts once)."""
+        hidden = hidden_replies(ctx, eid)
         out = {r: len({entity_of_key(k) if r == "reply" else owner_of(entity_of_key(k))
-                       for k, _ in ctx.range("links", *prefix_range(links_prefix(r, eid)))})
+                       for k, _ in ctx.range("links", *prefix_range(links_prefix(r, eid)))} - hidden)
                for r in ("reply", "repost", "like")}
         who: dict[str, set] = {}
         for k, _ in ctx.range("links", *prefix_range(links_prefix("like", eid))):
@@ -615,11 +616,17 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
 
     # --- post pages ---------------------------------------------------------------------
 
-    @eng.rule("microblog.replies@1")
+    def hidden_replies(ctx: Ctx, eid: bytes) -> set:
+        """The replies to my post `eid` I hid (app.hide_reply: the box, as config per post)."""
+        return set(ctx.config("microblog.hidden:" + eid.hex()) or ()) if owner_of(eid) == me else set()
+
+    @eng.rule("microblog.replies@1", revision=2)
     def replies(ctx: Ctx, eid: bytes):
-        """Direct replies to a post (entity ids), oldest first."""
+        """Direct replies to a post (entity ids), oldest first; on my posts, not those I hid."""
+        hidden = hidden_replies(ctx, eid)
         rs = (ctx.entity(entity_of_key(k)) for k, _ in ctx.range("links", *prefix_range(links_prefix("reply", eid))))
-        return [r.id for r in sorted((r for r in rs if r is not None), key=lambda r: (r.created or 0, r.id))]
+        return [r.id for r in sorted((r for r in rs if r is not None and r.id not in hidden),
+                                     key=lambda r: (r.created or 0, r.id))]
 
     @eng.rule("microblog.thread@1")
     def thread(ctx: Ctx, eid: bytes):

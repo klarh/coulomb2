@@ -372,3 +372,67 @@ def test_reading_is_each_accounts_choice_and_each_reply_can_be_hidden(server):
     assert "Reply 3 " not in site()
     assert respond_get_status(server, "/wm/alice/mentions.jf2") == 404
     assert wm.receive("alice", "https://fed.example/c/1", target)[0] == 404
+
+
+# --- hiding a coulomb account's reply to my post --------------------------------------------------
+
+def test_hiding_someones_reply_to_my_post(world, alice):
+    bob = App(world.identity("bob"), world.fetcher)
+    bob.set_profile("Bob")
+    p = alice.post("my post")
+    world.publish_app(alice, "alice")
+    bob.follow(alice.me, world.url("alice"))
+    bob.sync()
+    r = bob.post("rude reply", reply_to=p)
+    under = bob.post("and more", reply_to=r)
+    ok = bob.post("kind reply", reply_to=p)
+    world.publish_app(bob, "bob")
+    alice.follow(bob.me, world.url("bob"))
+    alice.sync()
+    world.publish_app(alice, "alice")
+    assert "rude reply" in page(world, post_path(p)) and "3 replies" in page(world, post_path(p))
+    assert {x.entity.id for x in alice.notifications()} >= {r, ok}
+
+    with pytest.raises(ValueError):
+        alice.hide_reply(under)  # (a reply to bob's post: not mine to hide)
+    mine = alice.post("me too", reply_to=p)
+    with pytest.raises(ValueError):
+        alice.hide_reply(mine)  # (my own: delete it instead)
+    alice.hide_reply(r)
+    world.publish_app(alice, "alice")
+    got = page(world, post_path(p))
+    assert "rude reply" not in got and "and more" not in got and "kind reply" in got
+    assert "2 replies" in got and "3 replies" not in got  # (kind reply and mine: the hidden branch isn't counted)
+    assert r not in {x.entity.id for x in alice.notifications()}
+    v = alice.view(["post", object_text(p)])
+    assert [c["text"] for c in v["hidden"]] == ["rude reply"]
+    assert "rude reply" not in json.dumps(v["tree"]) and r not in [x.id for x in alice.thread(p)[2]]
+    assert bob.store.entity(r).live  # (it's still bob's)
+
+    alice.hide_reply(r, on=False)
+    world.publish_app(alice, "alice")
+    assert "rude reply" in page(world, post_path(p)) and "and more" in page(world, post_path(p))
+
+
+def test_hiding_a_reply_in_the_web_app(server):
+    from tests.test_hosted import follow_by_name
+
+    alice, bob = signup(server, "alice"), signup(server, "bob")
+    alice.post("/app/post", text="alice's post")
+    pid = re.search(r'id="p-(c1o[^"]+)"', alice.get("/app/")[1]).group(1)
+    follow_by_name(bob, "alice")
+    server.web.sync_all(wait=True)
+    bob.post("/app/post", text="bob's reply", reply_to=pid, back="/app/post/" + pid)
+    follow_by_name(alice, "bob")
+    server.web.sync_all(wait=True)
+    _, thread = alice.get("/app/post/" + pid)
+    rid = next(m for m in re.findall(r'id="p-(c1o[^"]+)"', thread) if m != pid)
+    assert "action=/app/hide-reply" in thread
+    alice.post("/app/hide-reply", id=rid, back="/app/post/" + pid)
+    _, thread = alice.get("/app/post/" + pid)
+    assert "Hidden by you" in thread and f'id="p-{rid}"' not in thread and "Unhide" in thread
+    alice.post("/app/hide-reply", id=rid, on="0", back="/app/post/" + pid)
+    _, thread = alice.get("/app/post/" + pid)
+    assert f'id="p-{rid}"' in thread and "Hidden by you" not in thread
+    _, own = bob.get("/app/post/" + pid)
+    assert "action=/app/hide-reply" not in own  # (bob's own reply, on alice's post: not his to hide)

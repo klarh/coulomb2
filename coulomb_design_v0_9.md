@@ -4870,8 +4870,17 @@ shallow device, and works on every page that shows replies. When the receiver no
 for that post (its sender deleted it), the app deletes the record the next time it reads that
 post. **Hide** deletes it. Likes and boosts are shown in the app only.
 
-**Not done:** hiding replies from coulomb accounts on my own posts (muting the account is the
-tool for now); an authenticated way for a device that isn't on the hosted web app to turn the
+**Hiding a coulomb account's reply** (Matthew, 2026-12-19). `App.hide_reply(reply)`: someone's
+reply to one of my public posts is left out of my site and my app, with the replies under it,
+its count included, and out of my notifications; it isn't deleted (it's theirs, on their site).
+It's private, in the box (`microblog.reply-hidden@1`, every device), and each render mirrors it
+into config, one key per post (`microblog.hidden:<post>`), which `microblog.replies@1` and
+`microblog.counts@1` read: only that post's pages are rendered again (a shallow device renders
+everything once, since routes don't follow config). The web app has **Hide** on others' replies
+to my posts and **Hidden by you**, with Unhide, under the post. Not for circle posts (a circle's
+replies are the circle's) or my own replies (delete them instead).
+
+**Not done:** an authenticated way for a device that isn't on the hosted web app to turn the
 server's receiver on; a wake-up when something arrives (the app reads when a page is opened); counting
 fediverse items in the unread badge; `@user@instance` mentions in posts; showing likes and boosts
 on the site; checking shown replies that nobody looks at again; a server-wide domain blocklist

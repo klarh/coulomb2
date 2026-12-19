@@ -67,6 +67,9 @@ PAGE_CONFIG = {"microblog.webmention", "microblog.bridgy", "microblog.features_o
 SETTINGS, MUTE = "microblog.settings@1", "microblog.mute@1"
 DRAFT = "microblog.draft@1"  # {"text", "reply_to"?, "quote"?} in the box
 LABELER = "microblog.labeler@1"  # {"who", "locations", "actions": {value: action}} in the box (C.A.5)
+HIDE_REPLY = "microblog.reply-hidden@1"  # {"reply": someone's reply, "post": my post it answers} in the box
+HIDDEN_PARENTS = "microblog.hidden_parents"  # (config: my posts with replies I hid; each one's in HIDDEN_OF)
+HIDDEN_OF = "microblog.hidden:"  # (config, + the post's id in hex: the replies to it I hid, sorted)
 OWN_TYPES = (SETTINGS, MUTE, DRAFT, LABELER)  # (in the own box: `_mine`)
 from . import render
 from .text import FEATURES
@@ -602,6 +605,45 @@ class Microblog:
         """"Publish who I follow" (`coulomb.follows.Follows.set_public`)."""
         self.host.follows.set_public(on)
 
+    # --- hiding replies to my posts (private: the box; my pages leave them out) ------------------
+
+    def hide_reply(self, reply: bytes, on: bool = True):
+        """Hide someone's reply to one of my public posts: my site and my app leave it (and the
+        replies under it) out, its count included; it isn't deleted, it's theirs. Private (the
+        box: every device); `on=False` shows it again."""
+        cur = [(eid, r) for eid, r in self._box(HIDE_REPLY) if r.get("reply") == reply]
+        if on and not cur:
+            e = self.store.entity(reply)
+            parent = first_oid(e.record, "reply") if e is not None and e.record else None
+            if parent is None or owner_of(parent) != self.me or owner_of(reply) == self.me:
+                raise ValueError("only others' replies to my posts can be hidden")
+            if self.circle_posts.of(parent) is not None:
+                raise ValueError("a circle's replies are the circle's")
+            self._private().put({"type": HIDE_REPLY, "reply": reply, "post": parent})
+        elif not on:
+            for eid, _ in cur:
+                self._private().delete(eid)
+        self._hidden_config()
+
+    def hidden_replies(self) -> dict[bytes, list[bytes]]:
+        """{my post: the replies to it I hid}."""
+        out: dict[bytes, set] = {}
+        for _, r in self._box(HIDE_REPLY):
+            if isinstance(r.get("reply"), bytes) and isinstance(r.get("post"), bytes):
+                out.setdefault(r["post"], set()).add(r["reply"])
+        return {k: sorted(v) for k, v in out.items()}
+
+    def _hidden_config(self):
+        """The box's hidden replies, as the views read them (config, one key per post: only its
+        pages are rendered again when it changes)."""
+        got = self.hidden_replies()
+        was = self.store.config(HIDDEN_PARENTS) or []
+        for parent in set(was) - set(got):
+            self.store.set_config(HIDDEN_OF + parent.hex(), None)
+        for parent, replies in got.items():
+            self.store.set_config(HIDDEN_OF + parent.hex(), replies)
+        self.store.set_config(HIDDEN_PARENTS, sorted(got) or None)
+
     def mute(self, iid: bytes, on: bool = True):
         """Hide an account's posts from Home and its notifications (private)."""
         cur = [eid for eid, r in self._box(MUTE) if r.get("who") == iid]
@@ -1020,10 +1062,11 @@ class Microblog:
         target me or my posts, newest first; older than `before` ((created,
         entity id): where the previous page ended)."""
         out, muted = [], self.muted()
+        hidden = {x for v in self.hidden_replies().values() for x in v}
         for rel in NOTIFY_RELS:
             for k, _ in self.store.range("links", *prefix_range(links_prefix(rel, self.me))):
                 eid = entity_of_key(k)
-                if owner_of(eid) == self.me or owner_of(eid) in muted:
+                if owner_of(eid) == self.me or owner_of(eid) in muted or eid in hidden:
                     continue
                 e = self.store.entity(eid)
                 if rel == "mention" and e is not None and (e.record or {}).get("type") not in WRITTEN:
@@ -1073,7 +1116,9 @@ class Microblog:
             cur = self.store.entity(parent)
         replies = [self.store.entity(entity_of_key(k))
                    for k, _ in self.store.range("links", *prefix_range(links_prefix("reply", eid)))]
-        replies = sorted((r for r in replies if r is not None and r.live), key=lambda r: (r.created, r.id))
+        hidden = set(self.hidden_replies().get(eid, ()))
+        replies = sorted((r for r in replies if r is not None and r.live and r.id not in hidden),
+                         key=lambda r: (r.created, r.id))
         return list(reversed(chain)), e, replies
 
     # --- the site's views, as data (for an app) -----------------------------------------
@@ -1095,7 +1140,7 @@ class Microblog:
         eng.refresh()
         prof = eng.get("microblog.profile@1", self.me)
         out = {"route": route, "more": [], "title": prof["name"], "heading": None, "profile": self._profile_view(),
-               "cards": [], "focus": None, "ancestors": [], "replies": [], "tree": [], "threads": [], "tags": [], "notes": [], "newer": None, "older": None}
+               "cards": [], "focus": None, "ancestors": [], "replies": [], "hidden": [], "tree": [], "threads": [], "tags": [], "notes": [], "newer": None, "older": None}
         kind = route[0] if route else "home"
         if kind == "home":  # private: the box's mutes apply (never part of a published page)
             muted = self.muted()
@@ -1156,7 +1201,9 @@ class Microblog:
                        ancestors=[self.card(e, viewer=viewer) for e in t["ancestors"]],
                        replies=[self.card(e, viewer=viewer) for e in t["replies"]],
                        tree=self._tree(t["replies"], 0, viewer, muted))
-            out["more"] = self.more_replies(eid, t["replies"], self.muted() if muted is None else muted)
+            hidden = self.hidden_replies().get(eid, []) if viewer in (None, self.me) else []
+            out["hidden"] = [self.card(e, viewer=viewer) for e in hidden if self.store.entity(e) is not None]
+            out["more"] = self.more_replies(eid, [*t["replies"], *hidden], self.muted() if muted is None else muted)
         elif kind == "tags":
             out.update(title="Tags", heading="Tags", tags=[[t, c] for t, c in eng.get("microblog.tags@1").items()])
         else:
@@ -1364,6 +1411,7 @@ class Microblog:
         """Bring the rendered site in the device's files up to date; returns
         what changed. Only pages whose inputs changed are re-rendered."""
         self._look_config(self.settings()["look"])  # (another device may have changed it)
+        self._hidden_config()
         self._header_config()
         routed = self._routed()
         changes = self._render_routed() if routed else self.engine.sync_outputs("microblog.site@1")
@@ -1387,7 +1435,8 @@ class Microblog:
         changed = sorted({(m, k) for _r, kind, m, k in log if kind == "key"})
         eng.refresh()
         mans, files, dels, full = eng.routes(changed)
-        full = full or any(kind == "config" and m in PAGE_CONFIG for _r, kind, m, _k in log)  # (in every page)
+        full = full or any(kind == "config" and (m in PAGE_CONFIG or m.startswith(HIDDEN_OF))  # (in every page;
+                           for _r, kind, m, _k in log)  # a hidden reply: in its post's pages, which routes don't know)
         if any(kind == "config" and m == HEADER for _r, kind, m, _k in log):  # (who the site is: what follows it)
             files = [*files, *eng.head_files()]
         out = eng.sync_routed(mans, files, dels)  # (also when full: what's gone goes, which only routes know here)

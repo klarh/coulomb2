@@ -171,6 +171,8 @@ class Social(Part):
             "fedi-hide-item": (lambda: p().hide_fediverse_item(form["item"], form.get("id") or None,
                                                                form.get("author") == "1"), "Hidden."),
             "fedi-unhide": (lambda: p().unhide_fediverse(form["key"]), "Shown again."),
+            "hide-reply": (lambda: p().hide_reply(form["id"], form.get("on") != "0"),
+                           "Hidden." if form.get("on") != "0" else "Shown again."),
             "elsewhere": (lambda: self._elsewhere_post(acct, form), "Posted."),
             **circle_actions(acct, form),
         }
@@ -557,6 +559,15 @@ class Social(Part):
                          + "".join(self._item_html(x, sess, here, eid) for x in reversed(got)) + "</section>")
         elif got is None:
             elsewhere = "<p class=muted>Replies from elsewhere can't be read just now.</p>"
+        hidden_html = ""
+        if v.get("hidden"):
+            rows = "".join(
+                f"<section class='note hidden'><p class=muted>Hidden: {_e(c.get('name') or 'someone')}"
+                f"{': ' + _e((c.get('text') or '')[:80]) if c.get('text') else ''}</p><div class=acts>"
+                f"{button(sess, 'hide-reply', 'Unhide', here, id=c['id'], on='0')}</div></section>"
+                for c in v["hidden"] if c.get("state") == "ok")
+            hidden_html = (f"<section class='replies-section hidden'><h2 class=replies-head>Hidden by you</h2>{rows}"
+                           "</section>") if rows else ""
         return ((f"<div class=ancestors>{anc}</div>" if anc else "") + f"<div class=focus>{focus}</div>"
                 + (self._compose(sess, here, reply_to=eid, placeholder="Write a reply")
                    if (v["focus"] or {}).get("state") == "ok" else "")
@@ -564,7 +575,7 @@ class Social(Part):
                    f"</h2><div class=tree>{tree}</div></section>" if tree else "")
                 + ("<section class='replies-section more'><h2 class=replies-head>From others</h2>"
                    + "".join(render.card_html(c, links) for c in v.get("more") or []) + "</section>"
-                   if v.get("more") else "") + elsewhere)
+                   if v.get("more") else "") + elsewhere + hidden_html)
 
     def _label_form(self, acct: Account, sess: Session, subject: str, query: dict) -> str:
         """My labels on a post (c1o…) or an account (c1i…): add one, withdraw one."""
@@ -1013,7 +1024,18 @@ class Links(render.Links):
                 acts.append(f"<a href='/app/report/{q}'>Report</a>")
             if c.get("labelable") or can["label"]:
                 acts.append(f"<a href='/app/label/{q}'>Label</a>")
+            if self._to_me(c):  # (someone's reply to my post: mine to hide from my pages)
+                acts.append(button(sess, "hide-reply", "Hide", self.back, id=cid,
+                                   tip="Leave it out of your site and app (it isn't deleted: it's theirs)"))
         return f"<div class=acts>{''.join(acts)}</div>"
+
+    def _to_me(self, c: dict) -> bool:
+        if self.acct is None or not c.get("reply_to") or c.get("circle"):
+            return False
+        try:
+            return owner_of(parse_object(c["reply_to"])) == self.acct.p.app.me
+        except ValueError:
+            return False
 
 
 def _reaction(form: dict) -> str:
