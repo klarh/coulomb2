@@ -167,6 +167,8 @@ def test_the_servers_receiver_from_receiving_to_the_site(server):
     _, home = alice.get("/app/")
     pid = re.search(r'id="p-(c1o[^"]+)"', home).group(1)
     assert respond_get_status(server, "/wm/alice/mentions.jf2") == 404  # (not chosen: not received)
+    info = json.loads(respond_get(server, "/.well-known/coulomb.json"))
+    assert info["roles"]["webmention"] == BASE + "wm/"  # (where it answers, not the role's name)
     alice.post("/app/syndication", read="1", receive="own", back="/app/settings/profile")
     acct = server.web.accounts["alice"]
     s = acct.run(lambda: acct.p.app.settings()["syndication"])

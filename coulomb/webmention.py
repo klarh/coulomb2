@@ -264,6 +264,7 @@ def fetch_source(url: str) -> tuple[int, bytes]:
 
 class Webmentions(Service):
     kind = KIND
+    public_path = "wm"  # (where it answers: /wm/<site>, not the role's own /webmention/)
 
     def __init__(self, key, kv=None, clock=None, net=None, fetch=fetch_source):
         super().__init__(key, kv, *([clock] if clock else []), net=net)

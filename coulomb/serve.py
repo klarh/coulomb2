@@ -215,7 +215,8 @@ def server_info(roles: dict[str, Service], public_url: str, open: bool = False, 
 
     key = next(iter(roles.values())).key.public if roles else None
     info = {"coulomb": 1, "url": public_url, "key": b32(key) if key else None,
-            "roles": {s.kind: public_url + path.strip("/") + "/" for path, s in roles.items()},
+            "roles": {s.kind: public_url + (getattr(s, "public_path", None) or path.strip("/")) + "/"
+                      for path, s in roles.items()},
             "enroll": "open" if open else "listed"}
     host = roles.get("/host")
     if isinstance(host, Host):
