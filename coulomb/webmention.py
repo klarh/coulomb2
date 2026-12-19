@@ -1,6 +1,7 @@
 """The webmention receiver (`--roles webmention`, design C.AP.4): replies,
 likes, boosts and mentions of the sites this server hosts, sent by other
-sites and by Bridgy Fed (which turns fediverse activity into webmentions).
+sites (and by services such as Brid.gy, which turns Mastodon and Bluesky
+replies into webmentions).
 
     POST /wm/<site>                 source=…&target=…   (W3C Webmention)
     GET  /wm/<site>/mentions.jf2    ?since=&sort-dir=up|down&per-page=&target=
@@ -22,8 +23,7 @@ What it costs: per site at most WM_MAX items for WM_TTL_MS (oldest dropped
 first); per site WM_HOUR webmentions an hour, and WM_SOURCE_HOUR from one
 source host, so a site can't be made to fetch without end. Items aren't
 counted toward the site's storage: they're other people's (design C.Q.2).
-The feed is public: it holds what the sources publish themselves, as Bridgy
-Fed's own notifications page does. A suspended account's site gets none."""
+The feed is public: it holds what the sources publish themselves. A suspended account's site gets none."""
 
 from __future__ import annotations
 

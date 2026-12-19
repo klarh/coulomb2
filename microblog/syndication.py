@@ -6,9 +6,7 @@ turns it on (`MicroblogApp.set_syndication`):
   * Webmention: pages name a receiver (one the user signs up for, e.g.
     webmention.io: a static site can't receive), and new posts notify the pages
     they link to, which can show the post as a reply or mention.
-  * Bridgy Fed: the site becomes a fediverse (ActivityPub) and Bluesky account;
-    each new, edited or deleted post is sent to it by webmention (design C.AP).
-  * Receiving: replies, likes and boosts come back as webmentions to a receiver,
+  * Receiving: replies, likes and boosts from other sites come back as webmentions to a receiver,
     either this server's own (`coulomb.webmention`) or webmention.io; the app
     reads what it got from the receiver's jf2 feed (`microblog.fediverse`).
 
@@ -22,8 +20,6 @@ import urllib.parse
 
 from coulomb.transport import FetchError, http_request
 
-BRIDGY_FED = "https://fed.brid.gy/"
-BRIDGY_WEBMENTION = "https://fed.brid.gy/webmention"
 LINKS_MAX = 10  # targets notified per post
 _LINK_RE = re.compile(r"<(?:link|a)\b[^>]*>", re.IGNORECASE)
 _ATTR_RE = re.compile(r'([a-z-]+)\s*=\s*(?:"([^"]*)"|\'([^\']*)\'|([^\s>]+))', re.IGNORECASE)
@@ -37,7 +33,7 @@ URL_MAX = 2000
 
 
 def clean(value: dict | None) -> dict:
-    """The settings as stored: {"websub": hub URL, "webmention": receiver URL, "bridgy",
+    """The settings as stored: {"websub": hub URL, "webmention": receiver URL,
     "mentions": bool (send webmentions to linked pages), "receive": "own" | "webmention.io"
     (where the app reads what came back: absent, nothing is read or shown), "feed": the
     receiver's jf2 feed, "token": its read token (webmention.io's), "display": "choose" (my
@@ -56,9 +52,8 @@ def clean(value: dict | None) -> dict:
                     or any(c.isspace() for c in u):
                 raise ValueError(f"{k}: an https:// URL")
             out[k] = u
-    for k in ("bridgy", "mentions"):
-        if value.get(k):
-            out[k] = True
+    if value.get("mentions"):  # (a "bridgy" left from before is dropped: Bridgy Fed needs a whole domain)
+        out["mentions"] = True
     if receive and out.get("feed"):
         out["receive"] = receive
         out["display"] = value.get("display") if value.get("display") in DISPLAY else "choose"

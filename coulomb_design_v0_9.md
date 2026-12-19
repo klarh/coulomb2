@@ -2533,10 +2533,10 @@ Each optional piece is off until the identity turns it on (`MicroblogApp.set_syn
 | WebSub | Push for feeds (below). | One POST to a hub after a publish that changed the feed. | **Done** (opt-in) |
 | Webmention, sending | Notify pages a post links to (below). | Fetch each linked page, POST to its endpoint. | **Done** (opt-in) |
 | Webmention, receiving | Accept replies and mentions from other sites. | A live endpoint: this server's `webmention` role, or webmention.io; the app reads either one's jf2 feed (C.AP.9). | **Done** (opt-in) |
-| Bridgy Fed | Makes the site a fediverse (ActivityPub) and Bluesky account. | `u-bridgy-fed` link plus a webmention per new, edited or deleted post. Replies, likes and boosts come back as webmentions (above). | **Done** (opt-in) |
-| ActivityPub, native | Be a fediverse server ourselves. | An actor, inbox, outbox, WebFinger and signed HTTP delivery to every follower's server: a live service with per-follower state. It also needs moderation. | Not started (a future `activitypub` role); Bridgy Fed covers it for now |
-| AT Protocol (Bluesky) | Bluesky's network. | A PDS and repository signing: a parallel identity. | Bridgy Fed covers it |
-| Nostr | Signed events sent to relays. | Its own keys (secp256k1) and a relay connection on each post. | Not started; a bridge (e.g. Bridgy Fed's Nostr support) is the cheap way |
+| Bridgy Fed | Makes the site a fediverse (ActivityPub) and Bluesky account. | `u-bridgy-fed` link plus a webmention per new, edited or deleted post. | **Removed** (C.AP.10): it keys accounts by domain, and hosted sites live at a path |
+| ActivityPub, native | Be a fediverse server ourselves. | An actor, inbox, outbox, WebFinger and signed HTTP delivery to every follower's server: a live service with per-follower state. It also needs moderation. | Not started (a future `activitypub` role) |
+| AT Protocol (Bluesky) | Bluesky's network. | A PDS and repository signing: a parallel identity. | Not started |
+| Nostr | Signed events sent to relays. | Its own keys (secp256k1) and a relay connection on each post. | Not started |
 | IndieAuth | Sign in elsewhere with your site's URL. | An authorization endpoint: a live server. Our hosted server could provide it later. | Not started |
 | Micropub | Post from third-party IndieWeb apps. | A token-protected endpoint that turns requests into `post()`. Only makes sense with IndieAuth. | Not started |
 
@@ -4577,7 +4577,8 @@ no change.
 
 ## C.AP — The fediverse: what federates today, and two-way integration (proposal)
 
-**Status:** steps 0–3 of C.AP.6 built (2026-12-19, C.AP.9), on top of Bridgy Fed; the native
+**Status:** steps 0–3 of C.AP.6 built (2026-12-19, C.AP.9), on top of Bridgy Fed, which was then
+removed (C.AP.10): what's left is plain webmentions, both ways. The native
 `activitypub` role (C.AP.5, steps 4–5) is not, by choice: it costs a live service with per-follower
 state and its own moderation. C.AP.1 describes master `c06e8b7`, before this work.
 
@@ -4890,4 +4891,31 @@ server's receiver on; a wake-up when something arrives (the app reads when a pag
 fediverse items in the unread badge; `@user@instance` mentions in posts; showing likes and boosts
 on the site; checking shown replies that nobody looks at again; a server-wide domain blocklist
 for the receiver; the native `activitypub` role (C.AP.5).
+
+### C.AP.10 Bridgy Fed removed: webmentions only (2026-12-19)
+
+Bridgy Fed keys a web account by **domain**: the site's home page is the profile, so one domain is
+one account. Hosted sites live at a path (`{sites_url}{name}/`, e.g. `social.mspells.app/s/alice/`),
+on every coulomb server, so none of them can be bridged. Only the no-server web app publishing to
+GitHub Pages at a custom domain could be. This should have been checked before C.AP.9 was built on
+it. Decided with Matthew: drop it, and keep what works for every site.
+
+- **Gone:** the "Bridge to the fediverse and Bluesky" setting, the `u-bridgy-fed` link and the
+  webmentions to `fed.brid.gy`, including the ones for deleted posts. A saved `"bridgy"` is
+  dropped by `syndication.clean`, and opening the app clears the `microblog.bridgy` config,
+  which re-renders every page once without the link.
+- **Kept, unchanged:** receiving (this server's receiver works for sites at a path; webmention.io
+  names its accounts by domain, so it may not suit a site at a path; untested), the app's From elsewhere,
+  showing and hiding replies, `remote@1`, and posts that reply to, like or boost a page by its
+  address. Those are sent as webmentions to that page when telling linked pages is on.
+- **Telling linked pages** now sends for new and edited posts only: a delete is no longer sent
+  (nothing reads it without Bridgy Fed).
+- **Mastodon and Bluesky:** they don't send webmentions. Classic Brid.gy (`brid.gy`, not
+  `fed.brid.gy`) signs in per person: when someone's Mastodon or Bluesky post links to their
+  coulomb post, it polls for replies, likes and reposts (about every 30 minutes, the 30 newest
+  posts) and sends them as webmentions to the linked page's endpoint. That needs no code here.
+  Its docs ask a site at a path for a `rel=me` link from the domain root when publishing; whether
+  backfeed needs it too is untested.
+- Internal names (`microblog/fediverse.py`, the `fedi-*` actions, the `fediverse.*` device state)
+  keep their names; the words people read say "other sites".
 

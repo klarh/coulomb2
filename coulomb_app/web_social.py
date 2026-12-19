@@ -339,7 +339,7 @@ class Social(Part):
         return ("<div class=bar><a class=button href=/app/write>Write</a></div>"
                 + (cards or "<p class=muted>No articles yet.</p>") + pager)
 
-    # --- from elsewhere: the fediverse (through Bridgy Fed) and other sites (design C.AP) -------
+    # --- from elsewhere: other sites, by webmention (design C.AP) --------------------------------
 
     def _elsewhere_post(self, acct: Account, form: dict):
         what, url = form.get("what", ""), (form.get("url") or "").strip()
@@ -387,7 +387,7 @@ class Social(Part):
                 f"<div class=acts>{' '.join(acts)}</div></section>")
 
     def _elsewhere_form(self, sess: Session, back: str, url: str = "") -> str:
-        """Reply to, like or boost a post elsewhere (the fediverse, a site) by its address."""
+        """Reply to, like or boost a post elsewhere (on another site) by its address."""
         fixed = f"<input type=hidden name=url value='{_e(url)}'><input type=hidden name=what value=reply>" if url else (
             "<label>Its address <input name=url required placeholder=https://…></label>"
             "<label>What <select name=what><option value=reply>Reply</option><option value=like>Like</option>"
@@ -401,9 +401,8 @@ class Social(Part):
         """Everything that came back from elsewhere, newest first, and a way to answer anything."""
         s = acct.p.app.settings()["syndication"]
         if not s.get("feed"):
-            intro = ("<p class=muted>Replies, likes and boosts from the fediverse show here once you choose a "
-                     "receiver under <a href='/app/settings/profile'>Open web</a> (and bridge to the "
-                     "fediverse there).</p>")
+            intro = ("<p class=muted>Replies, likes and boosts from other sites show here once you choose to "
+                     "read them under <a href='/app/settings/profile'>Open web</a>.</p>")
             items = []
         else:
             intro = ""
@@ -415,7 +414,10 @@ class Social(Part):
         rows = "".join(f"<tr><td>{'Everything from ' if h['who'] else ''}<a href='{_e(h['key'])}' rel=nofollow>"
                        f"{_e(render.short_url(h['key']))}</a>{'' if h['public'] else ' (in your app only)'}</td>"
                        f"<td>{button(sess, 'fedi-unhide', 'Unhide', here, key=h['key'])}</td></tr>" for h in hidden)
-        return (intro + body + "<h2>Reply to, like or boost a post elsewhere</h2>"
+        told = "" if s.get("mentions") else (
+            "<p class=muted>The other site only hears about it if you turn on telling linked pages under "
+            "<a href='/app/settings/profile'>Open web</a>.</p>")
+        return (intro + body + "<h2>Reply to, like or boost a post elsewhere</h2>" + told
                 + self._elsewhere_form(sess, here)
                 + (f"<h2>Hidden</h2><table>{rows}</table>" if rows else ""))
 

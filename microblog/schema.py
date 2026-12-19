@@ -77,8 +77,8 @@ def post(text: str, reply_to: bytes | None = None, root: bytes | None = None, qu
          hints: dict | None = None, web: tuple[str, str] | None = None) -> dict:
     """`mentions`, `at`: the core's (`coulomb.mentions.attach`); `hints`: how it looks (look.py);
     `web`: (what, url): this post replies to, likes or boosts ("reply", "like", "repost") a
-    page elsewhere, such as a fediverse post (rendered as u-in-reply-to, u-like-of or
-    u-repost-of, so Bridgy Fed sends it there: design C.AP)."""
+    page elsewhere, such as someone's blog post (rendered as u-in-reply-to, u-like-of or
+    u-repost-of, and sent there as a webmention: design C.AP)."""
     from .look import check_hints
     from .syndication import web_url
 

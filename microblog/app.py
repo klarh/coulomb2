@@ -436,21 +436,20 @@ class Microblog:
     # --- open-web syndication (optional, see `syndication`) ----------------------------------
 
     def set_syndication(self, websub: str | None = None, webmention: str | None = None,
-                        bridgy: bool = False, mentions: bool = False, receive: str | None = None,
+                        mentions: bool = False, receive: str | None = None,
                         feed: str | None = None, token: str | None = None, display: str | None = None):
         """Turn the open-web pieces on or off (all off by default): a WebSub hub
-        to ping, a webmention receiver to name, sending new, edited and deleted
-        posts to Bridgy Fed, and webmentions to the pages posts link to
-        (`mentions`). `receive`: where replies that come back are read from
+        to ping, a webmention receiver to name, and sending webmentions to the
+        pages new and edited posts link to or act on (`mentions`). `receive`: where replies that come back are read from
         ("own": this server's receiver, "webmention.io"; None: nowhere), with
         its jf2 `feed` and read `token` (`syndication.own_receiver`,
         `syndication.webmention_io` give all three with the receiver's address).
         `display`: which of the replies read my site shows: "choose" (those I choose,
         the default) or "all" (every one but those I hide)."""
-        new = syndication.clean({"websub": websub, "webmention": webmention, "bridgy": bridgy, "mentions": mentions,
+        new = syndication.clean({"websub": websub, "webmention": webmention, "mentions": mentions,
                                  "receive": receive, "feed": feed, "token": token, "display": display})
         was = self.settings()["syndication"]
-        if (new.get("bridgy") or new.get("mentions")) and not (was.get("bridgy") or was.get("mentions")):
+        if new.get("mentions") and not was.get("mentions"):
             self.store.set_state("syndication.sent_upto", self._newest_post_ms())  # (from now on, not the past)
             self.store.set_state(QUEUE, None)
         if new.get("feed") != was.get("feed"):  # (another receiver: read it from its start)
@@ -464,7 +463,10 @@ class Microblog:
     def _syndication_config(self, s: dict):
         self.store.set_config("microblog.websub_hub", s.get("websub"))
         self.store.set_config("microblog.webmention", s.get("webmention"))
-        self.store.set_config("microblog.bridgy", s.get("bridgy") or None)  # (None: as if never set)
+        # Bridgy Fed was dropped (it needs a site at a whole domain, and hosted sites live at a
+        # path): a site that had it on loses its link the next time it opens (a page config:
+        # every page re-renders once)
+        self.store.set_config("microblog.bridgy", None)
 
     def _newest_post_ms(self) -> int:
         out = 0
@@ -475,28 +477,26 @@ class Microblog:
         return out
 
     def _note_for_syndication(self, changes: dict):
-        """After a render: the post pages it wrote or removed, for `syndicate` to send
-        (a new or edited post, or one deleted). Pages re-rendered for another reason
+        """After a render: the post pages it wrote, for `syndicate` to send
+        (a new or edited post). Pages re-rendered for another reason
         (a reply came, the profile changed) are told apart there by the post's own time."""
         s = self.settings()["syndication"]
-        if not (s.get("bridgy") or s.get("mentions")):
+        if not s.get("mentions"):
             return
-        paths = [p for p in changes if p.startswith("post/") and p.endswith(".html")]
+        paths = [p for p in changes if p.startswith("post/") and p.endswith(".html") and changes[p] is not None]
         if not paths:
             return
         q = self.store.state(QUEUE) or {}
         for path in paths:
-            q[path] = "gone" if changes[path] is None else "live"
+            q[path] = "live"
         if len(q) > QUEUE_MAX:  # (a whole site re-rendered: the newest keys are kept, old ones are sent already)
             q = dict(list(q.items())[-QUEUE_MAX:])
         self.store.set_state(QUEUE, q)
 
     def syndicate(self, log=None) -> dict:
         """After a publish: ping the hub if the feed changed, and send webmentions
-        for public posts written, edited or deleted since the last ones sent: to
-        Bridgy Fed (so the fediverse gets Create, Update and Delete), and to the
-        pages a post links to or acts on (`mentions`; not for deletes: what it
-        linked to is gone with it). Best effort: what fails is logged ({"pinged",
+        for public posts written or edited since the last ones sent, to the pages
+        a post links to or acts on (`mentions`). Best effort: what fails is logged ({"pinged",
         "sent", "failed"}). O(posts changed)."""
         import sys
 
@@ -517,12 +517,12 @@ class Microblog:
                     out["pinged"] = True
                 except FetchError as e:
                     log(f"hub: {e}")
-        if not (s.get("bridgy") or s.get("mentions")):
+        if not s.get("mentions"):
             return out
         upto = self.store.state("syndication.sent_upto", 0)
         queue = self.store.state(QUEUE) or {}
-        live, gone = [], []
-        for path, how in queue.items():
+        live = []
+        for path in queue:
             try:
                 eid = parse_object(path[len("post/"):-len(".html")])
             except ValueError:
@@ -530,9 +530,7 @@ class Microblog:
             if owner_of(eid) != self.me:
                 continue
             e = self.store.entity(eid)
-            if how == "gone" and (e is None or not e.live):
-                gone.append(path)
-            elif e is not None and e.live and e.record and e.record.get("type") in WRITTEN and e.entry["m"] > upto:
+            if e is not None and e.live and e.record and e.record.get("type") in WRITTEN and e.entry["m"] > upto:
                 live.append(e)  # (new, or edited since it was sent)
         live.sort(key=lambda e: e.entry["m"])
 
@@ -544,21 +542,15 @@ class Microblog:
                 out["failed"] += 1
                 log(f"webmention to {target}: {ex}")
 
-        for path in gone:  # (its page now answers 404: Bridgy Fed sends a Delete)
-            if s.get("bridgy"):
-                send(base + path, syndication.BRIDGY_FED, syndication.BRIDGY_WEBMENTION)
         for e in live:
             source = base + post_path(e.id)
             sends = []
-            if s.get("bridgy"):
-                sends.append((syndication.BRIDGY_FED, syndication.BRIDGY_WEBMENTION))
-            if s.get("mentions"):
-                web = web_of(e.record)
-                links = syndication.links_in(str(e.record.get("text", "")))
-                for target in dict.fromkeys(([web["url"]] if web else []) + links):
-                    endpoint = syndication.discover(target, self.fetcher)
-                    if endpoint:
-                        sends.append((target, endpoint))
+            web = web_of(e.record)
+            links = syndication.links_in(str(e.record.get("text", "")))
+            for target in dict.fromkeys(([web["url"]] if web else []) + links):
+                endpoint = syndication.discover(target, self.fetcher)
+                if endpoint:
+                    sends.append((target, endpoint))
             for target, endpoint in sends:
                 send(source, target, endpoint)
             upto = max(upto, e.entry["m"])

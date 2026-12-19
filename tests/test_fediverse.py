@@ -1,8 +1,8 @@
-"""The fediverse, two ways (design C.AP): new, edited and deleted posts go to
-Bridgy Fed; replies, likes and boosts that come back are received (this
-server's own receiver, or webmention.io's feed), shown in the app, and the
-ones the author chooses are shown on the site; posts can reply to, like and
-boost a post elsewhere."""
+"""Other sites, two ways, by webmention (design C.AP): new and edited posts
+tell the pages they link to or act on; replies, likes and boosts that come
+back are received (this server's own receiver, or webmention.io's feed),
+shown in the app, and the ones the author chooses are shown on the site;
+posts can reply to, like and boost a post elsewhere."""
 
 import json
 import re
@@ -39,48 +39,60 @@ def alice(world, monkeypatch):
     return a
 
 
-def bridgy(sent):
-    return [x[1]["source"] for x in sent if x[0] == syndication.BRIDGY_WEBMENTION]
+def told(sent, endpoint):
+    return [x[1]["source"] for x in sent if x[0] == endpoint]
 
 
-# --- out: edits and deletes too -------------------------------------------------------------
+# --- out: new and edited posts tell the pages they link to ----------------------------------------
 
-def test_new_edited_and_deleted_posts_go_to_bridgy(world, alice):
-    old = alice.post("before the bridge")
+def test_new_and_edited_posts_tell_the_pages_they_link_to(world, alice):
+    target = world.url("bob") + "note.html"
+    (world.host("bob").root / "note.html").write_text('<html><link rel="webmention" href="/wm"><p>bob')
+    wm = world.url("bob") + "wm"
+    old = alice.post(f"before turning it on {target}")
     world.publish_app(alice, "alice")
-    alice.set_syndication(bridgy=True)
-    a, b = alice.post("first"), alice.post("second")
+    alice.set_syndication(mentions=True)
+    a, b = alice.post(f"first {target}"), alice.post(f"second {target}")
     world.publish_app(alice, "alice")
     base = world.url("alice")
-    assert bridgy(alice.sent) == [base + post_path(a), base + post_path(b)]
+    assert told(alice.sent, wm) == [base + post_path(a), base + post_path(b)]
     alice.sent.clear()
     world.publish_app(alice, "alice")
     assert alice.sent == []  # (nothing changed)
 
-    alice.edit_post(a, "first, edited")  # (an older post: not the newest)
+    alice.edit_post(a, f"first, edited {target}")  # (an older post: not the newest)
     world.publish_app(alice, "alice")
-    assert bridgy(alice.sent) == [base + post_path(a)]  # (an Update)
+    assert told(alice.sent, wm) == [base + post_path(a)]
     alice.sent.clear()
 
     alice.post("a reply to myself", reply_to=b)  # (b's page changes, but b didn't)
     world.publish_app(alice, "alice")
-    assert base + post_path(b) not in bridgy(alice.sent)
+    assert base + post_path(b) not in told(alice.sent, wm)
     alice.sent.clear()
 
     alice.delete(b)
     world.publish_app(alice, "alice")
-    assert page(world, post_path(b)) is None  # (it answers 404 now) ...
-    assert bridgy(alice.sent) == [base + post_path(b)]  # (... and Bridgy Fed is told: a Delete)
-    alice.sent.clear()
-    alice.edit_post(old, "from before, edited")
+    assert page(world, post_path(b)) is None and alice.sent == []  # (gone: nothing to tell)
+    alice.edit_post(old, f"from before, edited {target}")
     world.publish_app(alice, "alice")
-    assert bridgy(alice.sent) == [base + post_path(old)]  # (edited since it was turned on)
+    assert told(alice.sent, wm) == [base + post_path(old)]  # (edited since it was turned on)
+
+
+def test_a_site_that_had_bridgy_fed_on_loses_it(world, alice):
+    """Bridgy Fed was dropped (it needs a site at a whole domain): what was saved goes quietly."""
+    alice._set_setting(syndication={"bridgy": True, "mentions": True})
+    alice.store.set_config("microblog.bridgy", True)
+    assert alice.settings()["syndication"] == {"mentions": True}
+    alice._syndication_config(alice.settings()["syndication"])  # (as when the app opens)
+    assert alice.store.config("microblog.bridgy") is None
+    alice.post("hello")
+    world.publish_app(alice, "alice")
+    assert "u-bridgy-fed" not in page(world, "index.html") and "fed.brid.gy" not in page(world, "index.html")
 
 
 # --- out: acting on posts elsewhere -----------------------------------------------------------
 
 def test_reply_like_and_boost_a_post_elsewhere(world, alice):
-    alice.set_syndication(bridgy=True)
     there = "https://mastodon.example/@bob/1"
     r = alice.post("good point", web=("reply", there))
     lk = alice.post("", web=("like", there))
@@ -93,14 +105,8 @@ def test_reply_like_and_boost_a_post_elsewhere(world, alice):
     assert f'class="u-in-reply-to" href="{there}"' in page(world, post_path(r))
     assert f'class="u-like-of" href="{there}"' in page(world, post_path(lk))
     assert f'class="u-repost-of" href="{there}"' in page(world, post_path(bo))
-    base = world.url("alice")
-    assert bridgy(alice.sent) == [base + post_path(x) for x in (r, lk, bo)]
     card = alice.card(r)
     assert card["web"] == {"rel": "reply", "url": there}
-    alice.sent.clear()
-    alice.delete(lk)  # (unlike: its page goes, Bridgy Fed sends an Undo)
-    world.publish_app(alice, "alice")
-    assert bridgy(alice.sent) == [base + post_path(lk)]
 
 
 def test_webmentions_go_to_the_page_acted_on(world, alice):
@@ -161,7 +167,7 @@ def test_the_servers_receiver_from_receiving_to_the_site(server):
     _, home = alice.get("/app/")
     pid = re.search(r'id="p-(c1o[^"]+)"', home).group(1)
     assert respond_get_status(server, "/wm/alice/mentions.jf2") == 404  # (not chosen: not received)
-    alice.post("/app/syndication", bridgy="1", read="1", receive="own", back="/app/settings/profile")
+    alice.post("/app/syndication", read="1", receive="own", back="/app/settings/profile")
     acct = server.web.accounts["alice"]
     s = acct.run(lambda: acct.p.app.settings()["syndication"])
     assert s["receive"] == "own" and s["feed"] == BASE + "wm/alice/mentions.jf2"
@@ -250,7 +256,7 @@ def test_reading_webmention_io(world, alice, monkeypatch):
     base = world.url("alice")
     p = alice.post("hello fediverse")
     world.publish_app(alice, "alice")
-    alice.set_syndication(bridgy=True, **syndication.webmention_io("alice.example", "SeCrEt"))
+    alice.set_syndication(**syndication.webmention_io("alice.example", "SeCrEt"))
     s = alice.settings()["syndication"]
     assert s["webmention"] == "https://webmention.io/alice.example/webmention" and s["token"] == "SeCrEt"
     world.publish_app(alice, "alice")
@@ -314,7 +320,7 @@ def test_reading_is_each_accounts_choice_and_each_reply_can_be_hidden(server):
     _, home = alice.get("/app/")
     pid = re.search(r'id="p-(c1o[^"]+)"', home).group(1)
     acct = server.web.accounts["alice"]
-    alice.post("/app/syndication", bridgy="1", read="1", receive="own", display="all", back="/app/settings/profile")
+    alice.post("/app/syndication", read="1", receive="own", display="all", back="/app/settings/profile")
     assert acct.run(lambda: acct.p.app.settings()["syndication"]["display"]) == "all"
     acct.run(acct.p.flush)
     target = BASE + "s/alice/" + post_path(parse_object(pid))
@@ -370,7 +376,7 @@ def test_reading_is_each_accounts_choice_and_each_reply_can_be_hidden(server):
     assert "Reply 1 " in site() and "Reply 2 " in site()
 
     # stop reading: off my site, and the server's receiver stops taking them for this site
-    alice.post("/app/syndication", bridgy="1", back="/app/settings/profile")
+    alice.post("/app/syndication", back="/app/settings/profile")
     acct.run(acct.p.flush)
     assert "Reply 3 " not in site()
     assert respond_get_status(server, "/wm/alice/mentions.jf2") == 404

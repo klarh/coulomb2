@@ -577,7 +577,7 @@ def import_(profile, content: dict, known: dict | None = None, locate=None) -> d
         app.set_labeling(True)
     syn = s.get("syndication") or {}
     if any(syn.values()):
-        app.set_syndication(syn.get("websub"), syn.get("webmention"), bool(syn.get("bridgy")), bool(syn.get("mentions")))
+        app.set_syndication(syn.get("websub"), syn.get("webmention"), mentions=bool(syn.get("mentions")))
 
     circles = {}
     for c in content.get("circles") or []:

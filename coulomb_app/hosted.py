@@ -1845,7 +1845,7 @@ class Web:
 
     def _open_web(self, acct: Account, sess: Session) -> str:
         """Open-web syndication (microblog.syndication), each piece off until turned on, and
-        where replies from the fediverse and other sites are read from (design C.AP)."""
+        where replies from other sites are read from (design C.AP)."""
         s = acct.p.app.settings()["syndication"]
         box = lambda name, label: (f"<label class=check><input type=checkbox name={name} value=1"
                                    f"{' checked' if s.get(name) else ''}> {label}</label>")
@@ -1861,14 +1861,13 @@ class Web:
                                       f"{' checked' if display == value else ''}> {label}</label>")
         return (f"<h2>Open web</h2><form method=post action=/app/syndication>{csrf(sess)}"
                 "<input type=hidden name=back value=/app/settings/profile>"
-                + box("bridgy", "Bridge to the fediverse and Bluesky (new, edited and deleted posts)")
-                + box("mentions", "Send webmentions to linked pages")
+                + box("mentions", "Tell the pages my posts link to or reply to (webmentions)")
                 + f"<label>WebSub hub <input name=websub value='{_e(s.get('websub') or '')}' placeholder=https://…></label>"
-                "<fieldset><legend>Replies, likes and boosts that come back</legend>"
+                "<fieldset><legend>Replies, likes and boosts from other sites (webmentions)</legend>"
                 f"<label class=check><input type=checkbox name=read value=1{' checked' if got else ''}> "
                 "Read them, and show them in the app</label>"
                 + own
-                + radio("webmention.io", "webmention.io receives them (sign in there with your site first)")
+                + radio("webmention.io", "webmention.io receives them (made for a site at its own domain; sign in there first)")
                 + f"<label>Your domain at webmention.io <input name=domain value='{_e(domain)}'></label>"
                 "<label>webmention.io API token <input name=token type=password autocomplete=off "
                 f"placeholder='{'(saved: leave blank to keep it)' if s.get('token') else ''}'></label>"
@@ -1896,7 +1895,7 @@ class Web:
                 token = was.get("token", "")
             got = syndication.webmention_io(form.get("domain") or urllib.parse.urlsplit(acct.site).hostname or "",
                                             token)
-        p.set_syndication(form.get("websub", ""), got["webmention"], form.get("bridgy") == "1",
+        p.set_syndication(form.get("websub", ""), got["webmention"],
                           form.get("mentions") == "1", got.get("receive"), got.get("feed"), got.get("token"),
                           form.get("display") or None)
         wm = self.roles.get("/webmention")

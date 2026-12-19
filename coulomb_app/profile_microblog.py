@@ -155,23 +155,22 @@ class MicroblogAPI:
         self.app.react(eid, key, bool(on))
 
     @api(needs="settings")
-    def set_syndication(self, websub: str = "", webmention: str = "", bridgy: bool = False,
+    def set_syndication(self, websub: str = "", webmention: str = "",
                         mentions: bool = False, receive: str | None = None, feed: str | None = None,
                         token: str | None = None, display: str | None = None):
         """Open-web pieces (all off by default): a WebSub hub, a webmention
-        receiver, Bridgy Fed, and sending webmentions to linked pages. `receive`:
-        where replies from the fediverse and other sites are read from ("own":
+        receiver, and sending webmentions to linked pages. `receive`:
+        where replies from other sites are read from ("own":
         the server's receiver, "webmention.io"; none: nothing is read or shown), with its jf2
         `feed` and read `token`; `display`: which my site shows ("choose": those I choose,
         "all": every one but those I hide)."""
-        self.app.set_syndication(websub or None, webmention or None, bool(bridgy), bool(mentions),
+        self.app.set_syndication(websub or None, webmention or None, bool(mentions),
                                  receive or None, feed or None, token or None, display or None)
         return self.preferences()
 
     @api(needs="read-private")
     def fediverse(self, n: int = 50, refresh: bool = True) -> list[dict]:
-        """Replies, likes, boosts and mentions from elsewhere (the fediverse through Bridgy
-        Fed, other sites), newest first: [{"id", "kind", "target", "source", "url", "author":
+        """Replies, likes, boosts and mentions from other sites (webmentions), newest first: [{"id", "kind", "target", "source", "url", "author":
         {"name", "url"}, "text", "at", "shown"}]. `refresh`: read the receiver first."""
         if refresh:
             self.app.fediverse.refresh()
@@ -225,9 +224,9 @@ class MicroblogAPI:
 
     @api(needs="post")
     def post_elsewhere(self, what: str, url: str, text: str = "") -> str:
-        """Reply to ("reply"), like ("like") or boost ("repost") a post elsewhere, such as on
-        the fediverse, by its address: a public post of mine that names it (Bridgy Fed sends
-        it there when it's turned on)."""
+        """Reply to ("reply"), like ("like") or boost ("repost") a post elsewhere, such as
+        someone's blog post, by its address: a public post of mine that names it (sent there
+        as a webmention when sending webmentions to linked pages is turned on)."""
         return object_text(self.app.post(text, web=(what, url)))
 
     @api(needs="post")

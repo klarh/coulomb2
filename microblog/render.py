@@ -173,7 +173,7 @@ def card_html(c: dict, links: Links, nested: bool = False, tree: bool = False, f
     if mod == "hide":
         return f'<article class="card gone" id="p-{esc(c["id"])}">Hidden: {why}</article>'
     # (microformats2 classes: h-entry, its author, link, time, text and photos, so IndieWeb
-    # tools read a page as posts: webmention receivers, feed readers, Bridgy Fed)
+    # tools read a page as posts: webmention receivers, feed readers, Brid.gy)
     meta = [f'<b>{a(links.person(c), esc(c["name"]), "p-author h-card")}</b>',
             a(links.post(c["id"]), links.when(c.get("created")), "u-url")]
     if c.get("edited"):

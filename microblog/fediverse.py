@@ -1,6 +1,7 @@
-"""Replies, likes and boosts from elsewhere (design C.AP): what the fediverse
-(through Bridgy Fed) and other IndieWeb sites send to the account's webmention
-receiver, read back from that receiver's jf2 feed.
+"""Replies, likes and boosts from elsewhere (design C.AP): what other sites send
+to the account's webmention receiver (IndieWeb sites, and services such as Brid.gy
+that turn Mastodon or Bluesky replies into webmentions), read back from that
+receiver's jf2 feed.
 
 The receiver is the account's choice (`MicroblogApp.set_syndication`, receive=):
 this server's own (`coulomb.webmention`, `syndication.own_receiver`) or
@@ -8,7 +9,7 @@ webmention.io (`syndication.webmention_io`, read with its API token). Both
 answer the same jf2 feed, so this module reads either alike:
 
   * `refresh`: what's new since the last read, kept on this device (never
-    published): the app's list of fediverse activity, newest first.
+    published): the app's list of activity from elsewhere, newest first.
   * `for_post`: what a post got, read when it's looked at (a few minutes cached),
     so what its senders deleted is gone too.
   * Showing a reply on my site is my own record (`schema.remote`): published,

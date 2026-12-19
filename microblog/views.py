@@ -79,7 +79,6 @@ HEADER = "microblog.site_header"  # (config: who the site is, as its pages' head
 _SAFE_PATH = re.compile(r"[A-Za-z0-9._/-]{1,200}")
 PAGE_TARGET = 16  # power of two: pages are runs between keys with mark_level >= log2(target)
 ATOM_ENTRIES = 20
-BRIDGY_FED = "https://fed.brid.gy/"  # (bridges a site to the fediverse and Bluesky: see syndication)
 THREAD_DEPTH = 12
 
 CSS = render.CSS
@@ -405,11 +404,9 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
         prof = site_me(ctx, fresh)
         shown = ["posts", *(["articles"] if prof["articles"] else []), *(["pictures"] if prof["gallery"] else []),
                  "tags"]
-        # discovery for the open web (microblog.syndication): where webmentions go, and a
-        # bridge's link when the site is bridged
+        # discovery for the open web (microblog.syndication): where webmentions go
         wm = ctx.config("microblog.webmention")
         extra = f'<link rel=webmention href="{esc(wm)}">' if wm else ""
-        bridge = f'<a class=u-bridgy-fed href="{BRIDGY_FED}" hidden></a>' if ctx.config("microblog.bridgy") else ""
         avatar = avatar_html(ctx, me, depth, 56)
         return (
             f'<!doctype html><html lang=en><meta charset=utf-8>'
@@ -421,7 +418,7 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
             f'<link rel=alternate type="application/atom+xml" href="{rel}feed.xml">'
             f'<link rel=alternate type="application/feed+json" href="{rel}feed.json">{extra}'
             + render.site_header(rel, prof["name"], avatar, prof["bio"], shown, here)
-            + f'<main>{body.replace(ME_NAME, esc(prof["name"]))}{bridge}</main></html>'
+            + f'<main>{body.replace(ME_NAME, esc(prof["name"]))}</main></html>'
         )
 
     # --- how the site is laid out (its public SITE record) ------------------------------

@@ -1,6 +1,6 @@
 """Open-web syndication (microblog.syndication, design C.L.4): feeds and
-microformats always; a WebSub hub, a webmention receiver, Bridgy Fed and
-outgoing webmentions only when turned on."""
+microformats always; a WebSub hub, a webmention receiver and outgoing
+webmentions only when turned on."""
 
 import json
 import urllib.parse
@@ -47,12 +47,12 @@ def test_off_by_default_feeds_and_microformats(world, alice):
     assert alice.sent == []  # (nothing leaves unless turned on)
 
 
-def test_hub_receiver_bridge_and_mentions(world, alice):
+def test_hub_receiver_and_mentions(world, alice):
     old = alice.post("before turning it on")
     world.publish_app(alice, "alice")
     with pytest.raises(ValueError):
         alice.set_syndication(websub="http://hub.example/")
-    alice.set_syndication("https://hub.example/", "https://wm.example/alice", bridgy=True, mentions=True)
+    alice.set_syndication("https://hub.example/", "https://wm.example/alice", mentions=True)
     target = world.url("bob") + "page.html"  # (a page that names its receiver)
     (world.hosts.setdefault("bob", world.host("bob")).root / "page.html").write_text(
         '<html><link rel="webmention" href="/wm"><p>bob')
@@ -60,14 +60,13 @@ def test_hub_receiver_bridge_and_mentions(world, alice):
     world.publish_app(alice, "alice")
     base = world.url("alice")
     home = page(world, "index.html")
-    assert '<link rel=webmention href="https://wm.example/alice">' in home and "u-bridgy-fed" in home
+    assert '<link rel=webmention href="https://wm.example/alice">' in home
     assert '<link rel="hub" href="https://hub.example/"/>' in page(world, "feed.xml")
     assert json.loads(page(world, "feed.json"))["hubs"] == [{"type": "WebSub", "url": "https://hub.example/"}]
     src = base + post_path(p)
     assert alice.sent == [
         ("https://hub.example/", {"hub.mode": "publish", "hub.url": base + "feed.xml"}),
         ("https://hub.example/", {"hub.mode": "publish", "hub.url": base + "feed.json"}),
-        (syndication.BRIDGY_WEBMENTION, {"source": src, "target": syndication.BRIDGY_FED}),
         (world.url("bob") + "wm", {"source": src, "target": target})]
     assert base + post_path(old) not in json.dumps(alice.sent)  # (from when it was turned on)
     alice.sent.clear()
@@ -79,7 +78,7 @@ def test_a_failed_send_never_fails_the_publish(world, alice, monkeypatch):
     def down(*a, **k):
         raise FetchError("down")
 
-    alice.set_syndication("https://hub.example/", bridgy=True)
+    alice.set_syndication("https://hub.example/", mentions=True)
     monkeypatch.setattr(syndication, "http_request", down)
     alice.post("hello")
     world.publish_app(alice, "alice")
