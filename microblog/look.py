@@ -16,7 +16,9 @@ unknown keys and values; pages turn the result into classes from a fixed set, so
 the Content-Security-Policy needs no inline styles.
 
 Shared vocabulary (each projection reads it its own way): `weight` (glance, note,
-article), `feature` (a pin or a hero). Namespaced keys are one projection's
+article), `feature` (a pin or a hero), and on the curator layer only `hidden` (true: my
+pages leave the item out; "all", on an author's address: everything from them; design
+C.AP.9). Namespaced keys are one projection's
 (`microblog.collapse`, `gallery.span`, `gallery.stack`). On an embed, beside its
 `alt`: `w`, `h` (pixels as shown), `fit` (original, square, 4:5, 16:9), `focus`
 ([x, y], each a whole percent 0..100 from the left and top: what a crop keeps; records

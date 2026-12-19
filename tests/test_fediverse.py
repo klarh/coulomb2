@@ -11,6 +11,7 @@ import urllib.parse
 import pytest
 
 from coulomb.ids import object_text, parse_object
+from coulomb.index import links_prefix
 from coulomb.webmention import parse
 from microblog import syndication
 from microblog.app import App
@@ -352,7 +353,9 @@ def test_reading_is_each_accounts_choice_and_each_reply_can_be_hidden(server):
     acct.run(acct.p.flush)
     assert "Reply 2 " not in site() and "Reply 3 " in site()
     hidden = acct.run(acct.p.fediverse_hidden)
-    assert {"key": "https://m.example/@bob", "who": True} in hidden
+    assert {"key": "https://m.example/@bob", "who": True, "public": True} in hidden
+    marks = acct.run(acct.p.app.hidden_marks)  # (presentation records of alice's: "hidden")
+    assert marks["https://m.example/@bob"] == {"value": "all", "public": True}
 
     # unhide: back on my site when it's next read
     alice.post("/app/fedi-unhide", key=one["source"], back="/app/elsewhere")
@@ -409,9 +412,25 @@ def test_hiding_someones_reply_to_my_post(world, alice):
     assert "rude reply" not in json.dumps(v["tree"]) and r not in [x.id for x in alice.thread(p)[2]]
     assert bob.store.entity(r).live  # (it's still bob's)
 
+    from microblog.schema import PRESENTATION
+
+    (pres,) = [e for e in alice._mine("links", links_prefix("style", r), PRESENTATION)]
+    assert pres.record["hints"] == {"hidden": True}  # (a presentation record about it, public like any)
+
     alice.hide_reply(r, on=False)
     world.publish_app(alice, "alice")
     assert "rude reply" in page(world, post_path(p)) and "and more" in page(world, post_path(p))
+    assert not alice._mine("links", links_prefix("style", r), PRESENTATION)
+
+    # in my app only: the site keeps it, my app leaves it out
+    alice.hide_reply(r, public=False)
+    world.publish_app(alice, "alice")
+    assert "rude reply" in page(world, post_path(p))
+    v = alice.view(["post", object_text(p)])
+    assert "rude reply" not in json.dumps(v["tree"]) and v["hidden"][0]["public"] is False
+    assert r not in {x.entity.id for x in alice.notifications()}
+    alice.hide_reply(r, on=False)
+    assert alice.hidden_marks() == {}
 
 
 def test_hiding_a_reply_in_the_web_app(server):

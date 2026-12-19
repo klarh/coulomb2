@@ -4856,11 +4856,26 @@ the site. The server's receiver takes a site's webmentions only while its accoun
 (`Webmentions.enable`, set by the web app when the setting is saved); turning it off drops what
 was kept for that site.
 
-**Hiding** (`fediverse.hide_item`, `unhide`): any item (a reply, like, boost or mention), or
-everything from one author's address. What's hidden is in the box (`microblog.fedi-hidden@1`,
-private, every device): it's left out of Notifications and From elsewhere, shows as one "Hidden"
-line with **Unhide** under my post, is taken off my site, and isn't shown there again with
-"all". From elsewhere lists what's hidden, to unhide.
+**Hiding** is the curator layer's `hidden` hint (C.H), the same for every kind of item
+(Matthew, 2026-12-19: one framework for curating and hiding). A hide is a presentation record of
+mine about the item, `{"links": [["style", target]], "hints": {"hidden": true}}`:
+- **A coulomb reply** to my post (`App.hide_reply`) or **a comment** on my picture post
+  (`Gallery.hide_comment`): the target is its entity. `microblog.replies@1` (and so the counts,
+  the trees and the feed) and the gallery's photo page leave it out, with the replies or answers
+  under it; it's out of my notifications too. It isn't deleted: it's theirs, on their site.
+- **An item from elsewhere** (`fediverse.hide_item`): the target is its address; `"all"` on an
+  author's address hides everything from them. It's out of Notifications and From elsewhere,
+  taken off my site, and not shown there again with "all".
+- **Public, like every presentation record.** Anyone reading my records can see what I hid (as
+  with Bluesky's hidden replies); the reply's absence from my site showed it anyway. Routing is
+  the presentation's: a `style` link changes the pages that show the item, so a shallow device
+  renders only those.
+- **In my app only**: the same record kept in the box (`public=False`): my site still shows it,
+  my app leaves it out (`App._app_hidden`, the gallery profile's skip).
+- `App.set_hidden(target, value, public)` writes either kind and keeps the record's other hints;
+  `App.hidden_marks()` lists both. The web app has **Hide** and **Hide in my app only** on others'
+  replies to my posts and on items from elsewhere, **Hide** on comments on my picture posts, and
+  **Hidden by you** with Unhide under each post (From elsewhere lists hidden addresses).
 
 **Showing a reply on my site** (`fediverse.show`): a `coulomb.microblog.remote@1` record of mine,
 linked `["reply", post]`, holding the reply's address, author's name and link, plain text and time,
@@ -4869,16 +4884,6 @@ an identicon, no picture: the CSP stays `img-src 'self'`), counts as a reply, ro
 shallow device, and works on every page that shows replies. When the receiver no longer has it
 for that post (its sender deleted it), the app deletes the record the next time it reads that
 post. **Hide** deletes it. Likes and boosts are shown in the app only.
-
-**Hiding a coulomb account's reply** (Matthew, 2026-12-19). `App.hide_reply(reply)`: someone's
-reply to one of my public posts is left out of my site and my app, with the replies under it,
-its count included, and out of my notifications; it isn't deleted (it's theirs, on their site).
-It's private, in the box (`microblog.reply-hidden@1`, every device), and each render mirrors it
-into config, one key per post (`microblog.hidden:<post>`), which `microblog.replies@1` and
-`microblog.counts@1` read: only that post's pages are rendered again (a shallow device renders
-everything once, since routes don't follow config). The web app has **Hide** on others' replies
-to my posts and **Hidden by you**, with Unhide, under the post. Not for circle posts (a circle's
-replies are the circle's) or my own replies (delete them instead).
 
 **Not done:** an authenticated way for a device that isn't on the hosted web app to turn the
 server's receiver on; a wake-up when something arrives (the app reads when a page is opened); counting

@@ -16,10 +16,11 @@ answer the same jf2 feed, so this module reads either alike:
     the receiver's answer about that post), it's deleted here too. Which ones: those
     I choose ("display": "choose", the default), or every reply but those I hide
     ("all": shown as they're read).
-  * Hiding one (any item: a reply, like, boost or mention) is private, in the box
-    (every device): it's left out of the app's lists and taken off my site, and in
-    "all" it isn't shown again. Hiding everyone from one address is the same, by
-    the author's address.
+  * Hiding one (any item: a reply, like, boost or mention) is a presentation record
+    of mine about its address saying "hidden" (the curator layer, like any): it's left
+    out of the app's lists, taken off my site, and in "all" it isn't shown again.
+    Hiding everyone from one address is the same about the author's address ("all").
+    Kept in the box instead, it's hidden in my app only.
   * Reading is each account's choice: with no receiver chosen nothing is read or
     shown, and turning it off takes what my site showed off it.
 
@@ -35,8 +36,7 @@ from datetime import datetime
 
 from coulomb.transport import FetchError
 
-HIDDEN = "microblog.fedi-hidden@1"  # in the box: {"key": an item's source or url, or an author's address, "who": bool}
-HIDDEN_MAX = 10_000
+HIDDEN_MAX = 10_000  # hides (presentation records saying "hidden") at most
 ITEMS, SINCE = "fediverse.items", "fediverse.since"  # (device state: the newest items, and where reading stopped)
 ITEMS_MAX = 500  # items this device keeps for the list
 PAGE = 100  # items asked for at a time
@@ -241,34 +241,37 @@ class Fediverse:
             if e.record.get("via") == where and not ({e.record.get("source"), e.record.get("url")} & have):
                 self.app.repo.delete(e.id)
 
-    # --- hiding (private: in the box, every device) ---------------------------------------------
+    # --- hiding: a presentation record of mine about the address, "hidden" (C.AP.9) ------------
 
-    def hidden(self) -> dict[str, bool]:
-        """What I hid: {key: whether it's an author's address (everything from them)}."""
-        return {r["key"]: bool(r.get("who")) for _, r in self.app._box(HIDDEN) if isinstance(r.get("key"), str)}
+    def hidden(self, public_only: bool = False) -> dict[str, bool]:
+        """What I hid by address: {address: whether it's an author's (everything from them)}
+        (`public_only`: what my site leaves out; else my app-only hides too)."""
+        return {t: m["value"] == "all" for t, m in self.app.hidden_marks().items()
+                if isinstance(t, str) and (m["public"] or not public_only)}
 
     @staticmethod
     def _is_hidden(x: dict, hidden: dict) -> str | None:
         """The key I hid it by (its source or address, or its author's address), or None."""
         return next((k for k in (x["source"], x["url"], x["author"].get("url")) if k and k in hidden), None)
 
-    def hide_item(self, item: dict, author: bool = False):
+    def hide_item(self, item: dict, author: bool = False, public: bool = True):
         """Hide an item from elsewhere (or, `author`, everything from its author's address): out of
-        the app's lists, and off my site if I showed it. Private (the box)."""
+        the app's lists, and (`public`) off my site, not shown there again. Public hides are
+        presentation records of mine, like any; `public=False` keeps it in the box."""
         from .syndication import web_url
 
         key = web_url(item["author"].get("url")) if author else item["source"]
         if key is None:
             raise ValueError("there's no address to hide them by")
-        if key not in self.hidden():
-            if len(self.app._box(HIDDEN)) >= HIDDEN_MAX:
-                raise ValueError("too many hidden: unhide some first")
-            self.app._private().put({"type": HIDDEN, "key": key, **({"who": True} if author else {})})
-        keys = {key} if author else {item["source"], item["url"]}
-        for e in list(self._remotes()):
-            if {e.record.get("source"), e.record.get("url")} & keys or \
-                    author and (e.record.get("who") or {}).get("url") == key:
-                self.app.repo.delete(e.id)
+        if len(self.app.hidden_marks()) >= HIDDEN_MAX:
+            raise ValueError("too many hidden: unhide some first")
+        self.app.set_hidden(key, "all" if author else True, public)
+        if public:
+            keys = {key} if author else {item["source"], item["url"]}
+            for e in list(self._remotes()):
+                if {e.record.get("source"), e.record.get("url")} & keys or \
+                        author and (e.record.get("who") or {}).get("url") == key:
+                    self.app.repo.delete(e.id)
         self._cache.clear()
 
     def find(self, item_id: str, eid: bytes | None = None) -> dict:
@@ -281,13 +284,12 @@ class Fediverse:
 
     def unhide(self, key: str):
         """Show it again (with "display": "all", on my site too, when it's next read)."""
-        for eid, r in self.app._box(HIDDEN):
-            if r.get("key") == key:
-                self.app._private().delete(eid)
+        self.app.set_hidden(key, None)
         self._cache.clear()
 
     def hidden_list(self) -> list[dict]:
-        return [{"key": k, "who": w} for k, w in self.hidden().items()]
+        return [{"key": t, "who": m["value"] == "all", "public": m["public"]}
+                for t, m in self.app.hidden_marks().items() if isinstance(t, str)]
 
     def unshow_all(self):
         """Take every reply from elsewhere off my site (reading was turned off)."""
@@ -304,7 +306,7 @@ class Fediverse:
         base = self.app.store.config("microblog.base_url")
         if not base or not replies:
             return
-        hidden, shown = self.hidden(), self._shown_sources()
+        hidden, shown = self.hidden(public_only=True), self._shown_sources()
         for x in replies:
             if self._is_hidden(x, hidden) or x["source"] in shown or x["url"] in shown:
                 continue
@@ -365,8 +367,6 @@ class Fediverse:
         if owner_of(remote_id) != self.app.me or e is None or (e.record or {}).get("type") != REMOTE:
             raise ValueError("not a reply from elsewhere that I show")
         if self._settings().get("display") == "all" and isinstance(e.record.get("source"), str):
-            key = e.record["source"]
-            if key not in self.hidden():
-                self.app._private().put({"type": HIDDEN, "key": key})
+            self.app.set_hidden(e.record["source"], True)  # (else it's shown again when next read)
         self.app.repo.delete(remote_id)
         self._cache.clear()

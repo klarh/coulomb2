@@ -284,10 +284,10 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
         """{"reply", "repost", "like", "react": {emoji: n}}: replies count
         entities; reposts, likes and each reaction count distinct accounts.
         Likes are shown as ❤️ reactions (an account that did both counts once)."""
-        hidden = hidden_replies(ctx, eid)
         out = {r: len({entity_of_key(k) if r == "reply" else owner_of(entity_of_key(k))
-                       for k, _ in ctx.range("links", *prefix_range(links_prefix(r, eid)))} - hidden)
-               for r in ("reply", "repost", "like")}
+                       for k, _ in ctx.range("links", *prefix_range(links_prefix(r, eid)))})
+               for r in ("repost", "like")}
+        out = {"reply": len(ctx.get("microblog.replies@1", eid)), **out}  # (not those I hid)
         who: dict[str, set] = {}
         for k, _ in ctx.range("links", *prefix_range(links_prefix("like", eid))):
             who.setdefault(HEART, set()).add(owner_of(entity_of_key(k)))
@@ -616,16 +616,16 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
 
     # --- post pages ---------------------------------------------------------------------
 
-    def hidden_replies(ctx: Ctx, eid: bytes) -> set:
-        """The replies to my post `eid` I hid (app.hide_reply: the box, as config per post)."""
-        return set(ctx.config("microblog.hidden:" + eid.hex()) or ()) if owner_of(eid) == me else set()
+    def hidden(ctx: Ctx, eid) -> bool:
+        """Whether I hid it on my pages: a presentation record of mine about it says "hidden"
+        (the curator layer; design C.AP.9)."""
+        return (ctx.get("microblog.presented@1", eid).get("hints") or {}).get("hidden") in (True, "all")
 
     @eng.rule("microblog.replies@1", revision=2)
     def replies(ctx: Ctx, eid: bytes):
-        """Direct replies to a post (entity ids), oldest first; on my posts, not those I hid."""
-        hidden = hidden_replies(ctx, eid)
+        """Direct replies to a post (entity ids), oldest first; not those I hid."""
         rs = (ctx.entity(entity_of_key(k)) for k, _ in ctx.range("links", *prefix_range(links_prefix("reply", eid))))
-        return [r.id for r in sorted((r for r in rs if r is not None and r.id not in hidden),
+        return [r.id for r in sorted((r for r in rs if r is not None and not hidden(ctx, r.id)),
                                      key=lambda r: (r.created or 0, r.id))]
 
     @eng.rule("microblog.thread@1")

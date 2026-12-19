@@ -169,9 +169,10 @@ class Social(Part):
             "fedi-show": (lambda: p().show_fediverse(form["id"], form["item"]) and None, "Shown on your site."),
             "fedi-hide": (lambda: p().hide_fediverse(form["remote"]), "No longer on your site."),
             "fedi-hide-item": (lambda: p().hide_fediverse_item(form["item"], form.get("id") or None,
-                                                               form.get("author") == "1"), "Hidden."),
+                                                               form.get("author") == "1", form.get("app") != "1"),
+                               "Hidden."),
             "fedi-unhide": (lambda: p().unhide_fediverse(form["key"]), "Shown again."),
-            "hide-reply": (lambda: p().hide_reply(form["id"], form.get("on") != "0"),
+            "hide-reply": (lambda: p().hide_reply(form["id"], form.get("on") != "0", form.get("app") != "1"),
                            "Hidden." if form.get("on") != "0" else "Shown again."),
             "elsewhere": (lambda: self._elsewhere_post(acct, form), "Posted."),
             **circle_actions(acct, form),
@@ -370,7 +371,9 @@ class Social(Part):
             acts.append(button(sess, "fedi-hide", "Take off my site", here, remote=x["shown"]) if x.get("shown")
                         else button(sess, "fedi-show", "Show on my site", here, id=mine_post, item=x["id"]))
         acts.append(button(sess, "fedi-hide-item", "Hide", here, item=x["id"], id=mine_post,
-                           tip="Out of the app and off your site, for good"))
+                           tip="Out of the app and off your site (others can see that you hid it)"))
+        acts.append(button(sess, "fedi-hide-item", "Hide in my app only", here, item=x["id"], id=mine_post,
+                           app="1"))
         if x["author"].get("url"):
             acts.append(button(sess, "fedi-hide-item", "Hide everything from them", here, item=x["id"], id=mine_post,
                                author="1", confirm=f"Hide everything from {who}?"))
@@ -410,7 +413,7 @@ class Social(Part):
             "" if intro else "<p class=muted>Nothing yet.</p>")
         hidden = acct.p.fediverse_hidden()
         rows = "".join(f"<tr><td>{'Everything from ' if h['who'] else ''}<a href='{_e(h['key'])}' rel=nofollow>"
-                       f"{_e(render.short_url(h['key']))}</a></td>"
+                       f"{_e(render.short_url(h['key']))}</a>{'' if h['public'] else ' (in your app only)'}</td>"
                        f"<td>{button(sess, 'fedi-unhide', 'Unhide', here, key=h['key'])}</td></tr>" for h in hidden)
         return (intro + body + "<h2>Reply to, like or boost a post elsewhere</h2>"
                 + self._elsewhere_form(sess, here)
@@ -562,7 +565,8 @@ class Social(Part):
         hidden_html = ""
         if v.get("hidden"):
             rows = "".join(
-                f"<section class='note hidden'><p class=muted>Hidden: {_e(c.get('name') or 'someone')}"
+                f"<section class='note hidden'><p class=muted>Hidden"
+                f"{'' if c.get('public', True) else ' in your app only'}: {_e(c.get('name') or 'someone')}"
                 f"{': ' + _e((c.get('text') or '')[:80]) if c.get('text') else ''}</p><div class=acts>"
                 f"{button(sess, 'hide-reply', 'Unhide', here, id=c['id'], on='0')}</div></section>"
                 for c in v["hidden"] if c.get("state") == "ok")
@@ -1026,7 +1030,9 @@ class Links(render.Links):
                 acts.append(f"<a href='/app/label/{q}'>Label</a>")
             if self._to_me(c):  # (someone's reply to my post: mine to hide from my pages)
                 acts.append(button(sess, "hide-reply", "Hide", self.back, id=cid,
-                                   tip="Leave it out of your site and app (it isn't deleted: it's theirs)"))
+                                   tip="Leave it out of your site and app (it isn't deleted: it's theirs; "
+                                       "others can see that you hid it)"))
+                acts.append(button(sess, "hide-reply", "Hide in my app only", self.back, id=cid, app="1"))
         return f"<div class=acts>{''.join(acts)}</div>"
 
     def _to_me(self, c: dict) -> bool:

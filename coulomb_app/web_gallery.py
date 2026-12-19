@@ -247,6 +247,9 @@ class Gallery(Part):
             "gallery/edit": (lambda: self._edit_photo(acct, form), "Saved."),
             "gallery/react": (lambda: self._react(acct, form), None),
             "gallery/delete": (lambda: self._delete(acct, form), "Deleted."),
+            "gallery/hide": (lambda: p().photo_hide_comment(form["id"], form.get("on") != "0",
+                                                            form.get("app") != "1"),
+                             "Hidden." if form.get("on") != "0" else "Shown again."),
             "gallery/mute": (lambda: p().mute(form["identity"], form.get("on") != "0"), None),
             "gallery/label": (lambda: p().label(form["subject"], form.get("value", ""), form.get("on") != "0",
                                                 form.get("note") or None), None),
@@ -567,6 +570,9 @@ class Gallery(Part):
                                    confirm="Delete this comment?"))
             elif not circle:
                 q = f"{_q(ci)}?back={_q(here)}"
+                if v.get("mine") and not far:  # (on my picture post: mine to hide from my pages)
+                    acts.append(button(sess, "gallery/hide", "Hide", here, "quiet", id=ci,
+                                       tip="Leave it out of your gallery (others can see that you hid it)"))
                 if c.get("reportable") or self._can_report(acct):
                     acts.append(f"<a href='{HOME}/report/{q}'>Report</a>")
                 if c.get("labelable"):
@@ -591,12 +597,18 @@ class Gallery(Part):
                     + (f"<div class=g-replies>{subs}{form}</div>" if subs or form else "") + "</div>")
 
         thread = "".join(comment(c, True) for c in v["thread"])
+        hidden = "".join(
+            f"<div class='g-comment hidden'><span class=muted>Hidden: {_e(h['name'])}: {_e(h['text'][:80])}</span> "
+            f"{button(sess, 'gallery/hide', 'Unhide', here, 'quiet', id=h['id'], on='0')}</div>"
+            for h in v.get("hidden") or [])
         return (f"<article class=g-photo><p>{who}</p>{note}{body}"
                 f"{self._reactions(acct, sess, eid, v['reactions'], here, cid)}"
                 f"<div class='acts muted'>{' '.join(tools)}</div></article>"
                 f"<section class=replies-section><h2 class=replies-head>"
                 f"{render.plural(v['comments'], 'comment', 'comments') if v['comments'] else 'Comments'}</h2>"
-                f"{thread}{self._comment_form(sess, eid, here)}</section>")
+                f"{thread}{self._comment_form(sess, eid, here)}</section>"
+                + (f"<section class=replies-section><h2 class=replies-head>Hidden by you</h2>{hidden}</section>"
+                   if hidden else ""))
 
     def _can_report(self, acct: Account) -> bool:
         return self.web.host.mod is not None

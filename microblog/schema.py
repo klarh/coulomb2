@@ -128,10 +128,15 @@ def article(title: str, text: str, mentions: list[bytes] = (), embeds: list[dict
     return core_mentions.attach(rec, mentions, at)
 
 
-def presentation(target: bytes, hints: dict | None = None, embeds_look: list | None = None) -> dict:
-    """How I show `target` (mine or anyone's) on my own pages: its hints, and each image's
-    look ({"fit", "focus", "role"}), over the author's (look.py's curator layer)."""
+def presentation(target, hints: dict | None = None, embeds_look: list | None = None) -> dict:
+    """How I show `target` (mine or anyone's, or a page elsewhere by its address) on my own
+    pages: its hints, and each image's look ({"fit", "focus", "role"}), over the author's
+    (look.py's curator layer). {"hidden": true} leaves it out (C.AP.9)."""
     from .look import check_embed_look, check_hints
+    from .syndication import web_url
+
+    if not (isinstance(target, bytes) or web_url(target)):
+        raise ValueError("a presentation is about an item or an address")
 
     rec = {"type": PRESENTATION, "links": [["style", target]]}
     if hints:

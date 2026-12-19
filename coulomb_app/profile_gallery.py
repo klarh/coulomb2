@@ -84,7 +84,15 @@ class GalleryAPI:
     def _gallery_skip(self):
         muted, hidden = self.app.muted(), self.hidden
         me = self.app.me
-        return lambda eid: (owner_of(eid) != me and owner_of(eid) in muted) or bool(hidden and hidden(eid))
+        mine = {t for t in self.app.hidden_marks() if isinstance(t, bytes)}  # (what I hid: C.AP.9)
+        return lambda eid: (owner_of(eid) != me and (owner_of(eid) in muted or eid in mine)) \
+            or bool(hidden and hidden(eid))
+
+    @api(needs="settings")
+    def photo_hide_comment(self, eid: ObjectId, on: bool = True, public: bool = True):
+        """Hide someone's comment on my picture post (it stays theirs): my gallery pages and app
+        leave it out (public, a presentation record), or (`public` false) my app only."""
+        self.gallery.hide_comment(eid, bool(on), bool(public))
 
     @api(needs="post")
     def photo_post(self, caption: str, images: list[dict], hints: dict | None = None,
@@ -231,7 +239,15 @@ class GalleryAPI:
         skip = self._gallery_skip()
         if skip(eid) and owner_of(eid) != self.app.me:
             return None
-        return _texts(self.gallery.photo(eid, skip, more=True))
+        out = self.gallery.photo(eid, skip, more=True)
+        if out is not None and owner_of(eid) == self.app.me:  # (what I hid of its comments: to unhide)
+            from gallery.schema import COMMENT, ON
+
+            marks = self.app.hidden_marks()
+            out["hidden"] = [{"id": c.id, "name": self.app.name(c.owner), "text": c.record.get("text") or "",
+                              "public": marks[c.id]["public"]}
+                             for c in self.gallery._linking(ON, eid, COMMENT) if c.id in marks]
+        return _texts(out)
 
     @api(read_only=True, needs="read-private")
     def photo_notifications(self, before: str | None = None, n: int = 50) -> dict:

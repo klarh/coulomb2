@@ -197,17 +197,20 @@ class MicroblogAPI:
         self.app.fediverse.hide(remote)
 
     @api(needs="settings")
-    def hide_reply(self, eid: ObjectId, on: bool = True):
-        """Hide someone's reply to one of my posts: my site and my app leave it out (it stays
-        theirs). Private; `on=False` shows it again."""
-        self.app.hide_reply(eid, bool(on))
+    def hide_reply(self, eid: ObjectId, on: bool = True, public: bool = True):
+        """Hide someone's reply to one of my posts (it stays theirs): my site and my app leave it
+        out (a presentation record of mine saying so, public like any), or (`public` false) my
+        app only (kept in the box). `on=False` shows it again."""
+        self.app.hide_reply(eid, bool(on), bool(public))
 
     @api(needs="settings")
-    def hide_fediverse_item(self, item: str, eid: ObjectId | None = None, author: bool = False):
+    def hide_fediverse_item(self, item: str, eid: ObjectId | None = None, author: bool = False,
+                            public: bool = True):
         """Hide a reply, like, boost or mention from elsewhere (`author`: everything from its
-        author's address): out of the app, off my site, and not shown there again. Private."""
+        author's address): out of the app, off my site and not shown there again (a public
+        presentation record about its address), or (`public` false) out of my app only."""
         f = self.app.fediverse
-        f.hide_item(f.find(item, eid), author=bool(author))
+        f.hide_item(f.find(item, eid), author=bool(author), public=bool(public))
 
     @api(needs="settings")
     def unhide_fediverse(self, key: str):
@@ -216,7 +219,8 @@ class MicroblogAPI:
 
     @api(read_only=True, needs="read-private")
     def fediverse_hidden(self) -> list[dict]:
-        """What I hid from elsewhere: [{"key": an address, "who": whether it's an author's}]."""
+        """What I hid from elsewhere: [{"key": an address, "who": whether it's an author's,
+        "public": whether my site leaves it out too}]."""
         return self.app.fediverse.hidden_list()
 
     @api(needs="post")

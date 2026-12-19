@@ -317,3 +317,33 @@ def test_one_header_across_the_sites_sections(world):
     a.post("not an article")
     world.publish_app(a, "alice")
     assert "not an article" not in tabs("articles.html")[0]
+
+
+def test_hiding_a_comment_on_my_picture_post(world):
+    """The same hide as a reply's (design C.AP.9): a presentation record of mine about the
+    comment, "hidden"; my gallery pages leave it (and its answers) out."""
+    a, ga = setup(world, "alice")
+    b, gb = setup(world, "bob")
+    p = ga.post("sunset", [(png(8, 8), "image/png", "the sun")])
+    world.publish_app(a, "alice")
+    b.follow(a.me, world.url("alice"))
+    b.sync()
+    c, ok = gb.comment(p, "spam spam"), gb.comment(p, "lovely")
+    world.publish_app(b, "bob")
+    a.follow(b.me, world.url("bob"))
+    a.sync()
+    answer = ga.comment(p, "thanks", reply_to=c)
+    with pytest.raises(ValueError):
+        ga.hide_comment(answer)  # (my own)
+    ga.hide_comment(c)
+    world.publish_app(a, "alice")
+    page = (world.hosts["alice"].root / "gallery" / photo_path(p)).read_text()
+    assert "spam spam" not in page and "thanks" not in page and "lovely" in page
+    assert a.hidden_marks()[c] == {"value": True, "public": True}
+    v = ga.photo(p, skip=lambda eid: eid == c)  # (the app's view: the profile's skip leaves out what I hid)
+    assert [x["text"] for x in v["thread"]] == ["lovely"]
+    ga.hide_comment(c, on=False)
+    world.publish_app(a, "alice")
+    assert "spam spam" in (world.hosts["alice"].root / "gallery" / photo_path(p)).read_text()
+    with pytest.raises(ValueError):
+        gb.hide_comment(ok)  # (not bob's picture post)

@@ -254,6 +254,23 @@ class Gallery:
         rec = schema.comment(on, text, reply_to, *self._mentions(text))
         return self.cp.seal(cid, rec) if cid is not None else self.repo.create(rec)
 
+    def hide_comment(self, eid: bytes, on: bool = True, public: bool = True):
+        """Hide someone's comment on my picture post (with its answers): left out of my gallery
+        pages and app (`public`: a presentation record of mine saying "hidden", like a reply's
+        hide in the microblog: design C.AP.9), or my app only. It isn't deleted: it's theirs."""
+        if on:
+            e = self.entity(eid)
+            rec = e.record if e is not None and getattr(e, "live", True) else None
+            photo = _first(rec, ON) if rec and rec.get("type") == COMMENT else None
+            if photo is None or owner_of(photo) != self.me or owner_of(eid) == self.me:
+                raise ValueError("only others' comments on my picture posts can be hidden")
+            if self.circle_of(photo) is not None:
+                raise ValueError("a circle's comments are the circle's")
+        mb = self._microblog()
+        if mb is None:
+            raise ValueError("hiding comes with the posts part")
+        mb.set_hidden(eid, True if on else None, public)
+
     def edit_comment(self, eid: bytes, text: str) -> bytes:
         """A comment of mine, with new words (what it's on and answers stay; its mentions follow
         the new text). Readers see "edited"."""
@@ -430,7 +447,10 @@ class Gallery:
         if out["mine"]:  # (each picture's look as the post gives it, for its edit form)
             out["own"] = [{k: x[k] for k in ("fit", "focus", "role") if isinstance(x, dict) and x.get(k)}
                           for x in rec.get("embeds") or ()]
-        held = [c for c in self._linking(ON, eid, COMMENT) if not (skip and skip(c.id))]
+        mb = self._microblog()
+        gone = {t for t in mb.hidden_marks() if isinstance(t, bytes)} if mb is not None else set()
+        held = [c for c in self._linking(ON, eid, COMMENT) if not (skip and skip(c.id))
+                and _first(c.record, REPLY) not in gone]  # (an answer to a comment I hid goes with it)
         strangers = [c for c in self.more(ON, eid, COMMENT) if not (skip and skip(c.id))] if more else []
         top, answers = _threaded(sorted(held + strangers, key=lambda c: (c.created, c.id)))
         if more:
@@ -973,7 +993,10 @@ def make_engine(store, me: bytes, page_target: int = PAGE_TARGET) -> Engine:
             figs.append(f'<figure><img src="{esc(rel + layout.obj(x["id"]))}" alt="{esc(x["alt"])}"{size}></figure>')
         e = ctx.entity(eid)
         cap = rec.get("text") if isinstance(rec.get("text"), str) else ""
-        top, answers = _threaded(linking(ctx, ON, eid, COMMENT))
+        cs = linking(ctx, ON, eid, COMMENT)
+        gone = {c.id for c in cs if (ctx.get("gallery.presented@1", c.id).get("hints") or {}).get("hidden")
+                in (True, "all")}  # (those I hid, and their answers: C.AP.9)
+        top, answers = _threaded([c for c in cs if c.id not in gone and _first(c.record, REPLY) not in gone])
 
         def comment_html(c: Entity) -> str:
             sub = "".join(comment_html(r) for r in answers.get(c.id, []))
