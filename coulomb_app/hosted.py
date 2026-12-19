@@ -1856,18 +1856,25 @@ class Web:
         if got == "webmention.io":
             domain = urllib.parse.parse_qs(urllib.parse.urlsplit(s.get("feed", "")).query).get("domain", [domain])[0]
         own = radio("own", "This server receives them") if "/webmention" in self.roles and self.host else ""
+        display = s.get("display") or "choose"
+        shows = lambda value, label: (f"<label class=check><input type=radio name=display value={value}"
+                                      f"{' checked' if display == value else ''}> {label}</label>")
         return (f"<h2>Open web</h2><form method=post action=/app/syndication>{csrf(sess)}"
                 "<input type=hidden name=back value=/app/settings/profile>"
                 + box("bridgy", "Bridge to the fediverse and Bluesky (new, edited and deleted posts)")
                 + box("mentions", "Send webmentions to linked pages")
                 + f"<label>WebSub hub <input name=websub value='{_e(s.get('websub') or '')}' placeholder=https://…></label>"
                 "<fieldset><legend>Replies, likes and boosts that come back</legend>"
-                + radio("", "Don't read them") + own
+                f"<label class=check><input type=checkbox name=read value=1{' checked' if got else ''}> "
+                "Read them, and show them in the app</label>"
+                + own
                 + radio("webmention.io", "webmention.io receives them (sign in there with your site first)")
                 + f"<label>Your domain at webmention.io <input name=domain value='{_e(domain)}'></label>"
                 "<label>webmention.io API token <input name=token type=password autocomplete=off "
                 f"placeholder='{'(saved: leave blank to keep it)' if s.get('token') else ''}'></label>"
-                f"<label>Or name another receiver <input name=webmention value='"
+                "<p class=muted>Replies on your site:</p>"
+                + shows("choose", "Only those I choose") + shows("all", "Every reply, except those I hide")
+                + f"<label>Or don't read them, and only name a receiver <input name=webmention value='"
                 f"{_e(s.get('webmention') or '') if not got else ''}' placeholder=https://…></label>"
                 "</fieldset><button>Save</button></form>")
 
@@ -1876,7 +1883,7 @@ class Web:
         from microblog import syndication
 
         p, was = acct.p, acct.p.app.settings()["syndication"]
-        how = form.get("receive") or ""
+        how = (form.get("receive") or "") if form.get("read") == "1" else ""
         got = {"webmention": form.get("webmention", "")}
         if how == "own":
             if self.host is None or "/webmention" not in self.roles:
@@ -1890,7 +1897,12 @@ class Web:
             got = syndication.webmention_io(form.get("domain") or urllib.parse.urlsplit(acct.site).hostname or "",
                                             token)
         p.set_syndication(form.get("websub", ""), got["webmention"], form.get("bridgy") == "1",
-                          form.get("mentions") == "1", got.get("receive"), got.get("feed"), got.get("token"))
+                          form.get("mentions") == "1", got.get("receive"), got.get("feed"), got.get("token"),
+                          form.get("display") or None)
+        wm = self.roles.get("/webmention")
+        if wm is not None and self.host is not None:  # (the server's receiver takes this site's only if chosen)
+            name = self.host.site_name(parse_identity(acct.identity)) or acct.name
+            wm.enable(name, how == "own")
 
     def _labelers(self, acct: Account, sess: Session) -> str:
         p = acct.p

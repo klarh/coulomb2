@@ -7,8 +7,9 @@ sites and by Bridgy Fed (which turns fediverse activity into webmentions).
 
 The feed is the same jf2 webmention.io answers, so an account's app reads
 either receiver alike (`microblog.fediverse`). An account chooses this one in
-its settings (its pages then name it); the receiver accepts mentions of any
-site hosted here, since what an account chose is in its sealed box.
+its settings (its pages then name it), and its server turns the receiver on
+for its site (`enable`); for any other site here it answers 404, and turning
+it off drops what was kept.
 
 Each webmention is checked when it arrives: the source is fetched (https, a
 public address checked on the connection, at most 3 redirects, each checked
@@ -259,11 +260,25 @@ class Webmentions(Service):
         if host is None:
             return None
         site = host._site_of_name(name)
-        if site is None:
+        if site is None or self.kv.getc(NS, f"on/{host.resolve(name)}") is None:
             return None
         if self.moderation is not None and site.get("iid") and self.moderation.suspended(site["iid"]):
             return None
         return site
+
+    def enable(self, name: str, on: bool = True):
+        """Receive for this site (its account chose this receiver), or stop: what was kept goes."""
+        store = self.host.resolve(name) if self.host is not None else name
+        if on:
+            self.kv.putc(NS, f"on/{store}", True)
+            return
+        self.kv.delete(NS, f"on/{store}")
+        for prefix in (f"i/{name}/", f"s/{name}/", f"t/{name}/"):
+            for k, _ in list(self.kv.scan(NS, prefix)):
+                self.kv.delete(NS, k)
+
+    def enabled(self, name: str) -> bool:
+        return self._site(name) is not None
 
     def _bases(self, name: str) -> tuple[str, ...]:
         host = self.host

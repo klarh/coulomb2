@@ -436,16 +436,18 @@ class Microblog:
 
     def set_syndication(self, websub: str | None = None, webmention: str | None = None,
                         bridgy: bool = False, mentions: bool = False, receive: str | None = None,
-                        feed: str | None = None, token: str | None = None):
+                        feed: str | None = None, token: str | None = None, display: str | None = None):
         """Turn the open-web pieces on or off (all off by default): a WebSub hub
         to ping, a webmention receiver to name, sending new, edited and deleted
         posts to Bridgy Fed, and webmentions to the pages posts link to
         (`mentions`). `receive`: where replies that come back are read from
         ("own": this server's receiver, "webmention.io"; None: nowhere), with
         its jf2 `feed` and read `token` (`syndication.own_receiver`,
-        `syndication.webmention_io` give all three with the receiver's address)."""
+        `syndication.webmention_io` give all three with the receiver's address).
+        `display`: which of the replies read my site shows: "choose" (those I choose,
+        the default) or "all" (every one but those I hide)."""
         new = syndication.clean({"websub": websub, "webmention": webmention, "bridgy": bridgy, "mentions": mentions,
-                                 "receive": receive, "feed": feed, "token": token})
+                                 "receive": receive, "feed": feed, "token": token, "display": display})
         was = self.settings()["syndication"]
         if (new.get("bridgy") or new.get("mentions")) and not (was.get("bridgy") or was.get("mentions")):
             self.store.set_state("syndication.sent_upto", self._newest_post_ms())  # (from now on, not the past)
@@ -455,6 +457,8 @@ class Microblog:
             self.store.set_state(fediverse.ITEMS, None)
         self._set_setting(syndication=new)
         self._syndication_config(new)
+        if not new.get("receive") and was.get("receive"):  # (not read any more: what my site shows goes too)
+            self.fediverse.unshow_all()
 
     def _syndication_config(self, s: dict):
         self.store.set_config("microblog.websub_hub", s.get("websub"))

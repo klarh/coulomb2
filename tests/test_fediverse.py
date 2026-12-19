@@ -159,7 +159,8 @@ def test_the_servers_receiver_from_receiving_to_the_site(server):
     alice.post("/app/post", text="what do you think?")
     _, home = alice.get("/app/")
     pid = re.search(r'id="p-(c1o[^"]+)"', home).group(1)
-    alice.post("/app/syndication", bridgy="1", receive="own", back="/app/settings/profile")
+    assert respond_get_status(server, "/wm/alice/mentions.jf2") == 404  # (not chosen: not received)
+    alice.post("/app/syndication", bridgy="1", read="1", receive="own", back="/app/settings/profile")
     acct = server.web.accounts["alice"]
     s = acct.run(lambda: acct.p.app.settings()["syndication"])
     assert s["receive"] == "own" and s["feed"] == BASE + "wm/alice/mentions.jf2"
@@ -198,7 +199,7 @@ def test_the_servers_receiver_from_receiving_to_the_site(server):
     assert "From elsewhere" in thread and "Show on my site" in thread
     alice.post("/app/fedi-show", id=pid, item=e["wm-id"], back="/app/post/" + pid)
     _, thread = alice.get("/app/post/" + pid)
-    assert "Hide from my site" in thread and 'class="card remote h-cite"' in thread
+    assert "Take off my site" in thread and 'class="card remote h-cite"' in thread
     acct.run(acct.p.flush)
     site = server.roles["/host"].serve("alice/" + target.split("/s/alice/")[1])[2].decode()
     assert 'class="card remote h-cite"' in site and "Hi there" in site and "https://m.example/@bob/9" in site
@@ -226,6 +227,7 @@ def respond_get(server, path):
 def test_the_receiver_limits_what_one_source_can_make_it_fetch(server):
     signup(server, "alice")
     wm = server.roles["/webmention"]
+    wm.enable("alice")
     fetched = []
     wm.fetch = lambda url: fetched.append(url) or (410, b"")
     for i in range(40):
@@ -303,3 +305,70 @@ def test_settings_check_what_they_are_given():
     own = syndication.clean(syndication.own_receiver("http://localhost:8080", "alice"))
     assert own["receive"] == "own" and own["feed"] == "http://localhost:8080/wm/alice/mentions.jf2"
     assert syndication.clean({"receive": "own"}) == {}  # (no feed: nothing to read)
+
+
+def test_reading_is_each_accounts_choice_and_each_reply_can_be_hidden(server):
+    alice = signup(server, "alice")
+    alice.post("/app/post", text="thoughts?")
+    _, home = alice.get("/app/")
+    pid = re.search(r'id="p-(c1o[^"]+)"', home).group(1)
+    acct = server.web.accounts["alice"]
+    alice.post("/app/syndication", bridgy="1", read="1", receive="own", display="all", back="/app/settings/profile")
+    assert acct.run(lambda: acct.p.app.settings()["syndication"]["display"]) == "all"
+    acct.run(acct.p.flush)
+    target = BASE + "s/alice/" + post_path(parse_object(pid))
+    wm = server.roles["/webmention"]
+    pages = {}
+    wm.fetch = lambda url: (200, pages[url].encode()) if url in pages else (410, b"")
+    for i, who in ((1, "bob"), (2, "bob"), (3, "carol")):
+        src = f"https://fed.example/c/{i}"
+        pages[src] = (REPLY.format(t=target).replace("@bob", "@" + who).replace(">Bob<", f">{who.title()}<")
+                      .replace("/9", f"/{i}").replace("Hi ", f"Reply {i} "))
+        assert wm.receive("alice", src, target)[0] == 202
+
+    # "all": every reply is on my site as soon as it's read
+    alice.get("/app/notifications")
+    acct.run(acct.p.flush)
+    site = lambda: server.roles["/host"].serve("alice/" + target.split("/s/alice/")[1])[2].decode()
+    assert all(f"Reply {i} " in site() for i in (1, 2, 3))
+
+    # hide one: off my site, out of the app, and not shown again
+    items = acct.run(lambda: acct.p.fediverse_of(pid))
+    one = next(x for x in items if "Reply 1" in x["text"])
+    alice.post("/app/fedi-hide-item", item=one["id"], id=pid, back="/app/post/" + pid)
+    acct.run(acct.p.flush)
+    assert "Reply 1 " not in site() and "Reply 2 " in site()
+    _, thread = alice.get("/app/post/" + pid)
+    assert "Hidden: " in thread and "Unhide" in thread
+    acct.run(acct.p.app.fediverse._cache.clear)
+    alice.get("/app/post/" + pid)  # (read again: still hidden)
+    acct.run(acct.p.flush)
+    assert "Reply 1 " not in site()
+    assert "Reply 1" not in alice.get("/app/elsewhere")[1].split("<h2>Hidden")[0]
+
+    # everything from one author
+    two = next(x for x in acct.run(lambda: acct.p.fediverse_of(pid)) if "Reply 2" in x["text"])
+    alice.post("/app/fedi-hide-item", item=two["id"], id=pid, author="1", back="/app/post/" + pid)
+    acct.run(acct.p.flush)
+    assert "Reply 2 " not in site() and "Reply 3 " in site()
+    hidden = acct.run(acct.p.fediverse_hidden)
+    assert {"key": "https://m.example/@bob", "who": True} in hidden
+
+    # unhide: back on my site when it's next read
+    alice.post("/app/fedi-unhide", key=one["source"], back="/app/elsewhere")
+    acct.run(acct.p.app.fediverse._cache.clear)
+    alice.get("/app/post/" + pid)
+    acct.run(acct.p.flush)
+    assert "Reply 1 " not in site()  # (bob is still hidden as a whole)
+    alice.post("/app/fedi-unhide", key="https://m.example/@bob", back="/app/elsewhere")
+    acct.run(acct.p.app.fediverse._cache.clear)
+    alice.get("/app/post/" + pid)
+    acct.run(acct.p.flush)
+    assert "Reply 1 " in site() and "Reply 2 " in site()
+
+    # stop reading: off my site, and the server's receiver stops taking them for this site
+    alice.post("/app/syndication", bridgy="1", back="/app/settings/profile")
+    acct.run(acct.p.flush)
+    assert "Reply 3 " not in site()
+    assert respond_get_status(server, "/wm/alice/mentions.jf2") == 404
+    assert wm.receive("alice", "https://fed.example/c/1", target)[0] == 404

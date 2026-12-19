@@ -168,6 +168,9 @@ class Social(Part):
                        "Reported."),
             "fedi-show": (lambda: p().show_fediverse(form["id"], form["item"]) and None, "Shown on your site."),
             "fedi-hide": (lambda: p().hide_fediverse(form["remote"]), "No longer on your site."),
+            "fedi-hide-item": (lambda: p().hide_fediverse_item(form["item"], form.get("id") or None,
+                                                               form.get("author") == "1"), "Hidden."),
+            "fedi-unhide": (lambda: p().unhide_fediverse(form["key"]), "Shown again."),
             "elsewhere": (lambda: self._elsewhere_post(acct, form), "Posted."),
             **circle_actions(acct, form),
         }
@@ -357,9 +360,18 @@ class Social(Part):
                       else f" <a href='{_e(x['target'])}' rel=nofollow>{_e(render.short_url(x['target']))}</a>")
         text = f"<div class=text>{render.render_text(x['text'], None)}</div>" if x.get("text") else ""
         acts = [f"<a href='{_e(x['url'])}' rel='nofollow noopener noreferrer'>original</a>"]
+        if x.get("hidden"):  # (on my post's page: hidden ones show as a line, to unhide)
+            key = x["hidden"]
+            return (f"<section class='note elsewhere hidden'><p class=muted>Hidden: {name} {what}</p>"
+                    f"<div class=acts>{button(sess, 'fedi-unhide', 'Unhide', here, key=key)}</div></section>")
         if mine_post and x["kind"] == "reply":
-            acts.append(button(sess, "fedi-hide", "Hide from my site", here, remote=x["shown"]) if x.get("shown")
+            acts.append(button(sess, "fedi-hide", "Take off my site", here, remote=x["shown"]) if x.get("shown")
                         else button(sess, "fedi-show", "Show on my site", here, id=mine_post, item=x["id"]))
+        acts.append(button(sess, "fedi-hide-item", "Hide", here, item=x["id"], id=mine_post,
+                           tip="Out of the app and off your site, for good"))
+        if x["author"].get("url"):
+            acts.append(button(sess, "fedi-hide-item", "Hide everything from them", here, item=x["id"], id=mine_post,
+                               author="1", confirm=f"Hide everything from {who}?"))
         if x["kind"] in ("reply", "mention"):
             acts.append(button(sess, "elsewhere", "Like", here, what="like", url=x["url"]))
             acts.append(button(sess, "elsewhere", "Boost", here, what="repost", url=x["url"]))
@@ -394,8 +406,13 @@ class Social(Part):
         here = "/app/elsewhere"
         body = "".join(self._item_html(x, sess, here) for x in items) or (
             "" if intro else "<p class=muted>Nothing yet.</p>")
+        hidden = acct.p.fediverse_hidden()
+        rows = "".join(f"<tr><td>{'Everything from ' if h['who'] else ''}<a href='{_e(h['key'])}' rel=nofollow>"
+                       f"{_e(render.short_url(h['key']))}</a></td>"
+                       f"<td>{button(sess, 'fedi-unhide', 'Unhide', here, key=h['key'])}</td></tr>" for h in hidden)
         return (intro + body + "<h2>Reply to, like or boost a post elsewhere</h2>"
-                + self._elsewhere_form(sess, here))
+                + self._elsewhere_form(sess, here)
+                + (f"<h2>Hidden</h2><table>{rows}</table>" if rows else ""))
 
     def _notifications(self, acct: Account, sess: Session, query: dict) -> str:
         before = query.get("before", "")

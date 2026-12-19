@@ -157,13 +157,15 @@ class MicroblogAPI:
     @api(needs="settings")
     def set_syndication(self, websub: str = "", webmention: str = "", bridgy: bool = False,
                         mentions: bool = False, receive: str | None = None, feed: str | None = None,
-                        token: str | None = None):
+                        token: str | None = None, display: str | None = None):
         """Open-web pieces (all off by default): a WebSub hub, a webmention
         receiver, Bridgy Fed, and sending webmentions to linked pages. `receive`:
         where replies from the fediverse and other sites are read from ("own":
-        the server's receiver, "webmention.io"), with its jf2 `feed` and read `token`."""
+        the server's receiver, "webmention.io"; none: nothing is read or shown), with its jf2
+        `feed` and read `token`; `display`: which my site shows ("choose": those I choose,
+        "all": every one but those I hide)."""
         self.app.set_syndication(websub or None, webmention or None, bool(bridgy), bool(mentions),
-                                 receive or None, feed or None, token or None)
+                                 receive or None, feed or None, token or None, display or None)
         return self.preferences()
 
     @api(needs="read-private")
@@ -193,6 +195,23 @@ class MicroblogAPI:
     def hide_fediverse(self, remote: ObjectId):
         """Stop showing a reply from elsewhere on my site."""
         self.app.fediverse.hide(remote)
+
+    @api(needs="settings")
+    def hide_fediverse_item(self, item: str, eid: ObjectId | None = None, author: bool = False):
+        """Hide a reply, like, boost or mention from elsewhere (`author`: everything from its
+        author's address): out of the app, off my site, and not shown there again. Private."""
+        f = self.app.fediverse
+        f.hide_item(f.find(item, eid), author=bool(author))
+
+    @api(needs="settings")
+    def unhide_fediverse(self, key: str):
+        """Show what I hid again (by the key `fediverse_hidden` lists)."""
+        self.app.fediverse.unhide(key)
+
+    @api(read_only=True, needs="read-private")
+    def fediverse_hidden(self) -> list[dict]:
+        """What I hid from elsewhere: [{"key": an address, "who": whether it's an author's}]."""
+        return self.app.fediverse.hidden_list()
 
     @api(needs="post")
     def post_elsewhere(self, what: str, url: str, text: str = "") -> str:

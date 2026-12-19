@@ -4847,6 +4847,21 @@ itself). Both answer the same jf2 feed, so the app reads either alike.
   boosts and mentions from elsewhere; **From elsewhere** (`/app/elsewhere`) lists them all, with
   Like, Boost and Reply on each, and a form to reply to, like or boost any post by its address.
 
+**Each account's choice** (Matthew, 2026-12-19: reading what comes back is an option per account,
+like bridging out). Settings: "Read them, and show them in the app" (off by default: nothing is
+read, and the server's receiver answers 404 for the site), which receiver, and which replies the
+site shows, `display`: **"choose"** (only those I choose, the default) or **"all"** (every reply,
+shown as it's read, except those I hide). Turning reading off takes every reply from elsewhere off
+the site. The server's receiver takes a site's webmentions only while its account has chosen it
+(`Webmentions.enable`, set by the web app when the setting is saved); turning it off drops what
+was kept for that site.
+
+**Hiding** (`fediverse.hide_item`, `unhide`): any item (a reply, like, boost or mention), or
+everything from one author's address. What's hidden is in the box (`microblog.fedi-hidden@1`,
+private, every device): it's left out of Notifications and From elsewhere, shows as one "Hidden"
+line with **Unhide** under my post, is taken off my site, and isn't shown there again with
+"all". From elsewhere lists what's hidden, to unhide.
+
 **Showing a reply on my site** (`fediverse.show`): a `coulomb.microblog.remote@1` record of mine,
 linked `["reply", post]`, holding the reply's address, author's name and link, plain text and time,
 and which receiver it came from. It renders as a reply in the post's tree (`card remote h-cite`,
@@ -4855,7 +4870,9 @@ shallow device, and works on every page that shows replies. When the receiver no
 for that post (its sender deleted it), the app deletes the record the next time it reads that
 post. **Hide** deletes it. Likes and boosts are shown in the app only.
 
-**Not done:** a wake-up when something arrives (the app reads when a page is opened); counting
+**Not done:** hiding replies from coulomb accounts on my own posts (muting the account is the
+tool for now); an authenticated way for a device that isn't on the hosted web app to turn the
+server's receiver on; a wake-up when something arrives (the app reads when a page is opened); counting
 fediverse items in the unread badge; `@user@instance` mentions in posts; showing likes and boosts
 on the site; checking shown replies that nobody looks at again; a server-wide domain blocklist
 for the receiver; the native `activitypub` role (C.AP.5).

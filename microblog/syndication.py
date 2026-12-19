@@ -31,6 +31,7 @@ _URL_RE = re.compile(r"\bhttps?://[^\s<>\"']+[^\s<>\"'.,;:!?)\]]", re.IGNORECASE
 
 
 RECEIVERS = ("own", "webmention.io")  # where replies are read from (None: nowhere)
+DISPLAY = ("choose", "all")  # which replies from elsewhere my site shows: those I choose, or all but those I hide
 TOKEN_RE = re.compile(r"[A-Za-z0-9_-]{1,200}")
 URL_MAX = 2000
 
@@ -38,8 +39,10 @@ URL_MAX = 2000
 def clean(value: dict | None) -> dict:
     """The settings as stored: {"websub": hub URL, "webmention": receiver URL, "bridgy",
     "mentions": bool (send webmentions to linked pages), "receive": "own" | "webmention.io"
-    (where the app reads what came back), "feed": the receiver's jf2 feed, "token": its
-    read token (webmention.io's)}; what's off is left out. The own receiver may be on
+    (where the app reads what came back: absent, nothing is read or shown), "feed": the
+    receiver's jf2 feed, "token": its read token (webmention.io's), "display": "choose" (my
+    site shows the replies I choose) | "all" (every reply but those I hide)}; what's off is
+    left out. The own receiver may be on
     plain http (the account's own server, e.g. on a LAN); everything else is https."""
     value = value or {}
     out = {}
@@ -58,6 +61,7 @@ def clean(value: dict | None) -> dict:
             out[k] = True
     if receive and out.get("feed"):
         out["receive"] = receive
+        out["display"] = value.get("display") if value.get("display") in DISPLAY else "choose"
         token = value.get("token")
         if isinstance(token, str) and token.strip():
             if not TOKEN_RE.fullmatch(token.strip()):

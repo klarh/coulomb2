@@ -13,7 +13,15 @@ answer the same jf2 feed, so this module reads either alike:
     so what its senders deleted is gone too.
   * Showing a reply on my site is my own record (`schema.remote`): published,
     signed, routed like any reply. When its sender deletes it (it's no longer in
-    the receiver's answer about that post), it's deleted here too.
+    the receiver's answer about that post), it's deleted here too. Which ones: those
+    I choose ("display": "choose", the default), or every reply but those I hide
+    ("all": shown as they're read).
+  * Hiding one (any item: a reply, like, boost or mention) is private, in the box
+    (every device): it's left out of the app's lists and taken off my site, and in
+    "all" it isn't shown again. Hiding everyone from one address is the same, by
+    the author's address.
+  * Reading is each account's choice: with no receiver chosen nothing is read or
+    shown, and turning it off takes what my site showed off it.
 
 Items are other people's words: they're kept as plain text, capped, and shown
 from escaped text; their pictures are never fetched."""
@@ -27,6 +35,8 @@ from datetime import datetime
 
 from coulomb.transport import FetchError
 
+HIDDEN = "microblog.fedi-hidden@1"  # in the box: {"key": an item's source or url, or an author's address, "who": bool}
+HIDDEN_MAX = 10_000
 ITEMS, SINCE = "fediverse.items", "fediverse.since"  # (device state: the newest items, and where reading stopped)
 ITEMS_MAX = 500  # items this device keeps for the list
 PAGE = 100  # items asked for at a time
@@ -153,11 +163,14 @@ class Fediverse:
                 break
         store.set_state(ITEMS, items[-ITEMS_MAX:])
         store.set_state(SINCE, since)
+        if new and s.get("display") == "all":
+            self._show_new([x for x in items[-new:] if x["kind"] == "reply"], s)
         return new
 
     def recent(self, n: int = 50) -> list[dict]:
         """The newest items this device has read, newest first, each with whether I show it."""
-        items = list(reversed((self.app.store.state(ITEMS) or [])[-n:]))
+        hidden = self.hidden()
+        items = [x for x in reversed(self.app.store.state(ITEMS) or []) if not self._is_hidden(x, hidden)][:n]
         shown = self._shown_sources()
         return [{**x, "shown": x["source"] in shown or x["url"] in shown} for x in items]
 
@@ -169,8 +182,10 @@ class Fediverse:
 
     def for_post(self, eid: bytes, fresh: bool = False) -> list[dict] | None:
         """What a post of mine got, oldest first, each with "shown" (the remote record's id,
-        when I show it on my site); None if it can't be read now. Replies I show whose
-        senders have deleted them are deleted here too."""
+        when I show it on my site) and "hidden" (what I hid it by, if I did); None if it can't
+        be read now.
+        Replies I show whose senders have deleted them are deleted here too; with
+        "display": "all", replies not shown yet (and not hidden) are shown."""
         s, url = self._settings(), self.post_url(eid)
         if not s or url is None:
             return []
@@ -186,8 +201,11 @@ class Fediverse:
             self._cache[url] = (time.monotonic(), items)
             if len(items) < PAGE:
                 self._follow_deletes(eid, items, via(s))
-        shown = self._shown(eid)
-        return [{**x, "shown": shown.get(x["source"]) or shown.get(x["url"])} for x in items]
+            if s.get("display") == "all":
+                self._show_new([x for x in items if x["kind"] == "reply"], s)
+        shown, hidden = self._shown(eid), self.hidden()
+        return [{**x, "shown": shown.get(x["source"]) or shown.get(x["url"]), "hidden": self._is_hidden(x, hidden)}
+                for x in items]
 
     def _remotes(self, eid: bytes | None = None):
         """My remote records (all, or those under post `eid`): live entities."""
@@ -223,11 +241,102 @@ class Fediverse:
             if e.record.get("via") == where and not ({e.record.get("source"), e.record.get("url")} & have):
                 self.app.repo.delete(e.id)
 
+    # --- hiding (private: in the box, every device) ---------------------------------------------
+
+    def hidden(self) -> dict[str, bool]:
+        """What I hid: {key: whether it's an author's address (everything from them)}."""
+        return {r["key"]: bool(r.get("who")) for _, r in self.app._box(HIDDEN) if isinstance(r.get("key"), str)}
+
+    @staticmethod
+    def _is_hidden(x: dict, hidden: dict) -> str | None:
+        """The key I hid it by (its source or address, or its author's address), or None."""
+        return next((k for k in (x["source"], x["url"], x["author"].get("url")) if k and k in hidden), None)
+
+    def hide_item(self, item: dict, author: bool = False):
+        """Hide an item from elsewhere (or, `author`, everything from its author's address): out of
+        the app's lists, and off my site if I showed it. Private (the box)."""
+        from .syndication import web_url
+
+        key = web_url(item["author"].get("url")) if author else item["source"]
+        if key is None:
+            raise ValueError("there's no address to hide them by")
+        if key not in self.hidden():
+            if len(self.app._box(HIDDEN)) >= HIDDEN_MAX:
+                raise ValueError("too many hidden: unhide some first")
+            self.app._private().put({"type": HIDDEN, "key": key, **({"who": True} if author else {})})
+        keys = {key} if author else {item["source"], item["url"]}
+        for e in list(self._remotes()):
+            if {e.record.get("source"), e.record.get("url")} & keys or \
+                    author and (e.record.get("who") or {}).get("url") == key:
+                self.app.repo.delete(e.id)
+        self._cache.clear()
+
+    def find(self, item_id: str, eid: bytes | None = None) -> dict:
+        """An item by its id: among what a post of mine got (`eid`), else what was read lately."""
+        items = (self.for_post(eid) or []) if eid is not None else (self.app.store.state(ITEMS) or [])
+        got = next((x for x in items if x["id"] == item_id), None)
+        if got is None:
+            raise ValueError("no such item")
+        return got
+
+    def unhide(self, key: str):
+        """Show it again (with "display": "all", on my site too, when it's next read)."""
+        for eid, r in self.app._box(HIDDEN):
+            if r.get("key") == key:
+                self.app._private().delete(eid)
+        self._cache.clear()
+
+    def hidden_list(self) -> list[dict]:
+        return [{"key": k, "who": w} for k, w in self.hidden().items()]
+
+    def unshow_all(self):
+        """Take every reply from elsewhere off my site (reading was turned off)."""
+        for e in list(self._remotes()):
+            self.app.repo.delete(e.id)
+        self._cache.clear()
+
+    def _show_new(self, replies: list[dict], s: dict):
+        """"display": "all": show the replies to my public posts not shown or hidden yet."""
+        from coulomb.ids import parse_object
+
+        from .views import post_path
+
+        base = self.app.store.config("microblog.base_url")
+        if not base or not replies:
+            return
+        hidden, shown = self.hidden(), self._shown_sources()
+        for x in replies:
+            if self._is_hidden(x, hidden) or x["source"] in shown or x["url"] in shown:
+                continue
+            rest = x["target"][len(base):] if x["target"].startswith(base) else ""
+            if not (rest.startswith("post/") and rest.endswith(".html")):
+                continue
+            try:
+                eid = parse_object(rest[len("post/"):-len(".html")])
+            except ValueError:
+                continue
+            if self._showable(eid) and post_path(eid) == rest:
+                self._create(eid, x, s)
+                shown.add(x["source"])
+
+    def _showable(self, eid: bytes) -> bool:
+        from . import schema
+
+        e = self.app.store.entity(eid)
+        return (e is not None and e.owner == self.app.me and e.live and (e.record or {}).get("type") in schema.WRITTEN
+                and self.app.circle_posts.of(eid) is None)
+
+    def _create(self, eid: bytes, item: dict, s: dict) -> bytes:
+        from . import schema
+        from .schema import first_oid
+
+        e = self.app.store.entity(eid)
+        rec = schema.remote(eid, first_oid(e.record, "root") or eid, {**item, "via": via(s)})
+        return self.app.repo.create(rec)
+
     def show(self, eid: bytes, item_id: str) -> bytes:
         """Show a reply from elsewhere under my post on my site (`schema.remote`): published,
         and deleted again when its sender deletes it."""
-        from . import schema
-
         if self.app.circle_posts.of(eid) is not None or self.app.store.entity(eid) is None:
             raise ValueError("only replies to my public posts can be shown")
         items = self.for_post(eid, fresh=True)
@@ -238,18 +347,16 @@ class Fediverse:
             raise ValueError("no such reply")
         if item["shown"]:
             return item["shown"]
-        e = self.app.store.entity(eid)
-        if e.owner != self.app.me or not e.live or (e.record or {}).get("type") not in schema.WRITTEN:
+        if not self._showable(eid):
             raise ValueError("only replies to my own posts can be shown")
-        from .schema import first_oid
-
-        root = first_oid(e.record, "root") or eid
-        rec = schema.remote(eid, root, {**item, "via": via(self._settings())})
+        if item["hidden"]:
+            self.unhide(item["source"])
         self._cache.pop(self.post_url(eid) or "", None)
-        return self.app.repo.create(rec)
+        return self._create(eid, item, self._settings())
 
     def hide(self, remote_id: bytes):
-        """Stop showing a reply from elsewhere (its record is deleted)."""
+        """Stop showing a reply from elsewhere on my site (its record is deleted; with "display":
+        "all", it's hidden too, so it isn't shown again)."""
         from coulomb.ids import owner_of
 
         from .schema import REMOTE
@@ -257,4 +364,9 @@ class Fediverse:
         e = self.app.store.entity(remote_id)
         if owner_of(remote_id) != self.app.me or e is None or (e.record or {}).get("type") != REMOTE:
             raise ValueError("not a reply from elsewhere that I show")
+        if self._settings().get("display") == "all" and isinstance(e.record.get("source"), str):
+            key = e.record["source"]
+            if key not in self.hidden():
+                self.app._private().put({"type": HIDDEN, "key": key})
         self.app.repo.delete(remote_id)
+        self._cache.clear()
