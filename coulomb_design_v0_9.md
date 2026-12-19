@@ -4919,3 +4919,14 @@ it. Decided with Matthew: drop it, and keep what works for every site.
 - Internal names (`microblog/fediverse.py`, the `fedi-*` actions, the `fediverse.*` device state)
   keep their names; the words people read say "other sites".
 
+After a first real test on `social.mspells.app` (a gist sent by curl):
+
+- **Coulomb's words.** On items from other sites the actions are Reply and **Repost** (not
+  "Boost"), and there is no Like: coulomb's own answer is an emoji reaction, which has no web
+  equivalent. A `like` web post can still be made through the API; the app doesn't offer it.
+- **A post's public address.** Each of my public posts in the app links to its page on my site
+  ("Public page"), to share it or to name it as a webmention's target.
+- **Plain-text sources.** A source that isn't HTML counts as a mention when its text names the
+  target's address, as the Webmention spec suggests for plain text (`webmention.parse_text`); an
+  HTML source must still link to it.
+

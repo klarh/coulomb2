@@ -6,7 +6,7 @@ turns it on (`MicroblogApp.set_syndication`):
   * Webmention: pages name a receiver (one the user signs up for, e.g.
     webmention.io: a static site can't receive), and new posts notify the pages
     they link to, which can show the post as a reply or mention.
-  * Receiving: replies, likes and boosts from other sites come back as webmentions to a receiver,
+  * Receiving: replies, likes and reposts from other sites come back as webmentions to a receiver,
     either this server's own (`coulomb.webmention`) or webmention.io; the app
     reads what it got from the receiver's jf2 feed (`microblog.fediverse`).
 
@@ -82,7 +82,7 @@ def own_receiver(server: str, site: str) -> dict:
 
 
 def web_url(url) -> str | None:
-    """A post's address elsewhere (what a reply, like or boost of a web page names), or None."""
+    """A post's address elsewhere (what a reply, like or repost of a web page names), or None."""
     if not isinstance(url, str):
         return None
     url = url.strip()

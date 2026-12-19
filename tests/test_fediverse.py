@@ -1,8 +1,8 @@
 """Other sites, two ways, by webmention (design C.AP): new and edited posts
-tell the pages they link to or act on; replies, likes and boosts that come
+tell the pages they link to or act on; replies, likes and reposts that come
 back are received (this server's own receiver, or webmention.io's feed),
 shown in the app, and the ones the author chooses are shown on the site;
-posts can reply to, like and boost a post elsewhere."""
+posts can reply to, like and repost a post elsewhere."""
 
 import json
 import re
@@ -92,7 +92,7 @@ def test_a_site_that_had_bridgy_fed_on_loses_it(world, alice):
 
 # --- out: acting on posts elsewhere -----------------------------------------------------------
 
-def test_reply_like_and_boost_a_post_elsewhere(world, alice):
+def test_reply_like_and_repost_a_post_elsewhere(world, alice):
     there = "https://mastodon.example/@bob/1"
     r = alice.post("good point", web=("reply", there))
     lk = alice.post("", web=("like", there))
@@ -204,6 +204,8 @@ def test_the_servers_receiver_from_receiving_to_the_site(server):
     assert "From elsewhere" in notes and "Bob</a> replied" in notes and "Hi there" in notes
     _, thread = alice.get("/app/post/" + pid)
     assert "From elsewhere" in thread and "Show on my site" in thread
+    assert f"href='{target}'" in thread and "Public page" in thread  # (my post's public address, to share)
+    assert "Boost" not in thread and "value='like'" not in thread  # (coulomb's words: Repost, no Like)
     alice.post("/app/fedi-show", id=pid, item=e["wm-id"], back="/app/post/" + pid)
     _, thread = alice.get("/app/post/" + pid)
     assert "Take off my site" in thread and 'class="card remote h-cite"' in thread
@@ -212,7 +214,19 @@ def test_the_servers_receiver_from_receiving_to_the_site(server):
     assert 'class="card remote h-cite"' in site and "Hi there" in site and "https://m.example/@bob/9" in site
     assert "1 reply" in site
 
-    # its sender deletes it: Bridgy Fed sends the webmention again, the source answers 410
+    # a plain-text source that names the post's address: a mention (as the spec suggests)
+    pages["https://text.example/note.txt"] = f"I wrote about this: {target}."
+    status, _, msg = send("https://text.example/note.txt", target)
+    assert status == 202, msg
+    pages["https://text.example/other.txt"] = "nothing about it"
+    assert send("https://text.example/other.txt", target)[0] == 400
+    got = [x for x in json.loads(respond_get(server, "/wm/alice/mentions.jf2"))["children"]
+           if x["url"] == "https://text.example/note.txt"]
+    assert [x["wm-property"] for x in got] == ["mention-of"]
+    del pages["https://text.example/note.txt"]
+    assert send("https://text.example/note.txt", target)[2] == b"deleted"
+
+    # its sender deletes it: the webmention comes again, and the source answers 410
     del pages[src]
     assert send(src, target)[2] == b"deleted"
     assert json.loads(respond_get(server, "/wm/alice/mentions.jf2"))["children"] == []
@@ -221,6 +235,15 @@ def test_the_servers_receiver_from_receiving_to_the_site(server):
     assert 'class="card remote' not in thread
     acct.run(acct.p.flush)
     assert "Hi there" not in server.roles["/host"].serve("alice/" + target.split("/s/alice/")[1])[2].decode()
+
+
+def test_plain_text_sources():
+    from coulomb.webmention import parse_text
+
+    assert parse_text(f"see {T}.", "https://a.example/n.txt", T)["wm-property"] == "mention-of"
+    assert parse_text(f"see ({T})", "https://a.example/n.txt", T) is not None
+    assert parse_text("see https://alice.example/post/y.html", "https://a.example/n.txt", T) is None
+    assert parse_text(f"<p>see {T}</p>", "https://a.example/n.html", T) is None  # (HTML must link to it)
 
 
 def respond_get(server, path):

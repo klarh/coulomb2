@@ -34,7 +34,7 @@ NOTE = {"reply": "replied", "quote": "quoted you", "mention": "mentioned you", "
 
 
 WEB_NOTE = {"reply": ("replying to", "u-in-reply-to"), "like": ("❤️ liked", "u-like-of"),
-            "repost": ("↻ boosted", "u-repost-of")}  # (a post acting on a page elsewhere: C.AP)
+            "repost": ("↻ reposted", "u-repost-of")}  # (a post acting on a page elsewhere: C.AP)
 
 
 def short_url(url: str) -> str:

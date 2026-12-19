@@ -1,4 +1,4 @@
-"""Replies, likes and boosts from elsewhere (design C.AP): what other sites send
+"""Replies, likes and reposts from elsewhere (design C.AP): what other sites send
 to the account's webmention receiver (IndieWeb sites, and services such as Brid.gy
 that turn Mastodon or Bluesky replies into webmentions), read back from that
 receiver's jf2 feed.
@@ -17,7 +17,7 @@ answer the same jf2 feed, so this module reads either alike:
     the receiver's answer about that post), it's deleted here too. Which ones: those
     I choose ("display": "choose", the default), or every reply but those I hide
     ("all": shown as they're read).
-  * Hiding one (any item: a reply, like, boost or mention) is a presentation record
+  * Hiding one (any item: a reply, like, repost or mention) is a presentation record
     of mine about its address saying "hidden" (the curator layer, like any): it's left
     out of the app's lists, taken off my site, and in "all" it isn't shown again.
     Hiding everyone from one address is the same about the author's address ("all").

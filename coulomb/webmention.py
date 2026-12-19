@@ -1,5 +1,5 @@
 """The webmention receiver (`--roles webmention`, design C.AP.4): replies,
-likes, boosts and mentions of the sites this server hosts, sent by other
+likes, reposts and mentions of the sites this server hosts, sent by other
 sites (and by services such as Brid.gy, which turns Mastodon and Bluesky
 replies into webmentions).
 
@@ -14,8 +14,8 @@ it off drops what was kept.
 
 Each webmention is checked when it arrives: the source is fetched (https, a
 public address checked on the connection, at most 3 redirects, each checked
-again, 1 MB), it must link to the target, and its microformats (h-entry) say
-what it is: a reply, like, boost, bookmark or mention, by whom, its text.
+again, 1 MB), it must link to the target (or, plain text, name its address:
+a mention), and its microformats (h-entry) say what it is: a reply, like, repost, bookmark or mention, by whom, its text.
 Sent again, it's checked again: changed, it's updated; gone (404/410), it's
 deleted. Only the plain text is kept (capped), never markup or pictures.
 
@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import urllib.parse
 from datetime import UTC, datetime
 from html.parser import HTMLParser
@@ -163,6 +164,22 @@ def _same(a: str | None, b: str) -> bool:
         u = u.split("#", 1)[0]
         return u.removesuffix("/")
     return a is not None and norm(a) == norm(b)
+
+
+_HTML_RE = re.compile(r"<\s*(?:!doctype|html|head|body|a|p|div|span|article|meta|link)\b", re.IGNORECASE)
+_TEXT_URL_RE = re.compile(r"https?://[^\s<>\"']+")
+
+
+def parse_text(text: str, source: str, target: str) -> dict | None:
+    """A plain-text source (not HTML): a mention if the target's address is in it, as
+    the Webmention spec suggests for plain text; else None."""
+    if _HTML_RE.search(text[:4096]):
+        return None
+    for u in _TEXT_URL_RE.findall(text):
+        if _same(u.rstrip(".,;:!?)]}"), target):
+            return {"type": "entry", "url": source, "wm-property": "mention-of",
+                    "author": {"type": "card", "name": ""}, "content": {"text": ""}}
+    return None
 
 
 def parse(html: str, source: str, target: str) -> dict | None:
@@ -339,7 +356,8 @@ class Webmentions(Service):
             return 200, "deleted" if gone else "the source is gone"
         if status != 200:
             return 400, f"the source answered {status}"
-        entry = parse(body.decode("utf-8", "replace"), source, target)
+        text = body.decode("utf-8", "replace")
+        entry = parse(text, source, target) or parse_text(text, source, target)
         if entry is None:
             gone = self._drop(name, sid)
             return (200, "deleted: the source no longer links to the target") if gone else \

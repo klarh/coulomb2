@@ -253,7 +253,7 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
         {"state": "ok" | "deleted" | "missing", "id", "owner", "kind": "post" | "article" |
         "repost", "name", "avatar", "created", "edited", "title", "text", "tags", "at" ({handle: identity}),
         "embeds" (with their look keys), "hints", "syntax", "reply_to", "reply_name", "quote",
-        "target" (a repost's post), "web" (a page elsewhere it replies to, likes or boosts:
+        "target" (a repost's post), "web" (a page elsewhere it replies to, likes or reposts:
         {"rel", "url"})}; a reply from elsewhere I show ("kind": "remote") has "remote":
         {"url", "author_url", "text", "at"} instead (design C.AP.3)."""
         e = ctx.entity(eid)

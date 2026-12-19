@@ -170,7 +170,7 @@ class MicroblogAPI:
 
     @api(needs="read-private")
     def fediverse(self, n: int = 50, refresh: bool = True) -> list[dict]:
-        """Replies, likes, boosts and mentions from other sites (webmentions), newest first: [{"id", "kind", "target", "source", "url", "author":
+        """Replies, likes, reposts and mentions from other sites (webmentions), newest first: [{"id", "kind", "target", "source", "url", "author":
         {"name", "url"}, "text", "at", "shown"}]. `refresh`: read the receiver first."""
         if refresh:
             self.app.fediverse.refresh()
@@ -205,7 +205,7 @@ class MicroblogAPI:
     @api(needs="settings")
     def hide_fediverse_item(self, item: str, eid: ObjectId | None = None, author: bool = False,
                             public: bool = True):
-        """Hide a reply, like, boost or mention from elsewhere (`author`: everything from its
+        """Hide a reply, like, repost or mention from elsewhere (`author`: everything from its
         author's address): out of the app, off my site and not shown there again (a public
         presentation record about its address), or (`public` false) out of my app only."""
         f = self.app.fediverse
@@ -224,7 +224,7 @@ class MicroblogAPI:
 
     @api(needs="post")
     def post_elsewhere(self, what: str, url: str, text: str = "") -> str:
-        """Reply to ("reply"), like ("like") or boost ("repost") a post elsewhere, such as
+        """Reply to ("reply"), like ("like") or repost ("repost") a post elsewhere, such as
         someone's blog post, by its address: a public post of mine that names it (sent there
         as a webmention when sending webmentions to linked pages is turned on)."""
         return object_text(self.app.post(text, web=(what, url)))

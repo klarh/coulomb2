@@ -1863,7 +1863,7 @@ class Web:
                 "<input type=hidden name=back value=/app/settings/profile>"
                 + box("mentions", "Tell the pages my posts link to or reply to (webmentions)")
                 + f"<label>WebSub hub <input name=websub value='{_e(s.get('websub') or '')}' placeholder=https://…></label>"
-                "<fieldset><legend>Replies, likes and boosts from other sites (webmentions)</legend>"
+                "<fieldset><legend>Replies, likes, reposts and mentions from other sites (webmentions)</legend>"
                 f"<label class=check><input type=checkbox name=read value=1{' checked' if got else ''}> "
                 "Read them, and show them in the app</label>"
                 + own

@@ -76,7 +76,7 @@ def post(text: str, reply_to: bytes | None = None, root: bytes | None = None, qu
          mentions: list[bytes] = (), embeds: list[dict] = (), at: dict[str, bytes] | None = None,
          hints: dict | None = None, web: tuple[str, str] | None = None) -> dict:
     """`mentions`, `at`: the core's (`coulomb.mentions.attach`); `hints`: how it looks (look.py);
-    `web`: (what, url): this post replies to, likes or boosts ("reply", "like", "repost") a
+    `web`: (what, url): this post replies to, likes or reposts ("reply", "like", "repost") a
     page elsewhere, such as someone's blog post (rendered as u-in-reply-to, u-like-of or
     u-repost-of, and sent there as a webmention: design C.AP)."""
     from .look import check_hints
@@ -88,7 +88,7 @@ def post(text: str, reply_to: bytes | None = None, root: bytes | None = None, qu
     if web is not None:
         what, url = web
         if what not in WEB_RELS or web_url(url) is None:
-            raise ValueError("a reply, like or boost of a page names it by its http(s) address")
+            raise ValueError("a reply, like or repost of a page names it by its http(s) address")
         if reply_to is not None:
             raise ValueError("a post replies to one thing")
         links.append([WEB_RELS[what], web_url(url)])

@@ -16,6 +16,7 @@ from microblog import render
 from microblog.look import COLLAPSE, FITS
 from microblog.schema import ARTICLE_MAX, REACTION_MAX, TITLE_MAX
 from microblog.text import esc
+from microblog.views import post_path
 
 from . import web_look
 from .directory import Directory
@@ -343,18 +344,18 @@ class Social(Part):
 
     def _elsewhere_post(self, acct: Account, form: dict):
         what, url = form.get("what", ""), (form.get("url") or "").strip()
-        if what not in ("reply", "like", "repost"):
-            raise ValueError("reply, like or boost")
+        if what not in ("reply", "repost"):  # (no like: coulomb has reactions, which don't carry over to the web)
+            raise ValueError("reply or repost")
         if what == "reply" and not _text(form, "text").strip():
             raise ValueError("write something first")
         acct.p.post_elsewhere(what, url, _text(form, "text") if what == "reply" else "")
 
     def _item_html(self, x: dict, sess: Session, here: str, mine_post: str = "") -> str:
-        """One reply, like, boost or mention from elsewhere, with what I can do with it."""
+        """One reply, like, repost or mention from elsewhere, with what I can do with it."""
         who = x["author"].get("name") or "someone"
         name = (f"<a href='{_e(x['author']['url'])}' rel=nofollow>{_e(who)}</a>" if x["author"].get("url")
                 else _e(who))
-        what = {"reply": "replied", "like": "liked", "repost": "boosted", "mention": "mentioned",
+        what = {"reply": "replied", "like": "liked", "repost": "reposted", "mention": "mentioned",
                 "bookmark": "bookmarked"}.get(x["kind"], x["kind"])
         target = ""
         if not mine_post:
@@ -378,8 +379,8 @@ class Social(Part):
             acts.append(button(sess, "fedi-hide-item", "Hide everything from them", here, item=x["id"], id=mine_post,
                                author="1", confirm=f"Hide everything from {who}?"))
         if x["kind"] in ("reply", "mention"):
-            acts.append(button(sess, "elsewhere", "Like", here, what="like", url=x["url"]))
-            acts.append(button(sess, "elsewhere", "Boost", here, what="repost", url=x["url"]))
+            acts.append(button(sess, "elsewhere", "Repost", here, what="repost", url=x["url"],
+                               tip="A post on your site that reposts this page"))
             acts.append(f"<details class=inline><summary>Reply</summary>{self._elsewhere_form(sess, here, x['url'])}"
                         "</details>")
         when = f" <span class=muted>{stamp(x['at'])}</span>" if x.get("at") else ""
@@ -387,21 +388,21 @@ class Social(Part):
                 f"<div class=acts>{' '.join(acts)}</div></section>")
 
     def _elsewhere_form(self, sess: Session, back: str, url: str = "") -> str:
-        """Reply to, like or boost a post elsewhere (on another site) by its address."""
+        """Reply to or repost a post elsewhere (on another site) by its address."""
         fixed = f"<input type=hidden name=url value='{_e(url)}'><input type=hidden name=what value=reply>" if url else (
             "<label>Its address <input name=url required placeholder=https://…></label>"
-            "<label>What <select name=what><option value=reply>Reply</option><option value=like>Like</option>"
-            "<option value=repost>Boost</option></select></label>")
+            "<label>What <select name=what><option value=reply>Reply</option>"
+            "<option value=repost>Repost</option></select></label>")
         return (f"<form method=post action=/app/elsewhere class=compose>{csrf(sess)}"
                 f"<input type=hidden name=back value='{_e(back)}'>{fixed}"
-                "<textarea name=text rows=2 maxlength=5000 placeholder='Your reply (a like or boost needs none)'>"
+                "<textarea name=text rows=2 maxlength=5000 placeholder='Your reply (a repost needs none)'>"
                 "</textarea><div class=compose-bar><button>Post</button></div></form>")
 
     def _elsewhere(self, acct: Account, sess: Session) -> str:
         """Everything that came back from elsewhere, newest first, and a way to answer anything."""
         s = acct.p.app.settings()["syndication"]
         if not s.get("feed"):
-            intro = ("<p class=muted>Replies, likes and boosts from other sites show here once you choose to "
+            intro = ("<p class=muted>Replies, likes, reposts and mentions from other sites show here once you choose to "
                      "read them under <a href='/app/settings/profile'>Open web</a>.</p>")
             items = []
         else:
@@ -417,7 +418,7 @@ class Social(Part):
         told = "" if s.get("mentions") else (
             "<p class=muted>The other site only hears about it if you turn on telling linked pages under "
             "<a href='/app/settings/profile'>Open web</a>.</p>")
-        return (intro + body + "<h2>Reply to, like or boost a post elsewhere</h2>" + told
+        return (intro + body + "<h2>Reply to or repost a post elsewhere</h2>" + told
                 + self._elsewhere_form(sess, here)
                 + (f"<h2>Hidden</h2><table>{rows}</table>" if rows else ""))
 
@@ -939,6 +940,16 @@ class Links(render.Links):
             return ""
         return withheld_note(why) if why is not None else ""
 
+    def _public_page(self, c: dict, sealed: bool) -> str:
+        """My post's page on my public site (its address, to share or to name in a
+        webmention), or "" (someone else's, a circle's, a repost)."""
+        if sealed or not c.get("mine") or c.get("kind") == "repost" or self.acct is None or not self.acct.site:
+            return ""
+        try:
+            return self.acct.site + post_path(parse_object(c["id"]))
+        except ValueError:
+            return ""
+
     def _can(self) -> dict:
         """What the viewer can do with others' cards (the directory's cards don't say)."""
         if not hasattr(self, "_can_cache"):
@@ -1018,6 +1029,9 @@ class Links(render.Links):
             acts.append(button(sess, "unrepost" if c.get("reposted") else "repost",
                                ("Reposted" if c.get("reposted") else "Repost") + _n(n.get("repost")), here, id=cid))
         acts.append(f"<a href='/app/quote/{urllib.parse.quote(cid)}'>Quote</a>")
+        page = self._public_page(c, sealed)
+        if page:
+            acts.append(f"<a href='{_e(page)}' rel=noopener target=_blank>Public page</a>")
         if c.get("mine"):
             if c.get("kind") != "repost":
                 q = f"{urllib.parse.quote(cid)}?back={urllib.parse.quote(here)}"

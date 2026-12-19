@@ -133,7 +133,7 @@ class Microblog:
         from .circles import CirclePosts
 
         self.circle_posts = CirclePosts(self)
-        self.fediverse = fediverse.Fediverse(self)  # (replies, likes and boosts from elsewhere: C.AP)
+        self.fediverse = fediverse.Fediverse(self)  # (replies, likes and reposts from elsewhere: C.AP)
         locs = repo.authority.locations
         self.store.set_config("microblog.base_url", locs[0] if locs else None)
         self._syndication_config(self.settings()["syndication"])
@@ -214,7 +214,7 @@ class Microblog:
         if not text.strip() and not cleaned and quote is None and not (web and web[0] in ("like", "repost")):
             raise ValueError("empty post")
         if web is not None and (circle is not None or self.circle_posts.of(reply_to) or self.circle_posts.of(quote)):
-            raise ValueError("a reply, like or boost of a page elsewhere is public")
+            raise ValueError("a reply, like or repost of a page elsewhere is public")
         mentions, at = self.resolve_mentions(text)
         cp = self.circle_posts
         inherited = cp.of(reply_to) or cp.of(quote)
