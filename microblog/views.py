@@ -790,7 +790,7 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
         d = datetime(int(period[:4]), int(period[5:7]), 1, tzinfo=UTC)
         return d.strftime("%b" if short else "%B %Y")
 
-    @eng.rule("microblog.top-page@1")
+    @eng.rule("microblog.top-page@1", revision=1)
     def top_page(ctx: Ctx, period: str) -> str:
         """top/YYYY-MM.html, top/YYYY.html: the period's best, best first."""
         n = rank.MONTH_TOP if len(period) == 7 else rank.YEAR_TOP
@@ -799,8 +799,11 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
         up = (f'<a href="{period[:4]}.html">{period[:4]}</a> · ' if len(period) == 7 else "") \
             + '<a href="../top.html">All</a>'
         body = "".join(feed_threads(ctx, eids, 1)) or "<p class=gone>Nothing here yet.</p>"
+        months = [m for m in ctx.get("microblog.rank-months@1") if m.startswith(period)]
+        data = (f' data-rank="{esc(" ".join(f"rank/{m}.json" for m in months))}" data-n={n}'
+                f' data-weights="{esc(json.dumps(ctx.get("microblog.site-prefs@1", me)["rank"], sort_keys=True))}"')
         return page(ctx, f"{site_me(ctx)['name']} · Top of {name}",
-                    f"<div class=page><h2>Top of {esc(name)}</h2><p class=muted>{up}</p>{body}</div>", 1, "top")
+                    f"<div class=page{data}><h2>Top of {esc(name)}</h2><p class=muted>{up}</p>{body}</div>", 1, "top")
 
     @eng.rule("microblog.top-index@1")
     def top_index(ctx: Ctx, _=None) -> str:
@@ -894,7 +897,7 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
 
     # --- the site manifest --------------------------------------------------------------
 
-    @eng.rule("microblog.static@1", revision=4)
+    @eng.rule("microblog.static@1", revision=5)
     def static(ctx: Ctx, name: str):
         if name == "style.css":  # (and my picture of the moment: every page draws it from here)
             h = ctx.config(HEADER, None)
@@ -1262,8 +1265,8 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
 
     # (older memos recompute once: counts gained reactions, then likes as ❤️; cards, post pages
     # and the stylesheet moved to the shared look in render.py, with reply trees; the site's
-    # manifest and its prefs gained Top, design C.RK)
+    # manifest and its prefs gained Top, design C.RK; Top pages carry what site.js reorders by)
     for rule in ("microblog.counts@1", "microblog.card@1", "microblog.post@1", "microblog.static@1",
-                 "microblog.site@1", "microblog.site-prefs@1"):
+                 "microblog.site@1", "microblog.site-prefs@1", "microblog.top-page@1"):
         eng.upgrade(rule)
     return eng

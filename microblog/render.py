@@ -412,6 +412,10 @@ header.site nav.site a[aria-current=page]{background:var(--chip-mine);color:var(
 header.site nav.site a.feed{font-size:.8rem}
 nav.site .end{margin-left:auto}nav.site input[type=search]{margin-left:auto;font:inherit;padding:.2rem .5rem;
 border:1px solid var(--line);border-radius:1rem;background:transparent;color:inherit;width:10rem}
+form.top-order .look-fields{display:flex;flex-wrap:wrap;gap:.4rem 1rem;margin:.5rem 0}
+form.top-order label{font-size:.9rem;color:var(--muted)}form.top-order :is(input,button){font:inherit;color:inherit;
+background:transparent;border:1px solid var(--line);border-radius:.4rem;padding:.15rem .4rem}
+form.top-order input{width:4.5rem}form.top-order button{margin-right:.5rem;cursor:pointer}
 span.avatar.me{display:inline-block;background:center/cover no-repeat var(--line)}
 .av40{width:40px;height:40px}.av56{width:56px;height:56px}.av32{width:32px;height:32px}
 mark{background:color-mix(in srgb,var(--accent) 25%,transparent);color:inherit}.avatar{border-radius:50%;flex:none;object-fit:cover}

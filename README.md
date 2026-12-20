@@ -260,6 +260,7 @@ Engagement is compared with posts of the same age and settles at its first week.
 this device's. A writer can also give their site weights (Settings › Posts › Top, public in
 its SITE record): it then has Top pages for each month and year, and publishes the raw values
 behind them (`rank/YYYY-MM.json`) and the day's reference (`rank/table.json`).
+A reader can reorder a Top page by their own weights ("Your order", kept in their browser).
 
 **Notifications.** Settings → App turns them on for the browser in use (`web_notify.py`).
 The browser subscribes with the server's VAPID key. After a sync, if the account has more

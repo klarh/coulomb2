@@ -214,3 +214,44 @@ def test_a_shallow_phone_publishes_the_same_top(world):
         assert "top.html" in got and json.loads(got["rank/table.json"])["size"] >= 20
         bad = differing(got, want)
         assert not bad, (i, bad, [(got.get(p, b"")[:600], want.get(p, b"")[:600]) for p in bad[:1]])
+
+
+def test_site_js_scores_as_the_site_does(world):
+    """A reader's order in site.js scores a month's raw values against the table exactly as
+    the writer's pages are scored (rank.site_score), and each Top page says what to read."""
+    import json
+    import re
+    import shutil
+    import subprocess
+
+    from microblog.site_js import SITE_JS
+
+    from .test_multidevice import site_on_host
+
+    a = App(world.identity("alice"), world.fetcher)
+    a.set_profile("Alice")
+    for i in range(12):
+        a.post("words " * (i % 4 + 1) + ("#x" if i % 3 else ""))
+        world.clock.t += 7 * rank.HOUR
+    a.set_site_rank({"length": 1, "emphasis": -0.4})
+    world.clock.t += DAY
+    world.publish_app(a, "alice")
+    site = site_on_host(world, "alice")
+    pages = [p for p in site if p.startswith("top/") and len(p) == len("top/2023-11.html")]
+    page = site[pages[0]].decode()
+    data = re.search(r'data-rank="([^"]+)" data-n=(\d+) data-weights="([^"]+)"', page)
+    assert data and data[1] == f"rank/{pages[0][4:-5]}.json" and data[2] == str(rank.MONTH_TOP)
+    assert json.loads(data[3].replace("&quot;", '"')) == {"emphasis": -400, "length": 1000}
+
+    table, raws = json.loads(site["rank/table.json"]), json.loads(site[data[1]])["posts"]
+    mine = {"reactions": 600, "length": -300, "media": 1000}
+    t = rank.Table.from_json(table)
+    want = [rank.site_score(raw, t.at - c, t, {k: m / 1000 for k, m in mine.items()}) for _p, c, raw in raws]
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("no node to run site.js's scoring")
+    js = SITE_JS[SITE_JS.index("function pct("):SITE_JS.index("function mine(")]
+    run = js + f"console.log(JSON.stringify({json.dumps(raws)}.map(([p, c, r]) => topScore(r, c, {json.dumps(table)}, "\
+        f"{json.dumps(mine)}))));"
+    got = json.loads(subprocess.run([node, "-e", run], capture_output=True, text=True, check=True).stdout)
+    assert got == want and len(set(got)) > 1

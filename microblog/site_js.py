@@ -7,9 +7,16 @@ coulomb-serve's content host does: its sites share an origin); with it:
     results shown as they arrive; `#tag` terms match tags;
   * older pages load as the reader reaches the end of a list;
   * links within the site are fetched on hover and swapped in place (header and
-    main), with history kept, so browsing doesn't reload the page.
+    main), with history kept, so browsing doesn't reload the page;
+  * a Top page can be ordered by the reader's own weights (kept in this browser),
+    scored from the months' raw values against the site's table (design C.RK.7):
+    the posts the writer's list doesn't show come from their own pages.
 
 Kept as a string so every build (wheel, pyz, Nuitka, Pyodide) carries it."""
+
+import json
+
+from .rank import AXES, SITE_AXES
 
 SITE_JS = r"""(() => {
 "use strict";
@@ -201,12 +208,109 @@ function searchBox() {
   nav.append(box);
 }
 
+// --- Top: the reader's own order (design C.RK) ------------------------------------------
+const AXES = __SITE_AXES__;
+const MINE = "coulomb.top-weights";
+
+function pct(ref, x) {  // (mid-rank: rank.percentile)
+  if (!ref || !ref.length) return 0.5;
+  let lo = 0, hi = ref.length;
+  while (lo < hi) { const m = (lo + hi) >> 1; if (ref[m] < x) lo = m + 1; else hi = m; }
+  let up = lo, top = ref.length;
+  while (up < top) { const m = (up + top) >> 1; if (ref[m] <= x) up = m + 1; else top = m; }
+  return (lo + up) / (2 * ref.length);
+}
+
+function topScore(raw, created, table, milli) {  // (rank.site_score, in millionths)
+  const age = table.at - created, ages = table.ages;
+  let i = ages.findIndex((a) => Math.max(age, 0) <= a);
+  if (i < 0) i = ages.length - 1;
+  let s = 0;
+  for (const [a, m] of Object.entries(milli)) {
+    let p = 0.5;
+    if (table.post[a]) p = pct(table.post[a], raw[a]);
+    else if (table.engagement[a] && age >= 0) p = pct(table.engagement[a][i], raw[a][i]);
+    s += (m / 1000) * p;
+  }
+  return Math.round(s * 1e6);
+}
+
+function mine() {
+  try {
+    const w = JSON.parse(localStorage.getItem(MINE) || "null");
+    return w && typeof w === "object" && Object.keys(w).length ? w : null;
+  } catch (e) { return null; }
+}
+
+async function topOrder(page, milli, theirs) {
+  const n = Number(page.dataset.n) || 20;
+  const [table, ...months] = await Promise.all(
+    ["rank/table.json", ...page.dataset.rank.split(" ").filter(Boolean)].map((f) => get(new URL(f, root).href, true)));
+  const rows = months.flatMap((m) => m.posts).map(([path, created, raw]) => [topScore(raw, created, table, milli), created, path]);
+  rows.sort((x, y) => y[0] - x[0] || y[1] - x[1]);
+  const cards = await Promise.all(rows.slice(0, n).map(async ([, , path]) => {
+    const id = "t-" + path.replace(/^post\//, "").replace(/\.html$/, "");
+    const had = theirs.get(id);
+    if (had) return had.cloneNode(true);
+    try {
+      const url = new URL(path, root).href, card = (await get(url)).querySelector(".focus > *");
+      if (!card) return null;
+      const t = el("div", "post-thread");
+      t.id = id;
+      t.append(absolute(document.importNode(card, true), url));
+      return t;
+    } catch (e) { return null; }
+  }));
+  if (!page.isConnected) return;
+  for (const t of page.querySelectorAll(":scope > .post-thread, :scope > .gone")) t.remove();
+  page.append(...cards.filter(Boolean));
+}
+
+function top() {
+  const page = document.querySelector("main .page[data-rank]");
+  if (!page || page.querySelector("form.top-order")) return;
+  const theirs = new Map([...page.querySelectorAll(":scope > .post-thread")].map((t) => [t.id, t.cloneNode(true)]));
+  let writer = {};
+  try { writer = JSON.parse(page.dataset.weights || "{}"); } catch (e) {}
+  const form = el("form", "top-order"), box = el("details"), fields = el("div", "look-fields");
+  box.append(el("summary", "", "Your order"), form);
+  const start = mine() || writer;
+  for (const [name, label] of AXES) {
+    const l = el("label", "", label + " "), i = el("input");
+    Object.assign(i, {type: "number", name, min: -1, max: 1, step: 0.1, value: (start[name] || 0) / 1000});
+    l.append(i);
+    fields.append(l);
+  }
+  const apply = el("button", "", "Order"), back = el("button", "", "The writer's");
+  back.type = "button";
+  form.append(fields, apply, back);
+  form.addEventListener("submit", (e) => {
+    e.preventDefault();
+    const w = {};
+    for (const [name] of AXES) {
+      const v = Math.max(-1, Math.min(1, Number(form.elements.namedItem(name).value) || 0));
+      if (v) w[name] = Math.round(v * 1000);
+    }
+    if (Object.keys(w).length) localStorage.setItem(MINE, JSON.stringify(w)); else localStorage.removeItem(MINE);
+    topOrder(page, Object.keys(w).length ? w : writer, theirs).catch(() => {});
+  });
+  back.addEventListener("click", () => {
+    localStorage.removeItem(MINE);
+    for (const [name] of AXES) form.elements.namedItem(name).value = (writer[name] || 0) / 1000;
+    for (const t of page.querySelectorAll(":scope > .post-thread")) t.remove();
+    page.append(...[...theirs.values()].map((t) => t.cloneNode(true)));
+  });
+  page.querySelector(":scope > p.muted").after(box);
+  if (mine()) topOrder(page, mine(), theirs).catch(() => {});
+}
+
 function setup() {
   searchBox();
   endless();
+  top();
 }
 
 history.replaceState(history.state || {}, "");
 setup();
 })();
-"""
+""".replace("__SITE_AXES__", json.dumps([[a, AXES[a].label] for a in SITE_AXES]))

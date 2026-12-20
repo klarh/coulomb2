@@ -5004,7 +5004,8 @@ is where a circle differs, and why.
 ## C.RK — Ordering by what readers weigh
 
 **Status: built (2026-12-20). Step one: the live app's Home, ranked within each page (C.RK.9).
-Step two: a writer's Top pages, from raw values per month (C.RK.10). Next: site.js scoring.**
+Step two: a writer's Top pages, from raw values per month (C.RK.10). Step three: a reader's own
+order of them, in site.js (C.RK.11).**
 
 **The thesis.** Date order stays the spine: pages are still cut by time. Within a slice of
 time, posts can be ordered by a score that is a plain inner product: weights in [-1, 1] times
@@ -5154,4 +5155,15 @@ writer's weights, and site.js scoring over periods.
   engagement, to its month's files; a new table re-renders every Top file.
 - The site's manifest and prefs gained Top, so their older memos are upgraded (`eng.upgrade`):
   a revision alone keeps an old memo until its inputs change.
+
+### C.RK.11 Built (step three): a reader's own order, in site.js
+
+- A Top page says what it's made from: `data-rank` (its months' `rank/YYYY-MM.json`), `data-n`
+  (how many it shows) and `data-weights` (the writer's, in thousandths).
+- site.js adds "Your order" there: a weight per site axis, starting from the writer's. It
+  scores every post of the period from the raw values against `rank/table.json`, as
+  `rank.site_score` does (a test runs both and compares), and shows the best n. Cards the page
+  already has are reused; the others come from each post's own page (its focus card).
+- The weights stay in this browser (localStorage) and apply on every Top page it opens;
+  "The writer's" forgets them. Nothing is sent anywhere.
 
