@@ -233,10 +233,17 @@ def test_site_js_scores_as_the_site_does(world):
     for i in range(12):
         a.post("words " * (i % 4 + 1) + ("#x" if i % 3 else ""))
         world.clock.t += 7 * rank.HOUR
+    essay = a.article("An essay", "The first paragraph.\n\nThe second, only on its own page.")
     a.set_site_rank({"length": 1, "emphasis": -0.4})
     world.clock.t += DAY
     world.publish_app(a, "alice")
     site = site_on_host(world, "alice")
+    # (a card a list collapses: its page keeps the list's card, for a list site.js fills)
+    own = site[post_path(essay)].decode()
+    summary = own.split("<template class=summary>")[1].split("</template>")[0]
+    assert "p-summary" in summary and "Read more" in summary and "The second" not in summary
+    assert "The second" in own.split("<template")[0]
+    assert all("<template" not in site[p].decode() for p in site if p.startswith("post/") and p != post_path(essay))
     pages = [p for p in site if p.startswith("top/") and len(p) == len("top/2023-11.html")]
     page = site[pages[0]].decode()
     data = re.search(r'data-rank="([^"]+)" data-n=(\d+) data-weights="([^"]+)"', page)

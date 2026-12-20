@@ -5163,8 +5163,9 @@ writer's weights, and site.js scoring over periods.
 - site.js adds "Your order" there: a weight per site axis, starting from the writer's. It
   scores every post of the period from the raw values against `rank/table.json`, as
   `rank.site_score` does (a test runs both and compares), and shows the best n. Cards the page
-  already has are reused; the others come from each post's own page: its focus card, and its
-  reply tree cut to a list's (`FEED_WIDTH` newest a level, `FEED_DEPTH` levels, with the same
+  already has are reused; the others come from each post's own page: its card as a list shows
+  it (a card a list collapses, as an article, is kept there in a `<template class=summary>`;
+  otherwise the focus card), and its reply tree cut to a list's (`FEED_WIDTH` newest a level, `FEED_DEPTH` levels, with the same
   "more replies" and "Continue this thread" links). Its feed page would hold the thread ready
   cut, but which page that is moves with content-defined boundaries, so a month's raw values
   would have to follow posts in other months.

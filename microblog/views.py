@@ -670,7 +670,7 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
         return len(rs) + (sum(ctx.get("microblog.tree-size@1", [r, level + 1]) for r in rs)
                           if level + 1 < TREE_DEPTH else 0)
 
-    @eng.rule("microblog.post@1", revision=2)
+    @eng.rule("microblog.post@1", revision=3)
     def post_page(ctx: Ctx, eid: bytes):
         e = ctx.entity(eid)
         t = ctx.get("microblog.thread@1", eid)
@@ -680,8 +680,11 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
             title += ": " + str(e.record.get("title") or e.record.get("text", ""))[:60]
         n = ctx.get("microblog.tree-size@1", [eid, 0])
         tree = ctx.get("microblog.reply-tree@1", [eid, 0]) if t["replies"] else ""
+        # (a card a list shows collapsed, as a list shows it: site.js's for a list it fills)
+        summary = f'<template class=summary>{ctx.get("microblog.card@1", [eid, 1, False])}</template>' \
+            if render.collapsed(card_dict(ctx, eid, False), False) else ""
         body = (f'<div class=ancestors>{anc}</div>' if anc else "") + \
-            f'<div class=focus>{ctx.get("microblog.card@1", [eid, 1, False, False, True])}</div>' + \
+            f'<div class=focus>{ctx.get("microblog.card@1", [eid, 1, False, False, True])}</div>{summary}' + \
             (f'<section class=replies-section><h2 class=replies-head>{render.plural(n, "reply", "replies")}</h2>'
              f'<div class=tree>{tree}</div></section>' if tree else "")
         article = e is not None and e.live and (e.record or {}).get("type") == ARTICLE
@@ -897,7 +900,7 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
 
     # --- the site manifest --------------------------------------------------------------
 
-    @eng.rule("microblog.static@1", revision=6)
+    @eng.rule("microblog.static@1", revision=7)
     def static(ctx: Ctx, name: str):
         if name == "style.css":  # (and my picture of the moment: every page draws it from here)
             h = ctx.config(HEADER, None)

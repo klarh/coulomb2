@@ -10,7 +10,8 @@ coulomb-serve's content host does: its sites share an origin); with it:
     main), with history kept, so browsing doesn't reload the page;
   * a Top page can be ordered by the reader's own weights (kept in this browser),
     scored from the months' raw values against the site's table (design C.RK.7):
-    the posts the writer's list doesn't show come from their own pages, their reply
+    the posts the writer's list doesn't show come from their own pages (as a list shows
+    them: an article's summary, which its page keeps in a template), their reply
     trees cut to a list's (the newest FEED_WIDTH a level, FEED_DEPTH levels).
 
 Kept as a string so every build (wheel, pyz, Nuitka, Pyodide) carries it."""
@@ -281,7 +282,8 @@ async function topOrder(page, milli, theirs) {
     const had = theirs.get(id);
     if (had) return had.cloneNode(true);
     try {
-      const url = new URL(path, root).href, doc = await get(url), card = doc.querySelector(".focus > *");
+      const url = new URL(path, root).href, doc = await get(url);
+      const sum = doc.querySelector("template.summary"), card = sum ? sum.content.firstElementChild : doc.querySelector(".focus > *");
       if (!card) return null;
       const t = el("div", "post-thread"), replies = doc.querySelector(".replies-section > .tree");
       t.id = id;

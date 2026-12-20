@@ -118,7 +118,7 @@ def test_an_article_collapses_in_the_feed_and_is_whole_on_its_page(world):
     assert "A heading</h3>" in whole
     assert "<math" in whole and "<mfrac>" in whole and "class=notes" in whole and "The note" in whole
     assert "<figure class=inline>" in whole and "the bar" in whole and "left over" in whole
-    assert "Read more" not in whole
+    assert "Read more" not in whole.split("<template class=summary>")[0]  # (the list's card: for site.js)
     assert "<title>My essay</title>" in page(world, "alice", "feed.xml")
     c = a.card(art)
     assert c["kind"] == "article" and c["title"] == "My essay" and "math" in c["syntax"]
