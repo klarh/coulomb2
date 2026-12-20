@@ -10,13 +10,15 @@ coulomb-serve's content host does: its sites share an origin); with it:
     main), with history kept, so browsing doesn't reload the page;
   * a Top page can be ordered by the reader's own weights (kept in this browser),
     scored from the months' raw values against the site's table (design C.RK.7):
-    the posts the writer's list doesn't show come from their own pages.
+    the posts the writer's list doesn't show come from their own pages, their reply
+    trees cut to a list's (the newest FEED_WIDTH a level, FEED_DEPTH levels).
 
 Kept as a string so every build (wheel, pyz, Nuitka, Pyodide) carries it."""
 
 import json
 
 from .rank import AXES, SITE_AXES
+from .render import FEED_DEPTH, FEED_WIDTH
 
 SITE_JS = r"""(() => {
 "use strict";
@@ -211,6 +213,7 @@ function searchBox() {
 // --- Top: the reader's own order (design C.RK) ------------------------------------------
 const AXES = __SITE_AXES__;
 const MINE = "coulomb.top-weights";
+const FEED_DEPTH = __FEED_DEPTH__, FEED_WIDTH = __FEED_WIDTH__;  // (a list's reply trees, as render.py has them)
 
 function pct(ref, x) {  // (mid-rank: rank.percentile)
   if (!ref || !ref.length) return 0.5;
@@ -242,6 +245,31 @@ function mine() {
   } catch (e) { return null; }
 }
 
+function moreLink(card, text) {  // (render.branch's and rest_html's: to the post's own page)
+  const href = card && card.querySelector("a.u-url"), d = el("div", "more");
+  if (href) { const a = el("a", "", text); a.href = href.href; d.append(a); }
+  return d;
+}
+
+function cut(tree, level) {  // (a post page's reply tree, as a list shows it: render.py's feed-tree)
+  const all = [...tree.children].filter((b) => b.matches("details.branch"));
+  const gone = all.slice(0, Math.max(0, all.length - FEED_WIDTH));
+  for (const b of gone) b.remove();
+  for (const b of all.slice(gone.length)) {
+    const card = b.querySelector(":scope > article.card"), kids = b.querySelector(":scope > .replies");
+    for (const m of b.querySelectorAll(":scope > .more")) m.remove();
+    if (!kids) continue;
+    if (level + 1 < FEED_DEPTH) {
+      const rest = cut(kids, level + 1);
+      if (rest) b.append(moreLink(card, `${rest} more repl${rest === 1 ? "y" : "ies"} →`));
+    } else {
+      kids.remove();
+      b.append(moreLink(card, "Continue this thread →"));
+    }
+  }
+  return gone.length;
+}
+
 async function topOrder(page, milli, theirs) {
   const n = Number(page.dataset.n) || 20;
   const [table, ...months] = await Promise.all(
@@ -253,11 +281,16 @@ async function topOrder(page, milli, theirs) {
     const had = theirs.get(id);
     if (had) return had.cloneNode(true);
     try {
-      const url = new URL(path, root).href, card = (await get(url)).querySelector(".focus > *");
+      const url = new URL(path, root).href, doc = await get(url), card = doc.querySelector(".focus > *");
       if (!card) return null;
-      const t = el("div", "post-thread");
+      const t = el("div", "post-thread"), replies = doc.querySelector(".replies-section > .tree");
       t.id = id;
       t.append(absolute(document.importNode(card, true), url));
+      if (replies) {
+        const tree = absolute(document.importNode(replies, true), url), rest = cut(tree, 0);
+        if (rest) tree.append(moreLink(t.firstChild, `${rest} more repl${rest === 1 ? "y" : "ies"} →`));
+        if (tree.children.length) t.append(tree);
+      }
       return t;
     } catch (e) { return null; }
   }));
@@ -313,4 +346,5 @@ function setup() {
 history.replaceState(history.state || {}, "");
 setup();
 })();
-""".replace("__SITE_AXES__", json.dumps([[a, AXES[a].label] for a in SITE_AXES]))
+""".replace("__SITE_AXES__", json.dumps([[a, AXES[a].label] for a in SITE_AXES])) \
+    .replace("__FEED_DEPTH__", str(FEED_DEPTH)).replace("__FEED_WIDTH__", str(FEED_WIDTH))

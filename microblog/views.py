@@ -897,7 +897,7 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
 
     # --- the site manifest --------------------------------------------------------------
 
-    @eng.rule("microblog.static@1", revision=5)
+    @eng.rule("microblog.static@1", revision=6)
     def static(ctx: Ctx, name: str):
         if name == "style.css":  # (and my picture of the moment: every page draws it from here)
             h = ctx.config(HEADER, None)
