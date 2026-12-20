@@ -2623,3 +2623,10 @@ def test_home_order_chosen_from_presets_or_weights(server):
     assert "from -1 to 1" in page
     _, page = a.post("/app/home-order", custom="1", w_length="lots", back="/app/settings/posts")
     assert "a weight is a number" in page
+
+    # the site's own Top section (design C.RK)
+    assert "action=/app/site-rank" in page and "name=w_closeness" not in page.split("action=/app/site-rank")[1].split("</form>")[0]
+    _, page = a.post("/app/site-rank", w_reactions="0.7", w_length="", back="/app/settings/posts")
+    assert "Saved." in page and "name=w_reactions min=-1 max=1 step=0.1 value='0.7'" in page
+    _, page = a.post("/app/site-rank", w_reactions="0", back="/app/settings/posts")
+    assert "name=w_reactions min=-1 max=1 step=0.1 value='0'" in page

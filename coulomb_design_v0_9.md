@@ -5003,8 +5003,8 @@ is where a circle differs, and why.
 
 ## C.RK — Ordering by what readers weigh
 
-**Status: step one built (2026-12-20): the live app's Home, ranked within each page (C.RK.9).
-Baked site views and stored top-N lists are the next steps.**
+**Status: built (2026-12-20). Step one: the live app's Home, ranked within each page (C.RK.9).
+Step two: a writer's Top pages, from raw values per month (C.RK.10). Next: site.js scoring.**
 
 **The thesis.** Date order stays the spine: pages are still cut by time. Within a slice of
 time, posts can be ordered by a score that is a plain inner product: weights in [-1, 1] times
@@ -5096,15 +5096,16 @@ merged from days on demand.
   posts at about 50 bytes each; a year about 100 KB. Any weights (a reader's own, in site.js)
   then work over any range by scoring and selecting. Pre-sorted top-N lists are only a cache
   for the writer's own weights (their baked month and year pages), stamped as above.
-- **Tables change rarely** (weekly). Frozen periods keep the stamp they were rendered with; a
-  page shows the ranking as of its table, as headers are frozen as of their render.
+- **A site's table is the day's** (C.RK.10): every page is scored against it, and a page whose
+  order it doesn't change renders the same bytes, so nothing more is published for it. Freezing
+  closed periods turned out not to be needed.
 
 ### C.RK.7 Where each part runs
 
 | | Live app | Writer's baked pages | site.js |
 |---|---|---|---|
 | Axes | all | all but reader axes | all but reader axes |
-| Reference | the reader's store, hourly | the writer's, published with a version | the published one |
+| Reference | the reader's store, hourly | the writer's own posts, the day's, published with a version | the published one |
 | Weights | the reader's (device) | the writer's (a public record, as `SITE`) | the writer's, or the reader's |
 
 ### C.RK.8 Presets
@@ -5130,3 +5131,27 @@ merged from days on demand.
 
 Next: settled raw values per period as files, stamped top-N lists, month and year pages for a
 writer's weights, and site.js scoring over periods.
+
+### C.RK.10 Built (step two): a writer's Top pages
+
+- **Weights** are public, in the SITE record beside `articles_in_posts`: `"rank": {axis:
+  thousandths}` over the site axes only (`rank.SITE_AXES`: the fixed ones and reactions,
+  discussion, reposts and quotes). Not recency: a period is the slice, and a slice-relative axis
+  wouldn't merge across periods. No weights: no Top. Settings › Posts › Top sets them.
+- **Raw values** (`microblog.rank-raw@1`, per post): the fixed values and each engagement value
+  at each age, whole numbers counted from the records held, so the rule depends on them and not
+  on the time. `rank/YYYY-MM.json` holds every post of the month (path, created, values).
+- **The table** (config `microblog.rank_table`, published as `rank/table.json`) is made once a day
+  by the App, from the writer's newest posts made before the day began and what was done with them
+  before then. Every device holding the same records makes the same table, so a phone and a
+  laptop publish the same pages. A post newer than the table has no engagement percentile yet
+  (0.5) until the next day's.
+- **Lists** (`microblog.top-list@1`): a month's is scored from its raw values; a year's is its
+  months' lists merged (`rank.merge_top`), exact because all are under one table and one set of
+  weights. Scores are kept in millionths (rule outputs hold no floats).
+- **Pages**: `top.html` (each year and its months), `top/YYYY.html` (30), `top/YYYY-MM.html`
+  (20), and a Top tab in the header. A shallow device routes a post's change, or a change in its
+  engagement, to its month's files; a new table re-renders every Top file.
+- The site's manifest and prefs gained Top, so their older memos are upgraded (`eng.upgrade`):
+  a revision alone keeps an old memo until its inputs change.
+

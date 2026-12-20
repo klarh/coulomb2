@@ -74,7 +74,7 @@ OWN_TYPES = (SETTINGS, MUTE, DRAFT, LABELER)  # (in the own box: `_mine`)
 from . import render
 from .text import FEATURES
 from .render import FEED_DEPTH, FEED_WIDTH, HEART, TREE_DEPTH
-from .views import HEADER, make_engine, post_path
+from .views import HEADER, RANK_TABLE, make_engine, post_path
 
 DAY_MS = 86_400_000
 QUEUE, QUEUE_MAX = "syndication.queue", 5000  # post pages written or removed since the last send: {path: "live" | "gone"}
@@ -151,9 +151,37 @@ class Microblog:
         h = {"name": rec["name"][:80] if isinstance(rec.get("name"), str) else None,
              "bio": rec["bio"][:400] if isinstance(rec.get("bio"), str) else None,
              "avatar": layout.obj(av) if isinstance(av, bytes) else None,
-             "articles": self._has_articles(), "gallery": bool(self.store.config("microblog.nav_gallery"))}
+             "articles": self._has_articles(), "gallery": bool(self.store.config("microblog.nav_gallery")),
+             "top": bool(self.site_rank())}
         if self.store.config(HEADER) != h:
             self.store.set_config(HEADER, h)
+
+    def _rank_table_config(self):
+        """The Top pages' reference (views.RANK_TABLE): the day's, from my newest posts made
+        before the day began and what was done with them before then, so every device that
+        holds the same records makes the same one (design C.RK). Pages whose order it doesn't
+        change render the same bytes, so nothing more is published for them."""
+        if not self.site_rank():
+            if self.store.config(RANK_TABLE) is not None:
+                self.store.set_config(RANK_TABLE, None)
+            return
+        now, cur = self.repo.clock(), self.store.config(RANK_TABLE)
+        at = now - now % rank.DAY
+        if isinstance(cur, dict) and cur.get("at") == at:
+            return
+        rows = []  # (from the store, not the engine: see site_rank)
+        for t in (POST, ARTICLE):
+            prefix = time_prefix(t)
+            rows += [(k[len(prefix):], entity_of_key(k)) for k, _ in
+                     self.store.range("time", prefix_range(prefix)[0], prefix + ckey(at), owner=self.me,
+                                      reverse=True, limit=rank.SAMPLE)]
+        rows.sort(reverse=True)
+        raws, f = [], rank.Features(self.store, self.me, (), at)
+        for _, eid in rows[:rank.SAMPLE]:
+            e = self.store.entity(eid)
+            if e is not None and e.live and e.record is not None:
+                raws.append((f.site_raw(e), at - (e.created or 0)))
+        self.store.set_config(RANK_TABLE, rank.table_from(raws, at, rank.SITE_POST, rank.SITE_ENGAGEMENT).to_json())
 
     def _has_articles(self) -> bool:
         """Whether my site has an Articles section (its tab is in every page's header)."""
@@ -183,14 +211,38 @@ class Microblog:
     def set_articles_in_posts(self, on: bool) -> bytes:
         """Keep my articles among my posts, or apart (only in Articles). The site's Posts and
         its feeds change with it: every page of them is laid out anew."""
-        rec = schema.site_record(on)
+        return self._put_site(articles_in_posts=on)
+
+    def site_rank(self) -> dict[str, float]:
+        """My site's Top weights ({axis: weight}; none: no Top section), design C.RK. From the
+        record itself, not the engine: `render` asks before the engine reads what changed."""
+        e = self._site_entity()
+        return {a: m / 1000 for a, m in schema.site_prefs(e.record if e else None)["rank"].items()}
+
+    def _site_entity(self) -> Entity | None:
         for k, _ in self.store.range("time", *prefix_range(time_prefix(SITE)), owner=self.me, reverse=True, limit=4):
             e = self.store.entity(entity_of_key(k))
             if e is not None and e.live:
-                if e.record != rec:
-                    self.repo.edit(e.id, rec)
-                return e.id
-        return self.repo.create(rec)
+                return e
+        return None
+
+    def set_site_rank(self, weights: dict | None) -> bytes:
+        """Give my site a Top section: each month's and year's best by these weights (each axis
+        of rank.SITE_AXES from -1 to 1); none or all zero: no Top. Public, like the rest of
+        the site's layout."""
+        w = rank.check_weights(weights or {}, rank.SITE_AXES)
+        return self._put_site(rank={a: round(v * 1000) for a, v in w.items()})
+
+    def _put_site(self, **changes) -> bytes:
+        """My SITE record (one entity, edited), with `changes` and the rest as it was."""
+        e = self._site_entity()
+        now = {**schema.site_prefs(e.record if e else None), **changes}
+        rec = schema.site_record(now["articles_in_posts"], now["rank"])
+        if e is None:
+            return self.repo.create(rec)
+        if e.record != rec:
+            self.repo.edit(e.id, rec)
+        return e.id
 
     def set_profile(self, name: str | None = None, bio: str | None = None, avatar: bytes | None = None,
                     avatar_mime: str | None = None, remove_avatar: bool = False) -> bytes:
@@ -1616,6 +1668,7 @@ class Microblog:
         what changed. Only pages whose inputs changed are re-rendered."""
         self._look_config(self.settings()["look"])  # (another device may have changed it)
         self._header_config()
+        self._rank_table_config()
         routed = self._routed()
         changes = self._render_routed() if routed else self.engine.sync_outputs("microblog.site@1")
         self.host.write_site(self, changes, remote_deletes=routed)
@@ -1641,6 +1694,8 @@ class Microblog:
         full = full or any(kind == "config" and m in PAGE_CONFIG for _r, kind, m, _k in log)  # (in every page)
         if any(kind == "config" and m == HEADER for _r, kind, m, _k in log):  # (who the site is: what follows it)
             files = [*files, *eng.head_files()]
+        if any(kind == "config" and m == RANK_TABLE for _r, kind, m, _k in log):  # (a new reference: Top again)
+            files = [*files, *eng.top_files()]
         out = eng.sync_routed(mans, files, dels)  # (also when full: what's gone goes, which only routes know here)
         if full:  # a change every page shows: the whole site, once
             out.update(eng.sync_outputs("microblog.site@1"))

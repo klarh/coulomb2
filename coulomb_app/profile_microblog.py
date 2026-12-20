@@ -133,6 +133,18 @@ class MicroblogAPI:
         return self.preferences()
 
     @api(read_only=True, needs="read")
+    def site_rank(self) -> dict:
+        """My site's Top weights ({axis: weight}; none: no Top section), design C.RK."""
+        return self.app.site_rank()
+
+    @api(needs="settings")
+    def set_site_rank(self, weights: dict | None = None) -> dict:
+        """My site's Top section: each month's and year's best by these weights (length, media,
+        article, starts, emphasis, reactions, discussion, amplification; -1 to 1); none: no Top."""
+        self.app.set_site_rank(weights)
+        return self.app.site_rank()
+
+    @api(read_only=True, needs="read")
     def home_order(self) -> dict:
         """How Home orders each page: {"preset", "weights": {axis: weight}} (design C.RK)."""
         return self.app.home_order()

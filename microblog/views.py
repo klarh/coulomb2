@@ -41,6 +41,7 @@ from coulomb.codec import encode
 from coulomb.derive import Ctx, Engine
 from coulomb.ids import (
     b32,
+    ckey,
     entity_of_key,
     identity_text,
     object_text,
@@ -54,7 +55,7 @@ from coulomb.pages import mark_level, page_name
 from coulomb.store import Store
 
 from . import look as look_mod
-from . import render
+from . import rank, render
 from .render import FEED_DEPTH, FEED_WIDTH, HEART, TREE_DEPTH
 from .schema import (
     ARTICLE,
@@ -71,11 +72,13 @@ from .schema import (
     reaction_key,
     web_of,
 )
+from .schema import site_prefs as schema_site_prefs
 from .site_js import SITE_JS
 from .text import FEATURES, esc, identicon, render_text
 
 ME_NAME = "\ue000me\ue000"  # (my name in a card: the page it's on puts in its own, `page`)
 HEADER = "microblog.site_header"  # (config: who the site is, as its pages' headers say: App sets it)
+RANK_TABLE = "microblog.rank_table"  # (config: the Top pages' reference, rank.Table.to_json: App makes it daily)
 _SAFE_PATH = re.compile(r"[A-Za-z0-9._/-]{1,200}")
 PAGE_TARGET = 16  # power of two: pages are runs between keys with mark_level >= log2(target)
 ATOM_ENTRIES = 20
@@ -224,10 +227,10 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
         h = ctx.config(HEADER, None, lazy=not fresh)
         if not isinstance(h, dict):  # (an engine without an app to set it: from the profile)
             prof = ctx.get("microblog.profile@1", me)
-            return {"name": prof["name"], "bio": prof["bio"], "articles": False, "gallery": False}
+            return {"name": prof["name"], "bio": prof["bio"], "articles": False, "gallery": False, "top": False}
         return {"name": str(h.get("name") or identity_text(me)[:12] + "…")[:80],
                 "bio": h["bio"][:400] if isinstance(h.get("bio"), str) else None,
-                "articles": bool(h.get("articles")), "gallery": bool(h.get("gallery"))}
+                "articles": bool(h.get("articles")), "gallery": bool(h.get("gallery")), "top": bool(h.get("top"))}
 
     def avatar_html(ctx: Ctx, owner: bytes, depth: int, size: int = 40) -> str:
         if owner == me:  # (mine: drawn by style.css, which names the picture of the moment)
@@ -402,8 +405,8 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
         (`site_me`), but for the picture (style.css's)."""
         rel = _rel(depth)
         prof = site_me(ctx, fresh)
-        shown = ["posts", *(["articles"] if prof["articles"] else []), *(["pictures"] if prof["gallery"] else []),
-                 "tags"]
+        shown = ["posts", *(["articles"] if prof["articles"] else []), *(["top"] if prof["top"] else []),
+                 *(["pictures"] if prof["gallery"] else []), "tags"]
         # discovery for the open web (microblog.syndication): where webmentions go
         wm = ctx.config("microblog.webmention")
         extra = f'<link rel=webmention href="{esc(wm)}">' if wm else ""
@@ -423,15 +426,19 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
 
     # --- how the site is laid out (its public SITE record) ------------------------------
 
-    @eng.rule("microblog.site-prefs@1")
+    @eng.rule("microblog.site-prefs@1", revision=1)
     def site_prefs(ctx: Ctx, owner: bytes) -> dict:
-        """An account's public choices for its site: {"articles_in_posts"} (yes unless it says)."""
+        """An account's public choices for its site: {"articles_in_posts"} (yes unless it says),
+        and "rank": its Top pages' weights, {axis: thousandths} (empty: no Top; design C.RK)."""
         for k, _ in ctx.range("time", *prefix_range(time_prefix(SITE)), owner=owner, reverse=True, limit=4):
             e = ctx.entity(entity_of_key(k))
             if e is not None and e.live and isinstance(e.record, dict):
-                v = e.record.get("articles_in_posts")
-                return {"articles_in_posts": v if isinstance(v, bool) else True}
-        return {"articles_in_posts": True}
+                return schema_site_prefs(e.record)
+        return schema_site_prefs(None)
+
+    def top_weights(ctx) -> dict[str, float]:
+        """My Top pages' weights (none: no Top)."""
+        return {a: m / 1000 for a, m in ctx.get("microblog.site-prefs@1", me)["rank"].items()}
 
     def main_spec(ctx) -> list:
         """The site's Posts: everything, or (articles apart) all but the articles. `ctx`: a
@@ -709,6 +716,118 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
         items = "".join(f'<li><a href="tag/{tag_slug(t)}.html">#{esc(t)}</a> ({n})</li>' for t, n in ts.items())
         return page(ctx, "Tags", f'<div class=page><h2>Tags</h2><ul class=tags>{items}</ul></div>', 0, "tags", True)
 
+    # --- Top: the best of each month and year, by my weights (design C.RK) ------------------
+
+    @eng.rule("microblog.rank-raw@1")
+    def rank_raw(ctx: Ctx, eid: bytes):
+        """A post's raw values (rank.Features.site_raw): whole numbers, settled after a week."""
+        e = ctx.entity(eid)
+        if e is None or not e.live or e.record is None:
+            return None
+        return rank.Features(ctx, me, (), None).site_raw(e)
+
+    @eng.rule("microblog.rank-months@1")
+    def rank_months(ctx: Ctx, _=None) -> list[str]:
+        """The months ("YYYY-MM", UTC) with my posts or articles, newest first: one seek each."""
+        months = set()
+        for t in WRITTEN:
+            prefix = time_prefix(t)
+            lo, hi = prefix_range(prefix)
+            while rows := ctx.range("time", lo, hi, owner=me, limit=1):
+                m = rank.month_of(unckey(rows[0][0][len(prefix):])[0])
+                months.add(m)
+                lo = prefix + ckey(rank.month_bounds(m)[1])
+        return sorted(months, reverse=True)
+
+    @eng.rule("microblog.rank-month@1")
+    def rank_month(ctx: Ctx, month: str) -> list:
+        """A month's posts and articles, newest first: [[entity, created, raw values]]."""
+        start, end = rank.month_bounds(month)
+        rows = []
+        for t in WRITTEN:
+            prefix = time_prefix(t)
+            rows += [k[len(prefix):] for k, _ in ctx.range("time", prefix + ckey(start), prefix + ckey(end), owner=me)]
+        out = []
+        for suffix in sorted(rows, reverse=True):
+            eid = entity_of_key(suffix)
+            raw = ctx.get("microblog.rank-raw@1", eid)
+            if raw is not None:
+                out.append([eid, unckey(suffix)[0], raw])
+        return out
+
+    @eng.rule("microblog.rank-month-file@1")
+    def rank_month_file(ctx: Ctx, month: str) -> str:
+        """rank/YYYY-MM.json: every post's raw values that month (anyone's weights apply to them)."""
+        posts = [[post_path(eid), c, raw] for eid, c, raw in ctx.get("microblog.rank-month@1", month)]
+        return json.dumps({"month": month, "ages": list(rank.AGES), "posts": posts}, separators=(",", ":"),
+                          sort_keys=True)  # (a memo comes back in the codec's order: one order for all)
+
+    @eng.rule("microblog.rank-table-file@1")
+    def rank_table_file(ctx: Ctx, _=None) -> str:
+        """rank/table.json: the reference the Top pages were scored against."""
+        return json.dumps(ctx.config(RANK_TABLE) or {}, separators=(",", ":"), sort_keys=True)
+
+    @eng.rule("microblog.top-list@1")
+    def top_list(ctx: Ctx, period: str) -> list:
+        """The best rank.KEEP of a month ("YYYY-MM": scored from its raw values) or of a year
+        ("YYYY": its months' lists merged), best first: [[score (millionths), created, entity]].
+        Every list is under one table and one set of weights, so the merge is exact."""
+        weights, t = top_weights(ctx), ctx.config(RANK_TABLE)
+        if not weights or not isinstance(t, dict):
+            return []
+        if len(period) == 4:
+            months = [m for m in ctx.get("microblog.rank-months@1") if m.startswith(period + "-")]
+            return rank.merge_top([ctx.get("microblog.top-list@1", m) for m in months], rank.KEEP)
+        table = rank.Table.from_json(t)
+        rows = [[rank.site_score(raw, table.at - c, table, weights), c, eid]
+                for eid, c, raw in ctx.get("microblog.rank-month@1", period)]
+        rows.sort(key=lambda r: (r[0], r[1]), reverse=True)
+        return rows[:rank.KEEP]
+
+    def period_name(period: str, short: bool = False) -> str:
+        if len(period) == 4:
+            return period
+        d = datetime(int(period[:4]), int(period[5:7]), 1, tzinfo=UTC)
+        return d.strftime("%b" if short else "%B %Y")
+
+    @eng.rule("microblog.top-page@1")
+    def top_page(ctx: Ctx, period: str) -> str:
+        """top/YYYY-MM.html, top/YYYY.html: the period's best, best first."""
+        n = rank.MONTH_TOP if len(period) == 7 else rank.YEAR_TOP
+        eids = [r[2] for r in ctx.get("microblog.top-list@1", period)[:n]]
+        name = period_name(period)
+        up = (f'<a href="{period[:4]}.html">{period[:4]}</a> · ' if len(period) == 7 else "") \
+            + '<a href="../top.html">All</a>'
+        body = "".join(feed_threads(ctx, eids, 1)) or "<p class=gone>Nothing here yet.</p>"
+        return page(ctx, f"{site_me(ctx)['name']} · Top of {name}",
+                    f"<div class=page><h2>Top of {esc(name)}</h2><p class=muted>{up}</p>{body}</div>", 1, "top")
+
+    @eng.rule("microblog.top-index@1")
+    def top_index(ctx: Ctx, _=None) -> str:
+        """top.html: each year, and its months."""
+        months = ctx.get("microblog.rank-months@1")
+        items = "".join(
+            f'<li><a href="top/{y}.html">{y}</a>: '
+            + " · ".join(f'<a href="top/{m}.html">{period_name(m, True)}</a>' for m in months if m[:4] == y) + "</li>"
+            for y in sorted({m[:4] for m in months}, reverse=True))
+        return page(ctx, f"{site_me(ctx, True)['name']} · Top",
+                    f"<div class=page><h2>Top</h2><ul class=periods>{items}</ul></div>", 0, "top", True)
+
+    @eng.rule("microblog.top-files@1")
+    def top_files(ctx: Ctx, _=None) -> dict:
+        """The Top section, when my site has weights: its pages, and the raw values and the
+        table behind them (rank/)."""
+        if not top_weights(ctx):
+            return {"files": {}}
+        months = ctx.get("microblog.rank-months@1")
+        files = {"top.html": ["microblog.top-index@1", None], "rank/table.json": ["microblog.rank-table-file@1", None]}
+        for m in months:
+            files[f"rank/{m}.json"] = ["microblog.rank-month-file@1", m]
+            files[f"top/{m}.html"] = ["microblog.top-page@1", m]
+        for y in {m[:4] for m in months}:
+            files[f"top/{y}.html"] = ["microblog.top-page@1", y]
+        return {"files": files}
+
     # --- Atom ---------------------------------------------------------------------------
 
     def feed_posts(ctx: Ctx, which=None):
@@ -812,7 +931,7 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
         older = _shard_path(spec, page_name(b[2])) if b and b[2] is not None else None
         return json.dumps({"posts": out, "older": older}, ensure_ascii=False, separators=(",", ":"))
 
-    @eng.rule("microblog.site@1", revision=1)
+    @eng.rule("microblog.site@1", revision=2)
     def site(ctx: Ctx, _):
         """Root manifest: fixed files plus one sub-manifest per feed page and per tag."""
         main = main_spec(ctx)
@@ -825,6 +944,7 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
         subs = [["microblog.feed-files@1", start] for _n, start in ctx.get("microblog.pages@1", main)]
         subs += [["microblog.tag-files@1", t] for t in ctx.get("microblog.tags@1")]
         subs.append(["microblog.articles-files@1", None])  # (articles.html always: old pages' tabs link to it)
+        subs.append(["microblog.top-files@1", None])  # (none without weights)
         return {"files": files, "subs": subs}
 
     def list_page_files(ctx: Ctx, spec, start: bytes) -> dict:
@@ -949,6 +1069,24 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
                 if after is not None:
                     sub(spec, after)
 
+        def top_change(created: int):
+            """A post of mine changed in the month of `created`: that month's Top files (C.RK)."""
+            if not top_weights(eng):
+                return
+            m = rank.month_of(created)
+            months = eng.get("microblog.rank-months@1")
+            for path, rule, key in ((f"rank/{m}.json", "microblog.rank-month-file@1", m),
+                                    (f"top/{m}.html", "microblog.top-page@1", m)):
+                if m in months:
+                    add_file(path, rule, key)
+                else:
+                    dels.add(path)
+            if any(x[:4] == m[:4] for x in months):
+                add_file(f"top/{m[:4]}.html", "microblog.top-page@1", m[:4])
+            else:
+                dels.add(f"top/{m[:4]}.html")
+            add_file("top.html", "microblog.top-index@1", None)
+
         def time_suffixes(x):
             return [(k, t) for k, t in ((k, _time_type(k)) for k, _ in store.q(
                 "SELECT key, value FROM emissions WHERE map='time' AND entity=?", x)) if t in (*WRITTEN, REPOST)]
@@ -1036,6 +1174,8 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
                         author_cards(owner_of(eid))
                 elif t in (*WRITTEN, REPOST):
                     if own:
+                        if t in WRITTEN:
+                            top_change(unckey(k)[1])
                         if main == ["feed"] or t != ARTICLE:
                             list_change(main, time_prefix(t), k[len(time_prefix(t)):])
                         if t == ARTICLE:
@@ -1052,6 +1192,11 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
             elif map_ == "links":
                 el = unckey(k)
                 rel = el[0]
+                if rel in ("react", "like", "root", "repost", "quote") and len(el) >= 3 \
+                        and isinstance(el[1], bytes) and isinstance(el[2], bytes) and el[1] == me:
+                    target = store.entity(el[1] + el[2])  # (one of my posts' engagement: its Top files)
+                    if target is not None and target.created is not None:
+                        top_change(target.created)
                 if rel == "tag" and own and isinstance(el[1], str):
                     list_change(["tag", el[1]], links_prefix("tag", el[1]), k[len(links_prefix("tag", el[1])):])
                     add_file("tags.html", "microblog.tags-page@1", None)
@@ -1086,10 +1231,16 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
                 ("articles.html", "microblog.list-head@1", ["articles"]), ("tags.html", "microblog.tags-page@1", None),
                 ("feed.xml", "microblog.atom@1", None), ("feed.json", "microblog.jsonfeed@1", None),
                 ("articles.xml", "microblog.atom@1", "articles"), ("articles.json", "microblog.jsonfeed@1", "articles"),
-                ("style.css", "microblog.static@1", "style.css")]
+                ("style.css", "microblog.static@1", "style.css"),
+                *([("top.html", "microblog.top-index@1", None)] if top_weights(eng) else [])]
+
+    def top_route_files() -> list[tuple]:
+        """Every Top file (a new table or new weights: each is scored again)."""
+        return [(p, r, k) for p, (r, k) in eng.get("microblog.top-files@1")["files"].items()]
 
     eng.routes = routes
     eng.head_files = head_files
+    eng.top_files = top_route_files
 
     # --- private, local-only views (never published) ------------------------------------
 
@@ -1110,7 +1261,9 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
         return page(ctx, "Home", f"<div class=page><h2>Home</h2>{cards}</div>", 0)
 
     # (older memos recompute once: counts gained reactions, then likes as ❤️; cards, post pages
-    # and the stylesheet moved to the shared look in render.py, with reply trees)
-    for rule in ("microblog.counts@1", "microblog.card@1", "microblog.post@1", "microblog.static@1"):
+    # and the stylesheet moved to the shared look in render.py, with reply trees; the site's
+    # manifest and its prefs gained Top, design C.RK)
+    for rule in ("microblog.counts@1", "microblog.card@1", "microblog.post@1", "microblog.static@1",
+                 "microblog.site@1", "microblog.site-prefs@1"):
         eng.upgrade(rule)
     return eng

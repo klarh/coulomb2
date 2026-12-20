@@ -6,6 +6,7 @@ import pytest
 from coulomb.ids import object_text
 from microblog import rank
 from microblog.app import App
+from microblog.views import post_path
 
 DAY = rank.DAY
 
@@ -103,3 +104,113 @@ def test_one_author_cant_fill_a_slice(world):
     got = rank.order([*long_, short], {"length": 1}, table, f, a.store)
     newest_first = sorted(long_, key=lambda e: -a.store.entity(e).created)
     assert got == [*newest_first[:2], short, newest_first[2]]  # (alice .4, .3, then bob's .25 before her .2)
+
+
+# --- a writer's Top pages (step two: raw values per month, pages per month and year) ---------
+
+def _ids_on(html: bytes) -> list[str]:
+    import re
+    return re.findall(r'id="t-([^"]+)"', html.decode())
+
+
+def test_top_pages_from_each_months_raw_values(world):
+    """With weights, the site has Top: each month's and year's best, the months' raw values
+    and the table behind them (rank/). A year is its months' lists merged, exactly; values
+    settle after the first week; the SITE record keeps its other choices."""
+    import json
+
+    from .test_multidevice import site_on_host
+
+    ps = _people(world)
+    a, b = ps["alice"], ps["bob"]
+    nov = [a.post(f"november {i}") for i in range(4)]  # (the world's clock starts in November 2023)
+    world.publish_app(a, "alice")
+    b.follow(a.me, world.url("alice"))
+    b.sync()
+    b.react(nov[1], "👍")
+    a.react(nov[3], "👍")  # (her own: not counted)
+    world.clock.t += 20 * DAY
+    dec = [a.post(f"december {i}") for i in range(3)]
+    world.publish_app(a, "alice")
+    b.sync()
+    b.react(dec[2], "👍")
+    _share(world, ps, "bob")
+    a.follow(b.me, world.url("bob"))
+    a.sync()
+    world.clock.t += 10 * DAY
+    a.set_site_rank({"reactions": 1})
+    a.set_articles_in_posts(False)  # (and the weights stay)
+    assert a.site_rank() == {"reactions": 1.0} and not a.articles_in_posts()
+    with pytest.raises(ValueError):
+        a.set_site_rank({"closeness": 1})  # (a reader's axis: not a site's)
+    world.publish_app(a, "alice")
+    site = site_on_host(world, "alice")
+
+    for path in ("top.html", "top/2023.html", "top/2023-11.html", "top/2023-12.html", "rank/table.json",
+                 "rank/2023-11.json", "rank/2023-12.json"):
+        assert path in site, path
+    assert b'href="top.html">Top</a>' in site["index.html"]
+    assert _ids_on(site["top/2023-11.html"])[0] == object_text(nov[1])
+    assert _ids_on(site["top/2023.html"])[:2] == [object_text(dec[2]), object_text(nov[1])]  # (a tie: newer first)
+    month = json.loads(site["rank/2023-11.json"])
+    assert month["ages"] == list(rank.AGES) and len(month["posts"]) == 4
+    by_path = {p: raw for p, _c, raw in month["posts"]}
+    assert by_path[post_path(nov[1])]["reactions"][-1] == 1
+    assert by_path[post_path(nov[3])]["reactions"][-1] == 0
+    assert json.loads(site["rank/table.json"])["size"] == 7
+
+    eng = a.engine
+    lists = [eng.get("microblog.top-list@1", m) for m in ("2023-12", "2023-11")]
+    assert eng.get("microblog.top-list@1", "2023") == sorted(
+        lists[0] + lists[1], key=lambda r: (r[0], r[1]), reverse=True)[:rank.KEEP]
+
+    b.react(nov[2], "🎉")  # (weeks later: past its first week, it doesn't count)
+    _share(world, ps, "bob")
+    a.sync()
+    world.publish_app(a, "alice")
+    assert site_on_host(world, "alice")["rank/2023-11.json"] == site["rank/2023-11.json"]
+
+    a.set_site_rank({})
+    world.publish_app(a, "alice")
+    site = site_on_host(world, "alice")
+    assert not any(p == "top.html" or p.startswith(("top/", "rank/")) for p in site)
+    assert b'href="top.html"' not in site["index.html"] and not a.articles_in_posts()
+
+
+def test_a_shallow_phone_publishes_the_same_top(world):
+    import json
+
+    from .test_multidevice import differing, join, site_on_host
+
+    lap = App(world.identity("alice"), world.fetcher)
+    lap.set_profile("Alice")
+    host = world.host("alice")
+    for i in range(20):
+        lap.post("words " * (i % 5 + 1))
+    world.clock.t += DAY  # (the day's table holds them)
+    lap.set_site_rank({"length": 1})
+    lap.repo.sync_publish(world.fetcher, host, render=lambda _r: lap.render(), backoff=0)
+    phone = join(world, lap.repo, "phone")
+    phone.bootstrap(world.fetcher)
+    papp = App(phone, world.fetcher)
+    papp.sync()
+
+    def later():
+        world.clock.t += 31 * DAY
+    steps = [
+        lambda: papp.post("a long post with a good many words in it"),
+        later,
+        lambda: papp.post("next month"),
+        lambda: papp.set_site_rank({"length": -1, "media": 0.5}),
+        lambda: papp.article("An essay", "with " * 30),
+    ]
+    for i, step in enumerate(steps):
+        step()
+        phone.sync_publish(world.fetcher, host, render=lambda _r: papp.render(), backoff=0)
+        lap.repo.refresh(world.fetcher)
+        lap.sync()
+        lap.render()
+        got, want = site_on_host(world, "alice"), lap.site_files()
+        assert "top.html" in got and json.loads(got["rank/table.json"])["size"] >= 20
+        bad = differing(got, want)
+        assert not bad, (i, bad, [(got.get(p, b"")[:600], want.get(p, b"")[:600]) for p in bad[:1]])

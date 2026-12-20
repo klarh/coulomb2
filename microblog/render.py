@@ -365,7 +365,7 @@ def tree_html(nodes: list, links: Links) -> str:
 
 
 # A site's sections, as its header's tabs (the same on every part's pages): (key, label, path)
-SECTIONS = (("posts", "Posts", "index.html"), ("articles", "Articles", "articles.html"),
+SECTIONS = (("posts", "Posts", "index.html"), ("articles", "Articles", "articles.html"), ("top", "Top", "top.html"),
             ("pictures", "Pictures", "gallery/index.html"), ("tags", "Tags", "tags.html"))
 
 

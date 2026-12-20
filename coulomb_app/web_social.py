@@ -110,7 +110,16 @@ class Social(Part):
                 f"<option value=apart{' selected' if not lk['articles_in_posts'] else ''}>Only in Articles</option>"
                 "</select></label></div>"
                 f"<fieldset><legend>Formatting</legend><div class=look-fields>{web_look.features_fields(lk['features_off'])}"
-                "</div></fieldset><button>Save</button></form>" + self._order_form(acct, sess))
+                "</div></fieldset><button>Save</button></form>" + self._top_form(acct, sess) + self._order_form(acct, sess))
+
+    def _top_form(self, acct: Account, sess: Session) -> str:
+        """My site's Top section: a weight per axis a site can rank by (design C.RK); all zero: none."""
+        w = acct.p.site_rank()
+        fields = "".join(f"<label>{_e(rank.AXES[name].label)} <input type=number name=w_{name} min=-1 max=1 "
+                         f"step=0.1 value='{w.get(name, 0):g}'></label>" for name in rank.SITE_AXES)
+        return (f"<h3 id=top>Top</h3><form method=post action=/app/site-rank class=look-settings>"
+                f"{csrf(sess)}<input type=hidden name=back value=/app/settings/posts#top>"
+                f"<div class=look-fields>{fields}</div><button>Save</button></form>")
 
     def _order_form(self, acct: Account, sess: Session) -> str:
         """Home's own order: a weight per axis (design C.RK), on this device."""
@@ -130,9 +139,7 @@ class Social(Part):
             + f"<a href=/app/settings/posts#order{' class=on' if cur == 'custom' else ''}>Custom</a></div>")
 
     @staticmethod
-    def _home_order(p, form: dict):
-        if not form.get("custom"):
-            return p.set_home_order(preset=form.get("preset", ""))
+    def _weights(form: dict) -> dict[str, float]:
         weights = {}
         for k, v in form.items():
             if k.startswith("w_") and v.strip():
@@ -140,7 +147,12 @@ class Social(Part):
                     weights[k[2:]] = float(v)
                 except ValueError:
                     raise ValueError(f"a weight is a number from -1 to 1 ({k[2:]})") from None
-        return p.set_home_order(weights=weights)
+        return weights
+
+    def _home_order(self, p, form: dict):
+        if not form.get("custom"):
+            return p.set_home_order(preset=form.get("preset", ""))
+        return p.set_home_order(weights=self._weights(form))
 
     def page(self, parts, arg, acct, sess, query):
         route, page = "/".join(parts), self.web._page
@@ -197,6 +209,7 @@ class Social(Part):
                                                     {"in": True, "apart": False}.get(form.get("articles", ""))) and None,
                           "Saved."),
             "home-order": (lambda: self._home_order(p(), form) and None, None),
+            "site-rank": (lambda: [p().set_site_rank(self._weights(form)), None][1], "Saved."),
             "mute": (lambda: p().mute(form["identity"], form.get("on") != "0"), None),
             "label": (lambda: p().label(form["subject"], form.get("value", ""), form.get("on") != "0",
                                         form.get("note") or None), None),

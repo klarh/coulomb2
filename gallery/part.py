@@ -929,7 +929,8 @@ def make_engine(store, me: bytes, page_target: int = PAGE_TARGET) -> Engine:
         h = ctx.config(HEADER, None, lazy=not fresh)
         h = h if isinstance(h, dict) else {}
         return {"name": str(h.get("name") or ctx.get("gallery.name@1", me))[:80],
-                "bio": h["bio"][:400] if isinstance(h.get("bio"), str) else None, "articles": bool(h.get("articles"))}
+                "bio": h["bio"][:400] if isinstance(h.get("bio"), str) else None, "articles": bool(h.get("articles")),
+                "top": bool(h.get("top"))}
 
     def shell(ctx: Ctx, title: str, depth: int, body: str, fresh: bool = False) -> str:
         """A gallery page: the site's own header (as its other sections' pages: Pictures is
@@ -938,7 +939,8 @@ def make_engine(store, me: bytes, page_target: int = PAGE_TARGET) -> Engine:
         rel = "../" * depth  # (to the site's root)
         who = about_me(ctx, fresh)
         avatar = '<span class="avatar me av56" aria-hidden=true></span>'
-        shown = ["posts", *(["articles"] if who["articles"] else []), "pictures", "tags"]
+        shown = ["posts", *(["articles"] if who["articles"] else []), *(["top"] if who["top"] else []), "pictures",
+                 "tags"]
         return (f'<!doctype html><html lang=en><meta charset=utf-8>'
                 f'<meta name=viewport content="width=device-width,initial-scale=1">'
                 f'<meta http-equiv="Content-Security-Policy" content="{CSP}">'

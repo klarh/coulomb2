@@ -268,6 +268,26 @@ def first_oid(record: dict | None, rel: str) -> bytes | None:
     return next((t for t in link_targets(record, rel) if isinstance(t, bytes) and is_oid(t)), None)
 
 
-def site_record(articles_in_posts: bool) -> dict:
-    """My site's public choices: whether my articles are among my posts (else only in Articles)."""
-    return {"type": SITE, "articles_in_posts": bool(articles_in_posts)}
+def site_prefs(record) -> dict:
+    """What a SITE record says, checked: {"articles_in_posts" (yes unless it says), "rank":
+    {axis: thousandths} of rank.SITE_AXES, each in [-1000, 1000] (empty: no Top)}."""
+    from .rank import SITE_AXES
+
+    rec = record if isinstance(record, dict) else {}
+    v, r = rec.get("articles_in_posts"), rec.get("rank")
+    weights = {}
+    if isinstance(r, dict):
+        weights = {a: m for a, m in r.items() if a in SITE_AXES and isinstance(m, int)
+                   and not isinstance(m, bool) and -1000 <= m <= 1000 and m}
+        if len(weights) != len(r):
+            weights = {}  # (anything it doesn't understand: no Top, rather than a part of one)
+    return {"articles_in_posts": v if isinstance(v, bool) else True, "rank": weights}
+
+
+def site_record(articles_in_posts: bool, rank: dict[str, int] | None = None) -> dict:
+    """My site's public choices: whether my articles are among my posts (else only in Articles);
+    `rank`: the weights of its Top pages, {axis: thousandths} (design C.RK; none: no Top)."""
+    rec = {"type": SITE, "articles_in_posts": bool(articles_in_posts)}
+    if rank:
+        rec["rank"] = dict(rank)
+    return rec

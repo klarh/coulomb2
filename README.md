@@ -257,7 +257,9 @@ Close circle, Long reads, Quiet voices), or Settings › Posts gives each axis i
 from −1 to 1 (`microblog/rank.py`, design C.RK). Pages are still cut by time: only the posts
 within a page are reordered, by weights times percentiles against the newest posts held.
 Engagement is compared with posts of the same age and settles at its first week. The choice is
-this device's.
+this device's. A writer can also give their site weights (Settings › Posts › Top, public in
+its SITE record): it then has Top pages for each month and year, and publishes the raw values
+behind them (`rank/YYYY-MM.json`) and the day's reference (`rank/table.json`).
 
 **Notifications.** Settings → App turns them on for the browser in use (`web_notify.py`).
 The browser subscribes with the server's VAPID key. After a sync, if the account has more
