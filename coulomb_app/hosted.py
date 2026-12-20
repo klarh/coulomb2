@@ -2331,7 +2331,7 @@ class Web:
             space = next((x for x in spaces if x["id"] == here), None)
             if space is not None:  # (a circle: its feed, its chat, its members; nothing of the account's)
                 navs, menu = self._circle_navs(space["id"], space["unread"]), "circle"
-                top = f"<span class=space-title>🔒 {_e(space['name'])}</span>"
+                where = f"🔒 {_e(space['name'])}"
             else:
                 menu = "main"
                 navs = [x for part in self.parts for x in part.nav(acct, sess)]
@@ -2349,7 +2349,8 @@ class Web:
                         navs += [nav_link(self._circles_page(), "Circles", "circles", n)]
                 if not spaces:  # (and the account's settings)
                     navs += [nav_link("/app/settings", "Settings", "gear")]
-                top = f"<span class=space-title>{ICON['pub']} Public</span>" if spaces else me
+                where = f"{ICON['pub']} Public"
+            top = f"<span class=space-title>{where}</span>" if spaces else me
             rail = ""
             if spaces:  # (spaces: public and each circle; the account's own things at the bottom)
                 body_class = " spaces"
@@ -2358,11 +2359,15 @@ class Web:
                     f"title='{_e(x['name'])}'>{_e(_initials(x['name']))}"
                     + (f"<b class=dot>{x['unread']}</b>" if x["unread"] else "") + "</a>" for x in spaces)
                 rail = (f"<nav class=rail aria-label=Spaces><a class='space pub{' on' if space is None else ''}' "
-                        f"href=/app/ title=Public aria-label=Public>{ICON['pub']}</a>{icons}<span class=rail-end>"
+                        f"href=/app/ title=Public aria-label=Public>{ICON['pub']}</a>{icons}"
+                        f"<span class=rail-title aria-hidden=true>{where}</span><span class=rail-end>"
                         f"<a class='space add' href={self._circles_page()} title=Circles aria-label=Circles>{ICON['add']}</a>"
                         f"<a class='space gear' href=/app/settings title=Settings aria-label=Settings>{ICON['gear']}</a>"
                         f"{me}</span></nav>")
-            header = (f"{rail}<header class='site app'>{top}<nav class='site arranging' data-menu={menu}>{_here(navs)}</nav>"
+            # (when the account last synced, for its tab held down: app.js)
+            synced = f" data-synced={int(acct.synced * 1000)}" + (
+                f" data-sync-error='{_e(acct.sync_error)}'" if acct.sync_error else "")
+            header = (f"{rail}<header class='site app'{synced}>{top}<nav class='site arranging' data-menu={menu}>{_here(navs)}</nav>"
                       f"<span class=end>{button(sess, 'logout', 'Sign out', '/app/')}</span></header>")
         else:
             header = "<header class='site app'><a class=me href=/app/><b>Coulomb</b></a></header>"
@@ -2562,7 +2567,7 @@ RAIL_CSS = (  # (spaces: public and each circle, as squares; the account's own a
     "nav.rail .space.pub,nav.rail .space.add,nav.rail .space.gear{background:var(--bg);color:var(--fg);"
     "font-size:1.1rem;border:1px solid var(--line)}"
     "nav.rail .space .icon{width:1.2rem;height:1.2rem}"
-    ".space-title .icon{width:1em;height:1em;vertical-align:-.12em}"
+    ".space-title .icon,.rail-title .icon{width:1em;height:1em;vertical-align:-.12em}"
     "nav.rail .space .dot{position:absolute;top:-.35rem;right:-.35rem;font-size:.7rem}"
     "nav.rail .me .avatar~b{display:none}nav.rail .me{display:flex}"
     ".space.c0{background:#2563eb}.space.c1{background:#16a34a}.space.c2{background:#d97706}"
@@ -2570,6 +2575,9 @@ RAIL_CSS = (  # (spaces: public and each circle, as squares; the account's own a
     ".space.c6{background:#db2777}.space.c7{background:#4b5563}"
     "header.app .space-title{font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;flex:none;"
     "max-width:40%}"
+    # (narrow: the space's name in the rail, beside its square, so the menu below has the whole width)
+    "nav.rail .rail-title{flex:1 1 0;min-width:0;font-weight:700;white-space:nowrap;overflow:hidden;"
+    "text-overflow:ellipsis;padding:0 .2rem}body.spaces>header.app .space-title{display:none}"
     "body.spaces .sign-out{display:block}body.spaces>header.app .end{display:none!important}"
     "body.chat-app.squeezed>nav.rail{display:none}body.chat-app>nav.rail{flex:0 0 auto}"
     "@media(min-width:56rem){body.app.spaces{grid-template-columns:3.8rem 12.5rem minmax(0,1fr)}"
@@ -2578,10 +2586,19 @@ RAIL_CSS = (  # (spaces: public and each circle, as squares; the account's own a
     "overflow-y:auto;overflow-x:hidden}"
     "body.app.spaces>nav.rail .rail-end{flex-direction:column;margin:auto 0 0}"
     "body.app.spaces>nav.rail .space{width:2.6rem;height:2.6rem;font-size:.95rem}"
-    "body.app.spaces>header.app .space-title{padding:0 .5rem .9rem;max-width:none;font-size:1.05rem}}"
+    "body.app.spaces>nav.rail .rail-title{display:none}"
+    "body.app.spaces>header.app .space-title{display:block;padding:0 .5rem .9rem;max-width:none;font-size:1.05rem}}"
 )
 
 LIVE_CSS = (  # (app.js's: a toast for what happened, "New posts", a message on its way)
+    # (the tab you're on: tapped again it refreshes, saying so; held down it says when it last did)
+    "header.app nav.site a,nav.rail a.space{-webkit-touch-callout:none;-webkit-user-select:none;user-select:none}"
+    ".pulling{position:fixed;top:.8rem;left:50%;transform:translateX(-50%);z-index:20;display:flex;"
+    "align-items:center;gap:.55rem;padding:.5rem 1rem;border-radius:1.3rem;background:var(--fg);color:var(--bg);"
+    "font-size:.95rem;box-shadow:0 4px 18px rgb(0 0 0/.25)}"
+    ".pulling>span{width:.95rem;height:.95rem;border:2px solid currentColor;border-right-color:transparent;"
+    "border-radius:50%;animation:pulling .7s linear infinite}@keyframes pulling{to{transform:rotate(360deg)}}"
+    "@media (prefers-reduced-motion:reduce){.pulling>span{animation-duration:2s}}"
     "nav.tabs.settings{margin-bottom:1rem}nav.tabs.settings a{font-size:1rem;padding:.4rem .7rem}"
     "a.gear{display:inline-flex;color:var(--muted)}a.gear:hover{color:var(--fg)}a.gear .icon{width:1.25rem;height:1.25rem}"
     ".toast{position:fixed;left:50%;bottom:1.2rem;transform:translate(-50%,1rem);opacity:0;pointer-events:none;"

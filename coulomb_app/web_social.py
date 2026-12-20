@@ -22,8 +22,8 @@ from . import web_look
 from .directory import Directory
 from .profile_common import _unhidden
 from .webpage import (
+    ICON,
     Part,
-    _ago,
     _avatar,
     _back,
     _e,
@@ -131,12 +131,13 @@ class Social(Part):
                 f"<input type=hidden name=custom value=1><div class=look-fields>{fields}</div><button>Save</button></form>")
 
     def _order_bar(self, acct: Account, sess: Session) -> str:
-        """Home's order: the presets, and my own weights if that's what it is."""
+        """Home's order: what it is, and a menu of the presets and my own weights."""
         cur = acct.p.home_order()["preset"]
-        return ("<div class='bar order'>" + "".join(
-            button(sess, "home-order", _e(label), "/app/", cls="quiet on" if name == cur else "quiet", preset=name)
-            for name, (label, _) in rank.PRESETS.items())
-            + f"<a href=/app/settings/posts#order{' class=on' if cur == 'custom' else ''}>Custom</a></div>")
+        label = rank.PRESETS[cur][0] if cur in rank.PRESETS else "Custom"
+        return (f"<details class=order><summary>{ICON['sort']}<span>{_e(label)}</span></summary><div class=order-menu>"
+                + "".join(button(sess, "home-order", _e(text), "/app/", cls="quiet on" if name == cur else "quiet",
+                                 preset=name) for name, (text, _) in rank.PRESETS.items())
+                + f"<a href=/app/settings/posts#order{' class=on' if cur == 'custom' else ''}>Custom…</a></div></details>")
 
     @staticmethod
     def _weights(form: dict) -> dict[str, float]:
@@ -372,10 +373,9 @@ class Social(Part):
         st = p.status()
         if st.get("pending") and any(r.get("error") for r in st.get("destinations", [])):
             status += f"<p class=err>{_e(st['summary'])}</p>"
+        # (refreshing: its tab tapped again; when it last was: the tab held down. app.js)
         return (status
-                + self._compose(sess, "/app/")
-                + f"<div class=bar>{button(sess, 'refresh', 'Refresh', '/app/')}"
-                f"<span class=muted>{_ago(acct.synced)}</span></div>" + self._order_bar(acct, sess)
+                + self._compose(sess, "/app/") + self._order_bar(acct, sess)
                 + (cards or "<p class=muted>Nothing yet: post something, or follow people (People).</p>") + pager)
 
     def _articles(self, acct: Account, sess: Session, query: dict) -> str:

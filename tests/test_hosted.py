@@ -981,7 +981,7 @@ def test_the_gallerys_circles(tmp_path, social):
         assert "2 members" in page
         home = f"/app/gallery/circle/{cid}"
         _, page = a.get(home)
-        side = re.search(r"<header class='site app'>.*?</header>", page, re.DOTALL).group(0)
+        side = re.search(r"<header class='site app'[^>]*>.*?</header>", page, re.DOTALL).group(0)
         assert f"href={home}" in side and "<span class=space-title>🔒 Family Trip</span>" in page
         assert f"{members}" in side
         assert "name=circle value='" + cid + "'" in page
@@ -1314,7 +1314,7 @@ def test_fragments(server):
     headers, body = get(alice, f"{here}?reply={urllib.parse.quote(ref)}", f"person/{b_id}|compose")
     assert "Replying to bob: lunch?" in body and "class=thread" not in body
     headers, body = get(alice, here, f"person/{a_id}|chat")  # (another page: the whole page)
-    assert "X-Fragment" not in headers and "<header class='site app'>" in body
+    assert "X-Fragment" not in headers and "<header class='site app' data-synced=" in body
     headers, body = get(alice, "/app/messages", "list|rows")
     assert headers.get("X-Fragment") == "1" and body.startswith("<div class=chat-rows>")
     # a form's answer, through its redirect, keeps asking: the flash comes along
@@ -1476,11 +1476,13 @@ def test_circles(server):
     # spaces: public and each circle in a rail; the sidebar is the space's
     assert "<nav class=rail" in page and ">FT</a>" in page and "class='space pub" in page
     assert "<span class=space-title>🔒 Family Trip</span>" in page
-    side = re.search(r"<header class='site app'>.*?</header>", page, re.DOTALL).group(0)
+    assert "<span class=rail-title aria-hidden=true>🔒 Family Trip</span>" in page  # (narrow: beside its square)
+    assert "<title>🔒" not in page  # (the page's own title, not the space's)
+    side = re.search(r"<header class='site app'[^>]*>.*?</header>", page, re.DOTALL).group(0)
     assert f"/app/circle/{cid}/members" in side and f"/app/groups/circle-{cid}" in side
     assert "Everyone" not in side and "Notifications" not in side and "People" not in side
     _, page = a.get("/app/")
-    side = re.search(r"<header class='site app'>.*?</header>", page, re.DOTALL).group(0)
+    side = re.search(r"<header class='site app'[^>]*>.*?</header>", page, re.DOTALL).group(0)
     assert "Everyone" in side and "Members" not in side and "class='space pub on'" in page
     assert "title=Settings" in page and "/app/devices" not in side  # (the account's own: ⚙ in the rail)
 
@@ -2610,15 +2612,18 @@ def test_home_order_chosen_from_presets_or_weights(server):
     a = Browser(server)
     a.post("/app/signup", name="orderly", password="12345678")
     _, page = a.get("/app/")
-    assert "<div class='bar order'>" in page and "<button class='quiet on'>Latest</button>" in page
+    assert "<title>Home · Coulomb</title>" in page  # (and not the space's name)
+    assert "<details class=order>" in page and "<span>Latest</span></summary>" in page
+    assert "<button class='quiet on'>Latest</button>" in page and "action=/app/refresh" not in page  # (its tab: app.js)
     _, page = a.post("/app/home-order", preset="best", back="/app/")
-    assert "<button class='quiet on'>Best of</button>" in page
+    assert "<span>Best of</span></summary>" in page and "<button class='quiet on'>Best of</button>" in page
     _, page = a.get("/app/settings/posts")
     assert "name=w_reactions min=-1 max=1 step=0.1 value='0.8'" in page
     _, page = a.post("/app/home-order", custom="1", w_length="0.5", w_rate="-1", w_reactions="",
                      back="/app/settings/posts")
     assert "value='0.5'" in page and "value='-1'" in page
-    assert "<a href=/app/settings/posts#order class=on>Custom</a>" in a.get("/app/")[1]
+    page = a.get("/app/")[1]
+    assert "<span>Custom</span></summary>" in page and "<a href=/app/settings/posts#order class=on>Custom…</a>" in page
     _, page = a.post("/app/home-order", custom="1", w_length="2", back="/app/settings/posts")
     assert "from -1 to 1" in page
     _, page = a.post("/app/home-order", custom="1", w_length="lots", back="/app/settings/posts")

@@ -94,6 +94,7 @@ _SVG = ("<svg class=icon viewBox='0 0 24 24' fill=none stroke=currentColor strok
 ICON = {  # (drawn, not emoji: the same everywhere)
     "pub": _SVG.format("<circle cx=12 cy=12 r=9 /><path d='M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18'/>"),
     "add": _SVG.format("<path d='M12 5v14M5 12h14'/>"),
+    "sort": _SVG.format("<path d='M4 6h16M4 12h11M4 18h6'/>"),
     "gear": _SVG.format("<path d='M19.3 9.8L21.8 10L21.8 14L19.3 14.2L18.7 15.5L20.3 17.5L17.5 20.3L15.5 18.7L14.2 19.3"
                         "L14 21.8L10 21.8L9.8 19.3L8.5 18.7L6.5 20.3L3.7 17.5L5.3 15.5L4.7 14.2L2.2 14L2.2 10L4.7 9.8"
                         "L5.3 8.5L3.7 6.5L6.5 3.7L8.5 5.3L9.8 4.7L10 2.2L14 2.2L14.2 4.7L15.5 5.3L17.5 3.7L20.3 6.5"

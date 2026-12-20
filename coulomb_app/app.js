@@ -21,6 +21,9 @@
 //   A device code waiting for its device is checked the same way.
 //   It also names the server's build: a page drawn by an older one reloads itself
 //   when nobody's typing in it (once per build).
+// - The menu's tab for the page you're on, tapped again, refreshes it (POST refresh: what's new is
+//   fetched, then the page drawn again), and says so while it does; held down (or right-clicked),
+//   it says when the account last did (the header's data-synced).
 // - A reaction asks for its post only (X-Part: "#p-<id>").
 // - On a chat page (and the list), these ask for pieces of the page only
 //   (X-Part: "<kind>/<id>|chat,aside,compose", "list|rows"); the server
@@ -524,6 +527,11 @@
     const u = new URL(a.href, location.href);
     if (!ours(u)) return;
     const here = u.pathname === location.pathname;
+    if (a.matches(TAB) && (tabHeld || (here && !u.hash))) {  // (the tab you're on, again: what's new)
+      ev.preventDefault();
+      if (tabHeld) tabHeld = false; else pull();
+      return;
+    }
     if (here && u.search === location.search && u.hash) return;  // (a place on this page)
     ev.preventDefault();
     closeMenus(false);  // (what's fetched replaces it)
@@ -536,6 +544,70 @@
   });
 
   addEventListener("popstate", () => go(new URL(location.href), false));
+
+  // --- the tab you're on ----------------------------------------------------------------------
+
+  const TAB = "header.app nav.site a[aria-current], nav.rail a.space.on";
+  let pulling = false, holding = null, tabHeld = false;
+
+  function ago(ms) {
+    const s = Math.round((Date.now() - ms) / 1000);
+    return s < 10 ? "just now" : s < 120 ? `${s}s ago` : s < 7200 ? `${Math.round(s / 60)} min ago`
+      : `${Math.round(s / 3600)} h ago`;
+  }
+
+  function lastSync() {
+    tabHeld = true;
+    const h = $("header.app"), err = h && h.dataset.syncError, ms = Number(h && h.dataset.synced);
+    if (err) toast("Last refresh: " + err, true);
+    else toast(ms ? "Updated " + ago(ms) : "Fetching…");
+  }
+
+  async function pull() {
+    const token = $("input[name=csrf]");
+    if (pulling || !token) return;
+    pulling = true;
+    const note = document.createElement("div");
+    note.className = "pulling";
+    note.setAttribute("role", "status");
+    note.append(document.createElement("span"), "Refreshing…");
+    document.body.append(note);
+    try {
+      const body = new URLSearchParams({csrf: token.value, back: location.pathname + location.search});
+      const {res, doc} = await fetchPage(A + "refresh", {method: "POST", body});
+      if (!res.ok || !doc || !swapIn(doc, "nav")) { location.reload(); return; }
+      fresh = [];  // (what was held back is on the page now)
+      const b = $(".new-posts");
+      if (b) b.remove();
+      scrollTo(0, 0);
+    } catch {
+      toast("Couldn't reach the server.", true);
+    } finally {
+      pulling = false;
+      note.remove();
+    }
+  }
+
+  document.addEventListener("pointerdown", ev => {
+    clearTimeout(holding);
+    tabHeld = false;
+    if (ev.button === 0 && ev.target.closest && ev.target.closest(TAB)) holding = setTimeout(lastSync, 500);
+  });
+  for (const e of ["pointerup", "pointercancel"]) document.addEventListener(e, () => clearTimeout(holding));
+  document.addEventListener("contextmenu", ev => {  // (a long press on a phone, a right click)
+    if (!ev.target.closest || !ev.target.closest(TAB)) return;
+    ev.preventDefault();
+    clearTimeout(holding);
+    if (!tabHeld) lastSync();
+  });
+
+  // Home's order menu: closed by a click elsewhere, or Escape.
+  document.addEventListener("click", ev => {
+    for (const d of $$("details.order[open]")) if (!d.contains(ev.target)) d.open = false;
+  });
+  document.addEventListener("keydown", ev => {
+    if (ev.key === "Escape") for (const d of $$("details.order[open]")) d.open = false;
+  });
   // (page.js: this page again, from the browser's device; what's new, after it syncs)
   window.coulombApp = {redraw: () => go(new URL(location.href), false), refresh: () => refresh(), badge: n => badge(n)};
 
