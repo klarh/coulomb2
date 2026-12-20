@@ -577,6 +577,7 @@ class Web:
             self._parts_at = now
             for part in self.parts:
                 part.background(wait)
+            self.moves.background(wait)
         return [a.name for a in due]
 
     def _start_sync(self, acct: Account):
@@ -720,6 +721,7 @@ class Web:
                 f.result()
         for part in self.parts:
             part.background(wait)
+        self.moves.background(wait)
         if wait:  # (and what's on its way to the sites' bucket, there)
             spool = getattr(self.host.bucket, "spool", None)
             if spool is not None:
@@ -814,7 +816,7 @@ class Web:
                 form = {k: v[0] for k, v in urllib.parse.parse_qs(body.decode("utf-8", "replace"),
                                                                    keep_blank_values=True).items()}
             if path not in ("/app/login", "/app/signup", "/app/kdf", "/app/reports/new", "/app/move-in",
-                            "/app/move-in/open"):
+                            "/app/move-in/open", "/app/moved"):
                 if sess is None:
                     return 303, {"Location": "/app/"}, b""
                 if not secrets.compare_digest(form.get("csrf", ""), sess.csrf):
@@ -927,6 +929,8 @@ class Web:
             return self.moves.move_in(form, files)
         if route == "move-in/open":
             return self.moves.move_in_open(form)
+        if route == "moved":
+            return self.moves.moved_get(form)
         if route == "kdf":
             return 200, {"Content-Type": "application/json", "Cache-Control": "no-store"}, \
                 json.dumps(self._kdf_for(form.get("name", "").strip().lower())).encode()
@@ -944,6 +948,12 @@ class Web:
             return self.moves.rename(acct, sess, form)
         if route == "move/away":
             return self.moves.move_away(acct, sess, form)
+        if route == "move/parts":
+            sess.flash = ("ok", self.moves.add_parts(sess.name, [f for f in files if f[0] == "part"]))
+            return 303, {"Location": "/app/settings/archive"}, b""
+        if route == "move/stop":
+            self.moves.stop_copying(sess.name)
+            return 303, {"Location": "/app/settings/archive"}, b""
         staff = self.admin.actions(acct, form, sess)
         if route in staff:  # (moderation: the server's own records, not the account's)
             do, msg = staff[route]
@@ -1570,7 +1580,7 @@ class Web:
         c.aggregator = self.aggregator
         host = self.host
         if host is not None:
-            c.home_files = lambda iid: (lambda path: host.own_file(name, iid, path))  # (the account's own site)
+            c.home_files = lambda iid: self.moves.home_reader(name, iid)  # (the account's own site)
             # (account steps: the release in the deploy's other slot must still read it, and a release that
             # served the server since the account's last steps may have written the old shape: coulomb.upgrade)
             from coulomb.upgrade import KVMarker
@@ -2177,14 +2187,29 @@ class Web:
                   f"<label>New name <input name=name value='{_e(sess.name)}' pattern='[a-z0-9\\-]{{1,32}}' "
                   "autocapitalize=none required></label><button>Rename</button></form>") \
             if not self.host.separate else ""
+        moving = self.moves.moving(sess.name)
+        if moving is not None:
+            missing = sum(len(m) for m in moving["missing"].values())
+            copying = (
+                "<h2>Moving here</h2>"
+                f"<p>Its site's files: {min(moving['done'], moving['total']) - missing} of {moving['total']} "
+                "copied from where it was.</p>"
+                + (f"<p class=muted>{missing} couldn't be: they're tried again every hour, or come from "
+                   "the parts of its site's files.</p>"
+                   f"<form method=post action=/app/move/parts enctype=multipart/form-data>{csrf(sess)}"
+                   "<label>Parts <input type=file name=part multiple required></label><button>Add</button></form>"
+                   f"<form method=post action=/app/move/stop>{csrf(sess)}"
+                   "<button class=quiet>Stop: leave them out</button></form>" if missing else ""))
+        else:
+            copying = ""
         away = ("<h2>Move <small class=muted>to another server</small></h2>"
-                "<p class=muted>Downloads the whole account and stops it here. On the new server, choose "
+                "<p class=muted>Downloads the account's file and stops it here. On the new server, choose "
                 "Moving here? and give it the file.</p>"
                 f"<form method=post action=/app/move/away>{csrf(sess)}"
                 "<input type=hidden name=back value=/app/settings/archive>"
                 "<label class=check><input type=checkbox required> Stop using it here</label>"
                 "<button>Download and move</button></form>") if acct.trust == "full" and not acct.page_device else ""
-        return (rename + away
+        return (copying + rename + (away if moving is None else "")
                 + "<h2>Export <small class=muted>a copy</small></h2>"
                 "<p class=muted>Posts, follows, circles and messages, for another account to import. "
                 "This one stays as it is.</p>"
@@ -2302,7 +2327,7 @@ class Web:
             "<form method=post action=/app/move-in enctype=multipart/form-data><h2>Moving here?</h2>"
             "<p class=muted>From another server: the file its Move gave you.</p>"
             + (f"<input type=hidden name=code value='{_e(code)}'>" if code else "") + name_in
-            + "<label>Account file <input type=file name=account required></label><button>Continue</button></form>"
+            + "<label>Account file <input type=file name=account multiple required></label><button>Continue</button></form>"
         ) if signup_form else ""
         return ((f"<p class=err>{_e(error)}</p>" if error else "")
                 + "<p>A Coulomb server for trying things out: your own site, posts and messages, from the "

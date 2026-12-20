@@ -32,7 +32,10 @@ account at once): it holds the account's folder as it is, sealed things
 sealed, under "account": {"kind": ACCOUNT, "data_format", "name",
 "files": {path: bytes}} and nothing else, in a file not sealed again
 ("plain" instead of "kdf"/"sealed": what it holds is as sealed as on the
-server). A server whose version keeps folders the same way
+server). What its site has published and the server doesn't keep a copy of
+(`Store.leave_at_home`) can stay there: "homes": {repository folder: its
+site's address}, the files read from there by the new server (web_move),
+which "id" (16 bytes) names. A server whose version keeps folders the same way
 (ACCOUNT_FORMAT) adopts the folder: the same identity, signing in with
 the same password. Otherwise the folder is opened with the old password
 (`open_dir`: by this version, or by `opener`, a command of a version that
@@ -45,6 +48,15 @@ first made, and maps old ids to new: the account's own (`moved`, kept in
 its box) and, given `known`, other accounts' that moved already (a
 server's map: `coulomb_app.hosted`). What points at something that hasn't
 moved yet waits (`pending`), and `relink` fixes it when it has.
+
+An account file over PART_MAX travels in parts, as do the files its site
+holds (for a new server that can't read them from there), each part a file
+of its own: {"format": PART_FORMAT, "archive": the account file's "id",
+"kind": "account" | "home", "part": k (from 1), "of": n, "entries": [[repo,
+path, at, size, bytes]]}. An "account" part is a piece of the account file
+(repo and path ""); a "home" one holds files of a repository's site, or
+pieces of one (`at` into `size`). Home parts can come in any order, or not
+at all: each file is checked as it arrives (web_move).
 """
 
 from __future__ import annotations
@@ -78,6 +90,11 @@ ACCOUNT = "coulomb-web-account@1"  # a keyless archive's folder
 ACCOUNT_FORMAT = "coulomb-account@1"  # how this version keeps a web account's folder (FORMAT_FILE in it)
 FORMAT_FILE = "data_format"
 MOVED_AWAY = "moved_away"  # (in a folder whose account moved to another server)
+MOVING_IN = "moving_in.json"  # (in one that moved here, while its site's files are copied: web_move)
+OUT = "_out"  # (in one that moved away: its file, and its parts, as they were made)
+PARTS_IN = "_parts_in"  # (in one moving in: pieces of files from its parts, until they're whole)
+PART_FORMAT = "coulomb-archive-part@1"
+PART_MAX = 24 * 1024 * 1024  # (an upload, with the form: under the server's MAX_UPLOAD)
 MOVED = "coulomb.moved@1"  # in the box: {"from": old identity, "made", "ids": [[old, new]], "pending": [...]}
 ARCHIVE_MAX = 1 << 30
 
@@ -263,11 +280,13 @@ def export(profile) -> dict:
 # --- without opening anything: the account's folder as it is -------------------------------
 
 
-def _folder_paths(folder: Path, tmp: Path, home=None) -> dict[str, _File]:
+def _folder_paths(folder: Path, tmp: Path, home=None, homes=None, left=None) -> dict[str, _File]:
     """Every file of an account's folder, consistent, as files to copy: SQLite
     databases through their backup API, into `tmp`; the rest as they are. A
     repository's files left at its home (`Store.leave_at_home`) come from there,
-    `home(iid, path)`, so the archive is whole: what's moved has them all."""
+    `home(iid, path)`, so the archive is whole: what's moved has them all --
+    unless its identity is in `homes` ({iid: its site's address}): then they stay
+    there, and `left` gets {repository folder: that address}."""
     import sqlite3
 
     from coulomb.backup import SKIP_SUFFIXES, _is_sqlite
@@ -285,7 +304,12 @@ def _folder_paths(folder: Path, tmp: Path, home=None) -> dict[str, _File]:
                 b.close()
                 a.close()
             if f.name == "index.sqlite" and (f.parent / "files").is_dir():
-                out.update(_from_home(tmp / f"{i}.db", f.parent.relative_to(folder).as_posix(), tmp / f"{i}.home", home))
+                repo = f.parent.relative_to(folder).as_posix()
+                url = (homes or {}).get(_owner(tmp / f"{i}.db"))
+                if url is not None and left is not None:
+                    left[repo] = url
+                else:
+                    out.update(_from_home(tmp / f"{i}.db", repo, tmp / f"{i}.home", home))
             f = tmp / f"{i}.db"
         out[rel] = _File(f)
     return out
@@ -303,6 +327,47 @@ def fill_from_home(folder: Path, home):
                 dest = files / rel.removeprefix("/files/")
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(f.path, dest)
+
+
+def _owner(index: Path) -> bytes | None:
+    """A repository's identity, from its index."""
+    import sqlite3
+
+    db = sqlite3.connect(index)
+    try:
+        row = db.execute("SELECT v FROM meta WHERE k='owner'").fetchone()
+        return decode(row[0]) if row else None
+    except sqlite3.OperationalError:
+        return None
+    finally:
+        db.close()
+
+
+def at_home(index: Path, after: str = "", limit: int = -1) -> list[str]:
+    """The paths a repository left at its home (`Store.leave_at_home`) after `after`, in
+    order: read only."""
+    import sqlite3
+
+    db = sqlite3.connect(f"file:{index}?mode=ro", uri=True)
+    try:
+        return [r[0] for r in db.execute("SELECT path FROM at_home WHERE path>? ORDER BY path LIMIT ?",
+                                         (after, limit))]
+    except sqlite3.OperationalError:  # (from before)
+        return []
+    finally:
+        db.close()
+
+
+def repositories(folder: Path) -> dict[str, bytes]:
+    """{repository folder (relative): its identity} of an account's folder."""
+    folder = Path(folder)
+    out = {}
+    for index in sorted(folder.rglob("index.sqlite")):
+        if (index.parent / "files").is_dir():
+            iid = _owner(index)
+            if iid is not None:
+                out[index.parent.relative_to(folder).as_posix()] = iid
+    return out
 
 
 def _from_home(index: Path, repo: str, tmp: Path, home) -> dict[str, _File]:
@@ -340,13 +405,14 @@ def _from_home(index: Path, repo: str, tmp: Path, home) -> dict[str, _File]:
         db.close()
 
 
-def keyless(folder, name: str, home=None):
+def keyless(folder, name: str, home=None, homes=None, aid: bytes | None = None):
     """An archive of the web account in `folder` (a server's), made without
     opening anything: for the server it moves to, to adopt as it is (the
     same account format) or open with the old password. Bytes-like: it's
     written to a temporary file, a file at a time, and mapped (the same
     bytes as `encode` makes, without holding the account in memory). `home(iid,
-    path)`: its files left at its home (see `_folder_paths`)."""
+    path)`: its files left at its home; `homes` ({iid: site address}): whose
+    stay there (see `_folder_paths`), the file named by `aid`."""
     import mmap
     import tempfile
 
@@ -354,15 +420,121 @@ def keyless(folder, name: str, home=None):
     if not (folder / "master.web").exists():
         raise ArchiveError(f"{folder} isn't a web account (no master.web)")
     with tempfile.TemporaryDirectory() as tmp:
-        files = {k: v for k, v in _folder_paths(folder, Path(tmp), home).items()
-                 if k not in (FORMAT_FILE, MOVED_AWAY, "notify.json")}  # (web_notify)
+        left: dict[str, str] = {}
+        files = {k: v for k, v in _folder_paths(folder, Path(tmp), home, homes, left).items()
+                 if k not in (FORMAT_FILE, MOVED_AWAY, MOVING_IN, "notify.json")  # (web_notify)
+                 and not k.startswith((OUT + "/", PARTS_IN + "/"))}
+        account = {"kind": ACCOUNT, "data_format": account_format(folder), "name": name, "files": files}
+        if left:
+            account.update({"homes": left, "id": aid or os.urandom(16)})
         content = {"format": FORMAT, "made": int(time.time() * 1000), "by": f"coulomb {__version__}",
-                   "account": {"kind": ACCOUNT, "data_format": account_format(folder), "name": name,
-                               "files": files}}
+                   "account": account}
         with tempfile.TemporaryFile() as out:  # (the map keeps it, until the map's gone)
             _write_encoded({"format": FORMAT, "plain": _Encoded(content)}, out.write)
             out.flush()
             return mmap.mmap(out.fileno(), 0, access=mmap.ACCESS_READ)
+
+
+# --- parts --------------------------------------------------------------------------------
+
+
+def account_parts(data) -> int:
+    """How many parts an account file of `data` travels in."""
+    return max(1, -(-len(data) // PART_MAX))
+
+
+def account_part(data, aid: bytes, k: int) -> bytes:
+    """Part k (from 1) of the account file `data` (bytes-like), named by `aid`."""
+    n = account_parts(data)
+    if not 1 <= k <= n:
+        raise ArchiveError("no such part")
+    at = (k - 1) * PART_MAX
+    return encode({"format": PART_FORMAT, "archive": aid, "kind": "account", "part": k, "of": n,
+                   "entries": [["", "", at, len(data), bytes(data[at:at + PART_MAX])]]})
+
+
+def home_parts(folder: Path, home, aid: bytes, out: Path) -> int:
+    """The files an account's repositories left at home, read with `home(iid, path)`, written to
+    the folder `out` (new) in parts (1, 2, ...: under PART_MAX each, a file in pieces if it's
+    bigger), all or none. Returns how many. What its home doesn't have any more isn't in them."""
+    folder, final = Path(folder), Path(out)
+    out = final.with_name(final.name + ".new")
+    shutil.rmtree(out, ignore_errors=True)
+    out.mkdir(parents=True)
+    made: list[Path] = []
+    cur: list = []
+    size = 0
+
+    def flush():
+        nonlocal cur, size
+        if cur:
+            made.append(out / f"{len(made) + 1}.tmp")
+            made[-1].write_bytes(encode(cur))
+        cur, size = [], 0
+
+    for repo, iid in repositories(folder).items():
+        for path in at_home(folder / repo / "index.sqlite"):
+            data = home(iid, path)
+            if data is None:
+                continue
+            at = 0
+            while True:
+                if size >= PART_MAX:
+                    flush()
+                chunk = data[at:at + PART_MAX - size]
+                cur.append([repo, path, at, len(data), chunk])
+                size += len(chunk)
+                at += len(chunk)
+                if at >= len(data):
+                    break
+    flush()
+    for k, f in enumerate(made, 1):
+        part = {"format": PART_FORMAT, "archive": aid, "kind": "home", "part": k, "of": len(made),
+                "entries": decode(f.read_bytes(), ARCHIVE_MAX)}
+        (out / str(k)).write_bytes(encode(part))
+        f.unlink()
+    out.rename(final)
+    return len(made)
+
+
+def read_part(data) -> dict:
+    """A part (PART_FORMAT), checked to be one; ArchiveError if it isn't."""
+    try:
+        part = decode(bytes(data), ARCHIVE_MAX)
+    except ValueError:
+        part = None
+    if not isinstance(part, dict) or part.get("format") != PART_FORMAT:
+        raise ArchiveError("not a part of a coulomb account")
+    k, n, entries = part.get("part"), part.get("of"), part.get("entries")
+    if not (isinstance(part.get("archive"), bytes) and part.get("kind") in ("account", "home")
+            and isinstance(k, int) and isinstance(n, int) and 1 <= k <= n and isinstance(entries, list)
+            and all(isinstance(e, list) and len(e) == 5 and isinstance(e[0], str) and isinstance(e[1], str)
+                    and isinstance(e[2], int) and isinstance(e[3], int) and isinstance(e[4], bytes)
+                    and 0 <= e[2] and e[2] + len(e[4]) <= e[3] for e in entries)):
+        raise ArchiveError("a damaged part")
+    return part
+
+
+def checks_out(path: str, data: bytes, owner: bytes) -> bool:
+    """Whether a site file of `owner`'s that came from elsewhere is what its path says: objects
+    and packs are named by their content's hash. (Pages can't be told: they're taken.)"""
+    from coulomb import layout
+    from coulomb.crypto import tagged_hash
+    from coulomb.ids import object_id, unb32
+
+    if not path.startswith(layout.ROOT):
+        return True
+    rel = path[len(layout.ROOT):]
+    try:
+        if rel.startswith("o/"):
+            oid = owner + unb32(rel.rsplit("/", 1)[1])
+            return any(object_id(owner, kind, data) == oid for kind in ("blob", "record"))  # (sealed: blobs)
+        if rel.startswith("p/") and rel.endswith(".cbor") and "/" not in rel[2:]:
+            d = unb32(rel[2:-len(".cbor")])
+            return bool(d) and tagged_hash("pack", data, d[0]) == d
+    except ValueError:
+        return False
+    return False  # (nothing else is left at home: see `Store.may_leave`)
 
 
 class _File:

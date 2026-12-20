@@ -789,6 +789,28 @@ class Host(Service):
             return None
         return self._file(self.resolve(account), path)
 
+    def own_put(self, account: str, iid: bytes, path: str, data: bytes) -> bool:
+        """Write a file of `account`'s own site in-process, as its devices would, within its
+        limit: what a moved account's site had where it was (coulomb_app.web_move). Never
+        a head, the identity or the catalog: its devices write those. Whether it wrote."""
+        got = self._site_of(iid)
+        if (got is None or got[0] != self.resolve(account) or not valid_path(path) or layout.is_mutable(path)
+                or len(data) > FILE_MAX):
+            return False
+        name, site = got
+        self._writable(site)
+        reserved = self._reserve(name, site, [(path, data)])
+        ok = False
+        try:
+            self._write(name, site, path, data)
+            self._screen(name, site, path, data)
+            ok = True
+        finally:
+            self._done(name, site, reserved, ok)
+        if not path.startswith(layout.ROOT):
+            self._purge(name, [path])
+        return True
+
     @op
     def get(self, req):
         """{"name", "path"} -> the file, or None (unsigned: sites are public)."""

@@ -1467,6 +1467,24 @@ no upgrade code lives in the everyday codebase.
   primary address, the old site still published to (best effort), so followers there
   learn where it went. An older format is opened and imported as a new account.
   `coulomb-serve export-archives` makes the same files for every account at once.
+- **What the old site has stays there** (`coulomb_app/web_move.py`). The move file
+  leaves out what the account doesn't keep (`Store.leave_at_home`: images, packs,
+  pages), naming the old site (`homes`) instead, so it stays small. The new server
+  publishes only the files the folder holds to its new home. A background copier
+  (`MOVING_IN`) brings the rest across, and until a file arrives, reads fall back to
+  the old site (`home_reader`). Objects and packs are checked against their hashes;
+  pages can't be checked and are trusted, as the whole file is. What can't be copied is
+  retried hourly, and Settings → Archive shows the progress.
+- **Parts, for an old server that's going away.** Signing in to a moved account offers
+  its file again and, on request, the site's files in parts of at most 24 MB
+  (`archive.PART_MAX`, under the upload limit). An account file over that size comes in
+  parts too. Each part names the move (`id`) and its place ("k of n"), so parts can be
+  uploaded in any order, one request at a time. Account parts are collected before the
+  password step. Site-file parts are added afterwards in Settings → Archive. A file
+  bigger than a part is split across parts and reassembled before it's checked, and a
+  missing part only leaves its own files missing. "Stop: leave them out" ends the wait.
+  Not done: parts for the passphrase export (Settings → Export), and making parts in
+  the background (for now they're made during the request).
 - **Renaming.** A site keeps its files under the name it was made with; every later name
   is an alias (`coulomb/host.py`), and every name it had still serves it and stays
   reserved for it. The identity's primary address becomes the new one: the same

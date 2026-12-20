@@ -2020,6 +2020,160 @@ def test_moving_to_another_server(tmp_path):
         new.web.stop()
 
 
+class _Via:
+    """The new server's way to the old one's sites (`up`: or it doesn't answer)."""
+
+    def __init__(self, old, base):
+        self.old, self.base, self.up, self.log = old, base, True, []
+
+    def get(self, url, mutable=False):
+        if not self.up:
+            raise OSError("no answer")
+        if not url.startswith(self.base):
+            return None
+        status, _, out = respond(self.old.roles, "GET", "/" + urllib.parse.unquote(url[len(self.base):].split("?")[0]))
+        return out if status == 200 else None
+
+
+def _moved_from(tmp_path, monkeypatch=None, part_max=None):
+    """alice, with a picture, moved away from an old server: (old server, the file's response, the
+    paths its site kept for it)."""
+    from coulomb_app import archive
+
+    if part_max:
+        monkeypatch.setattr(archive, "PART_MAX", part_max)
+    old = Server(tmp_path / "old", public="http://localhost:8101/")
+    alice = Browser(old)
+    alice.post("/app/signup", name="alice", display="Alice", password="correct horse")
+    alice.post("/app/post", text="with a picture", alt="a red dot", files=[("dot.png", PNG)])
+    for i in range(3):
+        alice.post("/app/post", text=f"post {i}")
+    old.web.sync_all(wait=True)
+    folder = tmp_path / "old" / "web" / "alice"
+    kept = {r: archive.at_home(folder / r / "index.sqlite") for r in archive.repositories(folder)}
+    assert any(p.startswith("coulomb/o/") for ps in kept.values() for p in ps)  # (the picture: at its site)
+    got = respond(old.roles, "POST", "/app/move/away", urllib.parse.urlencode({"csrf": alice.csrf}).encode(),
+                  {"cookie": alice.cookie, "origin": "http://localhost:8101",
+                   "content-type": "application/x-www-form-urlencoded"}, old.web)
+    old.web.stop()
+    return old, got, kept
+
+
+def _move_in(new, data, name="alice"):
+    alice = Browser(new)
+    _, page = alice.post("/app/move-in", name=name, files=[(f"{name}.account", data, "account")])
+    token = re.search(r"name=token value='([^']+)'", page).group(1)
+    _, page = alice.post("/app/move-in/open", token=token, old="correct horse")
+    assert "Moved here." in page
+    return alice
+
+
+def test_a_move_copies_the_site_from_where_it_was(tmp_path):
+    """The file leaves out what the old site has (the picture, pages, packs): the new server
+    reads those from there as they're needed, and copies them all in the background."""
+    old, (status, _h, data), kept = _moved_from(tmp_path)
+    assert status == 200 and PNG not in bytes(data)
+    new = Server(tmp_path / "new", public="http://localhost:8102/")
+    try:
+        new.web.fetcher.http = _Via(old, "http://localhost:8101/")
+        alice = _move_in(new, data)
+        st = new.web.moves.moving("alice")
+        assert st is not None and st["total"] == sum(len(p) for p in kept.values())
+        _, page = alice.get("/app/")
+        m = re.search(r'<img class="embed u-photo" src="([^"]+)" alt="a red dot"', page)
+        assert m and alice.get(m.group(1))[1] == PNG  # (read from the old site, before it's copied)
+        assert "copied from where it was" in alice.get("/app/settings/archive")[1]
+        new.web.sync_all(wait=True)
+        assert new.web.moves.moving("alice") is None
+        host = new.web.host
+        assert all(host.has_file(host.resolve("alice"), p) for ps in kept.values() for p in ps)
+        assert "copied from where it was" not in alice.get("/app/settings/archive")[1]
+        alice.post("/app/post", text="from the new server")
+        new.web.sync_all(wait=True)
+        page = respond(new.roles, "GET", "/s/alice/")[2]
+        assert b"from the new server" in page and b"with a picture" in page
+    finally:
+        new.web.stop()
+
+
+def test_a_move_from_a_site_gone_takes_its_parts(tmp_path, monkeypatch):
+    """The old server can't be reached: its site's files come in parts (any order, a file
+    in pieces across them), and its file too, each part uploaded on its own."""
+    from coulomb.codec import decode
+    from coulomb_app import archive
+
+    old, (status, h, page), kept = _moved_from(tmp_path, monkeypatch, part_max=4096)
+    page = page.decode()
+    assert status == 200 and "Its file, in " in page and "Set-Cookie" in h
+    t = re.search(r"name=t value='([^']+)'", page).group(1)
+    n = int(re.search(r"Its file, in (\d+) parts", page).group(1))
+
+    def get(what):
+        return respond(old.roles, "POST", "/app/moved", urllib.parse.urlencode(
+            {"name": "alice", "t": t, "get": what}).encode(),
+            {"origin": "http://localhost:8101", "content-type": "application/x-www-form-urlencoded"}, old.web)
+
+    pieces = [get(f"account-{k}")[2] for k in range(1, n + 1)]
+    assert all(decode(p)["kind"] == "account" for p in pieces)
+    page = get("make")[2].decode()
+    homes = [get(f"home-{k}")[2] for k in range(1, len(re.findall(r"name=get value=home-", page)) + 1)]
+    assert len(homes) > 1 and any(e[2] or e[3] > len(e[4]) for h_ in homes for e in decode(h_)["entries"])
+    assert get("home-1")[2] == homes[0]  # (made once)
+    status, _, out = respond(old.roles, "POST", "/app/moved", urllib.parse.urlencode(
+        {"name": "alice", "t": "not it", "get": "account-1"}).encode(),
+        {"origin": "http://localhost:8101", "content-type": "application/x-www-form-urlencoded"}, old.web)
+    assert b"sign in again" in out
+
+    new = Server(tmp_path / "new", public="http://localhost:8102/")
+    try:
+        via = new.web.fetcher.http = _Via(old, "http://localhost:8101/")
+        via.up = False
+        alice = Browser(new)
+        _, page = alice.post("/app/move-in", name="alice", files=[("p1", pieces[0], "account")])
+        assert f"Its file comes in {n} parts" in page
+        token = re.search(r"name=token value='([^']+)'", page).group(1)
+        _, page = alice.post("/app/move-in", token=token, files=[("h", homes[0], "account")])
+        assert "site&#x27;s files" in page
+        for p in reversed(pieces[1:]):
+            _, page = alice.post("/app/move-in", token=token, files=[("p", p, "account")])
+        _, page = alice.post("/app/move-in/open", token=token, old="correct horse")
+        assert "Moved here." in page
+        new.web.sync_all(wait=True)
+        st = new.web.moves.moving("alice")
+        assert st is not None and st["missing"]
+        _, page = alice.get("/app/settings/archive")
+        assert "couldn't be" in page and "Download and move" not in page
+        _, page = alice.post("/app/move/parts", files=[("x", pieces[0], "part")])
+        assert "isn&#x27;t a part of this account" in page
+        for h_ in reversed(homes):
+            alice.post("/app/move/parts", files=[("h", h_, "part")])
+        assert new.web.moves.moving("alice") is None
+        host = new.web.host
+        assert all(host.has_file(host.resolve("alice"), p) for ps in kept.values() for p in ps)
+        assert not (tmp_path / "new" / "web" / "alice" / archive.PARTS_IN).exists()
+        _, page = alice.get("/app/")
+        m = re.search(r'<img class="embed u-photo" src="([^"]+)" alt="a red dot"', page)
+        assert m and alice.get(m.group(1))[1] == PNG
+    finally:
+        new.web.stop()
+
+
+def test_a_site_file_from_elsewhere_is_what_its_name_says():
+    from coulomb import layout
+    from coulomb.ids import object_id
+    from coulomb.pack import make_pack, pack_path
+    from coulomb_app import archive
+
+    owner = b"\x01" + bytes(32)
+    oid = object_id(owner, "blob", PNG)
+    assert archive.checks_out(layout.obj(oid), PNG, owner)
+    assert not archive.checks_out(layout.obj(oid), PNG + b"x", owner)
+    d, pack = make_pack([("record", b"r")])
+    assert archive.checks_out(pack_path(d), pack, owner) and not archive.checks_out(pack_path(d), b"x", owner)
+    assert archive.checks_out("index.html", b"anything", owner)  # (pages: taken)
+    assert not archive.checks_out("coulomb/n/aa/bb", b"x", owner)
+
+
 def test_an_older_version_s_account_moves_at_sign_in(tmp_path):
     """A folder an older version left (a restored backup): at sign-in, that
     version opens it (the server's archive opener), and a new account takes
