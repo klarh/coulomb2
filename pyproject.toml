@@ -3,6 +3,8 @@ name = "coulomb"
 version = "0.9.0.dev0"
 description = "Decentralized, static-hostable authenticated sync and incremental derivation core"
 requires-python = ">=3.12"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
 # No required native code: Ed25519 comes from PyNaCl (`fast`), else
 # `cryptography`, else pure Python (coulomb/ed25519.py) -- phones and browsers.
 dependencies = []
@@ -34,7 +36,7 @@ cache-keys = [
 ]
 
 [build-system]
-requires = ["hatchling"]
+requires = ["hatchling>=1.27"]  # (1.27: license-files)
 build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
@@ -51,7 +53,7 @@ require-runtime-dependencies = false
 
 [tool.hatch.build.targets.sdist]
 # Only these: whatever else lies in the folder (keys, environments) never ships.
-only-include = ["coulomb", "microblog", "chat", "nearby", "gallery", "coulomb_app", "tests", "examples", "scripts", "README.md"]
+only-include = ["coulomb", "microblog", "chat", "nearby", "gallery", "coulomb_app", "tests", "examples", "scripts", "README.md", "LICENSE"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

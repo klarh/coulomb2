@@ -691,3 +691,7 @@ encrypts in pure Python (slower, and not constant-time); `coulomb backends` says
 The compiled one includes both. It needs nothing installed, but is
 built for the machine's OS and CPU (and on Linux, its C library version or newer;
 `nuitka-portable` builds against glibc 2.28).
+
+## License
+
+Copyright 2026 Matthew Spellings. Licensed under the [Apache License, Version 2.0](LICENSE).
