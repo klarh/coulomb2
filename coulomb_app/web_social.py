@@ -360,6 +360,20 @@ class Social(Part):
         if url is None:
             return "<p class=muted>That isn't a page's address.</p>"
         app, q = acct.p.app, urllib.parse.quote(url, safe="")
+        circle = query.get("circle", "")
+        if circle:  # (a circle's posts on it, and a box to post about it there: nothing leaves the circle)
+            if not self._mine(acct, circle):
+                return "<p class=err>Not a circle of yours.</p>"
+            here = f"/app/link?u={q}&circle={circle}"
+            got = acct.p.about_link(url, circle=circle, n=PAGE)
+            card = next(((c.get("web") or {}).get("card") for c in got if (c.get("web") or {}).get("card")), None)
+            head = render.link_card_html({"rel": "", "url": url, **({"card": card} if card else {})}, render.Links())
+            name = next((c["name"] for c in acct.p.circles() if c["id"] == circle), "")
+            cards = "".join(self._card(c, sess, here, acct=acct) for c in got)
+            return (head + f"<p class=muted>Posts about it in <a href='/app/circle/{circle}'>🔒 {_e(name)}</a></p>"
+                    + self._compose(sess, here, placeholder=f"What do you think of it? (to {name})", link=url,
+                                    circle=circle, text=query.get("t", "")[:5000])
+                    + (cards or "<p class=muted>No posts about it in this circle yet.</p>"))
         here = f"/app/link?u={q}"
         can_all = bool(self.directory or (app.aggregator or {}).get("query"))
         everyone = can_all and query.get("all") == "1"
@@ -376,8 +390,13 @@ class Social(Part):
                 for x, label, on in (("", "People you follow", not everyone), ("&all=1", "Everyone", everyone)))
                 + "</nav>")
         cards = "".join(self._card(c, sess, here + ("&all=1" if everyone else ""), acct=acct) for c in got)
+        shared = f"&t={urllib.parse.quote(query['t'][:5000], safe='')}" if query.get("t") else ""
+        spaces = [c for c in acct.p.circles() if c["status"] == "in"]
+        to_circles = ("<p class=muted>Or in a circle: " + ", ".join(  # (what was shared goes along)
+            f"<a href='{here}&circle={_e(c['id'])}{shared}'>🔒 {_e(c['name'])}</a>" for c in spaces) + "</p>"
+            if spaces else "")
         return (head + self._compose(sess, here, placeholder="What do you think of it?", link=url,
-                                     text=query.get("t", "")[:5000]) + tabs
+                                     text=query.get("t", "")[:5000]) + to_circles + tabs
                 + (cards or "<p class=muted>No posts about it yet.</p>"))
 
     # --- from elsewhere: other sites, by webmention (design C.AP) --------------------------------
@@ -536,7 +555,7 @@ class Social(Part):
                  placeholder: str = "What's happening?", circle: str = "", link: str = "", text: str = "") -> str:
         """`circle`: posts go to that circle; `link`: a post about that page (Link ticked); `text`: in
         the box to start with (what was shared with it)."""
-        about = not (reply_to or quote or circle)  # (a link post is public, and about its page alone)
+        about = not (reply_to or quote)  # (a link post is about its page alone; in a circle, kept in it)
         hidden = "".join(f"<input type=hidden name={k} value='{_e(v)}'>"
                          for k, v in (("reply_to", reply_to), ("quote", quote), ("back", back), ("circle", circle))
                          if v)
@@ -703,23 +722,39 @@ class Social(Part):
     def _mine(self, acct: Account, cid: str) -> bool:
         return is_mine(acct, cid)
 
-    def _circle(self, acct: Account, sess: Session, cid: str, query: dict) -> str:
-        """A circle's feed (its members and settings: `_members`)."""
+    def _circle(self, acct: Account, sess: Session, arg: str, query: dict) -> str:
+        """A circle's feed (its members and settings: `_members`); `<id>/tag/<t>`: its posts
+        with a tag; `<id>/articles`: its articles."""
         p = acct.p
+        cid, _, rest = arg.partition("/")
         if not self._mine(acct, cid):
             return "<p class=err>Not a circle of yours.</p>"
         before = query.get("before", "")
         if before and not re.fullmatch(r"[0-9a-f]+", before):
             before = ""
-        here = f"/app/circle/{cid}"
-        v = p.view(["circle", cid, before] if before else ["circle", cid])
+        sub: list = []
+        if rest.startswith("tag/") and rest[4:]:
+            sub = ["tag", urllib.parse.unquote(rest[4:])]
+        elif rest == "articles":
+            sub = ["articles"]
+        elif rest:
+            return "<p class=err>Not a page of this circle.</p>"
+        here = f"/app/circle/{cid}" + ("/" + "/".join(urllib.parse.quote(x, safe="") for x in sub) if sub else "")
+        v = p.view(["circle", cid, *sub, *([before] if before else [])])
         cards = self._feed(v, sess, here, acct)
-        pager = (f"<nav class=pager><span></span><span><a href='{here}?before={v['older'][2]}'>older →</a></span></nav>"
+        pager = (f"<nav class=pager><span></span><span><a href='{here}?before={v['older'][-1]}'>older →</a></span></nav>"
                  if v["older"] else "")
         if before:
             return (cards or "<p class=muted>No older posts.</p>") + pager
-        return (self._compose(sess, here, circle=cid, placeholder=f"Share with {v['title']}")
-                + (cards or "<p class=muted>Nothing here yet.</p>") + pager)
+        name = (v.get("circle") or {}).get("name") or ""
+        if sub:  # (a tag's or the articles: back to the feed)
+            head = (f"<p class=muted><a href='/app/circle/{cid}'>🔒 {_e(name)}</a></p>"
+                    f"<h2>{_e(v['heading'] or '')}</h2>")
+            return head + (cards or "<p class=muted>Nothing here yet.</p>") + pager
+        tabs = (f"<p class=muted><a href='/app/circle/{cid}/articles'>Articles</a></p>"
+                if (v.get("circle") or {}).get("articles") else "")
+        return (self._compose(sess, here, circle=cid, placeholder=f"Share with {name}")
+                + tabs + (cards or "<p class=muted>Nothing here yet.</p>") + pager)
 
     def _members(self, acct: Account, sess: Session, cid: str) -> str:
         return members_html(acct, sess, cid)
@@ -1004,8 +1039,9 @@ class Links(render.Links):
     def when(self, ms):
         return stamp(ms) if ms is not None else ""
 
-    def about(self, url: str) -> str | None:
-        return "/app/link?u=" + urllib.parse.quote(url, safe="")
+    def about(self, url: str, c: dict | None = None) -> str | None:
+        circle = ((c or {}).get("circle") or {}).get("id")  # (a circle's post: the circle's posts on it)
+        return "/app/link?u=" + urllib.parse.quote(url, safe="") + (f"&circle={circle}" if circle else "")
 
     def post(self, cid):
         return "/app/post/" + urllib.parse.quote(cid)
@@ -1021,6 +1057,9 @@ class Links(render.Links):
         return (lambda h: "/app/people/" + urllib.parse.quote(at[h]) if h in at else None) if at else None
 
     def tag_href(self, c):
+        if c.get("circle"):  # (a circle's post: the circle's posts with the tag)
+            base = f"/app/circle/{urllib.parse.quote(c['circle']['id'])}/tag/"
+            return lambda t: base + urllib.parse.quote(t, safe="")
         base = "/app/people/" + urllib.parse.quote(c["owner"]) + "/tags/"
         return lambda t: base + urllib.parse.quote(t, safe="")
 
@@ -1083,22 +1122,24 @@ class Links(render.Links):
                 q = f"{urllib.parse.quote(cid)}?back={urllib.parse.quote(here)}"
                 acts.append(f"<a href='/app/edit/{q}'>Edit</a>")
             acts.append(button(sess, "delete", "Delete", self.back, id=cid, confirm="Delete this post?"))
-        elif not sealed:
+        else:
             q = f"{urllib.parse.quote(cid)}?back={urllib.parse.quote(here)}"
             can = self._can()
-            if c.get("reportable") or can["report"]:
+            if not sealed and (c.get("reportable") or can["report"]):  # (a circle's: never to anyone outside it)
                 acts.append(f"<a href='/app/report/{q}'>Report</a>")
-            if c.get("labelable") or can["label"]:
+            if not sealed and (c.get("labelable") or can["label"]):
                 acts.append(f"<a href='/app/label/{q}'>Label</a>")
-            if self._to_me(c):  # (someone's reply to my post: mine to hide from my pages)
+            if self._to_me(c):  # (someone's reply to my post: mine to hide from my pages, or the circle's feed)
                 acts.append(button(sess, "hide-reply", "Hide", self.back, id=cid,
-                                   tip="Leave it out of your site and app (it isn't deleted: it's theirs; "
+                                   tip="Leave it out of the circle for everyone in it (it isn't deleted: it's "
+                                       "theirs; members can see that you hid it)" if sealed else
+                                       "Leave it out of your site and app (it isn't deleted: it's theirs; "
                                        "others can see that you hid it)"))
                 acts.append(button(sess, "hide-reply", "Hide in my app only", self.back, id=cid, app="1"))
         return f"<div class=acts>{''.join(acts)}</div>"
 
     def _to_me(self, c: dict) -> bool:
-        if self.acct is None or not c.get("reply_to") or c.get("circle"):
+        if self.acct is None or not c.get("reply_to") or c.get("mine"):
             return False
         try:
             return owner_of(parse_object(c["reply_to"])) == self.acct.p.app.me

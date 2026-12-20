@@ -35,15 +35,16 @@ class MicroblogAPI:
         "role"}}] -- checked and stripped of metadata, stored in this identity's
         repo (published to its own destinations like everything else).
         hints: how it looks ({key: value}; `look_schema` lists the keys).
-        link: a page elsewhere this post is about, by its address (public only), which it
+        link: a page elsewhere this post is about, by its address, which it
         quotes (`link_as` "quote": shared with my followers) or replies to ("reply"); its
-        title, site and description are read once now and kept on the post (design C.LK)."""
+        title, site and description are read once now and kept on the post (design C.LK); in a
+        circle, sealed in the post with the rest."""
         web = card = None
         if link:
             if link_as not in ("quote", "reply"):
                 raise ValueError("a link post quotes or replies to its page")
-            if circle or reply_to or (quote and link_as == "quote"):
-                raise ValueError("a link post is public, and about its page alone")
+            if reply_to or (quote and link_as == "quote"):
+                raise ValueError("a link post is about its page alone")
             web, card = (link_as, link), linkcard.CARDS.card(link, self.app.me)
         return object_text(self.app.post(text, reply_to,
                                          quote, _images(images),
@@ -57,6 +58,13 @@ class MicroblogAPI:
         `![alt](embed:N)` in the text places image N (from 0); images as in `post`."""
         return object_text(self.app.article(title, text, _images(images), hints or None,
                                             circle=_cid(circle) if circle else None))
+
+    @api(read_only=True, needs="read-private")
+    def about_link(self, url: str, everyone: bool = False, circle: str | None = None, n: int = 50) -> list[dict]:
+        """Posts about a page elsewhere, newest first: by people I follow, everyone's
+        (`everyone`, through the aggregator), or one circle's (`circle`: its members')."""
+        return self.app.about_link(url, int(n), everyone=bool(everyone) and not circle,
+                                   circle=_cid(circle) if circle else None)
 
     @api(read_only=True, needs="read-private")
     def view(self, route: list) -> dict:
@@ -245,11 +253,12 @@ class MicroblogAPI:
 
     @api(needs="post")
     def save_draft(self, text: str, reply_to: ObjectId | None = None, quote: ObjectId | None = None,
-                   draft: HexBytes | None = None, link: str | None = None, link_as: str = "quote") -> str:
+                   draft: HexBytes | None = None, link: str | None = None, link_as: str = "quote",
+                   circle: str | None = None) -> str:
         """Keep an unpublished post in the personal box (all your devices), with the page a
-        link post is about (`link`, `link_as` as in `post`)."""
+        link post is about (`link`, `link_as` as in `post`) and the circle it's for."""
         d = self.app.save_draft(text, reply_to,
-                                quote, draft, link or None, link_as)
+                                quote, draft, link or None, link_as, _cid(circle) if circle else None)
         return d.hex()
 
     @api(read_only=True, needs="post")
@@ -264,7 +273,8 @@ class MicroblogAPI:
                  "reply_to": object_text(r["reply_to"]) if isinstance(r.get("reply_to"), bytes) else None,
                  "quote": object_text(r["quote"]) if isinstance(r.get("quote"), bytes) else None,
                  **({"link": r["link"], "link_as": r.get("link_as", "quote")} if isinstance(r.get("link"), str)
-                    else {})}
+                    else {}),
+                 **({"circle": r["circle"].hex()} if isinstance(r.get("circle"), bytes) else {})}
                 for d, r in self.app.drafts()]
 
     @api(needs="post")

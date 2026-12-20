@@ -143,6 +143,28 @@ class GalleryCircles:
                     out.append((tgt, s))
         return out
 
+    def presented(self, eid: bytes, by: bytes, cid: bytes) -> dict:
+        """`by`'s newest presentation record about `eid`, sealed in circle `cid` ({"hints",
+        "embeds"}, cleaned; {} if none): how `by` shows it (the curator layer), kept in the circle."""
+        from microblog import look as look_mod
+        from microblog.schema import PRESENTATION
+
+        for v in reversed(self.scoped().linking("style", eid, PRESENTATION)):
+            if v["from"] != by or v["circle"] != cid:
+                continue
+            x = self.g.repo.items.get(v["id"], CIRCLE)
+            if x is not None and isinstance(x.get("inner"), dict):
+                embs = x["inner"].get("embeds_look")
+                return {"hints": look_mod.clean_hints(x["inner"].get("hints")),
+                        "embeds": [look_mod.embed_look(e) if isinstance(e, dict) else {}
+                                   for e in (embs if isinstance(embs, list) else [])[:16]]}
+        return {}
+
+    def hidden_by(self, eid: bytes, by: bytes, cid: bytes) -> bool:
+        """Whether `by` hid `eid` in circle `cid` (a picture post's author hiding a comment on
+        it: every member's app leaves it out, as the author's gallery pages would)."""
+        return (self.presented(eid, by, cid).get("hints") or {}).get("hidden") in (True, "all")
+
     def rows(self, cid: bytes | None = None, before: bytes | None = None, n: int = 30,
              owner: bytes | None = None) -> list[tuple[bytes, Sealed]]:
         """Picture posts in my circles (one circle's, or all; `owner`: one person's), newest

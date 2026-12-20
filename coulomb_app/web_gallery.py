@@ -568,14 +568,16 @@ class Gallery(Part):
                 acts.append(f"<a href='{_e(here)}?edit={_e(ci)}#{anchor}'>Edit</a>")
                 acts.append(button(sess, "gallery/delete", "Delete", here, "quiet", id=ci,
                                    confirm="Delete this comment?"))
-            elif not circle:
+            else:
                 q = f"{_q(ci)}?back={_q(here)}"
-                if v.get("mine") and not far:  # (on my picture post: mine to hide from my pages)
+                if v.get("mine") and not far:  # (on my picture post: mine to hide from my pages, or the circle)
                     acts.append(button(sess, "gallery/hide", "Hide", here, "quiet", id=ci,
-                                       tip="Leave it out of your gallery (others can see that you hid it)"))
-                if c.get("reportable") or self._can_report(acct):
+                                       tip="Leave it out for everyone in the circle (members can see that you "
+                                           "hid it)" if circle else
+                                           "Leave it out of your gallery (others can see that you hid it)"))
+                if not circle and (c.get("reportable") or self._can_report(acct)):  # (never outside a circle)
                     acts.append(f"<a href='{HOME}/report/{q}'>Report</a>")
-                if c.get("labelable"):
+                if not circle and c.get("labelable"):
                     acts.append(f"<a href='{HOME}/label/{q}'>Label</a>")
             subs = "".join(comment(r, False) for r in c["replies"])
             form = self._comment_form(sess, eid, here, ci) if top and reply == ci else ""

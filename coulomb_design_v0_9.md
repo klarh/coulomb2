@@ -4962,3 +4962,41 @@ A post about a page is a post; finding the others about the same page is a looku
   with `link`, read through `link_card`, so posting then finds it kept). A draft keeps the page and
   Quote or Reply: in the tab, with the rest of the form, and in the box (`save_draft(link=, link_as=)`).
 - **Not done:** ranking (the order is by time); communities.
+
+## C.CP — Circles have what public posts have (built, 2026-12-20)
+
+Rule from Matthew: whenever a feature is added, circles get the same treatment as public posts.
+Each feature below works in a circle as it does in public, kept inside the circle; the last list
+is where a circle differs, and why.
+
+- **Link posts (C.LK).** A circle post quotes or replies to a page (`post(..., web=, card=,
+  circle=)`, the Link button in a circle's composer). The card is read the same way (on the hosted
+  app, the server's checked fetch) and sealed in the post with the rest. The circle's link page,
+  `/app/link?u=…&circle=…` (`about_link(url, circle=)`), lists that circle's posts about the page,
+  read from the circle scope's `links` map; a circle post's card links there. The public link page
+  never lists them. Drafts keep their circle (`save_draft(circle=)`), so a circle's draft can't be
+  posted in public.
+- **Looks and render features (C.H).** A circle post's card carries `look` (reader, curator,
+  author, the author's defaults: `card_look`, as the public card) and the render features.
+  Articles collapse in a circle's feed as they do on Home.
+- **Presenting (curator layer).** `present()` on a circle's post keeps my presentation record
+  sealed in its circle (members can read it, as anyone can read a public one) and applies in my
+  app. The gallery reads the same record for a circle's picture post.
+- **Hiding (C.AP.9).** `hide_reply` under my circle post, and `hide_comment` on my circle picture
+  post: the hide is a presentation record sealed in the circle. Every member's app leaves the
+  reply (and what's under it, and its count) out, because the circle's feed is where members read
+  my posts, as my site is where readers read my public ones. "Hide in my app only" stays in the box.
+- **Notifications.** Replies, quotes, mentions and reactions in my circles about my posts or me,
+  read from the circle engine's `mb.cnote` map (by whose post it's about, newest first: no scan).
+- **Tags and articles.** `["circle", cid, "tag", t]` and `["circle", cid, "articles"]`
+  (`/app/circle/<id>/tag/<t>`, `/app/circle/<id>/articles`); a circle post's tags link to the
+  circle's tag page. The circle's feed follows each author's `articles_in_posts`, as Home does.
+- **Archive.** Circle reactions are exported (with their circle), drafts keep their circle and
+  link, and link posts (public and circle) keep their page and card.
+
+**Where a circle differs, and why** (each would carry a circle's content out of it):
+- No reposts: a repost shares to the reposter's followers.
+- No reports or labels: those go to labelers or the server's moderators, outside the circle.
+- No webmentions, no like or repost of a page by address, no public page, no From elsewhere: each
+  exists to tell a site outside, or to be read by one.
+- The link page has no Everyone tab: Everyone is the aggregator's public index.

@@ -17,9 +17,10 @@ and the content (ids are the old version's text forms, c1i… / c1o…):
      "identity", "locations": [...],
      "profile": {"name", "bio", "avatar"?: bytes},
      "posts": [{"id", "at", "text", "reply_to"?, "quote"?, "circle"?: id,
+                "link"?: {"as": "quote" | "reply" | "like" | "repost", "url", "card"?},
                 "images": [{"data", "alt"}]}],          oldest first
-     "likes": [{"target", "at"}], "reposts": [...], "reacts": [{"target", "key", "at"}],
-     "drafts": [{"text", "reply_to"?, "quote"?}],
+     "likes": [{"target", "at"}], "reposts": [...], "reacts": [{"target", "key", "at", "circle"?: id}],
+     "drafts": [{"text", "reply_to"?, "quote"?, "link"?, "link_as"?, "circle"?: id}],
      "follows": [{"identity", "location", "muted"}], "public_follows": bool,
      "labelers": [{"identity", "location", "actions"}], "settings": {"labeling", "syndication"},
      "circles": [{"id", "name", "kind", "members": [identity], "admins": [identity]}],
@@ -147,7 +148,7 @@ def export(profile) -> dict:
     from coulomb.circle import APP as CIRCLE
     from coulomb.dm import APP, MLS_REJOIN, RESEND, RESET, UNOPENED
     from microblog.app import HEART
-    from microblog.schema import LIKE, POST, REACT, REPOST, first_oid
+    from microblog.schema import LIKE, POST, REACT, REPOST, first_oid, web_of
 
     app, repo = profile.app, profile.repo
     me = repo.iid
@@ -168,11 +169,16 @@ def export(profile) -> dict:
         return [{"data": data, "alt": m.get("alt") or ""} for m in inner.get("embeds") or []
                 if isinstance(m.get("id"), bytes) and (data := get(m)) is not None]
 
+    def link(r) -> dict:  # (the page a link post is about, and its card: C.LK)
+        w = web_of(r)
+        return {"link": {"as": w["rel"], "url": w["url"], **({"card": w["card"]} if w.get("card") else {})}} \
+            if w else {}
+
     posts = []
     for e in _mine(repo, POST):
         r = e.record
         posts.append({"id": object_text(e.id), "at": e.created or 0, "text": r.get("text") or "",
-                      "reply_to": _oid(first_oid(r, "reply")), "quote": _oid(first_oid(r, "quote")),
+                      "reply_to": _oid(first_oid(r, "reply")), "quote": _oid(first_oid(r, "quote")), **link(r),
                       "images": images(r, lambda m: app.blob(m["id"]))})
 
     def circle_posts():
@@ -185,7 +191,7 @@ def export(profile) -> dict:
             inner = rec["inner"]
             out.append({"id": object_text(x["id"]), "at": rec["created"] or 0, "text": inner.get("text") or "",
                         "reply_to": _oid(first_oid(inner, "reply")), "quote": _oid(first_oid(inner, "quote")),
-                        "circle": rec["cid"].hex(), "images": images(inner, lambda m: cp.blob(m["id"]))})
+                        **link(inner), "circle": rec["cid"].hex(), "images": images(inner, lambda m: cp.blob(m["id"]))})
         return out
 
     posts += part("posts in circles", circle_posts, [])
@@ -197,6 +203,19 @@ def export(profile) -> dict:
 
     reacts = [{"target": object_text(t), "key": str(e.record.get("key") or HEART), "at": e.created or 0}
               for e in _mine(repo, REACT) if isinstance(t := first_oid(e.record, "react"), bytes)]
+
+    def circle_reacts():  # (and in my circles, as the posts in them are)
+        names = {c["cid"] for c in repo.circles.list() if c["status"] == "in"}
+        out = []
+        for x in repo.items.newest(1 << 30, CIRCLE):
+            inner = x.get("inner") if isinstance(x.get("inner"), dict) else {}
+            if x.get("from") == me and x.get("circle") in names and inner.get("type") == REACT and \
+                    isinstance(t := first_oid(inner, "react"), bytes):
+                out.append({"target": object_text(t), "key": str(inner.get("key") or HEART), "at": x.get("at") or 0,
+                            "circle": x["circle"].hex()})
+        return out
+
+    reacts += part("reactions in circles", circle_reacts, [])
     muted = part("mutes", app.muted, set())
     follows = [{"identity": identity_text(i), "location": (locs or [""])[0], "muted": i in muted}
                for i, locs in part("follows", app.following, {}).items()]
@@ -225,7 +244,11 @@ def export(profile) -> dict:
         "posts": posts, "likes": targets(LIKE, "like"), "reposts": targets(REPOST, "repost"), "reacts": reacts,
         "drafts": part("drafts", lambda: [{"text": r.get("text", ""), **{k: object_text(r[k]) for k in
                                                                          ("reply_to", "quote")
-                                                                         if isinstance(r.get(k), bytes)}}
+                                                                         if isinstance(r.get(k), bytes)},
+                                           **({"link": r["link"], "link_as": r.get("link_as", "quote")}
+                                              if isinstance(r.get("link"), str) else {}),
+                                           **({"circle": r["circle"].hex()} if isinstance(r.get("circle"), bytes)
+                                              else {})}
                                           for _, r in app.drafts()], []),
         "follows": follows, "public_follows": part("follow settings", app.host.follows.public, False),
         "labelers": part("labelers", lambda: [{"identity": identity_text(i), "location": (v["locations"] or [""])[0],
@@ -610,8 +633,10 @@ def import_(profile, content: dict, known: dict | None = None, locate=None) -> d
         imgs = [(i["data"], "", i.get("alt") or "") for i in post.get("images") or [] if isinstance(i.get("data"), bytes)]
         try:
             with _at(repo, int(post.get("at") or repo.clock())):
+                lk = post.get("link") if isinstance(post.get("link"), dict) else {}
+                web = (str(lk.get("as")), str(lk.get("url"))) if lk.get("as") and lk.get("url") else None
                 new = app.post(m.text(str(post.get("text") or "")), new_refs["reply_to"], new_refs["quote"], imgs,
-                               circle=circle)
+                               circle=circle, web=web, card=lk.get("card") if web else None)
         except Exception as e:  # noqa: BLE001
             report["skipped"].append(f"a post: {e}")
             continue
@@ -648,7 +673,17 @@ def import_(profile, content: dict, known: dict | None = None, locate=None) -> d
 
     for d in content.get("drafts") or []:
         refs = {k: m.get(o) if (o := _object(d.get(k))) is not None else None for k in ("reply_to", "quote")}
-        app.save_draft(m.text(str(d.get("text") or "")), refs["reply_to"], refs["quote"])
+        circle = circles.get(d["circle"]) if d.get("circle") else None
+        if d.get("circle") and circle is None:  # (never out in public: its circle wasn't made)
+            report["skipped"].append("a draft for a circle that couldn't be made")
+            continue
+        try:
+            app.save_draft(m.text(str(d.get("text") or "")), refs["reply_to"], refs["quote"],
+                           link=d.get("link") if isinstance(d.get("link"), str) else None,
+                           link_as=str(d.get("link_as") or "quote"), circle=circle)
+        except ValueError as e:
+            report["skipped"].append(f"a draft: {e}")
+            continue
         report["drafts"] += 1
 
     report["messages"] = _messages(repo.dm, content.get("messages") or [], m)

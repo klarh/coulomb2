@@ -38,17 +38,18 @@ WEB_NOTE = {"reply": ("replying to", "u-in-reply-to"), "like": ("❤️ liked", 
             "repost": ("↻ reposted", "u-repost-of")}  # (a post acting on a page elsewhere: C.AP)
 
 
-def link_card_html(web: dict, links: Links) -> str:
+def link_card_html(web: dict, links: Links, c: dict | None = None) -> str:
     """The page a reply or a quote of a page elsewhere is about (design C.LK): its title, site
     and description as the author's device read them, else its address; a quote's card is the
-    post's `u-quotation-of` (a reply's page is already its `u-in-reply-to`). Text only."""
+    post's `u-quotation-of` (a reply's page is already its `u-in-reply-to`). Text only. `c`:
+    the post's card (a circle's links to the posts about the page in its circle)."""
     url, card = web["url"], web.get("card") or {}
     host = short_url(url).split("/", 1)[0]
     site = esc(card["site"]) + " · " + esc(host) if card.get("site") else esc(host)
     title = (f'<b class=p-name>{esc(card["title"])}</b>' if card.get("title")
              else f"<b>{esc(short_url(url))}</b>")
     desc = f'<p class=p-summary>{esc(card["description"])}</p>' if card.get("description") else ""
-    about = links.about(url)
+    about = links.about(url, c)
     more = f'<div class=link-more>{a(about, "Other posts on this link")}</div>' if about else ""
     cls = "link-card h-cite u-quotation-of" if web.get("rel") == "quote" else "link-card"
     return (f'<div class="{cls}"><a class=u-url href="{esc(url)}" rel="nofollow noopener noreferrer">'
@@ -139,8 +140,9 @@ class Links:
         """Anything the viewer should know about this post (a server's decision on it)."""
         return ""
 
-    def about(self, url: str) -> str | None:
-        """Where other posts on a page elsewhere are listed (None: nowhere; a published site)."""
+    def about(self, url: str, c: dict | None = None) -> str | None:
+        """Where other posts on a page elsewhere are listed (None: nowhere; a published site).
+        `c`: the card that names the page (a circle's: its circle's posts on it)."""
         return None
 
     def actions(self, c: dict, tree: bool) -> str:
@@ -264,7 +266,7 @@ def card_html(c: dict, links: Links, nested: bool = False, tree: bool = False, f
         parts.append(f"<details class=blur><summary>Media: {why}</summary>{shown}</details>" if mod == "blur"
                      else shown)
     if web.get("url") and web.get("rel") in CARDED:
-        parts.append(link_card_html(web, links))
+        parts.append(link_card_html(web, links, c))
     if c.get("quote") and not nested:
         parts.append(f'<div class=quote>{card_html(c["quote"], links, nested=True)}</div>')
     if mod == "warn":

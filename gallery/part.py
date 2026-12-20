@@ -257,15 +257,15 @@ class Gallery:
     def hide_comment(self, eid: bytes, on: bool = True, public: bool = True):
         """Hide someone's comment on my picture post (with its answers): left out of my gallery
         pages and app (`public`: a presentation record of mine saying "hidden", like a reply's
-        hide in the microblog: design C.AP.9), or my app only. It isn't deleted: it's theirs."""
+        hide in the microblog: design C.AP.9), or my app only. It isn't deleted: it's theirs.
+        On a circle's picture post, `public` seals the hide in the circle: every member's app
+        leaves the comment out, and only members can tell I hid it."""
         if on:
             e = self.entity(eid)
             rec = e.record if e is not None and getattr(e, "live", True) else None
             photo = _first(rec, ON) if rec and rec.get("type") == COMMENT else None
             if photo is None or owner_of(photo) != self.me or owner_of(eid) == self.me:
                 raise ValueError("only others' comments on my picture posts can be hidden")
-            if self.circle_of(photo) is not None:
-                raise ValueError("a circle's comments are the circle's")
         mb = self._microblog()
         if mb is None:
             raise ValueError("hiding comes with the posts part")
@@ -376,7 +376,8 @@ class Gallery:
         imgs = _images(rec)
         looks = lk["embeds"]
         cover = next((i for i, l_ in enumerate(looks) if l_.get("role") == "cover"), 0)
-        comments = [c for c in self._linking(ON, e.id, COMMENT) if not (skip and skip(c.id))]
+        comments = [c for c in self._linking(ON, e.id, COMMENT) if not (skip and skip(c.id))
+                    and not self._author_hid(e, c)]
         far = getattr(e, "stranger", False)
         out = {"id": e.id, "owner": e.owner, "name": self._stranger_name(e.owner) if far else self.host.name(e.owner),
                "created": e.created, "stranger": far, "url": None if isinstance(e, Sealed) else self.url(e.id, getattr(e, "locations", ())),
@@ -394,12 +395,16 @@ class Gallery:
 
     def look(self, e) -> dict:
         """A picture post's look in the app, as `card_look` layers it: how I like to read (this
-        device's reader look), how I show it (my presentation record, not for a circle's), its
-        author's hints, and my site's defaults (mine only)."""
+        device's reader look), how I show it (my presentation record: for a circle's, the one
+        sealed in its circle), its author's hints, and my site's defaults (mine only)."""
         mine = e.owner == self.me
-        curator = None if isinstance(e, Sealed) else self._presented(e.id)
+        curator = self.cp.presented(e.id, self.me, e.circle) if isinstance(e, Sealed) else self._presented(e.id)
         return look_mod.card_look(e.record, mine, curator, self.store.config("microblog.look_defaults") if mine else None,
                                   self.store.state("microblog.reader_look"), schema=GALLERY)
+
+    def _author_hid(self, e, c) -> bool:
+        """Whether a circle picture post's author hid comment `c` under it (sealed in the circle)."""
+        return isinstance(e, Sealed) and c.owner != e.owner and self.cp.hidden_by(c.id, e.owner, e.circle)
 
     def _presented(self, eid: bytes) -> dict | None:
         for k, _ in reversed(self.store.range("links", *prefix_range(links_prefix("style", eid)), owner=self.me)):
@@ -449,8 +454,11 @@ class Gallery:
                           for x in rec.get("embeds") or ()]
         mb = self._microblog()
         gone = {t for t in mb.hidden_marks() if isinstance(t, bytes)} if mb is not None else set()
-        held = [c for c in self._linking(ON, eid, COMMENT) if not (skip and skip(c.id))
-                and _first(c.record, REPLY) not in gone]  # (an answer to a comment I hid goes with it)
+        if isinstance(e, Sealed):  # (and in a circle, what its author hid under it, for every member)
+            gone |= {c.id for c in self._linking(ON, eid, COMMENT) if self._author_hid(e, c)}
+        held = [c for c in self._linking(ON, eid, COMMENT) if not (skip and skip(c.id)) and c.id not in
+                (gone if isinstance(e, Sealed) else ()) and _first(c.record, REPLY) not in gone]
+        # (an answer to a comment I hid goes with it)
         strangers = [c for c in self.more(ON, eid, COMMENT) if not (skip and skip(c.id))] if more else []
         top, answers = _threaded(sorted(held + strangers, key=lambda c: (c.created, c.id)))
         if more:

@@ -29,6 +29,7 @@ from coulomb import keep, layout, media
 from coulomb import mentions as core_mentions
 from coulomb.app import App as Host
 from coulomb.box import BoxError
+from coulomb.circle import APP as CIRCLE_APP
 from coulomb.ids import (
     ckey,
     entity_of_key,
@@ -66,7 +67,7 @@ from .schema import (
 PAGE_CONFIG = {"microblog.webmention", "microblog.bridgy", "microblog.features_off",
                "microblog.look_defaults"}  # (in every page: a change re-renders all)
 SETTINGS, MUTE = "microblog.settings@1", "microblog.mute@1"
-DRAFT = "microblog.draft@1"  # {"text", "reply_to"?, "quote"?, "link"?, "link_as"?} in the box
+DRAFT = "microblog.draft@1"  # {"text", "reply_to"?, "quote"?, "link"?, "link_as"?, "circle"?} in the box
 LABELER = "microblog.labeler@1"  # {"who", "locations", "actions": {value: action}} in the box (C.A.5)
 OWN_TYPES = (SETTINGS, MUTE, DRAFT, LABELER)  # (in the own box: `_mine`)
 from . import render
@@ -207,15 +208,13 @@ class Microblog:
         replies to and quotes of a circle post are in its circle. An image may
         carry a fourth element, its look ({"fit", "focus", "role"}: microblog.look);
         `hints`: how the post looks (design C.H); `web`: ("reply" | "quote" | "like" | "repost",
-        url): it acts on a page elsewhere, such as someone's blog post (public only; C.AP, C.LK),
-        with `card` (`schema.check_card`) the page as read when posting (`microblog.linkcard`)."""
+        url): it acts on a page elsewhere, such as someone's blog post (C.AP, C.LK; in a circle
+        only "quote" and "reply", kept in the circle and never sent to the page), with `card` (`schema.check_card`) the page as read when posting (`microblog.linkcard`)."""
         if len(images) > media.IMAGES_PER_POST:
             raise media.MediaError(f"at most {media.IMAGES_PER_POST} images per post")
         cleaned = _clean_images(images)
         if not text.strip() and not cleaned and quote is None and not (web and web[0] in ("quote", "like", "repost")):
             raise ValueError("empty post")
-        if web is not None and (circle is not None or self.circle_posts.of(reply_to) or self.circle_posts.of(quote)):
-            raise ValueError("a reply, like or repost of a page elsewhere is public")
         mentions, at = self.resolve_mentions(text)
         cp = self.circle_posts
         inherited = cp.of(reply_to) or cp.of(quote)
@@ -223,11 +222,13 @@ class Microblog:
             raise ValueError("a reply or a quote stays in its post's circle")
         circle = circle or inherited
         if circle is not None:
+            if web is not None and web[0] not in schema.CARDED:  # (a like or a repost is for the page to hear)
+                raise ValueError("a like or a repost of a page elsewhere is public")
             root = None
             if reply_to is not None:
                 got = self.repo.circles.find(reply_to)
                 root = first_oid(got[1]["inner"], "root") if got else None
-            return cp.post(circle, text, reply_to, root, quote, mentions, cleaned, at, hints)
+            return cp.post(circle, text, reply_to, root, quote, mentions, cleaned, at, hints, web, card)
         root = None
         if reply_to is not None:
             parent = self.store.entity(reply_to)
@@ -415,9 +416,11 @@ class Microblog:
     def present(self, target: bytes, hints: dict | None = None, images: list[dict] | None = None) -> bytes | None:
         """How `target` (mine or anyone's) shows on my pages, over its author's hints (the
         curator layer): hints, and a look for each image ([{"fit", "focus", "role"}], in order).
-        Nothing given: back to the author's. Keeps one record per item. Returns its id, or None."""
-        if self.circle_posts.of(target) is not None:
-            raise ValueError("a circle's posts show as their authors wrote them")
+        Nothing given: back to the author's. Keeps one record per item. Returns its id, or None.
+        A circle's post: the record is sealed in its circle, and how it shows in my app."""
+        if self.circle_posts.of(target) is not None:  # (sealed in its circle: shown how I choose, to me)
+            return self.circle_posts.present(target, schema.presentation(target, hints, images)
+                                             if hints or images else None)
         old = [e for e in self._mine("links", links_prefix("style", target), PRESENTATION)]
         if not hints and not images:
             with self.repo.batch():
@@ -613,13 +616,15 @@ class Microblog:
         rows = [(True, self.store.entity(entity_of_key(k)))
                 for k, _ in self.store.range("time", *prefix_range(time_prefix(PRESENTATION)), owner=self.me)]
         rows += [(False, SimpleNamespace(live=True, record=r)) for _, r in self._box(PRESENTATION)]
+        rows += [(cid, SimpleNamespace(live=True, record=r)) for _, cid, r in self.circle_posts.mine_presented()]
         for public, e in rows:
             if e is None or not e.live or not e.record:
                 continue
             v = look_mod.clean_hints(e.record.get("hints")).get("hidden")
             target = next(iter(link_targets(e.record, "style")), None)
             if v in (True, "all") and isinstance(target, (bytes, str)) and target not in out:
-                out[target] = {"value": v, "public": public}
+                out[target] = {"value": v, "public": bool(public), **({"circle": public} if isinstance(public, bytes)
+                                                                       else {})}
         return out
 
     def set_hidden(self, target, value=True, public: bool = True):
@@ -639,6 +644,10 @@ class Microblog:
                 hints["hidden"] = value
             embs = old[1].get("embeds_look") if old else None
             rec = schema.presentation(target, hints or None, embs or None)
+            if pub and isinstance(target, bytes) and self.circle_posts.of(target) is not None:
+                if old or hints:  # (a circle's: sealed in it, as `present` keeps it)
+                    self.circle_posts.present(target, rec if hints or embs else None)
+                continue
             if old and not hints and not embs:
                 (self.repo.delete if pub else self._private().delete)(old[0])
             elif old:
@@ -651,35 +660,51 @@ class Microblog:
         self.engine.refresh()
 
     def _presentation_of(self, target, public: bool) -> tuple[bytes, dict] | None:
+        if public and isinstance(target, bytes) and self.circle_posts.of(target) is not None:
+            got = self.circle_posts.presentation_of(target)
+            return (got[0], got[2]) if got else None
         if public:
             got = self._mine("links", links_prefix("style", target), PRESENTATION)
             return (got[0].id, got[0].record) if got else None
         return next(((eid, r) for eid, r in self._box(PRESENTATION) if target in link_targets(r, "style")), None)
 
     def hide_reply(self, reply: bytes, on: bool = True, public: bool = True):
-        """Hide someone's reply to one of my public posts: left out with the replies under it,
-        its count included, on my site and in my app (`public`), or in my app only. It isn't
-        deleted: it's theirs. `on=False` shows it again."""
+        """Hide someone's reply to one of my posts: left out with the replies under it, its
+        count included, on my site and in my app (`public`), or in my app only. It isn't
+        deleted: it's theirs. `on=False` shows it again. Under a circle's post, `public` seals
+        the hide in the circle: every member's app leaves the reply out (the circle's feed is
+        where they read my posts, as my site is for public ones), and only members can tell."""
         if on:
-            e = self.store.entity(reply)
-            parent = first_oid(e.record, "reply") if e is not None and e.record else None
+            rec = self._written(reply)
+            parent = first_oid(rec, "reply") if rec else None
             if parent is None or owner_of(parent) != self.me or owner_of(reply) == self.me:
                 raise ValueError("only others' replies to my posts can be hidden")
-            if self.circle_posts.of(parent) is not None:
-                raise ValueError("a circle's replies are the circle's")
         self.set_hidden(reply, True if on else None, public)
+
+    def _written(self, eid: bytes) -> dict | None:
+        """A record I can read: sealed to a circle I'm in (opened), or held in the clear."""
+        got = self.repo.circles.find(eid)
+        if got is not None:
+            return got[1]["inner"]
+        e = self.store.entity(eid)
+        return e.record if e is not None and e.live and e.record else None
 
     def _app_hidden(self) -> set:
         """Entities hidden in my app only (the box): my pages show them, my app doesn't."""
-        return {t for t, m in self.hidden_marks().items() if isinstance(t, bytes) and not m["public"]}
+        out = set()
+        for _, r in self._box(PRESENTATION):  # (the box alone: no need to read every presentation record)
+            t = next(iter(link_targets(r, "style")), None)
+            if isinstance(t, bytes) and look_mod.clean_hints(r.get("hints")).get("hidden") in (True, "all"):
+                out.add(t)
+        return out
 
     def hidden_replies(self, public_only: bool = False) -> dict[bytes, list[bytes]]:
         """{my post: the replies to it I hid} (`public_only`: those my pages leave out)."""
         out: dict[bytes, list] = {}
         for t, m in self.hidden_marks().items():
             if isinstance(t, bytes) and (m["public"] or not public_only):
-                e = self.store.entity(t)
-                parent = first_oid(e.record, "reply") if e is not None and e.record else None
+                rec = self._written(t)
+                parent = first_oid(rec, "reply") if rec else None
                 if parent is not None and owner_of(parent) == self.me:
                     out.setdefault(parent, []).append(t)
         return {k: sorted(v) for k, v in out.items()}
@@ -784,11 +809,17 @@ class Microblog:
         return {r["who"] for _, r in self._box(MUTE) if isinstance(r.get("who"), bytes)}
 
     def save_draft(self, text: str, reply_to: bytes | None = None, quote: bytes | None = None,
-                   draft: bytes | None = None, link: str | None = None, link_as: str = "quote") -> bytes:
+                   draft: bytes | None = None, link: str | None = None, link_as: str = "quote",
+                   circle: bytes | None = None) -> bytes:
         """Save (or update `draft`) an unpublished post in the box: every
         device of mine sees it, nobody else does. Images aren't kept; the page a
-        link post is about (`link`, and whether it quotes or replies to it) is."""
+        link post is about (`link`, and whether it quotes or replies to it) is, and so is the
+        circle it's for (`circle`: posting it goes there, never out in public)."""
         rec = {"type": DRAFT, "text": text[:10000]}
+        if circle is not None:
+            if circle not in {c["cid"] for c in self.circle_posts.joined()}:
+                raise ValueError("not a circle you're in")
+            rec["circle"] = circle
         if link:
             url = syndication.canonical_url(link)
             if url is None or link_as not in ("quote", "reply"):
@@ -804,7 +835,7 @@ class Microblog:
         return self._private().put(rec)
 
     def drafts(self) -> list[tuple[bytes, dict]]:
-        """[(draft id, {"text", "reply_to"?, "quote"?, "link"?, "link_as"?})], newest first."""
+        """[(draft id, {"text", "reply_to"?, "quote"?, "link"?, "link_as"?, "circle"?})], newest first."""
         return list(reversed(self._box(DRAFT)))
 
     def delete_draft(self, draft: bytes):
@@ -927,17 +958,25 @@ class Microblog:
     LINK_RELS = ("quote", "reply", "repost")  # (posts about a page elsewhere that the link page lists)
 
     def about_link(self, url: str, n: int = 50, everyone: bool = False, viewer: bytes | None = None,
-                   muted: set | None = None) -> list[dict]:
+                   muted: set | None = None, circle: bytes | None = None) -> list[dict]:
         """Cards of posts about a page elsewhere (that quote, reply to or repost it: design
         C.LK), newest first: those held here (mine and those followed: one range read per
         relation in the `links` index), or (`everyone`) those the aggregator points to, each
         looked up and checked to name that page. Muted people's are left out. `viewer`,
-        `muted`: whose cards these are, when not this identity's (the server's directory)."""
+        `muted`: whose cards these are, when not this identity's (the server's directory).
+        `circle`: that circle's posts about it instead (its members', read from the circle)."""
         targets = {syndication.canonical_url(url), syndication.web_url(url)} - {None}
         canon = syndication.canonical_url(url)
         if not targets:
             return []
         muted, out = self.muted() if muted is None else muted, {}
+        if circle is not None:
+            cp = self.circle_posts
+            idx = cp.index()
+            if circle not in idx["names"]:
+                raise ValueError("not a circle you're in")
+            return [cp.card(eid, idx, viewer=viewer) for eid in cp.about_link(idx, circle, targets,
+                                                                              self.LINK_RELS, n, muted)]
         if not everyone:
             for what in self.LINK_RELS:
                 for t in targets:
@@ -1157,6 +1196,18 @@ class Microblog:
                     tgt = next((t for t in link_targets(e.record, rel)
                                 if isinstance(t, bytes) and t[:len(self.me)] == self.me), self.me)
                     out.append(Notification(rel, e, tgt))
+        if self.circle_posts.joined():  # (and in my circles: sealed, so not in the links index)
+            cp = self.circle_posts
+            idx = cp.index()
+            for v in cp.notes(idx, self.me):
+                if owner_of(v["id"]) in muted or (before is not None and (v["created"] or 0, v["id"]) >= before):
+                    continue
+                x = self.repo.items.get(v["id"], CIRCLE_APP)
+                if x is None:
+                    continue
+                e = SimpleNamespace(id=v["id"], created=v["created"] or 0, record=x["inner"], live=True,
+                                    circle=v["cid"])
+                out.append(Notification(v["rel"], e, v["target"]))
         out.sort(key=lambda x: (x.entity.created or 0, x.entity.id), reverse=True)
         return out if n is None else out[:n]
 
@@ -1171,7 +1222,7 @@ class Microblog:
     def mark_seen(self):
         self.store.set_state(self.SEEN, self.repo.clock())
 
-    def _note(self, x: Notification) -> dict:
+    def _note(self, x: Notification, idx=None) -> dict:
         """A notification for an app: who did what, with the post it's
         about (theirs for replies, quotes and mentions; mine otherwise)."""
         owner = owner_of(x.entity.id)
@@ -1180,11 +1231,23 @@ class Microblog:
                "created": x.entity.created or 0, "key": None, "card": None}
         if x.kind == "react":
             out["key"] = (x.entity.record or {}).get("key")
+        sealed = getattr(x.entity, "circle", None) is not None
+        if sealed:  # (in a circle: its cards, and which circle)
+            cp = self.circle_posts
+            idx = idx if idx is not None else cp.index()
+            card = lambda eid, nested=False: cp.card(eid, idx, nested)
+            out["circle"] = {"id": x.entity.circle.hex(), "name": idx["names"].get(x.entity.circle, "")}
+        else:
+            card = self.card
         if x.kind in ("reply", "quote", "mention"):
-            out["card"] = self.card(x.entity.id)
+            out["card"] = card(x.entity.id)
         elif x.kind in ("like", "react", "repost") and x.target != self.me:
-            out["card"] = self.card(x.target, nested=True)
+            out["card"] = card(x.target, nested=True)
         return out
+
+    def _notes(self, got: list[Notification]) -> list[dict]:
+        idx = self.circle_posts.index() if any(getattr(x.entity, "circle", None) for x in got) else None
+        return [self._note(x, idx) for x in got]
 
     def thread(self, eid: bytes) -> tuple[list[bytes], Entity | None, list[Entity]]:
         """(ancestor ids oldest first, the post, direct replies oldest first)."""
@@ -1231,21 +1294,34 @@ class Microblog:
             out.update(title="Home", cards=[self.card(e) for e in got if owner_of(e) not in muted],
                        older=["home", older.hex()] if older is not None else None)
             out["threads"] = self.threads(out["cards"], muted=muted)
-        elif kind == "circle":  # private: one circle's posts
-            cid = bytes.fromhex(route[1])
-            idx = self.circle_posts.index()
-            rows = self.circle_posts.rows(idx, cid, bytes.fromhex(route[2]) if len(route) > 2 else None, n)
+        elif kind == "circle":  # private: one circle's posts (["circle", cid(, "tag", t | "articles")(, start)])
+            cp, cid = self.circle_posts, bytes.fromhex(route[1])
+            idx = cp.index()
             name = idx["names"].get(cid, "")
-            out.update(title=name, heading=name, cards=[self.circle_posts.card(e, idx) for _, e in rows[:n]],
-                       older=["circle", route[1], rows[n - 1][0].hex()] if len(rows) > n else None)
-            out["threads"] = self.circle_posts.threads(out["cards"], idx, self.muted())
+            rest = list(route[2:])
+            base, title = ["circle", route[1]], name
+            if rest[:1] == ["tag"] and len(rest) > 1:
+                tag, rest = str(rest[1]), rest[2:]
+                base, title = base + ["tag", tag], f"#{tag}"
+                rows = cp.tagged(idx, cid, tag, bytes.fromhex(rest[0]) if rest else None, n)
+            elif rest[:1] == ["articles"]:
+                rest = rest[1:]
+                base, title = base + ["articles"], "Articles"
+                rows = cp.articles(idx, cid, bytes.fromhex(rest[0]) if rest else None, n)
+            else:
+                rows = cp.rows(idx, cid, bytes.fromhex(rest[0]) if rest else None, n)
+            out.update(title=title, heading=title, cards=[cp.card(e, idx) for _, e in rows[:n]],
+                       older=base + [rows[n - 1][0].hex()] if len(rows) > n else None,
+                       circle={"id": route[1], "name": name,
+                               "articles": bool(cp.articles(idx, cid, None, 0))})
+            out["threads"] = cp.threads(out["cards"], idx, self.muted())
         elif kind == "notifications":  # private, like Home
             before = None
             if len(route) > 1:
                 c, _, eid = str(route[1]).partition("-")
                 before = (int(c), bytes.fromhex(eid))
             got = self.notifications(n + 1, before)
-            out.update(title="Notifications", heading="Notifications", notes=[self._note(x) for x in got[:n]])
+            out.update(title="Notifications", heading="Notifications", notes=self._notes(got[:n]))
             if len(got) > n:
                 last = got[n - 1].entity
                 out["older"] = ["notifications", f"{last.created or 0}-{last.id.hex()}"]
