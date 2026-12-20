@@ -2602,3 +2602,24 @@ def test_an_article_written_previewed_and_edited(every_part):
     assert "<option value=apart selected>" in alice.get("/app/settings/posts")[1]
     assert "A shorter read" not in alice.get(f"/app/people/{me}")[1] and "A shorter read" not in alice.get("/app/")[1]
     assert "A shorter read" in alice.get("/app/articles")[1] and "A shorter read" in alice.get(f"/app/people/{me}/articles")[1]
+
+
+def test_home_order_chosen_from_presets_or_weights(server):
+    """Home's order (design C.RK): the presets above it, and a weight per axis in Settings ›
+    Posts; on this device."""
+    a = Browser(server)
+    a.post("/app/signup", name="orderly", password="12345678")
+    _, page = a.get("/app/")
+    assert "<div class='bar order'>" in page and "<button class='quiet on'>Latest</button>" in page
+    _, page = a.post("/app/home-order", preset="best", back="/app/")
+    assert "<button class='quiet on'>Best of</button>" in page
+    _, page = a.get("/app/settings/posts")
+    assert "name=w_reactions min=-1 max=1 step=0.1 value='0.8'" in page
+    _, page = a.post("/app/home-order", custom="1", w_length="0.5", w_rate="-1", w_reactions="",
+                     back="/app/settings/posts")
+    assert "value='0.5'" in page and "value='-1'" in page
+    assert "<a href=/app/settings/posts#order class=on>Custom</a>" in a.get("/app/")[1]
+    _, page = a.post("/app/home-order", custom="1", w_length="2", back="/app/settings/posts")
+    assert "from -1 to 1" in page
+    _, page = a.post("/app/home-order", custom="1", w_length="lots", back="/app/settings/posts")
+    assert "a weight is a number" in page

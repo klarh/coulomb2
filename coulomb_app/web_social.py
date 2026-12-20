@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING
 from coulomb.circle import DAY_MS
 from coulomb.ids import owner_of, parse_object
 from coulomb.sync import subscriptions
-from microblog import render
+from microblog import rank, render
 from microblog.look import COLLAPSE, FITS
 from microblog.schema import ARTICLE_MAX, REACTION_MAX, TITLE_MAX
 from microblog.text import esc
@@ -110,7 +110,37 @@ class Social(Part):
                 f"<option value=apart{' selected' if not lk['articles_in_posts'] else ''}>Only in Articles</option>"
                 "</select></label></div>"
                 f"<fieldset><legend>Formatting</legend><div class=look-fields>{web_look.features_fields(lk['features_off'])}"
-                "</div></fieldset><button>Save</button></form>")
+                "</div></fieldset><button>Save</button></form>" + self._order_form(acct, sess))
+
+    def _order_form(self, acct: Account, sess: Session) -> str:
+        """Home's own order: a weight per axis (design C.RK), on this device."""
+        w = acct.p.home_order()["weights"]
+        fields = "".join(f"<label>{_e(ax.label)} <input type=number name=w_{name} min=-1 max=1 step=0.1 "
+                         f"value='{w.get(name, 0):g}'></label>" for name, ax in rank.AXES.items())
+        return (f"<h3 id=order>Home order</h3><form method=post action=/app/home-order class=look-settings>"
+                f"{csrf(sess)}<input type=hidden name=back value=/app/settings/posts#order>"
+                f"<input type=hidden name=custom value=1><div class=look-fields>{fields}</div><button>Save</button></form>")
+
+    def _order_bar(self, acct: Account, sess: Session) -> str:
+        """Home's order: the presets, and my own weights if that's what it is."""
+        cur = acct.p.home_order()["preset"]
+        return ("<div class='bar order'>" + "".join(
+            button(sess, "home-order", _e(label), "/app/", cls="quiet on" if name == cur else "quiet", preset=name)
+            for name, (label, _) in rank.PRESETS.items())
+            + f"<a href=/app/settings/posts#order{' class=on' if cur == 'custom' else ''}>Custom</a></div>")
+
+    @staticmethod
+    def _home_order(p, form: dict):
+        if not form.get("custom"):
+            return p.set_home_order(preset=form.get("preset", ""))
+        weights = {}
+        for k, v in form.items():
+            if k.startswith("w_") and v.strip():
+                try:
+                    weights[k[2:]] = float(v)
+                except ValueError:
+                    raise ValueError(f"a weight is a number from -1 to 1 ({k[2:]})") from None
+        return p.set_home_order(weights=weights)
 
     def page(self, parts, arg, acct, sess, query):
         route, page = "/".join(parts), self.web._page
@@ -166,6 +196,7 @@ class Social(Part):
                                                     web_look.features_off(form),
                                                     {"in": True, "apart": False}.get(form.get("articles", ""))) and None,
                           "Saved."),
+            "home-order": (lambda: self._home_order(p(), form) and None, None),
             "mute": (lambda: p().mute(form["identity"], form.get("on") != "0"), None),
             "label": (lambda: p().label(form["subject"], form.get("value", ""), form.get("on") != "0",
                                         form.get("note") or None), None),
@@ -331,7 +362,7 @@ class Social(Part):
         return (status
                 + self._compose(sess, "/app/")
                 + f"<div class=bar>{button(sess, 'refresh', 'Refresh', '/app/')}"
-                f"<span class=muted>{_ago(acct.synced)}</span></div>"
+                f"<span class=muted>{_ago(acct.synced)}</span></div>" + self._order_bar(acct, sess)
                 + (cards or "<p class=muted>Nothing yet: post something, or follow people (People).</p>") + pager)
 
     def _articles(self, acct: Account, sess: Session, query: dict) -> str:

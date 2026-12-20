@@ -252,6 +252,13 @@ Apps put the link in different places, so it's `url` if that's a link, else the 
 or at once if it's installed again. iOS has no share targets for web apps; `/app/share?url=…`
 works from a Shortcut or a bookmarklet.
 
+**Home's order.** Home is newest first unless a preset above it says otherwise (Best of,
+Close circle, Long reads, Quiet voices), or Settings › Posts gives each axis its own weight
+from −1 to 1 (`microblog/rank.py`, design C.RK). Pages are still cut by time: only the posts
+within a page are reordered, by weights times percentiles against the newest posts held.
+Engagement is compared with posts of the same age and settles at its first week. The choice is
+this device's.
+
 **Notifications.** Settings → App turns them on for the browser in use (`web_notify.py`).
 The browser subscribes with the server's VAPID key. After a sync, if the account has more
 unread chats or new notifications than at the last one, the server sends each of its browsers

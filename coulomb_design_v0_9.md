@@ -5000,3 +5000,133 @@ is where a circle differs, and why.
 - No webmentions, no like or repost of a page by address, no public page, no From elsewhere: each
   exists to tell a site outside, or to be read by one.
 - The link page has no Everyone tab: Everyone is the aggregator's public index.
+
+## C.RK — Ordering by what readers weigh
+
+**Status: step one built (2026-12-20): the live app's Home, ranked within each page (C.RK.9).
+Baked site views and stored top-N lists are the next steps.**
+
+**The thesis.** Date order stays the spine: pages are still cut by time. Within a slice of
+time, posts can be ordered by a score that is a plain inner product: weights in [-1, 1] times
+percentiles in [0, 1] of a few attributes ("axes"). Percentiles make every axis the same scale,
+so a weight means the same on each, and a heavy-tailed count can't drown the rest. Everything
+is a lookup or a binary search per post, a reader can see why a post ranked where it did, and
+nothing here needs a model, a service or anyone's history but the records already held.
+
+### C.RK.1 Why slices, not one ranked feed
+
+A score over the whole feed has four problems, and ranking only inside slices of time solves
+each:
+
+- **Age as a percentile is bounded.** Its penalty saturates at 1, so last year's best post
+  outranks last week's forever. Inside a slice an old post can never pass a newer slice.
+- **Paging breaks while scores move.** Pages stay cut by (created, owner, digest), as the site
+  and Home already are; a changed count only reorders within its page.
+- **Static rendering stays O(change).** A new reaction can reorder only the page holding its
+  post, never every page.
+- **The age weight becomes one plain choice: slice length.** One post per slice is pure date
+  order; a day or a week is mostly ranked. "Top this week" is a one-week slice.
+
+The price: a great post can't climb past a newer slice.
+
+### C.RK.2 Axes
+
+By what they depend on, which decides where they can be used:
+
+| Group | Axes | Changes | Usable in |
+|---|---|---|---|
+| Fixed when posted | length (words), article, media (images), starts a thread, quote, author's emphasis (`feature`) | never | everywhere |
+| Engagement | reactions, discussion (distinct people in the thread), amplification (reposts + quotes), outside reach (webmentions) | settles at 7 days (C.RK.3) | everywhere |
+| Author | posting rate (posts in the last 4 weeks) | slowly | everywhere |
+| Reader | closeness (me, followed, followed by one I follow, other), engagement near me (interactions weighted by who made them), affinity (my reactions and replies to the author) | per reader | the live app only |
+| Time | recency (age within the slice), active now (latest interaction) | always | recency everywhere; active now live only |
+
+There are no likes: reactions are the one kind (an archive's `like` records count as
+reactions). Counts come only from signed records held, and never the post's own author's.
+Mutes, moderation labels and hard choices of kind are filters, not axes: a negative weight can
+be outweighed, a filter can't.
+
+**Binary axes mix cleanly.** With mid-rank percentiles (ties take the middle of their range),
+"has it" and "hasn't" are always exactly 0.5 apart, however common it is: weight w moves a post
+by w/2.
+
+### C.RK.3 Engagement settles: age-matched, then fixed
+
+Total interactions mostly measure age. So an engagement axis compares a post with posts **at
+the same age**: the reference holds each sample post's count at fixed ages (10 minutes, 1 hour,
+6 hours, 1 day, 3 days, 7 days), and a post of age a is compared at the first of those ages at
+or past a (a slightly conservative match). At 7 days the count used is the first week's, and it
+never changes again: its **settled** value. Interactions after the first week still show on
+the post; they don't move its rank.
+
+### C.RK.4 The reference table
+
+Percentiles are against a sample of the newest posts held (at most 400), one sorted list per
+axis; for engagement one per age, each from the sample posts at least that old (so engagement at
+a week is compared only with posts that have had a week). Mid-rank: `p(x) = (left(x) + right(x)) / 2n`.
+An empty sample gives 0.5 everywhere, so the order falls back to time. In the live app it is
+the posts the reader's store holds (their view of the network), rebuilt hourly. Published, it
+would be a small file of quantiles with a version: the shared ruler, so an app given the same
+records and table computes the same scores as the site.
+
+### C.RK.5 Score and variety
+
+`score = Σ w·p`, ties broken by time (newer first). Then within a slice, each further post by
+an author already placed higher loses 0.1 × Σ|w| (picked greedily), so one prolific account
+can't fill the slice. Recency's percentile is within the slice.
+
+### C.RK.6 Stored lists and merging (next)
+
+The top N of a period is always within the merged top N of its parts (if N posts of a month
+beat a post, they beat it for the year too), so periods merge exactly with a heap in
+O(N log k). Days merge into months, months into years; weeks don't nest in months, so a week
+(or any range: whole years, whole months and leftover days, at most about 60 pieces) is
+merged from days on demand.
+
+**What is stored, and what must match for a merge.**
+
+- **Raw settled values are the truth.** Per post, the fixed and settled engagement values are
+  small integers that never change after a week. They carry no calibration, so any table and
+  any weights can be applied later.
+- **Percentiles are never stored as truth**: they depend on the table, which changes.
+- **A sorted list is a cache stamped with (weights, table version).** Only lists with the same
+  stamp merge. A per-axis monotone change (a new table) can reorder a weighted sum, so a new
+  table means rescoring from raw values, not re-sorting old lists.
+- **So per period, store raw values for all its posts, not a top N.** A month is a few hundred
+  posts at about 50 bytes each; a year about 100 KB. Any weights (a reader's own, in site.js)
+  then work over any range by scoring and selecting. Pre-sorted top-N lists are only a cache
+  for the writer's own weights (their baked month and year pages), stamped as above.
+- **Tables change rarely** (weekly). Frozen periods keep the stamp they were rendered with; a
+  page shows the ranking as of its table, as headers are frozen as of their render.
+
+### C.RK.7 Where each part runs
+
+| | Live app | Writer's baked pages | site.js |
+|---|---|---|---|
+| Axes | all | all but reader axes | all but reader axes |
+| Reference | the reader's store, hourly | the writer's, published with a version | the published one |
+| Weights | the reader's (device) | the writer's (a public record, as `SITE`) | the writer's, or the reader's |
+
+### C.RK.8 Presets
+
+| Preset | Weights |
+|---|---|
+| Latest | none: date order |
+| Best of | reactions .8, discussion .6, amplification .4, recency .2 |
+| Close circle | closeness .8, near me .8, affinity .4, recency .3 |
+| Long reads | length .9, article .5, discussion .3 |
+| Quiet voices | posting rate −.8, reactions .3, discussion .3, recency .2 |
+
+### C.RK.9 Built (step one)
+
+- `microblog/rank.py`: the axes, raw values from the store's indexes, the reference table,
+  mid-rank percentiles, scoring and the same-author step. Built axes: recency, length, images,
+  article, starts a thread, author's emphasis, reactions, discussion, reposts and quotes,
+  engagement near me, posting rate, closeness, affinity. Not yet: outside reach (webmentions),
+  active now. A repost is ranked by the post it shares (its closeness and rate: the reposter's).
+- Home (`App.view(["home"])`) ranks each page (the slice is the page) by the reader's choice,
+  kept on the device (`App.home_order`); paging is unchanged.
+- The web front end: the presets above Home, and a weight per axis under Settings › Posts.
+
+Next: settled raw values per period as files, stamped top-N lists, month and year pages for a
+writer's weights, and site.js scoring over periods.

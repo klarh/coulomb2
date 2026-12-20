@@ -22,6 +22,7 @@ everything of theirs that targets you (replies, mentions, likes, ...).
 from __future__ import annotations
 
 import hashlib
+import time
 from dataclasses import dataclass
 from types import SimpleNamespace
 
@@ -47,7 +48,7 @@ from coulomb.repo import Repo
 from coulomb.sync import ALL, Selection, subscriptions
 from coulomb.transport import Fetcher, FetchError
 
-from . import fediverse, schema, syndication
+from . import fediverse, rank, schema, syndication
 from . import look as look_mod
 from .schema import (
     ARTICLE,
@@ -412,6 +413,42 @@ class Microblog:
 
     def set_reader_look(self, hints: dict | None):
         self.store.set_state("microblog.reader_look", look_mod.check_hints(hints) if hints else None)
+
+    HOME_ORDER = "microblog.home_order"  # (this device's: how Home is ordered within each page)
+
+    def home_order(self) -> dict:
+        """How Home orders each page (design C.RK): {"preset": a name of rank.PRESETS, or
+        "custom"; "weights": {axis: weight}} (no weights: newest first)."""
+        st = self.store.state(self.HOME_ORDER) or {}
+        if isinstance(st.get("milli"), dict):  # (kept in thousandths: the codec has no floats)
+            try:
+                return {"preset": "custom", "weights": rank.check_weights(
+                    {k: v / 1000 for k, v in st["milli"].items() if isinstance(v, int)})}
+            except ValueError:
+                pass
+        name = st.get("preset") if st.get("preset") in rank.PRESETS else "latest"
+        return {"preset": name, "weights": dict(rank.PRESETS[name][1])}
+
+    def set_home_order(self, preset: str | None = None, weights: dict | None = None):
+        """Order Home by a preset, or by my own weights (each axis from -1 to 1)."""
+        if weights is not None:
+            self.store.set_state(self.HOME_ORDER, {"milli": {k: round(v * 1000) for k, v in
+                                                             rank.check_weights(weights).items()}})
+        elif preset in rank.PRESETS:
+            self.store.set_state(self.HOME_ORDER, {"preset": preset})
+        else:
+            raise ValueError("no such order")
+
+    def ranked(self, eids: list[bytes], weights: dict) -> list[bytes]:
+        """One slice of posts, best first by `weights` (design C.RK), against the reference of
+        the posts this store holds (rebuilt hourly)."""
+        if not weights or not eids:
+            return eids
+        now, follows = self.repo.clock(), set(self.following())
+        t = getattr(self, "_rank_table", None)
+        if t is None or time.time() - t.built > rank.TABLE_TTL_S:
+            t = self._rank_table = rank.build_table(self.store, self.me, follows, now)
+        return rank.order(eids, weights, t, rank.Features(self.store, self.me, follows, now), self.store)
 
     def present(self, target: bytes, hints: dict | None = None, images: list[dict] | None = None) -> bytes | None:
         """How `target` (mine or anyone's) shows on my pages, over its author's hints (the
@@ -1291,6 +1328,7 @@ class Microblog:
             muted = self.muted()
             before = bytes.fromhex(route[1]) if len(route) > 1 else None
             got, older = self.home_page(n, before)  # (public: each circle's posts are on its own page)
+            got = self.ranked(got, self.home_order()["weights"])  # (within the page: paging stays by time)
             out.update(title="Home", cards=[self.card(e) for e in got if owner_of(e) not in muted],
                        older=["home", older.hex()] if older is not None else None)
             out["threads"] = self.threads(out["cards"], muted=muted)

@@ -133,6 +133,18 @@ class MicroblogAPI:
         return self.preferences()
 
     @api(read_only=True, needs="read")
+    def home_order(self) -> dict:
+        """How Home orders each page: {"preset", "weights": {axis: weight}} (design C.RK)."""
+        return self.app.home_order()
+
+    @api(needs="settings")
+    def set_home_order(self, preset: str | None = None, weights: dict | None = None) -> dict:
+        """Order Home by a preset (latest, best, close, long, quiet) or my own weights
+        ({axis: -1 to 1}), on this device."""
+        self.app.set_home_order(preset, weights)
+        return self.app.home_order()
+
+    @api(read_only=True, needs="read")
     def post_look(self) -> dict:
         """My posts' defaults (those that set none): {"microblog.collapse", "microblog.fit"}
         (None: as the projection guesses), and "features_off" (render features left off)."""
