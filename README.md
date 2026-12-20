@@ -244,6 +244,14 @@ front of the server, such as Cloudflare Access, lets it through. If the gate sti
 app's public files, let `/app/manifest.webmanifest`, `/app/icon-*.png`, `/app/sw.js` and
 `/app/offline` through without signing in: they hold nothing private.
 
+**Sharing to it.** Installed on Android (Chrome, Edge), the app is in the system's share sheet
+(the manifest's `share_target`). What's shared goes to `/app/share`, which opens the page of
+the link it carries with the rest of its text in the post box, after signing in if need be.
+Apps put the link in different places, so it's `url` if that's a link, else the first link in
+`text`. An app installed before this picks it up when the browser next refreshes the manifest,
+or at once if it's installed again. iOS has no share targets for web apps; `/app/share?url=…`
+works from a Shortcut or a bookmarklet.
+
 **Notifications.** Settings → App turns them on for the browser in use (`web_notify.py`).
 The browser subscribes with the server's VAPID key. After a sync, if the account has more
 unread chats or new notifications than at the last one, the server sends each of its browsers

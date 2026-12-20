@@ -376,7 +376,8 @@ class Social(Part):
                 for x, label, on in (("", "People you follow", not everyone), ("&all=1", "Everyone", everyone)))
                 + "</nav>")
         cards = "".join(self._card(c, sess, here + ("&all=1" if everyone else ""), acct=acct) for c in got)
-        return (head + self._compose(sess, here, placeholder="What do you think of it?", link=url) + tabs
+        return (head + self._compose(sess, here, placeholder="What do you think of it?", link=url,
+                                     text=query.get("t", "")[:5000]) + tabs
                 + (cards or "<p class=muted>No posts about it yet.</p>"))
 
     # --- from elsewhere: other sites, by webmention (design C.AP) --------------------------------
@@ -532,15 +533,16 @@ class Social(Part):
                 f"<a href='{back}'>Cancel</a><button>Publish</button></div></form>")
 
     def _compose(self, sess: Session, back: str, reply_to: str = "", quote: str = "",
-                 placeholder: str = "What's happening?", circle: str = "", link: str = "") -> str:
-        """`circle`: posts go to that circle; `link`: a post about that page (Link ticked)."""
+                 placeholder: str = "What's happening?", circle: str = "", link: str = "", text: str = "") -> str:
+        """`circle`: posts go to that circle; `link`: a post about that page (Link ticked); `text`: in
+        the box to start with (what was shared with it)."""
         about = not (reply_to or quote or circle)  # (a link post is public, and about its page alone)
         hidden = "".join(f"<input type=hidden name={k} value='{_e(v)}'>"
                          for k, v in (("reply_to", reply_to), ("quote", quote), ("back", back), ("circle", circle))
                          if v)
         return (f"<form method=post action=/app/post enctype=multipart/form-data class=compose id=compose data-outbox>"
                 f"{csrf(sess)}{hidden}"
-                f"<textarea name=text rows=3 maxlength=5000 placeholder=\"{_e(placeholder)}\"></textarea>"
+                f"<textarea name=text rows=3 maxlength=5000 placeholder=\"{_e(placeholder)}\">{_e(text)}</textarea>"
                 f"{link_fields(link) if about else ''}"
                 f"{pics_list()}{web_look.image_template(feed=True)}{'' if reply_to else web_look.feed_fields()}"
                 f"<div class=compose-bar>{pics_button()}{link_button(bool(link)) if about else ''}"

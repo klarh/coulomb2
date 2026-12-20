@@ -201,6 +201,29 @@ PRIVATE_OPS = {"lease": "_op_lease", "chunks": "_op_chunks", "feed": "_op_feed",
 
 
 MOVED = {"profile": "/app/settings/profile", "devices": "/app/settings/devices"}  # (old settings pages)
+_SHARED_URL = re.compile(r"https?://[^\s<>\"']+")
+
+
+def shared(query: dict) -> str | None:
+    """Where something shared to the app goes (its share target: title, text, url): the page of
+    the link it carries, with the rest of its text in the post box. Apps differ in where they
+    put the link (many in `text`): `url` if it's one, else the first in `text`. None: no link."""
+    text = (query.get("text") or "").strip()
+    url = (query.get("url") or "").strip()
+    if not _SHARED_URL.fullmatch(url):
+        m = _SHARED_URL.search(text)
+        if m is None:
+            return None
+        url = m.group(0).rstrip(".,;:!?)]}")  # (the sentence's, not the link's)
+        text = (text[:m.start()] + " " + text[m.end():]).strip()
+    out = {"u": url, **({"t": text[:5000]} if text and text != url else {})}
+    return "/app/link?" + urllib.parse.urlencode(out)
+
+
+def _local(path: str) -> str | None:
+    """A path to go back to after signing in, if it's one of this app's pages."""
+    return path if path.startswith("/app/") and not path.startswith("/app//") and "\\" not in path \
+        and all(c >= " " for c in path) else None
 
 def _give_back_memory():
     """Memory freed by closed accounts handed back to the system (glibc keeps it otherwise:
@@ -806,8 +829,8 @@ class Web:
                 return self._report(method, form, sess, query, headers.get(PEER))
             if method == "POST":
                 return self._post(route, form, files, sess)
-            if sess is None:
-                return self._page(None, "Coulomb", self._welcome())
+            if sess is None:  # (something shared: back to it once signed in)
+                return self._page(None, "Coulomb", self._welcome(next_=shared(query) if route == "share" else None))
             acct = self.accounts.get(sess.name)
             if acct is None:
                 return self._signed_out(sess)
@@ -827,6 +850,11 @@ class Web:
         arg = urllib.parse.unquote(parts[1]) if len(parts) > 1 else ""
         if route == "events":
             return self._events(acct, query or {})
+        if route == "share":  # (the PWA's share target; before the page is drawn, wherever that is)
+            to = shared(query or {}) if any(p.name == "social" for p in self.parts) else None
+            if to is None:
+                sess.flash = ("err", "Nothing to post about: no link in what was shared.")
+            return 303, {"Location": to or "/app/"}, b""
         if self._in_browser(acct, route):
             # (switched over: only the page's device can draw this; page.js puts it in, or asks to sign in)
             return self._page(sess, "Coulomb", f"<p class=muted data-device>Opening…</p>"
@@ -1204,7 +1232,7 @@ class Web:
         return Vault(hashlib.sha256(b"coulomb-web-session/v1\0" + token.encode()).digest())
 
     def _start(self, name: str, key: bytes, recovery: list[str] | None = None,
-               flash: tuple[str, str] | None = None) -> tuple[int, dict, bytes]:
+               flash: tuple[str, str] | None = None, to: str | None = None) -> tuple[int, dict, bytes]:
         token = secrets.token_urlsafe(32)
         sess = Session(name, token, key, expires=time.time() + (self.remember_s or SESSION_S))
         with self.lock:
@@ -1222,7 +1250,7 @@ class Web:
         acct = self.accounts.get(name)  # (its first fetch starts now, in the background; only its own)
         if acct is not None and not acct.syncing and acct.client is not None:
             self._start_sync(acct)
-        return 303, {"Location": "/app/recovery" if recovery else "/app/",
+        return 303, {"Location": "/app/recovery" if recovery else to or "/app/",
                      "Set-Cookie": self._cookie(f"{name}.{token}", self.remember_s or None)}, b""
 
     def _restore(self, token: str) -> Session | None:
@@ -1595,11 +1623,12 @@ class Web:
     def _login(self, form: dict):
         name = self.moves.now_called(form.get("name", "").strip().lower())
         wrong = "No such account, or a wrong password."
+        to = _local(form.get("next", ""))  # (where to go once in: what was shared, say)
         if not NAME.match(name) or not (self.base / name).is_dir():
-            return self._page(None, "Coulomb", self._welcome(error=wrong))
+            return self._page(None, "Coulomb", self._welcome(error=wrong, next_=to))
         pause, passed = self._try(name)
         if pause is not None:
-            return self._page(None, "Coulomb", self._welcome(error=pause))
+            return self._page(None, "Coulomb", self._welcome(error=pause, next_=to))
 
         try:
             key = self._unwrap(name, form)
@@ -1613,8 +1642,8 @@ class Web:
                 return self.moves.upgrade(name, form)
             self._load(name, lambda c: c.unlock_key(key))
         except (ValueError, SecretsError):
-            return self._page(None, "Coulomb", self._welcome(error=wrong))
-        return self._start(name, key)
+            return self._page(None, "Coulomb", self._welcome(error=wrong, next_=to))
+        return self._start(name, key, to=to)
 
     def _try(self, name: str):
         """A sign-in try: (why it waits, or None; what to call if it succeeds). It counts as
@@ -2249,7 +2278,8 @@ class Web:
             raise ValueError("That address can't be followed from here.")
         return loc
 
-    def _welcome(self, error: str = "", signup: dict | None = None, signup_form: bool | None = None) -> str:
+    def _welcome(self, error: str = "", signup: dict | None = None, signup_form: bool | None = None,
+                 next_: str | None = None) -> str:
         """Sign in, and sign up: open, or with an invite link's code."""
         f = signup or {}
         code = f.get("code", "")
@@ -2278,7 +2308,8 @@ class Web:
                 + "<p>A Coulomb server for trying things out: your own site, posts and messages, from the "
                 "browser.</p>"
                 "<div class=two><form method=post action=/app/login data-kdf=login><h2>Sign in</h2>"
-                "<label>Site name <input name=name autocomplete=username autocapitalize=none required></label>"
+                + (f"<input type=hidden name=next value='{_e(next_)}'>" if next_ and _local(next_) else "")
+                + "<label>Site name <input name=name autocomplete=username autocapitalize=none required></label>"
                 "<label>Password <input name=password type=password autocomplete=current-password required>"
                 "</label><button>Sign in</button></form>"
                 + signup_html + "</div>")

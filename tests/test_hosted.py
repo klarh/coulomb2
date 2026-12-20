@@ -2099,6 +2099,46 @@ def test_a_renamed_site_answers_to_every_name_it_had(server):
     assert host.drop("ali") and not host.taken("alicia") and not host.taken("alice")
 
 
+def test_sharing_a_link_to_the_app(server):
+    """The app as a share target (Android): what's shared lands on its link's page, the rest of
+    its text in the post box, signed in first if need be; nothing without a link."""
+    import json as _json
+
+    from coulomb_app.hosted import shared
+
+    m = _json.loads(Browser(server).get("/app/manifest.webmanifest")[1])
+    assert m["share_target"] == {"action": "/app/share", "method": "GET",
+                                 "params": {"title": "title", "text": "text", "url": "url"}}
+    assert shared({"title": "A page", "url": "https://example.com/a", "text": "so good"}) == \
+        "/app/link?u=https%3A%2F%2Fexample.com%2Fa&t=so+good"
+    assert shared({"title": "A page", "text": "Look: https://example.com/a?x=1."}) == \
+        "/app/link?u=https%3A%2F%2Fexample.com%2Fa%3Fx%3D1&t=Look%3A"
+    assert shared({"text": "https://example.com/"}) == "/app/link?u=https%3A%2F%2Fexample.com%2F"
+    assert shared({"text": "no link here", "url": "javascript:alert(1)"}) is None
+
+    a = Browser(server)
+    a.post("/app/signup", name="sharer", password="12345678")
+    q = urllib.parse.urlencode({"title": "A page", "text": "Look at this https://example.com/a"})
+    _, page = a.get("/app/share?" + q)
+    assert ">Look at this</textarea>" in page and "example.com/a" in page and "action=/app/post" in page
+    _, page = a.get("/app/share?text=nothing")
+    assert "no link in what was shared" in page
+
+    a.post("/app/logout")
+    _, page = a.get("/app/share?" + q)  # (signed out: signed in, then there)
+    assert "name=next value='/app/link?u=https%3A%2F%2Fexample.com%2Fa&amp;t=Look+at+this'" in page
+    _, page = a.post("/app/login", name="sharer", password="wrong", next="/app/link?u=x")
+    assert "name=next value='/app/link?u=x'" in page  # (kept through a wrong try)
+    _, page = a.post("/app/login", name="sharer", password="12345678",
+                     next="/app/link?u=https%3A%2F%2Fexample.com%2Fa&t=Look+at+this")
+    assert ">Look at this</textarea>" in page
+    a.post("/app/logout")
+    for bad in ("https://evil.example/", "//evil.example/", "/app//evil.example", "/app/\\evil"):
+        a.post("/app/login", name="sharer", password="12345678", next=bad)
+        assert a.last and "Sign out" in a.last and "<textarea name=text" in a.last  # (home, not there)
+        a.post("/app/logout")
+
+
 def test_the_front_end_installs_as_an_app(server):
     """A manifest, icons, a service worker on every server, and an offline
     page: what it keeps is hashed files and that page, never a page itself."""

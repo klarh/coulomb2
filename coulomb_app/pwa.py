@@ -55,6 +55,9 @@ def manifest() -> bytes:
     return json.dumps({
         "name": NAME, "short_name": NAME, "id": "/app/", "start_url": "/app/", "scope": "/app/",
         "display": "standalone", "background_color": LIGHT, "theme_color": hexa,
+        # (Android: the app in the share sheet; a shared page becomes a post about it, `Web._get`)
+        "share_target": {"action": "/app/share", "method": "GET",
+                         "params": {"title": "title", "text": "text", "url": "url"}},
         "icons": [{"src": "/app/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any"},
                   {"src": "/app/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any"},
                   {"src": "/app/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable"}],
