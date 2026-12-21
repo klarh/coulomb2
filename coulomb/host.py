@@ -45,7 +45,7 @@ FILE_MAX = 72 * 1024 * 1024  # one file (a pack can be 64 MB)
 REQUEST_MAX = FILE_MAX + 1024 * 1024
 BATCH_BYTES = 4 * 1024 * 1024  # what the client sends per request (more, if one file is bigger)
 QUOTA = 1024 * 1024 * 1024  # bytes per site, by default
-CACHE_BYTES = 64 * 1024 * 1024  # bulk files kept in memory after reading them back from a bucket
+CACHE_BYTES = 16 * 1024 * 1024  # bulk files kept in memory after reading them back from a bucket
 CACHE_FILE_MAX = 2 * 1024 * 1024  # (bigger ones aren't kept: the most memory, the fewest read again)
 INVITE_TTL_MS = 30 * 86400 * 1000
 SLACK = 64 * 1024  # how far heads, the identity and the catalog may take a full site past its limit
@@ -499,23 +499,29 @@ class Host(Service):
     def _authority(self, name: str, site: dict):
         """The identity as its site holds it (verified when it was written;
         re-read when another process wrote a newer one)."""
-        from .store import Store
-        from .sync import SyncError, fetch_identity
-
         data = self.kv.get("site/" + name, layout.IDENTITY)
         if data is None:
             return None
         cached = self._auth.get((name, site["iid"]))
         if cached and cached[0] == data:
-            return cached[2]
-        store = cached[1] if cached else Store(":memory:", owner=site["iid"])
+            return cached[1]
+        return self._verified(name, site, data)[1]
+
+    def _verified(self, name: str, site: dict, data: bytes):
+        """(a store holding the identity file `data` verified, its authority). The store isn't
+        kept (an SQLite database in memory for each open account and thread: about half a MB):
+        only the authority is, until the file changes."""
+        from .store import Store
+        from .sync import SyncError, fetch_identity
+
+        store = Store(":memory:", owner=site["iid"])
         try:
             auth, _ = fetch_identity(store, site["iid"], [self.site_url(name)], self._fetcher(name, data),
                                      keep_file=False)
         except SyncError as e:
             raise ServiceError(f"the site's identity doesn't verify: {e}") from None
-        self._auth[(name, site["iid"])] = (data, store, auth)
-        return auth
+        self._auth[(name, site["iid"])] = (data, auth)
+        return store, auth
 
     def _fetcher(self, name: str, own: bytes):
         host = self
@@ -560,9 +566,8 @@ class Host(Service):
         from .store import Store
         from .sync import served_by
 
-        self._authority(name, site)
-        cached = self._auth.get((name, site["iid"]))
-        store = cached[1] if cached else Store(":memory:", owner=site["iid"])
+        held = self.kv.get("site/" + name, layout.IDENTITY)
+        store = self._verified(name, site, held)[0] if held is not None else Store(":memory:", owner=site["iid"])
         seen = store.last_seen(site["iid"])
         try:
             return verify_identity(data, site["iid"], seen,

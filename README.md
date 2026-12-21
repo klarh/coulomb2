@@ -579,7 +579,7 @@ To run each part where it's cheapest:
   bucket is back. Live backups include the spool.
 
   The server's own reads of the bucket (accounts here following each other, re-rendering
-  their pages) keep the files read most recently in memory: `--sites-cache-mb` (default 64,
+  their pages) keep the files read most recently in memory: `--sites-cache-mb` (default 16,
   per worker; files over 2 MB aren't kept; 0: none). `coulomb-serve stats` shows its hits and
   misses (`bucket.cache`).
 * **A copy of every site as plain files**, kept up to date as they're published, to see them

@@ -833,8 +833,8 @@ def parse_args(argv=None):
     p.add_argument("--sites-s3-region", default="auto", help="the bucket's region (default: auto, as R2 wants)")
     p.add_argument("--sites-spool", metavar="DIR", help="where writes to the bucket wait to be uploaded, in the "
                    "background (default: spool/ beside the store; 'none': straight to the bucket)")
-    p.add_argument("--sites-cache-mb", type=int, default=64, help="the bucket's files read back most recently, "
-                   "kept in memory (per worker), in MB (default: 64; 0: none)")
+    p.add_argument("--sites-cache-mb", type=int, default=16, help="the bucket's files read back most recently, "
+                   "kept in memory (per worker), in MB (default: 16; 0: none)")
     p.add_argument("--metrics-listen", metavar="HOST:PORT", help="serve timings and counts here (/metrics, in "
                    "Prometheus's format; /stats, as text): keep it to this machine or a private network")
     p.add_argument("--cdn", metavar="SPEC", help="a CDN in front of the sites that this server purges as they "
@@ -977,7 +977,7 @@ def build(a) -> dict[str, Service]:
     out = make_roles(server_key(a), kv, fetcher, roles, tenants, a.open, public_url=a.public_url, agg=agg,
                      quota=a.quota_mb * 1024 * 1024, open_signup=a.open_signup, sites_url=a.sites_url or None,
                      bucket=bucket, platforms=platforms, owners=_owners(a.owner), cdn=cdn,
-                     copy=a.sites_copy, cache_bytes=getattr(a, "sites_cache_mb", 64) * 1024 * 1024)
+                     copy=a.sites_copy, cache_bytes=getattr(a, "sites_cache_mb", 16) * 1024 * 1024)
     fetcher.roles = out
     if a.sites_copy and "/host" in out and a.worker_id in (None, "1"):  # (one worker of several does it)
         out["/host"].copy_all()
@@ -1486,13 +1486,17 @@ BIG_WAIT_S = 60  # (then: 503, try again)
 _BIG = threading.BoundedSemaphore(BIG_AT_ONCE)
 FILES_WANTED = 65536  # open files a server asks for (each loaded account keeps about ten open)
 ARENAS = 2  # glibc's malloc arenas: by default one per busy thread, and a server has many
+MMAP_AT = 256 * 1024  # glibc: blocks this big or bigger mapped on their own, and given back when freed
 
 
 def tune_process():  # pragma: no cover -- the process's own limits
     """What a long-running server needs from its process, whatever started it: the
     soft open-file limit raised (often 1,024: about 100 loaded accounts) as far as the
     hard limit allows, and on glibc, few malloc arenas (a thread per account each
-    keeping its own arena costs about 1 MB an account)."""
+    keeping its own arena costs about 1 MB an account) and big blocks mapped on their own
+    at a fixed size (glibc otherwise raises that size after each big block is freed, and
+    an uploaded image's buffers then stay in the heap: 3 accounts posting 4 photos each
+    kept 112 MB, against 75 MB this way)."""
     try:
         import resource
 
@@ -1508,6 +1512,7 @@ def tune_process():  # pragma: no cover -- the process's own limits
 
         libc = ctypes.CDLL(ctypes.util.find_library("c") or "libc.so.6")
         libc.mallopt(-8, ARENAS)  # (M_ARENA_MAX; not glibc: no such function, or ignored)
+        libc.mallopt(-3, MMAP_AT)  # (M_MMAP_THRESHOLD: setting it stops glibc moving it)
     except (OSError, AttributeError):
         pass
 
