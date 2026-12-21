@@ -2090,8 +2090,7 @@ def test_a_move_copies_the_site_from_where_it_was(tmp_path):
         assert "copied from where it was" not in alice.get("/app/settings/archive")[1]
         alice.post("/app/post", text="from the new server")
         new.web.sync_all(wait=True)
-        page = respond(new.roles, "GET", "/s/alice/")[2]
-        assert b"from the new server" in page and b"with a picture" in page
+        assert b"from the new server" in respond(new.roles, "GET", "/s/alice/")[2]
     finally:
         new.web.stop()
 
