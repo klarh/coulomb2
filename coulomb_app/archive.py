@@ -52,10 +52,11 @@ moved yet waits (`pending`), and `relink` fixes it when it has.
 An account file over PART_MAX travels in parts, as do the files its site
 holds (for a new server that can't read them from there), each part a file
 of its own: {"format": PART_FORMAT, "archive": the account file's "id",
-"kind": "account" | "home", "part": k (from 1), "of": n, "entries": [[repo,
-path, at, size, bytes]]}. An "account" part is a piece of the account file
-(repo and path ""); a "home" one holds files of a repository's site, or
-pieces of one (`at` into `size`). Home parts can come in any order, or not
+"kind": "account" | "home" | "export", "part": k (from 1), "of": n, "entries":
+[[repo, path, at, size, bytes]]}. An "account" part is a piece of the account
+file (repo and path ""), an "export" one of an export (`seal`'s file, named by
+an id of its own); a "home" one holds files of a repository's site, or pieces
+of one (`at` into `size`). Home parts can come in any order, or not
 at all: each file is checked as it arrives (web_move).
 """
 
@@ -92,6 +93,8 @@ FORMAT_FILE = "data_format"
 MOVED_AWAY = "moved_away"  # (in a folder whose account moved to another server)
 MOVING_IN = "moving_in.json"  # (in one that moved here, while its site's files are copied: web_move)
 OUT = "_out"  # (in one that moved away: its file, and its parts, as they were made)
+EXPORTS = "_export"  # (an export in parts, while its parts are downloaded: coulomb_app.hosted)
+IMPORTS = "_import"  # (parts of exports being imported, until each is whole)
 PARTS_IN = "_parts_in"  # (in one moving in: pieces of files from its parts, until they're whole)
 PART_FORMAT = "coulomb-archive-part@1"
 PART_MAX = 24 * 1024 * 1024  # (an upload, with the form: under the server's MAX_UPLOAD)
@@ -423,7 +426,7 @@ def keyless(folder, name: str, home=None, homes=None, aid: bytes | None = None):
         left: dict[str, str] = {}
         files = {k: v for k, v in _folder_paths(folder, Path(tmp), home, homes, left).items()
                  if k not in (FORMAT_FILE, MOVED_AWAY, MOVING_IN, "notify.json")  # (web_notify)
-                 and not k.startswith((OUT + "/", PARTS_IN + "/"))}
+                 and not k.startswith((OUT + "/", PARTS_IN + "/", EXPORTS + "/", IMPORTS + "/"))}
         account = {"kind": ACCOUNT, "data_format": account_format(folder), "name": name, "files": files}
         if left:
             account.update({"homes": left, "id": aid or os.urandom(16)})
@@ -443,13 +446,14 @@ def account_parts(data) -> int:
     return max(1, -(-len(data) // PART_MAX))
 
 
-def account_part(data, aid: bytes, k: int) -> bytes:
-    """Part k (from 1) of the account file `data` (bytes-like), named by `aid`."""
+def account_part(data, aid: bytes, k: int, kind: str = "account") -> bytes:
+    """Part k (from 1) of the account file (or the export: `kind`) `data` (bytes-like), named
+    by `aid`."""
     n = account_parts(data)
     if not 1 <= k <= n:
         raise ArchiveError("no such part")
     at = (k - 1) * PART_MAX
-    return encode({"format": PART_FORMAT, "archive": aid, "kind": "account", "part": k, "of": n,
+    return encode({"format": PART_FORMAT, "archive": aid, "kind": kind, "part": k, "of": n,
                    "entries": [["", "", at, len(data), bytes(data[at:at + PART_MAX])]]})
 
 
@@ -506,7 +510,7 @@ def read_part(data) -> dict:
     if not isinstance(part, dict) or part.get("format") != PART_FORMAT:
         raise ArchiveError("not a part of a coulomb account")
     k, n, entries = part.get("part"), part.get("of"), part.get("entries")
-    if not (isinstance(part.get("archive"), bytes) and part.get("kind") in ("account", "home")
+    if not (isinstance(part.get("archive"), bytes) and part.get("kind") in ("account", "home", "export")
             and isinstance(k, int) and isinstance(n, int) and 1 <= k <= n and isinstance(entries, list)
             and all(isinstance(e, list) and len(e) == 5 and isinstance(e[0], str) and isinstance(e[1], str)
                     and isinstance(e[2], int) and isinstance(e[3], int) and isinstance(e[4], bytes)

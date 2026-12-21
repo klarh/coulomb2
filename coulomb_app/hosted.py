@@ -474,6 +474,7 @@ class Web:
             self.host.on_change.append(lambda name: bus.publish("site", name))
         if placement is not None:
             placement.start(on_fenced=self._fenced)
+        self.background = background  # (False: tests; long work done while they wait)
         if background:
             threading.Thread(target=self._background, name="web-sync", daemon=True).start()
 
@@ -944,6 +945,8 @@ class Web:
             return self._preview(acct, form)
         if route == "archive/export":
             return self._export_archive(acct, sess, form)
+        if route == "archive/export/part":
+            return self._export_part(sess, form)
         if route == "move/rename":
             return self.moves.rename(acct, sess, form)
         if route == "move/away":
@@ -2224,28 +2227,100 @@ class Web:
                 "<h2>Import <small class=muted>an export</small></h2>"
                 f"<form method=post action=/app/archive/import enctype=multipart/form-data>{csrf(sess)}"
                 "<input type=hidden name=back value=/app/settings/archive>"
-                "<input type=file name=archive required>"
+                "<input type=file name=archive multiple>"
                 "<label>Its passphrase <input name=passphrase type=password autocomplete=off required></label>"
                 "<button>Import</button></form>"
                 + (f"<p class=muted>Waiting for people to move here: {waiting}</p>" if waiting else ""))
 
     def _export_archive(self, acct: Account, sess: Session, form: dict):
-        data = base64.b64decode(acct.run(lambda: acct.p.export_archive(form.get("passphrase", ""))))
-        day = time.strftime("%Y-%m-%d", time.gmtime())
-        return 200, {"Content-Type": "application/octet-stream", "X-Content-Type-Options": "nosniff",
-                     "Cache-Control": "no-store",
-                     "Content-Disposition": f"attachment; filename=coulomb-{sess.name}-{day}.archive"}, data
-
-    def _import_archive(self, acct: Account, form: dict, files: list):
+        """An export: one file, or (over archive.PART_MAX) parts, kept a while to download."""
         from . import archive
 
-        data = next((d for name, _f, d in files if name == "archive"), None)
-        if not data:
-            raise ValueError("Choose an archive file.")
-        content = archive.unseal(data, form.get("passphrase", ""))
+        data = base64.b64decode(acct.run(lambda: acct.p.export_archive(form.get("passphrase", ""))))
+        day = time.strftime("%Y-%m-%d", time.gmtime())
+        if archive.account_parts(data) == 1:
+            return self._file(f"coulomb-{sess.name}-{day}.archive", data)
+        d = self.base / sess.name / archive.EXPORTS
+        shutil.rmtree(d, ignore_errors=True)
+        d.mkdir(mode=0o700)
+        write_atomic(d / "export", data, mode=0o600)  # (sealed with its passphrase, as downloaded)
+        write_atomic(d / "rec.json", json.dumps({"id": os.urandom(16).hex(), "day": day,
+                                                 "until": time.time() + 3600}).encode())
+        return self._page(sess, "Export", self._export_parts(sess, archive.account_parts(data)))
+
+    @staticmethod
+    def _file(filename: str, data):
+        return 200, {"Content-Type": "application/octet-stream", "X-Content-Type-Options": "nosniff",
+                     "Cache-Control": "no-store", "Content-Disposition": f"attachment; filename={filename}"}, data
+
+    @staticmethod
+    def _export_parts(sess: Session, n: int) -> str:
+        return (f"<h2>Export</h2><p>In {n} parts: download each.</p>"
+                f"<form method=post action=/app/archive/export/part>{csrf(sess)}<p>"
+                + "".join(f"<button name=k value={k}>{k}</button>" for k in range(1, n + 1))
+                + "</p></form><p><a href=/app/settings/archive>Done</a></p>")
+
+    def _export_part(self, sess: Session, form: dict):
+        from . import archive
+
+        d = self.base / sess.name / archive.EXPORTS
+        try:
+            rec = json.loads((d / "rec.json").read_text())
+        except (OSError, ValueError):
+            rec = None
+        if rec is None or rec["until"] < time.time():
+            shutil.rmtree(d, ignore_errors=True)
+            raise ValueError("That export has gone: make it again.")
+        data = (d / "export").read_bytes()
+        n, k = archive.account_parts(data), int(form.get("k") or 0)
+        return self._file(f"coulomb-{sess.name}-{rec['day']}-{k}of{n}.part",
+                          archive.account_part(data, bytes.fromhex(rec["id"]), k, "export"))
+
+    def _import_archive(self, acct: Account, form: dict, files: list):
+        """An export: its file, or its parts (each kept until they've all come; then it)."""
+        from . import archive
+
+        uploads = [d for name, _f, d in files if name == "archive" and d]
+        base = self.base / acct.name / archive.IMPORTS
+        now = time.time()
+        if base.is_dir():
+            for old in base.iterdir():  # (ones never finished)
+                if now - old.stat().st_mtime > 86400:
+                    shutil.rmtree(old, ignore_errors=True)
+        whole, said = None, ""
+        for data in uploads:
+            try:
+                part = archive.read_part(data)
+            except archive.ArchiveError:
+                whole = data
+                continue
+            if part["kind"] != "export":
+                raise ValueError("That's a part of an account: bring it with Moving here, when signing up.")
+            d = base / part["archive"].hex()
+            d.mkdir(parents=True, exist_ok=True, mode=0o700)
+            write_atomic(d / f"part-{part['part']}", part["entries"][0][4], mode=0o600)
+            n = part["of"]
+            got = sum((d / f"part-{k}").exists() for k in range(1, n + 1))
+            if got == n:
+                with open(d / "whole", "wb") as out:
+                    out.writelines((d / f"part-{k}").read_bytes() for k in range(1, n + 1))
+            said = f"{got} of {n} parts here: add the others."
+        if whole is None:  # (an export whose parts have all come: tried, until it's imported)
+            ready = sorted(base.glob("*/whole")) if base.is_dir() else []
+            if not ready:
+                if said:
+                    return said
+                raise ValueError("Choose an archive file.")
+            whole, done = ready[0].read_bytes(), ready[0].parent
+        else:
+            done = None
+        content = archive.unseal(whole, form.get("passphrase", ""))
         if "account" in content:
             raise ValueError("That file is a whole account: bring it with Moving here, when signing up.")
-        return self._imported(acct, acct.p.import_content(content))
+        got = self._imported(acct, acct.p.import_content(content))
+        if done is not None:
+            shutil.rmtree(done, ignore_errors=True)
+        return got
 
     def _imported(self, acct: Account, got: dict) -> str:
         for other in list(self.accounts.values()):  # (those here who were waiting for this one)

@@ -1940,6 +1940,63 @@ def test_moving_to_a_new_server_with_archives(tmp_path):
         new.web.stop()
 
 
+def test_an_export_in_parts(tmp_path, monkeypatch):
+    """An export over archive.PART_MAX downloads in parts; they're imported one at a time, in
+    any order, and a wrong passphrase at the end leaves them for another try."""
+    from coulomb.codec import decode
+    from coulomb_app import archive
+
+    monkeypatch.setattr(archive, "PART_MAX", 256)
+    old = Server(tmp_path / "old")
+    try:
+        alice = Browser(old)
+        alice.post("/app/signup", name="alice", display="Alice", password="correct horse")
+        alice.post("/app/post", text="from the old server", alt="a red dot", files=[("dot.png", PNG)])
+        _, page = alice.post("/app/archive/export", passphrase="moving day")
+        n = int(re.search(r"In (\d+) parts", page).group(1))
+        assert n > 1
+        parts = [alice.post("/app/archive/export/part", k=str(k))[1] for k in range(1, n + 1)]
+        assert all(decode(p)["kind"] == "export" for p in parts)
+    finally:
+        old.web.stop()
+    new = Server(tmp_path / "new")
+    try:
+        alice = Browser(new)
+        alice.post("/app/signup", name="alice", display="Alice", password="correct horse")
+        for p in reversed(parts[1:]):
+            _, page = alice.post("/app/archive/import", passphrase="moving day", back="/app/settings/archive",
+                                 files=[("a.part", p, "archive")])
+        assert f"{n - 1} of {n} parts here" in page
+        _, page = alice.post("/app/archive/import", passphrase="wrong one", back="/app/settings/archive",
+                             files=[("a.part", parts[0], "archive")])
+        assert "wrong passphrase" in page
+        _, page = alice.post("/app/archive/import", passphrase="moving day", back="/app/settings/archive")
+        assert "Imported: 1 posts." in page
+        assert not list((tmp_path / "new" / "web" / "alice" / archive.IMPORTS).iterdir())
+        _, page = alice.get("/app/")
+        assert "from the old server" in page
+    finally:
+        new.web.stop()
+
+
+def test_a_deep_move_makes_its_site_parts_in_the_background(tmp_path, monkeypatch):
+    from coulomb_app import archive
+
+    monkeypatch.setattr(archive, "PART_MAX", 4096)
+    old = Server(tmp_path / "old", public="http://localhost:8101/")
+    old.web.background = True  # (as a server: the parts are made on a thread of their own)
+    alice = Browser(old)
+    alice.post("/app/signup", name="alice", display="Alice", password="correct horse")
+    alice.post("/app/post", text="with a picture", files=[("dot.png", PNG)])
+    old.web.sync_all(wait=True)
+    _, page = alice.post("/app/move/away", depth="deep")
+    t = re.search(r"name=t value='([^']+)'", page).group(1)
+    old.web.moves._started["alice"].join()
+    _, page = Browser(old).post("/app/moved", name="alice", t=t, get="status")
+    assert re.search(r"name=get value=home-\d+", page) and "Making them" not in page
+    old.web.stop()
+
+
 def _identity(b):
     b.get("/app/")
     sess = b.server.web._session({"cookie": b.cookie})

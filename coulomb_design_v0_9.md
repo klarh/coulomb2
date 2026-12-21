@@ -1486,8 +1486,13 @@ no upgrade code lives in the everyday codebase.
   once the account is adopted. Parts can also be added later in Settings → Archive. A file
   bigger than a part is split across parts and reassembled before it's checked, and a
   missing part only leaves its own files missing. "Stop: leave them out" ends the wait.
-  Not done: parts for the passphrase export (Settings → Export), and making parts in
-  the background (for now they're made during the request).
+  The site's parts are made in the background, and the moved account's page says how
+  many are done so far and has a "Check again" button. A lock file tells whether a
+  server process is still making them, so a crash doesn't leave the page stuck.
+- **Exports in parts.** A passphrase export (Settings → Export) over 24 MB is kept for an
+  hour as parts to download (kind `export`). Import takes them one or more at a time, in
+  any order, and imports once all have come. After a wrong passphrase they're kept, and
+  importing again with no file tries again.
 - **Renaming.** A site keeps its files under the name it was made with; every later name
   is an alias (`coulomb/host.py`), and every name it had still serves it and stays
   reserved for it. The identity's primary address becomes the new one: the same

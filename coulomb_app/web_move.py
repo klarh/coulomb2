@@ -61,6 +61,7 @@ class Moves:
         self.base = web.base
         self._down: dict[str, float] = {}  # (old sites that didn't answer: until when they're left alone)
         self._copier = None
+        self._started: dict = {}  # (account name: the thread making its site's parts)
 
     # --- what's on disk ----------------------------------------------------------------------
 
@@ -164,7 +165,7 @@ class Moves:
         deep = form.get("depth") == "deep"  # (its site's files too, in parts: for when this server's gone)
         if deep:
             self._make_home_parts(name)
-        if archive.account_parts(data) == 1 and not (deep and self._made(name)):
+        if archive.account_parts(data) == 1 and not (deep and self._homes(name)):
             return self._download(f"{name}.account", data, {"Set-Cookie": self.web._cookie("", 0)})
         code, headers, body = self._moved(name, self._token(name))
         return code, {**headers, "Set-Cookie": self.web._cookie("", 0)}, body
@@ -247,24 +248,69 @@ class Moves:
 
         form = (f"<form method=post action=/app/moved><input type=hidden name=name value='{_e(name)}'>"
                 f"<input type=hidden name=t value='{_e(t)}'>")
-        has_homes = bool(self._homes(name))
+        home = self.base / name / archive.OUT / "home"
+        if made is not None:
+            site = f"<p>{buttons('home', made)}</p>"
+        elif self._making(name):
+            so_far = len(list(home.with_name("home.new").glob("*"))) if home.with_name("home.new").is_dir() else 0
+            site = (f"<p>Making them: {so_far} so far.</p>"
+                    "<button name=get value=status>Check again</button>")
+        else:
+            err = home.with_name("home.err")
+            site = ((f"<p class=err>{_e(err.read_text())}</p>" if err.exists() else "")
+                    + "<button name=get value=make>Make them</button>")
         return self.web._page(None, "Coulomb", (
             (f"<p class=err>{_e(error)}</p>" if error else "")
             + "<p>This account moved to another server.</p>"
             + form + ("<button name=get value=account>Download its file</button>" if n == 1
                       else f"<p>Its file, in {n} parts: {buttons('account', n)}</p>") + "</form>"
             + ("<h2>Its site's files</h2><p class=muted>For a new server that can't read them from this "
-               "one.</p>" + form + (f"<p>{buttons('home', made)}</p>" if made is not None
-                                    else "<button name=get value=make>Make them</button>") + "</form>"
-               if has_homes else "")))
+               "one.</p>" + form + site + "</form>" if self._homes(name) else "")))
 
     def _make_home_parts(self, name: str):
-        """(Once.) Its site's files in parts, if it has any there."""
+        """Its site's files in parts, if it has any there (once): in the background (on a
+        server that has one), while it's said how far that's got."""
+        import threading
+
+        if not self._homes(name) or self._made(name) is not None or self._making(name):
+            return
+        if not getattr(self.web, "background", True):
+            self._make_now(name)
+            return
+        t = threading.Thread(target=self._make_now, args=(name,), name="web-move-parts", daemon=True)
+        t.start()
+        self._started[name] = t
+
+    def _make_now(self, name: str):
         home = self.base / name / archive.OUT / "home"
-        if self._homes(name):
-            with locked(home):
-                if self._made(name) is None:
-                    archive.home_parts(self.base / name, self._home(name), self._aid(name), home)
+        err = home.with_name("home.err")
+        with locked(home):
+            if self._made(name) is not None:
+                return
+            err.unlink(missing_ok=True)
+            try:
+                archive.home_parts(self.base / name, self._home(name), self._aid(name), home)
+            except Exception as e:  # noqa: BLE001 -- said on its page; Make them tries again
+                write_atomic(err, f"Couldn't make them: {e}".encode())
+
+    def _making(self, name: str) -> bool:
+        """Whether its site's parts are being made (by this process, or another one)."""
+        import fcntl
+
+        t = self._started.get(name)
+        if t is not None and t.is_alive():
+            return True
+        lock = self.base / name / archive.OUT / "home.lock"
+        if not lock.exists():
+            return False
+        fd = os.open(lock, os.O_RDWR)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return True
+        finally:
+            os.close(fd)  # (and the lock, if this took it)
+        return False
 
     def _made(self, name: str) -> int | None:
         """How many parts its site's files were made in (None: not made)."""
