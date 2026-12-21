@@ -644,7 +644,8 @@ CONFIG = {
              "topic": ("apns_topic", str)},
     "fcm": {"account": ("fcm_account", str)},
     "sites": {"url": ("sites_url", str), "listen": ("sites_listen", str), "s3": ("sites_s3", str),
-              "s3_region": ("sites_s3_region", str), "copy": ("sites_copy", str), "spool": ("sites_spool", str)},
+              "s3_region": ("sites_s3_region", str), "copy": ("sites_copy", str), "spool": ("sites_spool", str),
+              "cache_mb": ("sites_cache_mb", int)},
     "metrics": {"listen": ("metrics_listen", str)},
 }
 PATHS = {"key", "web_dir", "sites_copy", "sites_spool", "tls_cert", "tls_key", "apns_key", "fcm_account"}  # (relative to the config file's folder)
@@ -832,6 +833,8 @@ def parse_args(argv=None):
     p.add_argument("--sites-s3-region", default="auto", help="the bucket's region (default: auto, as R2 wants)")
     p.add_argument("--sites-spool", metavar="DIR", help="where writes to the bucket wait to be uploaded, in the "
                    "background (default: spool/ beside the store; 'none': straight to the bucket)")
+    p.add_argument("--sites-cache-mb", type=int, default=64, help="the bucket's files read back most recently, "
+                   "kept in memory (per worker), in MB (default: 64; 0: none)")
     p.add_argument("--metrics-listen", metavar="HOST:PORT", help="serve timings and counts here (/metrics, in "
                    "Prometheus's format; /stats, as text): keep it to this machine or a private network")
     p.add_argument("--cdn", metavar="SPEC", help="a CDN in front of the sites that this server purges as they "
@@ -974,7 +977,7 @@ def build(a) -> dict[str, Service]:
     out = make_roles(server_key(a), kv, fetcher, roles, tenants, a.open, public_url=a.public_url, agg=agg,
                      quota=a.quota_mb * 1024 * 1024, open_signup=a.open_signup, sites_url=a.sites_url or None,
                      bucket=bucket, platforms=platforms, owners=_owners(a.owner), cdn=cdn,
-                     copy=a.sites_copy)
+                     copy=a.sites_copy, cache_bytes=getattr(a, "sites_cache_mb", 64) * 1024 * 1024)
     fetcher.roles = out
     if a.sites_copy and "/host" in out and a.worker_id in (None, "1"):  # (one worker of several does it)
         out["/host"].copy_all()

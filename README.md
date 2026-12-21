@@ -577,6 +577,11 @@ To run each part where it's cheapest:
   bucket. Readers of the bucket see a head only after what it names, and the CDN is purged
   after the upload. A bucket that's down: uploads are retried, and the spool grows until the
   bucket is back. Live backups include the spool.
+
+  The server's own reads of the bucket (accounts here following each other, re-rendering
+  their pages) keep the files read most recently in memory: `--sites-cache-mb` (default 64,
+  per worker; files over 2 MB aren't kept; 0: none). `coulomb-serve stats` shows its hits and
+  misses (`bucket.cache`).
 * **A copy of every site as plain files**, kept up to date as they're published, to see them
   as any static host would serve them (with or without JavaScript):
 

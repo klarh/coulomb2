@@ -45,9 +45,53 @@ FILE_MAX = 72 * 1024 * 1024  # one file (a pack can be 64 MB)
 REQUEST_MAX = FILE_MAX + 1024 * 1024
 BATCH_BYTES = 4 * 1024 * 1024  # what the client sends per request (more, if one file is bigger)
 QUOTA = 1024 * 1024 * 1024  # bytes per site, by default
-RECENT_MAX = 256  # bulk files kept in memory after reading them back from a bucket
+CACHE_BYTES = 64 * 1024 * 1024  # bulk files kept in memory after reading them back from a bucket
+CACHE_FILE_MAX = 2 * 1024 * 1024  # (bigger ones aren't kept: the most memory, the fewest read again)
 INVITE_TTL_MS = 30 * 86400 * 1000
 SLACK = 64 * 1024  # how far heads, the identity and the catalog may take a full site past its limit
+
+
+class ReadCache:
+    """The bucket's files read most recently, up to `limit` bytes in all (none bigger than
+    `file_max`): the least recently read go first. Shared by the server's threads."""
+
+    def __init__(self, limit: int = CACHE_BYTES, file_max: int = CACHE_FILE_MAX):
+        import collections
+
+        self.limit, self.file_max = limit, min(file_max, limit)
+        self._files: collections.OrderedDict[tuple[str, str], bytes] = collections.OrderedDict()
+        self.bytes = 0
+        self.gen = 0  # (counts drops: a read begun before one doesn't put back what it dropped)
+        self._lock = threading.Lock()
+
+    def get(self, key: tuple[str, str]) -> bytes | None:
+        with self._lock:
+            got = self._files.get(key)
+            if got is not None:
+                self._files.move_to_end(key)
+        return got
+
+    def put(self, key: tuple[str, str], data: bytes, gen: int | None = None) -> None:
+        if len(data) > self.file_max:
+            return
+        with self._lock:
+            if gen is not None and gen != self.gen:
+                return
+            old = self._files.pop(key, None)
+            self.bytes += len(data) - (len(old) if old is not None else 0)
+            self._files[key] = data
+            while self.bytes > self.limit:
+                self.bytes -= len(self._files.popitem(last=False)[1])
+
+    def drop(self, key: tuple[str, str]) -> None:
+        with self._lock:
+            self.gen += 1
+            old = self._files.pop(key, None)
+            if old is not None:
+                self.bytes -= len(old)
+
+    def __len__(self) -> int:
+        return len(self._files)
 
 
 def valid_path(p) -> bool:
@@ -215,7 +259,7 @@ class Host(Service):
     def __init__(self, key: SigningKey, kv: KV | None = None, clock: Callable[[], int] = now_ms, net=None,
                  base_url: str = "http://localhost:8080/", fetcher=None, quota: int = QUOTA,
                  open_signup: bool = False, sites_url: str | None = None, bucket=None, cdn=None,
-                 copy: str | os.PathLike | None = None):
+                 copy: str | os.PathLike | None = None, cache_bytes: int = CACHE_BYTES):
         super().__init__(key, kv, clock, net)
         # A folder that gets a copy of every site as plain files (`<folder>/<name>/`), kept up to
         # date as they're written: to look at them as a static host would serve them. None: none.
@@ -231,7 +275,11 @@ class Host(Service):
         # stay in the store too (compare-and-swap, the authority); everything else is only in the
         # bucket, the store keeping its size (the quota). None: every file in the store.
         self.bucket = bucket
-        self._recent: dict[tuple[str, str], bytes] = {}  # (a few bulk files read back from the bucket)
+        self._recent = ReadCache(cache_bytes)  # (bulk files read back from the bucket)
+        if bucket is not None:
+            from . import metrics
+
+            metrics.gauge("bucket.cache.bytes", lambda: self._recent.bytes)
         self.base_url = base_url if base_url.endswith("/") else base_url + "/"
         self.sites_url = (sites_url.rstrip("/") + "/") if sites_url else self.base_url + "s/"
         self.quota, self.open_signup = quota, open_signup
@@ -541,13 +589,15 @@ class Host(Service):
         held = self.kv.get("held/" + name, path)
         if held is not None:
             return held
+        from . import metrics
+
         hit = self._recent.get((name, path))
+        metrics.count("bucket.cache", result="miss" if hit is None else "hit")
         if hit is None:
+            gen = self._recent.gen
             hit = self.bucket.under(name + "/").get(path)
             if hit is not None:
-                if len(self._recent) >= RECENT_MAX:
-                    self._recent.pop(next(iter(self._recent)))
-                self._recent[(name, path)] = hit
+                self._recent.put((name, path), hit, gen)
         return hit
 
     def _write(self, name: str, site: dict, path: str, data: bytes | None, expect=False) -> bool:
@@ -556,7 +606,7 @@ class Host(Service):
             raw = self.kv.get("size/" + name, path)
             old_n = int(raw) if raw is not None else 0
             delta = (0 if data is None else len(data)) - old_n
-            self._recent.pop((name, path), None)
+            self._recent.drop((name, path))
             if data is None or self._verdict(name, site, path, data) is not None:
                 self.bucket.under(name + "/").delete(path)  # (withheld: kept here, out of the bucket)
                 if data is None:
@@ -909,7 +959,7 @@ class Host(Service):
             return
         if self._bulk(path):
             self.kv.put("held/" + name, path, data)
-            self._recent.pop((name, path), None)
+            self._recent.drop((name, path))
         self.bucket.under(name + "/").delete(path)
         self._folder_redirect(name, path, False)
         self._stand_in(name, path, data)

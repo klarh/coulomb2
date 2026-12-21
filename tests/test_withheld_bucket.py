@@ -206,3 +206,34 @@ def test_a_stand_in_goes_with_its_pack(bucketed):
     assert not _in_bucket(s3, "alice", pack_path(pub["d"]))
     assert host.kv.get("standfor/alice", pack_path(d)) is None  # (the site's own snapshot pack keeps its own)
     assert host.kv.get("standin/alice", pack_path(pub["d"])) is None
+
+
+def test_the_buckets_files_read_back_are_kept_a_while():
+    from coulomb.host import ReadCache
+
+    c = ReadCache(limit=10, file_max=4)
+    c.put(("a", "1"), b"xxx")
+    c.put(("a", "2"), b"yyy")
+    c.put(("a", "big"), b"zzzzz")  # (too big to keep)
+    assert c.get(("a", "1")) == b"xxx" and c.get(("a", "big")) is None
+    c.put(("a", "3"), b"www")
+    c.put(("a", "4"), b"vvv")  # (over the limit: the least recently read goes)
+    assert c.get(("a", "2")) is None and c.get(("a", "1")) == b"xxx" and c.bytes == 9
+    gen = c.gen
+    c.drop(("a", "1"))
+    c.put(("a", "1"), b"old", gen)  # (read before it was dropped: not put back)
+    assert c.get(("a", "1")) is None and c.bytes == 6
+
+
+def test_a_file_read_again_isnt_fetched_again(bucketed):
+    s, _a, s3 = bucketed
+    host = s.roles["/host"]
+    path = _page(s, "hello world")
+    host._recent.drop(("alice", path))
+
+    def gets():
+        return sum(1 for m, p in s3.requests if m == "GET" and p.endswith(path))
+
+    before = gets()
+    data = host._file("alice", path)
+    assert host._file("alice", path) == data and gets() == before + 1
