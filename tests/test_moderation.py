@@ -554,3 +554,19 @@ def test_admins_revoke_unused_invites(hosted):
     assert "no such unused invite" in page  # (twice: nothing more)
     alice.post("/app/admin/uninvite", ref=ivan["ref"], back="/app/admin/invites")
     assert host.invites() == [] and "No unused invites." in alice.get("/app/admin/invites")[1]
+
+
+def test_staff_see_open_reports_on_an_open_page(hosted):
+    import json
+
+    s, a = hosted
+    s.web.events_wait = 0
+    mod = s.roles["/host"].mod
+    mod.grant(None, s.roles["/host"].kv.getc("host", "site/alice")["iid"], "admin")
+    assert "/app/admin" in json.loads(a.get("/app/events")[1])["dots"]
+    mod.report("spam", {"kind": "url", "url": "https://x.example/"}, "junk")
+    assert json.loads(a.get("/app/events")[1])["dots"]["/app/admin"] == 1
+    assert "Moderation</span> <b class=dot>1</b>" in a.get("/app/")[1]
+    bob = Browser(s)
+    bob.post("/app/signup", name="bob", password="battery staple")
+    assert "/app/admin" not in json.loads(bob.get("/app/events")[1])["dots"]  # (not staff)

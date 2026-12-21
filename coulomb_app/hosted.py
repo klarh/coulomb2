@@ -915,7 +915,10 @@ class Web:
         wait = min(self.events_wait, DEVICES_EVERY_S) if devices else self.events_wait
         got = dict(acct.versions) if seen is None else acct.wait_for_change(seen, wait)
         acct.seen = time.time()
-        out = {**got, "unread": acct.unread, "unseen": acct.unseen, "dots": acct.dots, "build": self.build}
+        dots = acct.dots
+        if self.admin.staff(acct):  # (open reports: Moderation's dot, kept up to date on an open page)
+            dots = {**dots, "/app/admin": len(self.host.mod.reports())}
+        out = {**got, "unread": acct.unread, "unseen": acct.unseen, "dots": dots, "build": self.build}
         if devices:
             out["devices"] = len(acct.run(acct.p.device_requests))
         return 200, {"Content-Type": "application/json", "Cache-Control": "no-store",
