@@ -187,10 +187,10 @@ coulomb-app import alice.archive          # as a new identity on the new version
 On a server, it's Settings → Move: download, then sign up on the new server and import.
 Settings → Move also renames an account (its old name keeps working), or moves it to
 another server as the same identity: download its file, then use "Moving here?" on the
-new server's sign-in page with the old password. The new server copies the site's images
-and pages from the old one. If the old server is going away, sign in there again to
-download the site's files in parts, and add them in Settings → Archive on the new
-server.
+new server's sign-in page with the old password. A shallow move downloads only the
+account's file, and the new server copies the site's images and pages from the old one. A
+deep move also downloads the site's files, in parts of up to 24 MB, for when the old server
+is going away: give "Moving here?" all of them, in any order.
 
 Moving a whole server is a backup and a restore (stop the server first; the file holds
 its key, so keep it like the server's disk). A newer version restores an older one's

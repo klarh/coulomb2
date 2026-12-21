@@ -2203,10 +2203,14 @@ class Web:
         else:
             copying = ""
         away = ("<h2>Move <small class=muted>to another server</small></h2>"
-                "<p class=muted>Downloads the account's file and stops it here. On the new server, choose "
-                "Moving here? and give it the file.</p>"
+                "<p class=muted>Downloads the account and stops it here. On the new server, choose "
+                "Moving here? and give it what you downloaded.</p>"
                 f"<form method=post action=/app/move/away>{csrf(sess)}"
                 "<input type=hidden name=back value=/app/settings/archive>"
+                "<label class=check><input type=radio name=depth value=shallow checked> Shallow: the new "
+                "server copies its site's files from here</label>"
+                "<label class=check><input type=radio name=depth value=deep> Deep: its site's files too, "
+                "in parts, for when this server is gone</label>"
                 "<label class=check><input type=checkbox required> Stop using it here</label>"
                 "<button>Download and move</button></form>") if acct.trust == "full" and not acct.page_device else ""
         return (copying + rename + (away if moving is None else "")

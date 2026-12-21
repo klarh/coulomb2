@@ -161,7 +161,10 @@ class Moves:
         data = self._account_file(name, aid)
         write_atomic(self.base / name / archive.MOVED_AWAY,
                      json.dumps({"at": int(time.time() * 1000), "id": aid.hex()}).encode())
-        if archive.account_parts(data) == 1:
+        deep = form.get("depth") == "deep"  # (its site's files too, in parts: for when this server's gone)
+        if deep:
+            self._make_home_parts(name)
+        if archive.account_parts(data) == 1 and not (deep and self._made(name)):
             return self._download(f"{name}.account", data, {"Set-Cookie": self.web._cookie("", 0)})
         code, headers, body = self._moved(name, self._token(name))
         return code, {**headers, "Set-Cookie": self.web._cookie("", 0)}, body
@@ -255,6 +258,14 @@ class Moves:
                                     else "<button name=get value=make>Make them</button>") + "</form>"
                if has_homes else "")))
 
+    def _make_home_parts(self, name: str):
+        """(Once.) Its site's files in parts, if it has any there."""
+        home = self.base / name / archive.OUT / "home"
+        if self._homes(name):
+            with locked(home):
+                if self._made(name) is None:
+                    archive.home_parts(self.base / name, self._home(name), self._aid(name), home)
+
     def _made(self, name: str) -> int | None:
         """How many parts its site's files were made in (None: not made)."""
         home = self.base / name / archive.OUT / "home"
@@ -276,9 +287,7 @@ class Moves:
                                       archive.account_part(data, self._aid(name), int(k)))
             home = self.base / name / archive.OUT / "home"
             if what == "make":
-                with locked(home):
-                    if self._made(name) is None:
-                        archive.home_parts(self.base / name, self._home(name), self._aid(name), home)
+                self._make_home_parts(name)
                 return self._moved(name, t)
             n = self._made(name)
             if kind == "home" and k.isdigit() and n and 1 <= int(k) <= n:
@@ -346,6 +355,9 @@ class Moves:
             if "account" not in content:
                 raise archive.ArchiveError("this file isn't a whole account: sign up, then import it in Settings")
             kdf = archive.account_kdf(content)
+            aid = (content["account"].get("id") or b"").hex()
+            if rec.get("id", aid) != aid:
+                raise archive.ArchiveError("those parts are another account's")
         except archive.ArchiveError as e:
             msg = str(e)[:1].upper() + str(e)[1:] + "."
             if not form.get("token"):  # (nothing kept of a first try that wasn't one)
@@ -353,7 +365,8 @@ class Moves:
                 return web._page(None, "Coulomb", web._welcome(error=msg, signup=form))
             (p / "account").unlink(missing_ok=True)
             return again(msg)
-        return web._page(None, "Coulomb", self._password_form(token, name, kdf))
+        return web._page(None, "Coulomb", self._password_form(token, name, kdf)
+                         + self._parts_form(token, rec, whole=True))
 
     @staticmethod
     def _read(f: Path):
@@ -372,11 +385,13 @@ class Moves:
         except archive.ArchiveError:
             write_atomic(p / "account", data, mode=0o600)  # (a whole one: it's checked next)
             return
-        if part["kind"] != "account":
-            raise archive.ArchiveError("that's a part of its site's files: those come once it has moved here")
         aid = part["archive"].hex()
         if rec.setdefault("id", aid) != aid:
             raise archive.ArchiveError("that's a part of another account's file")
+        if part["kind"] == "home":  # (its site's files: put in place once it has moved here)
+            rec["site"] = part["of"]
+            write_atomic(p / f"site-{part['part']}", data, mode=0o600)
+            return
         rec["of"] = part["of"]
         write_atomic(p / f"part-{part['part']}", part["entries"][0][4], mode=0o600)
         if all((p / f"part-{k}").exists() for k in range(1, rec["of"] + 1)):
@@ -386,15 +401,26 @@ class Moves:
             for k in range(1, rec["of"] + 1):
                 (p / f"part-{k}").unlink()
 
-    @staticmethod
-    def _parts_form(token: str, rec: dict, error: str = "") -> str:
-        p_got = rec.get("of", 0)
+    def _parts_form(self, token: str, rec: dict, error: str = "", whole: bool = False) -> str:
+        """What's come of a move's parts, and a form for more (`whole`: its file's all here)."""
+        p = self._pending(token)
+
+        def count(prefix, n):
+            return sum((p / f"{prefix}-{k}").exists() for k in range(1, n + 1))
+
+        status = ""
+        if rec.get("of") and not whole:
+            status += f"<p>Its file: {count('part', rec['of'])} of {rec['of']} parts.</p>"
+        if rec.get("site"):
+            status += f"<p>Its site's files: {count('site', rec['site'])} of {rec['site']} parts.</p>"
+        if whole and not rec.get("site"):
+            return f"<p class=err>{_e(error)}</p>" if error else ""
         return ((f"<p class=err>{_e(error)}</p>" if error else "")
                 + "<form method=post action=/app/move-in enctype=multipart/form-data>"
-                f"<h2>Moving here as {_e(rec['name'])}</h2><input type=hidden name=token value='{_e(token)}'>"
-                + (f"<p>Its file comes in {p_got} parts: add the others.</p>" if p_got else "")
+                + ("" if whole else f"<h2>Moving here as {_e(rec['name'])}</h2>")
+                + f"<input type=hidden name=token value='{_e(token)}'>" + status
                 + "<label>Parts <input type=file name=account multiple required></label>"
-                "<button>Continue</button></form>")
+                "<button>Add</button></form>")
 
     @staticmethod
     def _password_form(token: str, name: str, kdf: dict, error: str = "") -> str:
@@ -439,6 +465,10 @@ class Moves:
                     key, recovery, note = self._replace(name, got, kdf, server, raw)
         except (ValueError, archive.ArchiveError) as e:
             return web._page(None, "Coulomb", self._password_form(token, name, kdf, str(e)))
+        for f in sorted(p.glob("site-*")):  # (a deep move's site files)
+            if self.moving(name) is not None:
+                with contextlib.suppress(ValueError):
+                    self.add_parts(name, [("part", "", f.read_bytes())])
         shutil.rmtree(p, ignore_errors=True)
         return web._start(name, key, recovery, flash=("ok", note))
 

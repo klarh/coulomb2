@@ -2035,7 +2035,7 @@ class _Via:
         return out if status == 200 else None
 
 
-def _moved_from(tmp_path, monkeypatch=None, part_max=None):
+def _moved_from(tmp_path, monkeypatch=None, part_max=None, depth="shallow"):
     """alice, with a picture, moved away from an old server: (old server, the file's response, the
     paths its site kept for it)."""
     from coulomb_app import archive
@@ -2052,7 +2052,8 @@ def _moved_from(tmp_path, monkeypatch=None, part_max=None):
     folder = tmp_path / "old" / "web" / "alice"
     kept = {r: archive.at_home(folder / r / "index.sqlite") for r in archive.repositories(folder)}
     assert any(p.startswith("coulomb/o/") for ps in kept.values() for p in ps)  # (the picture: at its site)
-    got = respond(old.roles, "POST", "/app/move/away", urllib.parse.urlencode({"csrf": alice.csrf}).encode(),
+    got = respond(old.roles, "POST", "/app/move/away", urllib.parse.urlencode(
+        {"csrf": alice.csrf, "depth": depth}).encode(),
                   {"cookie": alice.cookie, "origin": "http://localhost:8101",
                    "content-type": "application/x-www-form-urlencoded"}, old.web)
     old.web.stop()
@@ -2129,10 +2130,8 @@ def test_a_move_from_a_site_gone_takes_its_parts(tmp_path, monkeypatch):
         via.up = False
         alice = Browser(new)
         _, page = alice.post("/app/move-in", name="alice", files=[("p1", pieces[0], "account")])
-        assert f"Its file comes in {n} parts" in page
+        assert f"Its file: 1 of {n} parts." in page
         token = re.search(r"name=token value='([^']+)'", page).group(1)
-        _, page = alice.post("/app/move-in", token=token, files=[("h", homes[0], "account")])
-        assert "site&#x27;s files" in page
         for p in reversed(pieces[1:]):
             _, page = alice.post("/app/move-in", token=token, files=[("p", p, "account")])
         _, page = alice.post("/app/move-in/open", token=token, old="correct horse")
@@ -2150,6 +2149,45 @@ def test_a_move_from_a_site_gone_takes_its_parts(tmp_path, monkeypatch):
         host = new.web.host
         assert all(host.has_file(host.resolve("alice"), p) for ps in kept.values() for p in ps)
         assert not (tmp_path / "new" / "web" / "alice" / archive.PARTS_IN).exists()
+        _, page = alice.get("/app/")
+        m = re.search(r'<img class="embed u-photo" src="([^"]+)" alt="a red dot"', page)
+        assert m and alice.get(m.group(1))[1] == PNG
+    finally:
+        new.web.stop()
+
+
+def test_a_deep_move_carries_everything_in_parts(tmp_path, monkeypatch):
+    """A deep move: the account's file and its site's files, all in parts at once; on the new
+    server, all of them before the password, in any order, and nothing read from the old site."""
+    import random
+
+    old, (status, _h, page), kept = _moved_from(tmp_path, monkeypatch, part_max=4096, depth="deep")
+    page = page.decode()
+    assert status == 200 and "<h2>Its site's files</h2>" in page
+    t = re.search(r"name=t value='([^']+)'", page).group(1)
+    wanted = re.findall(r"name=get value=((?:account|home)-\d+)", page)
+    assert any(w.startswith("home-") for w in wanted) and any(w.startswith("account-") for w in wanted)
+    parts = [respond(old.roles, "POST", "/app/moved", urllib.parse.urlencode(
+        {"name": "alice", "t": t, "get": w}).encode(),
+        {"origin": "http://localhost:8101", "content-type": "application/x-www-form-urlencoded"}, old.web)[2]
+        for w in wanted]
+    random.Random(7).shuffle(parts)
+    new = Server(tmp_path / "new", public="http://localhost:8102/")
+    try:
+        new.web.fetcher.http = _Via(old, "http://localhost:8101/")
+        new.web.fetcher.http.up = False
+        alice = Browser(new)
+        _, page = alice.post("/app/move-in", name="alice", files=[("p", parts[0], "account")])
+        token = re.search(r"name=token value='([^']+)'", page).group(1)
+        for p in parts[1:]:
+            _, page = alice.post("/app/move-in", token=token, files=[("p", p, "account")])
+        assert "Its site's files: " in page and "data-kdf=open" in page
+        _, page = alice.post("/app/move-in/open", token=token, old="correct horse")
+        assert "Moved here." in page
+        host = new.web.host
+        assert all(host.has_file(host.resolve("alice"), p) for ps in kept.values() for p in ps)
+        new.web.sync_all(wait=True)
+        assert new.web.moves.moving("alice") is None
         _, page = alice.get("/app/")
         m = re.search(r'<img class="embed u-photo" src="([^"]+)" alt="a red dot"', page)
         assert m and alice.get(m.group(1))[1] == PNG

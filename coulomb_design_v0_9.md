@@ -1475,12 +1475,15 @@ no upgrade code lives in the everyday codebase.
   the old site (`home_reader`). Objects and packs are checked against their hashes;
   pages can't be checked and are trusted, as the whole file is. What can't be copied is
   retried hourly, and Settings → Archive shows the progress.
-- **Parts, for an old server that's going away.** Signing in to a moved account offers
-  its file again and, on request, the site's files in parts of at most 24 MB
-  (`archive.PART_MAX`, under the upload limit). An account file over that size comes in
-  parts too. Each part names the move (`id`) and its place ("k of n"), so parts can be
-  uploaded in any order, one request at a time. Account parts are collected before the
-  password step. Site-file parts are added afterwards in Settings → Archive. A file
+- **Shallow or deep.** Settings → Move offers both. A shallow move downloads the account's
+  file, and the new server copies the site's files from the old site. A deep move also
+  makes the site's files in parts of at most 24 MB (`archive.PART_MAX`, under the upload
+  limit), so nothing is needed from the old server. Signing in to a moved account offers
+  the file again, and its site's parts (made then, if they weren't). An account file over
+  24 MB comes in parts too. Each part names the move (`id`) and its place ("k of n"), so
+  parts can be uploaded in any order, one request at a time. "Moving here?" takes every
+  part of a deep move before the password step: site parts are kept and put in place
+  once the account is adopted. Parts can also be added later in Settings → Archive. A file
   bigger than a part is split across parts and reassembled before it's checked, and a
   missing part only leaves its own files missing. "Stop: leave them out" ends the wait.
   Not done: parts for the passphrase export (Settings → Export), and making parts in
