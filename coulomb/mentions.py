@@ -23,7 +23,7 @@ from collections.abc import Iterable
 
 from . import handles as handles_mod
 from .codec import encode
-from .ids import entity_of_key, parse_identity, prefix_range
+from .ids import entity_of_key, identity_text, parse_identity, prefix_range
 from .index import links_prefix
 
 REL = "mention"
@@ -164,6 +164,41 @@ def resolve(text: str, known, keep: dict[str, bytes] | None = None,
                 if got is not None:
                     at[h] = got
     return list(dict.fromkeys(at.values())), {h: i for h, i in at.items() if not h.startswith("c1i")}
+
+
+def suggest(table: dict[str, set[bytes]], prefix: str, me: bytes, name_of, first=frozenset(),
+            among=(), n: int = 8) -> list[dict]:
+    """Who an @handle being typed may mean, for a compose box's suggestions: [{"handle",
+    "name", "identity", "insert"}], whose handle or a word of whose display name starts with
+    `prefix` (`name_of(identity)`: their name, or None), never `me`. A handle is offered only
+    where `table` ({handle: {identity}}: `handles`) has it mean one person, as `resolve` would
+    link it; someone in `among` (a chat's members, say) without one is offered as
+    [their name](@their identity). `first` and `among` come first; then handles that start so."""
+    p = prefix.lower()
+    by: dict[bytes, list[str]] = {}
+    for h, who in table.items():
+        if len(who) == 1 and (i := next(iter(who))) != me:
+            by.setdefault(i, []).append(h)
+    for i in among:
+        if i != me:
+            by.setdefault(i, [])
+    lead = set(first) | set(among)
+    got = []
+    for i, hs in by.items():
+        name = " ".join(str(name_of(i) or "").split())
+        hit = [h for h in hs if h.startswith(p)]
+        if not hit and not any(w.startswith(p) for w in name.lower().split()):
+            continue
+        if hit or hs:
+            plain = name_handle(name).lower()  # (the site's own name before the display name's)
+            h = min(hit or hs, key=lambda h: ("@" in h, h == plain, len(h), h))
+            insert = f"@{h} "
+        else:
+            h = identity_text(i)
+            label = re.sub(r"[\[\]]", "", name) or "someone"
+            insert = f"[{label}](@{h}) "
+        got.append(((i not in lead, not hit, h), {"handle": h, "name": name or h, "identity": i, "insert": insert}))
+    return [x for _, x in sorted(got, key=lambda g: g[0])[:n]]
 
 
 # --- finding them -----------------------------------------------------------------------------

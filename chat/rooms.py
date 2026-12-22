@@ -55,6 +55,7 @@ import re
 import sys
 from typing import TYPE_CHECKING
 
+from coulomb import mentions as core_mentions
 from coulomb.derive import Engine, Entities
 from coulomb.dm import REACTION_MAX
 from coulomb.ids import (
@@ -112,11 +113,13 @@ def _shown_public(r: _Rec, me: bytes) -> dict:
     reply = next((t for rel, t in r.record.get("links") or [] if rel == "chat-reply"), None)
     text = str(r.record.get("text", ""))
     embeds = [m for m in r.record.get("embeds") or [] if isinstance(m, dict) and isinstance(m.get("id"), bytes)]
+    at = core_mentions.at_map(r.record, text)  # (whom its @handles mean: as posts')
     return {"id": r.id, "from": r.owner, "at": r.created, "text": text,
             "images": [{"id": m["id"], "mime": str(m.get("mime") or ""), "alt": str(m.get("alt") or "")}
                        for m in embeds],
-            "edited": r.edited, "reply": reply, "mine": r.owner == me,
-            "to_me": identity_text(me) in MENTION_RE.findall(text) or (reply is not None and owner_of(reply) == me)}
+            "edited": r.edited, "reply": reply, "mine": r.owner == me, "handles": {h: identity_text(i) for h, i in at.items()},
+            "to_me": me in at.values() or identity_text(me) in MENTION_RE.findall(text)
+            or (reply is not None and owner_of(reply) == me)}
 
 
 _MOD_KINDS = {MOD: ("mod", "chat-mod"), HIDE: ("hide", "chat-hide"), BAN: ("ban", "chat-ban")}
@@ -495,8 +498,8 @@ class Rooms:
         links = [["room", rid]] + ([["chat-reply", reply]] if reply else [])
         embeds = [{"id": self.repo.put_blob(data), "mime": mime, "alt": alt}
                   for data, mime, alt in self.chat.cleaned(images)]
-        eid = self.repo.create({"type": SAY, "text": text[:TEXT_MAX], "links": links}
-                               | ({"embeds": embeds} if embeds else {}))
+        rec = {"type": SAY, "text": text[:TEXT_MAX], "links": links} | ({"embeds": embeds} if embeds else {})
+        eid = self.repo.create(self.chat.mentioned(rec, rec["text"], self.people(rid)))
         self._queue(rid, eid)
         return eid
 
@@ -506,7 +509,9 @@ class Rooms:
         text = text.strip()
         if not text and not e.record.get("embeds"):
             raise RoomError("empty message: delete it instead")
-        out = self.repo.edit(eid, {**e.record, "text": text[:TEXT_MAX]})
+        rid = _room_of(e.record)
+        out = self.repo.edit(eid, self.chat.mentioned({**e.record, "text": text[:TEXT_MAX]}, text[:TEXT_MAX],
+                                                      self.people(rid) if rid else None))
         self._queue(_room_of(e.record), eid)
         return out
 

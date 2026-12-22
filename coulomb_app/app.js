@@ -1679,7 +1679,7 @@
         li.dataset.i = i;
         li.setAttribute("role", "option");
         b.textContent = p.name;
-        s.textContent = "@" + p.handle;
+        s.textContent = p.insert && p.insert.startsWith("[") ? "" : "@" + p.handle;
         li.append(b, " ", s);
         return li;
       }));
@@ -1693,13 +1693,14 @@
       if (!p || !t) return hide();
       const end = ta.selectionStart;
       hide();
-      ta.setRangeText("@" + p.handle + " ", t.from, end, "end");
+      ta.setRangeText(p.insert || "@" + p.handle + " ", t.from, end, "end");
       ta.dispatchEvent(new Event("input", {bubbles: true}));  // (kept as typed: restore; and this closes)
       ta.focus();
     }
     function ask(t) {
       const n = ++asked, form = ta.form;
-      const body = new URLSearchParams({csrf: (form && form.elements.csrf || {}).value || "", q: t.q});
+      const body = new URLSearchParams({csrf: (form && form.elements.csrf || {}).value || "", q: t.q,
+                                        in: ta.dataset.mention || ""});  // (a chat: its members first)
       clearTimeout(timer);
       timer = setTimeout(async () => {
         try {

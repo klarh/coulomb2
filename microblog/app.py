@@ -316,27 +316,22 @@ class Microblog:
         people[self.me] = (list(self.repo.authority.locations), self.name(self.me))
         return core_mentions.handles(people, self.directory() if self.directory else None)
 
-    def mention_options(self, prefix: str, n: int = 8) -> list[tuple[str, str, bytes]]:
-        """Who an @handle being typed may mean: [(handle, display name, identity)], whose handle or
-        display name starts with `prefix` -- only handles that mean one person (what
-        `resolve_mentions` would link), people I follow first."""
-        p = prefix.lower()
-        mine: dict[bytes, list[str]] = {}
-        for h, who in self.handles().items():
-            if len(who) == 1 and (iid := next(iter(who))) != self.me:
-                mine.setdefault(iid, []).append(h)
-        follows = set(self.following())
+    def mention_options(self, prefix: str, among: dict[bytes, list[str]] | None = None, n: int = 8) -> list[dict]:
+        """Who an @handle being typed may mean (`coulomb.mentions.suggest`): among the people
+        `handles` knows, and `among` ({identity: their sites}: a chat's members, offered first);
+        people I follow before the rest."""
+        among = among or {}
         names = self.directory_names() if self.directory_names else {}
-        got = []
-        for iid, hs in mine.items():
-            name = names.get(iid) or self.host.profiles.get(iid)["name"] or ""  # (unknown: "")
-            hit = sorted(h for h in hs if h.startswith(p))
-            if not hit and not any(w.startswith(p) for w in name.lower().split()):
-                continue
-            plain = core_mentions.name_handle(name).lower()  # (the site's own name before the display name's)
-            handle = min(hit or hs, key=lambda h: ("@" in h, h == plain, len(h), h))
-            got.append(((iid not in follows, not hit, handle), (handle, name or handle, iid)))
-        return [x for _, x in sorted(got, key=lambda g: g[0])[:n]]
+
+        def name_of(iid):
+            return names.get(iid) or self.host.profiles.get(iid)["name"]
+
+        table = self.handles()
+        if among:
+            more = core_mentions.handles({i: (locs, name_of(i)) for i, locs in among.items()})
+            for h, who in more.items():
+                table.setdefault(h, set()).update(who)
+        return core_mentions.suggest(table, prefix, self.me, name_of, set(self.following()), among, n)
 
     def resolve_mentions(self, text: str, keep: dict[str, bytes] | None = None,
                          typing: bool = False) -> tuple[list[bytes], dict]:

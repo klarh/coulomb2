@@ -114,3 +114,18 @@ def test_records_from_before_rooms_still_read(trio):
     ca.edit_message(gid, old, "from before, edited")
     world.rounds(apps)
     assert said(cb.group_messages(gid))[0] == "from before, edited"
+
+
+def test_a_circles_messages_say_whom_they_mention(trio):
+    """@handles in a circle's chat mean whom the sender meant, as in posts (chat.app.mentioned):
+    an edit says it again, and the one mentioned sees it's for them."""
+    world, apps, chats, gid = trio
+    ca, cc = chats["alice"], chats["carol"]
+    ca.send_group(gid, "@bob and @carol: plans?")
+    world.rounds(apps)
+    m = next(m for m in cc.group_messages(gid) if "text" in m)
+    assert set(m["handles"]) == {"bob", "carol"}
+    ca.edit_message(gid, m["ref"], "@bob: plans?")
+    world.rounds(apps)
+    m = next(m for m in cc.group_messages(gid) if "text" in m)
+    assert m["text"] == "@bob: plans?" and set(m["handles"]) == {"bob"}

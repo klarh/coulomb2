@@ -66,6 +66,13 @@ SHOWN_MAX = 2000  # messages one refresh of what's shown (?from=) brings at most
 WATCH_EVERY_S = 8  # an open page fetches new messages at most this often
 
 
+
+def _person_href(at: dict, h: str) -> str | None:
+    """Where a message's @handle leads (`at`: {handle: identity}, as the sender meant it; @c1i…
+    names an identity outright): that person's page, or None (shown as written)."""
+    iid = at.get(h) or (h if h.startswith("c1i") else None)
+    return "/app/people/" + urllib.parse.quote(iid) if iid else None
+
 class Chat(Part):
     name = "chat"
     home = "/app/messages"
@@ -468,8 +475,10 @@ class Chat(Part):
             quote = (f"<div class=msg-reply>{_e(r.get('name') or '')}{': ' if r.get('name') else ''}"
                      f"{_e(_short(r.get('text') or '', 80))}</div>")
         look = d.get("look") or {}
+        said = m.get("handles") or {}  # (whom its @handles mean)
         text = "<i>deleted</i>" if m.get("deleted") else \
-            render_text(m.get("text") or "", features=("math",) if look.get("math") else ())
+            render_text(m.get("text") or "", features=("math",) if look.get("math") else (),
+                        at_href=lambda h: _person_href(said, h))
         if not m.get("deleted"):
             base = f"/app/chat-media/{urllib.parse.quote(d['cid'], safe='')}/{urllib.parse.quote(str(ref or ''))}/"
             imgs = "".join(f"<img src='{base}{i}' alt='{_e(img.get('alt') or '')}' loading=lazy>" for i, img in enumerate(m.get("images") or []) if ref is not None)
@@ -719,6 +728,7 @@ class Chat(Part):
                 "enctype=multipart/form-data"
                 f"{' data-edit' if editing is not None else ' data-outbox'}>{csrf(sess)}"
                 f"{hidden}{'' if editing is not None else pics_list()}<textarea name=text rows=2 placeholder='{_e(placeholder)}'"
+                f" data-mention='{_e(next(f'{k}:{v}' for k, v in to.items()))}'"
                 f"{' autofocus' if banner else ''}>{_e(text)}</textarea>"
                 + ("" if editing is not None else
                    pics_button(label=False))

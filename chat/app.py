@@ -27,10 +27,11 @@ from __future__ import annotations
 import contextlib
 import re
 
+from coulomb import mentions as core_mentions
 from coulomb.app import App as Host
 from coulomb.box import BoxError, open_blob
 from coulomb.dm import GROUP, MLS_MEMBERS, MLS_WELCOME, RESET, UNOPENED, DMError
-from coulomb.ids import owner_of, parse_object
+from coulomb.ids import identity_text, owner_of, parse_identity, parse_object
 from coulomb.reading import Want
 from coulomb.sync import Selection, fetch_object_any
 
@@ -198,6 +199,70 @@ class Chat:
         and my groups. What it couldn't do is in `repo.dm.problems`."""
         return self.repo.dm.sync(self.host.follows.following(), backup=self.settings()["message_backup"])
 
+    # --- mentions (as posts' are: coulomb.mentions) ---------------------------------------------
+
+    def _microblog(self):
+        """The part that knows whom @handles mean beyond the people I follow (the microblog's:
+        a server's own sites, and looking up others'), if one's attached; chat doesn't need it."""
+        return next((p for p in self.host.parts if p is not self and hasattr(p, "lookup_handle")
+                     and hasattr(p, "handles")), None)
+
+    def handles(self) -> dict[str, set[bytes]]:
+        """Who an @handle can mean: the microblog's table when it's attached (me, the people I
+        follow, a server's own sites), else me and the people I follow."""
+        mb = self._microblog()
+        if mb is not None:
+            return mb.handles()
+        people = {iid: (locs, self.host.profiles.get(iid)["name"])
+                  for iid, locs in self.host.follows.following().items()}
+        people[self.me] = (list(self.repo.authority.locations), self.host.profiles.get(self.me)["name"])
+        return core_mentions.handles(people)
+
+    def mentioned(self, rec: dict, text: str, people: dict | None = None) -> dict:
+        """`rec` (a message, or a room's record) saying whom its text's @handles mean, as a post
+        does ("mention" links and "handles"): resolved as posts' are, and among `people`
+        ({identity: their sites}: the chat's members) too; an edit keeps what they meant."""
+        keep = core_mentions.at_map(rec) or None
+        base = {k: v for k, v in rec.items() if k != "handles"}
+        links = [x for x in rec.get("links") or [] if not (isinstance(x, list) and x and x[0] == core_mentions.REL)]
+        base.pop("links", None)
+        if links:
+            base["links"] = links
+
+        def known():
+            table = self.handles()
+            if people:
+                named = {i: (locs, self.host.profiles.get(i)["name"]) for i, locs in people.items()}
+                for h, who in core_mentions.handles(named).items():
+                    table.setdefault(h, set()).update(who)
+            return table
+
+        mb = self._microblog()
+        lookup = getattr(mb, "lookup_handle", None) if mb is not None else None
+        return core_mentions.attach(base, *core_mentions.resolve(text, known, keep, lookup))
+
+    def _people(self, conv) -> dict[bytes, list[str]]:
+        """A conversation's or a group's people (`members`), by what the chat calls it."""
+        return self.members(("group:" if isinstance(conv, str) else "identity:") +
+                            (conv if isinstance(conv, str) else identity_text(conv)))
+
+    def members(self, chat: str) -> dict[bytes, list[str]]:
+        """{identity: their sites} of a chat's people ("identity:…", "group:…" or "room:…"):
+        whom an @ in it most likely means. {} for one that isn't."""
+        kind, _, cid = chat.partition(":")
+        try:
+            if kind == "room":
+                return dict(self.rooms.people(parse_object(cid)))
+            iids = [parse_identity(cid)] if kind == "identity" else \
+                [m for m in self.group(cid)["members"] if isinstance(m, bytes)] if kind == "group" else []
+        except ValueError:
+            return {}
+        out = {}
+        for i in iids:
+            f = self.host.follows.of_one(i)
+            out[i] = list(f[0]) if f else []
+        return out
+
     def peers(self) -> set[bytes]:
         """Everyone I'm in a conversation or a group with."""
         dm = self.repo.dm
@@ -245,7 +310,7 @@ class Chat:
             raise ValueError("follow them first: that's how messages from them reach you")
         if reply:
             self.repo.dm._target(iid, reply)
-        return self.repo.dm.send(iid, self._message(text, reply, self._sealed(images)))
+        return self.repo.dm.send(iid, self.mentioned(self._message(text, reply, self._sealed(images)), text))
 
     def react_message(self, conv, ref: bytes, key: str, on: bool = True) -> bytes:
         """React to a message (conv: a peer's identity or a group id)."""
@@ -260,10 +325,14 @@ class Chat:
         text = text.strip()
         if not text:
             raise ValueError("empty message: delete it instead")
+        text = text[:4000]
+        x = self._find(conv, ref)
+        said = self.mentioned({**(x or {}).get("inner", {}), "text": text}, text, self._people(conv))
+        fields = {"text": text, "links": said.get("links", []), "handles": said.get("handles", {})}
         if circle_of(conv):
-            return self.circle_chats.edit(conv, ref, text[:4000])
+            return self.circle_chats.edit(conv, ref, fields)
         try:
-            return self.repo.dm.edit(conv, ref, {"text": text[:4000]})
+            return self.repo.dm.edit(conv, ref, fields)
         except DMError as e:
             raise ValueError(str(e)) from None
 
@@ -371,6 +440,8 @@ class Chat:
                "text": text, "edited": x.get("edited"), "deleted": bool(x.get("deleted")),
                "images": [{"mime": str(e.get("mime") or ""), "alt": str(e.get("alt") or "")} for e in embeds],
                "link": None if x.get("deleted") else self.link_card(text),
+               "handles": {} if x.get("deleted") else
+               {h: identity_text(i) for h, i in core_mentions.at_map(x["inner"], text).items()},
                "reactions": {k: {"n": len(v), "mine": self.me in v, "names": [self.host.name(i) or "someone" for i in v]}
                              for k, v in x["reactions"].items()},
                "reply": None}
@@ -505,10 +576,12 @@ class Chat:
         if circle_of(gid):
             if reply and self._find(gid, reply) is None:
                 raise ValueError("no such message here")
-            return self.circle_chats.send(gid, self._message(text, reply, self._sealed(images)))
+            return self.circle_chats.send(gid, self.mentioned(self._message(text, reply, self._sealed(images)), text,
+                                                              self._people(gid)))
         if reply:
             self.repo.dm._target(gid, reply)
-        return self.repo.dm.send_to(gid, self._message(text, reply, self._sealed(images)))
+        return self.repo.dm.send_to(gid, self.mentioned(self._message(text, reply, self._sealed(images)), text,
+                                                        self._people(gid)))
 
     def group_add(self, gid: str, iid: bytes):
         self.group(gid)

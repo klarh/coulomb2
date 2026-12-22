@@ -19,6 +19,7 @@ and chat.reaction@1 sealed to the circle) are read as the default room's.
 
 from __future__ import annotations
 
+from coulomb import mentions as core_mentions
 from coulomb.circle import ADMINS, CircleError
 from coulomb.circle import APP as CIRCLE
 from coulomb.derive import Items
@@ -124,6 +125,9 @@ class Sealed:
         rec = r.record
         reply = next((t for rel, t in rec.get("links") or [] if rel == "chat-reply"), None)
         inner = {"type": MESSAGE, "text": str(rec.get("text", ""))}
+        said = [x for x in rec.get("links") or [] if isinstance(x, list) and x and x[0] == core_mentions.REL]
+        if said:  # (whom its @handles mean)
+            inner["links"], inner["handles"] = said, rec.get("handles") or {}
         if rec.get("embeds"):
             inner["embeds"] = rec["embeds"]
         if isinstance(reply, bytes):
@@ -135,7 +139,8 @@ class Sealed:
         y = self._plain(r)
         reply = y["inner"].get("reply")
         y["mine"] = r.owner == self.me
-        y["to_me"] = identity_text(self.me) in MENTION_RE.findall(y["inner"]["text"]) or (
+        y["to_me"] = self.me in core_mentions.at_map(y["inner"]).values() or \
+            identity_text(self.me) in MENTION_RE.findall(y["inner"]["text"]) or (
             reply is not None and owner_of(reply) == self.me)
         if reply is not None:
             t = self.view(ctx, reply)
@@ -338,14 +343,15 @@ class CircleChats:
             rec["embeds"] = message["embeds"]
         if isinstance(message.get("reply"), bytes):
             rec["links"].append(["chat-reply", message["reply"]])
-        return rec
+        # (whom its @handles mean: chat.app's `mentioned`)
+        return core_mentions.attach(rec, core_mentions.targets(message), message.get("handles"))
 
-    def edit(self, gid: str, ref: bytes, text: str) -> bytes:
+    def edit(self, gid: str, ref: bytes, fields: dict) -> bytes:
         cid, rid = self._room(gid)
         x = self.find(gid, ref)
         if x is None or x["from"] != self.chat.me:
             raise ValueError("can only edit your own messages")
-        return self.circles.edit(cid, ref, self._say(x.get("room") or rid, {**x["inner"], "text": text}))
+        return self.circles.edit(cid, ref, self._say(x.get("room") or rid, {**x["inner"], **fields}))
 
     def delete(self, gid: str, ref: bytes):
         x = self.find(gid, ref)

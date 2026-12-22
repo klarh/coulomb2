@@ -386,7 +386,7 @@ class ChatAPI:
                         "text": "a message not here" if rep is None else rep["text"]},
                     "reactions": {k: {"n": len(v), "mine": me in v, "names": [name(i) or "someone" for i in v]}
                                   for k, v in m["reactions"].items()},
-                    "hidden": m["hidden"], "new": m["new"], "to_me": m["to_me"],
+                    "hidden": m["hidden"], "new": m["new"], "to_me": m["to_me"], "handles": m.get("handles") or {},
                     "images": [{**i, "id": object_text(i["id"])} for i in m.get("images", [])], "link": m.get("link"),
                     "withheld": self._withheld(m["id"]) if m["mine"] else None}
 
@@ -415,6 +415,7 @@ class ChatAPI:
         name = self.app.name
         return {"id": object_text(m["id"]), "from": identity_text(m["from"]), "name": name(m["from"]) or "",
                 "at": m["at"], "text": m["text"], "mine": m["mine"], "edited": m["edited"], "reactions": {},
+                "handles": m.get("handles") or {},
                 "reply": None, "hidden": m["hidden"], "images": [], "link": None,
                 "withheld": self._withheld(m["id"]) if m["mine"] else None}
 

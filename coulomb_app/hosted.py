@@ -1088,9 +1088,9 @@ class Web:
 
     def _mention_options(self, acct: Account, form: dict):
         """Who an @handle being typed may mean (app.js: a compose box's suggestions), as JSON."""
-        q = (form.get("q") or "").strip().lstrip("@")[:64]
+        q, among = (form.get("q") or "").strip().lstrip("@")[:64], (form.get("in") or "")[:200]
         try:
-            got = acct.run(lambda: acct.p.mention_options(q)) if self._part("social") else []
+            got = acct.run(lambda: acct.p.mention_options(q, among))
         except Exception:  # noqa: BLE001 -- (keys only in the browser, say: no suggestions)
             got = []
         return 200, {"Content-Type": "application/json", "Cache-Control": "no-store"}, json.dumps(got).encode()

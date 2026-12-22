@@ -251,3 +251,59 @@ def test_who_an_at_may_mean(two):
     _, page = a.get("/app/")
     assert "data-mention" in page
     assert "application/json" not in Browser(s).post("/app/mentions", q="b")[1]  # (signed out: no)
+
+
+def test_suggested_in_the_gallery_alone(tmp_path):
+    """A server with only the gallery suggests the same people (its captions and comments
+    link @handles as posts do)."""
+    import json
+
+    s = Server(tmp_path, apps=("gallery",))
+    try:
+        a, b = Browser(s), Browser(s)
+        a.post("/app/signup", name="alice", password="correct horse")
+        b.post("/app/signup", name="bob", password="battery staple")
+        s.web.sync_all(wait=True)
+        assert [x["handle"] for x in json.loads(a.post("/app/mentions", q="b")[1])] == ["bob"]
+        assert "data-mention" in a.get("/app/gallery")[1]
+    finally:
+        s.web.stop()
+
+
+def test_mentions_in_chat(tmp_path):
+    """Messages, group messages and rooms' say whom their @handles mean as posts do: linked
+    where they're shown, and a chat's members suggested first."""
+    import json
+
+    from .test_hosted import _group_form, _three
+
+    s = Server(tmp_path)
+    try:
+        bs, ids = _three(s)
+        alice, bob = bs["alice"], bs["bob"]
+        link = 'href="/app/people/{}"'
+
+        alice.post("/app/send", identity=ids["bob"], text="ask @carol", back="/app/messages")
+        _, page = alice.get("/app/messages/" + ids["bob"])
+        assert link.format(ids["carol"]) in page and "data-mention='identity:" in page
+        ref = re.search(r"data-ref='([^']+)'", page).group(1)
+        alice.post("/app/messages/edit", conv=ids["bob"], ref=ref, text="ask @bob", back="/app/messages")
+        _, page = alice.get("/app/messages/" + ids["bob"])
+        assert link.format(ids["bob"]) in page and link.format(ids["carol"]) not in page
+
+        _, page = alice.post("/app/groups/new", **_group_form(alice, "Club", ids, ["bob", "carol"], "mls"),
+                             back="/app/groups/new")
+        gid = re.search(r"name=group value='([^']+)'", page).group(1)
+        alice.post("/app/groups/send", group=gid, text="@bob your turn", back="/app/groups/" + gid)
+        s.web.sync_all(wait=True)
+        assert link.format(ids["bob"]) in bob.get("/app/groups/" + gid)[1]
+        got = json.loads(alice.post("/app/mentions", q="", **{"in": "group:" + gid})[1])
+        assert {x["handle"] for x in got[:2]} == {"bob", "carol"}
+
+        _, page = alice.post("/app/rooms/new", name="Lobby", about="", listed="1", back="/app/rooms/new")
+        rid = re.search(r"name=room value='([^']+)'", page).group(1)
+        alice.post("/app/rooms/say", room=rid, text="hi @carol", back="/app/rooms/" + rid)
+        _, page = alice.get("/app/rooms/" + rid)
+        assert link.format(ids["carol"]) in page and f"data-mention='room:{rid}'" in page
+    finally:
+        s.web.stop()
