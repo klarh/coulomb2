@@ -18,7 +18,7 @@ from coulomb.ids import identity_text
 from coulomb.repo import RepoError
 from microblog.text import render_text
 
-from .test_hosted import BASE, Browser, Server
+from .test_hosted import BASE, Browser, Server, follow_by_name
 
 HOST = "localhost:8080"  # (BASE's)
 
@@ -251,6 +251,14 @@ def test_who_an_at_may_mean(two):
     _, page = a.get("/app/")
     assert "data-mention" in page
     assert "application/json" not in Browser(s).post("/app/mentions", q="b")[1]  # (signed out: no)
+    # (built once, and again only when what it's from changes: not at every letter)
+    acct = s.web.accounts["alice"]
+    app = acct.p.app
+    first = acct.run(app._mention_index)
+    ask("b"), ask("bo")
+    assert acct.run(app._mention_index) is first
+    follow_by_name(a, "bob")
+    assert acct.run(app._mention_index) is not first
 
 
 def test_suggested_in_the_gallery_alone(tmp_path):

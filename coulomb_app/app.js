@@ -1629,7 +1629,7 @@
   // closes; a tap takes one without the box losing focus (the phone's keyboard stays up).
   (() => {
     const AT = /(?:^|[^\w@/])@([\w.-]{0,64})$/;
-    let ta = null, box = null, got = [], on = -1, timer = 0, asked = 0;
+    let ta = null, box = null, got = [], on = -1, timer = 0, asked = 0, last = null, inflight = null;
     const token = t => {
       if (t.selectionStart !== t.selectionEnd) return null;
       const m = AT.exec(t.value.slice(0, t.selectionStart));
@@ -1638,6 +1638,8 @@
     function hide() {
       clearTimeout(timer);
       asked++;
+      last = null;
+      if (inflight) inflight.abort();
       if (box) box.remove();
       box = null; got = []; on = -1;
       if (ta) { ta.setAttribute("aria-expanded", "false"); ta.removeAttribute("aria-activedescendant"); }
@@ -1704,17 +1706,26 @@
       ta.focus();
     }
     function ask(t) {
+      const key = (ta.dataset.mention || "") + "\n" + t.q;
+      if (box && key === last) return place();  // (the same question: the same answer)
       const n = ++asked, form = ta.form;
       const body = new URLSearchParams({csrf: (form && form.elements.csrf || {}).value || "", q: t.q,
                                         in: ta.dataset.mention || ""});  // (a chat: its members first)
       clearTimeout(timer);
-      timer = setTimeout(async () => {
+      timer = setTimeout(async () => {  // (asked once typing pauses, not at every letter)
+        if (inflight) inflight.abort();
+        const ctl = inflight = new AbortController();
         try {
-          const res = await fetch(A + "mentions", {method: "POST", body, headers: H, credentials: "same-origin"});
+          const res = await fetch(A + "mentions", {method: "POST", body, headers: H, credentials: "same-origin",
+                                                   signal: ctl.signal});
           const list = res.ok && (res.headers.get("content-type") || "").startsWith("application/json") ? await res.json() : [];
-          if (n === asked && document.activeElement === ta) show(Array.isArray(list) ? list : []);
+          if (n === asked && document.activeElement === ta) {
+            show(Array.isArray(list) ? list : []);
+            last = key;
+          }
         } catch { if (n === asked) hide(); }
-      }, 120);
+        if (inflight === ctl) inflight = null;
+      }, 250);
     }
     document.addEventListener("input", ev => {
       const t = ev.target;

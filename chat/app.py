@@ -230,8 +230,9 @@ class Chat:
             base["links"] = links
 
         def known():
-            table = self.handles()
+            table = self.handles()  # (shared: copied before it's added to)
             if people:
+                table = {h: set(who) for h, who in table.items()}
                 named = {i: (locs, self.host.profiles.get(i)["name"]) for i, locs in people.items()}
                 for h, who in core_mentions.handles(named).items():
                     table.setdefault(h, set()).update(who)

@@ -17,6 +17,7 @@ answers to is looked up on the network (`coulomb.handles`), a few a text at most
 
 from __future__ import annotations
 
+import bisect
 import re
 import urllib.parse
 from collections.abc import Iterable
@@ -142,10 +143,10 @@ def resolve(text: str, known, keep: dict[str, bytes] | None = None,
     them); otherwise whoever alone answers to the handle in `known()`
     ({handle: {identity}}, called only if needed); otherwise, for a server's
     handle or a domain, `lookup(handle, budget)` (`coulomb.handles.Checker.lookup`:
-    at most LOOKUPS_MAX for the text, failures included)."""
+    at most LOOKUPS_MAX for the text, failures included), those all at once."""
     table = None
-    budget = handles_mod.Budget()
     at: dict[str, bytes] = {}
+    asked: list[str] = []
     for h in written(text)[:AT_MAX]:
         if keep and h in keep:
             at[h] = keep[h]
@@ -160,45 +161,99 @@ def resolve(text: str, known, keep: dict[str, bytes] | None = None,
             if len(who) == 1:
                 at[h] = next(iter(who))
             elif not who and lookup is not None and handles_mod.kind(h) != "local":
-                got = lookup(h, budget)
-                if got is not None:
-                    at[h] = got
+                asked.append(h)
+    got = _looked_up(asked, lookup) if asked else {}
+    at = {h: at.get(h) or got.get(h) for h in written(text)[:AT_MAX] if at.get(h) or got.get(h)}
     return list(dict.fromkeys(at.values())), {h: i for h, i in at.items() if not h.startswith("c1i")}
 
 
-def suggest(table: dict[str, set[bytes]], prefix: str, me: bytes, name_of, first=frozenset(),
-            among=(), n: int = 8) -> list[dict]:
-    """Who an @handle being typed may mean, for a compose box's suggestions: [{"handle",
-    "name", "identity", "insert"}], whose handle or a word of whose display name starts with
-    `prefix` (`name_of(identity)`: their name, or None), never `me`. A handle is offered only
-    where `table` ({handle: {identity}}: `handles`) has it mean one person, as `resolve` would
-    link it; someone in `among` (a chat's members, say) without one is offered as
-    [their name](@their identity). `first` and `among` come first; then handles that start so."""
-    p = prefix.lower()
-    by: dict[bytes, list[str]] = {}
-    for h, who in table.items():
-        if len(who) == 1 and (i := next(iter(who))) != me:
-            by.setdefault(i, []).append(h)
-    for i in among:
-        if i != me:
-            by.setdefault(i, [])
-    lead = set(first) | set(among)
-    got = []
-    for i, hs in by.items():
-        name = " ".join(str(name_of(i) or "").split())
-        hit = [h for h in hs if h.startswith(p)]
-        if not hit and not any(w.startswith(p) for w in name.lower().split()):
-            continue
-        if hit or hs:
-            plain = name_handle(name).lower()  # (the site's own name before the display name's)
-            h = min(hit or hs, key=lambda h: ("@" in h, h == plain, len(h), h))
-            insert = f"@{h} "
+_POOL = None
+
+
+def _looked_up(hs: list[str], lookup) -> dict[str, bytes]:
+    """{handle: identity} of those `lookup` finds: in parallel (a text waits on its slowest,
+    not their sum), within the text's budget; one at a time where there are no threads."""
+    global _POOL
+    budget = handles_mod.Budget()
+    hs = hs[:handles_mod.LOOKUPS_MAX]
+    if len(hs) > 1:
+        try:
+            if _POOL is None:
+                from concurrent.futures import ThreadPoolExecutor
+
+                _POOL = ThreadPoolExecutor(max_workers=handles_mod.LOOKUPS_MAX, thread_name_prefix="handles")
+            futs = {h: _POOL.submit(lookup, h, budget) for h in hs}
+            return {h: i for h, f in futs.items() if (i := f.result()) is not None}
+        except RuntimeError:  # (no threads: the browser device's Python)
+            pass
+    return {h: i for h in hs if (i := lookup(h, budget)) is not None}
+
+
+class Index:
+    """Who an @handle being typed may mean, for a compose box's suggestions: built once from a
+    handle table (`handles`: {handle: {identity}}) and names (`name_of(identity)`: their name,
+    or None), then each keystroke a range read of two sorted lists (handles, and the words of
+    names). Its owner builds it again when what it's built from changes. A handle is offered only
+    where the table has it mean one person, as `resolve` would link it."""
+
+    def __init__(self, table: dict[str, set[bytes]], me: bytes, name_of, follows=frozenset()):
+        self.table, self.me, self.follows = table, me, set(follows)
+        self.by: dict[bytes, list[str]] = {}
+        for h, who in table.items():
+            if len(who) == 1 and (i := next(iter(who))) != me:
+                self.by.setdefault(i, []).append(h)
+        self.names = {i: " ".join(str(name_of(i) or "").split()) for i in self.by}
+        self._handles = sorted((h, i) for i, hs in self.by.items() for h in hs)
+        self._words = sorted({(w, i) for i, name in self.names.items() for w in name.lower().split()})
+
+    @staticmethod
+    def _starting(rows: list[tuple[str, bytes]], p: str):
+        k = bisect.bisect_left(rows, (p,))
+        while k < len(rows) and rows[k][0].startswith(p):
+            yield rows[k][1]
+            k += 1
+
+    def suggest(self, prefix: str, among: dict[bytes, list[str]] | None = None, name_of=None,
+                n: int = 8) -> list[dict]:
+        """[{"handle", "name", "identity", "insert"}] whose handle or a word of whose name starts
+        with `prefix`. `among` ({identity: their sites}: a chat's members, a few) come first, then
+        people I follow, then handles that start so; a member without a handle is offered as
+        [their name](@their identity). A bare @ offers those first ones only."""
+        p, among = prefix.lower(), {i: v for i, v in (among or {}).items() if i != self.me}
+
+        def called(i):
+            return self.names.get(i) or " ".join(str((name_of(i) if name_of else None) or "").split())
+
+        extra: dict[bytes, list[str]] = {}
+        if among:  # (their own handles, where nobody else here answers to one)
+            for h, who in handles({i: (locs, called(i)) for i, locs in among.items()}).items():
+                i = next(iter(who))
+                if len(who) == 1 and not self.table.get(h, set()) - {i}:
+                    extra.setdefault(i, []).append(h)
+        lead = self.follows | set(among)
+        if p:
+            cand = set(self._starting(self._handles, p)) | set(self._starting(self._words, p)) | set(among)
         else:
-            h = identity_text(i)
-            label = re.sub(r"[\[\]]", "", name) or "someone"
-            insert = f"[{label}](@{h}) "
-        got.append(((i not in lead, not hit, h), {"handle": h, "name": name or h, "identity": i, "insert": insert}))
-    return [x for _, x in sorted(got, key=lambda g: g[0])[:n]]
+            cand = (lead & set(self.by)) | set(among) or {i for _, i in self._handles[:n]}
+        got = []
+        for i in cand:
+            hs = sorted(set(self.by.get(i, [])) | set(extra.get(i, [])))
+            name = called(i)
+            hit = [h for h in hs if h.startswith(p)]
+            if p and not hit and not any(w.startswith(p) for w in name.lower().split()):
+                continue
+            if hs:
+                plain = name_handle(name).lower()  # (the site's own name before the display name's)
+                h = min(hit or hs, key=lambda h: ("@" in h, h == plain, len(h), h))
+                insert = f"@{h} "
+            else:
+                h = identity_text(i)
+                insert = f"[{_BRACKETS.sub('', name) or 'someone'}](@{h}) "
+            got.append(((i not in lead, not hit, h), {"handle": h, "name": name or h, "identity": i, "insert": insert}))
+        return [x for _, x in sorted(got, key=lambda g: g[0])[:n]]
+
+
+_BRACKETS = re.compile(r"[\[\]]")
 
 
 # --- finding them -----------------------------------------------------------------------------

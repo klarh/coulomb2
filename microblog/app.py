@@ -127,6 +127,8 @@ class Microblog:
         self.me = repo.iid
         self.directory = None  # (more people an @handle may mean: () -> {handle: identity}; a hosted server's)
         self.directory_names = None  # (and what they're called: () -> {identity: display name})
+        self.directory_rev = None  # (() -> what changes when either of those does)
+        self._mentions: tuple | None = None  # (what it was built from, the handles' Index)
         self.lookup_handle = None  # (others' handles, looked up: coulomb.handles.Checker.lookup; a server's)
         self._more_cache: dict[bytes, tuple[float, list]] = {}
         self._stranger_locs: dict[bytes, list[str]] = {}  # (where the query service said they live)
@@ -311,27 +313,32 @@ class Microblog:
 
     def handles(self) -> dict[str, set[bytes]]:
         """Who an @handle can mean (`coulomb.mentions.handles`): me, the people
-        I follow, and `directory()`'s (a hosted server's own sites)."""
-        people = {iid: (locs, self.name(iid)) for iid, locs in self.following().items()}
-        people[self.me] = (list(self.repo.authority.locations), self.name(self.me))
-        return core_mentions.handles(people, self.directory() if self.directory else None)
+        I follow, and `directory()`'s (a hosted server's own sites). Shared: don't change it."""
+        return self._mention_index().table
+
+    def _mention_index(self) -> core_mentions.Index:
+        """The handles and the names they're offered by (`mention_options`), built again only
+        when what they come from changes: my store (follows, others' profiles) or the
+        directory (`directory_rev`; without one, at most a minute old)."""
+        key = (self.store.change_seq(),
+               self.directory_rev() if self.directory_rev else int(time.time() // 60))
+        if self._mentions is None or self._mentions[0] != key:
+            following = self.following()
+            people = {iid: (locs, self.name(iid)) for iid, locs in following.items()}
+            people[self.me] = (list(self.repo.authority.locations), self.name(self.me))
+            table = core_mentions.handles(people, self.directory() if self.directory else None)
+            self._mentions = (key, core_mentions.Index(table, self.me, self._called, set(following)))
+        return self._mentions[1]
+
+    def _called(self, iid: bytes) -> str | None:
+        names = self.directory_names() if self.directory_names else {}
+        return names.get(iid) or self.host.profiles.get(iid)["name"]
 
     def mention_options(self, prefix: str, among: dict[bytes, list[str]] | None = None, n: int = 8) -> list[dict]:
-        """Who an @handle being typed may mean (`coulomb.mentions.suggest`): among the people
+        """Who an @handle being typed may mean (`coulomb.mentions.Index`): among the people
         `handles` knows, and `among` ({identity: their sites}: a chat's members, offered first);
         people I follow before the rest."""
-        among = among or {}
-        names = self.directory_names() if self.directory_names else {}
-
-        def name_of(iid):
-            return names.get(iid) or self.host.profiles.get(iid)["name"]
-
-        table = self.handles()
-        if among:
-            more = core_mentions.handles({i: (locs, name_of(i)) for i, locs in among.items()})
-            for h, who in more.items():
-                table.setdefault(h, set()).update(who)
-        return core_mentions.suggest(table, prefix, self.me, name_of, set(self.following()), among, n)
+        return self._mention_index().suggest(prefix, among, self._called, n)
 
     def resolve_mentions(self, text: str, keep: dict[str, bytes] | None = None,
                          typing: bool = False) -> tuple[list[bytes], dict]:

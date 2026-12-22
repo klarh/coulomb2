@@ -37,6 +37,8 @@ class Directory:
         self.listed: list[dict] = []
         self.unlisted: set[bytes] = set()  # (sites here whose profile says "index": false)
         self.names: dict[bytes, str] = {}  # (what each site here is called: its profile's name)
+        self.names_rev = 0  # (changes when the sites here or their names do)
+        self._named: set = set()
         self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="web-directory")
         self.app: App | None = None
         self.errors: dict[bytes, str] = {}
@@ -128,6 +130,9 @@ class Directory:
                 out.add(iid)
             if iid in names and self.host.unindexed(self.host.resolve(names[iid])) == on:
                 self.host.set_indexed(names[iid], on)
+        if called != self.names or set(names) != self._named:
+            self.names_rev += 1
+        self._named = set(names)
         self.unlisted, self.names = out, called
 
     def _rooms(self, app: App):

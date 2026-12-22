@@ -208,6 +208,27 @@ class Budget:
         return True
 
 
+class Rate:
+    """Network lookups one account may start: `per_s` a second, up to `burst` at once (a
+    text's worth: LOOKUPS_MAX), so looking up stays thorough for what's written and can't be
+    turned into a stream of fetches. Answers already remembered cost nothing."""
+
+    def __init__(self, per_s: float = 1.0, burst: int = LOOKUPS_MAX, clock=time.monotonic):
+        self.per_s, self.burst, self.clock = per_s, burst, clock
+        self.tokens, self.at = float(burst), clock()
+        self._lock = threading.Lock()
+
+    def take(self) -> bool:
+        with self._lock:
+            now = self.clock()
+            self.tokens = min(self.burst, self.tokens + (now - self.at) * self.per_s)
+            self.at = now
+            if self.tokens < 1:
+                return False
+            self.tokens -= 1
+            return True
+
+
 class Checker:
     """Looks handles up (`lookup(handle) -> identity or None`), remembering answers a while.
     `fetch(url, most) -> bytes | None`: the guarded fetch (`limited_fetch`); `verify(iid,
@@ -231,14 +252,16 @@ class Checker:
         with self._lock:
             self._seen.pop(h, None)
 
-    def lookup(self, h: str, budget: Budget | None = None) -> bytes | None:
+    def lookup(self, h: str, budget: Budget | None = None, rate: Rate | None = None) -> bytes | None:
+        """Whom `h` names (None: no one, or not looked up: past `budget`, the text's, or `rate`,
+        the account's)."""
         h = key(h) or ""
         if kind(h) == "local":
             return None
         known, iid = self.remembered(h)
         if known:
             return iid
-        if budget is not None and not budget.take():
+        if budget is not None and not budget.take() or rate is not None and not rate.take():
             return None
         iid = self._check(h)
         with self._lock:

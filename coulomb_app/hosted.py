@@ -60,6 +60,7 @@ from concurrent.futures import ThreadPoolExecutor
 from importlib.resources import files
 from pathlib import Path
 
+from coulomb import handles as handles_mod
 from coulomb.codec import CodecError, decode, encode
 from coulomb.durable import locked
 from coulomb.loopback import LoopFetcher, LoopNet, reachable
@@ -1178,14 +1179,23 @@ class Web:
             sites = [s for s in host.sites() if s["published"] and s.get("iid")]
             return {**{s["name"]: s["iid"] for s in sites}, **({f"{s['name']}@{at}": s["iid"] for s in sites} if at else {})}
 
-        def names():
+        def read():
             social = self._part("social")
-            d = getattr(social, "directory", None) or (self.visitors.dir if self.visitors is not None else None)
+            return getattr(social, "directory", None) or (self.visitors.dir if self.visitors is not None else None)
+
+        def names():
+            d = read()
             return d.names if d is not None else {}
+
+        def rev():  # (what's offered as @handles is built again when this changes: a minute at most)
+            d = read()
+            return (d.names_rev, int(time.time() // 600)) if d is not None else int(time.time() // 60)
 
         acct.p.app.directory = directory
         acct.p.app.directory_names = names
-        acct.p.app.lookup_handle = self.handles.lookup  # (others' handles: looked up, a few a post)
+        acct.p.app.directory_rev = rev
+        rate = handles_mod.Rate()  # (others' handles: looked up, a text's worth at once, a second apiece after)
+        acct.p.app.lookup_handle = lambda h, budget=None: self.handles.lookup(h, budget, rate)
         mod = self.host.mod
         if mod is None:
             return
