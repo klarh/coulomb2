@@ -27,7 +27,7 @@ from microblog.look import FITS, FOCUS, ROLES, Key, Schema
 from microblog.render import site_header
 from microblog.schema import PRESENTATION, PROFILE
 from microblog.text import esc, render_text
-from microblog.views import CSP, HEADER, ME_NAME
+from microblog.views import CSP, HEADER, ME_NAME, ROBOTS
 
 from . import schema
 from .circles import GalleryCircles, Sealed
@@ -775,6 +775,7 @@ class Gallery:
 
     def render(self) -> dict[str, bytes | None]:
         """Bring gallery/ up to date (only pages whose inputs changed)."""
+        self.host.profiles.robots()
         changes = {self.site + p: v for p, v in self.engine.sync_outputs("gallery.site@1").items()}
         if self.store.config(OFF):  # (on again after `unpublish`: every page, not only what changed)
             changes = {**self.site_files(), **changes}
@@ -942,10 +943,12 @@ def make_engine(store, me: bytes, page_target: int = PAGE_TARGET) -> Engine:
         avatar = '<span class="avatar me av56" aria-hidden=true></span>'
         shown = ["posts", *(["articles"] if who["articles"] else []), *(["top"] if who["top"] else []), "pictures",
                  "tags"]
+        robots = ctx.config(ROBOTS, None)  # (my profile asks not to be indexed: coulomb.profiles)
         return (f'<!doctype html><html lang=en><meta charset=utf-8>'
                 f'<meta name=viewport content="width=device-width,initial-scale=1">'
                 f'<meta http-equiv="Content-Security-Policy" content="{CSP}">'
-                f'<title>{esc(title or who["name"])} · Pictures</title><link rel=stylesheet href="{rel}style.css">'
+                + (f'<meta name=robots content="{esc(robots)}">' if robots else "")
+                + f'<title>{esc(title or who["name"])} · Pictures</title><link rel=stylesheet href="{rel}style.css">'
                 f'<link rel=stylesheet href="{rel}gallery/style.css"><script defer src="{rel}site.js"></script>'
                 + site_header(rel, who["name"], avatar, who["bio"], shown, "pictures")
                 + f"<main>{body.replace(ME_NAME, esc(who['name']))}</main></html>")  # (my name: as this page says it)

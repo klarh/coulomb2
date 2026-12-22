@@ -52,6 +52,7 @@ from coulomb.ids import (
 from coulomb.index import links_prefix, time_prefix
 from coulomb.mentions import at_map
 from coulomb.pages import mark_level, page_name
+from coulomb.profiles import ROBOTS
 from coulomb.store import Store
 
 from . import look as look_mod
@@ -411,6 +412,8 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
         wm = ctx.config("microblog.webmention")
         extra = f'<link rel=webmention href="{esc(wm)}">' if wm else ""
         avatar = avatar_html(ctx, me, depth, 56)
+        if ctx.config(ROBOTS, None):  # (my profile asks not to be indexed: coulomb.profiles)
+            extra += f'<meta name=robots content="{esc(ctx.config(ROBOTS, None))}">'
         return (
             f'<!doctype html><html lang=en><meta charset=utf-8>'
             f'<meta name=viewport content="width=device-width,initial-scale=1">'

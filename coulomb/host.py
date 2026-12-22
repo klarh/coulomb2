@@ -100,6 +100,7 @@ def valid_path(p) -> bool:
 
 
 # (a page's own <meta> CSP can only narrow this, never lift it)
+NOINDEX = {"X-Robots-Tag": "noindex, nofollow"}
 SITE_HEADERS = {
     "Content-Security-Policy": "sandbox; default-src 'none'; img-src 'self' data:; style-src 'self'; "
                                "media-src 'self'; base-uri 'none'; form-action 'none'",
@@ -1234,7 +1235,21 @@ class Host(Service):
             return 404, {"Cache-Control": "no-cache", **SITE_HEADERS}, b""
         return 200, {"Content-Type": layout.content_type(path),
                      "Cache-Control": layout.cache_control(path, self.cdn is not None),
-                     **SITE_HEADERS}, data
+                     **SITE_HEADERS, **(NOINDEX if self.unindexed(name) else {})}, data
+
+    # -- a site's owner asking not to be indexed (their profile's "index": false, coulomb.profiles) --
+
+    def unindexed(self, store: str) -> bool:
+        return self.kv.get(self.NS, "noindex/" + store) is not None
+
+    def set_indexed(self, name: str, on: bool):
+        """Whether search engines are asked not to index a site's files here (X-Robots-Tag; its
+        pages say so themselves too). Told by those who read the site's profile."""
+        store = self.resolve(name)
+        if on:
+            self.kv.delete(self.NS, "noindex/" + store)
+        elif not self.unindexed(store):
+            self.kv.put(self.NS, "noindex/" + store, b"1")
 
 
 def _is_pack(path: str) -> bool:

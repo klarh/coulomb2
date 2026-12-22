@@ -1,7 +1,7 @@
 """Profiles: what an identity is called and how it looks, the core's (design C.X.9).
 
 One profile per identity (`coulomb.profile@1`: {"name", ?"bio", ?"avatar":
-blob id}), a public record edited in place, read by every part: the
+blob id, ?"index": false}), a public record edited in place, read by every part: the
 microblog's site and cards, chat's lists and members, the app's header.
 The picture is a blob of the identity's own, published with everything
 else; it's checked and stripped of metadata like any upload (`media`).
@@ -10,6 +10,10 @@ As a part of the app (`coulomb.app.App`) it's a reader: of anyone read,
 for any reason, it reads the profile (`of`), and it says what people are
 called (`name`). Someone's picture is fetched when it's first shown
 (`picture`), not by sync.
+
+"index": false asks to be left out of what's public beyond one's own site: the site's
+pages ask search engines not to index them (ROBOTS: the parts' page shells), and a
+server's pages for those not signed in leave them out of their lists (coulomb_app.web_public).
 """
 
 from __future__ import annotations
@@ -24,15 +28,23 @@ PROFILE = "coulomb.profile@1"
 NAME_MAX = 64  # characters
 BIO_MAX = 500
 PICTURE_MAX = 1024 * 1024  # bytes (shown small, fetched by every follower: the page scales it down first)
+ROBOTS = "coulomb.robots"  # (config: "noindex" while my profile says "index": false; the site's pages say so)
 
 
-def record(name: str, bio: str | None = None, avatar: bytes | None = None) -> dict:
+def record(name: str, bio: str | None = None, avatar: bytes | None = None, index: bool = True) -> dict:
     rec = {"type": PROFILE, "name": name}
     if bio:
         rec["bio"] = bio
     if avatar is not None:
         rec["avatar"] = avatar
+    if not index:
+        rec["index"] = False
     return rec
+
+
+def indexed(rec: dict | None) -> bool:
+    """Whether a profile record lets others list and index its identity (the default)."""
+    return not (isinstance(rec, dict) and rec.get("index") is False)
 
 
 class Profiles:
@@ -60,7 +72,8 @@ class Profiles:
         name = r.get("name")
         bio = r.get("bio")
         return {"name": name if isinstance(name, str) and name.strip() else None,
-                "bio": bio if isinstance(bio, str) else "", "picture": self._picture_id(iid, r)}
+                "bio": bio if isinstance(bio, str) else "", "picture": self._picture_id(iid, r),
+                "index": indexed(r)}
 
     def _picture_id(self, iid: bytes, r: dict) -> bytes | None:
         av = r.get("avatar")
@@ -95,9 +108,10 @@ class Profiles:
     # --- changing mine ------------------------------------------------------------------------
 
     def set(self, name: str | None = None, bio: str | None = None, picture: bytes | None = None,
-            remove_picture: bool = False) -> bytes:
+            remove_picture: bool = False, index: bool | None = None) -> bytes:
         """Create or edit (in place: one stable entity) my profile. Fields
-        left as None keep their values. The picture's type comes from its bytes."""
+        left as None keep their values. The picture's type comes from its bytes.
+        `index`: whether others may list and index me (see the module's doc)."""
         cur = self.entity()
         old = cur.record if cur else {}
         if name is not None:
@@ -117,11 +131,20 @@ class Profiles:
         else:
             av = None if remove_picture else old.get("avatar")
         rec = record(name if name is not None else old.get("name", "anonymous"),
-                     bio if bio is not None else old.get("bio"), av if isinstance(av, bytes) else None)
+                     bio if bio is not None else old.get("bio"), av if isinstance(av, bytes) else None,
+                     indexed(old) if index is None else bool(index))
         if cur is None:
             return self.repo.create(rec)
         self.repo.edit(cur.id, rec)
         return cur.id
+
+    def robots(self):
+        """My site's pages' robots (ROBOTS), as my profile says now (the parts call it as they
+        render: another device may have changed it)."""
+        e = self.entity()
+        want = None if indexed(e.record if e is not None else None) else "noindex"
+        if self.store.config(ROBOTS) != want:
+            self.store.set_config(ROBOTS, want)
 
     # --- as a reader (`coulomb.reading`) ------------------------------------------------------
 

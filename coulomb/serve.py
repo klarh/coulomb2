@@ -63,6 +63,7 @@ command line win; relative paths are from the file's folder):
     sequencer = true
     push = false
     witness = false
+    heads = false               # aggregation (C.A): heads, query, cache; with [aggregate]
 
     [host]
     open_signup = false
@@ -81,6 +82,16 @@ command line win; relative paths are from the file's folder):
     [sites]                     # sites from an address of their own
     url = "https://sites.example.ts.net/"
     listen = "127.0.0.1:8081"
+
+    [aggregate]                 # the aggregation roles' (--trust, --block, --search...)
+    trust_local = true
+    trust_seed = ["c1i…=https://…/"]
+    labelers = ["c1i…=https://…/"]
+    search = true
+
+Every flag that changes what a running server does has a setting (CONFIG lists
+them: mostly the flag without its table's prefix, `--web-public` is `[web] public`).
+`coulomb-serve --check-config --config FILE` checks a file.
 
 GET /.well-known/coulomb.json says what a server offers: its address and
 key, each role's URL, whether it enrolls anyone and takes sign-ups, and
@@ -661,8 +672,16 @@ CONFIG = {
               "s3_region": ("sites_s3_region", str), "copy": ("sites_copy", str), "spool": ("sites_spool", str),
               "cache_mb": ("sites_cache_mb", int)},
     "metrics": {"listen": ("metrics_listen", str)},
+    "aggregate": {"dir": ("agg_dir", str), "trust": ("trust", list), "trust_seed": ("trust_seed", list),
+                  "trust_hops": ("trust_hops", int), "trust_list": ("trust_list", list),
+                  "trust_local": ("trust_local", bool), "block": ("block", list), "block_list": ("block_list", list),
+                  "labelers": ("labeler", list), "drop_labels": ("drop_label", list),
+                  "block_hashes": ("block_hash", list), "cache_media": ("cache_media", bool),
+                  "search": ("search", bool), "search_days": ("search_days", int),
+                  "search_max_posts": ("search_max_posts", int), "search_max_mb": ("search_max_mb", int),
+                  "search_fetch": ("search_fetch", int), "search_qps": ("search_qps", int)},
 }
-PATHS = {"key", "web_dir", "sites_copy", "sites_spool", "tls_cert", "tls_key", "apns_key", "fcm_account"}  # (relative to the config file's folder)
+PATHS = {"key", "web_dir", "sites_copy", "sites_spool", "tls_cert", "tls_key", "apns_key", "fcm_account", "agg_dir"}  # (relative to the config file's folder)
 
 
 def platform_senders(apns_key: str | None = None, apns_key_id: str | None = None, apns_team: str | None = None,
@@ -723,11 +742,11 @@ def load_config(path: str) -> dict:
             if not isinstance(items, dict):
                 raise ConfigError(f"{path}: [roles] is a table of role = true/false")
             for r, on in items.items():
-                if r not in ROLES:
-                    raise ConfigError(f"{where('roles', r)}: no such role (roles: {', '.join(ROLES)})")
+                if r not in ROLES + AGG_ROLES:
+                    raise ConfigError(f"{where('roles', r)}: no such role (roles: {', '.join(ROLES + AGG_ROLES)})")
                 if not isinstance(on, bool):
                     raise ConfigError(f"{where('roles', r)} must be true or false")
-            on = [r for r in ROLES if items.get(r)]
+            on = [r for r in ROLES + AGG_ROLES if items.get(r)]
             if not on:
                 raise ConfigError(f"{path}: [roles] turns every role off")
             out["roles"] = ",".join(on)

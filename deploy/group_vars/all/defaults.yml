@@ -17,12 +17,16 @@ coulomb_web: true            # the browser front end at /app/
 coulomb_web_remember_days: 30
 coulomb_web_public: false    # anyone may read what's public here without signing in
 coulomb_web_noindex: false   # the web pages ask search engines not to index them
+coulomb_web_apps: [social, chat, gallery]   # the web front end's parts
+coulomb_web_browser_device: false           # pages run each account's browser device (C.L.7)
+coulomb_sites_cache_mb: 16   # sites' files read back from the bucket, kept in memory (per worker)
 coulomb_owners: []           # identities with every moderation power (/app/admin)
 coulomb_workers: 0           # N worker processes behind a router; 0 = one process
 coulomb_cdn: ""              # "cloudflare:ZONE_ID" or "bunny" (needs coulomb_cdn_token)
 coulomb_cdn_token: ""
-# Anything else coulomb-serve's config file takes, as a dict that's merged
-# over the generated one, e.g. {apns: {key_id: ..., team: ..., topic: ...}}.
+# Anything else coulomb-serve's config file takes, as a dict merged over the
+# generated one (a table's keys into its table): every setting a running server
+# has is there (coulomb/serve.py, CONFIG; deploy/README.md, "Other settings").
 coulomb_config_extra: {}
 # Extra environment variables for the service.
 coulomb_env_extra: {}

@@ -329,11 +329,12 @@ class Profile(ChatAPI, MicroblogAPI, GalleryAPI):
 
     @api(read_only=True, needs="read")
     def about(self) -> dict:
-        """This identity's profile (`coulomb.profiles`): name, bio, picture."""
+        """This identity's profile (`coulomb.profiles`): name, bio, picture, and whether others may
+        list and index it ("index")."""
         p = self.app.host.profiles.get()
         return {"name": p["name"] or self.settings.get("name", ""), "bio": p["bio"],
                 "identity": identity_text(self.repo.iid),
-                "avatar": object_text(p["picture"]) if p["picture"] else None}
+                "avatar": object_text(p["picture"]) if p["picture"] else None, "index": p["index"]}
 
     @api(read_only=True, needs="read")
     def profile_of(self, identity: IdentityId) -> dict:
@@ -342,13 +343,15 @@ class Profile(ChatAPI, MicroblogAPI, GalleryAPI):
         can be fetched)}."""
         p = self.app.host.profiles.get(identity)
         return {"name": p["name"], "bio": p["bio"], "identity": identity_text(identity),
-                "avatar": object_text(p["picture"]) if p["picture"] else None}
+                "avatar": object_text(p["picture"]) if p["picture"] else None, "index": p["index"]}
 
     @api(needs="post")
     def set_profile(self, name: str | None = None, bio: str | None = None, avatar: str | None = None,
-                    remove_avatar: bool = False) -> dict:
-        """avatar: base64 image data (checked and stripped like any upload)."""
-        self.app.host.profiles.set(name, bio, _unb64(avatar) if avatar else None, remove_avatar)
+                    remove_avatar: bool = False, index: bool | None = None) -> dict:
+        """avatar: base64 image data (checked and stripped like any upload). `index`: whether
+        others may list and index me (search engines, a server's signed-out pages); None: as it is."""
+        self.app.host.profiles.set(name, bio, _unb64(avatar) if avatar else None, remove_avatar,
+                                   None if index is None else bool(index))
         if name is not None:
             self._save(name=name.strip())
         return self.about()

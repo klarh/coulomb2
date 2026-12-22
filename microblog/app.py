@@ -66,7 +66,7 @@ from .schema import (
 )
 
 PAGE_CONFIG = {"microblog.webmention", "microblog.bridgy", "microblog.features_off",
-               "microblog.look_defaults"}  # (in every page: a change re-renders all)
+               "microblog.look_defaults", "coulomb.robots"}  # (the last: coulomb.profiles.ROBOTS)  # (in every page: a change re-renders all)
 SETTINGS, MUTE = "microblog.settings@1", "microblog.mute@1"
 DRAFT = "microblog.draft@1"  # {"text", "reply_to"?, "quote"?, "link"?, "link_as"?, "circle"?} in the box
 LABELER = "microblog.labeler@1"  # {"who", "locations", "actions": {value: action}} in the box (C.A.5)
@@ -1701,6 +1701,7 @@ class Microblog:
         what changed. Only pages whose inputs changed are re-rendered."""
         self._look_config(self.settings()["look"])  # (another device may have changed it)
         self._header_config()
+        self.host.profiles.robots()
         self._rank_table_config()
         routed = self._routed()
         changes = self._render_routed() if routed else self.engine.sync_outputs("microblog.site@1")

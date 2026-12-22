@@ -137,3 +137,41 @@ def test_noindex_when_asked(tmp_path):
         assert "X-Robots-Tag" not in respond(s.roles, "GET", "/app/everyone", b"", {}, s.web)[1]
     finally:
         s.web.stop()
+
+
+def test_someone_out_of_the_public_index(site):
+    from coulomb.serve import respond
+
+    s, a = site
+    b = Browser(s)
+    b.post("/app/signup", name="bob", password="battery staple")
+    b.post("/app/post", text="bob was here", back="/app/")
+    a.post("/app/gallery/post", text="alice's dot", alt="the dot", files=[("dot.png", PNG)])
+    _, form = a.get("/app/settings/profile")
+    assert "name=index value=1 checked> Public index" in form
+    a.post("/app/profile", name="alice", bio="", index_shown="1", back="/app/settings/profile")  # (unticked)
+    s.web.sync_all(wait=True)
+    assert "name=index value=1> Public index" in a.get("/app/settings/profile")[1]
+
+    # her own site's pages ask search engines not to index them, and the host's headers too
+    host = s.roles["/host"]
+    page = host.serve("alice/")[2].decode()
+    assert '<meta name=robots content="noindex">' in page and host.serve("alice/")[1]["X-Robots-Tag"]
+    assert '<meta name=robots content="noindex">' in host.serve("alice/gallery/")[2].decode()
+    assert "X-Robots-Tag" not in host.serve("bob/")[1] and "noindex" not in host.serve("bob/")[2].decode()
+
+    # the signed-out lists leave her out; her own pages are there, unindexed
+    v = Browser(s)
+    page = v.get("/app/everyone")[1]
+    assert "bob was here" in page and "post 2" not in page
+    assert "the dot" not in v.get("/app/gallery")[1]
+    st, h, page = respond(s.roles, "GET", "/@alice", b"", {}, s.web)
+    assert st == 200 and b"post 2" in page and h["X-Robots-Tag"] == "noindex, nofollow"
+    assert "X-Robots-Tag" not in respond(s.roles, "GET", "/@bob", b"", {}, s.web)[1]
+    # (signed in: as before)
+    assert "post 2" in a.get("/app/everyone")[1]
+
+    a.post("/app/profile", name="alice", bio="", index_shown="1", index="1", back="/app/settings/profile")
+    s.web.sync_all(wait=True)
+    assert "post 2" in v.get("/app/everyone")[1] and "X-Robots-Tag" not in host.serve("alice/")[1]
+    assert "noindex" not in host.serve("alice/")[2].decode()

@@ -35,6 +35,7 @@ class Directory:
         self.room_service: tuple | None = None
         self.rooms = None
         self.listed: list[dict] = []
+        self.unlisted: set[bytes] = set()  # (sites here whose profile says "index": false)
         self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="web-directory")
         self.app: App | None = None
         self.errors: dict[bytes, str] = {}
@@ -109,7 +110,21 @@ class Directory:
                 self.errors[iid] = str(e)
         if rooms is not None and only is None:
             changed += self._sync_rooms(app, rooms, set(sites))
+        self._indexing(app, sites)
         return changed
+
+    def _indexing(self, app: App, sites: dict):
+        """Who asks not to be listed or indexed (their profiles: coulomb.profiles); and the host
+        told, for their files (an owner changing it elsewhere, or before this server knew)."""
+        names = {s["iid"]: s["name"] for s in self.host.sites()}
+        out = set()
+        for iid in sites:
+            on = app.host.profiles.get(iid)["index"]
+            if not on:
+                out.add(iid)
+            if iid in names and self.host.unindexed(self.host.resolve(names[iid])) == on:
+                self.host.set_indexed(names[iid], on)
+        self.unlisted = out
 
     def _rooms(self, app: App):
         if self.rooms is None:

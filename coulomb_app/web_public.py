@@ -101,7 +101,40 @@ class Public:
         return out
 
     def page(self, route: str, query: dict):
-        """A visitor's page (None: not one of the public pages; they're asked to sign in)."""
+        """A visitor's page (None: not one of the public pages; they're asked to sign in). Someone's
+        own pages, posts and pictures, when they ask not to be indexed, say so to search engines."""
+        out = self._page(route, query)
+        if out is not None and self._unindexed(route):
+            from .hosted import NOINDEX
+
+            out = (out[0], {**out[1], "X-Robots-Tag": NOINDEX}, out[2])
+        return out
+
+    def _unindexed(self, route: str) -> bool:
+        """Whether this page is someone's who asks not to be indexed (their profile: coulomb.profiles)."""
+        from coulomb.ids import owner_of
+
+        parts = route.split("/")
+        if parts[0] == "gallery":
+            parts = parts[1:]
+        if len(parts) < 2 or not self.dir.unlisted:
+            return False
+        kind, arg = parts[0], urllib.parse.unquote(parts[1])
+        if kind == "people":
+            return self._who(arg)[0] in self.dir.unlisted
+        if kind in ("post", "p", "media"):
+            try:
+                return owner_of(parse_object(arg)) in self.dir.unlisted
+            except ValueError:
+                return False
+        return False
+
+    def _listed(self, eid: bytes) -> bool:
+        from coulomb.ids import owner_of
+
+        return owner_of(eid) not in self.dir.unlisted
+
+    def _page(self, route: str, query: dict):
         parts = route.split("/", 1)
         arg = urllib.parse.unquote(parts[1]) if len(parts) > 1 else ""
         page = self.web._page
@@ -147,7 +180,7 @@ class Public:
         from .web_social import _pager
 
         before = _before(query)
-        got, older = self.dir.everyone(self.me, set(), PAGE, before)
+        got, older = self.dir.everyone(self.me, set(self.dir.unlisted), PAGE, before)
         here = "/app/everyone" + (f"?before={before.hex()}" if before else "")
         pager = _pager("/app/everyone", bool(before), older.hex() if older else None)
         return (self._cards(got, here) or ("<p class=muted>No older posts.</p>" if before else
@@ -158,10 +191,13 @@ class Public:
 
         before = _before(query)
         me = self.me
-        v = self.dir.run(lambda app: app.view(["articles", before.hex()] if before else ["articles"],
-                                              viewer=me, muted=set()))
+        def go(app):
+            got, nxt = app.articles_page(PAGE, before)
+            cards = [app.card(e, viewer=me) for e in got if self._listed(e)]
+            return {"threads": app.threads(cards, me, set())}, nxt
+        v, older = self.dir.run(go)
+        older = older.hex() if older else None
         here = "/app/articles" + (f"?before={before.hex()}" if before else "")
-        older = v["older"][1] if v.get("older") else None
         return (self._feed(v, here) or ("<p class=muted>No older articles.</p>" if before else
                                         "<p class=muted>No articles yet.</p>")) + _pager("/app/articles", bool(before), older)
 
@@ -272,6 +308,9 @@ class Public:
     def _skip(self, eid: bytes) -> bool:
         return self.hidden(eid)
 
+    def _skip_unlisted(self, eid: bytes) -> bool:
+        return self.hidden(eid) or not self._listed(eid)
+
     def _gallery(self, arg: str, query: dict):
         from .profile_gallery import parse_cursor
         from .web_gallery import HOME, _cursor
@@ -289,7 +328,7 @@ class Public:
         if sub == "media" and rest:
             return self._media(rest)
         if sub == "" and not rest:
-            v = self._photos(lambda g: g.feed(before, PHOTOS, None, self._skip, held=True))
+            v = self._photos(lambda g: g.feed(before, PHOTOS, None, self._skip_unlisted, held=True))
             return page(None, "Gallery", tabs + part._grid(v, HOME, "No pictures here yet."))
         if sub == "tags" and not rest:
             items = "".join(f"<li><a href='{HOME}/tag/{urllib.parse.quote(t['tag'], safe='')}'>#{_e(t['tag'])}</a> "
@@ -297,7 +336,7 @@ class Public:
             return page(None, "Tags", tabs + (f"<ul class=tags>{items}</ul>" if items else "<p class=muted>No tags yet.</p>"))
         if sub == "tag" and rest:
             tag = rest[:100]
-            v = self._photos(lambda g: g.tagged(tag, before, PHOTOS, self._skip))
+            v = self._photos(lambda g: g.tagged(tag, before, PHOTOS, self._skip_unlisted))
             here = f"{HOME}/tag/{urllib.parse.quote(tag, safe='')}"
             return page(None, "Tag", tabs + f"<h2>#{_e(tag)}</h2>" + part._grid(v, here, "No pictures with this tag."))
         if sub == "people" and rest:

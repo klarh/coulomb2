@@ -223,6 +223,31 @@ def test_config_has_every_server_setting(tmp_path, capsys):
         assert e.value.code not in (0, None)
 
 
+def test_every_flag_has_a_setting(tmp_path, monkeypatch):
+    """A deployment's only flag is --config: whatever a running server can be told, the file can
+    say (but what's for one run: a dev server, an invite, a check; and the workers' own)."""
+    import argparse
+
+    from coulomb import serve
+
+    dests = []
+
+    def grab(self, args=None, namespace=None):
+        dests.extend(a.dest for a in self._actions if a.dest != "help")
+        raise SystemExit(0)
+    monkeypatch.setattr(argparse.ArgumentParser, "parse_args", grab)
+    with pytest.raises(SystemExit):
+        serve.parse_args([])
+    settable = {d for t in serve.CONFIG.values() for d, _ in t.values()} | {"roles", "host", "port"}
+    one_run = {"config", "check_config", "dev", "invite", "worker_id", "listen_unix", "sites_unix"}
+    assert set(dests) - settable - one_run == set()
+    f = _toml(tmp_path, '[roles]\nhost = true\nquery = true\n[aggregate]\ntrust_local = true\nsearch_days = 7\n'
+                        'labelers = ["c1i=https://x.example/"]\ndir = "agg"')
+    got = serve.load_config(f)
+    assert got["roles"] == "host,query" and got["trust_local"] and got["search_days"] == 7
+    assert got["labeler"] == ["c1i=https://x.example/"] and got["agg_dir"] == str(tmp_path / "agg")
+
+
 def test_admin_commands_read_the_config(tmp_path, capsys):
     from coulomb.host import parse_invite
     from coulomb.serve import admin, build, parse_args

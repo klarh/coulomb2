@@ -1366,6 +1366,8 @@ class Web:
         me = acct.p.whoami()
         acct.identity, acct.site = me["identity"], me["location"]
         acct.about = acct.p.about()
+        if self.host.taken(acct.name):  # (its site's files: indexed or not, as its profile says)
+            self.host.set_indexed(acct.name, acct.about.get("index", True))
         # (whether its pages run the browser device: it holds the messages, or is handing them back)
         acct.trust = self._server_trust(acct)
         acct.page_device = self.browser_device and (acct.trust == "posts" or self._handing_back(acct))
@@ -2273,14 +2275,18 @@ class Web:
                 f"<input type=file name=picture accept='{','.join(MIMES)}' data-picture></label></div>{remove}"
                 f"<label>Name <input name=name value='{_e(me['name'])}' maxlength={NAME_MAX} required></label>"
                 f"<label>Bio <textarea name=bio maxlength={BIO_MAX} rows=3>{_e(me['bio'])}</textarea></label>"
+                f"<input type=hidden name=index_shown value=1><label class=check><input type=checkbox name=index "
+                f"value=1{' checked' if me.get('index', True) else ''}> Public index</label>"
+                "<p class=muted>Search engines and signed-out visitors' lists can include you.</p>"
                 "<button class=primary>Save</button></form>")
 
     def _set_profile(self, acct: Account, form: dict, files: list):
         pic = next((d for n, _, d in files if n == "picture" and d), None)
         acct.p.set_profile(form.get("name", ""), form.get("bio", ""),
                            base64.b64encode(pic).decode() if pic else None,
-                           remove_avatar=form.get("remove") == "1" and pic is None)
-        self._about(acct)  # (the header's name and picture)
+                           remove_avatar=form.get("remove") == "1" and pic is None,
+                           index=form.get("index") == "1" if form.get("index_shown") else None)
+        self._about(acct)  # (the header's name and picture; whether its site is indexed)
 
     def _circle_navs(self, q: str, unread: int = 0) -> list[str]:
         """A circle's menu: its feed, its chat, its pictures, its members."""

@@ -253,9 +253,45 @@ stops answering for the sites name, and coulomb keeps writing the bucket
 and purging the cache. Check a page's headers with
 `curl -sI https://sites…/NAME/`.
 
+## Other settings
+
+The named settings (`group_vars/all/defaults.yml`) cover the usual ones. Anything
+else coulomb-serve's config file takes goes in `coulomb_config_extra`, in your
+host's vars; it's merged over the generated config, table by table. Every
+setting a running server has is in the file (`coulomb/serve.py`, `CONFIG`):
+mostly the flag without its table's prefix, so `--web-public` is `public` in
+`web`. For example:
+
+```yaml
+coulomb_config_extra:
+  metrics:
+    listen: 127.0.0.1:9100        # --metrics-listen
+  roles:                          # what runs here (only these: by default, all but aggregation's)
+    host: true
+    inbox: true
+    prekeys: true
+    sequencer: true
+    witness: true
+    push: true
+    release: true
+    webmention: true
+    query: true                   # and aggregation's query service
+  aggregate:                      # --trust-local, --search, ...
+    trust_local: true
+    search: true
+  apns:
+    key: /etc/coulomb/apns.p8
+    key_id: ABC123
+    team: TEAM123
+    topic: app.example.coulomb
+```
+
+A list replaces the generated one (it isn't added to). `./run setup` writes
+the file; the service checks it as it starts (`coulomb-serve --check-config`).
+
 ## What isn't here yet
 
 - PostgreSQL: the store is SQLite in `/var/lib/coulomb`.
-- Apple and Firebase push: their files can be put on the server by hand and
-  named through `coulomb_config_extra`.
+- Apple and Firebase push: their files are put on the server by hand and
+  named through `coulomb_config_extra` (Other settings).
 - Firewall and SSH hardening, which most VPS images do their own way.
