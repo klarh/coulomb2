@@ -126,6 +126,7 @@ class Microblog:
         self.store = repo.store
         self.me = repo.iid
         self.directory = None  # (more people an @handle may mean: () -> {handle: identity}; a hosted server's)
+        self.lookup_handle = None  # (others' handles, looked up: coulomb.handles.Checker.lookup; a server's)
         self._more_cache: dict[bytes, tuple[float, list]] = {}
         self._stranger_locs: dict[bytes, list[str]] = {}  # (where the query service said they live)
         from coulomb.sync import LookupCache
@@ -314,9 +315,21 @@ class Microblog:
         people[self.me] = (list(self.repo.authority.locations), self.name(self.me))
         return core_mentions.handles(people, self.directory() if self.directory else None)
 
-    def resolve_mentions(self, text: str, keep: dict[str, bytes] | None = None) -> tuple[list[bytes], dict]:
-        """(identities, at map) for a text's @handles (`coulomb.mentions.resolve`)."""
-        return core_mentions.resolve(text, self.handles, keep)
+    def resolve_mentions(self, text: str, keep: dict[str, bytes] | None = None,
+                         typing: bool = False) -> tuple[list[bytes], dict]:
+        """(identities, at map) for a text's @handles (`coulomb.mentions.resolve`). `typing`: a
+        draft still being written: a handle at its very end isn't looked up on the network."""
+        lookup = self.lookup_handle
+        if typing and lookup is not None:
+            ends = [m for m in core_mentions.MENTION_RE.finditer(text) if m.end() == len(text)]
+            last = core_mentions.handles_mod.key(ends[0].group(1)) if ends else None
+            if last is not None:
+                inner = lookup
+
+                def lookup(h, budget):
+                    return None if h == last else inner(h, budget)
+
+        return core_mentions.resolve(text, self.handles, keep, lookup)
 
     def edit_post(self, eid: bytes, text: str | None = None, hints: dict | None = None,
                   images: list[dict] | None = None, title: str | None = None) -> bytes:

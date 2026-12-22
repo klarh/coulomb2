@@ -1,0 +1,208 @@
+"""Handles (coulomb.handles): names for an identity, checked both ways; mentions by them,
+with their own text; lookups kept few and small; look-alikes flagged."""
+
+import json
+import re
+
+import pytest
+
+from coulomb import handles
+from coulomb.handles import Budget, Checker, key, kind, odd, shown
+from coulomb.identity import (
+    IdentityError,
+    make_authority,
+    make_envelope,
+    verify_identity,
+)
+from coulomb.ids import identity_text
+from coulomb.repo import RepoError
+from microblog.text import render_text
+
+from .test_hosted import BASE, Browser, Server
+
+HOST = "localhost:8080"  # (BASE's)
+
+
+def test_the_grammar():
+    assert key("Alice@Social.Example.com") == "alice@social.example.com"
+    assert key("x@Bücher.example") == "x@xn--bcher-kva.example"
+    assert key("alice@localhost:8080") == "alice@localhost:8080"
+    assert key("bob") == "bob" and key("a.example") == "a.example"
+    for bad in ("alice@10.0.0.1", "alice@nodots", "-x", "alice@a..b", "a@b@c.example", "alice@ex_ample.com"):
+        assert key(bad) is None, bad
+    assert [kind(h) for h in ("bob", "a@b.example", "a.example", "j.smith")] == ["local", "server", "domain", "domain"]
+    assert handles.is_claim("a@b.example") and handles.is_claim("a.example") and not handles.is_claim("bob")
+    assert handles.url_of("a@b.example") == "https://b.example/.well-known/coulomb-handle?name=a"
+    assert handles.url_of("a.example") == "https://a.example/.well-known/coulomb-handle"
+    assert handles.url_of("a@localhost:8080").startswith("http://localhost:8080/")
+
+
+def test_look_alikes_are_flagged():
+    assert shown("a@xn--bcher-kva.example") == ("a@bücher.example", False)  # (one script, not imitating)
+    assert shown("a@xn--80ak6aa92e.com")[1]  # (Cyrillic: kept as xn--, flagged)
+    assert shown("xn--pple-43d.com") == ("xn--pple-43d.com", True)  # (a Cyrillic "а" among Latin)
+    assert shown("a@xn--bcher-kva.example", {"a@bucher.example"})[1]  # (reads as one already known)
+    assert shown("rnatthew@x.example", {"matthew@x.example"})[1] and not shown("matthew@x.example")[1]
+    assert odd("Аlice") and not odd("Alice") and not odd("東京さん")  # (Han and kana: written together)
+
+
+def test_an_identity_lists_its_handles(world):
+    from microblog.app import App
+
+    a = App(world.identity("alice"), world.fetcher)
+    a.repo.set_handles(["alice@social.example", "alice.example"])
+    assert a.repo.authority.handles == ["alice@social.example", "alice.example"]
+    with pytest.raises(RepoError):
+        a.repo.set_handles(["bob"])  # (a name only people one knows answer to: not a claim)
+    with pytest.raises(RepoError):
+        a.repo.set_handles([f"a{i}.example" for i in range(handles.HANDLES_MAX + 1)])
+    cur, env = a.repo.authority, a.repo.store.envelope(a.repo.iid)
+    bad = make_authority(cur.id, cur.gen, cur.rev + 1, cur.locations, cur.writers,
+                         {k: sorted(v) for k, v in cur.publishers.items()}, cur.digest, 0,
+                         a.repo._key("controller"), handles=["Not A Handle"])
+    with pytest.raises(IdentityError, match="handles"):
+        verify_identity(make_envelope(env["genesis"], env["chain"], bad), cur.id)
+
+
+class _Auth:
+    def __init__(self, hs):
+        self.handles = hs
+
+
+def _checker(answers: dict, claims: list, calls: list):
+    def fetch(url, most):
+        calls.append(url)
+        return answers.get(url)
+
+    return Checker(fetch, verify=lambda iid, locs, f: _Auth(claims))
+
+
+def test_a_handle_counts_only_both_ways():
+    iid = b"\x01" + b"a" * 32
+    said = handles.answer(identity_text(iid), ["https://s.example/alice/"])
+    calls = []
+    c = _checker({handles.url_of("alice@s.example"): said}, ["alice@s.example"], calls)
+    assert c.lookup("alice@s.example") == iid
+    assert c.lookup("alice@s.example") == iid and len(calls) == 1  # (remembered)
+    c = _checker({handles.url_of("alice@s.example"): said}, ["alice@other.example"], [])
+    assert c.lookup("alice@s.example") is None  # (the identity doesn't claim it back)
+    assert c.lookup("bob") is None  # (a local name: never looked up)
+
+
+def test_lookups_are_few_and_failures_are_remembered():
+    calls = []
+    c = _checker({}, [], calls)
+    budget = Budget(3)
+    for i in range(6):
+        c.lookup(f"x{i}.example", budget)
+    assert len(calls) == 3  # (failures count)
+    c.lookup("x0.example", Budget())
+    assert len(calls) == 3  # (a failure, remembered a while)
+    c.forget("x0.example")
+    c.lookup("x0.example", Budget())
+    assert len(calls) == 4
+
+
+def test_a_big_or_broken_answer_isnt_one():
+    iid = b"\x01" + b"a" * 32
+    big = json.dumps({"id": identity_text(iid), "pad": "x" * handles.ANSWER_MAX}).encode()
+    assert _checker({handles.url_of("a.example"): big}, ["a.example"], []).lookup("a.example") is None
+    assert _checker({handles.url_of("a.example"): b"{nope"}, ["a.example"], []).lookup("a.example") is None
+
+
+def test_mentions_with_their_own_text():
+    at = {"bob": "B", "alice@s.example": "A"}
+
+    def href(h):
+        return "/p/" + at[h] if h in at else None
+
+    out = render_text("[Alice B.](@alice@s.example) and [bob@evil.example](@bob) and [Аlice](@bob) [x](@nobody)",
+                      at_href=href)
+    assert '<a class="mention h-card u-url" href="/p/A" title="@alice@s.example">Alice B.</a> and' in out
+    assert ">bob@evil.example</a> <span class=handle>(@bob)</span>" in out  # (text posing as a handle: the real one too)
+    assert 'class="mention h-card u-url odd" href="/p/B" title="@bob">Аlice</a>' in out  # (mixed scripts)
+    assert out.endswith(" x</p>")  # (no one: its text only)
+    assert render_text("@Alice@S.Example", at_href=href) == \
+        '<p><a class="mention h-card u-url" href="/p/A">@alice@s.example</a></p>'
+
+
+# --- on a server ---------------------------------------------------------------------------------
+
+@pytest.fixture
+def two(tmp_path):
+    s = Server(tmp_path)
+    a, b = Browser(s), Browser(s)
+    a.post("/app/signup", name="alice", password="correct horse")
+    b.post("/app/signup", name="bob", password="battery staple")
+    s.web.sync_all(wait=True)
+    yield s, a, b
+    s.web.stop()
+
+
+def _iid(s, name):
+    return s.roles["/host"].kv.getc("host", f"site/{name}")["iid"]
+
+
+def _handles(s, name):
+    acct = s.web.accounts[name]
+    return acct.run(lambda: list(acct.p.repo.authority.handles))
+
+
+def test_a_server_answers_for_its_sites(two):
+    s, _a, _b = two
+    assert _handles(s, "alice") == [f"alice@{HOST}"]
+    st, out = Browser(s).get("/.well-known/coulomb-handle?name=alice")
+    got = json.loads(out)
+    assert st == 200 and got["id"] == identity_text(_iid(s, "alice")) and got["locations"] == [BASE + "s/alice/"]
+    assert Browser(s).get("/.well-known/coulomb-handle?name=nobody")[0] == 404
+    assert s.web.handles.lookup(f"bob@{HOST}") == _iid(s, "bob")  # (both ways: in-process)
+
+
+def test_mentions_by_handle_and_by_domain(two):
+    s, a, b = two
+    a.post("/app/post", text=f"hi @bob@{HOST} and [the boss](@bob@{HOST})", back="/app/")
+    page = a.get("/app/")[1]
+    assert f">@bob@{HOST}</a>" in page and f'title="@bob@{HOST}">the boss</a>' in page
+
+    # bob adds a domain of his own: it counts once the domain answers too
+    b.post("/app/handles", do="add", handle="bob.example", back="/app/settings/profile")
+    _, settings = b.get("/app/settings/profile")
+    assert "@bob.example</td><td>—" in settings and "https://bob.example/.well-known/coulomb-handle" in settings
+    s.web.sync_all(wait=True)
+    served = {handles.url_of("bob.example"): handles.answer(identity_text(_iid(s, "bob")), [BASE + "s/bob/"])}
+    inner = s.web.handles.fetch
+    s.web.handles.fetch = lambda url, most: served.get(url) or inner(url, most)
+    b.post("/app/handles", do="check", handle="bob.example", back="/app/settings/profile")
+    assert "@bob.example</td><td>✓" in b.get("/app/settings/profile")[1]
+    a.post("/app/post", text="and [Bob](@bob.example)", back="/app/")
+    assert 'title="@bob.example">Bob</a>' in a.get("/app/")[1]
+
+    # preferred first; the server's own can't be removed
+    b.post("/app/handles", do="prefer", handle="bob.example", back="/app/settings/profile")
+    b.post("/app/handles", do="remove", handle=f"bob@{HOST}", back="/app/settings/profile")
+    assert _handles(s, "bob") == ["bob.example", f"bob@{HOST}"]
+
+
+def test_a_post_looks_up_a_few_handles_at_most(two):
+    s, a, _b = two
+    asked = []
+    s.web.handles.fetch = lambda url, most: asked.append(url)
+    a.post("/app/post", text=" ".join(f"@x{i}.example" for i in range(15)), back="/app/")
+    assert 0 < len(asked) <= handles.LOOKUPS_MAX
+    asked.clear()
+    a.post("/app/preview", text="almost @someone@far.examp", **{"as": "post"})
+    assert not asked  # (a handle still being typed: not looked up)
+
+
+def test_a_rename_takes_its_handle_along(two):
+    s, a, _b = two
+    a.post("/app/move/rename", name="alicia")
+    hs = _handles(s, "alicia")
+    assert hs[0] == f"alicia@{HOST}" and f"alice@{HOST}" not in hs
+
+
+def test_text_mentions_still_parse_as_before():
+    from coulomb.mentions import written
+
+    assert written("@bob, mail a@b.example, see https://x.example/@c") == ["bob"]
+    assert re.search(r"@bob", render_text("@bob", at_href=lambda h: None))

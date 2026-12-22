@@ -681,7 +681,7 @@ class Repo:
 
     def _publish_authority(self, *, writers=None, publishers=None, locations=None, gen=None, chain="keep",
                            controller: SigningKey | None = None, retired="keep", revoked=None, box="keep",
-                           services="keep", aggregate="keep"):
+                           services="keep", aggregate="keep", handles="keep"):
         """Sign and store the next authority state, as the controller or as an
         admin (the envelope then carries this device's admin cert)."""
         cur = self.authority
@@ -704,6 +704,7 @@ class Repo:
             cur.box if box == "keep" else box,
             cur.services if services == "keep" else services,
             cur.aggregate if aggregate == "keep" else aggregate,
+            cur.handles if handles == "keep" else handles,
         )
         new_env = make_envelope(env["genesis"], env["chain"] if chain == "keep" else chain, auth, admin)
         # our own location factors are met by publishing this to them (readers check that)
@@ -1422,6 +1423,17 @@ class Repo:
 
     def set_locations(self, locations: list[str]):
         self._publish_authority(locations=locations)
+
+    def set_handles(self, handles: list[str]):
+        """(Admin.) The names this identity answers to (`coulomb.handles`), the preferred first:
+        each counts once its server or domain answers with this identity too."""
+        from .handles import HANDLES_MAX, is_claim
+
+        handles = list(dict.fromkeys(handles))
+        if len(handles) > HANDLES_MAX or not all(map(is_claim, handles)):
+            raise RepoError(f"handles: at most {HANDLES_MAX}, each name@host or a domain")
+        if handles != list(self.authority.handles):
+            self._publish_authority(handles=handles)
 
     def recover(self, recovery_signers: list[SigningKey], new_controller: SigningKey | None = None) -> list[SigningKey]:
         """Controller loss/compromise: a recovery event (C.P) makes a new

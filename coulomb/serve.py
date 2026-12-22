@@ -95,6 +95,7 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.parse
 from http import HTTPStatus
 from pathlib import Path
 
@@ -205,6 +206,7 @@ def moderation_of(roles: dict[str, Service]):
 
 
 WELL_KNOWN = "/.well-known/coulomb.json"
+HANDLE_PATH = "/.well-known/coulomb-handle"  # (coulomb.handles.WELL_KNOWN)
 
 
 def server_info(roles: dict[str, Service], public_url: str, open: bool = False, web: bool = False) -> dict:
@@ -350,6 +352,15 @@ def _respond(roles, method, path, body, headers, web, info):
         import json
 
         out = json.dumps(info, indent=1).encode()
+        return 200, {"Content-Type": "application/json", "Cache-Control": "max-age=300", **CORS}, \
+            out if method == "GET" else b""
+    if path == HANDLE_PATH and isinstance(host, Host):  # (coulomb.handles: name -> identity)
+        if method not in ("GET", "HEAD"):
+            return 405, {"Allow": "GET", **CORS}, b""
+        name = urllib.parse.parse_qs(full.partition("?")[2]).get("name", [""])[0]
+        out = host.handle_answer(name)
+        if out is None:
+            return 404, {"Cache-Control": "max-age=60", **CORS}, b""
         return 200, {"Content-Type": "application/json", "Cache-Control": "max-age=300", **CORS}, \
             out if method == "GET" else b""
     if path.startswith("/s/") and isinstance(host, Host):

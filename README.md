@@ -429,6 +429,16 @@ Preview, beside Post, Reply and Send, shows a draft as it will look, drawn by th
 same renderer (`POST /app/preview`; a post's #tags and @mentions linked as they'll
 be); Edit goes back to the text.
 
+People are mentioned as `@bob` (someone you know, or someone on this server),
+`@alice@social.example` (anyone's server handle) or `@alice.example` (a domain of
+their own); `[the editor](@alice.example)` mentions with text of your own. Every
+account has its server handle (`alice@this-server`); Settings → Profile → Names adds
+a domain, which counts once `https://alice.example/.well-known/coulomb-handle` holds
+the file shown there. A handle counts only both ways: the server or domain names the
+identity, and the identity lists the handle (design C.N). Moving keeps the identity:
+the new server's handle becomes the preferred one, and posts that mention you keep
+pointing at you.
+
 A post's look is picked as it's written, and changed with Edit: under Look, the
 post's own (in the feed its kind, collapsed in feeds, featured; in the gallery its
 tile, one tile or a tile each, featured), and beside each image its fit, focus and

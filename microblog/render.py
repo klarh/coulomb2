@@ -468,6 +468,7 @@ h2.title{font-size:1.25rem;margin:.3rem 0}.text h2,.text h3,.text h4,.text h5{ma
 figure.inline{margin:.6rem 0}figure.inline img{display:block}figcaption{color:var(--muted);font-size:.85rem}
 math[display=block]{margin:.5rem 0;overflow-x:auto}ol.notes{font-size:.85rem;color:var(--muted);border-top:1px solid var(--line);padding-top:.3rem}
 sup.fn{font-size:.75rem}article.card.short .text{color:var(--fg)}
+a.mention.odd{text-decoration:underline wavy var(--err)}.text .handle{color:var(--muted);font-size:.9em}
 """
 
 # What the web front end adds: forms and buttons.

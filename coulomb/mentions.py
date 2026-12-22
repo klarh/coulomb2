@@ -9,7 +9,10 @@ identity outright and needs no entry. The repo refuses a `handles` entry
 that isn't also a `mention` link, so the index is never missing one.
 
 Handles are resolved by the author's app, among the people it knows
-(`handles`): a name counts only when exactly one person answers to it.
+(`handles`): a name counts only when exactly one person answers to it. A
+server's handle (`@alice@host`) or a domain (`@alice.example`) that none of them
+answers to is looked up on the network (`coulomb.handles`), a few a text at most.
+`[text](@handle)` mentions too, showing its own text (see microblog.text).
 """
 
 from __future__ import annotations
@@ -18,24 +21,26 @@ import re
 import urllib.parse
 from collections.abc import Iterable
 
+from . import handles as handles_mod
 from .codec import encode
 from .ids import entity_of_key, parse_identity, prefix_range
 from .index import links_prefix
 
 REL = "mention"
-# @handle. Not after a word character, "@" or "/", so emails and URLs aren't mentions.
-MENTION_RE = re.compile(r"(?<![\w@/])@([a-z0-9](?:[a-z0-9_.-]{0,62}[a-z0-9])?)", re.IGNORECASE)
+# @handle or @name@host. Not after a word character, "@" or "/", so emails and URLs aren't mentions.
+MENTION_RE = re.compile(r"(?<![\w@/])@(" + handles_mod.TEXT + ")", re.IGNORECASE)
 AT_MAX = 20  # mentions per record
 IID_LEN = 33
 
 
 def is_handle(h) -> bool:
-    return isinstance(h, str) and MENTION_RE.fullmatch("@" + h) is not None
+    """A handle as kept (`coulomb.handles.key`): lowercase, a server's host in ASCII."""
+    return isinstance(h, str) and handles_mod.key(h) == h
 
 
 def written(text: str) -> list[str]:
-    """The handles a text says, lowercased, in order, each once."""
-    return list(dict.fromkeys(h.lower() for h in MENTION_RE.findall(text or "")))
+    """The handles a text says, as kept, in order, each once."""
+    return list(dict.fromkeys(k for k in map(handles_mod.key, MENTION_RE.findall(text or "")) if k))
 
 
 def targets(rec: dict) -> list[bytes]:
@@ -116,8 +121,9 @@ def handles(people: dict[bytes, tuple[list[str], str | None]],
     out: dict[str, set[bytes]] = {}
 
     def add(h: str, iid: bytes):
-        if is_handle(h):
-            out.setdefault(h.lower(), set()).add(iid)
+        k = handles_mod.key(h)
+        if k:
+            out.setdefault(k, set()).add(iid)
 
     for iid, (locs, name) in people.items():
         for loc in locs[:1]:
@@ -129,12 +135,16 @@ def handles(people: dict[bytes, tuple[list[str], str | None]],
     return out
 
 
-def resolve(text: str, known, keep: dict[str, bytes] | None = None) -> tuple[list[bytes], dict[str, bytes]]:
+def resolve(text: str, known, keep: dict[str, bytes] | None = None,
+            lookup=None) -> tuple[list[bytes], dict[str, bytes]]:
     """The identities a text's handles mean, and the `handles` map to store:
     @c1i… is that identity; `keep` (what handles meant before: an edit keeps
     them); otherwise whoever alone answers to the handle in `known()`
-    ({handle: {identity}}, called only if needed)."""
+    ({handle: {identity}}, called only if needed); otherwise, for a server's
+    handle or a domain, `lookup(handle, budget)` (`coulomb.handles.Checker.lookup`:
+    at most LOOKUPS_MAX for the text, failures included)."""
     table = None
+    budget = handles_mod.Budget()
     at: dict[str, bytes] = {}
     for h in written(text)[:AT_MAX]:
         if keep and h in keep:
@@ -149,6 +159,10 @@ def resolve(text: str, known, keep: dict[str, bytes] | None = None) -> tuple[lis
             who = table.get(h, ())
             if len(who) == 1:
                 at[h] = next(iter(who))
+            elif not who and lookup is not None and handles_mod.kind(h) != "local":
+                got = lookup(h, budget)
+                if got is not None:
+                    at[h] = got
     return list(dict.fromkeys(at.values())), {h: i for h, i in at.items() if not h.startswith("c1i")}
 
 

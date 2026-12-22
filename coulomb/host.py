@@ -400,6 +400,29 @@ class Host(Service):
         got = self.kv.get(self.NS, "name/" + store)
         return got.decode() if got is not None else store
 
+    def handle_answer(self, name: str) -> bytes | None:
+        """What GET /.well-known/coulomb-handle?name= answers for a site here (`coulomb.handles`):
+        its identity and where its identity file is. None: no such site, not published yet, or
+        withheld. The handle counts only if that identity lists it too."""
+        from .handles import answer
+        from .ids import identity_text
+
+        if not (isinstance(name, str) and NAME.match(name)):
+            return None
+        store = self.resolve(name)
+        site = self.kv.getc(self.NS, "site/" + store)
+        if site is None or self.kv.get("site/" + store, layout.IDENTITY) is None \
+                or self.withheld(store, layout.IDENTITY):
+            return None
+        return answer(identity_text(site["iid"]), [self.site_url(self.public_name(store))])
+
+    def handle_host(self) -> str | None:
+        """The host this server's handles are at (`alice@<it>`): its public address's, if
+        that's a name (not an address)."""
+        from .handles import host_key
+
+        return host_key(urllib.parse.urlsplit(self.base_url).netloc)
+
     def taken(self, name: str) -> bool:
         return self.kv.get(self.NS, "site/" + name) is not None or self.kv.get(self.NS, "alias/" + name) is not None
 

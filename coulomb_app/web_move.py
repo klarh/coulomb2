@@ -135,6 +135,7 @@ class Moves:
                 p.set_primary_location(url)
             else:
                 p.add_location(url, primary=True)
+            self.web.claim_handle(p, new, first=True, drop=old)
             p.flush()
             return acct.client.master_key()
 
@@ -763,6 +764,7 @@ class Moves:
             p.repo.set_services(svcs)
         if "push" in roles:
             p.repo.dm.set_push({"url": roles["push"], "key": inv["key"]})
+        web.claim_handle(p, name, first=True)  # (its handle here: the one it prefers now)
         p.flush()
 
     def _replace(self, name: str, content: dict, kdf: dict, server: bytes, raw: bytes):

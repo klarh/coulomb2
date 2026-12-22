@@ -317,7 +317,7 @@ def retired_digest(body: dict) -> bytes:
 
 
 def make_authority(iid, gen, rev, locations, writers, publishers, prev, at, controller: SigningKey, retired=None,
-                   revoked=(), box=None, services=None, aggregate=None):
+                   revoked=(), box=None, services=None, aggregate=None, handles=None):
     """writers: {writer_id: grant}; publishers: {pubkey: [views]};
     retired: digest of the latest retired-writers link, if any; revoked: admin
     keys revoked in this generation; box: the identity's box key
@@ -344,6 +344,8 @@ def make_authority(iid, gen, rev, locations, writers, publishers, prev, at, cont
         body["services"] = [dict(s) for s in services]
     if aggregate is not None:
         body["aggregate"] = aggregate
+    if handles:
+        body["handles"] = list(handles)
     return controller.sign_struct("authority", body)
 
 
@@ -375,6 +377,7 @@ class VerifiedAuthority:
     box: dict | None = None  # the identity's box key {"n", "suite", "pub", "tag", "prev"?: [n, tag], "stale"?: True} (C.B.2, C.K.3)
     services: list = field(default_factory=list)  # live services [{"kind", "url", "key"}] (C.B.9)
     aggregate: str | None = None  # consent to aggregation (C.A.1): None, "index" or "serve"
+    handles: list = field(default_factory=list)  # names it answers to (coulomb.handles), the preferred first
 
     def allows(self, what: str) -> bool:
         """May aggregation services do `what` ("index" or "serve") for this identity?"""
@@ -583,6 +586,11 @@ def verify_identity(env, expected_id: bytes, last_seen=None, served=None) -> Ver
         check_pubkey(s["key"])
     aggregate = auth.get("aggregate")
     _require(aggregate is None or aggregate in AGGREGATE, "bad aggregate")
+    from .handles import HANDLES_MAX, is_claim
+
+    handles = auth.get("handles") or []
+    _require(isinstance(handles, list) and len(handles) <= HANDLES_MAX and all(map(is_claim, handles))
+             and len(set(handles)) == len(handles), "bad handles")
 
     digest = struct_digest("authority", auth)
 
@@ -614,4 +622,5 @@ def verify_identity(env, expected_id: bytes, last_seen=None, served=None) -> Ver
         box=box,
         services=list(services),
         aggregate=aggregate,
+        handles=list(handles),
     )

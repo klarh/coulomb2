@@ -100,9 +100,11 @@ class MicroblogAPI:
         self.app.delete(eid)
 
     @api(read_only=True, needs="read-private")
-    def mentions(self, text: str) -> dict:
-        """A draft's @handles, as a post of it would link them: {handle: identity}."""
-        return {h: identity_text(i) for h, i in self.app.resolve_mentions(text)[1].items()}
+    def mentions(self, text: str, typing: bool = False) -> dict:
+        """A draft's @handles, as a post of it would link them: {handle: identity}. `typing`: a
+        draft being written (a preview): a handle at its very end isn't looked up on the network
+        yet (half typed, it would name some other domain)."""
+        return {h: identity_text(i) for h, i in self.app.resolve_mentions(text, typing=typing)[1].items()}
 
     @api(needs="post")
     def edit_post(self, eid: ObjectId, text: str | None = None, hints: dict | None = None,

@@ -5198,3 +5198,64 @@ writer's weights, and site.js scoring over periods.
 - The weights stay in this browser (localStorage) and apply on every Top page it opens;
   "The writer's" forgets them. Nothing is sent anywhere.
 
+## C.N — Handles: names for an identity, checked both ways (built, 2026-12-21)
+
+The identity ID stays the only thing records point at. A handle is a short name for it
+(`coulomb/handles.py`):
+
+- `alice@host`: a server's name for a site on it. `GET https://host/.well-known/coulomb-handle?name=alice`
+  answers `{"id": "c1i…", "locations": [site URLs]}` (`Host.handle_answer`).
+- `alice.example`: a domain of one's own. The same file at `https://alice.example/.well-known/coulomb-handle`;
+  a static file works, since the query is ignored.
+
+A handle counts only if the identity's signed authority lists it too. That's the optional
+`"handles": [text, ...]` field, at most 8, with the preferred one first. Verifiers that
+predate it ignore it, and the signature covers it. So a server or domain can't claim someone
+who didn't claim it back. Handles are kept in lowercase ASCII, with other scripts' domains as
+`xn--`.
+
+**Server accounts.** A hosted account gets `name@host` at signup, after a rename (the old
+name's handle goes) and after moving in. In each of those cases it becomes the preferred
+one. An account from before handles gets it at its next sign-in, added last.
+Settings → Profile → Names lists the handles with whether each checks out. It can add a
+domain (and shows the file the domain needs), prefer one, remove one, or check again.
+
+**Mentions.** `@name`, `@name@host` and `@domain` in text, and `[text](@handle)` with the
+author's own text. `handles: {handle: identity}` records what the author's app meant, as
+before. Resolution tries the people the app knows first. On a server, that includes its
+own sites as `name` and `name@host`, so those need no fetch. A server handle or a domain
+that none of them answers to is then looked up. Readers' versions that predate the new
+handle form show it as plain text.
+
+**Lookups name arbitrary domains, so they're kept small.** The server's fetch
+(`limited_fetch`):
+
+- answers its own addresses in-process;
+- reaches others only over https to public addresses, checked on the connection, with
+  no redirects;
+- takes at most 16 KB for an answer and 1 MB for an identity file, waits at most 5 s,
+  and makes at most 6 requests per lookup.
+
+A text gets at most 8 lookups, failures included. Answers are remembered for an hour and
+failures for 10 minutes (`Checker`, shared by the server's threads). The compose Preview
+doesn't look up a handle still being typed at the end of the draft.
+
+**Look-alikes.** `shown(handle)`:
+
+- An internationalized domain is shown in its own letters only if each label is in one
+  script that doesn't imitate Latin (Cyrillic, Greek and similar do), and it doesn't read
+  as a handle already known. Otherwise it's shown as `xn--`, flagged.
+- `odd(text)` flags text that mixes scripts, or reads as a known name without being it.
+  "Reads as" uses `skeleton`: case and accents folded, plus a small table of common
+  confusables, not all of UTS #39.
+- A flagged mention is drawn with a wavy underline.
+- `[text](@handle)` shows its handle on hover. When the text itself reads as a handle
+  that isn't the real one (`[@alice](@mallory)`), the real one is shown beside it.
+
+**Left for later:**
+- petnames (what I call you, kept on my device);
+- the short ID tag shown when two people share a name;
+- safety words;
+- devices other than a server's: no network lookups yet, so mentions by handle there go
+  through the people the app knows only.
+

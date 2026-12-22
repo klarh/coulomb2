@@ -415,6 +415,14 @@ class Web:
         if self.host is None:
             raise ValueError("the web front end needs the content host role")
         self.net, self.fetcher = LoopNet(roles, public_url), LoopFetcher(roles, public_url)
+        from coulomb.handles import Checker, limited_fetch
+        from coulomb.loopback import _where
+
+        def own(url: str):  # (this server's own handles and sites: in-process)
+            return (self.fetcher.get(url),) if url.startswith(public_url) or self.fetcher.here(url) else None
+
+        nearby = _where(urllib.parse.urlsplit(public_url).hostname or "") != "public"  # (a LAN's, this machine's)
+        self.handles = Checker(limited_fetch(own, self._reachable if nearby else None))  # (coulomb.handles)
         self.aggregator = None  # this server's own aggregation roles, if it has them (accounts read through them)
         if any(path in roles for path in ("/heads", "/query", "/cache")):
             from .profile import aggregator_info
@@ -987,6 +995,7 @@ class Web:
             "archive/import": (lambda: self._import_archive(acct, form, files), None),
             "profile": (lambda: self._set_profile(acct, form, files), "Saved."),
             "aggregate": (lambda: p().set_aggregate(form.get("level") or None), "Saved."),
+            "handles": (lambda: self._set_handles(acct, form), None),
             "labeler": (lambda: p().set_labeler(form["identity"], self._followable(form["location"])), "Added."),
             "unlabeler": (lambda: p().set_labeler(form["identity"], on=False), "Removed."),
             "labeling": (lambda: p().set_labeling(form.get("on") == "1"), "Saved."),
@@ -1053,7 +1062,7 @@ class Web:
             me, at, off = acct.identity or None, {}, []
             if me is None or written_handles(text) or article:  # (else nothing to look up: no turn on its worker)
                 try:
-                    me, at, off = acct.run(lambda: (acct.p.about()["identity"], acct.p.mentions(text),
+                    me, at, off = acct.run(lambda: (acct.p.about()["identity"], acct.p.mentions(text, typing=True),
                                                     acct.p.post_look()["features_off"] if article else []))
                 except Exception:  # noqa: BLE001 -- (keys only in the browser, say: drawn without the links)
                     at = {}
@@ -1099,8 +1108,15 @@ class Web:
         """What this server doesn't carry isn't shown to the account, whoever holds a copy
         (its own posts and messages excepted, marked with the reason: profile_common._unhidden,
         web_social.Links.note, web_chat)."""
-        host = self.host  # (and @name means a site on this host, too)
-        acct.p.app.directory = lambda: {s["name"]: s["iid"] for s in host.sites() if s["published"] and s.get("iid")}
+        host = self.host  # (and @name, or @name@this-host, means a site on this host, too)
+        at = host.handle_host()
+
+        def directory():
+            sites = [s for s in host.sites() if s["published"] and s.get("iid")]
+            return {**{s["name"]: s["iid"] for s in sites}, **({f"{s['name']}@{at}": s["iid"] for s in sites} if at else {})}
+
+        acct.p.app.directory = directory
+        acct.p.app.lookup_handle = self.handles.lookup  # (others' handles: looked up, a few a post)
         mod = self.host.mod
         if mod is None:
             return
@@ -1614,6 +1630,8 @@ class Web:
             self._moderated(acct)
             self._about(acct)
             acct.p.movers = self.movers
+            if fresh and self.claim_handle(acct.p, name):  # (an account from before handles)
+                acct.p.flush()
             if fresh:
                 try:
                     acct.p.relink_archive()  # (people who moved here since)
@@ -1635,6 +1653,26 @@ class Web:
         with self._index:
             self._closed.pop(name, None)
         return acct
+
+    def claim_handle(self, p, name: str, first: bool = False, drop: str | None = None) -> bool:
+        """The account's handle on this server (name@this host, `coulomb.handles`) among its
+        identity's: first (`first`: signing up, renamed, moved in: it prefers it now), else added
+        last if it's missing (it may prefer another). `drop`: an old name's, gone. Whether it
+        changed (the next flush publishes it); nothing if this device can't sign for the identity."""
+        from coulomb.handles import HANDLES_MAX
+
+        at = self.host.handle_host()
+        if at is None or p.state() != "ready" or not p.repo.is_admin:
+            return False
+        mine, cur = f"{name}@{at}", list(p.repo.authority.handles)
+        if not first and mine in cur:
+            return False
+        rest = [h for h in cur if h != mine and h != (f"{drop}@{at}" if drop else None)]
+        want = ([mine, *rest] if first else [*rest, mine])[:HANDLES_MAX]
+        if want == cur:
+            return False
+        p.repo.set_handles(want)
+        return True
 
     def _login(self, form: dict):
         name = self.moves.now_called(form.get("name", "").strip().lower())
@@ -1819,6 +1857,7 @@ class Web:
             WebMaster.write(self.base / name, acct.client.master_key(), kdf, server)
             self.moves.stamp(name)
             acct.pid = made["id"]
+            self.claim_handle(acct.p, name, first=True)
             acct.p._save(server_trust=level)
             self._moderated(acct)
             self._about(acct)
@@ -2028,7 +2067,56 @@ class Web:
         return (self._profile_form(acct, sess)
                 + f"<p class=muted>Your identity is {copyable(me['identity'])} and your site is "
                 f"{copyable(me['location'])}.</p>"
-                + self._consent_form(acct, sess) + self._open_web(acct, sess))
+                + self._handles_form(acct, sess) + self._consent_form(acct, sess) + self._open_web(acct, sess))
+
+    def _handles_form(self, acct: Account, sess: Session) -> str:
+        """Settings → Profile: the names the account answers to (coulomb.handles), each with
+        whether it checks out; a domain of one's own added, and the file it needs."""
+        from coulomb.handles import answer, kind, shown, url_of
+        from coulomb.ids import identity_text
+
+        repo = acct.p.repo
+        if acct.p.state() != "ready" or not repo.is_admin:
+            return ""
+        auth, mine = repo.authority, f"{acct.name}@{self.host.handle_host()}"
+        rows, files = [], []
+        for i, h in enumerate(auth.handles):
+            ok = self.handles.lookup(h) == repo.iid
+
+            def button(do, label, h=h):
+                return (f"<form method=post action=/app/handles class=inline>{csrf(sess)}"
+                        f"<input type=hidden name=back value=/app/settings/profile><input type=hidden name=do value={do}>"
+                        f"<input type=hidden name=handle value='{_e(h)}'><button>{label}</button></form>")
+
+            acts = ("" if i == 0 else button("prefer", "Prefer")) + ("" if h == mine else button("remove", "Remove")) \
+                + ("" if ok else button("check", "Check"))
+            rows.append(f"<tr><td>@{_e(shown(h)[0])}</td><td>{'✓' if ok else '—'}</td><td>{acts}</td></tr>")
+            if not ok and kind(h) == "domain":
+                files.append(f"<p class=muted>{_e(url_of(h))}</p>"
+                             + copyable(answer(identity_text(repo.iid), list(auth.locations)).decode()))
+        return ("<h2>Names</h2>" + (f"<table>{''.join(rows)}</table>" if rows else "") + "".join(files)
+                + f"<form method=post action=/app/handles>{csrf(sess)}"
+                "<input type=hidden name=back value=/app/settings/profile><input type=hidden name=do value=add>"
+                "<label>Your domain <input name=handle placeholder=you.example autocapitalize=none></label>"
+                "<button>Add</button></form>")
+
+    def _set_handles(self, acct: Account, form: dict):
+        from coulomb.handles import key, kind
+
+        repo, do = acct.p.repo, form.get("do", "")
+        h = key(form.get("handle", "").strip().lstrip("@")) or ""
+        cur = list(repo.authority.handles)
+        if do == "add":
+            if kind(h) != "domain":
+                raise ValueError("A domain, like you.example.")
+            self.handles.forget(h)
+            repo.set_handles([*cur, h] if h not in cur else cur)
+        elif do == "prefer" and h in cur:
+            repo.set_handles([h, *[x for x in cur if x != h]])
+        elif do == "remove" and h in cur and h != f"{acct.name}@{self.host.handle_host()}":
+            repo.set_handles([x for x in cur if x != h])
+        elif do == "check":
+            self.handles.forget(h)
 
     def _devices(self, acct: Account, sess: Session) -> tuple[str, bool]:
         from . import qr

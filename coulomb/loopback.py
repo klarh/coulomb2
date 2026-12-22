@@ -100,7 +100,7 @@ class LoopFetcher:
             return out if status == 200 else None
         if url.startswith(self.public):
             rest = url[len(self.public):]
-            keep = rest.startswith("wm/")  # (a receiver's feed reads its query; sites' files don't)
+            keep = rest.startswith(("wm/", ".well-known/coulomb-handle"))  # (these read their query; sites' files don't)
             status, _, out = respond(self.roles, "GET", "/" + (rest if keep else rest.split("?")[0]))
             return out if status == 200 else None
         out = self.http.get(url, mutable)

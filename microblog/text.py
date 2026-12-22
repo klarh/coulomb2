@@ -18,12 +18,14 @@ import hashlib
 import html
 import re
 
+from coulomb import handles
 from coulomb.mentions import MENTION_RE
 
 from .schema import TAG_RE
 
 _URL = re.compile(r"\bhttps?://[^\s<>\"']+[^\s<>\"'.,;:!?)\]]", re.IGNORECASE)
-_LINK = re.compile(r"\[([^\]\n]{1,300})\]\((https?://[^\s<>\"')]+)\)|" + _URL.pattern, re.IGNORECASE)
+_LINK = re.compile(r"\[([^\]\n]{1,300})\]\(@(" + handles.TEXT + r")\)|"  # ([text](@handle): a mention)
+                   r"\[([^\]\n]{1,300})\]\((https?://[^\s<>\"')]+)\)|" + _URL.pattern, re.IGNORECASE)
 _CODE = re.compile(r"`([^`\n]+)`")
 _BOLD = re.compile(r"\*\*([^*\n]+)\*\*")
 _EM = re.compile(r"(?<![*\w])\*([^*\n]+)\*(?![*\w])")
@@ -115,8 +117,10 @@ def _links_in(part: str, tag_href, at_href, ctx: _Ctx | None) -> str:
     chunks, pos = [], 0
     for m in _LINK.finditer(part):
         chunks.append(_plain(part[pos:m.start()], tag_href, at_href, ctx))
-        if m.group(1) is not None:  # [text](url): the text, without links of its own
-            chunks.append(f'<a href="{esc(m.group(2))}"{_A}>{_plain(m.group(1), None)}</a>')
+        if m.group(2) is not None:  # [text](@handle)
+            chunks.append(_mention_link(m.group(1), m.group(2), at_href))
+        elif m.group(3) is not None:  # [text](url): the text, without links of its own
+            chunks.append(f'<a href="{esc(m.group(4))}"{_A}>{_plain(m.group(3), None)}</a>')
         else:
             chunks.append(f'<a href="{esc(m.group(0))}"{_A}>{esc(m.group(0))}</a>')
         pos = m.end()
@@ -142,8 +146,29 @@ def _plain(s: str, tag_href, at_href=None, ctx: _Ctx | None = None) -> str:
 
 
 def _at(m, at_href) -> str:
-    href = at_href(m.group(1).lower())
-    return f'<a class="mention h-card u-url" href="{esc(href)}">@{m.group(1)}</a>' if href else m.group(0)
+    k = handles.key(m.group(1))
+    href = at_href(k) if k else None
+    if not href:
+        return m.group(0)
+    text, flag = handles.shown(k) if handles.kind(k) != "local" else (m.group(1), False)
+    return f'<a class="mention h-card u-url{" odd" if flag else ""}" href="{esc(href)}">@{esc(text)}</a>'
+
+
+def _mention_link(text: str, written: str, at_href) -> str:
+    """[text](@handle): the text, linked to whom the handle meant. Its handle shows on hover; beside
+    it too when the text reads like a handle that isn't it, and it's flagged when either the text
+    mixes scripts or the handle reads like another (`coulomb.handles.odd`, `shown`)."""
+    k = handles.key(written)
+    href = at_href(k) if k and at_href is not None else None
+    label = _plain(text, None)
+    if not href:
+        return label
+    seen, flag = handles.shown(k) if handles.kind(k) != "local" else (k, False)
+    said = handles.key(text.strip().removeprefix("@"))  # (text that reads as a handle: @bob, bob@host, a.example)
+    beside = said is not None and said != k and (text.strip().startswith("@") or handles.kind(said) != "local")
+    cls = "mention h-card u-url" + (" odd" if flag or handles.odd(text) else "")
+    return (f'<a class="{cls}" href="{esc(href)}" title="@{esc(seen)}">{label}</a>'
+            + (f' <span class=handle>(@{esc(seen)})</span>' if beside else ""))
 
 
 def render_text(text: str, tag_href=None, _depth: int = 0, at_href=None, features=(), image=None,

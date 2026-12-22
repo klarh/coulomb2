@@ -687,7 +687,8 @@ class Gallery:
         return core_mentions.handles(people)
 
     def _mentions(self, text: str, keep: dict[str, bytes] | None = None) -> tuple[list[bytes], dict]:
-        return core_mentions.resolve(text, self.handles, keep)
+        mb = self._microblog()
+        return core_mentions.resolve(text, self.handles, keep, mb.lookup_handle if mb is not None else None)
 
     # --- notifications ------------------------------------------------------------------------
     #
