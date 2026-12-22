@@ -1655,7 +1655,12 @@
       on = i;
       [...box.children].forEach((li, j) => li.setAttribute("aria-selected", j === i ? "true" : "false"));
       ta.setAttribute("aria-activedescendant", "mention-" + i);
-      box.children[i].scrollIntoView({block: "nearest"});
+      // (within the list only: scrollIntoView would scroll the page too, and a phone then drops
+      // its keyboard with the box gone from view)
+      const li = box.children[i];
+      if (li.offsetTop < box.scrollTop) box.scrollTop = li.offsetTop;
+      else if (li.offsetTop + li.offsetHeight > box.scrollTop + box.clientHeight)
+        box.scrollTop = li.offsetTop + li.offsetHeight - box.clientHeight;
     }
     function show(list) {
       if (!list.length) return hide();
@@ -1665,6 +1670,7 @@
         box.className = "mention-list";
         box.id = "mention-list";
         box.setAttribute("role", "listbox");
+        box.style.top = box.style.left = "0";  // (placed before it's shown: never at the page's end)
         box.addEventListener("pointerdown", ev => ev.preventDefault());  // (the box keeps focus)
         box.addEventListener("mousedown", ev => ev.preventDefault());
         box.addEventListener("click", ev => {
@@ -1685,8 +1691,8 @@
       }));
       ta.setAttribute("aria-controls", "mention-list");
       ta.setAttribute("aria-expanded", "true");
-      mark(0);
       place();
+      mark(0);
     }
     function take(i) {
       const p = got[i], t = ta && token(ta);
