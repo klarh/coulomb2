@@ -384,7 +384,7 @@ class Web:
                  background: bool = True, sync_every: float = SYNC_EVERY_S, apps=tuple(PARTS),
                  browser_device: bool = False, pyodide: str = PYODIDE_CDN, archive_opener: list[str] | None = None,
                  placement=None, bus=None, publish_delay: float | None = None, build: str | None = None,
-                 public_pages: bool = False):
+                 public_pages: bool = False, noindex: bool = False):
         """browser_device: pages run each account's browser device (C.L.7: a
         SharedWorker with Pyodide from `pyodide`, a URL ending in /).
         archive_opener: a command of the version that opens accounts moved
@@ -395,7 +395,8 @@ class Web:
         after it, in the background (None: before its page is served; a
         server runs with PUBLISH_DELAY_S).
         build: what pages say they're drawn by (`page_build`, by default).
-        public_pages: anyone may read what's public here without signing in (web_public)."""
+        public_pages: anyone may read what's public here without signing in (web_public).
+        noindex: its pages and images ask search engines not to index them (X-Robots-Tag)."""
         self.build = build or page_build()
         self.archive_opener = archive_opener
         self.publish_delay = publish_delay
@@ -409,6 +410,9 @@ class Web:
         self.host = roles.get("/host")
         self._local = (public_url,) + ((self.host.sites_url,) if self.host is not None else ())
         self.html_headers = dict(HTML_HEADERS)
+        self.noindex = noindex
+        if noindex:
+            self.html_headers["X-Robots-Tag"] = NOINDEX
         if self.host is not None and self.host.separate:  # (images straight from the sites' own address)
             u = urllib.parse.urlsplit(self.host.sites_url)
             self.html_headers["Content-Security-Policy"] = HTML_HEADERS["Content-Security-Policy"].replace(
@@ -2736,6 +2740,7 @@ def _emoji_json() -> bytes:
                       ensure_ascii=False, separators=(",", ":")).encode()
 
 
+NOINDEX = "noindex, nofollow"  # (--web-noindex: search engines leave these pages out)
 HTML_HEADERS = {"Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store",
                 "X-Frame-Options": "DENY", "X-Content-Type-Options": "nosniff", "Referrer-Policy": "same-origin",
                 "Content-Security-Policy": "default-src 'none'; style-src 'self'; script-src 'self'; "

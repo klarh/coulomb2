@@ -414,6 +414,8 @@ here without signing in: Everyone, articles, people's pages, posts and their
 replies, the gallery and the rooms this server lists. These pages are
 read-only, a page at a time, from the server's directory (no account's mutes
 or circles). What the server doesn't carry isn't shown. It's off by default.
+`--web-noindex` (`[web] noindex = true`) asks search engines to leave the
+pages and their images out (`X-Robots-Tag: noindex, nofollow`).
 
 Both the web and the app show one list of chats, most recent activity first,
 marked 🔒 (end-to-end encrypted: people and groups) or 🌐 (anyone can read it:

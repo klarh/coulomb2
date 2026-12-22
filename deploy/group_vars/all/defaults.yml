@@ -15,6 +15,8 @@ coulomb_open_signup: false   # the content host takes anyone, no invite needed
 coulomb_quota_mb: 1024
 coulomb_web: true            # the browser front end at /app/
 coulomb_web_remember_days: 30
+coulomb_web_public: false    # anyone may read what's public here without signing in
+coulomb_web_noindex: false   # the web pages ask search engines not to index them
 coulomb_owners: []           # identities with every moderation power (/app/admin)
 coulomb_workers: 0           # N worker processes behind a router; 0 = one process
 coulomb_cdn: ""              # "cloudflare:ZONE_ID" or "bunny" (needs coulomb_cdn_token)

@@ -75,6 +75,11 @@ class Public:
             self._me = self.dir.run(lambda app: app.me)
         return self._me
 
+    def _media_headers(self) -> dict:
+        from .hosted import NOINDEX
+
+        return {**MEDIA_HEADERS, **({"X-Robots-Tag": NOINDEX} if self.web.noindex else {})}
+
     def hidden(self, oid: bytes) -> bool:
         mod = self.web.host.mod
         return mod is not None and mod.withheld_object(oid) is not None
@@ -252,7 +257,7 @@ class Public:
         raw = self.dir.blob(oid)
         if raw is None:
             return NOT_FOUND
-        return 200, {"Content-Type": sniff(raw) or "application/octet-stream", **MEDIA_HEADERS}, raw
+        return 200, {"Content-Type": sniff(raw) or "application/octet-stream", **self._media_headers()}, raw
 
     # --- the gallery ------------------------------------------------------------------------
 
@@ -444,4 +449,4 @@ class Public:
             return NOT_FOUND
         data, mime = got
         return 200, {"Content-Type": mime if mime.startswith("image/") else "application/octet-stream",
-                     **MEDIA_HEADERS}, data
+                     **self._media_headers()}, data

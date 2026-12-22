@@ -13,6 +13,11 @@ coulomb_owners: []
 # Whether anyone may sign up without an invite.
 coulomb_open_signup: false
 coulomb_quota_mb: 1024
+# Whether anyone may read what's public here (Everyone, people's pages, the
+# gallery, listed rooms) without signing in; and whether search engines are
+# asked to leave the pages out.
+coulomb_web_public: false
+coulomb_web_noindex: false
 
 # Published sites live in a public B2 bucket. Make the bucket (public), and
 # an application key that can only reach it.

@@ -115,3 +115,25 @@ def test_what_isnt_carried_isnt_shown(site):
     mod.act(None, "suspend", "identity", alice, "Rule 1")
     assert "Not available on this server." in v.get("/@alice")[1]
     assert "post 1" not in v.get("/app/everyone")[1]
+
+
+def test_noindex_when_asked(tmp_path):
+    from coulomb.serve import respond
+
+    s = Server(tmp_path, apps=("social", "gallery"), public_pages=True, noindex=True)
+    try:
+        a = Browser(s)
+        a.post("/app/signup", name="alice", password="correct horse")
+        a.post("/app/gallery/post", text="a dot", alt="the dot", files=[("dot.png", PNG)])
+        s.web.sync_all(wait=True)
+        _, h, page = respond(s.roles, "GET", "/app/gallery", b"", {}, s.web)
+        assert h["X-Robots-Tag"] == "noindex, nofollow"
+        src = re.search(r"<img class='[^']*' src='([^']+)'", page.decode()).group(1)
+        assert respond(s.roles, "GET", src, b"", {}, s.web)[1]["X-Robots-Tag"] == "noindex, nofollow"
+    finally:
+        s.web.stop()
+    s = Server(tmp_path / "2", public_pages=True)
+    try:
+        assert "X-Robots-Tag" not in respond(s.roles, "GET", "/app/everyone", b"", {}, s.web)[1]
+    finally:
+        s.web.stop()

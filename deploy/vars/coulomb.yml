@@ -30,6 +30,8 @@ coulomb_config_base:
     enabled: "{{ coulomb_web | bool }}"
     dir: "{{ coulomb_state }}/web"
     remember_days: "{{ coulomb_web_remember_days | int }}"
+    public: "{{ coulomb_web_public | bool }}"
+    noindex: "{{ coulomb_web_noindex | bool }}"
   sites: "{{ coulomb_sites_config }}"
 
 coulomb_config: "{{ coulomb_config_base | combine(coulomb_config_extra, recursive=True) }}"
