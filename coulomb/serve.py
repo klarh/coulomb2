@@ -217,6 +217,7 @@ def moderation_of(roles: dict[str, Service]):
 
 
 WELL_KNOWN = "/.well-known/coulomb.json"
+SECURITY_TXT = "/.well-known/security.txt"
 HANDLE_PATH = "/.well-known/coulomb-handle"  # (coulomb.handles.WELL_KNOWN)
 
 
@@ -359,6 +360,9 @@ def _respond(roles, method, path, body, headers, web, info):
         return 200, {"Content-Type": "text/html; charset=utf-8", "Referrer-Policy": "no-referrer"}, (
             b"<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width'>"
             b"<title>Coulomb invite</title><p>Open this link in the Coulomb app.</p>")
+    if path == SECURITY_TXT and getattr(web, "security_contact", None):
+        return 200, {"Content-Type": "text/plain; charset=utf-8", "Cache-Control": "max-age=3600"}, \
+            web.security_txt().encode() if method == "GET" else b""
     if path == WELL_KNOWN and info is not None:
         if method not in ("GET", "HEAD"):
             return 405, {"Allow": "GET", **CORS}, b""
@@ -663,6 +667,7 @@ CONFIG = {
     "web": {"enabled": ("web", bool), "dir": ("web_dir", str), "remember_days": ("web_remember_days", int),
             "apps": ("web_apps", list), "browser_device": ("web_browser_device", bool),
             "public": ("web_public", bool), "noindex": ("web_noindex", bool),
+            "pages": ("web_pages", str), "security_contact": ("web_security_contact", str),
             "pyodide": ("web_pyodide", str), "archive_opener": ("archive_opener", str)},
     "tls": {"cert": ("tls_cert", str), "key": ("tls_key", str)},
     "apns": {"key": ("apns_key", str), "key_id": ("apns_key_id", str), "team": ("apns_team", str),
@@ -681,7 +686,7 @@ CONFIG = {
                   "search_max_posts": ("search_max_posts", int), "search_max_mb": ("search_max_mb", int),
                   "search_fetch": ("search_fetch", int), "search_qps": ("search_qps", int)},
 }
-PATHS = {"key", "web_dir", "sites_copy", "sites_spool", "tls_cert", "tls_key", "apns_key", "fcm_account", "agg_dir"}  # (relative to the config file's folder)
+PATHS = {"key", "web_dir", "web_pages", "sites_copy", "sites_spool", "tls_cert", "tls_key", "apns_key", "fcm_account", "agg_dir"}  # (relative to the config file's folder)
 
 
 def platform_senders(apns_key: str | None = None, apns_key_id: str | None = None, apns_team: str | None = None,
@@ -750,6 +755,18 @@ def load_config(path: str) -> dict:
             if not on:
                 raise ConfigError(f"{path}: [roles] turns every role off")
             out["roles"] = ",".join(on)
+            continue
+        if table == "text":  # (the operator's words on some pages: coulomb_app.server_text)
+            from coulomb_app.server_text import TEXTS
+
+            if not isinstance(items, dict):
+                raise ConfigError(f"{path}: [text] is a table of name = \"Markdown\"")
+            for k, v in items.items():
+                if k not in TEXTS:
+                    raise ConfigError(f"{where('text', k)}: no such text (texts: {', '.join(TEXTS)})")
+                if not isinstance(v, str):
+                    raise ConfigError(f"{where('text', k)} must be text")
+            out["web_text"] = [f"{k}={v}" for k, v in items.items() if v.strip()]
             continue
         scope, pairs = (table, items) if isinstance(items, dict) else ("", {table: items})
         if scope not in CONFIG:
@@ -842,6 +859,14 @@ def parse_args(argv=None):
                         "people's pages, posts, the gallery and listed rooms, read-only")
     p.add_argument("--web-noindex", action="store_true",
                    help="--web's pages and images ask search engines not to index them (X-Robots-Tag)")
+    p.add_argument("--web-text", action="append", default=None, metavar="NAME=MARKDOWN",
+                   help="the operator's words on one of --web's pages (names: coulomb_app.server_text.TEXTS; "
+                        "in the config file, [text]); repeatable")
+    p.add_argument("--web-pages", metavar="DIR", default=None,
+                   help="the server's own pages for --web: about.md, rules.md, terms.md, privacy.md, contact.md "
+                        "(whichever there are), linked from every page's foot")
+    p.add_argument("--web-security-contact", metavar="URI", default=None,
+                   help="/.well-known/security.txt's Contact (mailto:… or https://…)")
     p.add_argument("--web-pyodide", metavar="URL", default=None,
                    help="where --web-browser-device pages load Pyodide from (a URL ending in /; default: jsDelivr, its files checked against pinned hashes)")
     p.add_argument("--quota-mb", type=int, default=1024, help="bytes per site on the content host, in MB")
@@ -1626,7 +1651,9 @@ def main(argv=None):  # pragma: no cover -- a server entry point
 
             web = Web(roles, a.public_url, web_dir(a), a.web_remember_days, apps=apps,
                       browser_device=bool(a.web_browser_device), publish_delay=PUBLISH_DELAY_S,
-                      public_pages=bool(a.web_public), noindex=bool(a.web_noindex), **extra)
+                      public_pages=bool(a.web_public), noindex=bool(a.web_noindex),
+                      texts=dict(x.split("=", 1) for x in a.web_text or () if "=" in x), pages=a.web_pages,
+                      security_contact=a.web_security_contact, **extra)
         except ValueError as e:
             raise SystemExit(f"coulomb-serve: --web-apps: {e}") from None
         print(f"\nin a browser (no app needed): {a.public_url}app/", flush=True)
@@ -1637,6 +1664,8 @@ def main(argv=None):  # pragma: no cover -- a server entry point
               f"{len(agg.trusted.hops['seeds']) if agg.trusted.hops else 0} seeds, {len(agg.trusted.lists)} lists "
               f"(identities that consented only)", flush=True)
     info = server_info(roles, a.public_url, a.open, web is not None)
+    if web is not None and web.text.links():  # (the server's own pages: its rules, terms and so on)
+        info["pages"] = web.text.links()
     print(f"what it offers: {a.public_url}{WELL_KNOWN.lstrip('/')}", flush=True)
     if a.dev:
         print(f"\ndev server: everything is in {a.dev} (delete it to start over). More invites:\n"

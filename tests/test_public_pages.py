@@ -175,3 +175,42 @@ def test_someone_out_of_the_public_index(site):
     s.web.sync_all(wait=True)
     assert "post 2" in v.get("/app/everyone")[1] and "X-Robots-Tag" not in host.serve("alice/")[1]
     assert "noindex" not in host.serve("alice/")[2].decode()
+
+
+def test_the_operators_words(tmp_path):
+    """[text] and the pages folder (server_text): nothing unless set; then on their pages, and
+    the pages linked from every page's foot."""
+    from coulomb.serve import SECURITY_TXT, respond
+
+    s = Server(tmp_path, public_pages=True)
+    try:
+        page = Browser(s).get("/app/")[1]
+        assert "server-text" not in page and "<footer" not in page
+        assert Browser(s).get("/app/about/rules")[1].count("Sign in") >= 1  # (no such page: the welcome)
+        assert respond(s.roles, "GET", SECURITY_TXT, b"", {}, s.web)[0] == 404
+    finally:
+        s.web.stop()
+    pages = tmp_path / "pages"
+    pages.mkdir()
+    (pages / "rules.md").write_text("# Rules\n\n1. Be **kind**\n2. See [the terms](/app/about/terms)\n")
+    (pages / "terms.md").write_text("Terms here.\n")
+    s = Server(tmp_path / "2", public_pages=True, web_extra={
+        "texts": {"welcome": "Hi from **here**", "banner": "Down Sunday", "footer": "Run by @alice",
+                  "visitors": "Look around"},
+        "pages": str(pages), "security_contact": "mailto:abuse@example.com"})
+    try:
+        v = Browser(s)
+        page = v.get("/app/")[1]
+        assert "Hi from <strong>here</strong>" in page or "Hi from <b>here</b>" in page
+        assert "Down Sunday" in page and "<a href=/app/about/rules>Rules</a> · <a href=/app/about/terms>Terms</a>" in page
+        assert "Privacy" not in page and "Run by" in page
+        st, page = v.get("/app/about/rules")
+        assert st == 200 and "<h2>Rules</h2>" in page and "kind" in page and s.web.public + "app/about/terms" in page
+        assert "Look around" in v.get("/app/everyone")[1]
+        st, _h, body = respond(s.roles, "GET", SECURITY_TXT, b"", {}, s.web)
+        assert st == 200 and b"Contact: mailto:abuse@example.com" in body and b"Expires: " in body
+        a = Browser(s)
+        a.post("/app/signup", name="alice", password="correct horse")
+        assert "Down Sunday" in a.get("/app/")[1] and "Rules</a>" in a.get("/app/settings")[1]
+    finally:
+        s.web.stop()

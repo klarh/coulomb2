@@ -238,7 +238,7 @@ def test_every_flag_has_a_setting(tmp_path, monkeypatch):
     monkeypatch.setattr(argparse.ArgumentParser, "parse_args", grab)
     with pytest.raises(SystemExit):
         serve.parse_args([])
-    settable = {d for t in serve.CONFIG.values() for d, _ in t.values()} | {"roles", "host", "port"}
+    settable = {d for t in serve.CONFIG.values() for d, _ in t.values()} | {"roles", "host", "port", "web_text"}
     one_run = {"config", "check_config", "dev", "invite", "worker_id", "listen_unix", "sites_unix"}
     assert set(dests) - settable - one_run == set()
     f = _toml(tmp_path, '[roles]\nhost = true\nquery = true\n[aggregate]\ntrust_local = true\nsearch_days = 7\n'
@@ -246,6 +246,11 @@ def test_every_flag_has_a_setting(tmp_path, monkeypatch):
     got = serve.load_config(f)
     assert got["roles"] == "host,query" and got["trust_local"] and got["search_days"] == 7
     assert got["labeler"] == ["c1i=https://x.example/"] and got["agg_dir"] == str(tmp_path / "agg")
+    f = _toml(tmp_path, '[text]\nwelcome = """Hi\n\nthere"""\nfooter = ""\n[web]\npages = "pages"')
+    got = serve.load_config(f)
+    assert got["web_text"] == ["welcome=Hi\n\nthere"] and got["web_pages"] == str(tmp_path / "pages")
+    with pytest.raises(serve.ConfigError, match="no such text"):
+        serve.load_config(_toml(tmp_path, '[text]\nwelcom = "x"'))
 
 
 def test_admin_commands_read_the_config(tmp_path, capsys):

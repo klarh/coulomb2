@@ -289,6 +289,35 @@ coulomb_config_extra:
 A list replaces the generated one (it isn't added to). `./run setup` writes
 the file; the service checks it as it starts (`coulomb-serve --check-config`).
 
+## Your words on the pages
+
+`coulomb_web_texts` holds short texts in Markdown for some of the web pages:
+the sign-in page, the sign-up form, a banner, the foot of every page, the
+report form and so on (the list, with where each shows, is in
+`group_vars/all/defaults.yml`). They're all empty to start with, and an empty
+one shows nothing. Set the ones you want in your host's vars:
+
+```yaml
+coulomb_web_texts:
+  welcome: |
+    A small server for friends and family.
+
+    Ask for an invite at [the contact page](/app/about/contact).
+  footer: "Run by @matthew"
+```
+
+Longer pages go in a folder next to your inventory, named in
+`coulomb_web_pages_src`: `about.md`, `rules.md`, `terms.md`, `privacy.md`
+and `contact.md`, whichever you write. Each is served at `/app/about/<name>`
+and linked from the foot of every page, and listed in
+`/.well-known/coulomb.json`. A changed file shows without a restart; a file
+removed here stays on the server until you delete it there.
+`coulomb_web_security_contact` (an email as `mailto:…`, or a URL) adds
+`/.well-known/security.txt`.
+
+Links to the server's own pages can start with `/`. `@name` links to that
+person's page.
+
 ## What isn't here yet
 
 - PostgreSQL: the store is SQLite in `/var/lib/coulomb`.

@@ -1624,6 +1624,115 @@
   });
   document.addEventListener("submit", ev => unpreview(ev.target), true);
 
+  // --- @mentions suggested as they're typed (a compose box's [data-mention]; POST /app/mentions:
+  // who an @handle may mean, the people it would link). Arrows choose, Enter or Tab takes, Escape
+  // closes; a tap takes one without the box losing focus (the phone's keyboard stays up).
+  (() => {
+    const AT = /(?:^|[^\w@/])@([\w.-]{0,64})$/;
+    let ta = null, box = null, got = [], on = -1, timer = 0, asked = 0;
+    const token = t => {
+      if (t.selectionStart !== t.selectionEnd) return null;
+      const m = AT.exec(t.value.slice(0, t.selectionStart));
+      return m ? {q: m[1], from: t.selectionStart - m[1].length - 1} : null;
+    };
+    function hide() {
+      clearTimeout(timer);
+      asked++;
+      if (box) box.remove();
+      box = null; got = []; on = -1;
+      if (ta) { ta.setAttribute("aria-expanded", "false"); ta.removeAttribute("aria-activedescendant"); }
+    }
+    function place() {
+      if (!box || !ta || !ta.isConnected) return hide();
+      const r = ta.getBoundingClientRect(), vv = window.visualViewport;
+      const bottom = vv ? vv.offsetTop + vv.height : innerHeight, top = vv ? vv.offsetTop : 0;
+      box.style.left = scrollX + Math.max(4, r.left) + "px";
+      box.style.width = Math.max(200, Math.min(r.width, 380)) + "px";
+      const h = box.offsetHeight, up = r.bottom + h + 4 > bottom && r.top - h - 4 >= top;
+      box.style.top = scrollY + (up ? r.top - h - 2 : r.bottom + 2) + "px";
+    }
+    function mark(i) {
+      on = i;
+      [...box.children].forEach((li, j) => li.setAttribute("aria-selected", j === i ? "true" : "false"));
+      ta.setAttribute("aria-activedescendant", "mention-" + i);
+      box.children[i].scrollIntoView({block: "nearest"});
+    }
+    function show(list) {
+      if (!list.length) return hide();
+      got = list;
+      if (!box) {
+        box = document.createElement("ul");
+        box.className = "mention-list";
+        box.id = "mention-list";
+        box.setAttribute("role", "listbox");
+        box.addEventListener("pointerdown", ev => ev.preventDefault());  // (the box keeps focus)
+        box.addEventListener("mousedown", ev => ev.preventDefault());
+        box.addEventListener("click", ev => {
+          const li = ev.target.closest("li");
+          if (li) take(+li.dataset.i);
+        });
+        document.body.append(box);
+      }
+      box.replaceChildren(...list.map((p, i) => {
+        const li = document.createElement("li"), b = document.createElement("b"), s = document.createElement("span");
+        li.id = "mention-" + i;
+        li.dataset.i = i;
+        li.setAttribute("role", "option");
+        b.textContent = p.name;
+        s.textContent = "@" + p.handle;
+        li.append(b, " ", s);
+        return li;
+      }));
+      ta.setAttribute("aria-controls", "mention-list");
+      ta.setAttribute("aria-expanded", "true");
+      mark(0);
+      place();
+    }
+    function take(i) {
+      const p = got[i], t = ta && token(ta);
+      if (!p || !t) return hide();
+      const end = ta.selectionStart;
+      hide();
+      ta.setRangeText("@" + p.handle + " ", t.from, end, "end");
+      ta.dispatchEvent(new Event("input", {bubbles: true}));  // (kept as typed: restore; and this closes)
+      ta.focus();
+    }
+    function ask(t) {
+      const n = ++asked, form = ta.form;
+      const body = new URLSearchParams({csrf: (form && form.elements.csrf || {}).value || "", q: t.q});
+      clearTimeout(timer);
+      timer = setTimeout(async () => {
+        try {
+          const res = await fetch(A + "mentions", {method: "POST", body, headers: H, credentials: "same-origin"});
+          const list = res.ok && (res.headers.get("content-type") || "").startsWith("application/json") ? await res.json() : [];
+          if (n === asked && document.activeElement === ta) show(Array.isArray(list) ? list : []);
+        } catch { if (n === asked) hide(); }
+      }, 120);
+    }
+    document.addEventListener("input", ev => {
+      const t = ev.target;
+      if (!t.matches || !t.matches("textarea[data-mention]")) return;
+      if (ta !== t) { hide(); ta = t; ta.setAttribute("aria-autocomplete", "list"); }
+      const tok = token(t);
+      if (tok) ask(tok); else hide();
+    });
+    document.addEventListener("keydown", ev => {
+      if (!box || ev.target !== ta || ev.isComposing) return;
+      const k = ev.key;
+      if (k === "ArrowDown" || k === "ArrowUp") mark((on + (k === "ArrowDown" ? 1 : got.length - 1)) % got.length);
+      else if ((k === "Enter" || k === "Tab") && !ev.shiftKey && !ev.ctrlKey && !ev.metaKey && on >= 0) take(on);
+      else if (k === "Escape") hide();
+      else return;
+      ev.preventDefault();
+      ev.stopImmediatePropagation();
+    }, true);
+    document.addEventListener("selectionchange", () => { if (box && document.activeElement === ta && !token(ta)) hide(); });
+    document.addEventListener("focusout", ev => { if (ev.target === ta) setTimeout(() => { if (document.activeElement !== ta) hide(); }, 150); });
+    addEventListener("resize", place);
+    addEventListener("scroll", () => { if (box) place(); }, {passive: true});
+    if (window.visualViewport) visualViewport.addEventListener("resize", () => { if (box) place(); });
+  })();
+
   document.addEventListener("visibilitychange", () => { if (!document.hidden && stale) refresh(); });
   setInterval(() => { if (stale) refresh(); }, 3000);
 

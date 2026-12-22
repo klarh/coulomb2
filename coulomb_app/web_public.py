@@ -183,7 +183,7 @@ class Public:
         got, older = self.dir.everyone(self.me, set(self.dir.unlisted), PAGE, before)
         here = "/app/everyone" + (f"?before={before.hex()}" if before else "")
         pager = _pager("/app/everyone", bool(before), older.hex() if older else None)
-        return (self._cards(got, here) or ("<p class=muted>No older posts.</p>" if before else
+        return ("" if before else self.web.text.html("visitors")) + (self._cards(got, here) or ("<p class=muted>No older posts.</p>" if before else
                                            "<p class=muted>Nothing here yet.</p>")) + pager
 
     def _articles(self, query: dict) -> str:

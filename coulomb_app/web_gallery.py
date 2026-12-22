@@ -396,7 +396,7 @@ class Gallery(Part):
         place = f"Add a caption for {name}" if circle else "Add a caption"
         return (f"<form method=post action=/app/gallery/post enctype=multipart/form-data class=compose id=compose "
                 f"data-outbox>{csrf(sess)}<input type=hidden name=back value='{_e(back)}'>"
-                f"<textarea name=text rows=2 maxlength=2200 placeholder='{_e(place)}'></textarea>"
+                f"<textarea name=text data-mention rows=2 maxlength=2200 placeholder='{_e(place)}'></textarea>"
                 f"{pics_list()}{web_look.image_template()}{web_look.gallery_fields()}"
                 f"<div class=compose-bar>{pics_button(most=IMAGES_MAX)}{where}{preview_button_gallery()}"
                 "<button>Post</button></div></form>")
@@ -509,7 +509,7 @@ class Gallery(Part):
         hidden = f"<input type=hidden name=reply_to value='{_e(reply_to)}'>" if reply_to else ""
         return (f"<form method=post action=/app/gallery/comment class=compose data-outbox>{csrf(sess)}"
                 f"<input type=hidden name=on value='{_e(on)}'><input type=hidden name=back value='{_e(back)}'>{hidden}"
-                f"<textarea name=text rows=2 maxlength=2000 required placeholder="
+                f"<textarea name=text data-mention rows=2 maxlength=2000 required placeholder="
                 f"'{'Write an answer' if reply_to else 'Add a comment'}'></textarea>"
                 f"<div class=compose-bar>{preview_button_gallery()}"
                 f"<button>{'Answer' if reply_to else 'Comment'}</button></div></form>")
@@ -584,7 +584,7 @@ class Gallery(Part):
             if c["mine"] and editing == ci:
                 text = (f"<form method=post action=/app/gallery/edit-comment class=compose>{csrf(sess)}"
                         f"<input type=hidden name=id value='{_e(ci)}'><input type=hidden name=back value='{_e(here)}'>"
-                        f"<textarea name=text rows=2 maxlength=2000 required autofocus>{_e(c['text'])}</textarea>"
+                        f"<textarea name=text data-mention rows=2 maxlength=2000 required autofocus>{_e(c['text'])}</textarea>"
                         f"<div class=compose-bar>{preview_button_gallery()}<button>Save</button> "
                         f"<a href='{_e(here)}#{anchor}'>Cancel</a></div></form>")
             else:
@@ -628,7 +628,7 @@ class Gallery(Part):
         pics = web_look.edit_images(v["images"], own, lambda i, im: _img(im, lazy=False))
         return (f"<form method=post action=/app/gallery/edit class=compose>{csrf(sess)}"
                 f"<input type=hidden name=id value='{_e(eid)}'><input type=hidden name=back value='{_e(back)}'>"
-                f"<textarea name=text rows=3 maxlength=2200 autofocus>{_e(v['caption'])}</textarea>"
+                f"<textarea name=text data-mention rows=3 maxlength=2200 autofocus>{_e(v['caption'])}</textarea>"
                 f"{web_look.gallery_fields(v['hints'], folded=False)}{pics}"
                 f"<div class=compose-bar>{preview_button_gallery()}<button>Save</button> "
                 f"<a href='{_e(back)}'>Cancel</a></div></form>")
@@ -721,7 +721,8 @@ class Gallery(Part):
         mod = self.web.host.mod
         if mod is not None:  # (this server's moderators: coulomb.moderation)
             kinds = "".join(f"<option>{k}</option>" for k in mod.kinds if k != "appeal")
-            out += (f"<h2>To this server</h2><form method=post action=/app/reports/server>{csrf(sess)}"
+            out += (f"<h2>To this server</h2>{self.web.text.html('report')}"
+                    f"<form method=post action=/app/reports/server>{csrf(sess)}"
                     f"<input type=hidden name=subject value='{_e(eid)}'><input type=hidden name=back value='{_e(back)}'>"
                     f"<label>Kind <select name=kind>{kinds}</select></label>"
                     "<label>What's wrong <textarea name=text rows=3 maxlength=2000 required></textarea></label>"

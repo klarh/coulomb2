@@ -20,6 +20,26 @@ coulomb_web_noindex: false   # the web pages ask search engines not to index the
 coulomb_web_apps: [social, chat, gallery]   # the web front end's parts
 coulomb_web_browser_device: false           # pages run each account's browser device (C.L.7)
 coulomb_sites_cache_mb: 16   # sites' files read back from the bucket, kept in memory (per worker)
+# The operator's words on the web pages, in Markdown ("" for none; YAML's `|`
+# for several lines). Where each shows: coulomb_app/server_text.py, TEXTS.
+coulomb_web_texts:
+  welcome: ""      # the sign-in page, under the server's name
+  signup: ""       # the sign-up form
+  invite: ""       # the sign-in page opened from an invite link
+  closed: ""       # in the sign-up form's place, when sign-up needs an invite
+  moving: ""       # the "moving here" form
+  visitors: ""     # the top of Everyone, for those not signed in
+  banner: ""       # the top of every page
+  footer: ""       # the foot of every page
+  first_run: ""    # the page after signing up
+  report: ""       # the report forms
+  appeal: ""       # moderation notices, and a suspended account's page
+  account: ""      # Settings › Moving
+# A folder (on the machine running Ansible) of the server's own pages: about.md,
+# rules.md, terms.md, privacy.md, contact.md, whichever there are; each is
+# linked from every page's foot. "" for none.
+coulomb_web_pages_src: ""
+coulomb_web_security_contact: ""   # /.well-known/security.txt's Contact: mailto:… or https://…
 coulomb_owners: []           # identities with every moderation power (/app/admin)
 coulomb_workers: 0           # N worker processes behind a router; 0 = one process
 coulomb_cdn: ""              # "cloudflare:ZONE_ID" or "bunny" (needs coulomb_cdn_token)

@@ -36,6 +36,7 @@ class Directory:
         self.rooms = None
         self.listed: list[dict] = []
         self.unlisted: set[bytes] = set()  # (sites here whose profile says "index": false)
+        self.names: dict[bytes, str] = {}  # (what each site here is called: its profile's name)
         self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="web-directory")
         self.app: App | None = None
         self.errors: dict[bytes, str] = {}
@@ -117,14 +118,17 @@ class Directory:
         """Who asks not to be listed or indexed (their profiles: coulomb.profiles); and the host
         told, for their files (an owner changing it elsewhere, or before this server knew)."""
         names = {s["iid"]: s["name"] for s in self.host.sites()}
-        out = set()
+        out, called = set(), {}
         for iid in sites:
-            on = app.host.profiles.get(iid)["index"]
+            about = app.host.profiles.get(iid)
+            on = about["index"]
+            if about["name"]:
+                called[iid] = about["name"]
             if not on:
                 out.add(iid)
             if iid in names and self.host.unindexed(self.host.resolve(names[iid])) == on:
                 self.host.set_indexed(names[iid], on)
-        self.unlisted = out
+        self.unlisted, self.names = out, called
 
     def _rooms(self, app: App):
         if self.rooms is None:

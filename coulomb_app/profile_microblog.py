@@ -106,6 +106,13 @@ class MicroblogAPI:
         yet (half typed, it would name some other domain)."""
         return {h: identity_text(i) for h, i in self.app.resolve_mentions(text, typing=typing)[1].items()}
 
+    @api(read_only=True, needs="read-private")
+    def mention_options(self, prefix: str) -> list:
+        """Who an @handle being typed may mean (a compose box's suggestions): [{"handle",
+        "name", "identity"}]."""
+        return [{"handle": h, "name": name, "identity": identity_text(i)}
+                for h, name, i in self.app.mention_options(prefix)]
+
     @api(needs="post")
     def edit_post(self, eid: ObjectId, text: str | None = None, hints: dict | None = None,
                   images: list[dict] | None = None, title: str | None = None):

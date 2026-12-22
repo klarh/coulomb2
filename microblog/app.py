@@ -126,6 +126,7 @@ class Microblog:
         self.store = repo.store
         self.me = repo.iid
         self.directory = None  # (more people an @handle may mean: () -> {handle: identity}; a hosted server's)
+        self.directory_names = None  # (and what they're called: () -> {identity: display name})
         self.lookup_handle = None  # (others' handles, looked up: coulomb.handles.Checker.lookup; a server's)
         self._more_cache: dict[bytes, tuple[float, list]] = {}
         self._stranger_locs: dict[bytes, list[str]] = {}  # (where the query service said they live)
@@ -314,6 +315,28 @@ class Microblog:
         people = {iid: (locs, self.name(iid)) for iid, locs in self.following().items()}
         people[self.me] = (list(self.repo.authority.locations), self.name(self.me))
         return core_mentions.handles(people, self.directory() if self.directory else None)
+
+    def mention_options(self, prefix: str, n: int = 8) -> list[tuple[str, str, bytes]]:
+        """Who an @handle being typed may mean: [(handle, display name, identity)], whose handle or
+        display name starts with `prefix` -- only handles that mean one person (what
+        `resolve_mentions` would link), people I follow first."""
+        p = prefix.lower()
+        mine: dict[bytes, list[str]] = {}
+        for h, who in self.handles().items():
+            if len(who) == 1 and (iid := next(iter(who))) != self.me:
+                mine.setdefault(iid, []).append(h)
+        follows = set(self.following())
+        names = self.directory_names() if self.directory_names else {}
+        got = []
+        for iid, hs in mine.items():
+            name = names.get(iid) or self.host.profiles.get(iid)["name"] or ""  # (unknown: "")
+            hit = sorted(h for h in hs if h.startswith(p))
+            if not hit and not any(w.startswith(p) for w in name.lower().split()):
+                continue
+            plain = core_mentions.name_handle(name).lower()  # (the site's own name before the display name's)
+            handle = min(hit or hs, key=lambda h: ("@" in h, h == plain, len(h), h))
+            got.append(((iid not in follows, not hit, handle), (handle, name or handle, iid)))
+        return [x for _, x in sorted(got, key=lambda g: g[0])[:n]]
 
     def resolve_mentions(self, text: str, keep: dict[str, bytes] | None = None,
                          typing: bool = False) -> tuple[list[bytes], dict]:

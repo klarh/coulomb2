@@ -90,6 +90,16 @@
     group: root
     mode: "0600"
 
+- name: Copy the server's own pages (read as they change, no restart)
+  copy:
+    src: "{{ coulomb_web_pages_src | regex_replace('/*$', '/') }}"
+    dest: "{{ coulomb_root }}/pages/"
+    owner: root
+    group: root
+    mode: "0644"
+    directory_mode: "0755"
+  when: coulomb_web_pages_src | length > 0
+
 # Each switch goes to a "deploy": the release's code plus its own config and
 # secrets (deploys/X/etc), so switching back puts back the config that went
 # with the code. Write them to a fresh folder; coulomb-switch stage then makes

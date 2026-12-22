@@ -227,3 +227,27 @@ def test_text_mentions_still_parse_as_before():
 
     assert written("@bob, mail a@b.example, see https://x.example/@c") == ["bob"]
     assert re.search(r"@bob", render_text("@bob", at_href=lambda h: None))
+
+
+def test_who_an_at_may_mean(two):
+    """A compose box's suggestions (POST /app/mentions): handles that would link, by handle or
+    display name, never oneself."""
+    import json
+
+    s, a, _b = two
+    c = Browser(s)
+    c.post("/app/signup", name="cat", display="Bobby Tables", password="correct horse")
+    s.web.sync_all(wait=True)
+
+    def ask(q):
+        st, page = a.post("/app/mentions", q=q)
+        assert st == 200
+        return [x["handle"] for x in json.loads(page)]
+
+    assert ask("bo") == ["bob", "cat"]  # (cat: by its display name; a handle that starts so first)
+    assert ask("ca") == ["cat"] and ask("al") == [] and "bob" in ask("")
+    got = json.loads(a.post("/app/mentions", q="bob")[1])
+    assert got[0]["identity"] == identity_text(_iid(s, "bob"))
+    _, page = a.get("/app/")
+    assert "data-mention" in page
+    assert "application/json" not in Browser(s).post("/app/mentions", q="b")[1]  # (signed out: no)

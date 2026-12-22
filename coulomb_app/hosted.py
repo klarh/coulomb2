@@ -375,6 +375,7 @@ class Session:
         self.recovery: list[str] | None = None  # (shown once after signing up; never stored here)
         self.box_key: str | None = None  # (a new box backup key: shown once)
         self.invite: str | None = None  # (a new invite's link, made by an admin: shown once)
+        self.greet = False  # (just signed up: the page after says the operator's first_run text)
 
 
 class Web:
@@ -384,7 +385,8 @@ class Web:
                  background: bool = True, sync_every: float = SYNC_EVERY_S, apps=tuple(PARTS),
                  browser_device: bool = False, pyodide: str = PYODIDE_CDN, archive_opener: list[str] | None = None,
                  placement=None, bus=None, publish_delay: float | None = None, build: str | None = None,
-                 public_pages: bool = False, noindex: bool = False):
+                 public_pages: bool = False, noindex: bool = False, texts: dict | None = None,
+                 pages: str | None = None, security_contact: str | None = None):
         """browser_device: pages run each account's browser device (C.L.7: a
         SharedWorker with Pyodide from `pyodide`, a URL ending in /).
         archive_opener: a command of the version that opens accounts moved
@@ -411,6 +413,10 @@ class Web:
         self._local = (public_url,) + ((self.host.sites_url,) if self.host is not None else ())
         self.html_headers = dict(HTML_HEADERS)
         self.noindex = noindex
+        from .server_text import ServerText
+
+        self.text = ServerText(public_url, texts, pages)  # (the operator's words, and pages)
+        self.security_contact = security_contact
         if noindex:
             self.html_headers["X-Robots-Tag"] = NOINDEX
         if self.host is not None and self.host.separate:  # (images straight from the sites' own address)
@@ -868,6 +874,10 @@ class Web:
                 return self._report(method, form, sess, query, headers.get(PEER))
             if method == "POST":
                 return self._post(route, form, files, sess)
+            if route.startswith("about/") and method in ("GET", "HEAD"):  # (the server's own pages)
+                got = self.text.page(route[6:])
+                if got is not None:
+                    return self._page(sess, got[0], f"<article class='server-page text'>{got[1]}</article>")
             if sess is None and self.visitors is not None and method in ("GET", "HEAD"):
                 out = self.visitors.page(route, query)  # (what anyone may read here)
                 if out is not None:
@@ -916,7 +926,8 @@ class Web:
             keys, sess.recovery = sess.recovery, None  # (once: this server keeps no copy)
             if not keys:
                 return 303, {"Location": "/app/"}, b""
-            return self._page(sess, "Your recovery key", (
+            greet, sess.greet = self.text.html("first_run") if sess.greet else "", False
+            return self._page(sess, "Your recovery key", greet + (
                 "<h2>Your recovery key</h2><p>It takes your identity back from this server, or anywhere else, "
                 "if you lose access. Write it down and keep it offline. It isn't kept here and can't be shown again."
                 f"</p><pre class=key>{_e(' '.join(keys))}</pre><p><a href=/app/>I've written it down</a></p>"))
@@ -986,6 +997,8 @@ class Web:
             return self._logout(sess, acct)
         if route == "preview":
             return self._preview(acct, form)
+        if route == "mentions":
+            return self._mention_options(acct, form)
         if route == "archive/export":
             return self._export_archive(acct, sess, form)
         if route == "archive/export/part":
@@ -1063,6 +1076,24 @@ class Web:
         if whose[route] is not None:
             whose[route].acted(route, form, acct)
         return 303, {"Location": acted(got, msg, form, sess)}, b""
+
+    def security_txt(self) -> str:
+        """/.well-known/security.txt (RFC 9116): whom to tell about a security problem here."""
+        from datetime import UTC, datetime, timedelta
+
+        expires = (datetime.now(UTC) + timedelta(days=365)).strftime("%Y-%m-%dT00:00:00Z")
+        policy = self.text.links().get("contact")
+        return (f"Contact: {self.security_contact}\nExpires: {expires}\n"
+                + (f"Policy: {policy}\n" if policy else "") + f"Canonical: {self.public}.well-known/security.txt\n")
+
+    def _mention_options(self, acct: Account, form: dict):
+        """Who an @handle being typed may mean (app.js: a compose box's suggestions), as JSON."""
+        q = (form.get("q") or "").strip().lstrip("@")[:64]
+        try:
+            got = acct.run(lambda: acct.p.mention_options(q)) if self._part("social") else []
+        except Exception:  # noqa: BLE001 -- (keys only in the browser, say: no suggestions)
+            got = []
+        return 200, {"Content-Type": "application/json", "Cache-Control": "no-store"}, json.dumps(got).encode()
 
     def _preview(self, acct: Account, form: dict):
         """A draft as it will be shown (microblog.text, as posts and messages are drawn): for
@@ -1147,7 +1178,13 @@ class Web:
             sites = [s for s in host.sites() if s["published"] and s.get("iid")]
             return {**{s["name"]: s["iid"] for s in sites}, **({f"{s['name']}@{at}": s["iid"] for s in sites} if at else {})}
 
+        def names():
+            social = self._part("social")
+            d = getattr(social, "directory", None) or (self.visitors.dir if self.visitors is not None else None)
+            return d.names if d is not None else {}
+
         acct.p.app.directory = directory
+        acct.p.app.directory_names = names
         acct.p.app.lookup_handle = self.handles.lookup  # (others' handles: looked up, a few a post)
         mod = self.host.mod
         if mod is None:
@@ -1174,7 +1211,7 @@ class Web:
         if acct is not None:
             self._unload(acct)
         return 200, {"Content-Type": "text/html; charset=utf-8", "Set-Cookie": self._cookie("", 0)}, \
-            self._page(None, "Coulomb", self._suspension_note(d))[2]
+            self._page(None, "Coulomb", self._suspension_note(d) + self.text.html("appeal"))[2]
 
     def _report(self, method: str, form: dict, sess: Session | None, query: dict, address: str | None = None):
         """Anyone's report (signed in or not; `address`: where it came from, see serve.PEER)."""
@@ -1182,7 +1219,7 @@ class Web:
             return 404, {"Content-Type": "text/plain"}, b"not found"
         a = self.admin
         if method != "POST":
-            return self._page(sess, "Report", a.report_form(sess, query.get("about", "")))
+            return self._page(sess, "Report", self.text.html("report") + a.report_form(sess, query.get("about", "")))
         if sess is not None and not secrets.compare_digest(form.get("csrf", ""), sess.csrf):
             return 403, {"Content-Type": "text/plain"}, b"stale form: go back and reload the page"
         acct = self.accounts.get(sess.name) if sess is not None else None
@@ -1296,7 +1333,8 @@ class Web:
         return Vault(hashlib.sha256(b"coulomb-web-session/v1\0" + token.encode()).digest())
 
     def _start(self, name: str, key: bytes, recovery: list[str] | None = None,
-               flash: tuple[str, str] | None = None, to: str | None = None) -> tuple[int, dict, bytes]:
+               flash: tuple[str, str] | None = None, to: str | None = None,
+               greet: bool = False) -> tuple[int, dict, bytes]:
         token = secrets.token_urlsafe(32)
         sess = Session(name, token, key, expires=time.time() + (self.remember_s or SESSION_S))
         with self.lock:
@@ -1304,7 +1342,7 @@ class Web:
             self.sessions[token] = sess
         for old in mine[:max(0, len(mine) + 1 - SESSIONS_MAX)]:
             self._end(old)
-        sess.recovery, sess.flash = recovery, flash
+        sess.recovery, sess.flash, sess.greet = recovery, flash, greet
         if self.remember_s:
             f = self._session_file(token)
             f.parent.mkdir(parents=True, exist_ok=True)
@@ -1864,7 +1902,7 @@ class Web:
                                                  else "full")
         except ValueError as e:
             return again(str(e))
-        return self._start(name, key, recovery)
+        return self._start(name, key, recovery, greet=True)
 
     def _create_account(self, name: str, display: str, kdf: dict, server: bytes, raw: bytes, level: str = "full",
                         then=None) -> tuple[bytes, list[str]]:
@@ -2312,7 +2350,7 @@ class Web:
         from . import archive
 
         waiting = sum(len(r.get("pending") or []) for _, r in acct.p.repo.box.items(archive.MOVED))
-        rename = ("<h2>Rename <small class=muted>on this server</small></h2>"
+        rename = self.text.html("account") + ("<h2>Rename <small class=muted>on this server</small></h2>"
                   "<p class=muted>Same account at a new address. The old name keeps working.</p>"
                   f"<form method=post action=/app/move/rename>{csrf(sess)}"
                   "<input type=hidden name=back value=/app/settings/archive>"
@@ -2519,12 +2557,13 @@ class Web:
         code = f.get("code", "")
         if signup_form is None:
             signup_form = bool(code) or self.host.open_signup
+        text = self.text
         coded = f"<input type=hidden name=code value='{_e(code)}'>" if code else ""
         name_in = (f"<label>Site name <input name=name value='{_e(f.get('name', ''))}' "
                    "pattern='[a-z0-9\\-]{1,32}' autocapitalize=none placeholder='a-z, 0-9 and -' required></label>")
         signup_html = (
             f"<form class=card method=post action=/app/signup data-kdf=signup data-kdf-params='{_e(json.dumps(WEB_KDF))}'>"
-            "<h2>Sign up</h2>" + coded + name_in
+            "<h2>Sign up</h2>" + text.html("signup") + coded + name_in
             + f"<label>Display name <input name=display value='{_e(f.get('display', ''))}'></label>"
             "<label>Password <input name=password type=password minlength=8 autocomplete=new-password "
             "required></label>"
@@ -2533,16 +2572,17 @@ class Web:
                f"{self._trust_choice('posts' if f.get('level') == 'posts' else 'full')}</fieldset>"
                if self.browser_device else "")
             + "<button>Sign up</button></form>"
-        ) if signup_form else ""
+        ) if signup_form else (f"<div class=card>{text.html('closed')}</div>" if text.html("closed") else "")
         move_html = (
             f"<details class=moving{' open' if moving else ''}><summary>Moving here from another server?</summary>"
-            "<form method=post action=/app/move-in enctype=multipart/form-data>"
+            + text.html("moving") + "<form method=post action=/app/move-in enctype=multipart/form-data>"
             "<p class=muted>The file its Move gave you.</p>" + coded + name_in
             + "<label>Account file <input type=file name=account multiple required></label>"
             "<button>Continue</button></form></details>"
         ) if signup_form else ""
         host = urllib.parse.urlsplit(self.public).hostname or "Coulomb"
-        return (f"<div class=welcome><h1>{_e(host)}</h1>"
+        return (f"<div class=welcome><h1>{_e(host)}</h1>" + text.html("welcome")
+                + (text.html("invite") if code else "")
                 + (f"<p class=err>{_e(error)}</p>" if error else "")
                 + "<div class=two><form class=card method=post action=/app/login data-kdf=login><h2>Sign in</h2>"
                 + (f"<input type=hidden name=next value='{_e(next_)}'>" if next_ and _local(next_) else "")
@@ -2617,6 +2657,8 @@ class Web:
             el = _element(body, current_part.get()[1:])
             if el is not None:
                 return self._fragment(sess, el)
+        said = getattr(self, "text", None)  # (the operator's: none in the static app)
+        banner, footer = (said.html("banner", "server-text banner"), said.footer()) if said is not None else ("", "")
         # (without the script: the page reloads itself; with it, /app/events says when)
         meta = f"<noscript><meta http-equiv=refresh content={refresh}></noscript>" if refresh else ""
         if self.browser_device:  # (its script on every page: it keeps the browser key at sign-in)
@@ -2627,7 +2669,7 @@ class Web:
             meta += f"<meta name=coulomb-build content={self.build}>"
         page = (f"<!doctype html><html lang=en><head><meta charset=utf-8>{meta}"
                 f"<meta name=viewport content='width=device-width,initial-scale=1,interactive-widget=resizes-content'><title>{_e(title)} · Coulomb"
-                f"</title>{pwa.head()}<link rel=stylesheet href={_v('/app/style.css')}><script src={_v('/app/emoji.js')} defer></script><script src={_v('/app/kdf.js')} defer></script><script src={_v('/app/app.js')} defer></script></head><body{f" class='app{body_class}' data-me='{_e(acct.name)}'" if acct is not None else " class='app visitor'" if visitor else ''}>{header}<main{' class=wide' if wide else ''}>{flash}{body}</main>"
+                f"</title>{pwa.head()}<link rel=stylesheet href={_v('/app/style.css')}><script src={_v('/app/emoji.js')} defer></script><script src={_v('/app/kdf.js')} defer></script><script src={_v('/app/app.js')} defer></script></head><body{f" class='app{body_class}' data-me='{_e(acct.name)}'" if acct is not None else " class='app visitor'" if visitor else ''}>{header}<main{' class=wide' if wide else ''}>{banner}{flash}{body}{footer}</main>"
                 f"</body></html>")
         return 200, dict(self.html_headers), page.encode()
 
@@ -2929,6 +2971,23 @@ MOD_CSS = (  # (web_admin's: a report, a decision, a notice; their forms in a ro
     ".meta.withheld{color:var(--err)}"
 )
 
+SERVER_TEXT_CSS = (  # (the operator's words: server_text)
+    ".server-text{margin:.6rem 0}.welcome .server-text{margin:0 0 1.2rem}.server-text.banner{background:var(--card);"
+    "border-radius:.5rem;padding:.1rem .8rem}.server-page{max-width:44rem}"
+    "footer.server{margin:2.5rem auto 1rem;padding:0 1rem;font-size:.85rem;"
+    "color:var(--muted);text-align:center}footer.server nav{display:flex;flex-wrap:wrap;justify-content:center;"
+    "gap:.3rem .6rem}footer.server a{color:var(--muted)}"
+)
+
+MENTION_CSS = (  # (app.js's: who an @handle being typed may mean)
+    ".mention-list{position:absolute;z-index:50;margin:0;padding:.25rem;list-style:none;max-height:15rem;"
+    "overflow-y:auto;background:var(--bg);border:1px solid var(--line);border-radius:.6rem;"
+    "box-shadow:0 .4rem 1.2rem rgba(0,0,0,.25)}"
+    ".mention-list li{padding:.5rem .6rem;border-radius:.4rem;cursor:pointer;white-space:nowrap;overflow:hidden;"
+    "text-overflow:ellipsis}.mention-list li span{color:var(--muted)}"
+    ".mention-list li[aria-selected=true]{background:var(--card)}"
+)
+
 WELCOME_CSS = (  # (sign in, sign up)
     ".welcome{max-width:44rem;margin:2.5rem auto 1rem}.welcome h1{font-size:1.8rem;margin:0 0 1.4rem;"
     "overflow-wrap:anywhere}.welcome .card{background:var(--card);border-radius:.8rem;padding:.4rem 1.2rem 1.2rem}"
@@ -2939,5 +2998,5 @@ WELCOME_CSS = (  # (sign in, sign up)
 
 STYLE = (render.CSS + render.APP_CSS + "main h2{font-size:1.05rem;margin:1.2rem 0 .4rem}"
          "main>h2:first-child{margin-top:.8rem}" ".person-tabs{display:flex;gap:.9rem;margin:.2rem 0 .6rem}.person-tabs a{text-decoration:none}"
-         ".person-tabs a.on{font-weight:600}" + render.PICKER_CSS + CHAT_CSS + GALLERY_CSS + NAV_CSS + RAIL_CSS + LIVE_CSS + MOD_CSS + WELCOME_CSS
+         ".person-tabs a.on{font-weight:600}" + render.PICKER_CSS + CHAT_CSS + GALLERY_CSS + NAV_CSS + RAIL_CSS + LIVE_CSS + MOD_CSS + WELCOME_CSS + MENTION_CSS + SERVER_TEXT_CSS
          + web_look.CSS + web_metrics.CSS).encode()

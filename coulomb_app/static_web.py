@@ -170,6 +170,9 @@ class StaticWeb(Web):
     def __init__(self, client: Client, apps=APPS):
         # (none of the server's: no accounts directory, sessions, content host, moderation)
         self.client, self.base, self.public = client, client.base, "/"
+        from .server_text import ServerText
+
+        self.text = ServerText("/")  # (no operator's words here: the server's pages say them)
         self.roles, self.devices, self.sessions, self.failures = {}, {}, {}, {}
         self.browser_device, self.aggregator, self._local, self.secure = False, None, (), True
         self.host = _Host("")

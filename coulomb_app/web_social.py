@@ -512,7 +512,7 @@ class Social(Part):
             "<option value=repost>Repost</option></select></label>")
         return (f"<form method=post action=/app/elsewhere class=compose>{csrf(sess)}"
                 f"<input type=hidden name=back value='{_e(back)}'>{fixed}"
-                "<textarea name=text rows=2 maxlength=5000 placeholder='Your reply (a repost needs none)'>"
+                "<textarea name=text data-mention rows=2 maxlength=5000 placeholder='Your reply (a repost needs none)'>"
                 "</textarea><div class=compose-bar><button>Post</button></div></form>")
 
     def _elsewhere(self, acct: Account, sess: Session) -> str:
@@ -587,7 +587,7 @@ class Social(Part):
                  f"value='{_e(c.get('title') or '')}'>" if article else "")
         return (f"<form method=post action=/app/edit class=compose>{csrf(sess)}"
                 f"<input type=hidden name=id value='{_e(eid)}'><input type=hidden name=back value='{_e(back)}'>"
-                f"{title}<textarea name=text rows={16 if article else 5} maxlength={ARTICLE_MAX if article else 5000} "
+                f"{title}<textarea name=text data-mention rows={16 if article else 5} maxlength={ARTICLE_MAX if article else 5000} "
                 f"autofocus>{_e(c.get('text') or '')}</textarea>"
                 f"{web_look.feed_fields(c.get('hints'), folded=False, kind=not article)}{pics}"
                 f"<div class=compose-bar>{_preview_for(article)}<button>Save</button> "
@@ -604,7 +604,7 @@ class Social(Part):
         return (f"<h2>Article</h2><form method=post action=/app/article enctype=multipart/form-data "
                 f"class='compose article' data-outbox>{csrf(sess)}<input type=hidden name=back value='{back}'>{hidden}"
                 f"<input name=title class=title maxlength={TITLE_MAX} required placeholder=Title aria-label=Title>"
-                f"<textarea name=text rows=16 maxlength={ARTICLE_MAX} aria-label=Text></textarea>"
+                f"<textarea name=text data-mention rows=16 maxlength={ARTICLE_MAX} aria-label=Text></textarea>"
                 f"{pics_list()}{web_look.image_template(feed=True, place=True)}{web_look.feed_fields(kind=False)}"
                 f"<div class=compose-bar>{pics_button(most=ARTICLE_IMAGES)}{_preview_for(True)}"
                 f"<a href='{back}'>Cancel</a><button>Publish</button></div></form>")
@@ -619,7 +619,7 @@ class Social(Part):
                          if v)
         return (f"<form method=post action=/app/post enctype=multipart/form-data class=compose id=compose data-outbox>"
                 f"{csrf(sess)}{hidden}"
-                f"<textarea name=text rows=3 maxlength=5000 placeholder=\"{_e(placeholder)}\">{_e(text)}</textarea>"
+                f"<textarea name=text data-mention rows=3 maxlength=5000 placeholder=\"{_e(placeholder)}\">{_e(text)}</textarea>"
                 f"{link_fields(link) if about else ''}"
                 f"{pics_list()}{web_look.image_template(feed=True)}{'' if reply_to else web_look.feed_fields()}"
                 f"<div class=compose-bar>{pics_button()}{link_button(bool(link)) if about else ''}"
@@ -737,7 +737,8 @@ class Social(Part):
         mod = self.web.host.mod
         if mod is not None:  # (this server's moderators: coulomb.moderation)
             kinds = "".join(f"<option>{k}</option>" for k in mod.kinds if k != "appeal")
-            out += (f"<h2>To this server</h2><form method=post action=/app/reports/server>{csrf(sess)}"
+            out += (f"<h2>To this server</h2>{self.web.text.html('report')}"
+                    f"<form method=post action=/app/reports/server>{csrf(sess)}"
                     f"<input type=hidden name=subject value='{_e(eid)}'>"
                     f"<input type=hidden name=back value='{_e(_back(query))}'>"
                     f"<label>Kind <select name=kind>{kinds}</select></label>"
@@ -1171,7 +1172,7 @@ class Links(render.Links):
                      f"{csrf(sess)}"
                      f"<input type=hidden name=reply_to value='{_e(cid)}'>"
                      f"<input type=hidden name=back value='{_e(here)}'>"
-                     f"<textarea name=text rows=2 maxlength=5000 placeholder='Reply to {_e(c['name'])}'></textarea>"
+                     f"<textarea name=text data-mention rows=2 maxlength=5000 placeholder='Reply to {_e(c['name'])}'></textarea>"
                      f"{pics_list()}{web_look.image_template(feed=True)}"
                      f"<div class=compose-bar>{pics_button()}{preview_button(True)}<button>Reply</button></div>"
                      f"</form></details>")]

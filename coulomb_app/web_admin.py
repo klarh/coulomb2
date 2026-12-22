@@ -386,7 +386,7 @@ class Admin:
             rows.append(f"<section class=mod-item><p><b>{VERBS.get(n['action'], n['action'])}</b> · {what} · "
                         f"{stamp(n['at'])}</p><p>{_e(n['reason'])}</p>"
                         + (f"<p class=muted>{state}</p>" if state else "") + f"{appeal}</section>")
-        return "".join(rows) or "<p class=muted>Nothing decided about your content.</p>"
+        return "".join(rows) + self.web.text.html("appeal") if rows else "<p class=muted>Nothing decided about your content.</p>"
 
     def report_form(self, sess: Session | None, about: str = "", error: str = "", done: bool = False) -> str:
         """Anyone's: what's wrong, with what, and (optionally) how to answer them."""

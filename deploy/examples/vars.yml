@@ -18,6 +18,11 @@ coulomb_quota_mb: 1024
 # asked to leave the pages out.
 coulomb_web_public: false
 coulomb_web_noindex: false
+# Your words on the pages, and your own pages (rules, terms, ...): see the
+# deploy README, "Your words on the pages".
+# coulomb_web_texts: {welcome: "", footer: "", ...}
+# coulomb_web_pages_src: "{{ inventory_dir }}/pages"
+# coulomb_web_security_contact: "mailto:admin@example.com"
 
 # Published sites live in a public B2 bucket. Make the bucket (public), and
 # an application key that can only reach it.
