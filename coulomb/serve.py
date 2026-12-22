@@ -651,6 +651,7 @@ CONFIG = {
     "host": {"open_signup": ("open_signup", bool), "quota_mb": ("quota_mb", int), "cdn": ("cdn", str)},
     "web": {"enabled": ("web", bool), "dir": ("web_dir", str), "remember_days": ("web_remember_days", int),
             "apps": ("web_apps", list), "browser_device": ("web_browser_device", bool),
+            "public": ("web_public", bool),
             "pyodide": ("web_pyodide", str), "archive_opener": ("archive_opener", str)},
     "tls": {"cert": ("tls_cert", str), "key": ("tls_key", str)},
     "apns": {"key": ("apns_key", str), "key_id": ("apns_key_id", str), "team": ("apns_team", str),
@@ -817,6 +818,9 @@ def parse_args(argv=None):
     p.add_argument("--web-browser-device", action="store_true",
                    help="--web's pages run each account's browser device (messages in the page, design C.L.7; "
                         "loads Pyodide, see --web-pyodide)")
+    p.add_argument("--web-public", action="store_true",
+                   help="--web shows what's public here to anyone, without signing in: Everyone, articles, "
+                        "people's pages, posts, the gallery and listed rooms, read-only")
     p.add_argument("--web-pyodide", metavar="URL", default=None,
                    help="where --web-browser-device pages load Pyodide from (a URL ending in /; default: jsDelivr, its files checked against pinned hashes)")
     p.add_argument("--quota-mb", type=int, default=1024, help="bytes per site on the content host, in MB")
@@ -1600,7 +1604,8 @@ def main(argv=None):  # pragma: no cover -- a server entry point
             from coulomb_app.hosted import PUBLISH_DELAY_S
 
             web = Web(roles, a.public_url, web_dir(a), a.web_remember_days, apps=apps,
-                      browser_device=bool(a.web_browser_device), publish_delay=PUBLISH_DELAY_S, **extra)
+                      browser_device=bool(a.web_browser_device), publish_delay=PUBLISH_DELAY_S,
+                      public_pages=bool(a.web_public), **extra)
         except ValueError as e:
             raise SystemExit(f"coulomb-serve: --web-apps: {e}") from None
         print(f"\nin a browser (no app needed): {a.public_url}app/", flush=True)

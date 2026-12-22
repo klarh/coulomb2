@@ -335,15 +335,15 @@ class Gallery:
     # --- views (for an app's pages) ---------------------------------------------------------
 
     def feed(self, before: bytes | None = None, n: int = FEED_PAGE, owner: bytes | None = None,
-             skip=None, circle: bytes | None = None) -> dict:
+             skip=None, circle: bytes | None = None, held: bool = False) -> dict:
         """Picture posts, newest first: mine and those of the people I follow (`owner`: one
-        person's), all public; or (`circle`) one circle's, as the microblog's Home and circles
-        are apart. `skip(eid)`: what not to show (mutes, what a server doesn't carry).
+        person's; `held`: every one held, as a server's directory holds everyone's there), all
+        public; or (`circle`) one circle's, as the microblog's Home and circles are apart. `skip(eid)`: what not to show (mutes, what a server doesn't carry).
         {"items": [summary], "older": the key to pass as `before` (created, owner, digest), or
         None}."""
         rows: list[tuple[bytes, typing.Any]] = []
         if circle is None:
-            people = None if owner is not None else {self.me, *self.host.follows.following()}
+            people = None if owner is not None or held else {self.me, *self.host.follows.following()}
             prefix = time_prefix(PHOTO)
             lo, hi = prefix_range(prefix)
             at = prefix + before if before is not None else hi

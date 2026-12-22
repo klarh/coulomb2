@@ -383,7 +383,8 @@ class Web:
     def __init__(self, roles: dict, public_url: str, base: str | Path, remember_days: int = 30,
                  background: bool = True, sync_every: float = SYNC_EVERY_S, apps=tuple(PARTS),
                  browser_device: bool = False, pyodide: str = PYODIDE_CDN, archive_opener: list[str] | None = None,
-                 placement=None, bus=None, publish_delay: float | None = None, build: str | None = None):
+                 placement=None, bus=None, publish_delay: float | None = None, build: str | None = None,
+                 public_pages: bool = False):
         """browser_device: pages run each account's browser device (C.L.7: a
         SharedWorker with Pyodide from `pyodide`, a URL ending in /).
         archive_opener: a command of the version that opens accounts moved
@@ -393,7 +394,8 @@ class Web:
         publish_delay: an action's changes are published this many seconds
         after it, in the background (None: before its page is served; a
         server runs with PUBLISH_DELAY_S).
-        build: what pages say they're drawn by (`page_build`, by default)."""
+        build: what pages say they're drawn by (`page_build`, by default).
+        public_pages: anyone may read what's public here without signing in (web_public)."""
         self.build = build or page_build()
         self.archive_opener = archive_opener
         self.publish_delay = publish_delay
@@ -441,6 +443,9 @@ class Web:
         if unknown or not apps:
             raise ValueError(f"web apps are some of {', '.join(PARTS)} (not {', '.join(sorted(unknown)) or 'none'})")
         self.parts: list[Part] = [cls(self) for name, cls in PARTS.items() if name in apps]
+        from .web_public import Public
+
+        self.visitors = Public(self) if public_pages else None  # (pages for those not signed in)
         from .web_admin import Admin
 
         self.admin = Admin(self)  # (this server's moderation: coulomb.moderation)
@@ -495,6 +500,8 @@ class Web:
             acct.close()
         for part in self.parts:
             part.stop()
+        if self.visitors is not None:
+            self.visitors.stop()
         for d in self.devices.values():
             d.close()
         if self.place is not None:
@@ -598,6 +605,8 @@ class Web:
             for part in self.parts:
                 part.background(wait)
             self.moves.background(wait)
+            if self.visitors is not None:
+                self.visitors.background(wait)
         return [a.name for a in due]
 
     def _start_sync(self, acct: Account):
@@ -742,6 +751,8 @@ class Web:
         for part in self.parts:
             part.background(wait)
         self.moves.background(wait)
+        if self.visitors is not None:
+            self.visitors.background(wait)
         if wait:  # (and what's on its way to the sites' bucket, there)
             spool = getattr(self.host.bucket, "spool", None)
             if spool is not None:
@@ -853,6 +864,10 @@ class Web:
                 return self._report(method, form, sess, query, headers.get(PEER))
             if method == "POST":
                 return self._post(route, form, files, sess)
+            if sess is None and self.visitors is not None and method in ("GET", "HEAD"):
+                out = self.visitors.page(route, query)  # (what anyone may read here)
+                if out is not None:
+                    return out
             if sess is None:  # (something shared: back to it once signed in)
                 return self._page(None, "Coulomb", self._welcome(next_=shared(query) if route == "share" else None))
             acct = self.accounts.get(sess.name)
@@ -2577,6 +2592,10 @@ class Web:
                 f" data-sync-error='{_e(acct.sync_error)}'" if acct.sync_error else "")
             header = (f"{rail}<header class='site app'{synced}>{top}<nav class='site arranging' data-menu={menu}>{_here(navs)}</nav>"
                       f"<span class=end>{button(sess, 'logout', 'Sign out', '/app/')}</span></header>")
+        elif getattr(self, "visitors", None) is not None:  # (not signed in, where anyone may read what is public)
+            header = (f"<header class='site app'><a class=me href=/app/><b>Coulomb</b></a>"
+                      f"<nav class=site data-menu=public>{_here(self.visitors.nav())}</nav>"
+                      "<span class=end><a class=button href=/app/>Sign in</a></span></header>")
         else:
             header = "<header class='site app'><a class=me href=/app/><b>Coulomb</b></a></header>"
         if sess is not None and current_part.get().startswith("#"):  # (one element of the page: a post)

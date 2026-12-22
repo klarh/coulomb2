@@ -409,6 +409,12 @@ published HTML: what a site publishes (scripts, say) never runs here. The
 raw files under `/s/` are for readers and stay sandboxed; a browser opening
 one of a site's pages there is sent to the matching page of ours.
 
+With `--web-public` (`[web] public = true`), anyone can read what's public
+here without signing in: Everyone, articles, people's pages, posts and their
+replies, the gallery and the rooms this server lists. These pages are
+read-only, a page at a time, from the server's directory (no account's mutes
+or circles). What the server doesn't carry isn't shown. It's off by default.
+
 Both the web and the app show one list of chats, most recent activity first,
 marked 🔒 (end-to-end encrypted: people and groups) or 🌐 (anyone can read it:
 rooms), with one screen for any of them: replies and edits in the box at the

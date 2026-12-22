@@ -1,0 +1,117 @@
+"""Public pages (web_public, --web-public): what's public here, for anyone not signed in,
+read-only and a page at a time; off unless the server says so."""
+
+import re
+
+import pytest
+
+from coulomb.ids import parse_object
+from coulomb_app import web_public
+
+from .test_hosted import PNG, Browser, Server
+
+
+def _text(page):
+    return page if isinstance(page, str) else page.decode()
+
+
+@pytest.fixture
+def site(tmp_path, monkeypatch):
+    monkeypatch.setattr(web_public, "PAGE", 2)
+    s = Server(tmp_path, apps=("social", "chat", "gallery"), public_pages=True)
+    a = Browser(s)
+    a.post("/app/signup", name="alice", password="correct horse")
+    for i in range(3):
+        a.post("/app/post", text=f"post {i} #cats", back="/app/")
+    s.web.sync_all(wait=True)
+    yield s, a
+    s.web.stop()
+
+
+def test_off_unless_turned_on(tmp_path):
+    s = Server(tmp_path)
+    try:
+        Browser(s).post("/app/signup", name="alice", password="correct horse")
+        for path in ("/app/everyone", "/@alice", "/app/articles"):
+            page = Browser(s).get(path)[1]
+            assert "Sign up" in page and "Everyone" not in page, path
+    finally:
+        s.web.stop()
+
+
+def test_everyone_pages_read_only(site):
+    s, _a = site
+    v = Browser(s)
+    _, page = v.get("/app/everyone")
+    assert "post 2" in page and "post 1" in page and "post 0" not in page
+    assert "<form" not in page and "Sign in</a>" in page and "aria-current=page title='Everyone'" in page
+    older = re.search(r"href='([^']+)'>older →", page).group(1)
+    _, page = v.get(older)
+    assert "post 0" in page and "post 2" not in page and "<a href=/app/everyone>← newest</a>" in page
+    pid = re.search(r'id="p-([^"]+)"', page).group(1)
+    _, page = v.get("/app/post/" + pid)
+    assert "post 0" in page and "<form" not in page
+    assert v.post("/app/post", text="sneaky", back="/app/")[1].count("sneaky") == 0  # (no posting)
+    assert "Sign up" in v.get("/app/settings")[1]  # (the rest: sign in first)
+
+
+def test_someones_pages(site):
+    s, a = site
+    a.post("/app/article", title="My long read", text="words words", back="/app/")
+    s.web.sync_all(wait=True)
+    v = Browser(s)
+    _, page = v.get("/@alice")
+    assert "post 2" in page and "href='/@alice/tags'" in page and "href='/@alice/articles'" in page
+    assert re.search(r"href='/@alice\?before=[0-9a-f]+'>older →", page)
+    assert "#cats" in v.get("/@alice/tags")[1]
+    assert "post 1" in v.get("/@alice/tags/cats")[1]
+    assert "My long read" in v.get("/@alice/articles")[1] and "My long read" in v.get("/app/articles")[1]
+    assert "No one by that name." in v.get("/@nobody")[1]
+
+
+def test_the_gallery(site):
+    s, a = site
+    a.post("/app/gallery/post", text="a dot #dots", alt="the dot", files=[("dot.png", PNG)])
+    _, page = a.get("/app/gallery")
+    pid = re.search(r"href='/app/gallery/p/([^']+)'", page).group(1)
+    a.post("/app/gallery/comment", on=pid, text="nice one", back="/app/gallery")
+    s.web.sync_all(wait=True)
+    v = Browser(s)
+    assert "the dot" in v.get("/app/gallery")[1] and "the dot" in v.get("/app/gallery/tag/dots")[1]
+    assert "#dots" in v.get("/app/gallery/tags")[1]
+    _, page = v.get("/app/gallery/p/" + pid)
+    assert "nice one" in page and "<form" not in page
+    src = re.search(r"<img class='[^']*' src='([^']+)'", page).group(1)
+    st, data = v.get(src)
+    assert st == 200 and data == PNG
+
+
+def test_listed_rooms(site, monkeypatch):
+    s, a = site
+    _, page = a.post("/app/rooms/new", name="Lobby", about="say hi", listed="1", back="/app/rooms/new")
+    rid = re.search(r"name=room value='([^']+)'", page).group(1)
+    for i in range(3):
+        a.post("/app/rooms/say", room=rid, text=f"line {i}", back="/app/rooms/" + rid)
+    s.web.sync_all(wait=True)
+    v = Browser(s)
+    assert "Lobby" in v.get("/app/rooms")[1]
+    _, page = v.get("/app/rooms/" + rid)
+    assert "line 2" in page and "line 1" in page and "line 0" not in page and "<form" not in page
+    older = re.search(r"href='([^']+)'>← older", page).group(1)
+    _, page = v.get(older)
+    assert "line 0" in page and "line 2" not in page
+
+
+def test_what_isnt_carried_isnt_shown(site):
+    s, _a = site
+    mod = s.roles["/host"].mod
+    v = Browser(s)
+    pid = re.search(r'id="p-([^"]+)"', v.get("/app/everyone")[1]).group(1)
+    mod.act(None, "withhold", "object", parse_object(pid), "Rule 3")
+    _, page = v.get("/app/everyone")
+    assert "post 2" not in page and "post 1" in page
+    assert "isn't here" in v.get("/app/post/" + pid)[1]
+    alice = s.roles["/host"].kv.getc("host", "site/alice")["iid"]
+    mod.act(None, "suspend", "identity", alice, "Rule 1")
+    assert "Not available on this server." in v.get("/@alice")[1]
+    assert "post 1" not in v.get("/app/everyone")[1]

@@ -1222,3 +1222,29 @@ def _reaction(form: dict) -> str:
     if not key:
         raise ValueError("choose a reaction")
     return key
+
+
+class VisitorLinks(Links):
+    """Cards for someone not signed in (the public pages, web_public): links only, nothing to
+    press; reactions shown as counts."""
+
+    def __init__(self, web, back: str, thread: bool = False):
+        super().__init__(web, None, back, None, thread)
+
+    def about(self, url: str, c: dict | None = None) -> str | None:
+        return None
+
+    def reaction(self, c, key, n, mine):
+        return render.Links.reaction(self, c, key, n, False)
+
+    def add_reaction(self, c):
+        return ""
+
+    def note(self, c: dict) -> str:
+        return ""
+
+    def actions(self, c, tree):
+        if self.thread:
+            return ""
+        k = render.replies(c)
+        return f"<div class=acts><a href='{self.post(c['id'])}'>{render.plural(k, 'reply', 'replies')}</a></div>" if k else ""

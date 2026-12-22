@@ -26,8 +26,15 @@ from microblog.app import App
 
 
 class Directory:
-    def __init__(self, base: str | Path, host, fetcher):
+    def __init__(self, base: str | Path, host, fetcher, gallery: bool = False):
         self.dir, self.host, self.fetcher = Path(base), host, fetcher
+        self.with_gallery = gallery  # (its picture posts too: the public pages' gallery)
+        self.gallery = None
+        # (and the rooms this server's sequencer lists: (net, the sequencer's service), set by the
+        # public pages; it joins them, and reads whoever says something there)
+        self.room_service: tuple | None = None
+        self.rooms = None
+        self.listed: list[dict] = []
         self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="web-directory")
         self.app: App | None = None
         self.errors: dict[bytes, str] = {}
@@ -47,6 +54,10 @@ class Directory:
             repo = Repo.open(self.dir) if Repo.has_keys(self.dir) else \
                 Repo.new(self.dir, [where], label="directory")[0]
             self.app = App(repo, self.fetcher)
+            if self.with_gallery:
+                from gallery.part import attach
+
+                self.gallery = attach(self.app.host)
         return self.app
 
     # --- reading every site ----------------------------------------------------------------
@@ -79,7 +90,9 @@ class Directory:
         store = app.store
         sites = {s["iid"]: self.host.site_url(s["name"]) for s in self.host.sites() if s["published"]}
         subs = subscriptions(store)
-        for iid in set(subs) - set(sites):
+        rooms = self._rooms(app) if self.room_service is not None else None
+        talkers = set(rooms.wants()) if rooms is not None else set()  # (people elsewhere, in a room here)
+        for iid in set(subs) - set(sites) - talkers:
             core_unfollow(store, iid)
         for iid, url in sites.items():
             if iid not in subs or subs[iid]["locations"] != [url]:
@@ -90,6 +103,52 @@ class Directory:
                 rep = sync_source(store, iid, self.fetcher)
                 changed += 0 if rep.unchanged else 1
                 self.errors.pop(iid, None)
+            except Exception as e:  # noqa: BLE001 -- one bad site doesn't stop the rest
+                if self.errors.get(iid) != str(e):
+                    print(f"web: directory reading {identity_text(iid)[:16]}…: {e}", file=sys.stderr, flush=True)
+                self.errors[iid] = str(e)
+        if rooms is not None and only is None:
+            changed += self._sync_rooms(app, rooms, set(sites))
+        return changed
+
+    def _rooms(self, app: App):
+        if self.rooms is None:
+            from chat.app import Chat
+
+            app.repo.dm.net = self.room_service[0]  # (this server's sequencer: in-process)
+            self.rooms = Chat(app.host).rooms
+        return self.rooms
+
+    def _sync_rooms(self, app: App, rooms, local: set) -> int:
+        """Join the rooms listed here (and leave those that aren't any more), read their logs,
+        and read the people from elsewhere who said something in them (that only)."""
+        try:
+            self.listed = rooms.listed(self.room_service[1], self.fetcher)
+        except Exception as e:  # noqa: BLE001 -- the sequencer's trouble: as it was
+            print(f"web: directory listing rooms: {e}", file=sys.stderr, flush=True)
+            return 0
+        want = {x["room"]: x["code"] for x in self.listed}
+        joined = rooms.joined()
+        for rid in set(joined) - set(want):
+            rooms.leave(rid)
+        for rid, code in want.items():
+            if rid not in joined:
+                rooms.join(code)
+        try:
+            rooms.read_logs(self.fetcher)
+        except Exception as e:  # noqa: BLE001 -- next time
+            print(f"web: directory reading rooms: {e}", file=sys.stderr, flush=True)
+        store, changed = app.store, 0
+        subs = subscriptions(store)
+        for iid, w in rooms.wants().items():
+            if iid in local or not w.locations:
+                continue
+            sel = rooms.selections(iid)
+            if iid not in subs or subs[iid]["locations"] != w.locations or \
+                    [x.to_cbor() for x in subs[iid]["selections"]] != [x.to_cbor() for x in sel]:
+                core_follow(store, iid, list(w.locations), sel)
+            try:
+                changed += 0 if sync_source(store, iid, self.fetcher).unchanged else 1
             except Exception as e:  # noqa: BLE001 -- one bad site doesn't stop the rest
                 if self.errors.get(iid) != str(e):
                     print(f"web: directory reading {identity_text(iid)[:16]}…: {e}", file=sys.stderr, flush=True)
@@ -133,4 +192,6 @@ class Directory:
         return data if data is not None and len(data) <= IMAGE_MAX else None
 
     def holds(self, iid: bytes) -> bool:
-        return self.run(lambda app: iid in subscriptions(app.store))
+        """Someone here, read in full (not someone elsewhere read for a room only)."""
+        here = any(s["iid"] == iid and s["published"] for s in self.host.sites())
+        return here and self.run(lambda app: iid in subscriptions(app.store))
