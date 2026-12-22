@@ -2512,18 +2512,19 @@ class Web:
         return loc
 
     def _welcome(self, error: str = "", signup: dict | None = None, signup_form: bool | None = None,
-                 next_: str | None = None) -> str:
-        """Sign in, and sign up: open, or with an invite link's code."""
+                 next_: str | None = None, moving: bool = False) -> str:
+        """Sign in, and sign up: open, or with an invite link's code; and moving here (`moving`:
+        that form's the one that went wrong)."""
         f = signup or {}
         code = f.get("code", "")
         if signup_form is None:
             signup_form = bool(code) or self.host.open_signup
+        coded = f"<input type=hidden name=code value='{_e(code)}'>" if code else ""
         name_in = (f"<label>Site name <input name=name value='{_e(f.get('name', ''))}' "
                    "pattern='[a-z0-9\\-]{1,32}' autocapitalize=none placeholder='a-z, 0-9 and -' required></label>")
         signup_html = (
-            f"<form method=post action=/app/signup data-kdf=signup data-kdf-params='{_e(json.dumps(WEB_KDF))}'>"
-            "<h2>Sign up</h2>"
-            + (f"<input type=hidden name=code value='{_e(code)}'>" if code else "") + name_in
+            f"<form class=card method=post action=/app/signup data-kdf=signup data-kdf-params='{_e(json.dumps(WEB_KDF))}'>"
+            "<h2>Sign up</h2>" + coded + name_in
             + f"<label>Display name <input name=display value='{_e(f.get('display', ''))}'></label>"
             "<label>Password <input name=password type=password minlength=8 autocomplete=new-password "
             "required></label>"
@@ -2532,20 +2533,23 @@ class Web:
                f"{self._trust_choice('posts' if f.get('level') == 'posts' else 'full')}</fieldset>"
                if self.browser_device else "")
             + "<button>Sign up</button></form>"
-            "<form method=post action=/app/move-in enctype=multipart/form-data><h2>Moving here?</h2>"
-            "<p class=muted>From another server: the file its Move gave you.</p>"
-            + (f"<input type=hidden name=code value='{_e(code)}'>" if code else "") + name_in
-            + "<label>Account file <input type=file name=account multiple required></label><button>Continue</button></form>"
         ) if signup_form else ""
-        return ((f"<p class=err>{_e(error)}</p>" if error else "")
-                + "<p>A Coulomb server for trying things out: your own site, posts and messages, from the "
-                "browser.</p>"
-                "<div class=two><form method=post action=/app/login data-kdf=login><h2>Sign in</h2>"
+        move_html = (
+            f"<details class=moving{' open' if moving else ''}><summary>Moving here from another server?</summary>"
+            "<form method=post action=/app/move-in enctype=multipart/form-data>"
+            "<p class=muted>The file its Move gave you.</p>" + coded + name_in
+            + "<label>Account file <input type=file name=account multiple required></label>"
+            "<button>Continue</button></form></details>"
+        ) if signup_form else ""
+        host = urllib.parse.urlsplit(self.public).hostname or "Coulomb"
+        return (f"<div class=welcome><h1>{_e(host)}</h1>"
+                + (f"<p class=err>{_e(error)}</p>" if error else "")
+                + "<div class=two><form class=card method=post action=/app/login data-kdf=login><h2>Sign in</h2>"
                 + (f"<input type=hidden name=next value='{_e(next_)}'>" if next_ and _local(next_) else "")
                 + "<label>Site name <input name=name autocomplete=username autocapitalize=none required></label>"
                 "<label>Password <input name=password type=password autocomplete=current-password required>"
                 "</label><button>Sign in</button></form>"
-                + signup_html + "</div>")
+                + signup_html + "</div>" + move_html + "</div>")
 
     def _page(self, sess: Session | None, title: str, body: str, refresh: int | None = None, wide: bool = False):
         flash = ""
@@ -2554,7 +2558,7 @@ class Web:
             sess.flash = None
             flash = f"<p class='flash {kind}'>{_e(msg)}</p>"
         acct = self.accounts.get(sess.name) if sess is not None else None
-        body_class = ""
+        body_class, visitor = "", False
         if acct is not None:
             name = acct.about.get("name") or sess.name
             mine = f"/app/people/{urllib.parse.quote(acct.identity)}" if acct.identity else "/app/"
@@ -2603,6 +2607,7 @@ class Web:
             header = (f"{rail}<header class='site app'{synced}>{top}<nav class='site arranging' data-menu={menu}>{_here(navs)}</nav>"
                       f"<span class=end>{button(sess, 'logout', 'Sign out', '/app/')}</span></header>")
         elif getattr(self, "visitors", None) is not None:  # (not signed in, where anyone may read what is public)
+            visitor = True
             header = (f"<header class='site app'><a class=me href=/app/><b>Coulomb</b></a>"
                       f"<nav class=site data-menu=public>{_here(self.visitors.nav())}</nav>"
                       "<span class=end><a class=button href=/app/>Sign in</a></span></header>")
@@ -2622,7 +2627,7 @@ class Web:
             meta += f"<meta name=coulomb-build content={self.build}>"
         page = (f"<!doctype html><html lang=en><head><meta charset=utf-8>{meta}"
                 f"<meta name=viewport content='width=device-width,initial-scale=1,interactive-widget=resizes-content'><title>{_e(title)} · Coulomb"
-                f"</title>{pwa.head()}<link rel=stylesheet href={_v('/app/style.css')}><script src={_v('/app/emoji.js')} defer></script><script src={_v('/app/kdf.js')} defer></script><script src={_v('/app/app.js')} defer></script></head><body{f" class='app{body_class}' data-me='{_e(acct.name)}'" if acct is not None else ''}>{header}<main{' class=wide' if wide else ''}>{flash}{body}</main>"
+                f"</title>{pwa.head()}<link rel=stylesheet href={_v('/app/style.css')}><script src={_v('/app/emoji.js')} defer></script><script src={_v('/app/kdf.js')} defer></script><script src={_v('/app/app.js')} defer></script></head><body{f" class='app{body_class}' data-me='{_e(acct.name)}'" if acct is not None else " class='app visitor'" if visitor else ''}>{header}<main{' class=wide' if wide else ''}>{flash}{body}</main>"
                 f"</body></html>")
         return 200, dict(self.html_headers), page.encode()
 
@@ -2779,6 +2784,7 @@ NAV_CSS = (  # (the account and where to go: a bar on top; on a wide screen, a s
     "border-radius:.55rem;background:var(--err);color:#fff;font-size:.66rem;line-height:1.05rem;text-align:center}"
     "header.app .end{display:none}header.app .end form{margin:0}"
     ".sign-out{margin-top:2rem}"
+    "body.visitor>header.app .end{display:block;flex:none}"  # (Sign in: always there)
     "@media(min-width:56rem){body.app{display:grid;grid-template-columns:12.5rem minmax(0,1fr);align-items:start}"
     "body.app>header.app{position:sticky;top:0;height:100vh;height:100dvh;flex-direction:column;align-items:stretch;"
     "gap:.2rem;padding:1.2rem .7rem;border-bottom:0;border-right:1px solid var(--line);overflow-y:auto}"
@@ -2923,7 +2929,15 @@ MOD_CSS = (  # (web_admin's: a report, a decision, a notice; their forms in a ro
     ".meta.withheld{color:var(--err)}"
 )
 
+WELCOME_CSS = (  # (sign in, sign up)
+    ".welcome{max-width:44rem;margin:2.5rem auto 1rem}.welcome h1{font-size:1.8rem;margin:0 0 1.4rem;"
+    "overflow-wrap:anywhere}.welcome .card{background:var(--card);border-radius:.8rem;padding:.4rem 1.2rem 1.2rem}"
+    ".welcome .card h2{margin-top:.8rem}.welcome .card button{width:100%;margin-top:.6rem}"
+    ".welcome .moving{margin-top:1.5rem}.welcome .moving summary{cursor:pointer;color:var(--muted)}"
+    ".welcome .two{align-items:start}.welcome .moving form{max-width:21rem}"
+)
+
 STYLE = (render.CSS + render.APP_CSS + "main h2{font-size:1.05rem;margin:1.2rem 0 .4rem}"
          "main>h2:first-child{margin-top:.8rem}" ".person-tabs{display:flex;gap:.9rem;margin:.2rem 0 .6rem}.person-tabs a{text-decoration:none}"
-         ".person-tabs a.on{font-weight:600}" + render.PICKER_CSS + CHAT_CSS + GALLERY_CSS + NAV_CSS + RAIL_CSS + LIVE_CSS + MOD_CSS
+         ".person-tabs a.on{font-weight:600}" + render.PICKER_CSS + CHAT_CSS + GALLERY_CSS + NAV_CSS + RAIL_CSS + LIVE_CSS + MOD_CSS + WELCOME_CSS
          + web_look.CSS + web_metrics.CSS).encode()

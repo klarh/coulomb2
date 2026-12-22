@@ -371,7 +371,7 @@ class Moves:
         def again(msg):
             if token:
                 return web._page(None, "Coulomb", self._parts_form(token, rec, msg))
-            return web._page(None, "Coulomb", web._welcome(error=msg, signup=form))
+            return web._page(None, "Coulomb", web._welcome(error=msg, signup=form, moving=True))
 
         if not uploads:
             return again("Choose the account's file.")
@@ -409,7 +409,7 @@ class Moves:
             msg = str(e)[:1].upper() + str(e)[1:] + "."
             if not form.get("token"):  # (nothing kept of a first try that wasn't one)
                 shutil.rmtree(p, ignore_errors=True)
-                return web._page(None, "Coulomb", web._welcome(error=msg, signup=form))
+                return web._page(None, "Coulomb", web._welcome(error=msg, signup=form, moving=True))
             (p / "account").unlink(missing_ok=True)
             return again(msg)
         return web._page(None, "Coulomb", self._password_form(token, name, kdf)
