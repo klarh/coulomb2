@@ -178,11 +178,12 @@ def preview_button(post: bool = False) -> str:
     return f"<button type=button class=quiet data-preview{'=post' if post else ''} hidden>Preview</button>"
 
 
-def person_tabs(ident: str, here: str, social: bool, gallery: bool, articles: bool) -> str:
+def person_tabs(ident: str, here: str, social: bool, gallery: bool, articles: bool, base: str | None = None) -> str:
     """Someone's sections, as their site's header has them: Posts, Articles (when they have
-    some), Pictures (the gallery's page of them), Tags; `here` marked."""
+    some), Pictures (the gallery's page of them), Tags; `here` marked. `base`: their page's
+    address, if not /app/people/<id> (/@name)."""
     q = urllib.parse.quote(ident)
-    base = "/app/people/" + q
+    base = base or "/app/people/" + q
     tabs = [("posts", "Posts", base)] if social else []
     if social and articles:
         tabs.append(("articles", "Articles", base + "/articles"))

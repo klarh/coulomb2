@@ -194,6 +194,27 @@ def test_a_post_looks_up_a_few_handles_at_most(two):
     assert not asked  # (a handle still being typed: not looked up)
 
 
+def test_someones_page_by_name(two):
+    s, a, b = two
+    b.post("/app/post", text="hello from bob #cats", back="/app/")
+    s.web.sync_all(wait=True)
+    bob = identity_text(_iid(s, "bob"))
+    for path in ("/@bob", "/@Bob", f"/@bob@{HOST}"):
+        st, page = a.get(path)
+        assert st == 200 and "hello from bob" in page and bob in page, path
+    _, page = a.get("/@bob")
+    assert "href='/@bob/tags'" in page  # (its tabs stay at the name)
+    assert "#cats" in a.get("/@bob/tags")[1] and "hello from bob" in a.get("/@bob/tags/cats")[1]
+    assert "No one by that name." in a.get("/@nobody")[1] and "No one by that name." in a.get("/@-x")[1]
+    asked = []
+    s.web.handles.fetch = lambda url, most: asked.append(url)
+    assert "No one by that name." in a.get("/@bob@elsewhere.example")[1] and len(asked) == 1
+    a.post("/app/move/rename", name="alicia")
+    assert "Edit profile" in a.get("/@alice")[1]  # (an old name still leads there)
+    st, page = Browser(s).get("/@bob")
+    assert st == 200 and "hello from bob" not in page  # (signed out: the welcome)
+
+
 def test_a_rename_takes_its_handle_along(two):
     s, a, _b = two
     a.post("/app/move/rename", name="alicia")

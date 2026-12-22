@@ -754,9 +754,10 @@ def test_a_site_as_our_own_pages(server, monkeypatch):
     # a browser opening alice's published pages lands on ours; readers get the files
     post = re.search(r'id="p-([^"]+)"', page).group(1)
     doc = {"sec-fetch-dest": "document"}
-    for path, to in (("", base), ("index.html", base), ("tags.html", base + "/tags"),
-                     ("tag/cats.html", base + "/tags/cats"),
-                     (f"tag/{tag_slug('été')}.html", base + "/tags/%C3%A9t%C3%A9"),
+    at = "/@alice"  # (their page by name)
+    for path, to in (("", at), ("index.html", at), ("tags.html", at + "/tags"),
+                     ("tag/cats.html", at + "/tags/cats"),
+                     (f"tag/{tag_slug('été')}.html", at + "/tags/%C3%A9t%C3%A9"),
                      (f"post/{post}.html", "/app/post/" + post)):
         status, h, _ = respond(server.roles, "GET", "/s/alice/" + path, b"", doc, server.web)
         assert (status, h.get("Location")) == (303, to), path

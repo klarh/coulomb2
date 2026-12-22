@@ -516,11 +516,22 @@ class Web:
     def has(self, part: str) -> bool:
         return any(p.name == part for p in self.parts)
 
+    def person(self, handle: str) -> bytes | None:
+        """Who a handle (`coulomb.handles.key`'s form) names: a site here by any name it has
+        had (`alice`, or `alice@` this server), else whoever a server's handle or a domain
+        checks out as (`Checker.lookup`: one lookup at most)."""
+        from coulomb.handles import Budget, kind
+
+        name, at, host = handle.partition("@")
+        if kind(handle) == "local" or (at and host == self.host.handle_host()):
+            site = self.host.kv.getc(self.host.NS, "site/" + self.host.resolve(name))
+            return site["iid"] if site is not None else None
+        return self.handles.lookup(handle, Budget(1))
+
     def site_view(self, path: str) -> str | None:
         """Our own page for a site's published page ("<name>/<path>"), for a
         browser that opened it: their posts, tags, a tag, a post. None:
         not a page (the file itself is served)."""
-        from coulomb.ids import identity_text
         from microblog.views import tag_slug
 
         social = next((p for p in self.parts if p.name == "social"), None)
@@ -529,7 +540,7 @@ class Web:
         site = next((s for s in self.host.sites() if s["store"] == store), None)
         if social is None or site is None or not (rest == "" or rest.endswith(".html")):
             return None
-        base = "/app/people/" + urllib.parse.quote(identity_text(site["iid"]))
+        base = "/@" + site["name"]
         if rest.startswith("post/"):
             return "/app/post/" + urllib.parse.quote(rest[len("post/"):-len(".html")])
         if rest == "tags.html":
@@ -786,6 +797,8 @@ class Web:
         current_part.set(query.get("_part") or "")
         if path in ("/", "/app"):
             return 303, {"Location": "/app/"}, b""
+        if path.startswith("/@"):  # (someone's page by name: /@alice, /@alice@host, /@alice.example)
+            path = "/app/people/" + path[1:]
         if path in STATIC and method in ("GET", "HEAD"):
             ctype, data = STATIC[path]()
             return 200, {"Content-Type": ctype, "Cache-Control": "public, max-age=3600",

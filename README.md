@@ -403,7 +403,8 @@ circles, search, labels and settings, as the feed has), chosen with `--web-apps`
 `[web] apps` in the config; all three by default, and leaving one out turns it off.
 
 People's sites are shown as the front end's own pages, built from their
-verified posts (`/app/people/<id>`: posts, tags, a tag's posts), never their
+verified posts (`/app/people/<id>`, or by name: `/@alice` for a site here,
+`/@alice@host` or `/@alice.example` for a checked handle: posts, tags, a tag's posts), never their
 published HTML: what a site publishes (scripts, say) never runs here. The
 raw files under `/s/` are for readers and stay sandboxed; a browser opening
 one of a site's pages there is sent to the matching page of ours.

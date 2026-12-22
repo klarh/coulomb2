@@ -10,7 +10,8 @@ import urllib.parse
 from typing import TYPE_CHECKING
 
 from coulomb.circle import DAY_MS
-from coulomb.ids import owner_of, parse_object
+from coulomb.handles import key as handle_key
+from coulomb.ids import identity_text, owner_of, parse_object
 from coulomb.sync import subscriptions
 from microblog import rank, render
 from microblog.look import COLLAPSE, FITS
@@ -881,10 +882,18 @@ class Social(Part):
 
         ident, _, rest = arg.partition("/")
         view, _, tag = rest.partition("/")
-        try:
-            iid = parse_identity(ident)
-        except ValueError:
-            return "<p class=err>That isn't an identity.</p>"
+        base = None
+        if ident.startswith("@"):  # (/@name, /@name@host, /@domain: see Web.person)
+            handle = handle_key(urllib.parse.unquote(ident[1:]))
+            iid = self.web.person(handle) if handle else None
+            if iid is None:
+                return "<p class=err>No one by that name.</p>"
+            ident, base = identity_text(iid), "/@" + urllib.parse.quote(handle, safe="@:")
+        else:
+            try:
+                iid = parse_identity(ident)
+            except ValueError:
+                return "<p class=err>That isn't an identity.</p>"
         if view not in ("", "tags", "articles") or (view == "articles" and tag):
             return "<p class=err>No such page.</p>"
         mod = self.web.host.mod
@@ -896,7 +905,7 @@ class Social(Part):
         except ValueError:
             before = None
         read = self._reader(acct, iid)
-        base = "/app/people/" + urllib.parse.quote(ident)
+        base = base or "/app/people/" + urllib.parse.quote(ident)
         here = base + (f"/tags/{urllib.parse.quote(tag, safe='')}" if tag else f"/{view}" if view else "")
         older = None
         if view == "tags" and not tag:
@@ -943,7 +952,7 @@ class Social(Part):
         if iid != me and acct.p.app.settings()["labeling"]:
             acts += f" <a href='/app/label/{urllib.parse.quote(ident)}?back={urllib.parse.quote(base)}'>Label</a>"
         arts = view == "articles" or read(lambda app: bool(app.page_by(iid, 1, articles=True)[0]))
-        tabs = person_tabs(ident, view or "posts", True, self.web.has("gallery"), arts)
+        tabs = person_tabs(ident, view or "posts", True, self.web.has("gallery"), arts, base)
         if iid == me:
             locs = acct.p.whoami()["locations"]
         else:

@@ -290,6 +290,8 @@ def _area(roles: dict, path: str) -> str:
     list -- never what a reader names (a site, a post), nor any word a client sends."""
     parts = path.split("?", 1)[0].strip("/").split("/")
     first = parts[0]
+    if first.startswith("@"):
+        return "app/people"
     if first == "app":
         second = parts[1] if len(parts) > 1 else ""
         if "." in second:
@@ -335,7 +337,7 @@ def _site_view(web, headers: dict | None, path: str) -> str | None:
 
 def _respond(roles, method, path, body, headers, web, info):
     full, path = path, path.split("?")[0]
-    if web is not None and (path == "/" or path == "/app" or path.startswith("/app/")):
+    if web is not None and (path == "/" or path == "/app" or path.startswith(("/app/", "/@"))):
         return web.handle(method, full, body, headers or {})  # (with its query: the emoji picker's search)
     if method == "OPTIONS":
         return 204, dict(CORS), b""
