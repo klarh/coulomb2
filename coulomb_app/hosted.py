@@ -917,7 +917,7 @@ class Web:
         acct.seen = time.time()
         dots = acct.dots
         if self.admin.staff(acct):  # (open reports: Moderation's dot, kept up to date on an open page)
-            dots = {**dots, "/app/admin": len(self.host.mod.reports())}
+            dots = {**dots, "/app/admin": self.host.mod.open_count()}
         out = {**got, "unread": acct.unread, "unseen": acct.unseen, "dots": dots, "build": self.build}
         if devices:
             out["devices"] = len(acct.run(acct.p.device_requests))
@@ -2448,7 +2448,7 @@ class Web:
                     n = self.admin.unseen(acct)
                     navs += [nav_link("/app/notices", "Notices", "flag", n)]
                 if self.admin.staff(acct):
-                    n = len(self.host.mod.reports())
+                    n = self.host.mod.open_count()
                     navs += [nav_link("/app/admin", "Moderation", "shield", n)]
                 if self._part("social") or self._part("gallery"):  # (no circles yet: where to start one; or one to join)
                     n = invited

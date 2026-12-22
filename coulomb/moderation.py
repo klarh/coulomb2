@@ -42,7 +42,7 @@ content, its reason, and whether it's lifted.
 
 Keys, in the namespace "mod": "role/<iid>", "dec/<id>", "o/<oid>",
 "h/<sha256>", "r/<room>", "i/<iid>" (the active decisions by subject),
-"log/<seq>" and "loghead", "rep/<id>", "note/<iid>/<id>", "keep/<id>/<n>".
+"log/<seq>" and "loghead", "rep/<id>" (and "open": how many are open), "note/<iid>/<id>", "keep/<id>/<n>".
 """
 
 from __future__ import annotations
@@ -382,7 +382,28 @@ class Moderation:
                                         "at": now,
                                         "due": now + due * 3600_000 if due else None,
                                         "status": "open", "outcome": None})
+        self._opened(1)
         return rid
+
+    def open_count(self) -> int:
+        """How many reports are open: kept as they're filed and decided, not counted each time."""
+        while True:
+            raw = self.kv.get(NS, "open")
+            if raw is not None:
+                return int(raw)
+            n = sum(1 for _, r in self.kv.scanc(NS, "rep/") if r["status"] == "open")
+            if self.kv.add(NS, "open", str(n).encode()):  # (the first time, or after a restore)
+                return n
+
+    def _opened(self, d: int) -> None:
+        """After a report's write: `d` more open (or fewer). Several processes: compared and swapped."""
+        while True:
+            raw = self.kv.get(NS, "open")
+            if raw is None:
+                self.open_count()  # (counted from the reports, this one's change included)
+                return
+            if self.kv.cas(NS, "open", str(max(0, int(raw) + d)).encode(), raw):
+                return
 
     def reports(self, status: str | None = "open", limit: int = 100) -> list[dict]:
         """Due first, then oldest first."""
@@ -404,6 +425,8 @@ class Moderation:
         gone = [r["id"] for r in self.reports(limit=1_000_000) if r.get("source") == source]
         for rid in gone:
             self.kv.delete(NS, "rep/" + rid)
+        if gone:
+            self._opened(-len(gone))
         self._log(actor, "purge-source", {"kind": "source", "id": bytes.fromhex(source)}, reason, n=len(gone))
         if block:
             until = self.clock() + days * 86400_000
@@ -436,8 +459,11 @@ class Moderation:
     def _resolve(self, rid: str, status: str, did: str | None, note: str = ""):
         r = self.get_report(rid)
         if r is not None:
+            was = r["status"]
             r.update(status=status, outcome={"decision": did, "note": note, "at": self.clock()})
             self.kv.putc(NS, "rep/" + rid, r)
+            if (was == "open") != (status == "open"):
+                self._opened(-1 if was == "open" else 1)
 
     # --- the log ----------------------------------------------------------------------------
 

@@ -130,9 +130,15 @@ def test_staff_and_reports(hosted):
     assert [r["id"] for r in mod.reports()] == [rid, late]  # (due first)
     did = mod.act(dave, "suspend", "identity", alice, "per the report", report=rid)
     assert mod.get_report(rid)["status"] == "acted" and mod.get_report(rid)["outcome"]["decision"] == did
+    assert mod.open_count() == 1
     mod.dismiss(dave, late, "not ours")
-    assert mod.reports() == []
+    assert mod.reports() == [] and mod.open_count() == 0
     assert [e["what"] for e in mod.log()] == ["grant", "grant", "suspend", "dismiss"]
+    mod.dismiss(dave, late, "twice")  # (already closed: the count stays)
+    assert mod.open_count() == 0
+    mod.kv.delete("mod", "open")  # (lost, or from before the count: counted again)
+    mod.report("other", {"kind": "url", "url": "https://x.example/"}, "again")
+    assert mod.open_count() == 1
     assert mod.verify_log()[0]
 
 
