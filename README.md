@@ -257,7 +257,9 @@ works from a Shortcut or a bookmarklet.
 
 **Home's order.** Home is newest first unless a preset above it says otherwise (Best of,
 Close circle, Long reads, Quiet voices), or Settings › Posts gives each axis its own weight
-from −1 to 1 (`microblog/rank.py`, design C.RK). Pages are still cut by time: only the posts
+from −1 to 1 (`microblog/rank.py`, design C.RK). Everyone has the same presets, chosen
+separately; the ones about the reader (Close circle) are about whoever is signed in.
+Both feeds page back in time ("older →") and return to their newest ("← newest"). Pages are still cut by time: only the posts
 within a page are reordered, by weights times percentiles against the newest posts held.
 Engagement is compared with posts of the same age and settles at its first week. The choice is
 this device's. A writer can also give their site weights (Settings › Posts › Top, public in

@@ -53,6 +53,15 @@ if TYPE_CHECKING:
     from .hosted import Account, Session
 
 
+def _pager(base: str, older_page: bool, older: str | None) -> str:
+    """A feed's paging: back to its newest (on an older page), and on to older posts."""
+    if not (older_page or older):
+        return ""
+    newest = f"<a href={base}>← newest</a>" if older_page else ""
+    on = f"<a href='{base}?before={older}'>older →</a>" if older else ""
+    return f"<nav class=pager><span>{newest}</span><span>{on}</span></nav>"
+
+
 def _tree_ids(nodes: list) -> list[str]:
     return [i for n in nodes for i in (n["card"]["id"], *_tree_ids(n["replies"]))]
 
@@ -130,14 +139,18 @@ class Social(Part):
                 f"{csrf(sess)}<input type=hidden name=back value=/app/settings/posts#order>"
                 f"<input type=hidden name=custom value=1><div class=look-fields>{fields}</div><button>Save</button></form>")
 
-    def _order_bar(self, acct: Account, sess: Session) -> str:
-        """Home's order: what it is, and a menu of the presets and my own weights."""
-        cur = acct.p.home_order()["preset"]
-        label = rank.PRESETS[cur][0] if cur in rank.PRESETS else "Custom"
+    def _order_bar(self, acct: Account, sess: Session, everyone: bool = False) -> str:
+        """A feed's order: what it is, and a menu of the presets (Home's: and my own weights)."""
+        cur = (acct.p.everyone_order() if everyone else acct.p.home_order())["preset"]
+        presets = rank.PRESETS
+        label = presets[cur][0] if cur in presets else "Custom"
+        action, back = ("everyone-order", "/app/everyone") if everyone else ("home-order", "/app/")
         return (f"<details class=order><summary>{ICON['sort']}<span>{_e(label)}</span></summary><div class=order-menu>"
-                + "".join(button(sess, "home-order", _e(text), "/app/", cls="quiet on" if name == cur else "quiet",
-                                 preset=name) for name, (text, _) in rank.PRESETS.items())
-                + f"<a href=/app/settings/posts#order{' class=on' if cur == 'custom' else ''}>Custom…</a></div></details>")
+                + "".join(button(sess, action, _e(text), back, cls="quiet on" if name == cur else "quiet",
+                                 preset=name) for name, (text, _) in presets.items())
+                + ("" if everyone else
+                   f"<a href=/app/settings/posts#order{' class=on' if cur == 'custom' else ''}>Custom…</a>")
+                + "</div></details>")
 
     @staticmethod
     def _weights(form: dict) -> dict[str, float]:
@@ -210,6 +223,7 @@ class Social(Part):
                                                     {"in": True, "apart": False}.get(form.get("articles", ""))) and None,
                           "Saved."),
             "home-order": (lambda: self._home_order(p(), form) and None, None),
+            "everyone-order": (lambda: p().set_everyone_order(form.get("preset", "")) and None, None),
             "site-rank": (lambda: [p().set_site_rank(self._weights(form)), None][1], "Saved."),
             "mute": (lambda: p().mute(form["identity"], form.get("on") != "0"), None),
             "label": (lambda: p().label(form["subject"], form.get("value", ""), form.get("on") != "0",
@@ -363,8 +377,7 @@ class Social(Part):
         v = p.view(["home", before] if before else ["home"])
         here = f"/app/?before={before}" if before else "/app/"
         cards = self._feed(v, sess, here, acct)
-        pager = (f"<nav class=pager><span></span><span><a href='/app/?before={v['older'][1]}'>older →</a></span></nav>"
-                 if v["older"] else "")
+        pager = _pager("/app/", bool(before), v["older"][1] if v["older"] else None)
         if before:  # (an older page: just the posts)
             return (cards or "<p class=muted>No older posts.</p>") + pager
         status = ""
@@ -837,18 +850,22 @@ class Social(Part):
                 pager = (f"<nav class=pager><span></span><span><a href='/app/everyone?q={urllib.parse.quote(q)}"
                          f"&before={older[0]}-{older[1]}'>older →</a></span></nav>" if older else "")
                 return box + ((cards + pager) or "<p class=muted>Nothing found.</p>")
-        if self.directory:
-            got = self.directory.everyone(*self._viewer(acct))
-        else:
-            try:
-                before = bytes.fromhex(query.get("before", "")) or None
-            except ValueError:
-                before = None
+        try:
+            before = bytes.fromhex(query.get("before", "")) or None
+        except ValueError:
+            before = None
+        bar = ""
+        if self.directory:  # (the posts held here: ordered within each page, as Home is)
+            got, older = self.directory.everyone(*self._viewer(acct), PAGE, before, acct.p.everyone_order()["weights"],
+                                                 set(acct.p.app.following()))
+            bar = "" if before else self._order_bar(acct, sess, everyone=True)
+        else:  # (an aggregator's: newest first)
             got, older = app.everyone(PAGE, before)
-        cards = "".join(self._card(c, sess, "/app/everyone", acct=acct) for c in got)
-        pager = (f"<nav class=pager><span></span><span><a href='/app/everyone?before={older.hex()}'>older →</a>"
-                 "</span></nav>" if older else "")
-        return box + ((cards + pager) or "<p class=muted>Nothing here yet.</p>")
+        here = "/app/everyone" + (f"?before={before.hex()}" if before else "")
+        cards = "".join(self._card(c, sess, here, acct=acct) for c in got)
+        pager = _pager("/app/everyone", bool(before), older.hex() if older else None)
+        return box + bar + ((cards + pager) or ("<p class=muted>No older posts.</p>" + pager if before
+                                                 else "<p class=muted>Nothing here yet.</p>"))
 
     def _reader(self, acct: Account, iid: bytes):
         """`read(fn)`: fn(app) on whichever reader holds them: the directory

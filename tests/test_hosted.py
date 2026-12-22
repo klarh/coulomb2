@@ -2883,3 +2883,50 @@ def test_home_order_chosen_from_presets_or_weights(server):
     assert "Saved." in page and "name=w_reactions min=-1 max=1 step=0.1 value='0.7'" in page
     _, page = a.post("/app/site-rank", w_reactions="0", back="/app/settings/posts")
     assert "name=w_reactions min=-1 max=1 step=0.1 value='0'" in page
+
+
+def test_everyone_pages_and_orders_for_its_reader(server, monkeypatch):
+    """Everyone (the server's directory): paged by time as Home is, each page ordered by the
+    reader's choice; orders about the reader are about whoever reads (design C.RK)."""
+    from coulomb_app import web_social
+
+    monkeypatch.setattr(web_social, "PAGE", 3)
+    alice, bob, carol = Browser(server), Browser(server), Browser(server)
+    bob.post("/app/signup", name="bob", password="battery staple")
+    alice.post("/app/signup", name="alice", password="correct horse")
+    carol.post("/app/signup", name="carol", password="12345678")
+    for text in ("bob one", "bob two"):
+        bob.post("/app/post", text=text, back="/app/")
+    for text in ("alice one", "alice two", "alice three"):
+        alice.post("/app/post", text=text, back="/app/")
+    server.web.sync_all(wait=True)
+
+    def texts(page):
+        return re.findall(r"(alice one|alice two|alice three|bob one|bob two)", page)
+
+    _, page = carol.get("/app/everyone")
+    assert texts(page) == ["alice three", "alice two", "alice one"] and "← newest" not in page
+    assert "<details class=order>" in page and "<span>Latest</span></summary>" in page
+    older = re.search(r"href='([^']+)'>older →", page).group(1)
+    _, page = carol.get(older)
+    assert texts(page) == ["bob two", "bob one"] and "<a href=/app/everyone>← newest</a>" in page
+    assert "<details class=order>" not in page  # (the order's chosen on the first page)
+
+    follow_by_name(carol, "bob")
+    server.web.sync_all(wait=True)
+    monkeypatch.setattr(web_social, "PAGE", 10)
+    _, page = carol.post("/app/everyone-order", preset="close", back="/app/everyone")
+    assert "<span>Close circle</span></summary>" in page
+    assert texts(page)[0] == "bob two"  # (carol follows bob: closer to her; his next, a step down for variety)
+    assert texts(alice.get("/app/everyone")[1])[0] == "alice three"  # (alice's own order: still Latest)
+
+
+def test_home_pages_back_to_its_newest(server):
+    a = Browser(server)
+    a.post("/app/signup", name="pager", password="12345678")
+    acct = server.web.accounts["pager"]
+    acct.run(lambda: [acct.p.app.post(f"post {i}") for i in range(52)])
+    _, page = a.get("/app/")
+    assert "← newest" not in page
+    _, page = a.get(re.search(r"href='([^']+)'>older →", page).group(1))
+    assert "post 0" in page and "<a href=/app/>← newest</a>" in page

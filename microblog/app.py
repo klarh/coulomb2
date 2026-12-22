@@ -480,6 +480,19 @@ class Microblog:
         self.store.set_state("microblog.reader_look", look_mod.check_hints(hints) if hints else None)
 
     HOME_ORDER = "microblog.home_order"  # (this device's: how Home is ordered within each page)
+    EVERYONE_ORDER = "microblog.everyone_order"  # (and Everyone's: a preset)
+
+    def everyone_order(self) -> dict:
+        """How Everyone orders each page: {"preset", "weights"} (a preset of rank.PRESETS; the
+        ones about the reader are about whoever reads it)."""
+        name = (self.store.state(self.EVERYONE_ORDER) or {}).get("preset")
+        name = name if name in rank.PRESETS else "latest"
+        return {"preset": name, "weights": dict(rank.PRESETS[name][1])}
+
+    def set_everyone_order(self, preset: str):
+        if preset not in rank.PRESETS:
+            raise ValueError("no such order")
+        self.store.set_state(self.EVERYONE_ORDER, {"preset": preset})
 
     def home_order(self) -> dict:
         """How Home orders each page (design C.RK): {"preset": a name of rank.PRESETS, or
@@ -504,16 +517,23 @@ class Microblog:
         else:
             raise ValueError("no such order")
 
-    def ranked(self, eids: list[bytes], weights: dict) -> list[bytes]:
+    RANK_READERS = 16  # (reference tables kept: one for each reader a shared store ranks for)
+
+    def ranked(self, eids: list[bytes], weights: dict, reader: tuple[bytes, set] | None = None) -> list[bytes]:
         """One slice of posts, best first by `weights` (design C.RK), against the reference of
-        the posts this store holds (rebuilt hourly)."""
+        the posts this store holds (rebuilt hourly). `reader`: (identity, whom they follow) when
+        it isn't this store's own (the server's directory ranking Everyone for whoever reads)."""
         if not weights or not eids:
             return eids
-        now, follows = self.repo.clock(), set(self.following())
-        t = getattr(self, "_rank_table", None)
+        now = self.repo.clock()
+        me, follows = reader if reader is not None else (self.me, set(self.following()))
+        tables = self.__dict__.setdefault("_rank_tables", {})
+        t = tables.get(me)
         if t is None or time.time() - t.built > rank.TABLE_TTL_S:
-            t = self._rank_table = rank.build_table(self.store, self.me, follows, now)
-        return rank.order(eids, weights, t, rank.Features(self.store, self.me, follows, now), self.store)
+            if me not in tables and len(tables) >= self.RANK_READERS:
+                tables.pop(next(iter(tables)))
+            t = tables[me] = rank.build_table(self.store, me, follows, now)
+        return rank.order(eids, weights, t, rank.Features(self.store, me, follows, now), self.store)
 
     def present(self, target: bytes, hints: dict | None = None, images: list[dict] | None = None) -> bytes | None:
         """How `target` (mine or anyone's) shows on my pages, over its author's hints (the

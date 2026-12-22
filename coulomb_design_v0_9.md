@@ -5154,6 +5154,12 @@ merged from days on demand.
   active now. A repost is ranked by the post it shares (its closeness and rate: the reposter's).
 - Home (`App.view(["home"])`) ranks each page (the slice is the page) by the reader's choice,
   kept on the device (`App.home_order`); paging is unchanged.
+- Everyone, from the server's directory (`Directory.everyone`), is paged the same way and ranks
+  each page by the reader's own preset (`App.everyone_order`). The directory's store holds
+  every site here, the reader's included, so the reader axes are computed for the
+  signed-in reader: `App.ranked(…, reader=(identity, follows))`. A reference table is kept for
+  each of up to 16 readers. Everyone from an aggregator's query service stays newest first,
+  since its posts aren't held, and has no order menu.
 - The web front end: the presets above Home, and a weight per axis under Settings › Posts.
 
 Next: settled raw values per period as files, stamped top-N lists, month and year pages for a

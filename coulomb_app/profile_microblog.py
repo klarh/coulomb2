@@ -159,6 +159,17 @@ class MicroblogAPI:
         return self.app.home_order()
 
     @api(read_only=True, needs="read")
+    def everyone_order(self) -> dict:
+        """How Everyone (the server's feed) orders each page: {"preset", "weights"}."""
+        return self.app.everyone_order()
+
+    @api(needs="settings")
+    def set_everyone_order(self, preset: str) -> dict:
+        """Order Everyone by a preset (latest, best, close, long, quiet), as it applies to me."""
+        self.app.set_everyone_order(preset)
+        return self.app.everyone_order()
+
+    @api(read_only=True, needs="read")
     def post_look(self) -> dict:
         """My posts' defaults (those that set none): {"microblog.collapse", "microblog.fit"}
         (None: as the projection guesses), and "features_off" (render features left off)."""
