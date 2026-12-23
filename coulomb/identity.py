@@ -203,15 +203,16 @@ def open_policy(sealed: list[bytes], seed: bytes) -> dict | None:
     return None
 
 
-def fresh_shares(policy: dict) -> tuple[dict, list[SigningKey]]:
-    """The same policy with every share replaced by a new key (rotation)."""
+def fresh_shares(policy: dict, spec=(1, ())) -> tuple[dict, list[SigningKey]]:
+    """The same policy with every share replaced by a new key (rotation),
+    made as `spec` says ((algorithm, light domains): coulomb.suites)."""
     keys: list[SigningKey] = []
 
     def walk(p):
         if "of" in p:
             return {"k": p["k"], "of": [walk(q) for q in p["of"]]}
         if "share" in p:
-            keys.append(SigningKey.generate())
+            keys.append(SigningKey.generate(*spec))
             return share(keys[-1].public)
         return dict(p)
 

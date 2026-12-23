@@ -13,6 +13,7 @@ from .identity import describe_policy, policy_warnings
 from .ids import b32, identity_text, object_text, parse_identity, parse_object, unb32
 from .index import links_prefix
 from .repo import Repo
+from .suites import SIGN_DEFAULT, SIGN_PRESETS
 from .sync import ALL, Selection, audit_source, lookup, served_by
 from .transport import HttpFetcher, make_target, round_fetcher
 from .vault import VaultError, change_passphrase, cli_vault, write_atomic
@@ -35,7 +36,7 @@ def _repo(args) -> Repo:
 def cmd_init(args):
     repo, rec = Repo.new(args.dir, args.location, recovery=args.recovery, threshold=args.threshold, label=args.label,
                          recovery_locations=args.recovery_location or (), location_threshold=args.location_threshold,
-                         controller_factor=args.controller_recovers, vault=_new_vault(args))
+                         controller_factor=args.controller_recovers, vault=_new_vault(args), signing=args.signing)
     print(identity_text(repo.iid))
     _write_recovery(args.dir, rec, repo.recovery_policy(rec[0].seed), "recovery")
 
@@ -55,6 +56,7 @@ def cmd_whoami(args):
     a = repo.authority
     print(identity_text(repo.iid))
     print(f"generation {a.gen} revision {a.rev}")
+    print(f"signatures {repo.signing or 'custom'}")
     print(f"device key {b32(repo.device_key)}" + (" (admin)" if repo.is_admin else "")
           + (" (publisher)" if repo.is_publisher() else ""))
     for loc in a.locations:
@@ -319,16 +321,32 @@ def cmd_revoke_device(args):
     print("revoked; publish to make it stick", file=sys.stderr)
 
 
+def _seed(f):
+    raw = Path(f).read_bytes()
+    return raw if len(raw) == 32 else bytes.fromhex(raw.decode().strip())  # a key file, or the app's hex
+
+
 def cmd_take_over(args):
     """Recovery: a new controller generation with this device as controller."""
     repo = _repo(args)
-    def seed(f):
-        raw = Path(f).read_bytes()
-        return raw if len(raw) == 32 else bytes.fromhex(raw.decode().strip())  # a key file, or the app's hex
-    signers = [repo.recovery_signer(seed(f)) for f in args.key_file]
+    signers = [repo.recovery_signer(_seed(f)) for f in args.key_file]
     new = repo.take_over(signers, repo.keys.get("label") or "device")
     print("this device is now the controller; other devices are cut off after what they published. "
           "Publish to make it stick (to every recovery location too).", file=sys.stderr)
+    print("the recovery keys you used are spent; the new ones:", file=sys.stderr)
+    _write_recovery(args.dir, new, repo.recovery_policy(new[0].seed), f"recovery-g{repo.authority.gen}")
+
+
+def cmd_signing(args):
+    """Move the identity to another kind of signature (new keys of it)."""
+    repo = _repo(args)
+    if args.preset is None:
+        print(repo.signing or "custom")
+        return
+    signers = [repo.recovery_signer(_seed(f)) for f in args.key_file]
+    new = repo.set_signing(args.preset, signers)
+    print(f"signatures are now {args.preset}: this device has new keys, other devices keep theirs until they're "
+          "added again. Publish to make it stick (to every recovery location too).", file=sys.stderr)
     print("the recovery keys you used are spent; the new ones:", file=sys.stderr)
     _write_recovery(args.dir, new, repo.recovery_policy(new[0].seed), f"recovery-g{repo.authority.gen}")
 
@@ -354,6 +372,9 @@ def main(argv=None):
                    help="the controller device may replace itself without the recovery keys")
     s.add_argument("--label", default="primary")
     s.add_argument("--plaintext", action="store_true", help="don't encrypt the keys (development only)")
+    s.add_argument("--signing", choices=list(SIGN_PRESETS), default=SIGN_DEFAULT,
+                   help="classic: Ed25519; standard (default): Ed25519 + ML-DSA-65 for identity records and "
+                        "checkpoints; all: Ed25519 + ML-DSA-65 for everything (about 3.3 KB more per commit)")
     s.set_defaults(fn=cmd_init)
 
     sub.add_parser("whoami").set_defaults(fn=cmd_whoami)
@@ -474,6 +495,12 @@ def main(argv=None):
     s = sub.add_parser("take-over", help="(recovery) make this device the controller with the recovery key(s)")
     s.add_argument("key_file", nargs="+", help="recovery-*.key files (as many as the threshold)")
     s.set_defaults(fn=cmd_take_over)
+
+    s = sub.add_parser("signing", help="show, or (admin, with the recovery key(s)) change, which signatures "
+                                       "the identity's keys make")
+    s.add_argument("preset", nargs="?", choices=list(SIGN_PRESETS))
+    s.add_argument("key_file", nargs="*", help="recovery-*.key files (as many as the threshold)")
+    s.set_defaults(fn=cmd_signing)
 
     args = p.parse_args(argv)
     try:

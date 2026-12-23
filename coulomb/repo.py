@@ -43,7 +43,8 @@ from .checkpoint import (
     verify_checkpoint,
 )
 from .codec import decode, encode
-from .crypto import CryptoError, SigningKey, verify_struct
+from . import suites
+from .crypto import CryptoError, SigningKey, key_spec, verify_struct
 from .files import DirFiles, HomeFiles
 from .hints import handle_hint, make_hint, send_hint
 from .identity import (
@@ -318,18 +319,21 @@ class Repo:
     def new(cls, path, locations: list[str], *, recovery: int = 1, threshold: int = 1, label: str = "primary",
             recovery_locations: list[str] = (), location_threshold: int | None = None, controller_factor=False,
             rules: Iterable[IndexRule] = (), clock=now_ms, vault=None, private_vault=SAME,
-            controller_vault=SAME) -> tuple[Repo, list[SigningKey]]:
+            controller_vault=SAME, signing: str | None = None) -> tuple[Repo, list[SigningKey]]:
         """New identity on this device. Returns (repo, recovery keys). The
         recovery keys are NOT stored in the repo: keep them offline.
+        `signing`: which signatures its keys make (`suites.SIGN_PRESETS`;
+        default `suites.SIGN_DEFAULT`).
 
         The recovery policy (C.P): `threshold` of the `recovery` keys, AND
         (if any) `location_threshold` (default: all) of `recovery_locations`
         published to; `controller_factor`: the controller device may stand
         in for the shares instead (it can replace itself)."""
-        rec = [SigningKey.generate() for _ in range(recovery)]
+        spec = suites.sign_spec(signing or suites.SIGN_DEFAULT)
+        rec = [SigningKey.generate(*spec) for _ in range(recovery)]
         policy = recovery_policy([k.public for k in rec], threshold, recovery_locations, location_threshold,
                                  controller_factor)
-        controller, writer, publisher = SigningKey.generate(), SigningKey.generate(), SigningKey.generate()
+        controller, writer, publisher = (SigningKey.generate(*spec) for _ in range(3))
         at = clock()
         g = make_genesis(policy, controller.public, locations, at, [k.seed for k in rec])
         iid = identity_id(g)
@@ -345,6 +349,8 @@ class Repo:
                 "publisher": publisher.seed, "locations": list(locations), "label": label,
                 "admin_cert": make_admin_cert(iid, 0, publisher.public, label, at, controller),
                 "box": [ring_item], "own": [new_own_key(at)], "dbox": hpke.xwing_generate()}
+        if spec[0] != 1:
+            keys["sign"] = [spec[0], sorted(spec[1])]
         repo = cls(path, store, keys, clock, vault, private_vault, controller_vault)
         repo._save_keys()
         return repo, rec
@@ -398,9 +404,12 @@ class Repo:
         store = cls._open_store(path, rules, iid)
         auth = verify_identity(envelope, iid, served=served)
         store.save_identity(auth)
-        keys = {"identity": iid, "controller": None, "writer": SigningKey.generate().seed, "wid": None,
-                "publisher": SigningKey.generate().seed, "label": label, "locations": list(auth.locations),
+        spec = key_spec(auth.controller)  # (the identity's signatures: its controller's kind of key)
+        keys = {"identity": iid, "controller": None, "writer": SigningKey.generate(*spec).seed, "wid": None,
+                "publisher": SigningKey.generate(*spec).seed, "label": label, "locations": list(auth.locations),
                 "admin_cert": None, "box": [], "dbox": hpke.xwing_generate()}
+        if spec[0] != 1:
+            keys["sign"] = [spec[0], sorted(spec[1])]
         repo = cls(path, store, keys, clock, vault, private_vault, controller_vault)
         repo._save_keys()
         return repo
@@ -620,7 +629,18 @@ class Repo:
                 "controller"]
         if seed is None:
             raise RepoError(f"this device has no {name} key")
-        return SigningKey(seed)
+        return SigningKey(seed, *self.sign_spec)
+
+    @property
+    def sign_spec(self) -> tuple[int, frozenset]:
+        """(algorithm, light domains) of this device's keys (`suites.SIGN_PRESETS`)."""
+        got = self.keys.get("sign")
+        return (got[0], frozenset(got[1])) if got else (1, frozenset())
+
+    @property
+    def signing(self) -> str | None:
+        """This device's signatures, as a preset's name (None: a custom spec)."""
+        return suites.sign_preset(self.sign_spec)
 
     @property
     def writer_key(self) -> SigningKey:
@@ -647,8 +667,8 @@ class Repo:
         seed = self.keys.get("publisher")
         if seed is None:
             return None
-        if getattr(self, "_device_pub", (None,))[0] != seed:
-            self._device_pub = (seed, SigningKey(seed).public)
+        if getattr(self, "_device_pub", (None,))[0] != (seed, self.sign_spec):
+            self._device_pub = ((seed, self.sign_spec), self._key("publisher").public)
         return self._device_pub[1]
 
     def is_publisher(self, view: str = "mine") -> bool:
@@ -891,7 +911,7 @@ class Repo:
         stolen device -- including the one holding the old controller key.
         Returns the NEW recovery keys: the policy used is spent (C.P.2)."""
         cur = self.authority
-        controller = SigningKey.generate()
+        controller = SigningKey.generate(*self.sign_spec)
         chain, new_keys = self._recovery_chain(recovery_signers, controller)
         writers = {w: ({**g, "end": self._end_auto(w)} if g.get("end") is None else g)
                    for w, g in cur.writers.items()}
@@ -915,11 +935,15 @@ class Repo:
 
     def recovery_signer(self, seed: bytes) -> SigningKey:
         """The recovery key `seed`, checked against the current policy."""
-        k = SigningKey(seed)
         policy = self.recovery_policy(seed)
-        if policy is None or not any(f.get("share") == k.public for f in policy_leaves(policy)):
-            raise RepoError("that isn't a recovery key of this identity (or it was already used)")
-        return k
+        for f in policy_leaves(policy) if policy is not None else ():
+            if "share" not in f:
+                continue
+            try:
+                return SigningKey.like(seed, f["share"])
+            except CryptoError:
+                continue
+        raise RepoError("that isn't a recovery key of this identity (or it was already used)")
 
     # --- the personal box (C.B) ------------------------------------------------------------
 
@@ -1387,17 +1411,19 @@ class Repo:
         self._seal_backup(pub)
         return added
 
-    def _recovery_chain(self, signers: list[SigningKey], new_controller: SigningKey) -> tuple[list, list[SigningKey]]:
+    def _recovery_chain(self, signers: list[SigningKey], new_controller: SigningKey, spec=None
+                        ) -> tuple[list, list[SigningKey]]:
         """The chain with one more recovery event: the current policy (opened
         with any signer), the new controller, and a fresh next policy of the
-        same shape. Returns (chain, the next policy's share keys)."""
+        same shape (its keys made as `spec` says, default this device's).
+        Returns (chain, the next policy's share keys)."""
         if not signers:
             raise RepoError("recovery needs the recovery key(s)")
         env = self.store.envelope(self.iid)
         policy = self.recovery_policy(signers[0].seed)
         if policy is None:
             raise RepoError("that isn't a recovery key of this identity (or it was already used)")
-        nxt, keys = fresh_shares(policy)
+        nxt, keys = fresh_shares(policy, self.sign_spec if spec is None else spec)
         chain = list(env["chain"])
         old_ctl = self._key("controller") if self._holds_controller and CONTROLLER in policy_leaves(policy) else None
         prev = recovery_digest(chain[-1]) if chain else self.iid
@@ -1439,7 +1465,7 @@ class Repo:
         """Controller loss/compromise: a recovery event (C.P) makes a new
         controller generation; everything else stays. Returns the new
         recovery keys (the policy used is spent)."""
-        new_controller = new_controller or SigningKey.generate()
+        new_controller = new_controller or SigningKey.generate(*self.sign_spec)
         cur = self.authority
         chain, new_keys = self._recovery_chain(recovery_signers, new_controller)
         self._change_box(lambda box: self._publish_authority(gen=cur.gen + 1, chain=chain,
@@ -1448,6 +1474,52 @@ class Repo:
         if self.keys.get("publisher"):  # every admin cert of the old generation is void; re-certify ourselves
             self.keys["admin_cert"] = make_admin_cert(self.iid, cur.gen + 1, self._key("publisher").public,
                                                       self.keys.get("label", "device"), self.clock(), new_controller)
+        self._save_keys()
+        return new_keys
+
+    def set_signing(self, preset: str, recovery_signers: list[SigningKey], label: str | None = None
+                    ) -> list[SigningKey]:
+        """Move the identity to another kind of signature (`suites.SIGN_PRESETS`:
+        "classic", "standard", "all"). A key's kind is part of the key, so
+        this makes new ones: a recovery event (the recovery chain fixes the
+        controller, so this takes the recovery key(s)) makes a controller of
+        the new kind, and this device takes a new writer and device key of it
+        (as a newly granted device would: its old writer is accepted up to
+        its latest commit, its old device key's publishing moves to the new
+        one). Other devices keep their keys until they're granted again;
+        devices that join from now on make keys of the new kind. Returns the
+        NEW recovery keys: the policy used is spent (C.P.2)."""
+        spec = suites.sign_spec(preset)
+        if not self._holds_controller and not self.is_admin:
+            raise RepoError("only an admin device can change the identity's signatures")
+        cur = self.authority
+        old_wid, old_dev = self.keys.get("wid"), self.device_key
+        g = cur.writers.get(old_wid) if old_wid else None
+        if g is None or old_dev is None:
+            raise RepoError("this device needs its own writer and device key first")
+        controller = SigningKey.generate(*spec)
+        chain, new_keys = self._recovery_chain(recovery_signers, controller, spec)
+        writer, publisher = SigningKey.generate(*spec), SigningKey.generate(*spec)
+        label = label or g.get("label") or self.keys.get("label", "device")
+        wid, at = os.urandom(16), self.clock()
+        writers = dict(cur.writers)
+        if g.get("end") is None:
+            writers[old_wid] = {**g, "end": self._end_auto(old_wid)}
+        writers[wid] = make_writer_grant(writer.public, label, at, inbox=g.get("inbox"), scope=g.get("scope"),
+                                         device=publisher.public, box=g.get("box", True) is not False)
+        pubs = dict(cur.publishers)
+        views = pubs.pop(old_dev, None)
+        if views:
+            pubs[publisher.public] = set(views)
+        self._publish_authority(gen=cur.gen + 1, chain=chain, controller=controller, writers=writers,
+                                publishers=pubs)
+        self.keys.update(controller=controller.seed, writer=writer.seed, publisher=publisher.seed, wid=wid,
+                         label=label, admin_cert=make_admin_cert(self.iid, cur.gen + 1, publisher.public, label,
+                                                                 self.clock(), controller))
+        if spec[0] == 1:
+            self.keys.pop("sign", None)
+        else:
+            self.keys["sign"] = [spec[0], sorted(spec[1])]
         self._save_keys()
         return new_keys
 
@@ -1751,7 +1823,7 @@ class Repo:
 
     def signer(self) -> tuple:
         """This device, as a service request's signer (`coulomb.services.call`)."""
-        return SigningKey(self.keys["publisher"]), self.iid, self.keys["wid"], self.clock()
+        return self._key("publisher"), self.iid, self.keys["wid"], self.clock()
 
     def delete(self, entity: bytes, at: int | None = None):
         self._emit(op_delete(entity, self.clock() if at is None else at))

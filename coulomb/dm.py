@@ -256,7 +256,7 @@ class Messenger:
                "pqspk": [st["pq"][0][0], mlkem.public(st["pq"][0][1])], "kp": hpke.xwing_public(st["kp"][0][0]),
                "dbox": dbox, "at": now, "suites": suites.mine(),
                "nonce": os.urandom(16)}
-        rec = SigningKey(repo.keys["publisher"]).sign_struct("devkeys", rec)
+        rec = repo._key("publisher").sign_struct("devkeys", rec)
         old = repo.store.entity(st["devkeys"]) if st["devkeys"] and st.get("wid") == wid else None
         if old is not None and old.live:
             repo.edit(old.id, rec)
@@ -382,7 +382,7 @@ class Messenger:
     # --- sending ----------------------------------------------------------------------
 
     def _signer(self) -> tuple:
-        return SigningKey(self.repo.keys["publisher"]), self.repo.iid, self.repo.keys["wid"], self.repo.clock()
+        return self.repo._key("publisher"), self.repo.iid, self.repo.keys["wid"], self.repo.clock()
 
     def _net(self):
         if self.net is None:
@@ -731,7 +731,7 @@ class Messenger:
         svc = self.repo.authority.service("prekeys")
         if svc is None or self.ensure_devkeys() is None:
             return 0
-        dev = SigningKey(self.repo.keys["publisher"])
+        dev = self.repo._key("publisher")
         try:
             have = self._own(svc, "count")
             if have >= low:
@@ -1566,7 +1566,7 @@ class Messenger:
     # first device, for anything. Everyone else waits `GROUP_GRACE_MS` first.
 
     def _device(self) -> SigningKey:
-        return SigningKey(self.repo.keys["publisher"])
+        return self.repo._key("publisher")
 
     def _kps(self) -> dict[bytes, tuple[bytes, bytes]]:
         out = {}

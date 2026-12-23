@@ -610,17 +610,30 @@ def serve(roles: dict[str, Service], host: str = "127.0.0.1", port: int = 8080,
     srv.serve_forever()
 
 
-def load_key(path: str) -> SigningKey:
+def load_key(path: str, signing: str | None = None) -> SigningKey:
+    """The server's key at `path`, created if missing (`signing`: a
+    `suites.SIGN_PRESETS` name, default `suites.SIGN_DEFAULT`). The file is
+    the key's 32-byte seed, then what it signs with (`crypto.key_file`); a
+    bare seed (keys made before) signs with Ed25519. That is fixed when the
+    key is made: another kind is another public key, and so a new service to
+    everyone who knows this one."""
+    from . import suites
+    from .crypto import CryptoError, key_file
     from .durable import write_atomic
 
     kp = Path(path)
     if not kp.exists():
         kp.parent.mkdir(parents=True, exist_ok=True)
-        write_atomic(kp, os.urandom(32), 0o600)  # (never readable by others, never half written)
-    seed = kp.read_bytes()
-    if len(seed) != 32:
-        raise SystemExit(f"{kp}: not a key (cut short?) -- restore it from a backup; a new one is a new service")
-    return SigningKey(seed)
+        spec = suites.sign_spec(signing or suites.SIGN_DEFAULT)
+        write_atomic(kp, key_file(SigningKey.generate(*spec)), 0o600)  # (never readable by others, never half written)
+    try:
+        key = SigningKey.from_file(kp.read_bytes())
+    except CryptoError:
+        raise SystemExit(f"{kp}: not a key (cut short?) -- restore it from a backup; a new one is a new service") from None
+    if signing is not None and suites.sign_preset(key.spec) != signing:
+        raise SystemExit(f"{kp}: this key makes {suites.sign_preset(key.spec) or 'other'} signatures; another kind "
+                         "would be another public key (a new service): move the key aside to make a new one")
+    return key
 
 
 # --- where the server's files go (the only place defaults for them are chosen) ----------
@@ -650,8 +663,11 @@ def web_dir(a) -> str:
 
 
 def server_key(a) -> SigningKey:
+    from . import suites
+
     path = a.key or default_path(a.store, "service.key")
-    return load_key(path) if path else SigningKey.generate()
+    signing = getattr(a, "signing", None)
+    return load_key(path, signing) if path else SigningKey.generate(*suites.sign_spec(signing or suites.SIGN_DEFAULT))
 
 
 class ConfigError(ValueError):
@@ -661,7 +677,8 @@ class ConfigError(ValueError):
 # [table] key -> (argparse dest, type); "" is the top level
 CONFIG = {
     "": {"public_url": ("public_url", str), "listen": ("listen", str), "store": ("store", str),
-         "key": ("key", str), "open": ("open", bool), "tenants": ("tenant", list), "owners": ("owner", list),
+         "key": ("key", str), "signing": ("signing", str), "open": ("open", bool), "tenants": ("tenant", list),
+         "owners": ("owner", list),
          "trust_proxy": ("trust_proxy", bool), "workers": ("workers", int)},
     "host": {"open_signup": ("open_signup", bool), "quota_mb": ("quota_mb", int), "cdn": ("cdn", str)},
     "web": {"enabled": ("web", bool), "dir": ("web_dir", str), "remember_days": ("web_remember_days", int),
@@ -835,6 +852,9 @@ def parse_args(argv=None):
                    "the aggregation roles " + ", ".join(AGG_ROLES) + " (only when named, e.g. all,heads)")
     p.add_argument("--key", help="the server's signing key, created if missing (default: service.key beside "
                                  "a sqlite store; none is kept with memory:)")
+    p.add_argument("--signing", choices=["classic", "standard", "all"],
+                   help="which signatures a new server key makes (default: standard, Ed25519 + ML-DSA-65 where "
+                        "it counts); kept beside the key, which keeps it")
     p.add_argument("--store", default="memory:", help='"memory:", "sqlite:///path" or "postgres://…"')
     p.add_argument("--open", action="store_true", help="any identity listing this server may enroll")
     p.add_argument("--open-signup", action="store_true", help="the content host takes anyone, no invite needed")

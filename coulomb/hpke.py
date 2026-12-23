@@ -128,5 +128,7 @@ def backends() -> dict:
     """Which implementation each primitive uses ("python" isn't constant-time)."""
     from .crypto import BACKEND as sig
 
+    from .mldsa import BACKEND as mldsa
+
     return {"x25519": x25519.BACKEND, "chacha20poly1305": chacha.BACKEND, "mlkem768": mlkem.BACKEND,
-            "ed25519": sig}
+            "ed25519": sig, "mldsa65": mldsa}

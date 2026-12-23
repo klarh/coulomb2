@@ -105,3 +105,55 @@ def choose(members: list[list[int]]) -> int:
     if not common:
         raise UnsupportedSuite("no encryption suite everyone here can use: someone needs to update")
     return max(common)
+
+
+# --- signatures ------------------------------------------------------------------------
+#
+# Signing algorithms (coulomb.crypto: a key's first byte). Unlike a sealed
+# thing, a signature must verify for every reader, so an identity moves to a
+# newer algorithm by publishing new keys (its next writer, publisher and
+# controller), and keeps verifying what its older keys signed.
+
+SIGNING = {
+    1: Suite(1, "Ed25519", ACTIVE),
+    2: Suite(2, "Ed25519 + ML-DSA-65 (hybrid; per key, record kinds it may sign with Ed25519 alone)", ACTIVE),
+}
+
+# What an identity chooses: (algorithm, the domains its keys may sign with
+# Ed25519 alone). Every key it makes from then on is made so (coulomb.repo).
+#   classic   Ed25519 only, as before
+#   standard  the hybrid for identity records and checkpoints (each checkpoint
+#             names every writer's head commit, so it vouches for them), Ed25519
+#             for everything signed per post or message
+#   all       the hybrid for everything (about 3.3 KB more per commit and per
+#             group message)
+SIGN_PRESETS = {
+    "classic": (1, ()),
+    "standard": (2, ("commit", "mls-commit", "mls-group-info", "mls-message", "ephemeral", "onetime-prekey",
+                     "service-request", "service-response", "sequencer-entry", "room-entry", "moderation-log")),
+    "all": (2, ()),
+}
+SIGN_DEFAULT = "standard"  # (new identities and servers; an existing one keeps what it has until it changes)
+
+
+def why_not_sign(n) -> str:
+    """Why this code can't use signature algorithm `n`."""
+    if isinstance(n, int) and not isinstance(n, bool) and n > max(SIGNING):
+        return f"signature algorithm {n} is newer than this version of coulomb: update to read it"
+    return f"signature algorithm {n!r} isn't one this version of coulomb knows"
+
+
+def sign_spec(preset: str) -> tuple[int, frozenset]:
+    if preset not in SIGN_PRESETS:
+        raise ValueError(f"signatures: one of {', '.join(SIGN_PRESETS)}")
+    alg, light = SIGN_PRESETS[preset]
+    return alg, frozenset(light)
+
+
+def sign_preset(spec) -> str | None:
+    """The preset a (algorithm, light domains) spec is, or None (a custom one)."""
+    alg, light = spec
+    for name, (a, l) in SIGN_PRESETS.items():
+        if a == alg and frozenset(l) == frozenset(light):
+            return name
+    return None

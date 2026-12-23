@@ -71,7 +71,7 @@ def _line(app: App, e, indent: str = "") -> str:
 
 def cmd_init(args):
     repo, rec = Repo.new(args.dir, args.location, recovery=args.recovery, threshold=args.recovery,
-                         vault=_new_vault(args))
+                         vault=_new_vault(args), signing=args.signing)
     for i, k in enumerate(rec):
         write_atomic(Path(args.dir) / f"recovery-{i}.key", k.seed)  # 0600 from the start
     app = App(repo)
@@ -197,6 +197,9 @@ def main(argv=None):
     s.add_argument("--location", action="append", required=True, help="site base URL (ending in /)")
     s.add_argument("--recovery", type=int, default=1)
     s.add_argument("--plaintext", action="store_true", help="don't encrypt the keys (development only)")
+    s.add_argument("--signing", choices=["classic", "standard", "all"], default="standard",
+                   help="standard (default): Ed25519 + ML-DSA-65 for identity records and checkpoints; all: for "
+                        "everything; classic: Ed25519 only")
     s.set_defaults(fn=cmd_init)
 
     s = sub.add_parser("profile", help="update name / bio / avatar")

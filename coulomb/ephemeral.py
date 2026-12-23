@@ -35,7 +35,7 @@ def make(device: SigningKey, iid: bytes, wid: bytes, kind: str, body: dict, now:
 
 def statement(repo, kind: str, body: dict, ttl_ms: int) -> dict:
     """A statement by this device of `repo`'s identity."""
-    return make(SigningKey(repo.keys["publisher"]), repo.iid, repo.keys["wid"], kind, body, repo.clock(), ttl_ms)
+    return make(repo._key("publisher"), repo.iid, repo.keys["wid"], kind, body, repo.clock(), ttl_ms)
 
 
 def shape_ok(st) -> bool:

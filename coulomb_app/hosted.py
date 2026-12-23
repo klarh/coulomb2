@@ -1094,6 +1094,7 @@ class Web:
             "devices/backup": (lambda: self._box_backup(acct, sess), None),
             "devices/restore": (lambda: self._restore_box(acct, form), None),
             "devices/controller": (lambda: self._take_over(acct, sess, form), None),
+            "devices/signing": (lambda: self._set_signing(acct, sess, form), None),
             "password": (lambda: self._change_password(acct, sess, form), None),
             "archive/import": (lambda: self._import_archive(acct, form, files), None),
             "profile": (lambda: self._set_profile(acct, form, files), "Saved."),
@@ -2274,7 +2275,8 @@ class Web:
                 "</select></label>"
                 "<label class=check><input type=checkbox name=admin value=1> It may manage devices too (admin)"
                 "</label><label class=check><input type=checkbox name=history value=1> It may read message history "
-                "from before</label><button>Make a code</button></form>") + self._keys_forms(sess), False
+                "from before</label><button>Make a code</button></form>") + self._keys_forms(sess) \
+                + self._signing_form(p, sess), False
         code = sess.pairing["code"]
         reqs = [r for r in p.device_requests() if r["id"] == sess.pairing["id"]]
         png = base64.b64encode(qr.png(qr.encode(code.upper()), scale=4)).decode()
@@ -2351,6 +2353,37 @@ class Web:
     def _restore_box(acct: Account, form: dict) -> str:
         got = acct.p.restore_box(form.get("key", ""))
         return f"Restored ({got['messages']} messages)." if got.get("messages") else "Restored."
+
+    SIGNING_CHOICES = (  # (coulomb.suites.SIGN_PRESETS, as the page says them)
+        ("standard", "Post-quantum for your identity and checkpoints (recommended)"),
+        ("all", "Post-quantum for everything (about 3.3 KB more per post and message)"),
+        ("classic", "Ed25519 only, as before"),
+    )
+
+    def _signing_form(self, p, sess: Session) -> str:
+        """Which signatures the identity's keys make; an admin device changes it with the recovery key."""
+        me = p.whoami()
+        names = dict(self.SIGNING_CHOICES)
+        now = names.get(me.get("signing") or "", "Custom")
+        out = (f"<h2>Signatures</h2><p>Now: {_e(now)}.</p><p class=muted>Post-quantum signatures pair Ed25519 with "
+               "ML-DSA, so a forgery needs both broken. Changing this gives this device new keys, with your "
+               "recovery key (you get a new one); other devices keep their keys until they're added again.</p>")
+        if not me.get("admin"):
+            return out
+        opts = "".join(f"<option value='{v}'{' selected' if v == me.get('signing') else ''}>{_e(t)}</option>"
+                       for v, t in self.SIGNING_CHOICES)
+        return (out + f"<form method=post action=/app/devices/signing data-confirm='Change your signatures? "
+                f"Your other devices will need adding again.'>{csrf(sess)}"
+                "<input type=hidden name=back value=/app/settings/devices>"
+                f"<label>Signatures <select name=preset>{opts}</select></label>"
+                "<label>Recovery key <input name=key required autocomplete=off></label>"
+                "<button>Change signatures</button></form>")
+
+    @staticmethod
+    def _set_signing(acct: Account, sess: Session, form: dict) -> dict:
+        got = acct.p.set_signing(form.get("preset", ""), form.get("key", ""))
+        sess.recovery = got["recovery"]
+        return {"go": "/app/recovery", "flash": "Your signatures changed: this device has new keys."}
 
     @staticmethod
     def _take_over(acct: Account, sess: Session, form: dict) -> dict:

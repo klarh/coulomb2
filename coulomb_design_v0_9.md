@@ -279,8 +279,21 @@ Every hash/key/signature value is **self-describing**: first byte = algorithm co
 | `0x01` | hash | SHA-256 (mandatory) | 32 |
 | `0x02` | hash | *reserved* (BLAKE3-256) | 32 |
 | `0x01` | key / sig | Ed25519 (mandatory) | 32 / 64 |
+| `0x02` | key / sig | Ed25519 + ML-DSA-65 hybrid | 4 + 32 + 1952 / 64 + 3309 |
 
-So a v1 `Digest` is 33 bytes, `PublicKey` 33 bytes, `Signature` 65 bytes. Verifiers reject unknown codes and wrong lengths. SHA-256 and Ed25519 are chosen because they are native to WebCrypto (browser verification without WASM) and to every language stdlib/libsodium.
+So a v1 `Digest` is 33 bytes, `PublicKey` 33 bytes, `Signature` 65 bytes. Verifiers reject unknown codes and wrong lengths.
+
+A `0x02` key is a 4-byte *light mask* (bits over `crypto.LIGHT_DOMAINS`, an append-only list of
+signature domains), the Ed25519 key, and the ML-DSA-65 key (FIPS 204, from the same 32-byte seed:
+`SHAKE256("coulomb-mldsa65/v1" 0x00 || seed)`). Its signature is both: Ed25519 and ML-DSA over
+`"coulomb-sig/v2" 0x00 domain 0x00 cbor(body)` (ML-DSA context `"coulomb-sig/v2"`), and both
+must verify. For a domain in its mask the key may instead sign with its Ed25519 half alone, as a
+`0x01` signature over the v1 message. Domains outside `LIGHT_DOMAINS` (identity records:
+genesis, authority, admin certs, recovery, devkeys, box proposals) always need the hybrid. The
+mask is part of the key, so whoever publishes the key fixes it, and changing it is a new key.
+An identity's keys follow one preset (`suites.SIGN_PRESETS`: `classic`, `standard`, `all`);
+devices that join copy the controller's kind; `Repo.set_signing` moves an identity (new keys,
+through a recovery event). SHA-256 and Ed25519 are chosen because they are native to WebCrypto (browser verification without WASM) and to every language stdlib/libsodium.
 
 An identity's hash algorithm (genesis `h`) is used for its `IdentityId`, its objects, and its commits/checkpoints. Shared derived artifacts (tree nodes, packs) use the algorithm declared by the checkpoint's `schema`.
 
@@ -1505,7 +1518,7 @@ no upgrade code lives in the everyday codebase.
 | AEAD | ChaCha20-Poly1305 | RFC 8439 |
 | Diffie–Hellman (ratchets, tags) | X25519 | RFC 7748 |
 | KDF | HKDF-SHA256 | RFC 5869 |
-| Signatures | Ed25519 (unchanged) | RFC 8032 |
+| Signatures | Ed25519, or Ed25519 + ML-DSA-65 hybrid (§II.1) | RFC 8032, FIPS 204 |
 
 - **Where the code comes from.** Use a native implementation where one is present:
   `cryptography`, and its Pyodide build, for X25519, ChaCha20-Poly1305 and, where

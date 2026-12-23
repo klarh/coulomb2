@@ -2933,3 +2933,19 @@ def test_home_pages_back_to_its_newest(server):
     assert "← newest" not in page
     _, page = a.get(re.search(r"href='([^']+)'>older →", page).group(1))
     assert "post 0" in page and "<a href=/app/>← newest</a>" in page
+
+
+def test_change_signatures(server):
+    a = Browser(server)
+    _, page = a.post("/app/signup", name="sig", password="12345678")
+    words = re.search(r"<pre class=key>([^<]+)</pre>", page).group(1)
+    _, page = a.get("/app/settings/devices")
+    assert "<h2>Signatures</h2>" in page and "Now: Post-quantum for your identity and checkpoints" in page
+    _, page = a.post("/app/devices/signing", preset="all", key=words, back="/app/settings/devices")
+    fresh = re.search(r"<pre class=key>([^<]+)</pre>", page).group(1)  # (the new recovery key, shown once)
+    assert fresh != words and "Your signatures changed" in page
+    assert "Now: Post-quantum for everything" in a.get("/app/settings/devices")[1]
+    assert "already used" in a.post("/app/devices/signing", preset="classic", key=words,
+                                    back="/app/settings/devices")[1]
+    a.post("/app/post", text="still posting")
+    assert "still posting" in a.get("/app/")[1]

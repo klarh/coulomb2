@@ -12,7 +12,9 @@ end and the aggregation roles keep state in memory and belong on a server.
 Configured from the environment:
 
   COULOMB_PUBLIC_URL    where others reach this function (required)
-  COULOMB_KEY           the server's signing key: 64 hex digits (required;
+  COULOMB_KEY           the server's signing key: a service.key file's bytes
+                        in hex, 64 digits (Ed25519) or 74 (a key that names
+                        its signatures, coulomb.crypto.key_file) (required;
                         the same on every instance; keep it in a secret)
   COULOMB_STORE         "postgres://..." (shared by every instance), or
                         "sqlite:///path" or "memory:" for trying it out
@@ -67,9 +69,10 @@ def roles_from_env(env=os.environ) -> tuple[dict, dict]:
     public = public if public.endswith("/") else public + "/"
     raw = env.get("COULOMB_KEY", "")
     try:
-        key = SigningKey(bytes.fromhex(raw))
+        key = SigningKey.from_file(bytes.fromhex(raw))
     except ValueError:
-        raise RuntimeError("COULOMB_KEY must be the server's signing key, 64 hex digits") from None
+        raise RuntimeError("COULOMB_KEY must be the server's signing key: a service.key file's bytes in hex "
+                           "(64 digits, or 74 for a key that names its signatures)") from None
     names = tuple(r.strip() for r in env.get("COULOMB_ROLES", ",".join(ROLES)).split(",") if r.strip())
     unknown = set(names) - set(ROLES)
     if unknown:

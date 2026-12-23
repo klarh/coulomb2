@@ -202,11 +202,11 @@ def test_requests_and_answers_are_signed(world):
     r, net, inbox, _ = setup(world, "alice", "bob")
     a, b = r["alice"], r["bob"]
     svc = b.authority.service("inbox")
-    dev = SigningKey(b.keys["publisher"])
+    dev = b._key("publisher")
     body = encode(signed(dev, b.iid, b.keys["wid"], "fetch", {}, world.clock()))
     assert b"error" not in inbox.handle(body)[:12]
     assert b"replayed" in inbox.handle(body)
-    other = SigningKey(a.keys["publisher"])
+    other = a._key("publisher")
     assert b"signature" in inbox.handle(encode(signed(other, b.iid, b.keys["wid"], "fetch", {}, world.clock())))
     assert b"not an active device" in inbox.handle(encode(signed(other, b.iid, a.keys["wid"], "fetch", {},
                                                                   world.clock())))
@@ -217,6 +217,6 @@ def test_requests_and_answers_are_signed(world):
 
         env = dict(b.store.envelope(b.iid))
         bad = make_authority(b.iid, 0, 99, b.authority.locations, b.authority.writers, b.authority.publishers,
-                             b.authority.digest, world.clock(), SigningKey(b.keys["controller"]), box=b.authority.box,
+                             b.authority.digest, world.clock(), b._key("controller"), box=b.authority.box,
                              services=[{"kind": "mailbox", "url": INBOX, "key": dev.public}])
         verify_identity({**env, "auth": bad}, b.iid)

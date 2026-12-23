@@ -281,6 +281,20 @@ runs the account's device, that device's own subscription does this instead.
 Each device is a writer and a publisher. Nothing native is required: without PyNaCl,
 signing uses `cryptography` or pure Python.
 
+**Signatures** (`coulomb.crypto`, `coulomb.suites.SIGN_PRESETS`). An identity's keys are Ed25519,
+or Ed25519 paired with ML-DSA-65 (FIPS 204), where a forgery needs both broken. Each hybrid key
+carries the kinds of record it may still sign with Ed25519 alone, so a reader needs nothing but
+the key to know which signature to require. Identity records (genesis, authority, admin certs,
+recovery, device keys) always take the hybrid. New identities default to `standard`: the hybrid
+also for checkpoints, which name every writer's head commit, so they vouch for the commits before
+them, and Ed25519 for what's signed per post or message (adding almost nothing per post).
+`all` puts the hybrid on everything (about 3.3 KB more per commit and per group message);
+`classic` is Ed25519 alone. `coulomb init --signing` chooses; `coulomb signing PRESET
+recovery-*.key` moves an existing identity (new keys, through a recovery event: the recovery
+chain fixes the controller). Devices that join make keys of the identity's kind; ones already
+added keep theirs until they're added again. A server's key keeps its kind in `service.key`
+(`coulomb-serve --signing`, used when the key is made); a key from before is Ed25519.
+
 **Images.** Posts take up to four images, and the profile (`coulomb/profiles.py`, shared by every
 part: the site, chat, the header) takes a picture. They're stored as
 the identity's own blobs: content-addressed files in its repository, published to its own

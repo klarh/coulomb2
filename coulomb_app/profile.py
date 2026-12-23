@@ -362,7 +362,7 @@ class Profile(ChatAPI, MicroblogAPI, GalleryAPI):
         return {"id": self.pid, "name": self.settings.get("name", ""), "identity": identity_text(r.iid),
                 "location": r.authority.locations[0], "locations": list(r.authority.locations),
                 "device": b32(r.device_key), "admin": r.is_admin,
-                "publisher": r.is_publisher()}
+                "publisher": r.is_publisher(), "signing": r.signing}
 
     # --- setting up --------------------------------------------------------------------------
 
@@ -1198,6 +1198,20 @@ class Profile(ChatAPI, MicroblogAPI, GalleryAPI):
         new = repo.take_over([repo.recovery_signer(parse_recovery_key(recovery_key))],
                              repo.keys.get("label") or "device")
         return {"recovery": [k.seed.hex() for k in new]}
+
+    @api(needs="secret")
+    def set_signing(self, preset: str, recovery_key: str):
+        """With the recovery key: move the identity to another kind of
+        signature ("classic", "standard", "all": coulomb.suites.SIGN_PRESETS).
+        This device gets new keys of that kind; other devices keep theirs
+        until they're added again. Returns the new recovery keys (the one
+        used is spent)."""
+        from coulomb import suites
+
+        suites.sign_spec(preset)
+        repo = self.repo
+        new = repo.set_signing(preset, [repo.recovery_signer(parse_recovery_key(recovery_key))])
+        return {"recovery": [k.seed.hex() for k in new], "signing": repo.signing}
 
     @api(needs="follow")
     def follow(self, identity: str, location: str):
