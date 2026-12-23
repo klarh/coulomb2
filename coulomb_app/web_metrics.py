@@ -27,6 +27,16 @@ CHARTS = (
     ("Reads from sites", "home.read", "rate", "/min"),
     ("Waiting to upload", "spool.pending", "value", ""),
     ("Oldest upload", "spool.oldest_s", "value", "s"),
+    ("Accounts open", "accounts.open", "value", ""),
+    ("Accounts opened", "account.open", "rate", "/min"),
+    ("Opening an account", "account.open", "mean", "ms"),
+    ("Syncs late", "sync.late", "value", ""),
+    ("Latest sync", "sync.late_s", "value", "s late"),
+    ("Sync time", "sync", "mean", "ms"),
+    ("Pages waiting", "pages.waiting", "value", ""),
+    ("Refused by limits", "limited", "rate", "/min"),
+    ("Memory", "memory.mb", "value", "MB"),
+    ("Disk free", "disk.free_gb", "value", "GB"),
 )
 CSS = (
     ".charts{display:grid;grid-template-columns:repeat(auto-fill,minmax(250px,1fr));gap:.8rem;margin:.6rem 0 1.4rem}"

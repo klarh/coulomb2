@@ -166,8 +166,12 @@ class SearchIndex:
             sec, n = self._window
             n = n + 1 if sec == now else 1
             self._window = (now, n)
-            if n > max(1, int(self.qps)):
-                raise SearchError("busy: try again in a moment")
+            busy = n > max(1, int(self.qps))
+        if busy:
+            from . import metrics
+
+            metrics.limited("search")
+            raise SearchError("busy: try again in a moment")
 
     @staticmethod
     def match(q: str) -> str | None:

@@ -183,6 +183,7 @@ SESSION_S = 12 * 3600  # a sign-in that isn't remembered (remember_days = 0) las
 SESSIONS_MAX = 20  # sign-ins kept per account: a new one past these ends the oldest
 SWEEP_S = 60  # how often ended sign-ins, and accounts no sign-in holds, are let go
 RESIDENT_S = 15 * 60  # an account with no page open this long is closed (its sign-ins kept: see Web.sweep)
+LATE_S = 10  # a sync this far past due counts as late (Web.late: the server's numbers)
 CLOSED_SYNC_S = 30 * 60  # a closed account is opened to sync this often (and at once when woken)
 LOADED_MAX = 400  # accounts open at once; past this the least recently seen are closed sooner
 WAKING_AT_ONCE = 4  # closed accounts opened at once to sync
@@ -377,7 +378,7 @@ class Lookups:
     limits): the defaults."""
 
     def __init__(self, web: Web, acct: Account):
-        self.web, self.acct, self.rate = web, acct, handles_mod.Rate()
+        self.web, self.acct, self.rate = web, acct, handles_mod.Rate(kind="lookups")
 
     def _limit(self, name: str):
         from coulomb.ids import parse_identity
@@ -546,6 +547,8 @@ class Web:
         if placement is not None:
             placement.start(on_fenced=self._fenced)
         self.background = background  # (False: tests; long work done while they wait)
+        self._waiting = 0  # (pages waiting on GET /app/events now)
+        self._gauges()
         if background:
             threading.Thread(target=self._background, name="web-sync", daemon=True).start()
 
@@ -602,7 +605,7 @@ class Web:
         at once, then a few a minute), the last CACHE_MAX addresses remembered."""
         per_minute, burst = self.visitor_lookups
         with self.lock:
-            rate = self._visitors_rates.pop(address, None) or handles_mod.Rate(per_minute / 60, burst)
+            rate = self._visitors_rates.pop(address, None) or handles_mod.Rate(per_minute / 60, burst, kind="lookups.visitor")
             self._visitors_rates[address] = rate
             while len(self._visitors_rates) > handles_mod.CACHE_MAX:
                 self._visitors_rates.pop(next(iter(self._visitors_rates)))
@@ -633,6 +636,41 @@ class Web:
         return base
 
     # --- background sync --------------------------------------------------------------------
+
+    def _gauges(self):
+        """What the server's numbers read now and then (coulomb.metrics: Moderation → Server)."""
+        from coulomb import metrics
+
+        metrics.gauge("accounts.open", lambda: len(self.accounts))
+        metrics.gauge("accounts.closed", lambda: len(self._closed))  # (signed in, closed for now)
+        metrics.gauge("sessions", self._sessions)
+        metrics.gauge("pages.waiting", lambda: self._waiting)
+        metrics.gauge("sync.late", lambda: self.late()[0])
+        metrics.gauge("sync.late_s", lambda: self.late()[1])
+        metrics.gauge("disk.free_gb", lambda: shutil.disk_usage(self.base).free / 2**30)
+
+    def _sessions(self) -> int:
+        """Sign-ins: kept (every worker's, in files), or this process's."""
+        d = self.base / "_sessions"
+        if self.remember_s and d.is_dir():
+            return sum(1 for _ in d.glob("*.json"))
+        return len(self.sessions)
+
+    def late(self, now: float | None = None) -> tuple[int, float]:
+        """Accounts past due for a sync (by more than LATE_S, not syncing now), and how late
+        the latest is (seconds)."""
+        now = time.time() if now is None else now
+        lates = []
+        for acct in list(self.accounts.values()):
+            if acct.syncing or acct.client is None or not acct.synced:
+                continue
+            every = self.sync_every if now - acct.seen < ACTIVE_S else self.idle_every
+            lates.append(now - acct.synced - every)
+        with self._index:
+            closed = [c["synced"] for n, c in self._closed.items() if n not in self._waking]
+        lates += [now - t - CLOSED_SYNC_S for t in closed]
+        lates = [x for x in lates if x > LATE_S]
+        return len(lates), max(lates, default=0.0)
 
     def _background(self):  # pragma: no cover -- a thread (tests call sync_due and sync_all)
         while not self._stop.is_set():
@@ -832,6 +870,9 @@ class Web:
                 spool.drain()
 
     def _sync(self, acct: Account) -> int:
+        from coulomb import metrics
+
+        t = time.perf_counter()
         try:
             n = acct.p.sync()
             acct.p.flush()
@@ -851,6 +892,7 @@ class Web:
             return 0
         finally:
             acct.synced, acct.syncing = time.time(), False
+            metrics.observe("sync", (time.perf_counter() - t) * 1000)
 
     # --- HTTP -------------------------------------------------------------------------------
 
@@ -1027,7 +1069,13 @@ class Web:
             seen = None
         devices = query.get("c") == "devices"  # (a code waiting for its device: asked again every few seconds)
         wait = min(self.events_wait, DEVICES_EVERY_S) if devices else self.events_wait
-        got = dict(acct.versions) if seen is None else acct.wait_for_change(seen, wait)
+        with self.lock:
+            self._waiting += 1
+        try:
+            got = dict(acct.versions) if seen is None else acct.wait_for_change(seen, wait)
+        finally:
+            with self.lock:
+                self._waiting -= 1
         acct.seen = time.time()
         dots = acct.dots
         if self.admin.staff(acct):  # (open reports: Moderation's dot, kept up to date on an open page)
@@ -1781,6 +1829,7 @@ class Web:
                 if self.publish_delay is not None:  # (saved, not published: the server stopped first)
                     acct.publish_soon(self.publish_delay)
 
+        t = time.perf_counter()
         try:
             acct.run(go)
         except BaseException:
@@ -1789,6 +1838,10 @@ class Web:
                 if self.place is not None and name not in self.accounts:
                     self.place.release(name)
             raise
+        if fresh:
+            from coulomb import metrics
+
+            metrics.observe("account.open", (time.perf_counter() - t) * 1000)
         with self.lock:
             acct = self.accounts.setdefault(name, acct)
         with self._index:
@@ -1844,6 +1897,8 @@ class Web:
         """A sign-in try: (why it waits, or None; what to call if it succeeds). It counts as
         failed until it succeeds, in slots in the store, which every worker shares: tries at
         once, or at several workers, can't slip past TOO_MANY (one name) or ALL_TOO_MANY (all)."""
+        from coulomb import metrics
+
         kv = self.host.kv
 
         def take(prefix: str, n: int, ttl_s: float) -> str | None:
@@ -1855,17 +1910,20 @@ class Web:
         addr = _addr_key(current_peer.get())
         here = take(f"addr/{addr}/", ADDR_TOO_MANY, ADDR_PAUSE_S) if addr else ""
         if here is None:
+            metrics.limited("signin")
             return "Too many tries: wait a minute.", None
         mine = take("all/", ALL_TOO_MANY, ALL_PAUSE_S)
         if mine is None:
             if here:
                 kv.delete(SIGNIN_NS, here)
+            metrics.limited("signin")
             return "Too many tries: wait a moment.", None
         theirs = take(f"name/{name}/", TOO_MANY, PAUSE_S)
         if theirs is None:
             kv.delete(SIGNIN_NS, mine)
             if here:
                 kv.delete(SIGNIN_NS, here)
+            metrics.limited("signin")
             return "Too many tries: wait a minute.", None
 
         def passed():  # (right: this try isn't held against anyone, nor the name's before it)

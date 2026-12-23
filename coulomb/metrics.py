@@ -40,7 +40,12 @@ TTL_MS = 120_000  # (a process gone: its snapshot goes with it)
 MAX_SERIES = 200  # label sets per name, past which new ones count as {"labels": "other"}
 HISTORY_MIN = 60  # the last hour, by the minute, of these (all their labels together):
 TRACKED = ("request", "request.5xx", "bucket", "publish.push", "db.lock_wait", "home.read",
-           "spool.pending", "spool.oldest_s")
+           "spool.pending", "spool.oldest_s", "accounts.open", "account.open", "sync", "sync.late",
+           "sync.late_s", "memory.mb", "disk.free_gb", "pages.waiting", "limited")
+# Gauges merged across processes: by default the largest (each reads the same shared state); these
+# are each process's own (its accounts, its memory), added; these, the smallest (the worst off)
+SUMMED = frozenset(("accounts.open", "accounts.closed", "pages.waiting", "memory.mb"))
+LEAST = frozenset(("disk.free_gb",))
 
 WHO = f"{os.uname().nodename}-{os.getpid()}"  # (this process, among the snapshots)
 _lock = threading.Lock()
@@ -144,6 +149,20 @@ def gauge(name: str, fn, **labels) -> None:
         _gauges[_key(name, labels)] = fn
 
 
+def limited(kind: str) -> None:
+    """Something refused for going past a limit (`kind`: which: "search", "signin", ...)."""
+    count("limited", kind=kind)
+
+
+def _memory_mb() -> float | None:
+    """This process's resident memory (Linux's /proc; elsewhere not shown)."""
+    try:
+        with open("/proc/self/statm") as f:
+            return int(f.read().split()[1]) * os.sysconf("SC_PAGE_SIZE") / 2**20
+    except (OSError, ValueError, IndexError):
+        return None
+
+
 def reset() -> None:
     with _lock:
         _counters.clear()
@@ -176,6 +195,12 @@ def snapshot() -> dict:
             "bounds": list(BOUNDS_MS), "who": WHO, "minutes": minutes}
 
 
+def _merged(name: str, a: float | None, b: float) -> float:
+    if a is None:
+        return b
+    return a + b if name in SUMMED else min(a, b) if name in LEAST else max(a, b)
+
+
 def merge(snaps: list[dict]) -> dict:
     """Several processes' snapshots as one: counters and histograms added; gauges, the
     largest (each process reads the same shared state: the spool's queue, say)."""
@@ -194,7 +219,7 @@ def merge(snaps: list[dict]) -> dict:
                 hists[k] = list(h)
         for n, lb, v in s.get("gauges", []):
             k = _key(n, lb)
-            gauges[k] = max(gauges.get(k, v), v)
+            gauges[k] = _merged(n, gauges.get(k), v)
     minutes: dict[str, dict[int, list]] = {}
     for s in snaps:
         for n, rows in (s.get("minutes") or {}).items():
@@ -202,7 +227,7 @@ def merge(snaps: list[dict]) -> dict:
             gauge = any(g[0] == n for g in s.get("gauges", []))
             for m, c, total in rows:
                 if m in d:
-                    d[m] = [1, max(d[m][1], total)] if gauge else [d[m][0] + c, d[m][1] + total]
+                    d[m] = [1, _merged(n, d[m][1], total)] if gauge else [d[m][0] + c, d[m][1] + total]
                 else:
                     d[m] = [c, total]
     return {"minutes": {n: [[m, *r] for m, r in sorted(d.items())] for n, d in minutes.items()},"counters": [[n, dict(lb), v] for (n, lb), v in sorted(counters.items())],
@@ -216,6 +241,7 @@ def merge(snaps: list[dict]) -> dict:
 def publish_to(kv, who: str | None = None, every_s: float = EVERY_S) -> threading.Thread:
     """Write this process's snapshot to `kv` every `every_s` seconds (a daemon thread)."""
     who = who or WHO
+    gauge("memory.mb", _memory_mb)
 
     def run():
         while True:

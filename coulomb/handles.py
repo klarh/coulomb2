@@ -213,8 +213,9 @@ class Rate:
     text's worth: LOOKUPS_MAX), so looking up stays thorough for what's written and can't be
     turned into a stream of fetches. Answers already remembered cost nothing."""
 
-    def __init__(self, per_s: float = 1.0, burst: int = LOOKUPS_MAX, clock=time.monotonic):
+    def __init__(self, per_s: float = 1.0, burst: int = LOOKUPS_MAX, clock=time.monotonic, kind: str | None = None):
         self.per_s, self.burst, self.clock = per_s, burst, clock
+        self.kind = kind  # (counted when it refuses: coulomb.metrics "limited")
         self.tokens, self.at = float(burst), clock()
         self._lock = threading.Lock()
 
@@ -223,10 +224,14 @@ class Rate:
             now = self.clock()
             self.tokens = min(self.burst, self.tokens + (now - self.at) * self.per_s)
             self.at = now
-            if self.tokens < 1:
-                return False
-            self.tokens -= 1
-            return True
+            if self.tokens >= 1:
+                self.tokens -= 1
+                return True
+        if self.kind:
+            from . import metrics
+
+            metrics.limited(self.kind)
+        return False
 
 
 class Checker:

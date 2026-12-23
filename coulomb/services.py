@@ -492,6 +492,9 @@ class Inbox(IdentityService):
         if not trusted:
             recent = [t for t in self.kv.getc(ns, "strangers", []) if now - t < 3600 * 1000]
             if len(recent) >= STRANGERS_PER_HOUR:
+                from . import metrics
+
+                metrics.limited("mailbox.strangers")
                 raise ServiceError("too many messages from unknown senders; try again later")
             self.kv.putc(ns, "strangers", [*recent, now])
         if self.kv.count(ns, "i/") >= INBOX_ITEMS_MAX:
@@ -592,6 +595,9 @@ class Prekeys(IdentityService):
         ns, now = self.ns(iid), self.clock()
         recent = [t for t in self.kv.getc(ns, "claims", []) if now - t < 60_000]
         if len(recent) >= CLAIMS_PER_MINUTE:
+            from . import metrics
+
+            metrics.limited("claims")
             raise ServiceError("too many claims; try again later")
         self.kv.putc(ns, "claims", [*recent, now])
         for _ in range(8):

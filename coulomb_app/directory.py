@@ -18,9 +18,11 @@ from __future__ import annotations
 
 import sys
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+from coulomb import metrics
 from coulomb.ids import identity_text
 from coulomb.repo import Repo
 from coulomb.search import SearchIndex
@@ -56,6 +58,9 @@ class Directory:
         self._syncing = threading.Lock()
         self._people: tuple | None = None  # (what `people` read it from, and who)
         self.search_index = SearchIndex(self.dir / "search.sqlite", days=SEARCH_KEEP_DAYS)
+        self.read_at = 0.0  # (when it last finished reading every site: its search index is as of then)
+        metrics.gauge("directory.behind_s", lambda: time.time() - self.read_at if self.read_at else None)
+        metrics.gauge("directory.failing", lambda: len(self.errors))  # (sites here it couldn't read)
 
     def run(self, fn, *a):
         """`fn(app, *a)` on the directory's thread."""
@@ -104,6 +109,13 @@ class Directory:
             pass
 
     def _sync(self, app: App, only: bytes | None) -> int:
+        with metrics.timed("directory.read"):
+            changed = self._read(app, only)
+        if only is None:
+            self.read_at = time.time()
+        return changed
+
+    def _read(self, app: App, only: bytes | None) -> int:
         store = app.store
         sites = {s["iid"]: self.host.site_url(s["name"]) for s in self.host.sites() if s["published"]}
         subs = subscriptions(store)
