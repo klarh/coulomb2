@@ -43,11 +43,11 @@ def _before(query: dict) -> bytes | None:
 class Public:
     def __init__(self, web):
         self.web = web
-        social = web._part("social")
         gallery = web.has("gallery")
-        if social is not None and social.directory is not None:  # (the one Everyone already reads)
-            self.dir, self.own = social.directory, False
-            self.dir.with_gallery = gallery
+        held = web._directory()
+        if held is not None:  # (the one Everyone already reads)
+            self.dir, self.own = held, False
+            self.dir.with_gallery = self.dir.with_gallery or gallery
         else:
             folder = "_public" if web.worker is None else f"_public-{web.worker}"
             self.dir, self.own = Directory(web.base / folder, web.host, web.fetcher, gallery), True
@@ -98,7 +98,7 @@ class Public:
             out.append(nav_link("/app/gallery", "Gallery", "image"))
         if self.web.has("chat") and self._rooms_here():
             out.append(nav_link("/app/rooms", "Rooms", "chat"))
-        return out
+        return out + [nav_link("/app/people", "People", "people")]
 
     def page(self, route: str, query: dict):
         """A visitor's page (None: not one of the public pages; they're asked to sign in). Someone's
@@ -140,6 +140,8 @@ class Public:
         page = self.web._page
         if route == "media" or parts[0] == "media":
             return self._media(arg)
+        if route == "people":
+            return page(None, "People", self._people(query))
         if self.web.has("social"):
             if route == "everyone":
                 return page(None, "Everyone", self._everyone(query))
@@ -176,14 +178,54 @@ class Public:
         threads = v.get("threads") or [{"card": c, "replies": [], "rest": 0} for c in v.get("cards") or []]
         return "".join(render.thread_html(t, links, tree, render.card_html(t["card"], links)) for t in threads)
 
+    def _people(self, query: dict) -> str:
+        """Who's here, as cards: those in the public index (their profiles' "index") and carried."""
+        from .hosted import PEOPLE_PAGE, people_box, people_list
+        from .webpage import person_card
+
+        q, after = query.get("q", "")[:100], query.get("after", "")[:200]
+        got, more = self.dir.people(q, after, PEOPLE_PAGE, listed=True)
+        cards = [person_card(identity_text(x["iid"]), self.web.person_href(x["name"], identity_text(x["iid"])),
+                             x["called"], x["name"], x["bio"], x["avatar"])
+                 for x in got if not self._not_carried(x["iid"])]
+        return "<h2>People</h2>" + people_box(q) + people_list(cards, q, after, more)
+
+    def _skip_quiet(self, eid: bytes) -> bool:
+        """Not shown to anyone not signed in: withheld, its owner not carried here, or not in the
+        public index."""
+        from coulomb.ids import owner_of
+
+        return self._skip_unlisted(eid) or self._not_carried(owner_of(eid))
+
     def _everyone(self, query: dict) -> str:
+        from coulomb.search import SearchError
+
         from .web_social import _pager
 
+        q = query.get("q", "")[:200]
+        box = (f"<form method=get action=/app/everyone class=search role=search><input type=search name=q "
+               f"value='{_e(q)}' maxlength=200 placeholder='Search posts here' aria-label='Search posts here'>"
+               "<button>Search</button></form>")
+        if q.strip():
+            try:
+                created, rid = (int(x) for x in query.get("before", "").split("-"))
+                at = [created, rid]
+            except ValueError:
+                at = None
+            here = f"/app/everyone?q={urllib.parse.quote(q)}"
+            try:
+                eids, older = self.dir.search(q, "post", PAGE, at, self._skip_quiet)
+            except SearchError as e:
+                return box + f"<p class=err>{_e(str(e))}</p>"
+            pager = (f"<nav class=pager><span></span><span><a href='{_e(here)}&before={older[0]}-{older[1]}'>"
+                     "older →</a></span></nav>" if older else "")
+            return box + ((self._cards(self.dir.cards(eids, self.me), here) + pager)
+                          or "<p class=muted>Nothing found.</p>")
         before = _before(query)
         got, older = self.dir.everyone(self.me, set(self.dir.unlisted), PAGE, before)
         here = "/app/everyone" + (f"?before={before.hex()}" if before else "")
         pager = _pager("/app/everyone", bool(before), older.hex() if older else None)
-        return ("" if before else self.web.text.html("visitors")) + (self._cards(got, here) or ("<p class=muted>No older posts.</p>" if before else
+        return ("" if before else self.web.text.html("visitors") + box) + (self._cards(got, here) or ("<p class=muted>No older posts.</p>" if before else
                                            "<p class=muted>Nothing here yet.</p>")) + pager
 
     def _articles(self, query: dict) -> str:
@@ -328,8 +370,22 @@ class Public:
         if sub == "media" and rest:
             return self._media(rest)
         if sub == "" and not rest:
+            from coulomb.search import SearchError
+
+            from .web_gallery import _q, _search_box
+
+            q = query.get("q", "")[:200]
+            box = _search_box(HOME, q, "Search captions")
+            if q.strip():
+                try:
+                    v = self.dir.photos_found(q, before if isinstance(before, list) else None, PHOTOS,
+                                              self._skip_quiet)
+                    body = part._grid(v, f"{HOME}?q={_q(q)}", "Nothing found.")
+                except SearchError as e:
+                    body = f"<p class=err>{_e(str(e))}</p>"
+                return page(None, "Gallery", tabs + box + body)
             v = self._photos(lambda g: g.feed(before, PHOTOS, None, self._skip_unlisted, held=True))
-            return page(None, "Gallery", tabs + part._grid(v, HOME, "No pictures here yet."))
+            return page(None, "Gallery", tabs + ("" if before else box) + part._grid(v, HOME, "No pictures here yet."))
         if sub == "tags" and not rest:
             items = "".join(f"<li><a href='{HOME}/tag/{urllib.parse.quote(t['tag'], safe='')}'>#{_e(t['tag'])}</a> "
                             f"({t['n']})</li>" for t in self._photos(lambda g: g.tags()))

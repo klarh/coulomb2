@@ -34,7 +34,7 @@ import re
 import urllib.parse
 from typing import TYPE_CHECKING
 
-from coulomb.ids import parse_identity, parse_object
+from coulomb.ids import owner_of, parse_identity, parse_object
 from gallery.schema import IMAGES_MAX
 from microblog import render
 from microblog.look import FITS, FOCUS
@@ -164,9 +164,47 @@ def _pager(here: str, older, extra: str = "") -> str:
             "</span></nav>")
 
 
+def _search_box(action: str, q: str, placeholder: str) -> str:
+    return (f"<form method=get action={action} class=search role=search><input type=search name=q "
+            f"value='{_e(q)}' maxlength=200 placeholder='{placeholder}' aria-label='{placeholder}'>"
+            "<button>Search</button></form>")
+
+
 class Gallery(Part):
     name = "gallery"
     home = HOME
+
+    def __init__(self, web):
+        super().__init__(web)
+        # (a server without the social part, and without a query service: a directory of its own,
+        # every site here read, for Everyone and its search; with it, the social part's)
+        agg = getattr(web, "aggregator", None) or {}
+        apps = getattr(web, "apps", None) or [p.name for p in getattr(web, "parts", ())]
+        self.directory = None
+        serving = all(getattr(web, k, None) is not None for k in ("host", "fetcher", "base"))  # (a server's, not a page's)
+        if "social" not in apps and not agg.get("query") and serving:
+            from .directory import Directory
+
+            worker = getattr(web, "worker", None)
+            folder = "_directory" if worker is None else f"_directory-{worker}"
+            self.directory = Directory(web.base / folder, web.host, web.fetcher, gallery=True)
+
+    def stop(self):
+        if self.directory is not None:
+            self.directory.close()
+
+    def background(self, wait: bool = False):
+        if self.directory is not None:
+            if wait:
+                self.directory.sync()
+            else:
+                self.directory.sync_soon()
+
+    def _held(self):
+        """The server's directory, when Everyone reads it (no query service): its gallery's."""
+        find = getattr(self.web, "_directory", None)
+        d = find() if find is not None else None
+        return d if d is not None and d.with_gallery else None
 
     def nav(self, acct, sess) -> list[str]:
         return [nav_link(HOME, "Gallery", "image", acct.dots.get(HOME, 0))]
@@ -343,8 +381,12 @@ class Gallery(Part):
         if acct.p.hidden is not None and acct.p.hidden(parsed):
             return 451, {"Content-Type": "text/plain"}, b"not available on this server"
         data = acct.p.blob(oid, fetch=True)
-        if data is None:
-            return 404, {"Content-Type": "text/plain"}, b"not here"
+        if data is None:  # (someone's here the account doesn't follow: the directory holds it)
+            d = self._held()
+            raw = d.blob(oid) if d is not None else None
+            if raw is None:
+                return 404, {"Content-Type": "text/plain"}, b"not here"
+            return self._bytes(raw)
         return self._bytes(base64.b64decode(data))
 
     def _sealed(self, acct: Account, oid: str):
@@ -364,7 +406,8 @@ class Gallery(Part):
         p = acct.p
         agg = p.app.aggregator or {}
         n = acct.dots.get(HOME, 0)
-        tabs = [("", "Following", HOME), *([("everyone", "Everyone", HOME + "/everyone")] if agg.get("query") else []),
+        tabs = [("", "Following", HOME), *([("everyone", "Everyone", HOME + "/everyone")]
+                                           if agg.get("query") or self._held() else []),
                 ("tags", "Tags", HOME + "/tags"), ("circles", "Circles", HOME + "/circles"),
                 ("notifications", "Notifications" + (f" <b class=dot>{n}</b>" if n else ""), HOME + "/notifications")]
         links = "".join(f"<a href='{h}'{' class=on' if slug == on else ''}>{label}</a>" for slug, label, h in tabs)
@@ -413,6 +456,28 @@ class Gallery(Part):
         p = acct.p
         agg = p.app.aggregator or {}
         q = query.get("q", "")[:200]
+        d = None if agg.get("query") else self._held()
+        if d is not None:  # (every picture here: the server's directory)
+            from coulomb.search import SearchError
+
+            from .profile_gallery import parse_cursor
+
+            muted, hidden = set(p.app.muted()), p.hidden
+            skip = lambda eid: (hidden is not None and hidden(eid)) or owner_of(eid) in muted
+            try:
+                before = parse_cursor(_cursor(query))
+            except ValueError:
+                before = None
+            if q.strip():
+                try:
+                    v = d.photos_found(q, before if isinstance(before, list) else None, skip=skip)
+                    body = self._grid(v, f"{HOME}/everyone?q={_q(q)}", "Nothing found.")
+                except SearchError as e:
+                    body = f"<p class=err>{_e(str(e))}</p>"
+            else:
+                v = d.photos(before if isinstance(before, bytes) else None, skip=skip)
+                body = self._grid(v, f"{HOME}/everyone", "No pictures here yet.")
+            return self._tabs(acct, "everyone") + _search_box(f"{HOME}/everyone", q, "Search captions") + body
         box = ""
         if agg.get("search"):
             box = (f"<form method=get action={HOME}/everyone class=search><input type=search name=q "

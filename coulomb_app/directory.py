@@ -8,6 +8,10 @@ server's own LoopFetcher); it holds only what's public anyway. It is an
 identity of its own that never publishes (microblog's App needs one), kept
 in <web dir>/_directory; deleting that folder just makes it read everything
 again. Its store is used from one thread only (`run`).
+
+It also keeps a full-text index of what it holds (`coulomb.search`, in <its folder>/search.sqlite):
+posts' and articles' text, pictures' captions, kept up from its store's change log after each
+read, so a server searches its own people's posts without a query service.
 """
 
 from __future__ import annotations
@@ -19,10 +23,17 @@ from pathlib import Path
 
 from coulomb.ids import identity_text
 from coulomb.repo import Repo
+from coulomb.search import SearchIndex
 from coulomb.sync import ALL, subscriptions, sync_source
 from coulomb.sync import follow as core_follow
 from coulomb.sync import unfollow as core_unfollow
 from microblog.app import App
+from microblog.schema import ARTICLE, POST
+
+PHOTO = "coulomb.gallery.photo@1"  # (gallery.schema's: a picture post, its caption searched)
+SEARCHED = {"post": (POST, ARTICLE), "photo": (PHOTO,)}  # (what a search asks for -> the record types)
+SEARCH_KEEP_DAYS = 3650
+SEARCH_CONSUMER = "directory.search"  # (its place in the store's change log)
 
 
 class Directory:
@@ -44,6 +55,7 @@ class Directory:
         self.errors: dict[bytes, str] = {}
         self._syncing = threading.Lock()
         self._people: tuple | None = None  # (what `people` read it from, and who)
+        self.search_index = SearchIndex(self.dir / "search.sqlite", days=SEARCH_KEEP_DAYS)
 
     def run(self, fn, *a):
         """`fn(app, *a)` on the directory's thread."""
@@ -115,7 +127,87 @@ class Directory:
         if rooms is not None and only is None:
             changed += self._sync_rooms(app, rooms, set(sites))
         self._indexing(app, sites)
+        self._index_text(app)
         return changed
+
+    # --- searching what's held --------------------------------------------------------------
+
+    @staticmethod
+    def _text(e) -> str | None:
+        """What of a held record is searched (None: it isn't searched)."""
+        r = e.record if e is not None and e.live else None
+        if not isinstance(r, dict) or not any(r.get("type") in ts for ts in SEARCHED.values()):
+            return None
+        parts = [r.get("title"), r.get("text")] + [x.get("alt") for x in r.get("embeds") or () if isinstance(x, dict)]
+        return " ".join(x for x in parts if isinstance(x, str) and x.strip()) or None
+
+    def _index_text(self, app: App):
+        """Bring the search index up to the store: what changed since last time (its change
+        log), or everything (the first time, or the log moved on past it)."""
+        store, idx = app.store, self.search_index
+        at = store.consumer_rev(SEARCH_CONSUMER)
+        if at is None or store.lost_changes(at):
+            idx.db.execute("DELETE FROM pending")
+            ids = [r[0] for r in store.q("SELECT id FROM entities")]
+        else:
+            ids = list(dict.fromkeys(k for _r, kind, _m, k in store.changes_since(at)
+                                     if kind == "entity" and isinstance(k, bytes)))
+        rev = store.change_seq()
+        idx.db.execute("BEGIN")
+        for eid in ids:
+            e = store.entity(eid)
+            text = self._text(e)
+            if text is None:
+                idx.remove(eid)
+            else:
+                idx.add(eid, e.owner, e.created or 0, text, e.record["type"])
+        idx.db.execute("COMMIT")
+        store.set_consumer_rev(SEARCH_CONSUMER, rev)
+
+    def photos(self, before: bytes | None = None, n: int = 30, skip=None) -> dict:
+        """A page of every picture post here, newest first (the gallery's view, ids as text)."""
+        from .profile_gallery import _texts
+
+        return self.run(lambda app: _texts(self.gallery.feed(before, n, None, skip, held=True)))
+
+    def photos_found(self, q: str, before: list | None = None, n: int = 30, skip=None) -> dict:
+        """Picture posts here whose captions (or pictures' descriptions) have every word of `q`,
+        as `photos`. SearchError: as `search`."""
+        from .profile_gallery import _texts
+
+        eids, older = self.search(q, "photo", n, before, skip)
+
+        def go(app: App):
+            items = [self.gallery.summary(e, skip) for e in map(app.store.entity, eids) if e is not None]
+            return _texts({"items": items, "older": older})
+        return self.run(go)
+
+    def cards(self, eids: list[bytes], viewer: bytes) -> list[dict]:
+        """Posts' cards, for `viewer` (`search`'s finds)."""
+        return self.run(lambda app: [app.card(e, viewer=viewer) for e in eids])
+
+    def search(self, q: str, what: str = "post", n: int = 30, before: list | None = None,
+               skip=None) -> tuple[list[bytes], list | None]:
+        """Held posts (`what`: "post", posts and articles; "photo", pictures) with every word
+        of `q`, newest first: ([entity id], the cursor for older). `skip(eid)`: what not to
+        show (mutes, the unlisted, what the server doesn't carry). SearchError: a search too
+        long, or too many at once."""
+        idx = self.search_index
+        idx.limit()
+        types = SEARCHED[what]
+
+        def go(app: App):
+            out, cur = [], before
+            while len(out) < n:  # (asking for what's still missing: the cursor stays where the page ends)
+                got, cur = idx.search(q, n - len(out), cur)
+                for eid, _owner, _c in got:
+                    e = app.store.entity(eid)
+                    if self._text(e) is not None and e.record["type"] in types and not (skip and skip(eid)):
+                        out.append(eid)
+                if cur is None:
+                    break
+            return out, cur
+        return self.run(go)
 
     def _indexing(self, app: App, sites: dict):
         """Who asks not to be listed or indexed (their profiles: coulomb.profiles); and the host
@@ -196,11 +288,12 @@ class Directory:
             return [app.card(e, viewer=viewer) for e in got], older
         return self.run(go)
 
-    def people(self, q: str = "", after: str = "", n: int = 30) -> tuple[list[dict], str | None]:
+    def people(self, q: str = "", after: str = "", n: int = 30, listed: bool = False) -> tuple[list[dict], str | None]:
         """A page of the people here, by name (their site's), after `after`: [{"iid", "name",
         "called" (their profile's name, or ""), "bio", "avatar" (an object id, or None),
         "listed"}], and the name the next page starts after (None: no more). `q`: only those
-        with every word of it in their names or bio."""
+        with every word of it in their names or bio. `listed`: only those who are in the public
+        index (their profiles' "index": who isn't is left out of what's shown to anyone)."""
         sites = sorted((s["name"], s["iid"]) for s in self.host.sites() if s["published"] and s.get("iid"))
 
         def go(app: App) -> list[dict]:
@@ -222,7 +315,8 @@ class Directory:
             return self._people[1]
         everyone = self.run(go)
         words = q.casefold().split()[:8]
-        got = [p for p in everyone if p["name"] > after and all(w in p["words"] for w in words)]
+        got = [p for p in everyone if p["name"] > after and all(w in p["words"] for w in words)
+               and (p["listed"] or not listed)]
         return got[:n], (got[n - 1]["name"] if len(got) > n else None)
 
     def about_link(self, url: str, viewer: bytes, muted: set, n: int = 50) -> list[dict]:

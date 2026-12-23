@@ -79,7 +79,9 @@ class Social(Part):
             if agg and agg.get("query") else None
         # (one of several workers: a directory of its own, each reading every site; coulomb.placement)
         folder = "_directory" if web.worker is None else f"_directory-{web.worker}"
-        self.directory = None if self.engine else Directory(web.base / folder, web.host, web.fetcher)
+        self.directory = None if self.engine else Directory(web.base / folder, web.host, web.fetcher,
+                                                            gallery="gallery" in getattr(web, "apps", ()))
+        # (and finds posts here with ?q=, when nothing else searches: Directory.search)
 
     def stop(self):
         if self.directory:
@@ -851,6 +853,29 @@ class Social(Part):
                 cards = "".join(self._card(c, sess, "/app/everyone", acct=acct) for c in got)
                 pager = (f"<nav class=pager><span></span><span><a href='/app/everyone?q={urllib.parse.quote(q)}"
                          f"&before={older[0]}-{older[1]}'>older →</a></span></nav>" if older else "")
+                return box + ((cards + pager) or "<p class=muted>Nothing found.</p>")
+        elif self.directory:  # (posts here, searched by the directory: Directory.search)
+            from coulomb.search import SearchError
+
+            q = query.get("q", "")[:200]
+            box = (f"<form method=get action=/app/everyone class=search role=search><input type=search name=q "
+                   f"value='{_e(q)}' maxlength=200 placeholder='Search posts here' aria-label='Search posts here'>"
+                   "<button>Search</button></form>")
+            if q.strip():
+                viewer, muted = self._viewer(acct)
+                try:
+                    created, rid = (int(x) for x in query.get("before", "").split("-"))
+                    before = [created, rid]
+                except ValueError:
+                    before = None
+                try:
+                    eids, older = self.directory.search(q, "post", PAGE, before, lambda e: owner_of(e) in muted)
+                except SearchError as e:
+                    return box + f"<p class=err>{_e(str(e))}</p>"
+                here = f"/app/everyone?q={urllib.parse.quote(q)}"
+                cards = "".join(self._card(c, sess, here, acct=acct) for c in self.directory.cards(eids, viewer))
+                pager = (f"<nav class=pager><span></span><span><a href='{_e(here)}&before={older[0]}-{older[1]}'>"
+                         "older →</a></span></nav>" if older else "")
                 return box + ((cards + pager) or "<p class=muted>Nothing found.</p>")
         try:
             before = bytes.fromhex(query.get("before", "")) or None

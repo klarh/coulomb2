@@ -38,3 +38,77 @@ def test_people_as_cards_paged_and_searched(tmp_path, monkeypatch):
         assert "No one by that name." in a.get("/app/people?q=zed")[1]
     finally:
         s.web.stop()
+
+
+def test_searching_posts_and_pictures_here(tmp_path):
+    """With no query service, the directory searches what's here (Directory.search): posts on
+    Everyone, captions in the gallery's; signed out, only those in the public index."""
+    from .test_hosted import PNG
+
+    s = Server(tmp_path, apps=("social", "chat", "gallery"), public_pages=True)
+    try:
+        a, b = Browser(s), Browser(s)
+        a.post("/app/signup", name="alice", password="correct horse")
+        b.post("/app/signup", name="bob", password="correct horse")
+        a.post("/app/post", text="the herons are back on the marsh", back="/app/")
+        a.post("/app/article", title="Herons, a field guide", text="long legs", back="/app/")
+        b.post("/app/post", text="heronry spotted, and a kingfisher", back="/app/")
+        b.post("/app/gallery/post", text="a heron at dawn", alt="grey bird", files=[("h.png", PNG)])
+        s.web.sync_all(wait=True)
+        s.web._directory().sync()
+
+        page = a.get("/app/everyone?q=heron")[1]
+        assert "Search posts here" in page and "marsh" in page and "kingfisher" in page
+        assert "field guide" in page and "at dawn" not in page  # (pictures: the gallery's)
+        assert "kingfisher" not in a.get("/app/everyone?q=marsh")[1]
+        assert "Nothing found." in a.get("/app/everyone?q=zebra")[1]
+        _, page = a.get("/app/gallery/everyone?q=grey+bird")
+        assert "Search captions" in page and "a heron at dawn" in page
+        assert ">Everyone</a>" in a.get("/app/gallery")[1]  # (no query service: the directory's)
+
+        v = Browser(s)
+        assert "kingfisher" in v.get("/app/everyone?q=heron")[1]
+        assert "a heron at dawn" in v.get("/app/gallery?q=dawn")[1]
+        assert "@bob" in v.get("/app/people")[1] and "<span>People</span>" in v.get("/app/everyone")[1]
+
+        # bob out of the public index: out of what anyone not signed in finds, not signed-in searches
+        b.post("/app/profile", name="bob", bio="", index_shown="1", back="/app/settings/profile")
+        s.web.sync_all(wait=True)
+        s.web._directory().sync()
+        page = v.get("/app/everyone?q=heron")[1]
+        assert "marsh" in page and "kingfisher" not in page
+        assert "a heron at dawn" not in v.get("/app/gallery?q=dawn")[1]
+        page = v.get("/app/people")[1]
+        assert "@alice" in page and "@bob" not in page and "method=post" not in page
+        assert "kingfisher" in a.get("/app/everyone?q=heron")[1] and "@bob" in a.get("/app/people")[1]
+
+        # a post deleted leaves the index
+        pid = re.search(r'id="p-([^"]+)"', a.get("/app/everyone?q=marsh")[1]).group(1)
+        a.post("/app/delete", id=pid, back="/app/")
+        s.web.sync_all(wait=True)
+        s.web._directory().sync()
+        assert "Nothing found." in a.get("/app/everyone?q=marsh")[1]
+    finally:
+        s.web.stop()
+
+
+def test_a_gallery_server_alone_has_everyone_and_people(tmp_path):
+    from .test_hosted import PNG
+
+    s = Server(tmp_path, apps=("gallery",))
+    try:
+        a, b = Browser(s), Browser(s)
+        a.post("/app/signup", name="alice", password="correct horse")
+        b.post("/app/signup", name="bob", password="correct horse")
+        b.post("/app/gallery/post", text="moss on stone", alt="green", files=[("m.png", PNG)])
+        s.web.sync_all(wait=True)
+        s.web._directory().sync()
+        page = a.get("/app/gallery/everyone")[1]
+        assert "moss on stone" in page
+        src = re.search(r"<img class='[^']*' src='([^']+)'", page).group(1)
+        assert a.get(src)[0] == 200
+        assert "moss on stone" in a.get("/app/gallery/everyone?q=moss")[1]
+        card = next(c for c in re.findall(r"<li class=person-card>.*?</li>", a.get("/app/people")[1]) if "@bob<" in c)
+        assert "href='/app/gallery/people/" in card
+    finally:
+        s.web.stop()

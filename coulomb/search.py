@@ -198,7 +198,7 @@ class SearchIndex:
         if before is not None:
             if not (isinstance(before, list) and len(before) == 2 and all(isinstance(x, int) for x in before)):
                 raise SearchError("bad cursor")
-            cond = " AND (d.created < ? OR (d.created = ? AND d.id < ?))"
+            cond += " AND (d.created < ? OR (d.created = ? AND d.id < ?))"
             args += [before[0], before[0], before[1]]
         rows = self.db.execute(
             "SELECT d.entity, d.owner, d.created, d.id FROM terms JOIN docs d ON d.id = terms.rowid "

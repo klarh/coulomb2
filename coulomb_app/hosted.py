@@ -499,6 +499,7 @@ class Web:
         unknown = set(apps) - set(PARTS)
         if unknown or not apps:
             raise ValueError(f"web apps are some of {', '.join(PARTS)} (not {', '.join(sorted(unknown)) or 'none'})")
+        self.apps = tuple(apps)
         self.parts: list[Part] = [cls(self) for name, cls in PARTS.items() if name in apps]
         from .web_public import Public
 
@@ -2047,11 +2048,22 @@ class Web:
 
     # --- pages (each runs on the account's thread) ------------------------------------------
 
+    def person_href(self, name: str, ident: str) -> str:
+        """Someone here's page: /@name (the social part's), else their pictures."""
+        if self.has("social"):
+            return "/@" + urllib.parse.quote(name)
+        from .web_gallery import person_href
+
+        return person_href(ident)
+
     def _directory(self):
         """The server's directory (every site here, read: `directory.Directory`), if it has one:
         the social part's, or the public pages'."""
-        social = self._part("social")
-        return getattr(social, "directory", None) or (self.visitors.dir if self.visitors is not None else None)
+        for part in self.parts:
+            if getattr(part, "directory", None) is not None:
+                return part.directory
+        visitors = getattr(self, "visitors", None)
+        return visitors.dir if visitors is not None else None
 
     def _people(self, acct: Account, sess: Session, query: dict | None = None) -> str:
         """The people here, as cards (picture, names, bio), PEOPLE_PAGE at a time, by name;
@@ -2088,18 +2100,9 @@ class Web:
             else:
                 acts = button(sess, "follow", "Follow", here, "primary", identity=ident,
                               location=self.host.site_url(x["name"])) + message(ident)
-            cards.append(person_card(ident, "/@" + urllib.parse.quote(x["name"]), x["called"], x["name"],
+            cards.append(person_card(ident, self.person_href(x["name"], ident), x["called"], x["name"],
                                      x["bio"], x["avatar"], acts))
-        box = (f"<form method=get action=/app/people class=search role=search><input type=search name=q "
-               f"value='{_e(q)}' maxlength=100 placeholder='Search people' aria-label='Search people'>"
-               f"<button>Search</button></form>")
-        start = "/app/people" + (f"?q={urllib.parse.quote(q)}" if q else "")
-        nxt = f"{start}{'&' if q else '?'}after={urllib.parse.quote(more)}" if more else ""
-        pager = ("<nav class=pager>" + (f"<span><a href='{_e(start)}'>← first</a></span>" if after else "<span></span>")
-                 + (f"<span><a href='{_e(nxt)}'>more →</a></span>" if nxt else "<span></span>") + "</nav>"
-                 if after or nxt else "")
-        listed = (f"<ul class=people>{''.join(cards)}</ul>{pager}" if cards
-                  else f"<p class=muted>{'No one by that name.' if q else 'No one here yet.'}</p>")
+        box, listed = people_box(q), people_list(cards, q, after, more)
         elsewhere = "".join(
             person_card(f["identity"], "/app/people/" + urllib.parse.quote(f["identity"]), f["name"], "", f["bio"],
                         f["avatar"], button(sess, "unfollow", "Unfollow", "/app/people", identity=f["identity"])
@@ -3112,6 +3115,24 @@ SERVER_TEXT_CSS = (  # (the operator's words: server_text)
 )
 
 PEOPLE_PAGE = 30  # (people on a page of People)
+
+
+def people_box(q: str) -> str:
+    """People's search box."""
+    return (f"<form method=get action=/app/people class=search role=search><input type=search name=q "
+            f"value='{_e(q)}' maxlength=100 placeholder='Search people' aria-label='Search people'>"
+            f"<button>Search</button></form>")
+
+
+def people_list(cards: list[str], q: str, after: str, more: str | None) -> str:
+    """A page of People's cards, and the links to the first and the next."""
+    start = "/app/people" + (f"?q={urllib.parse.quote(q)}" if q else "")
+    nxt = f"{start}{'&' if q else '?'}after={urllib.parse.quote(more)}" if more else ""
+    pager = ("<nav class=pager>" + (f"<span><a href='{_e(start)}'>← first</a></span>" if after else "<span></span>")
+             + (f"<span><a href='{_e(nxt)}'>more →</a></span>" if nxt else "<span></span>") + "</nav>"
+             if after or nxt else "")
+    return (f"<ul class=people>{''.join(cards)}</ul>{pager}" if cards
+            else f"<p class=muted>{'No one by that name.' if q else 'No one here yet.'}</p>")
 
 PEOPLE_CSS = (  # (People: a card each)
     "ul.people{list-style:none;margin:0;padding:0;display:grid;gap:.6rem;"

@@ -44,7 +44,7 @@ def test_everyone_pages_read_only(site):
     v = Browser(s)
     _, page = v.get("/app/everyone")
     assert "post 2" in page and "post 1" in page and "post 0" not in page
-    assert "<form" not in page and "Sign in</a>" in page and "aria-current=page title='Everyone'" in page
+    assert "method=post" not in page and "Sign in</a>" in page and "aria-current=page title='Everyone'" in page
     older = re.search(r"href='([^']+)'>older →", page).group(1)
     _, page = v.get(older)
     assert "post 0" in page and "post 2" not in page and "<a href=/app/everyone>← newest</a>" in page
