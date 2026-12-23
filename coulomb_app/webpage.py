@@ -299,6 +299,25 @@ def _avatar(c: dict, identity: str, size: int) -> str:
         return ""
 
 
+BIO_SHOWN = 200  # (characters of a bio a person's card shows)
+
+
+def person_card(identity: str, href: str, name: str, handle: str = "", bio: str = "", avatar: str | None = None,
+                acts: str = "", where: str = "") -> str:
+    """Someone as a card (People): picture, name and @handle, the start of their bio,
+    `where` they publish (plain text), and `acts` (HTML: buttons, links)."""
+    names = (f"<a href='{_e(href)}'><b>{_e(name)}</b></a>" + (f" <span class=muted>@{_e(handle)}</span>" if handle else "")
+             if name else f"<a href='{_e(href)}'><b>{_e('@' + handle if handle else identity[:16] + '…')}</b></a>")
+    bio = (bio or "").strip()
+    if len(bio) > BIO_SHOWN:
+        bio = bio[:BIO_SHOWN].rsplit(" ", 1)[0] + "…"
+    return (f"<li class=person-card><a href='{_e(href)}' class=pic>{_avatar({'avatar': avatar}, identity, 48)}</a>"
+            f"<div class=about><p class=names>{names}</p>"
+            + (f"<p class=bio>{_e(bio)}</p>" if bio else "")
+            + (f"<p class=muted>{_e(where)}</p>" if where else "")
+            + (f"<div class=acts>{acts}</div>" if acts else "") + "</div></li>")
+
+
 def _who(name: str, identity: str, local: dict) -> str:
     """A name to show: theirs if we know it, else their site's name here,
     else the start of their identity."""

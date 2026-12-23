@@ -114,6 +114,7 @@ from .webpage import (
     copyable,
     csrf,
     nav_link,
+    person_card,
     reader_zone,
     settings_page,
     site_media,
@@ -978,7 +979,7 @@ class Web:
             return 200, {"Content-Type": "application/json", "Cache-Control": "no-store"}, \
                 json.dumps(self.notifier.what(acct)).encode()
         if route == "people":
-            return self._page(sess, "People", acct.run(self._people, acct, sess))
+            return self._page(sess, "People", acct.run(self._people, acct, sess, query or {}))
         if route in MOVED:  # (old addresses of settings)
             return 303, {"Location": MOVED[route]}, b""
         if parts[0] == "settings":
@@ -1240,16 +1241,12 @@ class Web:
             sites = [s for s in host.sites() if s["published"] and s.get("iid")]
             return {**{s["name"]: s["iid"] for s in sites}, **({f"{s['name']}@{at}": s["iid"] for s in sites} if at else {})}
 
-        def read():
-            social = self._part("social")
-            return getattr(social, "directory", None) or (self.visitors.dir if self.visitors is not None else None)
-
         def names():
-            d = read()
+            d = self._directory()
             return d.names if d is not None else {}
 
         def rev():  # (what's offered as @handles is built again when this changes: a minute at most)
-            d = read()
+            d = self._directory()
             return (d.names_rev, int(time.time() // 600)) if d is not None else int(time.time() // 60)
 
         acct.p.app.directory = directory
@@ -2050,36 +2047,68 @@ class Web:
 
     # --- pages (each runs on the account's thread) ------------------------------------------
 
-    def _people(self, acct: Account, sess: Session) -> str:
+    def _directory(self):
+        """The server's directory (every site here, read: `directory.Directory`), if it has one:
+        the social part's, or the public pages'."""
+        social = self._part("social")
+        return getattr(social, "directory", None) or (self.visitors.dir if self.visitors is not None else None)
+
+    def _people(self, acct: Account, sess: Session, query: dict | None = None) -> str:
+        """The people here, as cards (picture, names, bio), PEOPLE_PAGE at a time, by name;
+        ?q= finds them by name or bio."""
         from coulomb.ids import identity_text
 
+        query = query or {}
+        q, after = query.get("q", "")[:100], query.get("after", "")[:200]
         p = acct.p
         mine = p.whoami()["identity"]
         following = {f["identity"]: f for f in p.following()}
-        rows = []
-        for s in sorted(self.host.sites(), key=lambda s: s["name"]):
-            if not s["published"]:
-                continue
-            ident, url = identity_text(s["iid"]), self.host.site_url(s["name"])
+        d = self._directory()
+        if d is not None:
+            got, more = d.people(q, after, PEOPLE_PAGE)
+        else:  # (no directory: names only)
+            words = q.casefold().split()
+            sites = sorted((s for s in self.host.sites() if s["published"] and s.get("iid")
+                            and s["name"] > after and all(w in s["name"].casefold() for w in words)),
+                           key=lambda s: s["name"])
+            got = [{"iid": s["iid"], "name": s["name"], "called": "", "bio": "", "avatar": None} for s in sites]
+            more = got[PEOPLE_PAGE - 1]["name"] if len(got) > PEOPLE_PAGE else None
+            got = got[:PEOPLE_PAGE]
+        here = "/app/people" + ("?" + urllib.parse.urlencode({k: v for k, v in (("q", q), ("after", after)) if v})
+                                if q or after else "")
+        message = (lambda ident: f"<a href='/app/messages/{urllib.parse.quote(ident)}'>Message</a>") \
+            if self.has("chat") else (lambda ident: "")
+        cards = []
+        for x in got:
+            ident = identity_text(x["iid"])
             if ident == mine:
-                action = "<span class=muted>you</span>"
+                acts = "<span class=muted>you</span>"
             elif ident in following:
-                action = button(sess, "unfollow", "Unfollow", "/app/people", identity=ident)
+                acts = button(sess, "unfollow", "Unfollow", here, identity=ident) + message(ident)
             else:
-                action = button(sess, "follow", "Follow", "/app/people", identity=ident, location=url)
-            msg = "" if ident == mine or not self.has("chat") else \
-                f" <a href='/app/messages/{urllib.parse.quote(ident)}'>Message</a>"
-            rows.append(f"<tr><td><a href='/app/people/{urllib.parse.quote(ident)}'>{_e(s['name'])}</a></td>"
-                        f"<td>{action}{msg}</td></tr>")
-        message = (lambda f: f" <a href='/app/messages/{urllib.parse.quote(f['identity'])}'>Message</a>") \
-            if self.has("chat") else (lambda f: "")
+                acts = button(sess, "follow", "Follow", here, "primary", identity=ident,
+                              location=self.host.site_url(x["name"])) + message(ident)
+            cards.append(person_card(ident, "/@" + urllib.parse.quote(x["name"]), x["called"], x["name"],
+                                     x["bio"], x["avatar"], acts))
+        box = (f"<form method=get action=/app/people class=search role=search><input type=search name=q "
+               f"value='{_e(q)}' maxlength=100 placeholder='Search people' aria-label='Search people'>"
+               f"<button>Search</button></form>")
+        start = "/app/people" + (f"?q={urllib.parse.quote(q)}" if q else "")
+        nxt = f"{start}{'&' if q else '?'}after={urllib.parse.quote(more)}" if more else ""
+        pager = ("<nav class=pager>" + (f"<span><a href='{_e(start)}'>← first</a></span>" if after else "<span></span>")
+                 + (f"<span><a href='{_e(nxt)}'>more →</a></span>" if nxt else "<span></span>") + "</nav>"
+                 if after or nxt else "")
+        listed = (f"<ul class=people>{''.join(cards)}</ul>{pager}" if cards
+                  else f"<p class=muted>{'No one by that name.' if q else 'No one here yet.'}</p>")
         elsewhere = "".join(
-            f"<tr><td>{_e(f['name'] or f['identity'][:16] + '…')}<br><span class=muted>{_e(f['location'])}</span>"
-            f"</td><td>{button(sess, 'unfollow', 'Unfollow', '/app/people', identity=f['identity'])}"
-            f"{message(f)}</td></tr>"
+            person_card(f["identity"], "/app/people/" + urllib.parse.quote(f["identity"]), f["name"], "", f["bio"],
+                        f["avatar"], button(sess, "unfollow", "Unfollow", "/app/people", identity=f["identity"])
+                        + message(f["identity"]), where=f["location"])
             for f in following.values() if not f["location"].startswith(self._local))
-        return (f"<h2>On this server</h2><table>{''.join(rows)}</table>"
-                + (f"<h2>Followed elsewhere</h2><table>{elsewhere}</table>" if elsewhere else "")
+        if after or q:  # (later pages, and what was searched: just the people)
+            return f"<h2>On this server</h2>{box}{listed}"
+        return (f"<h2>On this server</h2>{box}{listed}"
+                + (f"<h2>Followed elsewhere</h2><ul class=people>{elsewhere}</ul>" if elsewhere else "")
                 + f"<h2>Follow someone elsewhere</h2><form method=post action=/app/follow>{csrf(sess)}"
                 f"<input type=hidden name=back value=/app/people>"
                 f"<label>Their identity <input name=identity required></label>"
@@ -3082,6 +3111,18 @@ SERVER_TEXT_CSS = (  # (the operator's words: server_text)
     "gap:.3rem .6rem}footer.server a{color:var(--muted)}"
 )
 
+PEOPLE_PAGE = 30  # (people on a page of People)
+
+PEOPLE_CSS = (  # (People: a card each)
+    "ul.people{list-style:none;margin:0;padding:0;display:grid;gap:.6rem;"
+    "grid-template-columns:repeat(auto-fill,minmax(17rem,1fr))}"
+    ".person-card{display:flex;gap:.8rem;align-items:flex-start;background:var(--card);border-radius:.8rem;"
+    "padding:.8rem}.person-card .pic{flex:none}.person-card .pic .avatar,.person-card .pic svg{border-radius:50%}"
+    ".person-card .about{min-width:0;flex:1}.person-card p{margin:0 0 .3rem;overflow-wrap:anywhere}"
+    ".person-card .names a{text-decoration:none}.person-card .bio{font-size:.9rem;white-space:pre-line}"
+    ".person-card .acts{display:flex;flex-wrap:wrap;gap:.4rem;align-items:center;margin-top:.4rem}"
+)
+
 MENTION_CSS = (  # (app.js's: who an @handle being typed may mean)
     ".mention-list{position:absolute;z-index:50;margin:0;padding:.25rem;list-style:none;max-height:15rem;"
     "overflow-y:auto;background:var(--bg);border:1px solid var(--line);border-radius:.6rem;"
@@ -3101,5 +3142,5 @@ WELCOME_CSS = (  # (sign in, sign up)
 
 STYLE = (render.CSS + render.APP_CSS + "main h2{font-size:1.05rem;margin:1.2rem 0 .4rem}"
          "main>h2:first-child{margin-top:.8rem}" ".person-tabs{display:flex;gap:.9rem;margin:.2rem 0 .6rem}.person-tabs a{text-decoration:none}"
-         ".person-tabs a.on{font-weight:600}" + render.PICKER_CSS + CHAT_CSS + GALLERY_CSS + NAV_CSS + RAIL_CSS + LIVE_CSS + MOD_CSS + WELCOME_CSS + MENTION_CSS + SERVER_TEXT_CSS
+         ".person-tabs a.on{font-weight:600}" + render.PICKER_CSS + CHAT_CSS + GALLERY_CSS + NAV_CSS + RAIL_CSS + LIVE_CSS + MOD_CSS + WELCOME_CSS + MENTION_CSS + PEOPLE_CSS + SERVER_TEXT_CSS
          + web_look.CSS + web_metrics.CSS).encode()

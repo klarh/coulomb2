@@ -43,6 +43,7 @@ class Directory:
         self.app: App | None = None
         self.errors: dict[bytes, str] = {}
         self._syncing = threading.Lock()
+        self._people: tuple | None = None  # (what `people` read it from, and who)
 
     def run(self, fn, *a):
         """`fn(app, *a)` on the directory's thread."""
@@ -194,6 +195,35 @@ class Directory:
             got = app.ranked([e for e in got if owner_of(e) not in muted], weights or {}, (viewer, set(follows)))
             return [app.card(e, viewer=viewer) for e in got], older
         return self.run(go)
+
+    def people(self, q: str = "", after: str = "", n: int = 30) -> tuple[list[dict], str | None]:
+        """A page of the people here, by name (their site's), after `after`: [{"iid", "name",
+        "called" (their profile's name, or ""), "bio", "avatar" (an object id, or None),
+        "listed"}], and the name the next page starts after (None: no more). `q`: only those
+        with every word of it in their names or bio."""
+        sites = sorted((s["name"], s["iid"]) for s in self.host.sites() if s["published"] and s.get("iid"))
+
+        def go(app: App) -> list[dict]:
+            key = (tuple(sites), app.store.change_seq())
+            if self._people is None or self._people[0] != key:
+                everyone = []
+                for name, iid in sites:
+                    try:
+                        p = app.profile_of(iid)
+                    except Exception:  # noqa: BLE001 -- not read yet (or unreadable): just its name
+                        p = {"name": None, "bio": "", "avatar": None}
+                    called = p["name"] or ""
+                    if called in (name, identity_text(iid)[:12] + "…"):  # (theirs, or the stand-in for none yet)
+                        called = ""
+                    everyone.append({"iid": iid, "name": name, "called": called or "", "bio": p["bio"] or "",
+                                     "avatar": p["avatar"], "listed": iid not in self.unlisted,
+                                     "words": f"{name} {called or ''} {p['bio'] or ''}".casefold()})
+                self._people = (key, everyone)
+            return self._people[1]
+        everyone = self.run(go)
+        words = q.casefold().split()[:8]
+        got = [p for p in everyone if p["name"] > after and all(w in p["words"] for w in words)]
+        return got[:n], (got[n - 1]["name"] if len(got) > n else None)
 
     def about_link(self, url: str, viewer: bytes, muted: set, n: int = 50) -> list[dict]:
         """Posts here (every site this server holds) about a page elsewhere (design C.LK)."""

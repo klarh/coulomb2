@@ -106,7 +106,8 @@ def test_another_browser_joins_and_they_message(tmp_path):
     alice = a.accounts["me"].identity
     post(b, "follow", identity=alice, location=BASE + "s/alice/", back="/app/people")
     b.tick(now=10**10)  # (her name comes with the first sync)
-    assert "Alice" in get(b, "/app/people")
+    assert "Alice" in get(b, "/app/people") and "person-card" in get(b, "/app/people")
+    assert "Alice" in get(b, "/app/people?q=ali") and "No one by that name." in get(b, "/app/people?q=zed")
     chat = get(b, f"/app/messages/{urllib.parse.quote(alice)}")
     action = re.search(r"<form[^>]*chat-compose[^>]*>", chat).group(0)
     route = re.search(r"action=['\"]?/app/([^'\" >]+)", action).group(1)

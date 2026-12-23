@@ -105,8 +105,8 @@ def card_of(page, cid):
 
 
 def follow_by_name(b, name):
-    _, page = b.get("/app/people")
-    row = re.search(rf"<tr><td><a href='/app/people/[^']+'>{name}</a>.*?</tr>", page).group(0)
+    _, page = b.get("/app/people?q=" + name)
+    row = next(c for c in re.findall(r"<li class=person-card>.*?</li>", page) if f"@{name}<" in c)
     ident = re.search(r"name=identity value='([^']+)'", row).group(1)
     loc = re.search(r"name=location value='([^']+)'", row)
     b.post("/app/follow", identity=ident, location=loc.group(1) if loc else BASE + f"s/{name}/", back="/app/people")
@@ -697,8 +697,9 @@ def test_everyone_and_people_not_followed(server):
     assert carol.get("/app/")[1].count("<article") == 0  # (her own home stays hers)
 
     # a person's page, from the People list or a card's name
-    alice_ident = re.search(r"href=\"/app/people/([^\"]+)\"><b>|href='/app/people/([^']+)'>alice<", carol.get("/app/people")[1])
-    ident = alice_ident.group(1) or alice_ident.group(2)
+    card = next(c for c in re.findall(r"<li class=person-card>.*?</li>", carol.get("/app/people")[1]) if "@alice<" in c)
+    ident = re.search(r"name=identity value='([^']+)'", card).group(1)
+    assert "href='/@alice'" in card and "<b>Alice</b>" in card
     _, page = carol.get("/app/people/" + ident)
     assert "<h2>Alice</h2>" in page and "alice was here" in page and "bob too" not in page and ">Follow<" in page
 

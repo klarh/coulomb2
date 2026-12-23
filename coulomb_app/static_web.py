@@ -45,6 +45,7 @@ from .webpage import (
     button,
     copyable,
     csrf,
+    person_card,
     reader_zone,
     zone,
 )
@@ -379,15 +380,27 @@ class StaticWeb(Web):
                 "autocomplete=new-password required></label><button>Change</button></form>"
                 f"<p class=sign-out>{button(sess, 'lock', 'Lock', '/app/')}</p>")
 
-    def _people(self, acct: Account, sess: Session) -> str:
+    def _people(self, acct: Account, sess: Session, query: dict | None = None) -> str:
+        """Who this account follows, as cards (?q=: by name, bio or address)."""
         p = acct.p
-        msg = (lambda f: f" <a href='/app/messages/{urllib.parse.quote(f['identity'])}'>Message</a>")
+        q = (query or {}).get("q", "")[:100]
+        words = q.casefold().split()
+        following = [f for f in p.following()
+                     if all(w in f"{f['name']} {f.get('bio', '')} {f['location']}".casefold() for w in words)]
+        box = (f"<form method=get action=/app/people class=search role=search><input type=search name=q "
+               f"value='{_e(q)}' maxlength=100 placeholder='Search people' aria-label='Search people'>"
+               f"<button>Search</button></form>")
         rows = "".join(
-            f"<tr><td><a href='/app/people/{urllib.parse.quote(f['identity'])}'>"
-            f"{_e(f['name'] or f['identity'][:16] + '…')}</a><br><span class=muted>{_e(f['location'])}</span></td>"
-            f"<td>{button(sess, 'unfollow', 'Unfollow', '/app/people', identity=f['identity'])}{msg(f)}</td></tr>"
-            for f in p.following())
-        return ((f"<h2>Following</h2><table>{rows}</table>" if rows else "")
+            person_card(f["identity"], "/app/people/" + urllib.parse.quote(f["identity"]), f["name"], "",
+                        f.get("bio", ""), f.get("avatar"),
+                        button(sess, "unfollow", "Unfollow", "/app/people", identity=f["identity"])
+                        + f"<a href='/app/messages/{urllib.parse.quote(f['identity'])}'>Message</a>",
+                        where=f["location"])
+            for f in following)
+        if q:
+            return f"<h2>Following</h2>{box}" + (f"<ul class=people>{rows}</ul>" if rows
+                                                 else "<p class=muted>No one by that name.</p>")
+        return ((f"<h2>Following</h2>{box}<ul class=people>{rows}</ul>" if rows else "")
                 + f"<h2>Follow someone</h2><form method=post action=/app/follow>{csrf(sess)}"
                 "<input type=hidden name=back value=/app/people>"
                 "<label>Their identity <input name=identity required></label>"
