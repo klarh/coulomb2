@@ -45,6 +45,8 @@ coulomb_web_security_contact: ""   # /.well-known/security.txt's Contact: mailto
 # (Moderation › Limits).
 coulomb_web_visitor_lookups_minute: 6
 coulomb_web_visitor_lookups_burst: 3
+coulomb_web_visitor_searches_minute: 12  # (searches, likewise)
+coulomb_web_visitor_searches_burst: 4
 coulomb_owners: []           # identities with every moderation power (/app/admin)
 coulomb_workers: 0           # N worker processes behind a router; 0 = one process
 coulomb_cdn: ""              # "cloudflare:ZONE_ID" or "bunny" (needs coulomb_cdn_token)

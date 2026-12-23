@@ -135,3 +135,32 @@ def test_merged_across_workers():
     g = _gauges(metrics.merge([snap(3, 100, 50, 7), snap(4, 120, 20, 7)]))
     assert g == {"accounts.open": 7, "memory.mb": 220, "disk.free_gb": 20, "spool.pending": 7}
     assert metrics._memory_mb() is None or metrics._memory_mb() > 1
+
+
+def test_sign_ins_counted_as_they_come_and_go(tmp_path):
+    s = Server(tmp_path)
+    try:
+        a, b = Browser(s), Browser(s)
+        a.post("/app/signup", name="alice", display="Alice", password="x" * 12)
+        b.post("/app/signup", name="bob", display="Bob", password="x" * 12)
+        assert s.web._sessions() == 2
+        b.post("/app/logout")
+        assert s.web._sessions() == 1
+        s.restart()  # (counted from what's kept)
+        assert s.web._sessions() == 1
+    finally:
+        s.web.stop()
+
+
+def test_lateness_worked_out_once_an_update(tmp_path, monkeypatch):
+    metrics.reset()
+    s = Server(tmp_path)
+    try:
+        calls = []
+        real = s.web.late
+        monkeypatch.setattr(s.web, "late", lambda now=None: calls.append(1) or real(now))
+        metrics.snapshot()
+        assert len(calls) == 1
+    finally:
+        s.web.stop()
+        metrics.reset()

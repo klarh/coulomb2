@@ -183,6 +183,7 @@ SESSION_S = 12 * 3600  # a sign-in that isn't remembered (remember_days = 0) las
 SESSIONS_MAX = 20  # sign-ins kept per account: a new one past these ends the oldest
 SWEEP_S = 60  # how often ended sign-ins, and accounts no sign-in holds, are let go
 RESIDENT_S = 15 * 60  # an account with no page open this long is closed (its sign-ins kept: see Web.sweep)
+PRUNE_S = 3600  # kept sign-ins past their time removed (and the rest counted) this often
 LATE_S = 10  # a sync this far past due counts as late (Web.late: the server's numbers)
 CLOSED_SYNC_S = 30 * 60  # a closed account is opened to sync this often (and at once when woken)
 LOADED_MAX = 400  # accounts open at once; past this the least recently seen are closed sooner
@@ -369,6 +370,7 @@ class Account:
 
 
 VISITOR_LOOKUPS = (6, 3)  # (handle lookups from one address not signed in: a minute, at once)
+VISITOR_SEARCHES = (12, 4)  # (searches from one address not signed in: a minute, at once)
 
 
 class Lookups:
@@ -432,7 +434,8 @@ class Web:
                  placement=None, bus=None, publish_delay: float | None = None, build: str | None = None,
                  public_pages: bool = False, noindex: bool = False, texts: dict | None = None,
                  pages: str | None = None, security_contact: str | None = None,
-                 visitor_lookups: tuple[int, int] = VISITOR_LOOKUPS):
+                 visitor_lookups: tuple[int, int] = VISITOR_LOOKUPS,
+                 visitor_searches: tuple[int, int] = VISITOR_SEARCHES):
         """browser_device: pages run each account's browser device (C.L.7: a
         SharedWorker with Pyodide from `pyodide`, a URL ending in /).
         archive_opener: a command of the version that opens accounts moved
@@ -462,8 +465,9 @@ class Web:
         from .server_text import ServerText
 
         self.text = ServerText(public_url, texts, pages)  # (the operator's words, and pages)
-        self._visitors_rates: dict[str, handles_mod.Rate] = {}  # (address -> its handle lookups)
+        self._visitors_rates: dict[tuple, handles_mod.Rate] = {}  # ((what, address) -> its rate)
         self.visitor_lookups = visitor_lookups  # (a minute, at once: --web-visitor-lookups)
+        self.visitor_searches = visitor_searches  # (a minute, at once: --web-visitor-searches)
         self.security_contact = security_contact
         if noindex:
             self.html_headers["X-Robots-Tag"] = NOINDEX
@@ -548,6 +552,7 @@ class Web:
             placement.start(on_fenced=self._fenced)
         self.background = background  # (False: tests; long work done while they wait)
         self._waiting = 0  # (pages waiting on GET /app/events now)
+        self._late_at: tuple[float, tuple[int, float]] = (0.0, (0, 0.0))
         self._gauges()
         if background:
             threading.Thread(target=self._background, name="web-sync", daemon=True).start()
@@ -600,13 +605,16 @@ class Web:
             return lookups(handle, Budget(1))
         return self.handles.lookup(handle, Budget(1), self._visitor_rate(current_peer.get()))
 
-    def _visitor_rate(self, address: str) -> handles_mod.Rate:
-        """Lookups someone not signed in may start from one address (`visitor_lookups`: a few
-        at once, then a few a minute), the last CACHE_MAX addresses remembered."""
-        per_minute, burst = self.visitor_lookups
+    def _visitor_rate(self, address: str, what: str = "lookups") -> handles_mod.Rate:
+        """Handle lookups (or `what` "searches") someone not signed in may start from one
+        address (an IPv6 one by its /64: `visitor_lookups`, `visitor_searches`: a few at once,
+        then a few a minute), the last CACHE_MAX addresses remembered."""
+        per_minute, burst = self.visitor_searches if what == "searches" else self.visitor_lookups
+        key = (what, _addr_key(address) or address)
         with self.lock:
-            rate = self._visitors_rates.pop(address, None) or handles_mod.Rate(per_minute / 60, burst, kind="lookups.visitor")
-            self._visitors_rates[address] = rate
+            rate = self._visitors_rates.pop(key, None) or handles_mod.Rate(
+                per_minute / 60, burst, kind=("search" if what == "searches" else "lookups") + ".visitor")
+            self._visitors_rates[key] = rate
             while len(self._visitors_rates) > handles_mod.CACHE_MAX:
                 self._visitors_rates.pop(next(iter(self._visitors_rates)))
         return rate
@@ -645,16 +653,26 @@ class Web:
         metrics.gauge("accounts.closed", lambda: len(self._closed))  # (signed in, closed for now)
         metrics.gauge("sessions", self._sessions)
         metrics.gauge("pages.waiting", lambda: self._waiting)
-        metrics.gauge("sync.late", lambda: self.late()[0])
-        metrics.gauge("sync.late_s", lambda: self.late()[1])
+        metrics.gauge("sync.late", lambda: self._late()[0])
+        metrics.gauge("sync.late_s", lambda: self._late()[1])
         metrics.gauge("disk.free_gb", lambda: shutil.disk_usage(self.base).free / 2**30)
 
     def _sessions(self) -> int:
-        """Sign-ins: kept (every worker's, in files), or this process's."""
-        d = self.base / "_sessions"
-        if self.remember_s and d.is_dir():
-            return sum(1 for _ in d.glob("*.json"))
-        return len(self.sessions)
+        """Sign-ins: kept (in files: counted when they're pruned, every PRUNE_S, and as they
+        come and go here in between), or this process's."""
+        return self._kept if self.remember_s else len(self.sessions)
+
+    def _kept_by(self, n: int):
+        with self.lock:
+            self._kept = max(0, self._kept + n)
+
+    def _late(self) -> tuple[int, float]:
+        """`late()`, worked out once for both its numbers (read one after the other)."""
+        at, v = self._late_at
+        if time.monotonic() - at > 1:
+            v = self.late()
+            self._late_at = (time.monotonic(), v)
+        return v
 
     def late(self, now: float | None = None) -> tuple[int, float]:
         """Accounts past due for a sync (by more than LATE_S, not syncing now), and how late
@@ -1380,7 +1398,11 @@ class Web:
         """A sign-in over (signed out, expired, ended for another)."""
         with self.lock:
             self.sessions.pop(sess.token, None)
-        self._session_file(sess.token).unlink(missing_ok=True)
+        try:
+            self._session_file(sess.token).unlink()
+            self._kept_by(-1)
+        except FileNotFoundError:
+            pass
 
     def _unload(self, acct: Account, keep: bool = False):
         """An account closed: its stores, thread and memory let go. `keep`: still signed in
@@ -1434,7 +1456,8 @@ class Web:
         with self._index:
             for name in [n for n in self._closed if n not in held]:
                 self._forget(name)
-        self._prune_sessions()
+        if time.monotonic() - self._pruned >= PRUNE_S:  # (one past its time is refused anyway: _restore)
+            self._prune_sessions()
 
     def _cookie(self, token: str, max_age: int | None = None) -> str:
         c = f"{self.cookie_name}={token}; Path={'/' if self.secure else '/app'}; HttpOnly; SameSite=Lax"
@@ -1466,6 +1489,7 @@ class Web:
             sealed = self._token_vault(token).seal(key, name.encode())
             write_atomic(f, json.dumps({"name": name, "csrf": sess.csrf, "expires": sess.expires,
                                         "key": base64.b64encode(sealed).decode()}).encode(), mode=0o600)
+            self._kept_by(1)
         acct = self.accounts.get(name)  # (its first fetch starts now, in the background; only its own)
         if acct is not None and not acct.syncing and acct.client is not None:
             self._start_sync(acct)
@@ -1495,15 +1519,19 @@ class Web:
         return sess
 
     def _prune_sessions(self):
+        """Expired kept sign-ins removed; the rest counted (Web._sessions)."""
+        self._pruned, kept = time.monotonic(), 0
         d = self.base / "_sessions"
-        if not d.is_dir():
-            return
-        for f in d.glob("*.json"):
+        for f in d.glob("*.json") if d.is_dir() else ():
             try:
                 if json.loads(f.read_text())["expires"] < time.time():
                     f.unlink()
+                else:
+                    kept += 1
             except (OSError, ValueError, KeyError):
                 f.unlink(missing_ok=True)
+        with self.lock:
+            self._kept = kept
 
     def _signed_out(self, sess: Session):
         self._end(sess)
@@ -2730,6 +2758,7 @@ class Web:
             try:
                 if f != mine and json.loads(f.read_text())["name"] == sess.name:
                     f.unlink()
+                    self._kept_by(-1)
             except (OSError, ValueError, KeyError):
                 pass
         return "Password changed."

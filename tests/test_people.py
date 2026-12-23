@@ -112,3 +112,49 @@ def test_a_gallery_server_alone_has_everyone_and_people(tmp_path):
         assert "href='/app/gallery/people/" in card
     finally:
         s.web.stop()
+
+
+def test_searches_not_signed_in_have_their_own_limits(tmp_path):
+    """Someone not signed in: a few searches from one address (then a few a minute), from
+    visitors' own share of what the index takes, so those signed in are never refused for
+    them; the same search again soon is answered from before, at no cost."""
+    from coulomb import search
+    from coulomb.serve import PEER
+
+    s = Server(tmp_path, apps=("social", "chat"), public_pages=True,
+               web_extra={"visitor_searches": (0, 2)})  # (two, then none)
+    try:
+        a, v = Browser(s), Browser(s)
+        a.post("/app/signup", name="alice", password="correct horse")
+        a.post("/app/post", text="the herons are back on the marsh", back="/app/")
+        s.web.sync_all(wait=True)
+        d = s.web._directory()
+        d.sync()
+        at = "203.0.113.9"
+
+        def find(q):
+            return v.go("GET", "/app/everyone?q=" + q, headers={PEER: at})[1]
+
+        for _ in range(5):  # (the same search: once from the address's two)
+            assert "marsh" in find("heron")
+        assert "Nothing found." in find("zebra")
+        assert "busy" in find("kingfisher")  # (a third: refused)
+        assert "busy" in find("Kingfisher")
+        at = "2001:db8::1"
+        assert "Nothing found." in find("kingfisher")  # (another address)
+        at = "2001:db8::2"  # (the same /64)
+        assert "Nothing found." in find("egret")
+        assert "busy" in find("heronry")
+
+        # visitors past their share: those signed in still search
+        s.web.visitor_searches, s.web._visitors_rates = (600, 100), {}
+        d._visitors = (int(search.time.monotonic()), 10**6)  # (this second's taken)
+        at = "198.51.100.7"
+        assert "busy" in find("stork")
+        assert "marsh" in a.get("/app/everyone?q=heron")[1]
+
+        # a read of every site: what was kept is asked again
+        d.sync()
+        assert not d._found
+    finally:
+        s.web.stop()

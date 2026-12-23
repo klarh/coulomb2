@@ -197,6 +197,12 @@ class Public:
 
         return self._skip_unlisted(eid) or self._not_carried(owner_of(eid))
 
+    def _searches(self):
+        """This visitor's address's searches (Web._visitor_rate)."""
+        from .hosted import current_peer
+
+        return self.web._visitor_rate(current_peer.get(), "searches")
+
     def _everyone(self, query: dict) -> str:
         from coulomb.search import SearchError
 
@@ -214,7 +220,7 @@ class Public:
                 at = None
             here = f"/app/everyone?q={urllib.parse.quote(q)}"
             try:
-                eids, older = self.dir.search(q, "post", PAGE, at, self._skip_quiet)
+                eids, older = self.dir.search(q, "post", PAGE, at, self._skip_quiet, self._searches())
             except SearchError as e:
                 return box + f"<p class=err>{_e(str(e))}</p>"
             pager = (f"<nav class=pager><span></span><span><a href='{_e(here)}&before={older[0]}-{older[1]}'>"
@@ -379,7 +385,7 @@ class Public:
             if q.strip():
                 try:
                     v = self.dir.photos_found(q, before if isinstance(before, list) else None, PHOTOS,
-                                              self._skip_quiet)
+                                              self._skip_quiet, self._searches())
                     body = part._grid(v, f"{HOME}?q={_q(q)}", "Nothing found.")
                 except SearchError as e:
                     body = f"<p class=err>{_e(str(e))}</p>"

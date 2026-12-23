@@ -25,7 +25,7 @@ from pathlib import Path
 from coulomb import metrics
 from coulomb.ids import identity_text
 from coulomb.repo import Repo
-from coulomb.search import SearchIndex
+from coulomb.search import SearchError, SearchIndex
 from coulomb.sync import ALL, subscriptions, sync_source
 from coulomb.sync import follow as core_follow
 from coulomb.sync import unfollow as core_unfollow
@@ -35,6 +35,9 @@ from microblog.schema import ARTICLE, POST
 PHOTO = "coulomb.gallery.photo@1"  # (gallery.schema's: a picture post, its caption searched)
 SEARCHED = {"post": (POST, ARTICLE), "photo": (PHOTO,)}  # (what a search asks for -> the record types)
 SEARCH_KEEP_DAYS = 3650
+VISITORS_SHARE = 0.5  # of the searches a second the index takes, what those not signed in may use
+FOUND_KEEP_S = 30  # a search by someone not signed in, kept this long for the next asking the same
+FOUND_MAX = 256
 SEARCH_CONSUMER = "directory.search"  # (its place in the store's change log)
 
 
@@ -58,6 +61,9 @@ class Directory:
         self._syncing = threading.Lock()
         self._people: tuple | None = None  # (what `people` read it from, and who)
         self.search_index = SearchIndex(self.dir / "search.sqlite", days=SEARCH_KEEP_DAYS)
+        self._found: dict[tuple, tuple[float, tuple]] = {}  # (visitors' searches: key -> (when, finds))
+        self._visitors = (0, 0)  # (second, visitors' searches in it)
+        self._found_lock = threading.Lock()
         self.read_at = 0.0  # (when it last finished reading every site: its search index is as of then)
         metrics.gauge("directory.behind_s", lambda: time.time() - self.read_at if self.read_at else None)
         metrics.gauge("directory.failing", lambda: len(self.errors))  # (sites here it couldn't read)
@@ -113,6 +119,8 @@ class Directory:
             changed = self._read(app, only)
         if only is None:
             self.read_at = time.time()
+            with self._found_lock:
+                self._found.clear()  # (who's unlisted, and what's held, as of this read)
         return changed
 
     def _read(self, app: App, only: bytes | None) -> int:
@@ -182,12 +190,12 @@ class Directory:
 
         return self.run(lambda app: _texts(self.gallery.feed(before, n, None, skip, held=True)))
 
-    def photos_found(self, q: str, before: list | None = None, n: int = 30, skip=None) -> dict:
+    def photos_found(self, q: str, before: list | None = None, n: int = 30, skip=None, visitor=None) -> dict:
         """Picture posts here whose captions (or pictures' descriptions) have every word of `q`,
         as `photos`. SearchError: as `search`."""
         from .profile_gallery import _texts
 
-        eids, older = self.search(q, "photo", n, before, skip)
+        eids, older = self.search(q, "photo", n, before, skip, visitor)
 
         def go(app: App):
             items = [self.gallery.summary(e, skip) for e in map(app.store.entity, eids) if e is not None]
@@ -199,13 +207,25 @@ class Directory:
         return self.run(lambda app: [app.card(e, viewer=viewer) for e in eids])
 
     def search(self, q: str, what: str = "post", n: int = 30, before: list | None = None,
-               skip=None) -> tuple[list[bytes], list | None]:
+               skip=None, visitor=None) -> tuple[list[bytes], list | None]:
         """Held posts (`what`: "post", posts and articles; "photo", pictures) with every word
         of `q`, newest first: ([entity id], the cursor for older). `skip(eid)`: what not to
         show (mutes, the unlisted, what the server doesn't carry). SearchError: a search too
-        long, or too many at once."""
+        long, or too many at once. `visitor`: someone not signed in, their address's rate
+        (`coulomb.handles.Rate`): the same search again soon is answered from before, else it
+        takes from that rate and from visitors' share of the index's (VISITORS_SHARE), never
+        from what's left for those signed in (`skip`: the same for every visitor)."""
         idx = self.search_index
-        idx.limit()
+        key = (what, " ".join(q.lower().split()), n, tuple(before) if before else None)
+        if visitor is not None:
+            with self._found_lock:
+                kept = self._found.get(key)
+            if kept is not None and time.monotonic() - kept[0] < FOUND_KEEP_S:
+                return list(kept[1][0]), kept[1][1]
+            if not visitor.take() or self._visitors_busy(idx.qps):
+                raise SearchError("busy: try again in a moment")
+        else:
+            idx.limit()
         types = SEARCHED[what]
 
         def go(app: App):
@@ -219,7 +239,26 @@ class Directory:
                 if cur is None:
                     break
             return out, cur
-        return self.run(go)
+        found = self.run(go)
+        if visitor is not None:
+            with self._found_lock:
+                self._found.pop(key, None)
+                self._found[key] = (time.monotonic(), found)
+                while len(self._found) > FOUND_MAX:
+                    self._found.pop(next(iter(self._found)))
+        return found
+
+    def _visitors_busy(self, qps: float) -> bool:
+        """Past those not signed in's share of the searches a second (counted when it is)."""
+        with self._found_lock:
+            now = int(time.monotonic())
+            sec, n = self._visitors
+            n = n + 1 if sec == now else 1
+            self._visitors = (now, n)
+            busy = n > max(1, int(qps * VISITORS_SHARE))
+        if busy:
+            metrics.limited("search.visitors")
+        return busy
 
     def _indexing(self, app: App, sites: dict):
         """Who asks not to be listed or indexed (their profiles: coulomb.profiles); and the host
