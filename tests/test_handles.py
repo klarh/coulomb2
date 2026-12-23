@@ -315,3 +315,44 @@ def test_mentions_in_chat(tmp_path):
         assert link.format(ids["carol"]) in page and f"data-mention='room:{rid}'" in page
     finally:
         s.web.stop()
+
+
+def test_lookups_within_an_accounts_limits(two):
+    """How many handles elsewhere one message looks up is an account limit ("lookups.text",
+    coulomb.limits), staff's to change, unlimited included."""
+    from coulomb.limits import UNLIMITED
+
+    s, a, _b = two
+    seen = []
+    s.web.handles._check = lambda h: seen.append(h)
+    lim = s.roles["/host"].mod.limits
+    alice = _iid(s, "alice")
+    text = " ".join(f"@{c}@x{n}.example" for n, c in enumerate("pqrstuvwxyz"))
+    a.post("/app/post", text=text, back="/app/")
+    assert len(seen) == 8  # (the default)
+    seen.clear()
+    a.post("/app/post", text=text.replace(".example", ".net"), back="/app/")
+    assert seen == []  # (a minute's lookups: a message's worth at once, used up)
+    lim.set_override(None, alice, "lookups.minute", UNLIMITED)
+    lim.set_override(None, alice, "lookups.text", 2)
+    a.post("/app/post", text=text.replace(".example", ".test"), back="/app/")
+    assert len(seen) == 2
+    lim.set_override(None, alice, "lookups.text", UNLIMITED)
+    seen.clear()
+    a.post("/app/post", text=text.replace(".example", ".org"), back="/app/")
+    assert len(seen) == 11
+
+
+def test_visitors_lookups_are_rated(tmp_path):
+    """Someone's page by a handle elsewhere, for someone not signed in: a few lookups from one
+    address, then a few a minute (hosted.IP_LOOKUPS)."""
+    s = Server(tmp_path, public_pages=True)
+    try:
+        seen = []
+        s.web.handles._check = lambda h: seen.append(h)
+        v = Browser(s)
+        for n in range(6):
+            assert "No one by that name." in v.get(f"/@who{n}@x.example")[1]
+        assert len(seen) == 3
+    finally:
+        s.web.stop()

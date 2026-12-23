@@ -69,6 +69,12 @@ ATTRS = (
               "and its published pages."),
     Attr("invites.month", "Invites a month", "count", 0, per="month",
          hint="Invites to sign up here the account may make each calendar month (staff's own aren't counted)."),
+    Attr("lookups.text", "Handle lookups a message", "count", 8,
+         hint="@handles on other servers (or domains) looked up for one post, caption or message, the first "
+              "time each is seen; the rest show unlinked. Unlimited is the 20 mentions a message holds."),
+    Attr("lookups.minute", "Handle lookups a minute", "count", 60,
+         hint="Lookups of handles elsewhere the account may start in a minute, in posts, messages and "
+              "people's pages (a message's worth at once). Answers already known don't count."),
 )
 
 

@@ -143,7 +143,8 @@ def resolve(text: str, known, keep: dict[str, bytes] | None = None,
     them); otherwise whoever alone answers to the handle in `known()`
     ({handle: {identity}}, called only if needed); otherwise, for a server's
     handle or a domain, `lookup(handle, budget)` (`coulomb.handles.Checker.lookup`:
-    at most LOOKUPS_MAX for the text, failures included), those all at once."""
+    at most `lookup.most` for the text, failures included -- LOOKUPS_MAX if it doesn't say, no
+    more than AT_MAX if it's None -- those all at once)."""
     table = None
     at: dict[str, bytes] = {}
     asked: list[str] = []
@@ -162,7 +163,8 @@ def resolve(text: str, known, keep: dict[str, bytes] | None = None,
                 at[h] = next(iter(who))
             elif not who and lookup is not None and handles_mod.kind(h) != "local":
                 asked.append(h)
-    got = _looked_up(asked, lookup) if asked else {}
+    most = getattr(lookup, "most", handles_mod.LOOKUPS_MAX)
+    got = _looked_up(asked, lookup, AT_MAX if most is None else most) if asked else {}
     at = {h: at.get(h) or got.get(h) for h in written(text)[:AT_MAX] if at.get(h) or got.get(h)}
     return list(dict.fromkeys(at.values())), {h: i for h, i in at.items() if not h.startswith("c1i")}
 
@@ -170,12 +172,12 @@ def resolve(text: str, known, keep: dict[str, bytes] | None = None,
 _POOL = None
 
 
-def _looked_up(hs: list[str], lookup) -> dict[str, bytes]:
+def _looked_up(hs: list[str], lookup, most: int) -> dict[str, bytes]:
     """{handle: identity} of those `lookup` finds: in parallel (a text waits on its slowest,
     not their sum), within the text's budget; one at a time where there are no threads."""
     global _POOL
-    budget = handles_mod.Budget()
-    hs = hs[:handles_mod.LOOKUPS_MAX]
+    budget = handles_mod.Budget(most)
+    hs = hs[:most]
     if len(hs) > 1:
         try:
             if _POOL is None:

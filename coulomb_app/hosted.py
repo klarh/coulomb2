@@ -63,7 +63,9 @@ from pathlib import Path
 from coulomb import handles as handles_mod
 from coulomb.codec import CodecError, decode, encode
 from coulomb.durable import locked
+from coulomb.limits import UNLIMITED
 from coulomb.loopback import LoopFetcher, LoopNet, reachable
+from coulomb.mentions import AT_MAX
 from coulomb.mentions import written as written_handles
 from coulomb.moderation import ModerationError
 from coulomb.placement import OWNER_HEADER, NotOwner
@@ -364,6 +366,46 @@ class Account:
             self.pool.shutdown(wait=False)
 
 
+IP_LOOKUPS = (6 / 60, 3)  # (handle lookups from one address not signed in: a second, at once)
+
+
+class Lookups:
+    """An account's lookups of others' handles (`coulomb.handles.Checker`), within its limits
+    (`coulomb.limits`): "lookups.text" for one text (`most`, which `coulomb.mentions.resolve`
+    reads), and "lookups.minute" (`Rate`, a text's worth at once). Without moderation (no
+    limits): the defaults."""
+
+    def __init__(self, web: Web, acct: Account):
+        self.web, self.acct, self.rate = web, acct, handles_mod.Rate()
+
+    def _limit(self, name: str):
+        from coulomb.ids import parse_identity
+        from coulomb.limits import ATTRS
+
+        mod = self.web.host.mod if self.web.host is not None else None
+        if mod is not None and self.acct.identity:
+            try:
+                return mod.limits.value(parse_identity(self.acct.identity), name)
+            except (ValueError, KeyError):
+                pass
+        return next(a.default for a in ATTRS if a.name == name)
+
+    @property
+    def most(self) -> int | None:
+        """Lookups for one text (None: no limit but the mentions a text holds)."""
+        v = self._limit("lookups.text")
+        return None if v == UNLIMITED else v
+
+    def __call__(self, h: str, budget=None) -> bytes | None:
+        per = self._limit("lookups.minute")
+        rate = None
+        if per != UNLIMITED:
+            most = self.most
+            rate = self.rate
+            rate.per_s, rate.burst = per / 60, min(per, AT_MAX if most is None else most)
+        return self.web.handles.lookup(h, budget, rate)
+
+
 class Session:
     def __init__(self, name: str, token: str, key: bytes, csrf: str | None = None, expires: float | None = None):
         self.name, self.token = name, token
@@ -417,6 +459,7 @@ class Web:
         from .server_text import ServerText
 
         self.text = ServerText(public_url, texts, pages)  # (the operator's words, and pages)
+        self._visitors_rates: dict[str, handles_mod.Rate] = {}  # (address -> its handle lookups)
         self.security_contact = security_contact
         if noindex:
             self.html_headers["X-Robots-Tag"] = NOINDEX
@@ -534,17 +577,31 @@ class Web:
     def has(self, part: str) -> bool:
         return any(p.name == part for p in self.parts)
 
-    def person(self, handle: str) -> bytes | None:
+    def person(self, handle: str, acct: Account | None = None) -> bytes | None:
         """Who a handle (`coulomb.handles.key`'s form) names: a site here by any name it has
         had (`alice`, or `alice@` this server), else whoever a server's handle or a domain
-        checks out as (`Checker.lookup`: one lookup at most)."""
+        checks out as (`Checker.lookup`: one lookup at most; within `acct`'s limits, the
+        viewer's, or else its address's: `_visitor_rate`)."""
         from coulomb.handles import Budget, kind
 
         name, at, host = handle.partition("@")
         if kind(handle) == "local" or (at and host == self.host.handle_host()):
             site = self.host.kv.getc(self.host.NS, "site/" + self.host.resolve(name))
             return site["iid"] if site is not None else None
-        return self.handles.lookup(handle, Budget(1))
+        lookups = getattr(acct, "lookups", None)
+        if lookups is not None:
+            return lookups(handle, Budget(1))
+        return self.handles.lookup(handle, Budget(1), self._visitor_rate(current_peer.get()))
+
+    def _visitor_rate(self, address: str) -> handles_mod.Rate:
+        """Lookups someone not signed in may start from one address (IP_LOOKUPS: a few, then a
+        few a minute), the last CACHE_MAX addresses remembered."""
+        with self.lock:
+            rate = self._visitors_rates.pop(address, None) or handles_mod.Rate(*IP_LOOKUPS)
+            self._visitors_rates[address] = rate
+            while len(self._visitors_rates) > handles_mod.CACHE_MAX:
+                self._visitors_rates.pop(next(iter(self._visitors_rates)))
+        return rate
 
     def site_view(self, path: str) -> str | None:
         """Our own page for a site's published page ("<name>/<path>"), for a
@@ -1194,8 +1251,8 @@ class Web:
         acct.p.app.directory = directory
         acct.p.app.directory_names = names
         acct.p.app.directory_rev = rev
-        rate = handles_mod.Rate()  # (others' handles: looked up, a text's worth at once, a second apiece after)
-        acct.p.app.lookup_handle = lambda h, budget=None: self.handles.lookup(h, budget, rate)
+        acct.lookups = Lookups(self, acct)  # (others' handles: looked up within the account's limits)
+        acct.p.app.lookup_handle = acct.lookups
         mod = self.host.mod
         if mod is None:
             return

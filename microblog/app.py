@@ -354,6 +354,8 @@ class Microblog:
                 def lookup(h, budget):
                     return None if h == last else inner(h, budget)
 
+                lookup.most = getattr(inner, "most", core_mentions.handles_mod.LOOKUPS_MAX)
+
         return core_mentions.resolve(text, self.handles, keep, lookup)
 
     def edit_post(self, eid: bytes, text: str | None = None, hints: dict | None = None,

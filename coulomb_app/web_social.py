@@ -886,7 +886,7 @@ class Social(Part):
         base = None
         if ident.startswith("@"):  # (/@name, /@name@host, /@domain: see Web.person)
             handle = handle_key(urllib.parse.unquote(ident[1:]))
-            iid = self.web.person(handle) if handle else None
+            iid = self.web.person(handle, acct) if handle else None
             if iid is None:
                 return "<p class=err>No one by that name.</p>"
             ident, base = identity_text(iid), "/@" + urllib.parse.quote(handle, safe="@:")

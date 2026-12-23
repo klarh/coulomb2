@@ -36,8 +36,13 @@ def make():
     return Limits(MemoryKV(clock), clock), clock
 
 
+def _two(values):
+    """Storage and invites, of an account's values (the attributes these tests are about)."""
+    return {k: values[k] for k in ("host.bytes", "invites.month")}
+
+
 def test_values_as_staff_type_them():
-    storage, invites = ATTRS
+    storage, invites = ATTRS[:2]
     assert parse(storage, "") is None and parse(storage, " unlimited ") == UNLIMITED
     assert parse(storage, "2 GB") == parse(storage, "2g") == 2 * GB
     assert parse(storage, "500") == parse(storage, "500 MB") == 500 * MB  # (nobody means 500 bytes)
@@ -54,14 +59,14 @@ def test_values_as_staff_type_them():
 def test_the_most_generous_group_wins_and_an_override_wins_over_all():
     lim, _ = make()
     a, b = b"a" * 32, b"b" * 32
-    assert lim.resolve(a) == {"host.bytes": GB, "invites.month": 0}  # (the defaults)
+    assert _two(lim.resolve(a)) == {"host.bytes": GB, "invites.month": 0}  # (the defaults)
     lim.edit_group(None, EVERYONE, None, {"host.bytes": 2 * GB})
     assert lim.value(a, "host.bytes") == 2 * GB
     small = lim.make_group(None, "Small", {"host.bytes": MB, "invites.month": 2})
     big = lim.make_group(None, "Big", {"host.bytes": 5 * GB})
     lim.add(None, small, a)
     # a smaller group's value doesn't take away from Everyone's; its invites (unset elsewhere) count
-    assert lim.explain(a) == {"host.bytes": (2 * GB, "Everyone"), "invites.month": (2, "Small")}
+    assert _two(lim.explain(a)) == {"host.bytes": (2 * GB, "Everyone"), "invites.month": (2, "Small")}
     lim.add(None, big, a)
     assert lim.explain(a)["host.bytes"] == (5 * GB, "Big")
     lim.edit_group(None, small, "Small", {"host.bytes": UNLIMITED, "invites.month": 2})
@@ -88,9 +93,9 @@ def test_memberships_and_overrides_end():
         lim.add(None, g, a, until=clock() - 1)
     lim.add(None, g, a, until=clock.t + DAY)
     lim.set_override(None, a, "host.bytes", 10 * MB, until=clock.t + 2 * DAY)
-    assert lim.resolve(a) == {"host.bytes": 10 * MB, "invites.month": 3}  # (cached now)
+    assert _two(lim.resolve(a)) == {"host.bytes": 10 * MB, "invites.month": 3}  # (cached now)
     clock.t += DAY + 1
-    assert lim.resolve(a) == {"host.bytes": 10 * MB, "invites.month": 0}  # (the cache knew when to stop)
+    assert _two(lim.resolve(a)) == {"host.bytes": 10 * MB, "invites.month": 0}  # (the cache knew when to stop)
     assert lim.members(g) == []
     clock.t += DAY
     assert lim.resolve(a)["host.bytes"] == GB
