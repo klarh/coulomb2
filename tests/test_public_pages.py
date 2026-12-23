@@ -194,6 +194,9 @@ def test_the_operators_words(tmp_path):
     pages.mkdir()
     (pages / "rules.md").write_text("# Rules\n\n1. Be **kind**\n2. See [the terms](/app/about/terms)\n")
     (pages / "terms.md").write_text("Terms here.\n")
+    (pages / "02-Code-of-conduct.md").write_text("Be good.\n")
+    (pages / "1_FAQ.md").write_text("Questions.\n")
+    (pages / "notes.txt").write_text("not a page\n")
     s = Server(tmp_path / "2", public_pages=True, web_extra={
         "texts": {"welcome": "Hi from **here**", "banner": "Down Sunday", "footer": "Run by @alice",
                   "visitors": "Look around"},
@@ -202,11 +205,16 @@ def test_the_operators_words(tmp_path):
         v = Browser(s)
         page = v.get("/app/")[1]
         assert "Hi from <strong>here</strong>" in page or "Hi from <b>here</b>" in page
-        assert "Down Sunday" in page and "<a href=/app/about/rules>Rules</a> · <a href=/app/about/terms>Terms</a>" in page
+        assert "Down Sunday" in page and ("<a href=/app/about/faq>FAQ</a> · <a href=/app/about/code-of-conduct>"
+                                          "Code of conduct</a> · <a href=/app/about/rules>Rules</a> · "
+                                          "<a href=/app/about/terms>Terms</a></nav>") in page
         assert "Privacy" not in page and "Run by" in page
         st, page = v.get("/app/about/rules")
         assert st == 200 and "<h2>Rules</h2>" in page and "kind" in page and s.web.public + "app/about/terms" in page
         assert "Look around" in v.get("/app/everyone")[1]
+        assert "Be good." in v.get("/app/about/code-of-conduct")[1] and "notes" not in page
+        (pages / "1_FAQ.md").rename(pages / "03-FAQ.md")  # (moved last, without a restart)
+        assert "Code of conduct</a> · <a href=/app/about/faq>FAQ</a> · <a href=/app/about/rules>" in v.get("/app/")[1]
         st, _h, body = respond(s.roles, "GET", SECURITY_TXT, b"", {}, s.web)
         assert st == 200 and b"Contact: mailto:abuse@example.com" in body and b"Expires: " in body
         a = Browser(s)

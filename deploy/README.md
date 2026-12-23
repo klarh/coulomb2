@@ -307,11 +307,13 @@ coulomb_web_texts:
 ```
 
 Longer pages go in a folder next to your inventory, named in
-`coulomb_web_pages_src`: `about.md`, `rules.md`, `terms.md`, `privacy.md`
-and `contact.md`, whichever you write. Each is served at `/app/about/<name>`
-and linked from the foot of every page, and listed in
-`/.well-known/coulomb.json`. A changed file shows without a restart; a file
-removed here stays on the server until you delete it there.
+`coulomb_web_pages_src`, one `.md` file each. A number in front sets the
+order and is left out of the name: `01-About.md` and `02-Terms-of-use.md`
+are "About" and "Terms of use", at `/app/about/about` and
+`/app/about/terms-of-use`. Pages without a number come after. Each is linked
+from the foot of every page, and listed in `/.well-known/coulomb.json`. A
+changed file shows without a restart, and a file removed or renamed here is
+removed there too.
 `coulomb_web_security_contact` (an email as `mailto:…`, or a URL) adds
 `/.well-known/security.txt`.
 

@@ -35,11 +35,16 @@ coulomb_web_texts:
   report: ""       # the report forms
   appeal: ""       # moderation notices, and a suspended account's page
   account: ""      # Settings › Moving
-# A folder (on the machine running Ansible) of the server's own pages: about.md,
-# rules.md, terms.md, privacy.md, contact.md, whichever there are; each is
-# linked from every page's foot. "" for none.
+# A folder (on the machine running Ansible) of the server's own pages: .md
+# files, each linked from every page's foot; a number in front orders them
+# (01-About.md, 02-Rules.md). "" for none.
 coulomb_web_pages_src: ""
 coulomb_web_security_contact: ""   # /.well-known/security.txt's Contact: mailto:… or https://…
+# Handles on other servers someone not signed in may look up from one address
+# (opening /@name@host): a minute, and at once. Signed-in accounts: their limits
+# (Moderation › Limits).
+coulomb_web_visitor_lookups_minute: 6
+coulomb_web_visitor_lookups_burst: 3
 coulomb_owners: []           # identities with every moderation power (/app/admin)
 coulomb_workers: 0           # N worker processes behind a router; 0 = one process
 coulomb_cdn: ""              # "cloudflare:ZONE_ID" or "bunny" (needs coulomb_cdn_token)

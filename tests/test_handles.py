@@ -345,14 +345,15 @@ def test_lookups_within_an_accounts_limits(two):
 
 def test_visitors_lookups_are_rated(tmp_path):
     """Someone's page by a handle elsewhere, for someone not signed in: a few lookups from one
-    address, then a few a minute (hosted.IP_LOOKUPS)."""
-    s = Server(tmp_path, public_pages=True)
-    try:
-        seen = []
-        s.web.handles._check = lambda h: seen.append(h)
-        v = Browser(s)
-        for n in range(6):
-            assert "No one by that name." in v.get(f"/@who{n}@x.example")[1]
-        assert len(seen) == 3
-    finally:
-        s.web.stop()
+    address, then a few a minute (hosted.VISITOR_LOOKUPS; --web-visitor-lookups-*)."""
+    for limits, n in ((None, 3), ((60, 5), 5), ((0, 0), 0)):
+        s = Server(tmp_path / str(n), public_pages=True, web_extra={"visitor_lookups": limits} if limits else None)
+        try:
+            seen = []
+            s.web.handles._check = lambda h, seen=seen: seen.append(h)
+            v = Browser(s)
+            for i in range(6):
+                assert "No one by that name." in v.get(f"/@who{i}@x.example")[1]
+            assert len(seen) == n
+        finally:
+            s.web.stop()

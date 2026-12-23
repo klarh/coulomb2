@@ -3,9 +3,12 @@ file) and pages of its own (a folder of Markdown files), in the Markdown posts a
 (microblog.text: escaped, never HTML of its own). None of it is there unless it's set: a page
 without one shows nothing in its place.
 
-The pages: about.md, rules.md, terms.md, privacy.md and contact.md, whichever the folder has,
-at /app/about/<name>, and linked from every page's footer (with the footer text, if any). A file
-changed is read again (its time), so a deployment can update them without a restart.
+The pages: every .md file in the folder, at /app/about/<name>, and linked from every page's
+footer (with the footer text, if any). A number in front orders them and is left out of the
+name: "01-About.md", "02-Terms-of-use.md" are "About" and "Terms of use", at /app/about/about
+and /app/about/terms-of-use. Pages without one come after, about, rules, terms, privacy and
+contact first. A file changed (or the folder) is read again (its time), so a deployment can
+update them without a restart.
 
 A link may be to the server's own pages ([the rules](/app/about/rules)): it's made whole (the
 server's address) to be drawn.
@@ -34,9 +37,18 @@ TEXTS = {
     "appeal": "a moderation notice, and the page a suspended account sees",
     "account": "Settings › Moving (renaming, moving away, exporting)",
 }
-PAGES = (("about", "About"), ("rules", "Rules"), ("terms", "Terms"), ("privacy", "Privacy"),
-         ("contact", "Contact"))
+USUAL = ("about", "rules", "terms", "privacy", "contact")  # (unnumbered pages: these first)
+_FILE = re.compile(r"^(?:(\d+)[-_. ]+)?([A-Za-z0-9][A-Za-z0-9 _-]*)\.md$")
 _HERE = re.compile(r"\]\(/(?!/)")
+
+
+def _title(name: str) -> str:
+    t = re.sub(r"[-_ ]+", " ", name).strip()
+    return t[:1].upper() + t[1:] if t == t.lower() else t
+
+
+def _slug(name: str) -> str:
+    return re.sub(r"[-_ ]+", "-", name.strip().lower()).strip("-")
 
 
 class ServerText:
@@ -48,6 +60,7 @@ class ServerText:
         self.texts = {k: self.render(v) for k, v in (texts or {}).items() if isinstance(v, str) and v.strip()}
         self.dir = Path(pages) if pages else None
         self._read: dict[str, tuple[float, str]] = {}
+        self._listed: tuple[float, dict[str, tuple[str, Path]]] | None = None  # (folder's time, its pages)
 
     def render(self, md: str) -> str:
         md = _HERE.sub("](" + self.base, md)
@@ -61,28 +74,47 @@ class ServerText:
 
     # --- the server's own pages -------------------------------------------------------------
 
-    def _file(self, name: str) -> Path | None:
-        if self.dir is None or name not in dict(PAGES):
-            return None
-        f = self.dir / f"{name}.md"
-        return f if f.is_file() else None
+    def _listing(self) -> dict[str, tuple[str, Path]]:
+        """{name: (title, file)} of the folder's pages, in order (the module's doc)."""
+        if self.dir is None:
+            return {}
+        try:
+            at = self.dir.stat().st_mtime
+        except OSError:
+            return {}
+        if self._listed is None or self._listed[0] != at:
+            found = []
+            for f in self.dir.iterdir():
+                m = _FILE.match(f.name)
+                if m and f.is_file() and _slug(m.group(2)):
+                    n, name = m.group(1), m.group(2)
+                    slug = _slug(name)
+                    order = (0, int(n), 0, "") if n is not None else \
+                        (1, 0, USUAL.index(slug) if slug in USUAL else len(USUAL), slug)
+                    found.append((order, f.name, slug, _title(name), f))
+            got: dict[str, tuple[str, Path]] = {}
+            for *_, slug, title, f in sorted(found, key=lambda x: x[:2]):
+                got.setdefault(slug, (title, f))  # (two of a name: the first)
+            self._listed = (at, got)
+        return self._listed[1]
 
     def pages(self) -> list[tuple[str, str]]:
-        """[(name, title)] of the pages there are, in PAGES' order."""
-        return [(n, t) for n, t in PAGES if self._file(n) is not None]
+        """[(name, title)] of the pages there are, in order."""
+        return [(n, t) for n, (t, _f) in self._listing().items()]
 
     def page(self, name: str) -> tuple[str, str] | None:
         """(title, html) of a page, or None."""
-        f = self._file(name)
-        if f is None:
+        got = self._listing().get(name)
+        if got is None:
             return None
+        title, f = got
         try:
             at = f.stat().st_mtime
-            if name not in self._read or self._read[name][0] != at:
-                self._read[name] = (at, self.render(f.read_text(encoding="utf-8")))
+            if self._read.get(f.name, (None,))[0] != at:
+                self._read[f.name] = (at, self.render(f.read_text(encoding="utf-8")))
         except (OSError, UnicodeDecodeError):
             return None
-        return dict(PAGES)[name], self._read[name][1]
+        return title, self._read[f.name][1]
 
     def links(self) -> dict[str, str]:
         """{name: address} of the pages there are (the server's description lists them)."""

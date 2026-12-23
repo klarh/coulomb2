@@ -100,6 +100,24 @@
     directory_mode: "0755"
   when: coulomb_web_pages_src | length > 0
 
+- name: Find the server's pages
+  find:
+    paths: "{{ coulomb_root }}/pages"
+    patterns: "*.md"
+  register: coulomb_pages_there
+  when: coulomb_web_pages_src | length > 0
+
+- name: Remove pages no longer in the pages folder (renamed or deleted)
+  file:
+    path: "{{ item.path }}"
+    state: absent
+  loop: "{{ coulomb_pages_there.files | default([]) }}"
+  loop_control:
+    label: "{{ item.path | basename }}"
+  when:
+    - coulomb_web_pages_src | length > 0
+    - (coulomb_web_pages_src ~ '/' ~ (item.path | basename)) is not file
+
 # Each switch goes to a "deploy": the release's code plus its own config and
 # secrets (deploys/X/etc), so switching back puts back the config that went
 # with the code. Write them to a fresh folder; coulomb-switch stage then makes

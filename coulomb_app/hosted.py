@@ -366,7 +366,7 @@ class Account:
             self.pool.shutdown(wait=False)
 
 
-IP_LOOKUPS = (6 / 60, 3)  # (handle lookups from one address not signed in: a second, at once)
+VISITOR_LOOKUPS = (6, 3)  # (handle lookups from one address not signed in: a minute, at once)
 
 
 class Lookups:
@@ -429,7 +429,8 @@ class Web:
                  browser_device: bool = False, pyodide: str = PYODIDE_CDN, archive_opener: list[str] | None = None,
                  placement=None, bus=None, publish_delay: float | None = None, build: str | None = None,
                  public_pages: bool = False, noindex: bool = False, texts: dict | None = None,
-                 pages: str | None = None, security_contact: str | None = None):
+                 pages: str | None = None, security_contact: str | None = None,
+                 visitor_lookups: tuple[int, int] = VISITOR_LOOKUPS):
         """browser_device: pages run each account's browser device (C.L.7: a
         SharedWorker with Pyodide from `pyodide`, a URL ending in /).
         archive_opener: a command of the version that opens accounts moved
@@ -460,6 +461,7 @@ class Web:
 
         self.text = ServerText(public_url, texts, pages)  # (the operator's words, and pages)
         self._visitors_rates: dict[str, handles_mod.Rate] = {}  # (address -> its handle lookups)
+        self.visitor_lookups = visitor_lookups  # (a minute, at once: --web-visitor-lookups)
         self.security_contact = security_contact
         if noindex:
             self.html_headers["X-Robots-Tag"] = NOINDEX
@@ -594,10 +596,11 @@ class Web:
         return self.handles.lookup(handle, Budget(1), self._visitor_rate(current_peer.get()))
 
     def _visitor_rate(self, address: str) -> handles_mod.Rate:
-        """Lookups someone not signed in may start from one address (IP_LOOKUPS: a few, then a
-        few a minute), the last CACHE_MAX addresses remembered."""
+        """Lookups someone not signed in may start from one address (`visitor_lookups`: a few
+        at once, then a few a minute), the last CACHE_MAX addresses remembered."""
+        per_minute, burst = self.visitor_lookups
         with self.lock:
-            rate = self._visitors_rates.pop(address, None) or handles_mod.Rate(*IP_LOOKUPS)
+            rate = self._visitors_rates.pop(address, None) or handles_mod.Rate(per_minute / 60, burst)
             self._visitors_rates[address] = rate
             while len(self._visitors_rates) > handles_mod.CACHE_MAX:
                 self._visitors_rates.pop(next(iter(self._visitors_rates)))

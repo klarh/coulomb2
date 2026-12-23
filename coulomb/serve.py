@@ -685,6 +685,8 @@ CONFIG = {
             "apps": ("web_apps", list), "browser_device": ("web_browser_device", bool),
             "public": ("web_public", bool), "noindex": ("web_noindex", bool),
             "pages": ("web_pages", str), "security_contact": ("web_security_contact", str),
+            "visitor_lookups_minute": ("web_visitor_lookups_minute", int),
+            "visitor_lookups_burst": ("web_visitor_lookups_burst", int),
             "pyodide": ("web_pyodide", str), "archive_opener": ("archive_opener", str)},
     "tls": {"cert": ("tls_cert", str), "key": ("tls_key", str)},
     "apns": {"key": ("apns_key", str), "key_id": ("apns_key_id", str), "team": ("apns_team", str),
@@ -883,8 +885,13 @@ def parse_args(argv=None):
                    help="the operator's words on one of --web's pages (names: coulomb_app.server_text.TEXTS; "
                         "in the config file, [text]); repeatable")
     p.add_argument("--web-pages", metavar="DIR", default=None,
-                   help="the server's own pages for --web: about.md, rules.md, terms.md, privacy.md, contact.md "
-                        "(whichever there are), linked from every page's foot")
+                   help="the server's own pages for --web: a folder of .md files (01-About.md: first, "
+                        "as About), linked from every page's foot")
+    p.add_argument("--web-visitor-lookups-minute", type=int, default=6, metavar="N",
+                   help="handles on other servers someone not signed in may look up from one address, a minute "
+                        "(opening /@name@host); 0: none")
+    p.add_argument("--web-visitor-lookups-burst", type=int, default=3, metavar="N",
+                   help="... and at once")
     p.add_argument("--web-security-contact", metavar="URI", default=None,
                    help="/.well-known/security.txt's Contact (mailto:… or https://…)")
     p.add_argument("--web-pyodide", metavar="URL", default=None,
@@ -1673,7 +1680,8 @@ def main(argv=None):  # pragma: no cover -- a server entry point
                       browser_device=bool(a.web_browser_device), publish_delay=PUBLISH_DELAY_S,
                       public_pages=bool(a.web_public), noindex=bool(a.web_noindex),
                       texts=dict(x.split("=", 1) for x in a.web_text or () if "=" in x), pages=a.web_pages,
-                      security_contact=a.web_security_contact, **extra)
+                      security_contact=a.web_security_contact,
+                      visitor_lookups=(a.web_visitor_lookups_minute, a.web_visitor_lookups_burst), **extra)
         except ValueError as e:
             raise SystemExit(f"coulomb-serve: --web-apps: {e}") from None
         print(f"\nin a browser (no app needed): {a.public_url}app/", flush=True)

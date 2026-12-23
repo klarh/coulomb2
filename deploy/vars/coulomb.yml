@@ -36,6 +36,8 @@ coulomb_config_base:
     browser_device: "{{ coulomb_web_browser_device | bool }}"
     pages: "{{ (coulomb_root ~ '/pages') if coulomb_web_pages_src else '' }}"
     security_contact: "{{ coulomb_web_security_contact }}"
+    visitor_lookups_minute: "{{ coulomb_web_visitor_lookups_minute | int }}"
+    visitor_lookups_burst: "{{ coulomb_web_visitor_lookups_burst | int }}"
   text: "{{ coulomb_web_texts }}"
   sites: "{{ coulomb_sites_config | combine({'cache_mb': coulomb_sites_cache_mb | int} if coulomb_sites_domain else {}) }}"
 
