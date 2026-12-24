@@ -2999,8 +2999,8 @@ def test_the_app_with_no_server_from_here(tmp_path):
         assert status == 200 and b"coulomb-app.zip" in page
         status, headers, data = s.web.handle("GET", "/static-app/coulomb-app.zip", b"", {})
         with zipfile.ZipFile(io.BytesIO(data)) as z:
-            assert "404.html" in z.namelist() and "app/app.js" in z.namelist()  # (as the site's repository has it)
-            m = json.loads(z.read("app/version.json"))
+            assert "404.html" in z.namelist() and "app.js" in z.namelist()  # (files alone: GitHub's uploader)
+            m = json.loads(z.read("version.json"))
         assert m["source"] == BASE + "static-app/"
         status, headers, _ = s.web.handle("GET", "/static-app/version.json", b"", {})
         assert status == 200 and headers["Access-Control-Allow-Origin"] == "*"

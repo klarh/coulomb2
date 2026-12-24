@@ -240,14 +240,16 @@ with a small script (`app.js`) that makes them feel like an app. They run two wa
   Coulomb server that offers it (`coulomb-serve --web-static-app`). Then, on GitHub:
   1. Make a public repository with a README. Its name is your site's address:
      `https://you.github.io/NAME/` (or name it `you.github.io`: `https://you.github.io/`).
-  2. *Add file → Upload files*: what's in the zip, unzipped (GitHub doesn't unpack a zip): the
-     `app` folder and `404.html`. Its *Settings → Pages*: deploy from a branch, `main`, root.
+  2. *Add file → Upload files*: the files in the zip, unzipped (GitHub doesn't unpack a zip).
+     Its *Settings → Pages*: deploy from a branch, `main`, root.
   3. A fine-grained token for only that repository, with **Contents: read and write**.
-  4. Open your site's address with `app/` on the end. Start: your name, the token, a passphrase
-     (the repository and site address are filled in).
+  4. Open your site's address. Start: your name, the token, a passphrase (the repository and
+     site address are filled in).
 
-  Your site is published beside the app, at the repository's root; nothing on it links to
-  `app/`, and the app there says whose it is, with a link to make your own. The token stays in
+  At Start the app moves itself into the repository's `app/`, and your site is published in
+  its place, at the root; from then on the app is your site's address with `app/` on the end
+  (unlock it there once more). Nothing on the site links to it, and it says whose it is, with
+  a link to make your own. The token stays in
   your copy (in this browser, behind your passphrase). With a token that can also make
   repositories, `GITHUB_TOKEN=… python -m coulomb_app.static_build - --deploy you/NAME` does
   steps 1 and 2.

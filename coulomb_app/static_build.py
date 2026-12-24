@@ -2,11 +2,13 @@
 host and open it. The pages find their folder themselves (`page`), so the files
 are the same wherever they are. On GitHub Pages they're in the site's own
 repository, in app/ (`in_repo`): the site at https://you.github.io/NAME/, the app
-at https://you.github.io/NAME/app/. `--base` fixes the folder instead, for a host
-that serves its 404 page for other folders' addresses too.
+at https://you.github.io/NAME/app/; uploaded to its root at first (GitHub's
+uploader takes files, not folders), they move there at Start (`deploy`). `--base`
+fixes the folder instead, for a host that serves its 404 page for other folders'
+addresses too.
 
     python -m coulomb_app.static_build OUT [--base /app/] [--pyodide URL] [--apps social,chat] [--source URL]
-    python -m coulomb_app.static_build OUT.zip --zip --source URL   # (to upload to the site's repository)
+    python -m coulomb_app.static_build OUT.zip --zip --source URL   # (to upload to a repository for a site)
     GITHUB_TOKEN=… python -m coulomb_app.static_build - --deploy you/app [--source URL]
 
 --source: where copies are updated from (Settings -> Publishing -> This app): a copy of these files
@@ -35,10 +37,11 @@ EVERY_S = 5  # (how often the worker does its background work: it decides what's
 
 
 # The folder, found by the page (a 404 page is served at any address in it): index.html's is its
-# own, and noted (localStorage); a 404 page's is the longest noted that the address is in, else
+# own, and noted (localStorage; a folder it's in, no longer: one it moved from); a 404 page's is the longest noted that the address is in, else
 # the address's first app/ (a repository's: `in_repo`), else none (not the app's: not found).
 _FIND = ("var p=location.pathname,k=[],b;try{k=JSON.parse(localStorage.getItem('coulomb.bases'))||[]}catch(e){}"
-         "if(%s){b=p.replace(/[^/]*$/,'');if(k.indexOf(b)<0){k.push(b);"
+         "if(%s){b=p.replace(/[^/]*$/,'');if(k.indexOf(b)<0){"
+         "k=k.filter(function(x){return b.indexOf(x)!=0});k.push(b);"
          "try{localStorage.setItem('coulomb.bases',JSON.stringify(k))}catch(e){}}}"
          "else{b=k.filter(function(x){return p.indexOf(x)==0}).sort(function(x,y){return y.length-x.length})[0];"
          "var m=p.match(/^.*?[/]app[/]/);b=b||(m?m[0]:'')}")
@@ -163,8 +166,7 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="python -m coulomb_app.static_build", description=__doc__.split("\n\n")[0])
     ap.add_argument("out")
     ap.add_argument("--base", default=None, help="the folder's path on its host, fixed (default: the pages find it)")
-    ap.add_argument("--zip", action="store_true", help="OUT is a zip of the files, as a site's repository has "
-                    "them (app/, and 404.html)")
+    ap.add_argument("--zip", action="store_true", help="OUT is a zip of the files, not a folder")
     ap.add_argument("--guide", metavar="ZIP_URL", default=None,
                     help="a folder for copies to update from (--source: its address), with a guide to setting "
                          "one up (the zip at ZIP_URL) instead of the app itself")
@@ -188,7 +190,7 @@ def main(argv=None) -> int:
         print(gh.update(a.deploy, shared_of(got), a.source, make=True))
         return 0
     if a.zip:
-        Path(a.out).write_bytes(zipped(in_repo(files(a.base, a.pyodide, apps, a.source))))
+        Path(a.out).write_bytes(zipped(files(a.base, a.pyodide, apps, a.source)))
         print(a.out)
         return 0
     if a.guide:

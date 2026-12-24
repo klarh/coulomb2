@@ -5,8 +5,10 @@ where the copy is updated from (`source`) and, once updated, its repository and 
 
 On GitHub Pages a copy is in its site's repository, in app/ (`static_build.in_repo`): the site at
 https://you.github.io/NAME/, the app at .../NAME/app/. It starts as a zip (`static_build --zip`:
-a release's, or a server's /static-app/) whose files someone uploads to a repository of their own
-and serves with Pages (README.md: the guide). Updating it (Settings -> Publishing -> This app)
+a release's, or a server's /static-app/) whose files someone uploads to the root of a repository
+of their own (GitHub's uploader takes no folders) and serves with Pages (README.md: the guide);
+at Start, before the site is first published there, it moves itself into app/ (`update`,
+`from_root`). Updating it (Settings -> Publishing -> This app)
 writes the newer files there with the token they gave the app for their site (Contents):
 
     shared, src = fetch_app(mine["source"], get)         # (a copy's own files, checked)
@@ -68,6 +70,11 @@ def manifest_of(raw: bytes | None) -> dict:
 def site_of(here: str | None) -> str | None:
     """The site a copy's address (in its repository's app/) is beside."""
     return here[: -len(FOLDER) - 1] if here and here.endswith(f"/{FOLDER}/") else None
+
+
+def at_root(here: str | None) -> str | None:
+    """A copy at a github.io site's own address (uploaded there, not moved into app/ yet): it."""
+    return here if here and site_of(here) is None and repo_of(here) else None
 
 
 def repo_of(url: str | None) -> str | None:
@@ -152,12 +159,13 @@ class GitHub:
         return url if isinstance(url, str) and url.startswith("https://") else self.address(repo)
 
     def update(self, repo: str, shared: dict[str, bytes], source: str | None = None,
-               branch: str | None = None, make: bool = False) -> str:
+               branch: str | None = None, make: bool = False, from_root: bool = False) -> str:
         """Write a copy's files (`shared`, and its two pages) to the site's repository's app/ (and
         its 404 page at the root), on `branch` (default: the repository's default), in one commit,
         with what the copy before had and this one doesn't (an older bundle) taken out; the site's
-        own files are left as they are. `make`: the repository and its Pages too, if need be. The
-        app's address."""
+        own files are left as they are. `make`: the repository and its Pages too, if need be.
+        `from_root`: the copy uploaded to the repository's root moves (its files there taken out
+        but the 404 page; the site's then put there). The app's address."""
         if make:
             self.ensure_repo(repo, "My site, and Coulomb")
         branch = branch or self.default_branch(repo)
@@ -169,6 +177,13 @@ class GitHub:
         for n in old.get("files") or []:
             if isinstance(n, str) and "/" not in n and f"{FOLDER}/{n}" not in files:
                 t.delete(f"{FOLDER}/{n}")
+        if from_root:
+            root = manifest_of(t.read(MANIFEST))
+            if not root.get("version"):
+                raise DeployError(f"no copy of the app at the root of {repo}")
+            for n in [*(root.get("files") or []), MANIFEST, "index.html"]:
+                if isinstance(n, str) and "/" not in n and n not in files:
+                    t.delete(n)
         for n, data in files.items():
             t.put(n, data)
         t.put(f"{FOLDER}/{MANIFEST}", json.dumps(m, indent=1).encode())
@@ -193,12 +208,11 @@ def guide(here: str, zip_url: str | None = None) -> str:
             "<li>On GitHub, make a public repository with a README: its name is your site's address, "
             "https://<i>you</i>.github.io/<i>name</i>/ (or name it <i>you</i>.github.io: "
             "https://<i>you</i>.github.io/).</li>"
-            "<li><i>Add file → Upload files</i>: drop in what you unzipped (the app folder and 404.html; "
-            "not the zip). Commit.</li>"
+            "<li><i>Add file → Upload files</i>: drop in the files you unzipped (not the zip). Commit.</li>"
             "<li>Its <i>Settings → Pages</i>: deploy from a branch, <b>main</b>, root. Save.</li>"
             "<li><i>Settings → Developer settings → Fine-grained tokens</i>: a token for only that "
             "repository, with <b>Contents: read and write</b>.</li>"
-            "<li>In a minute or two, open your site's address with <b>app/</b> on the end and choose Start: "
-            "your name, that token, a passphrase.</li></ol>"
+            "<li>In a minute or two, open your site's address and choose Start: your name, that token, a "
+            "passphrase. The app moves to <b>app/</b> there, and your site takes its place.</li></ol>"
             f"<p>Updates come from {here}: in the app, <i>Settings → Publishing → This app</i>.</p>"
             "</main></body></html>")

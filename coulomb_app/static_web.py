@@ -342,6 +342,7 @@ class StaticWeb(Web):
         self.retry_at, self.backoff = 0.0, RETRY_S[0]
         self.here = here  # (this app's folder's address: its own files, to update it)
         self._source_url: str | None = None
+        self.moved: str | None = None  # (a copy that moved into its site's app/ at Start: its address)
 
     def _recovery_forms(self, acct, sess) -> str:
         """Lost the recovery key: this browser holds the controller, so it makes a new one (C.P.7),
@@ -482,7 +483,8 @@ class StaticWeb(Web):
                 return self._page(sess, "Your recovery key", (
                     "<h2>Your recovery key</h2><p>It takes your identity back if you lose this browser and "
                     "every other device. Write it down and keep it offline: it can't be shown again.</p>"
-                    f"<pre class=key>{_e(' '.join(keys))}</pre><p><a href=/app/>I've written it down</a></p>"))
+                    f"<pre class=key>{_e(' '.join(keys))}</pre>"
+                    f"<p><a href='{_e(self.moved or '/app/')}'>I've written it down</a></p>"))
             return self._get(route, acct, sess, query)
         except Locked:
             return 303, {"Location": "/app/"}, b""
@@ -599,6 +601,7 @@ class StaticWeb(Web):
                 if not d["location"]:
                     raise ValueError("Give the site address the repository is served at.")
                 d.pop("list")
+                self._move_in(d)
                 got = c.create(name, d["location"], [{**d, "home": True}], passphrase=passphrase)
             sess.recovery = got["recovery"]
             c.flush()  # (the site exists at once; trouble is in the status, and retried)
@@ -621,6 +624,7 @@ class StaticWeb(Web):
         if what == "recover":
             d = _github(form)
             d.pop("list")
+            self._move_in(d)
             got = c.recover(form.get("identity", ""), form.get("location") or d["location"],
                             form.get("recovery", ""), [{**d, "home": True}], passphrase=passphrase)
             sess.recovery = got["recovery"]
@@ -635,6 +639,19 @@ class StaticWeb(Web):
         from .deploy import _get
 
         return _get(url)
+
+    def _move_in(self, d: dict):
+        """A copy uploaded to the root of its site's repository: into app/, before the site is
+        published there (`deploy.GitHub.update`, from_root), and before the identity is made (a
+        move that fails leaves Start to try again). Its pages then link to app/."""
+        from .deploy import GitHub, at_root, fetch_app, repo_of
+
+        here = at_root(self.here)
+        if here is None or self.moved or repo_of(here) != d.get("repo") or d.get("location", "").rstrip("/") != here.rstrip("/"):
+            return
+        shared, source = fetch_app(here, self.fetch_url)
+        self.moved = GitHub(d["token"], self.client.github_request).update(
+            d["repo"], shared, source, d.get("branch") or None, from_root=True)
 
     def _source(self) -> str:
         """Where this copy is updated from (its version.json), which has the guide to one's own."""
@@ -682,9 +699,9 @@ class StaticWeb(Web):
               "required></label><label>Again <input name=again type=password minlength=8 "
               "autocomplete=new-password required></label>")
         hidden = f"{csrf(sess)}<input type=hidden name=back value=/app/>"
-        from .deploy import repo_of, site_of
+        from .deploy import at_root, repo_of, site_of
 
-        site = site_of(self.here)  # (a copy in its site's repository's app/: where the site goes)
+        site = site_of(self.here) or at_root(self.here)  # (a copy in a site's repository: where it goes)
         values = query or ({"repo": repo_of(site), "location": site} if repo_of(site) else {})
         whose = ""
         if repo_of(site):  # (someone else may have found it: whose it is, and how to have one's own)

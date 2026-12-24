@@ -1735,7 +1735,7 @@ class Web:
             return 200, {**HTML_HEADERS, "Cache-Control": "no-cache"}, deploy.guide(self.public + "static-app/").encode()
         if name == "coulomb-app.zip":
             if self._static_zip is None:
-                self._static_zip = static_build.zipped(static_build.in_repo(got))
+                self._static_zip = static_build.zipped(got)
             data = self._static_zip
             return 200, {"Content-Type": "application/zip", "Cache-Control": "no-cache",
                          "Content-Disposition": "attachment; filename=coulomb-app.zip", **cors}, data

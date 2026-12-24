@@ -464,9 +464,9 @@ def test_chat_between_sites_on_github_pages(tmp_path):
 
 def test_a_copy_set_up_from_its_zip_and_updated(tmp_path):
     """The guide's way: one repository made on GitHub (a README, Pages from main), the zip's
-    files uploaded to it (app/, and 404.html), a token for it with Contents only (Pages settings
-    out of its reach). The site is published beside the app; the app is updated from where the
-    zip came from, with the site's token, when you choose."""
+    files uploaded to its root (no folders), a token for it with Contents only (Pages settings
+    out of its reach). At Start the app moves into app/ and the site is published in its place;
+    the app is updated from where the zip came from, with the site's token, when you choose."""
     import io
     import json
     import zipfile
@@ -480,8 +480,8 @@ def test_a_copy_set_up_from_its_zip_and_updated(tmp_path):
     r = gh.repos["alice/blog"] = FakeGitHub("alice/blog")
     r.init("main")
     r.pages, r.pages_forbidden = {"branch": "main", "path": "/"}, True
-    with zipfile.ZipFile(io.BytesIO(static_build.zipped(static_build.in_repo(upstream)))) as z:
-        assert "404.html" in z.namelist() and "app/index.html" in z.namelist()
+    with zipfile.ZipFile(io.BytesIO(static_build.zipped(upstream))) as z:
+        assert not [n for n in z.namelist() if "/" in n]  # (files alone: the uploader takes no folders)
         for n in z.namelist():  # (Add file -> Upload files)
             r.push_file("main", n, z.read(n))
     SITE = "https://alice.github.io/blog/"
@@ -494,15 +494,23 @@ def test_a_copy_set_up_from_its_zip_and_updated(tmp_path):
                 return r.files("main").get(url[len(SITE):] or "index.html")
             return None
 
-    w = StaticWeb(Client(tmp_path / "mine", Pages(), gh, master=None), here=SITE + "app/")
+    w = StaticWeb(Client(tmp_path / "mine", Pages(), gh, master=None), here=SITE)
     start = get(w, "/app/")
     assert "value='alice/blog'" in start and f"value='{SITE}'" in start  # (from where it is)
     assert f"<a href='{SITE}'>" in start and f"<a href='{UP}'>Make your own</a>" in start
     page = post(w, "setup/create", name="Alice", repo="alice/blog", token="t", branch="main",
                 location=SITE, passphrase=PASS, again=PASS)
     assert "Pages" not in page  # (on already, as the guide has them: nothing to say)
+    assert f"<a href='{SITE}app/'>I've written it down</a>" in page  # (where it is now)
     files = r.files("main")
-    assert b"Alice" in files["index.html"] and "app/app.js" in files and files["README.md"] == b"# readme"
+    assert b"Alice" in files["index.html"] and files["README.md"] == b"# readme"
+    assert {"app/app.js", "app/index.html", "app/version.json", "404.html"} <= set(files)
+    assert not {"app.js", "worker.js", "version.json", "emoji.json"} & set(files)  # (moved, not left behind)
+    assert files["app/index.html"] == static_build.pages()["index.html"]
+
+    w = StaticWeb(Client(tmp_path / "mine", Pages(), gh, master=None), here=SITE + "app/")  # (opened there)
+    assert w.state() == "locked"
+    post(w, "setup/unlock", passphrase=PASS)
 
     v = json.loads(upstream["version.json"])["version"]
     assert f"Version {v[:8]}, from {UP}" in get(w, "/app/settings/publish")

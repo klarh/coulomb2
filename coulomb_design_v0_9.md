@@ -2927,9 +2927,13 @@ server at all: a folder of static files (`python -m coulomb_app.static_build OUT
   a page open) and retries publishing with backoff.
 - **Copies, and updating them** (`deploy`). On GitHub Pages a copy is in its site's own
   repository, in app/ (the site at its root, which never links there), and its 404 page at the
-  root too (Pages serve the root's alone): one repository, one token. A copy's files are the same
+  root too (Pages serve the root's alone): one repository, one token. GitHub's uploader takes
+  files, not folders, so the zip is flat and uploaded to the root; at Start (before the identity
+  is made, so a failed move leaves Start to try again) the copy moves itself into app/ in one
+  commit, its files at the root taken out but the 404 page, and the site is then published there;
+  the recovery key's page links on to app/, where it's unlocked once more (a new worker). A copy's files are the same
   in every folder: the worker finds the bundle beside itself, and the pages their folder
-  (index.html its own, noted in localStorage; 404.html, served at any address in the
+  (index.html its own, noted in localStorage, any noted folder it's in dropped: moved from; 404.html, served at any address in the
   repository, the longest noted that the address is in, else its first app/, else it isn't the
   app's: "Not found."). A copy in app/ of a github.io site fills in Start's repository and site
   address from its own, and says whose it is, with a link to its source's guide to one's own (for
