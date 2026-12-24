@@ -830,7 +830,11 @@ class GitHubTarget:
         if parent is not None:
             _, c = self._call("GET", f"/repos/{self.repo}/git/commits/{parent}")
             tree["base_tree"] = c["tree"]["sha"]
+            if not entries:
+                return True  # (nothing changes: no commit)
         _, t = self._call("POST", f"/repos/{self.repo}/git/trees", tree)
+        if parent is not None and t["sha"] == tree["base_tree"]:
+            return True  # (the same files: no commit, no Pages build)
         _, c = self._call("POST", f"/repos/{self.repo}/git/commits",
                           {"message": self.message, "tree": t["sha"], "parents": [parent] if parent else []})
         if parent is None:

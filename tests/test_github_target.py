@@ -137,3 +137,22 @@ def test_a_branch_read_late_after_our_own_commit():
     assert files["a.txt"] == b"one" and files["b.txt"] == b"two"
     asks = [p for m, p in gh.calls if "/git/ref/heads/main" in p and m == "GET"]
     assert len(asks) == len(set(asks))  # (each read its own address: no cache answers it)
+
+
+def test_nothing_changed_is_no_commit():
+    """Files put again as they are (a round replayed), or nothing to take out: no commit -- an
+    empty one would still be a Pages build."""
+    gh = FakeGitHub(repo="alice/site")
+    gh.init("main")
+    t = GitHubTarget("alice/site", "main", "t", request=gh)
+    t.put("a.txt", b"one")
+    t.finish()
+    n = len(gh.commits)
+    t2 = GitHubTarget("alice/site", "main", "t", request=gh)
+    t2.put("a.txt", b"one")
+    t2.delete("never-there.txt")
+    assert t2.finish() and len(gh.commits) == n
+    t3 = GitHubTarget("alice/site", "main", "t", request=gh)
+    t3.put("a.txt", b"two")
+    t3.finish()
+    assert len(gh.commits) == n + 1 and gh.files("main")["a.txt"] == b"two"
