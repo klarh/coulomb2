@@ -2931,7 +2931,7 @@ server at all: a folder of static files (`python -m coulomb_app.static_build OUT
   updated, its repository and branch. A copy starts as a zip uploaded to a repository its owner
   made, with Pages on (README: the guide), so no token goes into a page someone else serves; the
   token the copy keeps for its site (Contents, on both repositories) is the one it updates itself
-  with. Zips and sources: a release (the `static app` workflow: the zip on the release, the guide
+  with. Zips and sources: a release (a tag `release/*`: the `static app` workflow makes it, the zip on it, the guide
   and the files on the project's Pages; nothing built is committed) or a server's /static-app/
   (`--web-static-app`: a zip for any repository name, files with CORS; copies installed from a
   server keep in step with it). An update is fetched from `source`, checked against its version,

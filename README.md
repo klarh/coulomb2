@@ -255,6 +255,11 @@ with a small script (`app.js`) that makes them feel like an app. They run two wa
   the newer files to your `app` repository with your site's token. What runs is then that
   source's code, as it was when you updated.
 
+  **Releasing it** (this repository): `git tag release/$(date +%Y%m%d%H%M) && git push origin
+  --tags`. The `static app` workflow makes the release with its zip and puts the guide and the
+  update files on this repository's Pages. Once: *Settings → Pages*, source GitHub Actions; and
+  *Settings → Environments → github-pages*, allow tags `release/*` to deploy.
+
 **Installing it.** On a server the front end is an installable app (`pwa.py`): a manifest,
 icons drawn in code, and a service worker (`sw.js`) on every server. The worker keeps only
 files whose URL carries their content's hash, plus an offline page. Pages are never cached,

@@ -1,11 +1,13 @@
-# The app with no server (design C.L.8), for anyone to set up on GitHub Pages: on a release, its
-# zip (for a repository named "app") is attached to the release, and this repository's Pages get
-# the guide and the files copies are updated from. Nothing built is committed.
+# The app with no server (design C.L.8), for anyone to set up on GitHub Pages. A tag release/* makes
+# a release of that commit with its zip (for a repository named "app"), and this repository's Pages
+# get the guide and the files copies are updated from. Nothing built is committed.
+#
+#     git tag release/$(date +%Y%m%d%H%M) && git push origin --tags
 name: static app
 
 on:
-  release:
-    types: [published]
+  push:
+    tags: ["release/*"]
   workflow_dispatch:
 
 permissions:
@@ -34,11 +36,15 @@ jobs:
         run: |
           python -m coulomb_app.static_build coulomb-app.zip --zip --source "$SOURCE"
           python -m coulomb_app.static_build site --guide "$ZIP" --source "$SOURCE"
-      - name: Attach the zip to the release
-        if: github.event_name == 'release'
+      - name: A release, with the zip
+        if: github.ref_type == 'tag'
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload "${{ github.event.release.tag_name }}" coulomb-app.zip --clobber
+          TAG: ${{ github.ref_name }}
+        run: |
+          gh release create "$TAG" coulomb-app.zip --verify-tag --latest --title "$TAG" \
+            --notes "The app with no server: see the README (With no server)." \
+            || gh release upload "$TAG" coulomb-app.zip --clobber
       - uses: actions/upload-pages-artifact@v3
         with:
           path: site
