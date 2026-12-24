@@ -47,9 +47,9 @@ def fetch_app(url: str, get=None) -> tuple[dict[str, bytes], str]:
         raise DeployError(f"no copy of the app at {url}") from None
     shared, total = {}, 0
     for n in names:
-        data = get(url + n)
-        if data is None and n == ".nojekyll":  # (empty; GitHub's uploader leaves out hidden files)
-            data = b""
+        # (.nojekyll: empty, whatever's there -- GitHub's uploader leaves out hidden files, and its
+        # editor won't make an empty one)
+        data = b"" if n == ".nojekyll" else get(url + n)
         if data is None:
             raise DeployError(f"{url}{n} isn't there")
         total += len(data)
