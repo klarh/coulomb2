@@ -1541,6 +1541,36 @@ class Microblog:
                         "rest": max(0, len(kids) - width) if deeper and width else 0})
         return out
 
+    def with_my_replies(self, v, depth: int = TREE_DEPTH):
+        """A view another reader drew for me (the server's directory: a post's thread
+        {"focus", "tree"}, or a feed's threads [{"card", "replies"}]) with my replies it
+        doesn't have yet -- it reads them once my site's published -- from my own store,
+        each under what it answers, with mine under them."""
+        if isinstance(v, dict) and v.get("focus"):
+            self._graft(v["focus"].get("id"), v.setdefault("tree", []), 0, depth)
+        elif isinstance(v, dict) and isinstance(v.get("threads"), list):  # (a page of someone's posts)
+            self.with_my_replies(v["threads"], depth)
+        elif isinstance(v, list):
+            for t in v:
+                if isinstance(t, dict) and t.get("card") and t["card"].get("kind") != "repost":
+                    self._graft(t["card"].get("id"), t.setdefault("replies", []), 0, min(depth, FEED_DEPTH))
+        return v
+
+    def _graft(self, parent: str | None, nodes: list, level: int, depth: int):
+        if level >= depth or not isinstance(parent, str):
+            return
+        try:
+            pid = parse_object(parent)
+        except ValueError:
+            return
+        have = {n["card"].get("id") for n in nodes}
+        mine = [k for k in self.engine.get("microblog.replies@1", pid)
+                if owner_of(k) == self.me and object_text(k) not in have]
+        if mine:
+            nodes.extend(self._tree(mine, level, None, set(), depth))
+        for n in nodes:
+            self._graft(n["card"].get("id"), n.setdefault("replies", []), level + 1, depth)
+
     def threads(self, cards: list[dict], viewer: bytes | None = None, muted: set | None = None) -> list[dict]:
         """A feed's cards, each post with its newest replies under it
         (render.threaded)."""

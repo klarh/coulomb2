@@ -231,8 +231,8 @@ class Public:
         got, older = self.dir.everyone(self.me, set(self.dir.unlisted), PAGE, before)
         here = "/app/everyone" + (f"?before={before.hex()}" if before else "")
         pager = _pager("/app/everyone", bool(before), older.hex() if older else None)
-        return ("" if before else self.web.text.html("visitors") + box) + (self._cards(got, here) or ("<p class=muted>No older posts.</p>" if before else
-                                           "<p class=muted>Nothing here yet.</p>")) + pager
+        return ("" if before else self.web.text.html("visitors") + box) + (self._feed({"threads": got}, here) or (
+            "<p class=muted>No older posts.</p>" if before else "<p class=muted>Nothing here yet.</p>")) + pager
 
     def _articles(self, query: dict) -> str:
         from .web_social import _pager

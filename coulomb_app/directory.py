@@ -329,14 +329,15 @@ class Directory:
                  weights: dict | None = None, follows: set = frozenset()) -> tuple[list[dict], bytes | None]:
         """A page of everyone's posts here, newest first, older than `before` (cut by time, as
         Home is), ordered within the page by `weights` (design C.RK) for the reader `viewer`,
-        who follows `follows` (closeness and the rest: theirs, read from what's held here);
-        and where the next older page starts (None: no more)."""
+        who follows `follows` (closeness and the rest: theirs, read from what's held here),
+        each with its newest replies under it, as Home's ([{"card", "replies", "rest"}]:
+        App.threads); and where the next older page starts (None: no more)."""
         from coulomb.ids import owner_of
 
         def go(app: App):
             got, older = app.home_page(n, before)
             got = app.ranked([e for e in got if owner_of(e) not in muted], weights or {}, (viewer, set(follows)))
-            return [app.card(e, viewer=viewer) for e in got], older
+            return app.threads([app.card(e, viewer=viewer) for e in got], viewer, set(muted)), older
         return self.run(go)
 
     def people(self, q: str = "", after: str = "", n: int = 30, listed: bool = False) -> tuple[list[dict], str | None]:

@@ -188,5 +188,21 @@ def test_what_i_do_shows_at_once_on_cards_the_directory_draws(tmp_path, monkeypa
         a.post("/app/react", id=pid, key="🎉", on="", back="/app/everyone")
         card = re.search(rf'id="p-{pid}">.*?</article>', a.get("/app/everyone")[1], re.DOTALL).group(0)
         assert not re.search(r"chip[^>]*>🎉 ", card) and re.search(r"chip mine'?[^>]*>❤️ 1<", card)
+
+        # my replies too: under the post on Everyone (its replies under it, as Home's) and on its page
+        a.post("/app/post", text="where exactly?", reply_to=pid, back="/app/everyone")
+        page = a.get("/app/everyone")[1]
+        rid = re.search(r'id="p-([^"]+)"[^>]*>(?:(?!</article>).)*where exactly\?', page, re.DOTALL).group(1)
+        assert f'id="t-{pid}"' in page and page.index(f'id="p-{pid}"') < page.index(f'id="p-{rid}"')
+        a.post("/app/post", text="(and when?)", reply_to=rid, back="/app/everyone")
+        for page in (a.get("/app/everyone")[1], a.get("/app/post/" + pid)[1]):
+            assert page.count("where exactly?") == 1 and "(and when?)" in page
+            assert page.index("where exactly?") < page.index("(and when?)")
+        assert "where exactly?" not in b.get("/app/everyone")[1]  # (bob: once the directory reads it)
+        monkeypatch.undo()
+        d.sync()
+        page = b.get("/app/everyone")[1]
+        assert "where exactly?" in page and "(and when?)" in page
+        assert a.get("/app/everyone")[1].count("where exactly?") == 1  # (read: not twice)
     finally:
         s.web.stop()

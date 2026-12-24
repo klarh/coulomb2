@@ -665,8 +665,8 @@ class Social(Part):
                 got = None
         v = acct.p.view(["post", eid])
         if (v["focus"] or {}).get("state") != "ok":  # (someone not followed: the directory may hold it)
-            other = app.with_mine(self.directory.thread(eid, *self._viewer(acct))) if self.directory \
-                else {"focus": None}
+            other = app.with_my_replies(app.with_mine(self.directory.thread(eid, *self._viewer(acct)))) \
+                if self.directory else {"focus": None}
             if (other["focus"] or {}).get("state") == "ok":
                 v = other
                 v["more"] = app.more_replies(parse_object(eid), _tree_ids(v["tree"]), app.muted())
@@ -887,12 +887,13 @@ class Social(Part):
         if self.directory:  # (the posts held here: ordered within each page, as Home is)
             got, older = self.directory.everyone(*self._viewer(acct), PAGE, before, acct.p.everyone_order()["weights"],
                                                  set(acct.p.app.following()))
-            app.with_mine(got)  # (what I just did: the directory reads it once it's published)
+            app.with_my_replies(app.with_mine(got))  # (what I just did: the directory reads it once it's published)
             bar = "" if before else self._order_bar(acct, sess, everyone=True)
         else:  # (an aggregator's: newest first)
             got, older = app.everyone(PAGE, before)
+            got = app.threads(got)
         here = "/app/everyone" + (f"?before={before.hex()}" if before else "")
-        cards = "".join(self._card(c, sess, here, acct=acct) for c in got)
+        cards = self._feed({"threads": got}, sess, here, acct)  # (as Home's: each post, its replies under it)
         pager = _pager("/app/everyone", bool(before), older.hex() if older else None)
         return box + bar + ((cards + pager) or ("<p class=muted>No older posts.</p>" + pager if before
                                                  else "<p class=muted>Nothing here yet.</p>"))
@@ -901,7 +902,7 @@ class Social(Part):
         """`read(fn)`: fn(app) on whichever reader holds them: the directory
         (everyone here) or the account's own (someone followed elsewhere)."""
         if self.directory and self.directory.holds(iid):
-            return lambda fn: acct.p.app.with_mine(self.directory.run(fn))
+            return lambda fn: acct.p.app.with_my_replies(acct.p.app.with_mine(self.directory.run(fn)))
         return lambda fn: fn(acct.p.app)
 
     def _person(self, acct: Account, sess: Session, arg: str, query: dict) -> str:
