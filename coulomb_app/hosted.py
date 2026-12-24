@@ -80,6 +80,7 @@ from microblog.text import render_text
 from . import choices, pwa, web_look, web_metrics
 from .browser_device import BrowserDevice, LeaseError, Reads
 from .controller import Client
+from .passkeys import Passkeys
 from .secrets import (
     WEB_KDF,
     KeyMaster,
@@ -375,6 +376,7 @@ VISITOR_LOOKUPS = (6, 3)  # (handle lookups from one address not signed in: a mi
 KEY_CHECKS = (5, 5)  # (recovery key checks one account may make: a minute, at once)
 VISITOR_SEARCHES = (12, 4)  # (searches from one address not signed in: a minute, at once)
 UNCHECKED = (14.0, 10, 24.0)  # (C.P.7: days, posts, hours apart: --web-unchecked-*)
+PASSKEY_RESET_S = 600  # (after signing in with a passkey: a new password without the old, this long)
 STANDIN_WAIT_DAYS = 3.0  # (a stand-in reset takes effect this long after an admin starts it)
 
 
@@ -428,6 +430,8 @@ class Session:
         self.box_key: str | None = None  # (a new box backup key: shown once)
         self.invite: str | None = None  # (a new invite's link, made by an admin: shown once)
         self.reset_link: str | None = None  # (a stand-in reset's link, made by an admin: shown once)
+        self.passkey_at = 0.0  # (signed in with a passkey: a new password without the old, for a while)
+        self.started = time.time()  # (when signed in: a passkey is added only soon after; restored: unknown)
         self.greet = False  # (just signed up: the page after says the operator's first_run text)
 
 
@@ -443,7 +447,7 @@ class Web:
                  visitor_lookups: tuple[int, int] = VISITOR_LOOKUPS,
                  visitor_searches: tuple[int, int] = VISITOR_SEARCHES,
                  unchecked: tuple[float, int, float] = UNCHECKED, unchecked_staff_fades: bool = False,
-                 standin: str = "offer",
+                 standin: str = "offer", mailer=None, email_wait_hours: float = 24.0,
                  standin_wait_days: float = STANDIN_WAIT_DAYS):
         """browser_device: pages run each account's browser device (C.L.7: a
         SharedWorker with Pyodide from `pyodide`, a URL ending in /).
@@ -489,9 +493,13 @@ class Web:
 
         mb_app.UNCHECKED_GAP_S = unchecked[2] * 3600
         self.standin_offer, self.standin_wait = standin, standin_wait_days * 86400  # (--web-standin*)
+        from .forgot import Forgot
+        from .passkeys import PasskeyPages
         from .standin import StandIn
 
         self.stand = StandIn(self)  # ("The server can stand in for me": design C.P.8)
+        self.forgot = Forgot(self, mailer, email_wait_hours * 3600)  # (a forgotten password)
+        self.passkey_pages = PasskeyPages(self)
         self.security_contact = security_contact
         if noindex:
             self.html_headers["X-Robots-Tag"] = NOINDEX
@@ -1009,6 +1017,12 @@ class Web:
             ctype, data = STATIC[path]()
             return 200, {"Content-Type": ctype, "Cache-Control": "public, max-age=3600",
                          "X-Content-Type-Options": "nosniff"}, data
+        if path == "/app/forgot" and method in ("GET", "HEAD"):
+            return self._page(None, "Forgot", self.forgot.page())
+        if path.startswith("/app/forgot/") and method in ("GET", "HEAD"):  # (the asking browser's page)
+            return self.forgot.waiting(path[len("/app/forgot/"):].strip("/"))
+        if path.startswith("/app/confirm-email/") and method in ("GET", "HEAD"):
+            return self._page(None, "Email", self.forgot.confirm(path[len("/app/confirm-email/"):].strip("/")))
         if path.startswith("/app/reset/") and method in ("GET", "HEAD"):  # (a stand-in reset's link)
             return self._page(None, "Reset", self.stand.page(path[len("/app/reset/"):].strip("/")))
         if path.startswith("/app/join/") and method in ("GET", "HEAD"):
@@ -1022,6 +1036,8 @@ class Web:
             raise NotOwner(None)  # (this worker is fenced off: see coulomb.placement)
         sess = self._session(headers)
         self._session_seen.set(sess)
+        if path.startswith("/app/passkey/") and method == "POST":  # (passkey.js: JSON)
+            return self.passkey_pages.handle(path[len("/app/passkey/"):], body, sess, headers.get(PEER))
         if path.startswith("/app/private/") and method == "POST":
             if not self.browser_device:
                 return 404, {"Content-Type": "text/plain"}, b"not found"
@@ -1045,7 +1061,7 @@ class Web:
             else:
                 form = {k: v[0] for k, v in urllib.parse.parse_qs(body.decode("utf-8", "replace"),
                                                                    keep_blank_values=True).items()}
-            if path not in ("/app/login", "/app/signup", "/app/reset", "/app/kdf", "/app/reports/new", "/app/move-in",
+            if path not in ("/app/login", "/app/signup", "/app/reset", "/app/forgot", "/app/forgot/set", "/app/kdf", "/app/reports/new", "/app/move-in",
                             "/app/move-in/open", "/app/moved"):
                 if sess is None:
                     return 303, {"Location": "/app/"}, b""
@@ -1175,6 +1191,10 @@ class Web:
             return self._signup(form)
         if route == "reset":
             return self.stand.finish(form)
+        if route == "forgot":
+            return self.forgot.ask(form, current_peer.get())
+        if route == "forgot/set":
+            return self.forgot.set(form)
         if route == "move-in":
             return self.moves.move_in(form, files)
         if route == "move-in/open":
@@ -1236,6 +1256,12 @@ class Web:
             "devices/standin-on": (lambda: self._standin_on(acct, sess, form), None),
             "devices/standin-off": (lambda: self._standin_off(acct, sess, form), None),
             "devices/standin-cancel": (lambda: self.stand.cancel(acct.name), "Reset cancelled."),
+            "forgot/approve": (lambda: self.forgot.answer(acct, True, form.get("code", "")), None),
+            "forgot/deny": (lambda: self.forgot.answer(acct, False), None),
+            "recovery-contact": (lambda: self.forgot.set_contact(acct.name, form.get("email", ""),
+                                                                 form.get("note", "")), None),
+            "passkey/remove": (lambda: Passkeys(self.base / acct.name).remove(form.get("id", "")), "Removed."),
+            "password/new": (lambda: self._new_password(acct, sess, form), None),
             "devices/signing": (lambda: self._set_signing(acct, sess, form), None),
             "password": (lambda: self._change_password(acct, sess, form), None),
             "archive/import": (lambda: self._import_archive(acct, form, files), None),
@@ -1266,7 +1292,9 @@ class Web:
             out = do()
             if cid:
                 self._done(acct.name, cid)
-            if route not in ("refresh", "devices/code", "devices/cancel", "devices/check-key", "password"):
+            if route not in ("refresh", "devices/code", "devices/cancel", "devices/check-key", "password",
+                             "password/new", "passkey/remove", "recovery-contact", "forgot/approve", "forgot/deny",
+                             "devices/standin-cancel"):
                 if self.publish_delay is None:
                     acct.p.flush()  # (publishing trouble is shown as the status; the background retries)
                 else:
@@ -1545,7 +1573,7 @@ class Web:
 
     def _start(self, name: str, key: bytes, recovery: list[str] | None = None,
                flash: tuple[str, str] | None = None, to: str | None = None,
-               greet: bool = False) -> tuple[int, dict, bytes]:
+               greet: bool = False, passkey: bool = False) -> tuple[int, dict, bytes]:
         token = secrets.token_urlsafe(32)
         sess = Session(name, token, key, expires=time.time() + (self.remember_s or SESSION_S))
         with self.lock:
@@ -1554,6 +1582,7 @@ class Web:
         for old in mine[:max(0, len(mine) + 1 - SESSIONS_MAX)]:
             self._end(old)
         sess.recovery, sess.flash, sess.greet = recovery, flash, greet
+        sess.passkey_at = time.time() if passkey else 0.0
         if self.remember_s:
             f = self._session_file(token)
             f.parent.mkdir(parents=True, exist_ok=True)
@@ -1587,6 +1616,7 @@ class Web:
             f.unlink(missing_ok=True)
             return None
         sess = self.sessions[token] = Session(name, token, key, rec.get("csrf"), rec["expires"])
+        sess.started = 0.0  # (signed in before a restart: not just now)
         return sess
 
     def _prune_sessions(self):
@@ -2111,6 +2141,10 @@ class Web:
             return again("This invite has been used or has expired.")
         if not NAME.match(name):
             return again("A site name is 1-32 of a-z, 0-9 and -.")
+        from .forgot import EMAIL
+
+        if form.get("email", "").strip() and not EMAIL.fullmatch(form["email"].strip()):
+            return again("That doesn't look like an email address.")
         try:
             kdf, server = self._new_wrapping(form, "key", password)
         except ValueError as e:
@@ -2129,6 +2163,11 @@ class Web:
                                                  and form.get("standin") == "1")
         except ValueError as e:
             return again(str(e))
+        if form.get("email", "").strip() or form.get("note", "").strip():
+            try:
+                self.forgot.set_contact(name, form.get("email", ""), form.get("note", ""))
+            except ValueError:
+                pass  # (the account's made: they can set it again in Settings)
         return self._start(name, key, recovery, greet=True)
 
     def _create_account(self, name: str, display: str, kdf: dict, server: bytes, raw: bytes, level: str = "full",
@@ -2883,7 +2922,16 @@ class Web:
 
     def _password_form(self, sess: Session) -> str:
         cur = WebMaster.kdf(self.base / sess.name) or {"kdf": "password"}
-        return ("<h2>Password</h2><form method=post action=/app/password data-kdf=change "
+        new = ""
+        if time.time() - sess.passkey_at < PASSKEY_RESET_S:  # (just in with a passkey: no old password asked)
+            new = ("<h2>A new password</h2><form method=post action=/app/password/new data-kdf=signup "
+                   f"data-kdf-params='{_e(json.dumps(WEB_KDF))}'>{csrf(sess)}"
+                   "<input type=hidden name=back value=/app/settings/sign-in>"
+                   f"<input type=text name=name value='{_e(sess.name)}' autocomplete=username hidden>"
+                   "<label>New password <input name=password type=password minlength=8 "
+                   "autocomplete=new-password required></label><button>Set it</button></form>")
+        return new + self._passkeys_form(sess) + self.forgot.contact_form(sess, "/app/settings/sign-in") + (
+                "<h2>Password</h2><form method=post action=/app/password data-kdf=change "
                 f"data-kdf-current='{_e(json.dumps(cur))}' data-kdf-params='{_e(json.dumps(WEB_KDF))}'>"
                 f"{csrf(sess)}<input type=hidden name=back value=/app/settings/sign-in>"
                 f"<input type=text name=name value='{_e(sess.name)}' autocomplete=username hidden>"
@@ -2891,6 +2939,28 @@ class Web:
                 "</label><label>New password <input name=new type=password minlength=8 "
                 "autocomplete=new-password required></label><button>Change password</button></form>"
                 f"<p class=sign-out>{button(sess, 'logout', 'Sign out', '/app/')}</p>")
+
+    def _passkeys_form(self, sess: Session) -> str:
+        rows = "".join(
+            f"<tr><td>{_e(k.get('label') or 'passkey')}</td><td class=muted>{_when(k.get('at'))}</td>"
+            f"<td class=muted>{'used ' + _when(k['used']) if k.get('used') else ''}"
+            f"{'' if k.get('wrapped') else ' · signs in only while the server stands in'}</td><td>"
+            + button(sess, "passkey/remove", "Remove", "/app/settings/sign-in", id=k["id"],
+                     confirm="Remove this passkey?") + "</td></tr>"
+            for k in Passkeys(self.base / sess.name).all())
+        return ("<h2>Passkeys</h2>" + (f"<table>{rows}</table>" if rows else "")
+                + f"<form>{csrf(sess)}<label>Name <input name=label maxlength=60 placeholder='This phone'></label>"
+                "<button type=button data-passkey=add>Add a passkey</button></form>")
+
+    def _new_password(self, acct: Account, sess: Session, form: dict) -> str:
+        """Just signed in with a passkey: a new password without the old one."""
+        if time.time() - sess.passkey_at >= PASSKEY_RESET_S:
+            raise ValueError("Sign in with your passkey again first.")
+        WebMaster.write(self.base / sess.name, acct.client.master_key(),
+                        *self._new_wrapping(form, "key", form.get("password", "")))
+        sess.passkey_at = 0.0
+        self._end_sessions(sess.name, sess.token)
+        return "Password changed."
 
     def _change_password(self, acct: Account, sess: Session, form: dict) -> str:
         """A new password; every other sign-in of the account ends (someone
@@ -2958,6 +3028,11 @@ class Web:
                 "recovery key if you ask, and open your account without you.</p>")
                if self.standin_offer != "off" else "")
             + "<p class=muted>Otherwise the password also locks your keys: it can't be reset.</p>"
+            + "<details><summary>If you're ever locked out</summary>"
+            f"<label>Email <input type=email name=email value='{_e(f.get('email', ''))}' autocomplete=email "
+            "maxlength=254></label><label>Note to the admins <textarea name=note maxlength=500 "
+            "placeholder='How else to reach you, or how they can tell it’s you'>"
+            f"{_e(f.get('note', ''))}</textarea></label></details>"
             + (f"<fieldset><legend>How much do you trust this server?</legend>"
                f"{self._trust_choice('posts' if f.get('level') == 'posts' else 'full')}</fieldset>"
                if self.browser_device else "")
@@ -2978,7 +3053,8 @@ class Web:
                 + (f"<input type=hidden name=next value='{_e(next_)}'>" if next_ and _local(next_) else "")
                 + "<label>Site name <input name=name autocomplete=username autocapitalize=none required></label>"
                 "<label>Password <input name=password type=password autocomplete=current-password required>"
-                "</label><button>Sign in</button></form>"
+                "</label><button>Sign in</button><p><button type=button data-passkey=login>Use a passkey</button> "
+                "<a href=/app/forgot>Forgot your password?</a></p></form>"
                 + signup_html + "</div>" + move_html + "</div>")
 
     def _page(self, sess: Session | None, title: str, body: str, refresh: int | None = None, wide: bool = False):
@@ -2989,6 +3065,14 @@ class Web:
             flash = f"<p class='flash {kind}'>{_e(msg)}</p>"
         acct = self.accounts.get(sess.name) if sess is not None else None
         reset = self.stand.pending(sess.name) if acct is not None else None
+        asked = self.forgot.pending(sess.name) if acct is not None else None
+        if asked is not None:  # (a forgotten password: a device still signed in approves it)
+            flash += ("<div class='flash err'>Someone asked to reset your password, "
+                      f"{_when(int(asked['at'] * 1000))}. If it was you, type the code that device shows."
+                      f"<form method=post action=/app/forgot/approve>{csrf(sess)}"
+                      "<input type=hidden name=back value=/app/><input name=code inputmode=numeric "
+                      "autocomplete=one-time-code maxlength=6 required aria-label=Code> <button>Approve</button>"
+                      "</form>" + button(sess, "forgot/deny", "It wasn't me", "/app/") + "</div>")
         if reset is not None:  # (a stand-in reset: until it's done, every page says so)
             flash += (f"<div class='flash err'>The server will reset your password and recovery key on "
                       f"{day_of(int(reset['due'] * 1000))}. "
@@ -3064,7 +3148,7 @@ class Web:
             meta += f"<meta name=coulomb-build content={self.build}>"
         page = (f"<!doctype html><html lang=en><head><meta charset=utf-8>{meta}"
                 f"<meta name=viewport content='width=device-width,initial-scale=1,interactive-widget=resizes-content'><title>{_e(title)} · Coulomb"
-                f"</title>{pwa.head()}<link rel=stylesheet href={_v('/app/style.css')}><script src={_v('/app/emoji.js')} defer></script><script src={_v('/app/kdf.js')} defer></script><script src={_v('/app/app.js')} defer></script></head><body{f" class='app{body_class}' data-me='{_e(acct.name)}'" if acct is not None else " class='app visitor'" if visitor else ''}>{header}<main{' class=wide' if wide else ''}>{banner}{flash}{body}{footer}</main>"
+                f"</title>{pwa.head()}<link rel=stylesheet href={_v('/app/style.css')}><script src={_v('/app/emoji.js')} defer></script><script src={_v('/app/kdf.js')} defer></script><script src={_v('/app/passkey.js')} defer></script><script src={_v('/app/app.js')} defer></script></head><body{f" class='app{body_class}' data-me='{_e(acct.name)}'" if acct is not None else " class='app visitor'" if visitor else ''}>{header}<main{' class=wide' if wide else ''}>{banner}{flash}{body}{footer}</main>"
                 f"</body></html>")
         return 200, dict(self.html_headers), page.encode()
 
@@ -3332,6 +3416,7 @@ STATIC = {  # (public: needs no session)
     "/app/emoji.json": lambda: ("application/json", _emoji_json()),
     "/app/app.js": lambda: ("text/javascript; charset=utf-8", _asset("app.js")),
     "/app/kdf.js": lambda: ("text/javascript; charset=utf-8", _asset("kdf.js")),
+    "/app/passkey.js": lambda: ("text/javascript; charset=utf-8", _asset("passkey.js")),
     "/app/manifest.webmanifest": lambda: ("application/manifest+json", pwa.manifest()),
     "/app/offline": lambda: ("text/html; charset=utf-8", pwa.offline(_v("/app/style.css"))),
     **{p: (lambda n=n: ("image/png", pwa.icon(n))) for p, n in pwa.ICONS.items()},

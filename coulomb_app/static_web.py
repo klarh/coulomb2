@@ -181,6 +181,12 @@ class _NoStandIn:
         return None
 
 
+class _NoForgot:
+    @staticmethod
+    def pending(name):
+        return None
+
+
 class StaticWeb(Web):
     def __init__(self, client: Client, apps=APPS):
         # (none of the server's: no accounts directory, sessions, content host, moderation)
@@ -197,6 +203,7 @@ class StaticWeb(Web):
         self.fetcher, self.net = client.fetcher, client.service_net
         self.admin = _NoAdmin()
         self.stand, self.standin_offer = _NoStandIn(), "off"  # (no server to stand in)
+        self.forgot = _NoForgot()  # (nor to ask)
         from .hosted import UNCHECKED
 
         self.unchecked = UNCHECKED

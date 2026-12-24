@@ -702,6 +702,9 @@ CONFIG = {
               "s3_region": ("sites_s3_region", str), "copy": ("sites_copy", str), "spool": ("sites_spool", str),
               "cache_mb": ("sites_cache_mb", int)},
     "metrics": {"listen": ("metrics_listen", str)},
+    "mail": {"host": ("mail_host", str), "port": ("mail_port", int), "user": ("mail_user", str),
+             "password_file": ("mail_password_file", str), "from": ("mail_from", str),
+             "reset_wait_hours": ("mail_reset_wait_hours", float)},
     "aggregate": {"dir": ("agg_dir", str), "trust": ("trust", list), "trust_seed": ("trust_seed", list),
                   "trust_hops": ("trust_hops", int), "trust_list": ("trust_list", list),
                   "trust_local": ("trust_local", bool), "block": ("block", list), "block_list": ("block_list", list),
@@ -918,6 +921,14 @@ def parse_args(argv=None):
     p.add_argument("--web-standin-wait-days", type=float, default=3, metavar="DAYS",
                    help="a stand-in reset takes effect this long after an admin starts it (the account can "
                         "cancel it meanwhile)")
+    p.add_argument("--mail-host", metavar="HOST", default=None,
+                   help="an SMTP relay for recovery email (confirming addresses, reset links); none: no email")
+    p.add_argument("--mail-port", type=int, default=587, metavar="N", help="... its port (465: TLS; else STARTTLS)")
+    p.add_argument("--mail-user", metavar="NAME", default=None, help="... the name to sign in to it with")
+    p.add_argument("--mail-password-file", metavar="FILE", default=None, help="... a file holding its password")
+    p.add_argument("--mail-from", metavar="ADDRESS", default=None, help="... the address mail is from")
+    p.add_argument("--mail-reset-wait-hours", type=float, default=24, metavar="HOURS",
+                   help="a reset asked for by email takes effect this long after (the account can cancel it)")
     p.add_argument("--web-security-contact", metavar="URI", default=None,
                    help="/.well-known/security.txt's Contact (mailto:… or https://…)")
     p.add_argument("--web-pyodide", metavar="URL", default=None,
@@ -1701,6 +1712,7 @@ def main(argv=None):  # pragma: no cover -- a server entry point
                                                sites="unix:" + a.sites_unix if a.sites_unix else None)
                 extra["bus"] = Bus(kv, a.worker_id)
             from coulomb_app.hosted import PUBLISH_DELAY_S
+            from coulomb_app.mail import from_config as mail_from_config
 
             web = Web(roles, a.public_url, web_dir(a), a.web_remember_days, apps=apps,
                       browser_device=bool(a.web_browser_device), publish_delay=PUBLISH_DELAY_S,
@@ -1710,7 +1722,10 @@ def main(argv=None):  # pragma: no cover -- a server entry point
                       visitor_lookups=(a.web_visitor_lookups_minute, a.web_visitor_lookups_burst),
                       visitor_searches=(a.web_visitor_searches_minute, a.web_visitor_searches_burst),
                       unchecked=(a.web_unchecked_days, a.web_unchecked_posts, a.web_unchecked_gap_hours),
-                      unchecked_staff_fades=bool(a.web_unchecked_staff_fades), standin=a.web_standin, standin_wait_days=a.web_standin_wait_days, **extra)
+                      unchecked_staff_fades=bool(a.web_unchecked_staff_fades), standin=a.web_standin,
+                      mailer=mail_from_config(a.mail_host, a.mail_from, a.mail_port, a.mail_user,
+                                              a.mail_password_file),
+                      email_wait_hours=a.mail_reset_wait_hours, standin_wait_days=a.web_standin_wait_days, **extra)
         except ValueError as e:
             raise SystemExit(f"coulomb-serve: --web-apps: {e}") from None
         print(f"\nin a browser (no app needed): {a.public_url}app/", flush=True)

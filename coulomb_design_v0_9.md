@@ -1400,6 +1400,26 @@ an ordinary recovery. The cost is plain: whoever holds the server's disk and key
 account. Recovery may change the shape of the next policy (`shares`), which is how an account
 turns this on (with its recovery key) or off (with its password).
 
+### C.P.9 A forgotten password (implemented: coulomb_app.forgot, coulomb_app.passkeys)
+
+On hosted servers the password unlocks the account's key, so a forgotten one is a key to hand
+over, not a recovery: nothing here touches the identity.
+
+- **Passkeys.** Added from Settings → Sign-in, only within minutes of signing in (a stolen
+  session can't make itself a lasting way in). With the PRF extension, a key derived from the
+  passkey's secret wraps a copy of the account's key, kept beside it; signing in with the
+  passkey opens it, and a new password can then be set without the old. Without PRF, a passkey
+  signs in only where the server stands in (C.P.8).
+- **A device still signed in approves.** /app/forgot makes a request; every page of the
+  account shows it, and approving takes the 6-digit code the asking browser shows (never
+  blindly; five wrong and it's over). The key is then handed to that browser, sealed, for a
+  few minutes.
+- **Email** (optional: an SMTP relay the operator sets). An address given at sign-up or in
+  Settings is confirmed by a link. For an account the server stands in for, a request mails a
+  reset link that takes effect a day later (configurable), cancellable from the account.
+- **The admins.** A request may carry a message; Moderation → Resets lists it with the
+  account's address and its note to the admins.
+
 ### C.P.6 What changes
 
 - **Genesis:** `recovery: {keys, k}` becomes `next: H(policy)`.

@@ -470,6 +470,8 @@ details.branch:only-child>summary{display:none}.replies:has(>details.branch:only
 details.branch .replies>details.branch:only-child{padding-left:0;margin-left:0}
 .card.unchecked>.avatar,.card.unchecked .p-author,.profile.unchecked .avatar,.profile.unchecked h2{outline:2px solid var(--err);outline-offset:2px;border-radius:.3rem}
 .unchecked-note{border:2px solid var(--err);border-radius:.5rem;padding:.4rem .8rem;margin:.6rem 0}
+[data-passkey]{display:none}.passkeys [data-passkey]{display:inline-block}
+[hidden]{display:none!important}
 .post-thread{border-bottom:1px solid var(--line)}.post-thread>article.card,.post-thread>.repost>article.card{border-bottom:none}
 .post-thread>.tree{margin:-.5rem 0 .6rem 1.05rem;border-left:2px solid var(--line)}.post-thread>.tree>.more{padding-left:1.3rem}
 img.l-fit-square,img.l-fit-4x5,img.l-fit-16x9{object-fit:cover;width:100%;height:auto;max-height:none}

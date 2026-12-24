@@ -189,7 +189,7 @@ def _toml(tmp_path, text):
     ("[web]\nremember_days = true", "must be a whole number"),
     ('listen = "8080"', "host:port"),
     ("tenants = [1]", "a list of texts"),
-    ("[mail]\nx = 1", "no such setting or table"),
+    ("[mailbox]\nx = 1", "no such setting or table"),
     ("open = ", "Invalid"),
 ])
 def test_config_mistakes_are_errors(tmp_path, text, says):

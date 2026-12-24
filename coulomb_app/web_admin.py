@@ -121,7 +121,7 @@ class Admin:
             return 404, {"Content-Type": "text/plain"}, b"not found"
         shown = TABS + ((("admin/limits", "Limits"),) if self.mod.can(me, "limits") else ()) \
             + ((("admin/invites", "Invites"),) if self.mod.can(me, "invite") else ()) \
-            + ((("admin/resets", "Resets"),) if self.mod.can(me, "staff") and self.web.standin_offer != "off" else ()) \
+            + ((("admin/resets", "Resets"),) if self.mod.can(me, "staff") else ()) \
             + ((("admin/server", "Server"),) if self.mod.can(me, "staff") else ())
         tabs = "".join(f"<a href=/app/{r}{' class=on' if r == route else ''}>{label}</a>" for r, label in shown)
         return page(sess, "Moderation", f"<nav class=tabs>{tabs}</nav>{body}", wide=True)
@@ -292,7 +292,21 @@ class Admin:
             for name, r in self.web.stand.resets())
         waiting = (f"<h2>Waiting</h2><table><tr><th>Site</th><th>Takes effect</th><th></th></tr>{rows}</table>"
                    if rows else "")
-        return shown + "<h2>Resets</h2>" + form + waiting
+        asked = ""
+        for key, r in self.web.forgot.asked():
+            name = r.get("name", "")
+            c = self.web.forgot.contact(name) if (self.web.base / name).is_dir() else {}
+            email = (f"<a href='mailto:{_e(c['email'])}'>{_e(c['email'])}</a>"
+                     + ("" if c.get("confirmed") else " <span class=muted>(not confirmed)</span>")) if c.get("email") else ""
+            stands = self.web.stand.on(name)
+            asked += (f"<section class=mod-item><p><b>{_e(name)}</b> · {stamp(int(r.get('at', 0) * 1000))}"
+                      + ("" if stands else " · <span class=muted>the server doesn't stand in for them</span>")
+                      + "</p>" + (f"<blockquote>{_e(r.get('message', ''))}</blockquote>" if r.get("message") else "")
+                      + (f"<p>{email}</p>" if email else "")
+                      + (f"<p class=muted>Their note: {_e(c['note'])}</p>" if c.get("note") else "")
+                      + button(sess, "admin/asked-dismiss", "Dismiss", "/app/admin/resets", key=key) + "</section>")
+        asked = "<h2>Asked for help</h2>" + asked if asked else ""
+        return shown + asked + "<h2>Resets</h2>" + form + waiting
 
     def _start_reset(self, me: bytes | None, sess: Session | None, form: dict) -> None:
         if sess is None or not self.mod.can(me, "staff"):
@@ -309,6 +323,11 @@ class Admin:
         if not self.mod.can(me, "staff"):
             raise ModerationError("only admins reset accounts")
         self.web.stand.cancel(form.get("name", ""), me, "cancelled by staff")
+
+    def _dismiss_asked(self, me: bytes | None, form: dict) -> None:
+        if not self.mod.can(me, "staff"):
+            raise ModerationError("only admins see requests for help")
+        self.web.forgot.dismiss(form.get("key", ""))
 
     def _invites(self, sess: Session) -> str:
         """A new invite's link (shown once: it isn't kept), a form for another, and the unused ones."""
@@ -509,6 +528,7 @@ class Admin:
             "admin/trust-recovery": (lambda: mod.trust_recovery(me, parse_identity(form.get("identity", ""))),
                                      "Trusted."),
             "admin/reset-cancel": (lambda: self._cancel_reset(me, form), "Reset cancelled."),
+            "admin/asked-dismiss": (lambda: self._dismiss_asked(me, form), "Dismissed."),
             **(self.limits.actions(me, form) if mod.can(me, "limits") else {}),
             "limits/invite": (lambda: self.limits.make_invite(acct, sess, form), "Invite made."),
             "notices/appeal": (lambda: mod.report("appeal", {"kind": "decision", "decision": form.get("id", "")},

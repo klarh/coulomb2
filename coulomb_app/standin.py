@@ -98,14 +98,15 @@ class StandIn:
                 out.append((f.parent.name, got))
         return sorted(out, key=lambda x: x[1].get("due", 0))
 
-    def start(self, name: str, by: bytes | None, reason: str) -> str:
-        """(An owner or admin.) The reset's link (shown once: only its hash is kept)."""
+    def start(self, name: str, by: bytes | None, reason: str, wait: float | None = None) -> str:
+        """(An owner or admin; or an email link: coulomb_app.forgot.) The reset's link (shown
+        once: only its hash is kept), taking effect `wait` seconds on (default the server's)."""
         if not self.on(name):
             raise ValueError(f"The server isn't standing in for {name}.")
         code = secrets.token_urlsafe(18)
         now = time.time()
         write_atomic(self.web.base / name / RESET, json.dumps(
-            {"hash": hashlib.sha256(code.encode()).hexdigest(), "at": now, "due": now + self.web.standin_wait,
+            {"hash": hashlib.sha256(code.encode()).hexdigest(), "at": now, "due": now + (self.web.standin_wait if wait is None else wait),
              "by": by.hex() if by else None}).encode(), mode=0o600)
         self._log(by, "standin-reset", name, reason)
         return f"{self.web.public}app/reset/{name}.{code}"

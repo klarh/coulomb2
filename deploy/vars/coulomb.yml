@@ -47,6 +47,10 @@ coulomb_config_base:
     standin: "{{ coulomb_web_standin }}"
     standin_wait_days: "{{ coulomb_web_standin_wait_days | float }}"
   text: "{{ coulomb_web_texts }}"
+  mail: >-
+    {{ {'host': coulomb_mail_host, 'port': coulomb_mail_port | int, 'user': coulomb_mail_user,
+        'from': coulomb_mail_from, 'reset_wait_hours': coulomb_mail_reset_wait_hours | float}
+       if coulomb_mail_host else {} }}
   sites: "{{ coulomb_sites_config | combine({'cache_mb': coulomb_sites_cache_mb | int} if coulomb_sites_domain else {}) }}"
 
 coulomb_config: "{{ coulomb_config_base | combine(coulomb_config_extra, recursive=True) }}"
@@ -55,6 +59,7 @@ coulomb_env: >-
   {{ ({'COULOMB_S3_KEY': coulomb_b2_sites_key_id, 'COULOMB_S3_SECRET': coulomb_b2_sites_key}
       if coulomb_sites_domain and coulomb_sites_storage == 'b2' else {})
      | combine({'COULOMB_CDN_TOKEN': coulomb_cdn_token} if coulomb_cdn else {})
+     | combine({'COULOMB_MAIL_PASSWORD': coulomb_mail_password} if coulomb_mail_host else {})
      | combine(coulomb_env_extra) }}
 
 # The sandbox coulomb serves sites under (coulomb/host.py SITE_HEADERS; a test keeps them
