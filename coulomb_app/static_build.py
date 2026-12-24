@@ -4,7 +4,11 @@ root, "/app/" for https://you.github.io/app/: a repository "app" beside the site
 you/you.github.io). Not "/coulomb/" there: a site keeps its data in its own coulomb/,
 which a repository of that name would hide.
 
-    python -m coulomb_app.static_build OUT [--base /app/] [--pyodide URL] [--apps social,chat]
+    python -m coulomb_app.static_build OUT [--base /app/] [--pyodide URL] [--apps social,chat] [--source URL]
+    GITHUB_TOKEN=… python -m coulomb_app.static_build - --deploy you/app [--source URL]
+
+A copy installs others (its Start page: your own copy, on GitHub Pages), and each copy is
+updated from where it came from (Settings -> Publishing): `deploy`.
 
 --apps: the app's parts, as the server's --web-apps (social and chat always; gallery is on
 unless left out).
@@ -40,20 +44,22 @@ def page(base: str) -> str:
             "<main><p class=muted>Opening…</p></main></body></html>")
 
 
-def build(out: str | Path, base: str = "/", pyodide: str = PYODIDE_CDN, apps=None) -> Path:
+MANIFEST = "version.json"  # {"version", "files", ?"source", ?"repo", ?"branch"}: what a copy of the app is
+
+
+def files(base: str = "/", pyodide: str = PYODIDE_CDN, apps=None, source: str | None = None) -> dict[str, bytes]:
+    """The app's files for a folder at `base`. All but index.html and 404.html are the same
+    wherever the folder is (the worker finds the bundle beside itself), so a copy is made
+    (`deploy`) by fetching those and writing these two for its own folder. version.json
+    lists them, with the version (their hash) and `source`: where this copy is updated from."""
     if not (base.startswith("/") and base.endswith("/")):
-        raise ValueError("base: the folder's path on its host, from / to / (\"/\", \"/coulomb/\")")
-    out = Path(out)
-    out.mkdir(parents=True, exist_ok=True)
+        raise ValueError("base: the folder's path on its host, from / to / (\"/\", \"/app/\")")
     bundle = Web._python_bundle(_Bundle())
     name = f"coulomb-{hashlib.sha256(bundle).hexdigest()[:12]}.zip"  # (a new one is fetched anew, not cached)
-    for old in out.glob("coulomb-*.zip"):
-        old.unlink()
-    (out / name).write_bytes(bundle)
+    out = {name: bundle, ".nojekyll": b"", "static.js": _asset("static.js")}
     for path in ("/app/style.css", "/app/emoji.js", "/app/emoji.json", "/app/app.js"):
-        (out / path[len("/app/"):]).write_bytes(STATIC[path]()[1])
-    (out / "static.js").write_bytes(_asset("static.js"))
-    config = {"pyodide": pyodide.rstrip("/") + "/", "bundle": base + name, "every": EVERY_S}
+        out[path[len("/app/"):]] = STATIC[path]()[1]
+    config = {"pyodide": pyodide.rstrip("/") + "/", "bundle": name, "every": EVERY_S}
     if apps is not None:
         from .static_web import APPS
 
@@ -61,10 +67,37 @@ def build(out: str | Path, base: str = "/", pyodide: str = PYODIDE_CDN, apps=Non
         if set(apps) - set(APPS) or not {"social", "chat"} <= set(apps):
             raise ValueError(f"apps: social and chat, and gallery if wanted (not {', '.join(apps)})")
         config["apps"] = apps
-    (out / "worker.js").write_bytes(pyodide_worker(config, "static_worker.js"))
-    for f in ("index.html", "404.html"):
-        (out / f).write_text(page(base))
-    (out / ".nojekyll").write_bytes(b"")
+    out["worker.js"] = pyodide_worker(config, "static_worker.js")
+    return {**out, **pages(base), MANIFEST: manifest(out, source)}
+
+
+def version_of(shared: dict[str, bytes]) -> str:
+    h = hashlib.sha256()
+    for name in sorted(shared):
+        h.update(name.encode() + b"\0" + hashlib.sha256(shared[name]).digest())
+    return h.hexdigest()[:16]
+
+
+def manifest(shared: dict[str, bytes], source: str | None = None, **more) -> bytes:
+    """version.json, for the files the same in every folder (`shared`)."""
+    m = {"version": version_of(shared), "files": sorted(shared), **({"source": source} if source else {}), **more}
+    return json.dumps(m, indent=1).encode()
+
+
+def pages(base: str) -> dict[str, bytes]:
+    """The two files that name the folder."""
+    return {"index.html": page(base).encode(), "404.html": page(base).encode()}
+
+
+def build(out: str | Path, base: str = "/", pyodide: str = PYODIDE_CDN, apps=None, source: str | None = None) -> Path:
+    out = Path(out)
+    got = files(base, pyodide, apps, source)
+    out.mkdir(parents=True, exist_ok=True)
+    for old in out.glob("coulomb-*.zip"):
+        if old.name not in got:
+            old.unlink()
+    for name, data in got.items():
+        (out / name).write_bytes(data)
     return out
 
 
@@ -80,8 +113,24 @@ def main(argv=None) -> int:
     ap.add_argument("--base", default="/")
     ap.add_argument("--pyodide", default=PYODIDE_CDN)
     ap.add_argument("--apps", default=None, help="the app's parts, comma-separated (default: social,chat,gallery)")
+    ap.add_argument("--source", default=None, help="where copies of it are updated from (its own address, if it's "
+                    "to be installed from)")
+    ap.add_argument("--deploy", metavar="OWNER/REPO", default=None,
+                    help="push it to this GitHub repository's gh-pages (made if need be) and turn Pages on "
+                         "(a token in $GITHUB_TOKEN)")
     a = ap.parse_args(argv)
-    print(build(a.out, a.base, a.pyodide, a.apps.split(",") if a.apps else None))
+    apps = a.apps.split(",") if a.apps else None
+    if a.deploy:
+        import os
+
+        from .deploy import GitHub
+
+        gh = GitHub(os.environ.get("GITHUB_TOKEN") or sys.exit("$GITHUB_TOKEN: a token that can make "
+                                                                  "repositories and turn Pages on"))
+        got = files("/", a.pyodide, apps, a.source)  # (its pages: for the repository's own folder)
+        print(gh.update(a.deploy, {k: v for k, v in got.items() if k not in (MANIFEST, *pages("/"))}, a.source))
+        return 0
+    print(build(a.out, a.base, a.pyodide, apps, a.source))
     return 0
 
 

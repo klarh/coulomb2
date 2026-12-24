@@ -187,8 +187,11 @@ def test_the_files_for_a_folder(tmp_path):
     assert page == (out / "404.html").read_text() and 'window.coulombBase = "/coulomb/"' in page
     assert "src='/coulomb/static.js'" in page
     config = json.loads((out / "worker.js").read_text().split("\n", 1)[0][len("const CONFIG = "):-1])
-    zipped = config["bundle"][len("/coulomb/"):]
+    zipped = config["bundle"]  # (beside the worker, wherever the folder is)
     assert zipped in names
+    m = json.loads((out / "version.json").read_text())
+    assert set(m["files"]) == names - {"index.html", "404.html", "version.json"} and "source" not in m
+    assert (out / "worker.js").read_bytes() == (build(tmp_path / "elsewhere", base="/app/") / "worker.js").read_bytes()
     with zipfile.ZipFile(out / zipped) as z:
         assert "coulomb_app/static_worker.py" in z.namelist() and "coulomb/repo.py" in z.namelist()
         assert "gallery/part.py" in z.namelist()
@@ -454,3 +457,70 @@ def test_chat_between_sites_on_github_pages(tmp_path):
     tick()
     assert all(t in get(w, room) for w in ws.values() for t in ("welcome", "thanks", "me too"))
     assert "3 in the room" in get(c, "/app/info/room/" + urllib.parse.quote(rid))
+
+
+def test_a_copy_installed_on_github_pages_and_updated(tmp_path):
+    """Any copy of the app makes you one of your own (a repository with Pages on, your site's
+    beside it); yours is updated from where it came from, when you choose."""
+    import json
+
+    from coulomb_app import static_build
+    from tests.fake_github import FakeGitHubAccount
+
+    UP = "https://coulomb.example/app/"
+    upstream = static_build.files("/app/")
+    gh = FakeGitHubAccount("alice")
+
+    class Pages:
+        log: typing.ClassVar[list] = []
+
+        def get(self, url, mutable=False):
+            if url.startswith(UP):
+                return upstream.get(url[len(UP):])
+            for full, at in (("alice/app", "https://alice.github.io/app/"),
+                             ("alice/alice.github.io", "https://alice.github.io/")):
+                if url.startswith(at) and full in gh.repos:
+                    return gh.repos[full].files().get(url[len(at):])
+            return None
+
+    there = StaticWeb(Client(tmp_path / "there", Pages(), gh, master=None), here=UP)
+    page = post(there, "setup/install", token="t", name="app")
+    mine = gh.repos["alice/app"]
+    assert mine.pages == {"branch": "gh-pages", "path": "/"} and "alice/alice.github.io" in gh.repos
+    files = mine.files()
+    m = json.loads(files["version.json"])
+    assert m["repo"] == "alice/app" and m["source"] == UP
+    assert m["version"] == json.loads(upstream["version.json"])["version"]
+    assert 'window.coulombBase = "/app/"' in files["index.html"].decode() and files["app.js"] == upstream["app.js"]
+    go = "https://alice.github.io/app/?repo=alice%2Falice.github.io&amp;location=https%3A%2F%2Falice.github.io%2F"
+    assert go in page and there.state() == "new"  # (nothing set up there: the keys aren't that copy's)
+
+    w = StaticWeb(Client(tmp_path / "mine", Pages(), gh, master=None), here="https://alice.github.io/app/")
+    start = get(w, "/app/?repo=alice%2Falice.github.io&location=https%3A%2F%2Falice.github.io%2F")
+    assert "value='alice/alice.github.io'" in start and "value='https://alice.github.io/'" in start
+    post(w, "setup/create", name="Alice", repo="alice/alice.github.io", token="t",
+         location="https://alice.github.io/", passphrase=PASS, again=PASS)
+    site = gh.repos["alice/alice.github.io"]
+    assert site.pages == {"branch": "gh-pages", "path": "/"} and b"Alice" in site.files()["index.html"]
+
+    settings = get(w, "/app/settings/publish")
+    assert f"Version {m['version'][:8]}, from {UP}" in settings and "Check for updates" in settings
+    assert "Up to date." in post(w, "app/check", back="/app/settings/publish")
+
+    # a newer version upstream: a new bundle among its files
+    old_zip = next(n for n in upstream if n.endswith(".zip"))
+    shared = {k: v for k, v in upstream.items() if k not in ("version.json", "index.html", "404.html", old_zip)}
+    shared["coulomb-0123456789ab.zip"], shared["app.js"] = b"newer bundle", upstream["app.js"] + b"\n// newer"
+    upstream.clear()
+    upstream.update({**shared, **static_build.pages("/app/"), "version.json": static_build.manifest(shared)})
+    page = post(w, "app/check", back="/app/settings/publish")
+    new = json.loads(upstream["version.json"])["version"]
+    update = page[page.index("action=/app/app/update"):]
+    assert f"Version {new[:8]} is there." in page and "Update alice/app" in update and "name=token" not in update
+    post(w, "app/update", back="/app/settings/publish")
+    files = mine.files()
+    assert files["app.js"].endswith(b"// newer") and old_zip not in files and "coulomb-0123456789ab.zip" in files
+    m2 = json.loads(files["version.json"])
+    assert (m2["version"], m2["repo"], m2["source"]) == (new, "alice/app", UP)
+    assert 'window.coulombBase = "/app/"' in files["index.html"].decode()
+    assert "Up to date." in post(w, "app/check", back="/app/settings/publish")

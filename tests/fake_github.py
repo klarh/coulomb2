@@ -17,6 +17,7 @@ class FakeGitHub:
         self.refs: dict[str, str] = {}
         self.calls: list[tuple[str, str]] = []
         self.before_ref_update = None  # hook(branch): simulate another device pushing in between
+        self.pages: dict | None = None  # (GitHub Pages: on, from {"branch", "path"})
 
     def _sha(self, kind, data: bytes) -> str:
         return hashlib.sha1(kind.encode() + b"\0" + data).hexdigest()
@@ -55,6 +56,17 @@ class FakeGitHub:
         pre = f"/repos/{self.repo}"
         assert path.startswith(pre), path
         path = path[len(pre):]
+        if method == "GET" and path == "":
+            return 200, {"full_name": self.repo}
+        if path == "/pages":
+            if method == "GET":
+                return (200, self._pages_out()) if self.pages else (404, {"message": "Not Found"})
+            if self.pages:
+                return 409, {"message": "GitHub Pages is already enabled."}
+            if body["source"]["branch"] not in self.refs:
+                return 422, {"message": "The branch doesn't exist"}
+            self.pages = body["source"]
+            return 201, self._pages_out()
         if method == "GET" and (m := re.fullmatch(r"/git/ref/heads/(.+)", path)):
             sha = self.refs.get(m[1])
             return (200, {"object": {"sha": sha}}) if sha else (404, {"message": "Not Found"})
@@ -104,3 +116,43 @@ class FakeGitHub:
             self.refs[m[1]] = body["sha"]
             return 200, {}
         raise AssertionError(f"unexpected {method} {path}")
+
+    def _pages_out(self) -> dict:
+        owner, name = self.repo.split("/")
+        path = "/" if name == f"{owner}.github.io" else f"/{name}/"
+        return {"html_url": f"https://{owner}.github.io{path}", "source": self.pages}
+
+    def init(self, branch="main"):
+        """A first commit (as a repository made with auto_init has)."""
+        self.trees["t0"] = {}
+        self.blobs[self._sha("blob", b"# readme")] = b"# readme"
+        self.commits["c0"] = {"tree": "t0", "parents": []}
+        self.refs[branch] = "c0"
+        self.push_file(branch, "README.md", b"# readme")
+
+
+class FakeGitHubAccount:
+    """One account's repositories (each a FakeGitHub): /user, making repositories, and what
+    each one is asked, routed to it."""
+
+    def __init__(self, login="alice"):
+        self.login, self.repos = login, {}
+        self.calls: list[tuple[str, str]] = []
+
+    def __call__(self, method, path, body=None):
+        self.calls.append((method, path))
+        bare = path.removeprefix("raw:")
+        if bare == "/user":
+            return 200, {"login": self.login}
+        if method == "POST" and bare == "/user/repos":
+            full = f"{self.login}/{body['name']}"
+            if full in self.repos:
+                return 422, {"message": "name already exists on this account"}
+            self.repos[full] = FakeGitHub(full)
+            if body.get("auto_init"):
+                self.repos[full].init()
+            return 201, {"full_name": full}
+        m = re.match(r"/repos/([^/]+/[^/?]+)", bare)
+        if m is None or m[1] not in self.repos:
+            return 404, {"message": "Not Found"}
+        return self.repos[m[1]](method, path, body)

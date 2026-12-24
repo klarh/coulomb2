@@ -2925,6 +2925,17 @@ server at all: a folder of static files (`python -m coulomb_app.static_build OUT
   so opening one (or reloading) works on hosts that serve 404.html for missing paths.
 - **Background.** The worker's `tick` (every 5 s) fetches what's new when due (20 s with
   a page open) and retries publishing with backoff.
+- **Copies, and updating them** (`deploy`). All of a copy's files but index.html and 404.html
+  are the same in every folder (the worker finds the bundle beside itself); `version.json` lists
+  them with their hash (the version), `source` (where the copy is updated from) and its
+  repository. Any copy's Start page makes one in the user's GitHub account (a repository of its
+  own, Pages on, and the site's repository beside it): the files are fetched from the copy's own
+  folder, checked against its version, and the two pages written for the new folder; the token is
+  used once. A copy is updated from its `source` the same way, when its owner chooses (Settings →
+  Publishing), with a GitHub destination's token of the same account. Trust is the copy you made
+  yours from, as it is already: it is the code you run.
+- **Chat** is all there: messages and groups (sealed, no live service) and public rooms, a room
+  with no sequencer read from its people's sites (C.O).
 - **Not yet:** a folder on this device as a destination (`webfolder`: needs a picker),
   Web Push wake-ups, and the server's directory of everyone (here what's read is what's
   followed).

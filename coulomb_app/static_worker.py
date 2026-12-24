@@ -10,8 +10,9 @@ import json
 _web = None
 
 
-async def start(apps: str = "null") -> str:
-    """`apps`: the build's choice of parts, JSON (null: all of them)."""
+async def start(apps: str = "null", here: str | None = None) -> str:
+    """`apps`: the build's choice of parts, JSON (null: all of them); `here`: the app's folder's
+    address (where its own files are: copying it, updating it)."""
     global _web
     from coulomb.webio import load
 
@@ -20,7 +21,7 @@ async def start(apps: str = "null") -> str:
     from .static_web import StaticWeb
 
     chosen = json.loads(apps)
-    _web = StaticWeb(Client(base), **({"apps": tuple(chosen)} if chosen else {}))
+    _web = StaticWeb(Client(base), **({"apps": tuple(chosen)} if chosen else {}), here=here)
     return json.dumps({"ok": True})
 
 

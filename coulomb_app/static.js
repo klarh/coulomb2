@@ -8,7 +8,7 @@
 (() => {
   const A = window.coulombBase || "/";
   const ASSETS = new Set(["index.html", "404.html", "app.js", "emoji.js", "emoji.json", "style.css", "static.js",
-                          "worker.js", ".nojekyll"]);
+                          "worker.js", ".nojekyll", "version.json"]);
   const tz = (() => { try { return Intl.DateTimeFormat().resolvedOptions().timeZone || ""; } catch { return ""; } })();
   const b64 = (u) => { let s = ""; for (let i = 0; i < u.length; i += 0x8000) s += String.fromCharCode(...u.subarray(i, i + 0x8000)); return btoa(s); };
   const unb64 = (s) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
