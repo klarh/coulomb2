@@ -719,6 +719,9 @@ class S3Target:
         return ok
 
 
+PROGRESS = None  # (done, total) -> None: a commit's files sent (GitHubTarget), for a page to show
+
+
 class GitHubTarget:
     """A branch of a GitHub repository (e.g. the GitHub Pages branch), written
     through the REST API -- no `git` binary, so it works on phones and in a
@@ -798,7 +801,9 @@ class GitHubTarget:
         import base64
 
         entries = []
-        for path, data in sorted(changes.items()):
+        for i, (path, data) in enumerate(sorted(changes.items())):
+            if PROGRESS is not None:
+                PROGRESS(i, len(changes))
             full = self.prefix + path
             if data is None:
                 # deleting a path the tree doesn't have is refused by the API: check first

@@ -8,6 +8,10 @@
 
 const ports = new Set();
 let py = null;
+self.coulombStep = (s) => {  // (what a long request is doing, from the Python: to every page)
+  const step = JSON.parse(s);
+  for (const p of ports) p.postMessage({step});
+};
 const held = new Promise((done) => {  // (one device: never two workers on the same storage)
   if (!self.navigator || !navigator.locks) return done(true);
   navigator.locks.request("coulomb-device", {ifAvailable: true}, (lock) => {

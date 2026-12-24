@@ -25,6 +25,8 @@
     worker.port.onmessage = (m) => {
       const d = m.data || {};
       if (d.event) { if (wake) wake(); return; }
+      if (d.step) { stepShown(d.step); return; }
+      if (waiting.has(d.id)) stepShown(null);
       const w = waiting.get(d.id);
       if (w) { waiting.delete(d.id); "error" in d ? w[1](new Error(d.error)) : w[0](d.ok); }
     };
@@ -32,6 +34,22 @@
     addEventListener("pagehide", () => worker.port.postMessage({method: "bye"}));
     return worker;
   }
+  // What a long request is doing (the device says, as it goes: Start, an update), until it's done.
+  function stepShown(step) {
+    let el = document.querySelector(".steps");
+    if (!step) { if (el) el.remove(); return; }
+    if (!el) {
+      el = document.createElement("div");
+      el.className = "steps";
+      el.setAttribute("role", "status");
+      el.append(document.createElement("span"), document.createElement("progress"));
+      document.body.append(el);
+    }
+    el.firstChild.textContent = step.text + "…";
+    const bar = el.lastChild;
+    if (step.total) { bar.max = step.total; bar.value = step.done; } else bar.removeAttribute("value");
+  }
+
   function call(method, ...args) {
     connect();
     const id = ++n;

@@ -179,7 +179,10 @@ class Publish(Part):
             raise DeployError("this copy doesn't say where it's updated from")
         if not re.fullmatch(r"[A-Za-z0-9-]+/[A-Za-z0-9._-]+", repo):
             raise DeployError("the repository this copy is in (you/app)")
-        shared, source = fetch_app(mine["source"], self.web.fetch_url)
+        self.web._doing("Reading the new version")
+        shared, source = fetch_app(mine["source"], self.web.fetch_url,
+                                   lambda i, n: self.web.step(self.web._label, i, n))
+        self.web._doing(f"Writing it to {repo}")
         token = form.get("token", "").strip() or self._token(acct, repo)
         GitHub(token, self.web.client.github_request).update(repo, shared, source, mine.get("branch"))
         self.latest = None
@@ -343,6 +346,11 @@ class StaticWeb(Web):
         self.here = here  # (this app's folder's address: its own files, to update it)
         self._source_url: str | None = None
         self.moved: str | None = None  # (a copy that moved into its site's app/ at Start: its address)
+        self.step = lambda text, done=None, total=None: None  # (what a long request is doing: static_worker)
+        self._label = ""
+        from coulomb import transport
+
+        transport.PROGRESS = lambda done, total: self.step(self._label, done, total)
 
     def _recovery_forms(self, acct, sess) -> str:
         """Lost the recovery key: this browser holds the controller, so it makes a new one (C.P.7),
@@ -602,10 +610,13 @@ class StaticWeb(Web):
                     raise ValueError("Give the site address the repository is served at.")
                 d.pop("list")
                 self._move_in(d)
+                self._doing("Making your keys")
                 got = c.create(name, d["location"], [{**d, "home": True}], passphrase=passphrase)
             sess.recovery = got["recovery"]
+            self._doing("Publishing your site")
             c.flush()  # (the site exists at once; trouble is in the status, and retried)
             if not form.get("invite", "").strip():
+                self._doing("Checking GitHub Pages")
                 self._pages_on(d)
             return 303, {"Location": "/app/recovery"}, b""
         if what == "join":
@@ -625,9 +636,11 @@ class StaticWeb(Web):
             d = _github(form)
             d.pop("list")
             self._move_in(d)
+            self._doing("Recovering")
             got = c.recover(form.get("identity", ""), form.get("location") or d["location"],
                             form.get("recovery", ""), [{**d, "home": True}], passphrase=passphrase)
             sess.recovery = got["recovery"]
+            self._doing("Publishing your site")
             c.flush()
             return 303, {"Location": "/app/recovery"}, b""
         return 404, {"Content-Type": "text/plain"}, b"not found"
@@ -640,6 +653,11 @@ class StaticWeb(Web):
 
         return _get(url)
 
+    def _doing(self, text: str):
+        """A long request's step, for the page (with counts, as GitHub commits and fetches go)."""
+        self._label = text
+        self.step(text)
+
     def _move_in(self, d: dict):
         """A copy uploaded to the root of its site's repository: into app/, before the site is
         published there (`deploy.GitHub.update`, from_root), and before the identity is made (a
@@ -649,7 +667,9 @@ class StaticWeb(Web):
         here = at_root(self.here)
         if here is None or self.moved or repo_of(here) != d.get("repo") or d.get("location", "").rstrip("/") != here.rstrip("/"):
             return
-        shared, source = fetch_app(here, self.fetch_url)
+        self._doing("Reading the app")
+        shared, source = fetch_app(here, self.fetch_url, lambda i, n: self.step(self._label, i, n))
+        self._doing("Moving it to app/")
         self.moved = GitHub(d["token"], self.client.github_request).update(
             d["repo"], shared, source, d.get("branch") or None, from_root=True)
 

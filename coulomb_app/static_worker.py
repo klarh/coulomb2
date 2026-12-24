@@ -22,6 +22,15 @@ async def start(apps: str = "null", here: str | None = None) -> str:
 
     chosen = json.loads(apps)
     _web = StaticWeb(Client(base), **({"apps": tuple(chosen)} if chosen else {}), here=here)
+    try:
+        from js import (
+            coulombStep,  # (static_worker.js: to every page, while a request goes on)
+        )
+    except ImportError:
+        coulombStep = None
+    if coulombStep is not None:
+        _web.step = lambda text, done=None, total=None: coulombStep(json.dumps(
+            {"text": text, "done": done, "total": total}))
     return json.dumps({"ok": True})
 
 

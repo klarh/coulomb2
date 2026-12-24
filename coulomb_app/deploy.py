@@ -33,10 +33,10 @@ class DeployError(ValueError):
     pass
 
 
-def fetch_app(url: str, get=None) -> tuple[dict[str, bytes], str]:
+def fetch_app(url: str, get=None, progress=None) -> tuple[dict[str, bytes], str]:
     """A copy's files that are the same in every folder (checked against its version), and
     where copies of it are updated from: its own `source`, else the copy itself. `get(url) ->
-    bytes | None`."""
+    bytes | None`; `progress(done, total)`."""
     get = get or _get
     url = url if url.endswith("/") else url + "/"
     raw = get(url + MANIFEST)
@@ -46,7 +46,9 @@ def fetch_app(url: str, get=None) -> tuple[dict[str, bytes], str]:
     except (ValueError, KeyError, TypeError):
         raise DeployError(f"no copy of the app at {url}") from None
     shared, total = {}, 0
-    for n in names:
+    for i, n in enumerate(names):
+        if progress is not None:
+            progress(i, len(names))
         # (.nojekyll: empty, whatever's there -- GitHub's uploader leaves out hidden files, and its
         # editor won't make an empty one)
         data = b"" if n == ".nojekyll" else get(url + n)

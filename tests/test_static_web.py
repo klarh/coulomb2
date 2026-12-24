@@ -498,8 +498,15 @@ def test_a_copy_set_up_from_its_zip_and_updated(tmp_path):
     start = get(w, "/app/")
     assert "value='alice/blog'" in start and f"value='{SITE}'" in start  # (from where it is)
     assert f"<a href='{SITE}'>" in start and f"<a href='{UP}'>Make your own</a>" in start
+    steps = []
+    w.step = lambda text, done=None, total=None: steps.append((text, done, total))
     page = post(w, "setup/create", name="Alice", repo="alice/blog", token="t", branch="main",
                 location=SITE, passphrase=PASS, again=PASS)
+    said = list(dict.fromkeys(t for t, _, _ in steps))  # (what the page is shown, as it goes)
+    assert said == ["Reading the app", "Moving it to app/", "Making your keys", "Publishing your site",
+                    "Checking GitHub Pages"]
+    for counted in ("Reading the app", "Moving it to app/", "Publishing your site"):  # (with a bar)
+        assert any(t == counted and n for t, _, n in steps), counted
     assert "Pages" not in page  # (on already, as the guide has them: nothing to say)
     assert f"<a href='{SITE}app/'>I've written it down</a>" in page  # (where it is now)
     files = r.files("main")
