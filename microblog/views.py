@@ -50,7 +50,7 @@ from coulomb.ids import (
     unckey,
 )
 from coulomb.index import links_prefix, time_prefix
-from coulomb.mentions import at_map
+from coulomb.mentions import at_map, location_handle, stand_in
 from coulomb.pages import mark_level, page_name
 from coulomb.profiles import ROBOTS
 from coulomb.store import Store
@@ -302,6 +302,14 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
         out["react"] = {k: len(v) for k, v in sorted(who.items(), key=lambda kv: (-len(kv[1]), kv[0]))}
         return out
 
+    def site_name(ctx: Ctx, owner: bytes, name: str) -> str:
+        """`name`, or for someone whose profile isn't held, @name@host where their site is
+        known (read anywhere: no "here"); else the stand-in."""
+        if name != stand_in(owner):
+            return name
+        loc = ctx.get("microblog.location@1", owner)
+        return (location_handle(loc) if loc else None) or name
+
     def card_dict(ctx: Ctx, eid: bytes, nested: bool) -> dict:
         """card-data in the shape the shared renderer takes (render.card_html)."""
         d = ctx.get("microblog.card-data@1", eid)
@@ -309,7 +317,7 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
              "mine": d["owner"] == me}
         if d["state"] != "ok":
             return c
-        c.update(kind=d["kind"], name=d["name"], created=d["created"])
+        c.update(kind=d["kind"], name=site_name(ctx, d["owner"], d["name"]), created=d["created"])
         if d["kind"] == "repost":
             c["target"] = card_dict(ctx, d["target"], nested) if d["target"] else None
             return c
@@ -317,7 +325,8 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
             c.update(remote=d["remote"], mine=False)
             return c
         c.update(edited=d["edited"], title=d.get("title"), text=d["text"], tags=d["tags"], _at=d.get("at") or {},
-                 reply_name=d["reply_name"], syntax=d.get("syntax") or [],
+                 reply_name=site_name(ctx, owner_of(d["reply_to"]), d["reply_name"])
+                 if d["reply_to"] is not None and d["reply_name"] else d["reply_name"], syntax=d.get("syntax") or [],
                  features=ctx.get("microblog.features@1") if d.get("syntax") else [],
                  look=ctx.get("microblog.look@1", eid),
                  reply_to=object_text(d["reply_to"]) if d["reply_to"] else None,
@@ -391,7 +400,7 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
         def avatar(self, c):
             return avatar_html(self.ctx, c["_owner"], self.depth)
 
-    @eng.rule("microblog.card@1", revision=4)
+    @eng.rule("microblog.card@1", revision=5)
     def card(ctx: Ctx, key):
         """One post (article, or repost) as HTML. key = [entity, depth, nested(, in a reply
         tree(, full: on its own page, so never collapsed))]."""

@@ -403,3 +403,32 @@ def test_short_names_for_people_whose_profile_isnt_held(tmp_path):
         assert stand_in(acct.p.repo.iid) not in page
     finally:
         s.web.stop()
+
+
+def test_the_published_site_names_unknown_people_by_where_they_are(tmp_path):
+    """On the published site (read anywhere: no "here"), someone whose profile isn't held is
+    @name@host where their site is known; else the long form, as before."""
+    from coulomb.mentions import stand_in
+
+    s = Server(tmp_path)
+    try:
+        a, b = Browser(s), Browser(s)
+        a.post("/app/signup", name="alice", display="Alice", password="correct horse")
+        b.post("/app/signup", name="bob", display="Bob", password="correct horse")
+        _, page = a.post("/app/post", text="hello", back="/app/")
+        b.post("/app/post", text="hi there", reply_to=first_id(page), back="/app/")
+        alice, bob = s.web.accounts["alice"].p.repo.iid, s.web.accounts["bob"]
+        app = bob.p.app
+
+        def site():
+            return bob.run(lambda: b"".join(v for k, v in app.site_files().items() if k.endswith(".html")).decode())
+
+        assert bob.run(lambda: app.engine.get("microblog.location@1", alice)) is None  # (http here: not taken)
+        assert stand_in(alice) in site()  # (not known: the long form)
+        bob.run(lambda: app.store.set_config("microblog.location:" + alice.hex(), "https://social.example/s/alice/"))
+        bob.run(app.engine.refresh)
+        html = site()
+        assert re.search(r"replying to <(a|span) [^>]*>@alice@social\.example</(a|span)>", html)
+        assert stand_in(alice) not in html
+    finally:
+        s.web.stop()
