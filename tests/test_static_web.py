@@ -582,3 +582,39 @@ def test_deploy_makes_the_repository_and_turns_pages_on():
     files = r.files("main")
     assert json.loads(files["app/version.json"])["repo"] == "alice/blog"
     assert files["404.html"] == static_build.pages()["404.html"]
+
+
+def test_one_commit_a_post_and_none_while_idle(tmp_path):
+    """Each commit is a Pages build: a post is one (what it made, and what the post before left to
+    take out), and an idle app makes none -- even through a browser's cache, which keeps a GET's
+    answer by its address (the branch is read at a new one each time)."""
+    gh = FakeGitHub(repo="alice/alice.github.io")
+    loc = "https://alice.github.io/"
+    cache: dict = {}
+
+    def cached(method, path, body=None):
+        if method == "GET" and path in cache:
+            return cache[path]
+        out = gh(method, path, body)
+        if method == "GET":
+            cache[path] = out
+        return out
+
+    class Web:
+        log: typing.ClassVar[list] = []
+
+        def get(self, url, mutable=False):
+            return gh.files().get(url[len(loc):]) if url.startswith(loc) else None
+
+    w = browser(tmp_path / "b", Web(), github=Net(cached))
+    post(w, "setup/create", name="Alice", repo=gh.repo, branch="gh-pages", token="t", location=loc,
+         passphrase=PASS, again=PASS)
+    for i in range(4):
+        n = len(gh.commits)
+        post(w, "post", text=f"post {i}")
+        assert len(gh.commits) == n + 1, i
+    n = len(gh.commits)
+    for i in range(12):  # (a minute of the worker's ticks, nothing done)
+        w.retry_at = 0.0
+        w.tick(now=10**10 + i * 5)
+    assert len(gh.commits) == n

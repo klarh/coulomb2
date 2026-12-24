@@ -1090,7 +1090,7 @@ in `tests/test_add_device.py`).
 5. `render(repo)`: the app writes its changed pages.
 6. Put immutable files, then pages, then the head. The head write is a compare-and-swap when the target has `put_if` (`DirTarget` with a lock file, `S3Target` with `If-Match`/`If-None-Match`). A `GitTarget` push that's rejected resets to the remote and counts as a lost race.
 7. Confirm by re-reading the head and all writer heads. A lost race, a foreign head, or a writer head ahead of our frontier means another round, with jittered backoff and at most `max_rounds`.
-8. After a confirmed round: deferred deletions (erasure, collected nodes, vanished pages, obsolete packs), and the target cursor advances. Until then a target's journal is replayed in full on the next round; puts are idempotent.
+8. After a confirmed round: deferred deletions (erasure, collected nodes, vanished pages, obsolete packs), and the target cursor advances. Until then a target's journal is replayed in full on the next round; puts are idempotent. A `one_commit` target (`GitHubTarget`: each commit is a Pages build) has its round's files in one commit, and its confirmed deletions recorded (store meta `deletes_owed:<target>`) and staged into the next round's commit, a path made again meanwhile left alone: one commit a post, none while idle.
 
 **Why parallel pushes always converge.** Commits never conflict: each device appends only to its own chain, and checkpoints are content-addressed. The only shared mutable state is derived: view heads, pages and the catalog.
 - Let *X* be the last device to write the head. *X* confirms after that write, so it sees every writer head published before its check. Each such commit is either covered or makes *X* run another round.

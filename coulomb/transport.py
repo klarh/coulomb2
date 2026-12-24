@@ -730,6 +730,9 @@ class GitHubTarget:
     through the REST API -- no `git` binary, so it works on phones and in a
     browser (the API sends CORS headers).
 
+    `one_commit`: a publish round's files go in one commit (each is a Pages build), and its
+    confirmed deletions in the next round's (coulomb.repo.push_round).
+
     Puts and deletes are staged; one commit carries them (blobs, a tree on the
     previous tree, a commit, a fast-forward ref update). `put_if` makes the
     view head a true compare-and-swap: it reads the path at the branch tip
@@ -739,6 +742,8 @@ class GitHubTarget:
 
     `request(method, api_path, json_body) -> (status, parsed json | bytes)`
     is injectable (tests use an in-memory fake)."""
+
+    one_commit = True
 
     API = "https://api.github.com"
 

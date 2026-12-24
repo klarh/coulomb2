@@ -2319,6 +2319,11 @@ class Repo:
         compare-and-swap against the head the round started from."""
         self._seal()  # (a write since the build may have opened another commit: it goes out now)
         head_path = layout.view_head("mine")
+        owed_key = "deletes_owed:" + target.name  # (a one-commit target's: confirmed, sent with this round)
+        owed = [p for p in (self.store.get_meta(owed_key) or []) if self.store.files.get(p) is None] \
+            if getattr(target, "one_commit", False) else []
+        for p in owed:
+            target.delete(p)
         cp = prep["checkpoint"]
         new = encode(cp) if cp is not None else None
         put_if = getattr(target, "put_if", None)
@@ -2330,9 +2335,15 @@ class Repo:
         except PushRejected:
             return {"head_written": False, "written": [], "reason": "push rejected"}
         if not changed_head:
+            self._owed_sent(owed_key, owed)
             return {"head_written": True, "written": written["written"]}
         if put_if is not None:
-            if not put_if(head_path, new, prep["expect"]):
+            try:
+                ok = put_if(head_path, new, prep["expect"])
+            except PushRejected:
+                return {"head_written": False, "written": written["written"], "reason": "push rejected"}
+            self._owed_sent(owed_key, owed)  # (committed either way: a lost round commits what it staged)
+            if not ok:
                 return {"head_written": False, "written": written["written"], "reason": "head changed"}
         else:
             target.put(head_path, new)
@@ -2369,8 +2380,21 @@ class Repo:
                 limit = min(limit, end[0])
             if limit > fr.get(w, (0, None))[0]:
                 return {"confirmed": False, "reason": f"writer {b32(w)[:8]} ahead"}
+        if getattr(target, "one_commit", False):  # (GitHub: a commit, a Pages build: sent with the next round's)
+            done = publish_journal(self.store, target, self.publishable_check(), puts=False, deletes=False,
+                                   finish=False)
+            if done["gone"]:
+                key = "deletes_owed:" + target.name
+                with self.store.tx():
+                    self.store.set_meta(key, sorted({*(self.store.get_meta(key) or []), *done["gone"]}))
+            return {"confirmed": True, "deleted": []}
         done = publish_journal(self.store, target, self.publishable_check(), puts=False)
         return {"confirmed": True, "deleted": done["deleted"]}
+
+    def _owed_sent(self, key: str, owed: list):
+        if owed:
+            with self.store.tx():
+                self.store.set_meta(key, [p for p in (self.store.get_meta(key) or []) if p not in owed])
 
     # --- writers and their builder ---------------------------------------------------------
 
@@ -3057,7 +3081,7 @@ def publish_journal(store: Store, target: Target, publishable=lambda p: True, *,
     if advance:
         with store.tx():
             store.set_target_cursor(target.name, top)
-    return {"written": written, "deleted": sorted(dels) if deletes else []}
+    return {"written": written, "deleted": sorted(dels) if deletes else [], "gone": sorted(dels)}
 
 
 def _reseal_dm_log(path, old, new):
