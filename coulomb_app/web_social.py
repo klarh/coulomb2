@@ -898,7 +898,7 @@ class Social(Part):
             app.with_my_replies(app.with_mine(got))  # (what I just did: the directory reads it once it's published)
         else:  # (an aggregator's: newest first)
             got, older = app.everyone(PAGE, before)
-            got = app.threads(got)
+            got = app.with_mine(app.threads(got))
         here = "/app/everyone" + (f"?before={before.hex()}" if before else "")
         cards = self._feed({"threads": got}, sess, here, acct)  # (as Home's: each post, its replies under it)
         pager = _pager("/app/everyone", bool(before), older.hex() if older else None)

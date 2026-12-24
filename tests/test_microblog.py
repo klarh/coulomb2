@@ -279,3 +279,22 @@ def test_feeds_carry_replies_under_their_posts(ab):
     for _ in range(FEED_DEPTH - 1):
         node = node["replies"][0]
     assert node["replies"] == [] and node["more"]  # (deeper: on the reply's own page)
+
+
+def test_cards_drawn_elsewhere_get_what_i_hold(ab):
+    """with_mine: a card another reader drew (the server's directory) quoting or reposting a post
+    it doesn't hold -- someone followed from elsewhere -- shows that post as my store has it."""
+    world, alice, bob = ab
+    p = alice.post("from my other site")
+    world.publish_app(alice, "alice")
+    bob.follow(alice.me, world.url("alice"))
+    bob.sync()
+    gone = {"id": object_text(p), "owner": "x", "state": "missing"}
+    drawn = {"id": "c1oother", "state": "ok", "quote": dict(gone),
+             "replies": [{"kind": "repost", "state": "ok", "target": dict(gone)}]}
+    bob.with_mine(drawn)
+    assert drawn["quote"]["state"] == "ok" and drawn["quote"]["text"] == "from my other site"
+    assert drawn["replies"][0]["target"]["state"] == "ok"
+    elsewhere = {"quote": {"id": object_text(bob.post("x"))[:-2] + "zz", "state": "missing"}}
+    bob.with_mine(elsewhere)  # (not held, or not an id: left as it was)
+    assert elsewhere["quote"]["state"] == "missing"

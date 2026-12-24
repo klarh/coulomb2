@@ -1726,11 +1726,22 @@ class Microblog:
         """Cards another reader drew for me (the server's directory, which reads my site only
         after it's published), with what I did to each as my own store has it now -- a
         reaction, like or repost just made -- and their counts to match. Any shape: every
-        card in it (a thread's tree, a page's list, a repost's target) is brought up to date."""
+        card in it (a thread's tree, a page's list, a repost's target) is brought up to date; and
+        a post it quotes or reposts that it doesn't hold (someone followed elsewhere), as my own
+        store has it, if it does."""
         if isinstance(x, list):
             for v in x:
                 self.with_mine(v)
         elif isinstance(x, dict):
+            for rel in ("quote", "target"):
+                v = x.get(rel)
+                if isinstance(v, dict) and v.get("state") == "missing" and isinstance(v.get("id"), str):
+                    try:
+                        held = self.card(parse_object(v["id"]), nested=rel == "quote")
+                    except (ValueError, KeyError):
+                        continue
+                    if held.get("state") == "ok":
+                        x[rel] = held
             if isinstance(x.get("counts"), dict) and "my_reactions" in x and isinstance(x.get("id"), str):
                 try:
                     eid = parse_object(x["id"])
