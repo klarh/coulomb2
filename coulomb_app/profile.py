@@ -1349,7 +1349,7 @@ class Profile(ChatAPI, MicroblogAPI, GalleryAPI):
         out = []
         for iid, locs in app.following().items():
             p = app.host.profiles.get(iid)
-            out.append({"identity": identity_text(iid), "name": app.name(iid) or "", "bio": p["bio"],
+            out.append({"identity": identity_text(iid), "name": app.shown_name(iid), "bio": p["bio"],
                         "avatar": object_text(p["picture"]) if p["picture"] else None,
                         "location": (locs or [""])[0], "public": iid in public, "muted": iid in muted})
         return sorted(out, key=lambda f: (f["name"].lower(), f["identity"]))
@@ -1365,7 +1365,7 @@ class Profile(ChatAPI, MicroblogAPI, GalleryAPI):
             return None
         locs, public = got
         p = app.host.profiles.get(identity)
-        return {"identity": identity_text(identity), "name": app.name(identity) or "", "bio": p["bio"],
+        return {"identity": identity_text(identity), "name": app.shown_name(identity), "bio": p["bio"],
                 "avatar": object_text(p["picture"]) if p["picture"] else None, "location": (locs or [""])[0],
                 "locations": list(locs), "public": public, "muted": identity in app.muted()}
 

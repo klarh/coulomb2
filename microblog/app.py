@@ -132,6 +132,8 @@ class Microblog:
         self.directory_rev = None  # (() -> what changes when either of those does)
         self._mentions: tuple | None = None  # (what it was built from, the handles' Index)
         self.lookup_handle = None  # (others' handles, looked up: coulomb.handles.Checker.lookup; a server's)
+        self.local_name = None  # (iid -> the name of their site on this server, or None; a hosted server's)
+        self.here = None  # (this server's host: @name for its sites, not @name@host)
         self._more_cache: dict[bytes, tuple[float, list]] = {}
         self._unchecked_seen: dict[bytes, tuple] = {}  # (owner: (when, evidence, identity seen))
         self._stranger_locs: dict[bytes, list[str]] = {}  # (where the query service said they live)
@@ -1160,7 +1162,7 @@ class Microblog:
             return held
         hit = self.lookups.names.get(owner)
         if hit is not None and time.monotonic() - hit[1] < MORE_TTL_S:
-            return hit[0] or held
+            return hit[0] or self.shown_name(owner, held)
         name = None
         agg = self.aggregator or {}
         if agg.get("query"):
@@ -1178,7 +1180,7 @@ class Microblog:
             except (ServiceError, FetchError, OSError, ValueError):
                 pass
         self.lookups.names[owner] = (name, time.monotonic())
-        return name or held
+        return name or self.shown_name(owner, held)
 
     def everyone(self, n: int = 50, before: bytes | None = None) -> tuple[list[dict], bytes | None]:
         """Posts across the aggregator's set, newest first: ([card], the
@@ -1379,7 +1381,7 @@ class Microblog:
         about (theirs for replies, quotes and mentions; mine otherwise)."""
         owner = owner_of(x.entity.id)
         prof = self.engine.get("microblog.profile@1", owner)
-        out = {"kind": x.kind, "name": prof["name"], "identity": identity_text(owner),
+        out = {"kind": x.kind, "name": self.shown_name(owner, prof["name"]), "identity": identity_text(owner),
                "created": x.entity.created or 0, "key": None, "card": None}
         if x.kind == "react":
             out["key"] = (x.entity.record or {}).get("key")
@@ -1659,7 +1661,7 @@ class Microblog:
         self.engine.refresh()
         p = self.engine.get("microblog.profile@1", owner)
         av = self._avatar_id(owner)
-        return {"name": p["name"], "bio": p["bio"] or "", "identity": identity_text(owner),
+        return {"name": self.shown_name(owner, p["name"]), "bio": p["bio"] or "", "identity": identity_text(owner),
                 "avatar": object_text(av) if av else None}
 
     def _profile_view(self) -> dict:
@@ -1677,7 +1679,7 @@ class Microblog:
             return out
         self._moderate(out, eid)
         # (the site draws my name as of each page; the app, as it is now)
-        out.update(kind=d["kind"], name=self.name(self.me) if d["owner"] == self.me else d["name"],
+        out.update(kind=d["kind"], name=self.name(self.me) if d["owner"] == self.me else self.shown_name(d["owner"], d["name"]),
                    created=d["created"] or 0,
                    avatar=object_text(self._avatar_id(d["owner"])) if self._avatar_id(d["owner"]) else None)
         if (u := self.unchecked(d["owner"])) is not None:
@@ -1692,6 +1694,7 @@ class Microblog:
         rec = e.record if e is not None and e.live and e.record else {}
         mine = owner_of(eid) == self.me
         reply_name = self.name(self.me) if d["reply_to"] is not None and owner_of(d["reply_to"]) == self.me \
+            else self.shown_name(owner_of(d["reply_to"]), d["reply_name"]) if d["reply_to"] is not None and d["reply_name"] \
             else d["reply_name"]
         out.update(edited=d["edited"], title=d.get("title"), text=d["text"], tags=d["tags"], reply_name=reply_name,
                    hints=d.get("hints") or {}, syntax=d.get("syntax") or [], features=eng.get("microblog.features@1") if d.get("syntax") else [],
@@ -1797,6 +1800,15 @@ class Microblog:
 
     def name(self, owner: bytes) -> str:
         return self.engine.get("microblog.profile@1", owner)["name"]
+
+    def shown_name(self, owner: bytes, name: str | None = None) -> str:
+        """`name` (default: theirs as held), or when I don't hold their profile a short one:
+        @site here, @name@their.server, or a short tag (`coulomb.mentions.short_name`)."""
+        name = self.name(owner) if name is None else name
+        if name != core_mentions.stand_in(owner):
+            return name
+        return core_mentions.short_name(owner, name, self.local_name,
+                                        lambda iid: self.engine.get("microblog.location@1", iid), self.here)
 
     # --- build and publish ----------------------------------------------------------------
 

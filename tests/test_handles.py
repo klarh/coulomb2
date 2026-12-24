@@ -18,7 +18,7 @@ from coulomb.ids import identity_text
 from coulomb.repo import RepoError
 from microblog.text import render_text
 
-from .test_hosted import BASE, Browser, Server, follow_by_name
+from .test_hosted import BASE, Browser, Server, first_id, follow_by_name
 
 HOST = "localhost:8080"  # (BASE's)
 
@@ -357,3 +357,49 @@ def test_visitors_lookups_are_rated(tmp_path):
             assert len(seen) == n
         finally:
             s.web.stop()
+
+
+def test_short_names_for_people_whose_profile_isnt_held(tmp_path):
+    """Someone I don't hold the profile of: @name if their site is here, @name@their.server
+    if I know where it is, else a short tag (not the long start of their identity: its first
+    five characters are everyone's)."""
+    import os
+
+    from coulomb.mentions import location_handle, short_id, short_name, stand_in
+
+    iid = bytes([1]) + os.urandom(32)
+    t = identity_text(iid)
+    assert short_id(iid) == "c1i…" + t[5:11]
+    assert short_name(iid, "Bob", lambda i: "bob") == "Bob"  # (theirs, when known)
+    assert short_name(iid, stand_in(iid), lambda i: "bob") == "@bob"
+    assert short_name(iid, stand_in(iid), lambda i: None, lambda i: "https://other.example/s/bob/") == "@bob@other.example"
+    assert short_name(iid, stand_in(iid)) == short_id(iid)
+    assert location_handle("https://bob.example/") == "@bob.example"
+    assert location_handle("https://Here.Example/s/bob/", "here.example") == "@bob"
+    assert location_handle("not a url") is None
+
+    s = Server(tmp_path)
+    try:
+        a = Browser(s)
+        a.post("/app/signup", name="alice", display="Alice", password="correct horse")
+        acct = s.web.accounts["alice"]
+        app = acct.p.app
+        assert acct.run(lambda: app.shown_name(iid)) == short_id(iid)
+        acct.run(lambda: app.store.set_config("microblog.location:" + iid.hex(), "https://other.example/s/bob/"))
+        acct.run(app.engine.refresh)
+        assert acct.run(lambda: app.shown_name(iid)) == "@bob@other.example"
+        bob = Browser(s)
+        bob.post("/app/signup", name="bob", display="Bob", password="correct horse")
+        bob_iid = s.web.accounts["bob"].p.repo.iid
+        assert acct.run(lambda: app.name(bob_iid)) == stand_in(bob_iid)  # (alice doesn't follow bob)
+        assert acct.run(lambda: app.shown_name(bob_iid)) == "@bob"
+
+        # a reply to someone not followed: "replying to @alice", not the start of her identity
+        _, page = a.post("/app/post", text="hello", back="/app/")
+        pid = first_id(page)
+        bob.post("/app/post", text="hi there", reply_to=pid, back="/app/")
+        page = bob.get("/app/")[1]
+        assert re.search(r"replying to <a [^>]*>@alice</a>", page)
+        assert stand_in(acct.p.repo.iid) not in page
+    finally:
+        s.web.stop()

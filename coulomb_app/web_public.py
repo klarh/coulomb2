@@ -517,7 +517,7 @@ class Public:
         here = "/app/rooms/" + urllib.parse.quote(rid_text)
 
         def bubble(m):
-            name = names.get(m["from"]) or identity_text(m["from"])[:16] + "…"
+            name = self.web.who(m["from"], names.get(m["from"]) or "")
             pics = "".join(
                 f"<img src='{here}/image/{urllib.parse.quote(object_text(m['id']))}/"
                 f"{urllib.parse.quote(object_text(i['id']))}' alt='{_e(i.get('alt') or '')}' loading=lazy>"

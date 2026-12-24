@@ -100,6 +100,49 @@ def at_map(rec: dict, text: str | None = None) -> dict[str, bytes]:
     return out
 
 
+# --- names for people whose profile isn't held -------------------------------------------
+
+def stand_in(iid: bytes) -> str:
+    """What a build calls someone whose profile it doesn't hold (microblog.profile@1,
+    gallery.name@1): kept as is, so a page drawn with it is drawn the same; `short_name`
+    replaces it where it's shown."""
+    return identity_text(iid)[:12] + "…"
+
+
+def short_id(iid: bytes) -> str:
+    """A short tag for an identity: its text's first characters after "c1iae" (the same for
+    every identity: the hash's tag), 30 bits. Tells apart the people one reader sees."""
+    t = identity_text(iid)
+    return t[:3] + "…" + t[5:11]
+
+
+def location_handle(location: str, here: str | None = None) -> str | None:
+    """@name@host for a site at host/…/name/ (@name if `host` is `here`), @host for one at
+    its own domain's root; None if it isn't a URL."""
+    u = urllib.parse.urlsplit(location or "")
+    host = (u.hostname or "").lower()
+    if not host:
+        return None
+    segs = [s for s in u.path.split("/") if s]
+    if not segs:
+        return "@" + host
+    return "@" + segs[-1] + ("" if here and host == here.lower() else "@" + host)
+
+
+def short_name(iid: bytes, name: str | None, local=None, location=None, here: str | None = None) -> str:
+    """The name to show for someone: `name` if it's theirs (not the stand-in); else @name if
+    they have a site on this server (`local(iid)`: its name); else from where their site is
+    (`location(iid)`, known from following or reading them); else `short_id`. Each step is
+    a lookup, only when the one before had nothing."""
+    if name and name != stand_in(iid):
+        return name
+    got = local(iid) if local is not None else None
+    if got:
+        return "@" + got
+    loc = location(iid) if location is not None else None
+    return (location_handle(loc, here) if loc else None) or short_id(iid)
+
+
 # --- resolving handles (the author's app) ---------------------------------------------------
 
 def site_handle(location: str) -> str:

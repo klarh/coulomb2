@@ -51,6 +51,7 @@ from .webpage import (
     pics_list,
     preview_button,
     settings_page,
+    short_text,
     stamp,
     withheld_note,
 )
@@ -643,7 +644,7 @@ class Chat(Part):
         mods = {x["identity"] for x in r["mods"]} | {r["owner"]}
         for m in r["messages"]:
             m["ref"] = m["id"]
-            m["who"] = "You" if m["mine"] else (m["name"] or m["from"][:16] + "…")
+            m["who"] = "You" if m["mine"] else (m["name"] or short_text(m["from"]))
 
         def how(m):
             more = ""
@@ -660,7 +661,7 @@ class Chat(Part):
             m = next((m for m in r["messages"] if m["id"] == mid), None) or (p.room_message(cid, mid) if mid else None)
             if m is not None:
                 m["ref"] = m["id"]
-                m.setdefault("who", "You" if m["mine"] else (m["name"] or m["from"][:16] + "…"))
+                m.setdefault("who", "You" if m["mine"] else (m["name"] or short_text(m["from"])))
             return m
 
         return {"kind": kind, "cid": cid, "msgs": r["messages"], "older": r["older"], "from": r["from"],
@@ -979,7 +980,7 @@ class Chat(Part):
         rid = r["id"]
 
         def name(x):
-            return _e(x["name"] or x["identity"][:16] + "…")
+            return _e(x["name"] or short_text(x["identity"]))
 
         mods = "".join(f"<tr><td>{name(x)}</td><td>"
                        + (button(sess, "rooms/mod", "Remove", here, room=rid, identity=x["identity"], on="")

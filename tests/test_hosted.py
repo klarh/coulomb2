@@ -145,7 +145,7 @@ def test_sign_up_post_follow_message(server):
     _, page = alice.get("/app/")
     assert "Chat</span> <b class=dot>1</b>" in page  # unread, in the menu
     _, page = alice.get("/app/messages")
-    assert "hi alice" in page and "<span class=chat-name>bob" in page  # (named by the site, though alice doesn't follow bob)
+    assert "hi alice" in page and "<span class=chat-name>@bob" in page  # (named by the site, though alice doesn't follow bob)
     bob_ident = re.search(r"/app/messages/([^']+)'", page).group(1)
     _, page = alice.get("/app/messages/" + bob_ident)
     assert "hi alice" in page and "Send" in page and "Follow bob" in page

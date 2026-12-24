@@ -43,6 +43,7 @@ from .webpage import (
     pics_button,
     pics_list,
     preview_button,
+    short_text,
     stamp,
     withheld_note,
 )
@@ -1053,7 +1054,7 @@ def members_html(acct, sess, cid: str, links: dict = CIRCLES) -> str:
     admin = info["me_admin"]
     people = []
     for m in info["members"]:
-        who = f"<a href='{links['people']}{urllib.parse.quote(m['identity'])}'>{_e(m['name'] or m['identity'][:12])}</a>"
+        who = f"<a href='{links['people']}{urllib.parse.quote(m['identity'])}'>{_e(m['name'] or short_text(m['identity']))}</a>"
 
         tools = ""
         if admin and not m["me"]:
@@ -1065,7 +1066,7 @@ def members_html(acct, sess, cid: str, links: dict = CIRCLES) -> str:
     manage = ""
     if admin:
         inside = {m["identity"] for m in info["members"]}
-        picks = "".join(f"<option value='{_e(f['identity'])}'>{_e(f['name'] or f['identity'][:12])}</option>"
+        picks = "".join(f"<option value='{_e(f['identity'])}'>{_e(f['name'] or short_text(f['identity']))}</option>"
                         for f in p.following() if f["identity"] not in inside)
         every = [("0", "Only when members change"), (str(DAY_MS), "Daily"), (str(7 * DAY_MS), "Weekly"),
                  (str(30 * DAY_MS), "Monthly")]

@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING
 from coulomb.host import invite_link
 from coulomb.ids import identity_text, parse_identity
 from coulomb.limits import EVERYONE, NEAR, UNLIMITED, LimitError, parse, show, size
+from coulomb.mentions import short_id
 from coulomb.moderation import ModerationError
 
 from .webpage import _e, button, copyable, csrf, stamp
@@ -71,7 +72,7 @@ class LimitsPages:
             iid = parse_identity(t)
         except ValueError:
             raise LimitError(f"there's no site here called {t}") from None
-        return iid, self.host.site_name(iid) or identity_text(iid)[:16] + "…"
+        return iid, self.host.site_name(iid) or short_id(iid)
 
     def _who(self, iid: bytes) -> str:
         """An account as a link to its limits page (or its identity, if it has no site here)."""

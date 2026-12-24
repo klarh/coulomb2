@@ -307,7 +307,7 @@ def person_card(identity: str, href: str, name: str, handle: str = "", bio: str 
     """Someone as a card (People): picture, name and @handle, the start of their bio,
     `where` they publish (plain text), and `acts` (HTML: buttons, links)."""
     names = (f"<a href='{_e(href)}'><b>{_e(name)}</b></a>" + (f" <span class=muted>@{_e(handle)}</span>" if handle else "")
-             if name else f"<a href='{_e(href)}'><b>{_e('@' + handle if handle else identity[:16] + '…')}</b></a>")
+             if name else f"<a href='{_e(href)}'><b>{_e('@' + handle if handle else short_text(identity))}</b></a>")
     bio = (bio or "").strip()
     if len(bio) > BIO_SHOWN:
         bio = bio[:BIO_SHOWN].rsplit(" ", 1)[0] + "…"
@@ -318,12 +318,17 @@ def person_card(identity: str, href: str, name: str, handle: str = "", bio: str 
             + (f"<div class=acts>{acts}</div>" if acts else "") + "</div></li>")
 
 
+def short_text(identity: str) -> str:
+    """`coulomb.mentions.short_id`, from an identity's text."""
+    return identity[:3] + "…" + identity[5:11] if identity.startswith("c1i") else identity[:12] + "…"
+
+
 def _who(name: str, identity: str, local: dict) -> str:
-    """A name to show: theirs if we know it, else their site's name here,
-    else the start of their identity."""
+    """A name to show: theirs if we know it, else @their site here, else a short tag of
+    their identity (`coulomb.mentions.short_name`)."""
     if name and name != identity[:12] + "…":  # (the app's stand-in for an unknown name)
         return name
-    return local.get(identity) or identity[:16] + "…"
+    return "@" + local[identity] if local.get(identity) else short_text(identity)
 
 
 _SAFE_BACK = re.compile(r"^/app/[A-Za-z0-9._~!$&'()*+,;=:@%/?#-]*$")

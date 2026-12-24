@@ -195,7 +195,7 @@ class Admin:
         for r in reports:
             s = r["subject"]
             due = f" · due {stamp(r['due'])}" if r["due"] else ""
-            who = _e(identity_text(r["reporter"])[:16] + "…" if r["reporter"] else "no account")
+            who = _e(self.web.who(r["reporter"]) if r["reporter"] else "no account")
             src = r.get("source")
             if src:
                 n = counts[src]
@@ -224,7 +224,7 @@ class Admin:
     def _decisions(self, sess: Session, me: bytes | None) -> str:
         rows = []
         for d in self.mod.decisions():
-            by = identity_text(d["by"])[:16] + "…" if d["by"] else "operator"
+            by = self.web.who(d["by"]) if d["by"] else "operator"
             kept = f" · <a href=/app/admin/kept/{d['id']}>kept copies</a>" \
                 if d.get("preserve") and self.mod.can(me, "keep") else ""
             rows.append(
@@ -348,7 +348,7 @@ class Admin:
                 "<button>Make an invite</button></form>")
         rows = "".join(
             f"<tr><td>{_e(i['name']) if i.get('name') else '<span class=muted>any</span>'}</td>"
-            f"<td>{_e(identity_text(i['by'])[:16] + '…') if i.get('by') else 'operator'}</td>"
+            f"<td>{_e(self.web.who(i['by'])) if i.get('by') else 'operator'}</td>"
             f"<td>{stamp(i['at']) if i.get('at') else ''}</td>"
             f"<td>{'until ' + stamp(i['until']) if i.get('until') else ''}</td>"
             f"<td>{_e(i.get('note') or '')}</td><td>"
@@ -360,7 +360,7 @@ class Admin:
         used = "".join(
             f"<tr><td><a href='/app/people/{_e(identity_text(i['iid']))}'>{_e(i['site'])}</a></td>"
             f"<td>{stamp(i['used'])}</td>"
-            f"<td>{_e(identity_text(i['by'])[:16] + '…') if i.get('by') else 'operator'}</td>"
+            f"<td>{_e(self.web.who(i['by'])) if i.get('by') else 'operator'}</td>"
             f"<td>{stamp(i['at']) if i.get('at') else ''}</td><td>{_e(i.get('note') or '')}</td></tr>"
             for i in self.web.host.used_invites())
         if used:
@@ -398,7 +398,7 @@ class Admin:
         entries = self.mod.log_about(subject) if subject else self.mod.log(newest=True, limit=200)
         rows = "".join(
             f"<tr><td>{e['seq']}</td><td>{stamp(e['at'])}</td><td>{_e(e['what'])}</td>"
-            f"<td>{_e(identity_text(e['by'])[:16] + '…' if e['by'] else 'operator')}</td>"
+            f"<td>{_e(self.web.who(e['by']) if e['by'] else 'operator')}</td>"
             f"<td>{self._link(e['subject'], subject is None)}{self._detail(e)}</td><td>{_e(e['reason'])}</td></tr>"
             for e in entries)
         if subject is not None:

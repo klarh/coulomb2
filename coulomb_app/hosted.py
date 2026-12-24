@@ -119,6 +119,7 @@ from .webpage import (
     person_card,
     reader_zone,
     settings_page,
+    short_text,
     site_media,
     zone,
 )
@@ -1429,6 +1430,7 @@ class Web:
 
         acct.p.app.directory = directory
         acct.p.app.directory_names = names
+        acct.p.app.local_name, acct.p.app.here = host.site_name, self.here_host()
         acct.p.app.directory_rev = rev
         acct.lookups = Lookups(self, acct)  # (others' handles: looked up within the account's limits)
         acct.p.app.lookup_handle = acct.lookups
@@ -2394,11 +2396,11 @@ class Web:
     def _labelers(self, acct: Account, sess: Session) -> str:
         p = acct.p
         rows = "".join(
-            f"<tr><td>{_e(lb['name'] or lb['identity'][:16] + '…')}<br><span class=muted>{_e(lb['location'])}"
+            f"<tr><td>{_e(lb['name'] or short_text(lb['identity']))}<br><span class=muted>{_e(lb['location'])}"
             f"</span></td><td>{button(sess, 'unlabeler', 'Remove', '/app/settings/labels', identity=lb['identity'])}</td></tr>"
             for lb in p.labelers())
         reports = "".join(
-            f"<tr><td>{_e(r['name'] or r['from'][:16] + '…')}<br><span class=muted>{_e(r['reason'])}"
+            f"<tr><td>{_e(r['name'] or short_text(r['from']))}<br><span class=muted>{_e(r['reason'])}"
             f"{': ' + _e(r['note']) if r['note'] else ''}</span></td><td>"
             + (f"<a href='/app/post/{urllib.parse.quote(r['subject'])}'>The post</a>" if r["subject"].startswith("c1o")
                else f"<a href='/app/people/{urllib.parse.quote(r['subject'])}'>The account</a>")
@@ -2414,6 +2416,17 @@ class Web:
                 + f"<input type=hidden name=on value={'0' if labeling else '1'}>"
                 + f"<button>{'Stop labeling' if labeling else 'Label posts myself'}</button></form>"
                 + (f"<h2>Reports to you</h2><table>{reports}</table>" if reports else ""))
+
+    def who(self, iid: bytes | None, name: str = "") -> str:
+        """What to call someone in a list (`coulomb.mentions.short_name`): their name if
+        given, else @their site here, else a short tag."""
+        from coulomb.mentions import short_name
+
+        return short_name(iid, name, self.host.site_name) if iid else name
+
+    def here_host(self) -> str | None:
+        """This server's host name (someone's site here is @name, not @name@host)."""
+        return urllib.parse.urlsplit(self.public).hostname
 
     def local_names(self) -> dict[str, str]:
         """{identity: site name} of the accounts on this server's host."""

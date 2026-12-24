@@ -379,7 +379,7 @@ class Gallery:
         comments = [c for c in self._linking(ON, e.id, COMMENT) if not (skip and skip(c.id))
                     and not self._author_hid(e, c)]
         far = getattr(e, "stranger", False)
-        out = {"id": e.id, "owner": e.owner, "name": self._stranger_name(e.owner) if far else self.host.name(e.owner),
+        out = {"id": e.id, "owner": e.owner, "name": self._stranger_name(e.owner) if far else self._name(e.owner),
                "created": e.created, "stranger": far, "url": None if isinstance(e, Sealed) else self.url(e.id, getattr(e, "locations", ())),
                "caption": rec.get("text") if isinstance(rec.get("text"), str) else "",
                "cover": self._image(imgs[cover], looks[cover]) if imgs else None, "count": len(imgs),
@@ -467,7 +467,7 @@ class Gallery:
 
         def one(c) -> dict:
             far = getattr(c, "stranger", False)
-            return {"id": c.id, "owner": c.owner, "name": self._stranger_name(c.owner) if far else self.host.name(c.owner),
+            return {"id": c.id, "owner": c.owner, "name": self._stranger_name(c.owner) if far else self._name(c.owner),
                     "created": c.created, "text": c.record.get("text") or "", "mine": c.owner == self.me,
                     "at": {h: identity_text(i) for h, i in at_map(c.record).items()}, "edited": _edited(c),
                     "stranger": far, "reactions": self.reactions(c.id, skip, more=more and not far),
@@ -525,6 +525,11 @@ class Gallery:
     def _stranger_name(self, owner: bytes, locs=()) -> str:
         mb = self._microblog()
         return mb.stranger_name(owner, locs) if mb is not None else self.host.name(owner)
+
+    def _name(self, owner: bytes) -> str:
+        """Theirs, or a short one when their profile isn't held (microblog's `shown_name`)."""
+        mb = self._microblog()
+        return mb.shown_name(owner) if mb is not None else self.host.name(owner)
 
     def _lookups(self):
         from coulomb.sync import LookupCache

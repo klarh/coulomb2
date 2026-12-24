@@ -19,6 +19,7 @@ from __future__ import annotations
 import sys
 import threading
 import time
+import urllib.parse
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -82,6 +83,8 @@ class Directory:
             repo = Repo.open(self.dir) if Repo.has_keys(self.dir) else \
                 Repo.new(self.dir, [where], label="directory")[0]
             self.app = App(repo, self.fetcher)
+            self.app.local_name = self.host.site_name  # (someone here: @name, when their profile isn't read yet)
+            self.app.here = urllib.parse.urlsplit(self.host.sites_url).hostname
             if self.with_gallery:
                 from gallery.part import attach
 
