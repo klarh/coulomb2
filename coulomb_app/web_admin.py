@@ -287,6 +287,15 @@ class Admin:
             for i in self.web.host.invites())
         pending = (f"<h2>Unused invites</h2><table><tr><th>Name</th><th>Made by</th><th>Made</th><th>Expires</th>"
                    f"<th>Note</th><th></th></tr>{rows}</table>") if rows else "<p class=muted>No unused invites.</p>"
+        used = "".join(
+            f"<tr><td><a href='/app/people/{_e(identity_text(i['iid']))}'>{_e(i['site'])}</a></td>"
+            f"<td>{stamp(i['used'])}</td>"
+            f"<td>{_e(identity_text(i['by'])[:16] + '…') if i.get('by') else 'operator'}</td>"
+            f"<td>{stamp(i['at']) if i.get('at') else ''}</td><td>{_e(i.get('note') or '')}</td></tr>"
+            for i in self.web.host.used_invites())
+        if used:
+            pending += (f"<h2>Used invites</h2><table><tr><th>Site</th><th>Used</th><th>Made by</th><th>Made</th>"
+                        f"<th>Note</th></tr>{used}</table>")
         return shown + form + pending
 
     def _make_invite(self, me: bytes | None, sess: Session | None, form: dict) -> None:

@@ -360,7 +360,8 @@ def test_the_servers_numbers_for_owners_and_admins(hosted):
     mod.grant(None, alice, "admin")
     status, page = a.get("/app/admin/server")
     assert status == 200 and "href=/app/admin/server class=on" in page
-    assert "<div class=chart><h3>Requests</h3>" in page and "<polyline class=line" in page
+    # (a line, or a mark for a lone minute: run alone, every request is in this one)
+    assert "<div class=chart><h3>Requests</h3>" in page and re.search(r"<(polyline|rect) class=line", page)
     assert "<td>request area=app/post method=POST</td>" in page and "<svg class=dist" in page
     assert "style=" not in page.split("<main", 1)[1]  # (no inline styles: the CSP has none)
 
@@ -423,6 +424,15 @@ def test_admins_make_invites_from_the_web(hosted):
     assert "name=code" in page
     dana.post("/app/signup", name="dana", password="dana's password", code=link.split("/app/join/")[1].split("?")[0])
     assert host.kv.getc("host", "site/dana") is not None and len(host.invites()) == 1
+
+    # used: which invite made which site, and when
+    used = host.used_invites()[0]  # (the newest: alice came in by one too)
+    dana_iid = host.kv.getc("host", "site/dana")["iid"]
+    assert used["ref"] == made["ref"] and used["site"] == "dana" and used["iid"] == dana_iid
+    assert used["by"] == me and used["note"] == "my sister" and used["used"] >= made["at"]
+    _, page = alice.get("/app/admin/invites")
+    assert "<h2>Used invites</h2>" in page and f"href='/app/people/{identity_text(dana_iid)}'>dana</a>" in page
+    assert page.count("my sister") == 1  # (no longer among the unused)
 
 
 def test_only_admins_make_invites(hosted):

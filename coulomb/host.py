@@ -246,7 +246,8 @@ class SiteFiles:
 
 
 class Host(Service):
-    """Keys in the "host" namespace: "inv/<hash>" an unused invite,
+    """Keys in the "host" namespace: "inv/<hash>" an unused invite, "used/<ref>"
+    one used (and by whom: `used_invites`),
     "site/<name>" {"iid", "claim": {"wid", "key"}, "seen": [gen, rev],
     "bytes"}, "iid/<hex>" the identity's site name. A site's files are in
     the namespace "site/<name>", by path. A renamed site keeps its files
@@ -357,6 +358,13 @@ class Host(Service):
         code), "name", "at", "until", "by", "note"}] (what's known of each)."""
         out = [{"ref": k[4:20], **v} for k, v in self.kv.scanc(self.NS, "inv/")]
         return sorted(out, key=lambda i: i.get("at") or 0, reverse=True)
+
+    def used_invites(self, n: int = 200) -> list[dict]:
+        """The invites used, most recently first (the last `n`): [{"ref", "name" (what it was
+        for, or None), "at", "until", "by", "note", "used" (when), "site" (the site it made,
+        as it's called now), "iid"}]."""
+        out = [{"ref": k[5:], **v, "site": self.public_name(v["site"])} for k, v in self.kv.scanc(self.NS, "used/")]
+        return sorted(out, key=lambda i: i.get("used") or 0, reverse=True)[:n]
 
     def revoke_invite(self, ref: str) -> dict | None:
         """Take back an unused invite by its `ref` (as `invites` gives it): its
@@ -518,6 +526,8 @@ class Host(Service):
                 self.kv.putc(self.NS, "inv/" + _h(code), inv, max(left, 1))  # (not spent)
             raise ServiceError(f"the name {name} is taken")
         self.kv.put(self.NS, "iid/" + iid.hex(), name.encode())
+        if inv is not None:  # (whose invite became which site: Moderation → Invites)
+            self.kv.putc(self.NS, "used/" + _h(code)[:16], {**inv, "used": self.clock(), "site": name, "iid": iid})
         return {"location": self.site_url(name), "name": name}
 
     def _authority(self, name: str, site: dict):
