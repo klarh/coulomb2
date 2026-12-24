@@ -37,7 +37,7 @@ from coulomb.ids import (
     parse_object,
     unb32,
 )
-from coulomb.repo import SAME, DeviceRevoked, PublishConflict, Repo
+from coulomb.repo import SAME, DeviceRevoked, PublishConflict, Repo, RepoError
 from coulomb.sync import SyncError, served_by
 from coulomb.transport import (
     FetchError,
@@ -1186,6 +1186,17 @@ class Profile(ChatAPI, MicroblogAPI, GalleryAPI):
 
         m = self.movers
         return archive.relink(self, m.known(), m.locate) if m is not None else 0
+
+    @api(read_only=True, needs="secret")
+    def check_recovery_key(self, recovery_key: str) -> bool:
+        """Whether it's one of the identity's current recovery keys (the policy it opens,
+        never anything signed or written: nothing about the identity changes). An old one,
+        already used, isn't told apart from a wrong one, nor which of several it is."""
+        try:
+            self.repo.recovery_signer(parse_recovery_key(recovery_key))
+        except (ValueError, RepoError):
+            return False
+        return True
 
     @api(needs="secret")
     def replace_controller(self, recovery_key: str):

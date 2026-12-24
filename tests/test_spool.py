@@ -174,7 +174,9 @@ def test_metrics_stay_finite():
         metrics.observe("t", 1, x=i)
         metrics.count("c", x=i)
     s = metrics.snapshot()
-    assert len(s["hists"]) == len(s["counters"]) == metrics.MAX_SERIES + 1
+    # (only its own: other tests' threads may still be measuring)
+    assert len([h for h in s["hists"] if h[0] == "t"]) == len([c for c in s["counters"] if c[0] == "c"]) \
+        == metrics.MAX_SERIES + 1
     assert {_area({"/host": 1}, f"/{w}/{i}") for w in ("zz", "app", "host", "s") for i in range(50)} == {
         "other", "app/other", "host", "s"}
     metrics.reset()

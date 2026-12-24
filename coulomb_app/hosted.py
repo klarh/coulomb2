@@ -270,6 +270,7 @@ class Account:
         self.site = ""
         # (the parts': chat's unread count and last receive, social's recent reactions; in memory)
         self.unread = 0
+        self.key_checks = None  # (its recovery key checks' rate: Web._check_key)
         self.unseen = 0  # (the social part's: notifications since they were last looked at)
         self.dots: dict[str, int] = {}  # (other parts' new things: {their nav link: how many}; Part.alert)
         self.received = 0.0
@@ -370,6 +371,7 @@ class Account:
 
 
 VISITOR_LOOKUPS = (6, 3)  # (handle lookups from one address not signed in: a minute, at once)
+KEY_CHECKS = (5, 5)  # (recovery key checks one account may make: a minute, at once)
 VISITOR_SEARCHES = (12, 4)  # (searches from one address not signed in: a minute, at once)
 
 
@@ -1165,6 +1167,7 @@ class Web:
             "devices/backup": (lambda: self._box_backup(acct, sess), None),
             "devices/restore": (lambda: self._restore_box(acct, form), None),
             "devices/controller": (lambda: self._take_over(acct, sess, form), None),
+            "devices/check-key": (lambda: self._check_key(acct, form), None),
             "devices/signing": (lambda: self._set_signing(acct, sess, form), None),
             "password": (lambda: self._change_password(acct, sess, form), None),
             "archive/import": (lambda: self._import_archive(acct, form, files), None),
@@ -1195,7 +1198,7 @@ class Web:
             out = do()
             if cid:
                 self._done(acct.name, cid)
-            if route not in ("refresh", "devices/code", "devices/cancel", "password"):
+            if route not in ("refresh", "devices/code", "devices/cancel", "devices/check-key", "password"):
                 if self.publish_delay is None:
                     acct.p.flush()  # (publishing trouble is shown as the status; the background retries)
                 else:
@@ -2457,6 +2460,11 @@ class Web:
                 + f"<form method=post action=/app/devices/restore>{csrf(sess)}{back}"
                 "<label>Box backup key <input name=key required autocomplete=off></label>"
                 "<button>Restore my box</button></form>"
+                "<h2>Check your recovery key</h2><p class=muted>Only when you choose to: this server never "
+                "asks for it otherwise. Nothing changes, and it isn't kept.</p>"
+                f"<form method=post action=/app/devices/check-key>{csrf(sess)}{back}"
+                "<label>Recovery key <input name=key required autocomplete=off spellcheck=false "
+                "autocapitalize=none></label><button>Check</button></form>"
                 "<h2>Lost the device you started on?</h2><p class=muted>It holds your identity's controller key. "
                 "Your recovery key makes this device the controller instead: every other device is cut off "
                 "after what it already published, and has to be added again.</p>"
@@ -2505,6 +2513,17 @@ class Web:
         got = acct.p.set_signing(form.get("preset", ""), form.get("key", ""))
         sess.recovery = got["recovery"]
         return {"go": "/app/recovery", "flash": "Your signatures changed: this device has new keys."}
+
+    @staticmethod
+    def _check_key(acct: Account, form: dict) -> str:
+        """Settings → Devices: whether a recovery key works, a few a minute (KEY_CHECKS)."""
+        if acct.key_checks is None:
+            acct.key_checks = handles_mod.Rate(KEY_CHECKS[0] / 60, KEY_CHECKS[1], kind="recovery.check")
+        if not acct.key_checks.take():
+            raise ValueError("Too many checks: wait a minute.")
+        if not acct.p.check_recovery_key(form.get("key", "")):
+            raise ValueError("That isn't one of your current recovery keys.")
+        return "That's a working recovery key. Keep it safe and offline."
 
     @staticmethod
     def _take_over(acct: Account, sess: Session, form: dict) -> dict:
