@@ -125,6 +125,11 @@ class Links:
         """Where the card's author's name links to (None: not linked)."""
         return None
 
+    def unchecked(self, c: dict) -> str:
+        """Why the card's author is drawn as unchecked (C.P.7: recovered without their recovery
+        key), for this reader; "": not."""
+        return ""
+
     def circle(self, c: dict) -> str | None:
         """Where a circle post's circle links to (None: not linked)."""
         return None
@@ -200,7 +205,8 @@ def card_html(c: dict, links: Links, nested: bool = False, tree: bool = False, f
         return f'<article class="card gone" id="p-{esc(c["id"])}">Hidden: {why}</article>'
     # (microformats2 classes: h-entry, its author, link, time, text and photos, so IndieWeb
     # tools read a page as posts: webmention receivers, feed readers, Brid.gy)
-    meta = [f'<b>{a(links.person(c), esc(c["name"]), "p-author h-card")}</b>',
+    warn = links.unchecked(c)
+    meta = [f'<b{f" title=\"{esc(warn)}\"" if warn else ""}>{a(links.person(c), esc(c["name"]), "p-author h-card")}</b>',
             a(links.post(c["id"]), links.when(c.get("created")), "u-url")]
     if c.get("edited"):
         meta.append("edited")
@@ -285,7 +291,8 @@ def card_html(c: dict, links: Links, nested: bool = False, tree: bool = False, f
         parts.append(acts)
     post = look.get("post") or {}
     shown = {k: v for k, v in post.items() if (k, v) in (("weight", "glance"), ("weight", "article"), ("feature", True))}
-    cls = " ".join(["card", *(["mine"] if c.get("mine") else []), *([c["kind"]] if c.get("kind") == "article" else []),
+    cls = " ".join(["card", *(["mine"] if c.get("mine") else []), *(["unchecked"] if warn else []),
+                    *([c["kind"]] if c.get("kind") == "article" else []),
                     *look_classes(shown, "l-"), *(["short"] if short else []), "h-entry"])
     return (f'<article class="{cls}" id="p-{esc(c["id"])}">{links.avatar(c)}'
             f'<div class=body>{"".join(parts)}</div></article>')
@@ -461,6 +468,8 @@ details.branch .replies>details.branch{padding-left:1.3rem;margin-left:-.1rem}
 details.branch article.card{padding:.6rem 0}.more{font-size:.85rem;padding:.2rem 0 .6rem}
 details.branch:only-child>summary{display:none}.replies:has(>details.branch:only-child){margin-left:0;border-left:0}
 details.branch .replies>details.branch:only-child{padding-left:0;margin-left:0}
+.card.unchecked>.avatar,.card.unchecked .p-author,.profile.unchecked .avatar,.profile.unchecked h2{outline:2px solid var(--err);outline-offset:2px;border-radius:.3rem}
+.unchecked-note{border:2px solid var(--err);border-radius:.5rem;padding:.4rem .8rem;margin:.6rem 0}
 .post-thread{border-bottom:1px solid var(--line)}.post-thread>article.card,.post-thread>.repost>article.card{border-bottom:none}
 .post-thread>.tree{margin:-.5rem 0 .6rem 1.05rem;border-left:2px solid var(--line)}.post-thread>.tree>.more{padding-left:1.3rem}
 img.l-fit-square,img.l-fit-4x5,img.l-fit-16x9{object-fit:cover;width:100%;height:auto;max-height:none}

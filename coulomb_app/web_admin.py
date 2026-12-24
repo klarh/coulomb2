@@ -111,6 +111,8 @@ class Admin:
             return self._kept(me, route[len("admin/kept/"):])
         elif route == "admin/invites" and self.mod.can(me, "invite"):  # (owners and admins)
             body = self._invites(sess)
+        elif route == "admin/resets" and self.mod.can(me, "staff"):  # (owners and admins)
+            body = self._resets(sess)
         elif route == "admin/server" and self.mod.can(me, "staff"):  # (owners and admins)
             from . import web_metrics
 
@@ -119,6 +121,7 @@ class Admin:
             return 404, {"Content-Type": "text/plain"}, b"not found"
         shown = TABS + ((("admin/limits", "Limits"),) if self.mod.can(me, "limits") else ()) \
             + ((("admin/invites", "Invites"),) if self.mod.can(me, "invite") else ()) \
+            + ((("admin/resets", "Resets"),) if self.mod.can(me, "staff") and self.web.standin_offer != "off" else ()) \
             + ((("admin/server", "Server"),) if self.mod.can(me, "staff") else ())
         tabs = "".join(f"<a href=/app/{r}{' class=on' if r == route else ''}>{label}</a>" for r, label in shown)
         return page(sess, "Moderation", f"<nav class=tabs>{tabs}</nav>{body}", wide=True)
@@ -145,6 +148,8 @@ class Admin:
                 return f"report <code>{_e(sid.decode())}</code>"
             if kind == "invite":
                 return f"an invite for <b>{_e(s['name'])}</b>" if s.get("name") else "an invite (any name)"
+            if kind == "site":
+                return f"the site <b>{_e(s['name'])}</b>"
             if kind == "group":
                 gid = sid.decode()
                 name = _e(s.get("name") or gid)
@@ -244,9 +249,19 @@ class Admin:
 
     def _staff(self, sess: Session, me: bytes | None) -> str:
         admin = self.mod.can(me, "staff")
+        owner = self.mod.role(me) == "owner"
+
+        def held(s) -> str:  # (C.P.7: recovered without their recovery key: no powers until trusted)
+            if self.mod.held(s["iid"]) is None:
+                return ""
+            return (" <span class=err>· held: recovered without their recovery key</span> "
+                    + (button(sess, "admin/trust-recovery", "Trust it", "/app/admin/staff",
+                              identity=identity_text(s["iid"]), confirm="Trust their recovery for this server?")
+                       if owner else ""))
+
         rows = "".join(
             f"<tr><td><a href='/app/people/{urllib.parse.quote(identity_text(s['iid']))}'>"
-            f"<code>{identity_text(s['iid'])[:24]}…</code></a></td><td>{s['role']}</td><td>"
+            f"<code>{identity_text(s['iid'])[:24]}…</code></a></td><td>{s['role']}{held(s)}</td><td>"
             + (button(sess, "admin/revoke", "Remove", "/app/admin/staff", identity=identity_text(s["iid"]),
                       confirm="Remove them from the staff?")
                if admin and s["role"] != "owner" else "") + "</td></tr>" for s in self.mod.staff())
@@ -258,6 +273,42 @@ class Admin:
                      "<label>Role <select name=role><option>moderator</option><option>admin</option></select></label>"
                      "<button>Add</button></form>")
         return f"<table>{rows}</table>{grant}"
+
+    def _resets(self, sess: Session) -> str:
+        """Resets of accounts the server stands in for (coulomb_app.standin): start one (its link
+        shown once), and those waiting, each cancellable."""
+        made, sess.reset_link = sess.reset_link, None
+        shown = ("<section class=mod-item><h2>Reset link</h2><p>Send it to the person, once you're sure it's "
+                 f"them. It works once, from the day it takes effect.</p>{copyable(made, 'pre')}</section>"
+                 if made else "")
+        form = (f"<form method=post action=/app/admin/reset>{csrf(sess)}"
+                "<input type=hidden name=back value=/app/admin/resets>"
+                "<label>Site name <input name=name maxlength=32 required autocapitalize=none></label>"
+                "<label>Reason <input name=reason maxlength=200 required></label>"
+                "<button>Start a reset</button></form>")
+        rows = "".join(
+            f"<tr><td>{_e(name)}</td><td>{stamp(int(r['due'] * 1000))}</td><td>"
+            + button(sess, "admin/reset-cancel", "Cancel", "/app/admin/resets", name=name) + "</td></tr>"
+            for name, r in self.web.stand.resets())
+        waiting = (f"<h2>Waiting</h2><table><tr><th>Site</th><th>Takes effect</th><th></th></tr>{rows}</table>"
+                   if rows else "")
+        return shown + "<h2>Resets</h2>" + form + waiting
+
+    def _start_reset(self, me: bytes | None, sess: Session | None, form: dict) -> None:
+        if sess is None or not self.mod.can(me, "staff"):
+            raise ModerationError("only admins reset accounts")
+        name = form.get("name", "").strip().lower()
+        if not form.get("reason", "").strip():
+            raise ModerationError("say why")
+        try:
+            sess.reset_link = self.web.stand.start(name, me, form["reason"].strip())
+        except ValueError as e:
+            raise ModerationError(str(e)) from None
+
+    def _cancel_reset(self, me: bytes | None, form: dict) -> None:
+        if not self.mod.can(me, "staff"):
+            raise ModerationError("only admins reset accounts")
+        self.web.stand.cancel(form.get("name", ""), me, "cancelled by staff")
 
     def _invites(self, sess: Session) -> str:
         """A new invite's link (shown once: it isn't kept), a form for another, and the unused ones."""
@@ -454,6 +505,10 @@ class Admin:
             "admin/revoke": (lambda: mod.grant(me, parse_identity(form.get("identity", "")), None), "Removed."),
             "admin/invite": (lambda: self._make_invite(me, sess, form), "Invite made."),
             "admin/uninvite": (lambda: self._revoke_invite(me, form), "Invite revoked."),
+            "admin/reset": (lambda: self._start_reset(me, sess, form), "Reset started."),
+            "admin/trust-recovery": (lambda: mod.trust_recovery(me, parse_identity(form.get("identity", ""))),
+                                     "Trusted."),
+            "admin/reset-cancel": (lambda: self._cancel_reset(me, form), "Reset cancelled."),
             **(self.limits.actions(me, form) if mod.can(me, "limits") else {}),
             "limits/invite": (lambda: self.limits.make_invite(acct, sess, form), "Invite made."),
             "notices/appeal": (lambda: mod.report("appeal", {"kind": "decision", "decision": form.get("id", "")},

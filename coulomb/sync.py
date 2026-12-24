@@ -72,7 +72,10 @@ def served_by(data: bytes, base: str, seen, fetcher: Fetcher) -> dict:
     except (ValueError, KeyError, TypeError):
         return {}  # malformed: verify_identity says why
     served = {base: chain}
-    for loc in chain_locations(env, seen[0] if seen else 0) - {base}:
+    after = seen[0] if seen else 0
+    if seen and len(seen) > 5 and seen[5]:  # (an override of a self-recovery may come: from there, C.P.7)
+        after = min(after, seen[5][0] - 1)
+    for loc in chain_locations(env, after) - {base}:
         try:
             other = fetcher.get(loc + layout.IDENTITY, mutable=True)
             theirs = [recovery_digest(e) for e in decode(other, ENVELOPE_MAX)["chain"]] if other else []

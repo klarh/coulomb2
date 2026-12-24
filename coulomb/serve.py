@@ -689,6 +689,10 @@ CONFIG = {
             "visitor_lookups_burst": ("web_visitor_lookups_burst", int),
             "visitor_searches_minute": ("web_visitor_searches_minute", int),
             "visitor_searches_burst": ("web_visitor_searches_burst", int),
+            "unchecked_days": ("web_unchecked_days", float), "unchecked_posts": ("web_unchecked_posts", int),
+            "unchecked_gap_hours": ("web_unchecked_gap_hours", float),
+            "unchecked_staff_fades": ("web_unchecked_staff_fades", bool),
+            "standin": ("web_standin", str), "standin_wait_days": ("web_standin_wait_days", float),
             "pyodide": ("web_pyodide", str), "archive_opener": ("archive_opener", str)},
     "tls": {"cert": ("tls_cert", str), "key": ("tls_key", str)},
     "apns": {"key": ("apns_key", str), "key_id": ("apns_key_id", str), "team": ("apns_team", str),
@@ -898,6 +902,22 @@ def parse_args(argv=None):
                    help="searches someone not signed in may make from one address, a minute; 0: none")
     p.add_argument("--web-visitor-searches-burst", type=int, default=4, metavar="N",
                    help="... and at once")
+    p.add_argument("--web-unchecked-days", type=float, default=14, metavar="DAYS",
+                   help="someone recovered without their recovery key is marked for those who don't follow "
+                        "them until this long has passed...")
+    p.add_argument("--web-unchecked-posts", type=int, default=10, metavar="N",
+                   help="... and they've posted this often since (those who follow them: until they trust it)")
+    p.add_argument("--web-unchecked-gap-hours", type=float, default=24, metavar="HOURS",
+                   help="... counting at most one post this often")
+    p.add_argument("--web-unchecked-staff-fades", action="store_true",
+                   help="staff recovered without their recovery key get their powers back once it fades as "
+                        "above, not only when an owner trusts it")
+    p.add_argument("--web-standin", choices=("offer", "default", "off"), default="offer",
+                   help="sign-up offers \"the server can stand in for me\" (a reset of the password and "
+                        "recovery key, by an admin), pre-chosen with default")
+    p.add_argument("--web-standin-wait-days", type=float, default=3, metavar="DAYS",
+                   help="a stand-in reset takes effect this long after an admin starts it (the account can "
+                        "cancel it meanwhile)")
     p.add_argument("--web-security-contact", metavar="URI", default=None,
                    help="/.well-known/security.txt's Contact (mailto:… or https://…)")
     p.add_argument("--web-pyodide", metavar="URL", default=None,
@@ -1688,7 +1708,9 @@ def main(argv=None):  # pragma: no cover -- a server entry point
                       texts=dict(x.split("=", 1) for x in a.web_text or () if "=" in x), pages=a.web_pages,
                       security_contact=a.web_security_contact,
                       visitor_lookups=(a.web_visitor_lookups_minute, a.web_visitor_lookups_burst),
-                      visitor_searches=(a.web_visitor_searches_minute, a.web_visitor_searches_burst), **extra)
+                      visitor_searches=(a.web_visitor_searches_minute, a.web_visitor_searches_burst),
+                      unchecked=(a.web_unchecked_days, a.web_unchecked_posts, a.web_unchecked_gap_hours),
+                      unchecked_staff_fades=bool(a.web_unchecked_staff_fades), standin=a.web_standin, standin_wait_days=a.web_standin_wait_days, **extra)
         except ValueError as e:
             raise SystemExit(f"coulomb-serve: --web-apps: {e}") from None
         print(f"\nin a browser (no app needed): {a.public_url}app/", flush=True)

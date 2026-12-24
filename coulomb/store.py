@@ -406,7 +406,8 @@ class Store:
 
     def last_seen(self, iid):
         """(gen, rev, digest, revoked admin keys of that generation, digest of
-        the latest recovery event) or None. (Shared: don't change it.)"""
+        the latest recovery event, (position, prev) of the first self-recovery
+        (C.P.7) or None) or None. (Shared: don't change it.)"""
         self._identities_fresh()
         if iid in self._seen:
             return self._seen[iid]
@@ -416,14 +417,17 @@ class Store:
             extra = decode(r[3]) if r[3] else []
             if isinstance(extra, list):  # before recovery chains: just the revoked keys
                 extra = {"revoked": extra, "chain": None}
-            out = (r[0], r[1], r[2], extra["revoked"], extra["chain"])
+            anchor = extra.get("anchor")
+            out = (r[0], r[1], r[2], extra["revoked"], extra["chain"], tuple(anchor) if anchor else None)
         self._seen[iid] = out
         return out
 
     def save_identity(self, auth, keep_file: bool = True):
+        anchor = list(auth.anchor) if auth.anchor else None
         self.db.execute("INSERT OR REPLACE INTO identities VALUES(?,?,?,?,?)",
                         (auth.id, auth.gen, auth.rev, auth.digest,
-                         encode({"revoked": sorted(auth.revoked), "chain": auth.chain})))
+                         encode({"revoked": sorted(auth.revoked), "chain": auth.chain, "anchor": anchor})))
+        self._note_unchecked(auth)
         self.log("identity", None, auth.id)
         self._seen.pop(auth.id, None)
         self._verified.pop(auth.id, None)
@@ -431,6 +435,38 @@ class Store:
             data = encode(auth.envelope)
             self.write_file(self.prefix(auth.id) + layout.IDENTITY, data)
             self.remember_authority(auth.id, data, auth)
+
+    def _note_unchecked(self, auth) -> None:
+        """When this store first saw the identity's latest self-recovery (C.P.7): the time
+        that counts, not the event's own (its owner chooses that). Device state, so a
+        rebuilt index keeps it."""
+        import time
+
+        name = "unchecked/" + auth.id.hex()
+        last = auth.unchecked[-1] if auth.unchecked else None
+        cur = self.state(name)
+        if last is None:
+            if cur is not None:
+                self.set_state(name, None)
+        elif not (isinstance(cur, dict) and cur.get("digest") == last["digest"]):
+            self.set_state(name, {"digest": last["digest"], "seen": int(time.time() * 1000), "posts": 0,
+                                  "counted": 0, "last": None})
+
+    def unchecked(self, iid: bytes) -> dict | None:
+        """The identity's latest self-recovery as this store saw it: {"digest", "seen" (ms,
+        when first seen here), "posts", "counted" (ms), "last"} (None: none)."""
+        got = self.state("unchecked/" + iid.hex())
+        return got if isinstance(got, dict) else None
+
+    def count_unchecked_post(self, iid: bytes, post: bytes, gap_ms: int, now: int) -> dict | None:
+        """Count `post` (one made since the self-recovery) toward it, if it's been at least
+        `gap_ms` since the last one counted here: posts in a burst count once."""
+        u = self.unchecked(iid)
+        if u is None or u.get("last") == post or (u.get("counted") and now - u["counted"] < gap_ms):
+            return u
+        u = {**u, "posts": u["posts"] + 1, "counted": now, "last": post}
+        self.set_state("unchecked/" + iid.hex(), u)
+        return u
 
     def remember_authority(self, iid: bytes, data: bytes, auth) -> None:
         """`auth` was verified from `data`, the identity file this store holds for `iid`."""

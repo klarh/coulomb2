@@ -167,6 +167,20 @@ def _github_form(sess, action: str, title: str, label: str, list_it: bool = Fals
 APPS = ("social", "chat", "gallery")  # (the parts a static app can have; social and chat always)
 
 
+class _NoStandIn:
+    @staticmethod
+    def on(name) -> bool:
+        return False
+
+    @staticmethod
+    def kept(name, keys):
+        return keys
+
+    @staticmethod
+    def pending(name):
+        return None
+
+
 class StaticWeb(Web):
     def __init__(self, client: Client, apps=APPS):
         # (none of the server's: no accounts directory, sessions, content host, moderation)
@@ -182,6 +196,10 @@ class StaticWeb(Web):
         self._done_ids: dict = {}
         self.fetcher, self.net = client.fetcher, client.service_net
         self.admin = _NoAdmin()
+        self.stand, self.standin_offer = _NoStandIn(), "off"  # (no server to stand in)
+        from .hosted import UNCHECKED
+
+        self.unchecked = UNCHECKED
         import threading
 
         self.lock = threading.Lock()
@@ -201,6 +219,9 @@ class StaticWeb(Web):
         self.sess = Session("me", "static", b"")
         self.joining: dict | None = None  # (join_with_code's answer, shown until the grant comes)
         self.retry_at, self.backoff = 0.0, RETRY_S[0]
+
+    def _recovery_forms(self, acct, sess) -> str:
+        return ""  # (a new recovery key by this browser, with the passphrase: not yet)
 
     # --- the account ------------------------------------------------------------------------
 

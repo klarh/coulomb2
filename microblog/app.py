@@ -74,6 +74,8 @@ OWN_TYPES = (SETTINGS, MUTE, DRAFT, LABELER)  # (in the own box: `_mine`)
 from . import render
 from .text import FEATURES
 from .render import FEED_DEPTH, FEED_WIDTH, HEART, TREE_DEPTH
+
+UNCHECKED_GAP_S = 86400  # (C.P.7: posts since a self-recovery count at most once this often; a server sets it)
 from .views import HEADER, RANK_TABLE, make_engine, post_path
 
 DAY_MS = 86_400_000
@@ -131,6 +133,7 @@ class Microblog:
         self._mentions: tuple | None = None  # (what it was built from, the handles' Index)
         self.lookup_handle = None  # (others' handles, looked up: coulomb.handles.Checker.lookup; a server's)
         self._more_cache: dict[bytes, tuple[float, list]] = {}
+        self._unchecked_seen: dict[bytes, tuple] = {}  # (owner: (when, evidence, identity seen))
         self._stranger_locs: dict[bytes, list[str]] = {}  # (where the query service said they live)
         from coulomb.sync import LookupCache
 
@@ -1585,6 +1588,29 @@ class Microblog:
                     max(0, len(kids) - FEED_WIDTH))
         return render.threaded(cards, tree_of)
 
+    def unchecked(self, owner: bytes) -> dict | None:
+        """The evidence for drawing `owner` as unchecked (C.P.7: their latest recovery was made
+        by their own device, not with their recovery key): {"digest" (hex: what a reader
+        trusts), "seen" (ms, first seen here), "posts" (counted since, at most one each
+        UNCHECKED_GAP_S, as they came here)}; None: nothing to draw. Each reader decides."""
+        import time
+
+        now, seen = time.monotonic(), self.store.last_seen(owner)
+        hit = self._unchecked_seen.get(owner)
+        if hit is not None and now - hit[0] < 5 and hit[2] == seen:  # (a new identity file: asked again)
+            return hit[1]
+        u = self.store.unchecked(owner)
+        if u is not None:
+            newest = self.page_by(owner, 1)[0]
+            d = self.engine.get("microblog.card-data@1", newest[0]) if newest else None
+            if d is not None and (d.get("created") or 0) >= u["seen"]:
+                u = self.store.count_unchecked_post(owner, newest[0], UNCHECKED_GAP_S * 1000, int(time.time() * 1000))
+            u = {"digest": u["digest"].hex(), "seen": u["seen"], "posts": u["posts"]}
+        if len(self._unchecked_seen) > 4096:
+            self._unchecked_seen.clear()
+        self._unchecked_seen[owner] = (now, u, seen)
+        return u
+
     def posts_by(self, owner: bytes, n: int = 50) -> list[bytes]:
         """One account's newest posts and reposts (that this store holds)."""
         return self.page_by(owner, n)[0]
@@ -1654,6 +1680,8 @@ class Microblog:
         out.update(kind=d["kind"], name=self.name(self.me) if d["owner"] == self.me else d["name"],
                    created=d["created"] or 0,
                    avatar=object_text(self._avatar_id(d["owner"])) if self._avatar_id(d["owner"]) else None)
+        if (u := self.unchecked(d["owner"])) is not None:
+            out["unchecked"] = u
         if d["kind"] == "repost":
             out["target"] = self.card(d["target"], nested, viewer) if d["target"] else None
             return out

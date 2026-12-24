@@ -47,6 +47,19 @@ coulomb_web_visitor_lookups_minute: 6
 coulomb_web_visitor_lookups_burst: 3
 coulomb_web_visitor_searches_minute: 12  # (searches, likewise)
 coulomb_web_visitor_searches_burst: 4
+# Someone recovered without their recovery key (by their own device) is marked for those who
+# don't follow them until both: this many days, and this many posts at least this many hours
+# apart. Their followers: until each trusts it.
+coulomb_web_unchecked_days: 14
+coulomb_web_unchecked_posts: 10
+coulomb_web_unchecked_gap_hours: 24
+# Staff recovered that way have no powers until an owner trusts it (Moderation › Staff); with
+# this, also once it fades as above.
+coulomb_web_unchecked_staff_fades: false
+# Sign-up's "The server can stand in for me" (an admin can reset the password and recovery
+# key): offer, default (pre-chosen) or off; a reset takes effect this many days after it starts.
+coulomb_web_standin: offer
+coulomb_web_standin_wait_days: 3
 coulomb_owners: []           # identities with every moderation power (/app/admin)
 coulomb_workers: 0           # N worker processes behind a router; 0 = one process
 coulomb_cdn: ""              # "cloudflare:ZONE_ID" or "bunny" (needs coulomb_cdn_token)

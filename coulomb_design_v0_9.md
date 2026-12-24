@@ -1360,6 +1360,46 @@ information.
 - **Disputes.** The same disputed state covers conflicts from C.P.3: two valid chains at
   your factor locations. That is a manual decision, never an automatic one.
 
+### C.P.7 Self-recovery: a lost recovery key, the controller still held (implemented)
+
+An owner who still holds the controller but has lost the recovery key can replace the
+commitment without it. A **self-recovery** event takes a recovery event's place in the chain:
+`{"t": "coulomb.self-recovery", "id", "n", "prev", "controller", "next", "sealed", "at", "sig"}`,
+signed by the current controller (domain `self-recovery`). It names the next controller and
+commits to a new policy, as a recovery does.
+
+- **Readers accept it, marked unchecked.** `VerifiedAuthority.unchecked` lists the
+  self-recoveries in the chain. Everything descended from one is unchecked until each reader
+  decides; a later proper recovery with the self-declared key doesn't change that.
+- **The original key wins.** A reader remembers the first self-recovery it holds (the
+  *anchor*: its position and `prev`, in `last_seen`). A chain whose event at that position is
+  a proper recovery with the same `prev`, meeting the commitment the self-recovery replaced,
+  is accepted even at a lower generation: the owner who finds their old key, or who never lost
+  it, takes the identity back from whoever held the controller. A reader holding the owner's
+  chain refuses the self-recovered one as a conflict.
+- **What readers are shown.** Each store records when it first saw the latest self-recovery
+  (its own clock, never the event's `at`, which its signer chose). The app marks the person:
+  a red outline on their picture and name, and on their profile the evidence ("recovered on
+  <date> without their recovery key") and *Trust it*, kept per reader. Those who follow them
+  see it until they trust it. Others see it until both a number of days and a number of posts
+  have passed (server config); posts count at most once per gap, as this store saw them
+  arrive, so a burst after months of silence counts once.
+- **Staff.** A staff member recovered this way has no powers until an owner trusts the
+  recovery for the server (logged); only if the operator chooses, also once it fades.
+- **The cost.** Whoever finds the original key later can still use it: the genesis only ever
+  committed to that key.
+
+### C.P.8 A server standing in (implemented: coulomb_app.standin)
+
+A sign-up choice on hosted servers. The policy is any one of two keys, the person's and the
+server's, and the server keeps a copy of the key the password unlocks; both sealed to a key
+derived from its service key. An owner or admin starts a reset (logged); it takes effect after
+a wait (3 days by default) during which the account's pages say so and can cancel it. Its
+one-time link sets a new password, and the server's key makes a proper recovery: readers see
+an ordinary recovery. The cost is plain: whoever holds the server's disk and key can open the
+account. Recovery may change the shape of the next policy (`shares`), which is how an account
+turns this on (with its recovery key) or off (with its password).
+
 ### C.P.6 What changes
 
 - **Genesis:** `recovery: {keys, k}` becomes `next: H(policy)`.

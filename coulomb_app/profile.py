@@ -362,12 +362,14 @@ class Profile(ChatAPI, MicroblogAPI, GalleryAPI):
         return {"id": self.pid, "name": self.settings.get("name", ""), "identity": identity_text(r.iid),
                 "location": r.authority.locations[0], "locations": list(r.authority.locations),
                 "device": b32(r.device_key), "admin": r.is_admin,
-                "publisher": r.is_publisher(), "signing": r.signing}
+                "publisher": r.is_publisher(), "signing": r.signing, "controller": r._holds_controller}
 
     # --- setting up --------------------------------------------------------------------------
 
-    def create(self, name: str, location: str, destinations: list[dict], bio: str | None = None) -> list[str]:
-        repo, rec = Repo.new(self.dir, [location], label="first device", **self._tiers())
+    def create(self, name: str, location: str, destinations: list[dict], bio: str | None = None,
+               shares: int = 1) -> list[str]:
+        """`shares`: recovery keys, any one of which recovers (a server standing in keeps one)."""
+        repo, rec = Repo.new(self.dir, [location], recovery=shares, label="first device", **self._tiers())
         self._app = self._new_app(repo)
         self._app.set_profile(name, bio)
         self._save(name=name, identity=identity_text(repo.iid), ready=True, destinations=[])
@@ -375,7 +377,7 @@ class Profile(ChatAPI, MicroblogAPI, GalleryAPI):
             self.add_destination(d)
         return [k.seed.hex() for k in rec]
 
-    def create_hosted(self, name: str, inv: dict, site: str, bio: str | None = None) -> list[str]:
+    def create_hosted(self, name: str, inv: dict, site: str, bio: str | None = None, shares: int = 1) -> list[str]:
         """A new identity whose site is on a content host, from an invite
         (`coulomb.host.parse_invite`): claim the site, and use the server's
         other roles (inbox, prekeys, sequencer: listed in the identity; push:
@@ -383,7 +385,7 @@ class Profile(ChatAPI, MicroblogAPI, GalleryAPI):
         sites = inv.get("sites") or inv["url"].rsplit("host/", 1)[0] + "s/"
         rec = self.create(name, f"{sites}{site}/", [
             {"kind": "host", "url": inv["url"], "key": b32(inv["key"]), "name": site, "invite": b32(inv["code"]),
-             "home": True, "sites": sites}], bio)
+             "home": True, "sites": sites}], bio, shares)
         if self.client.service_net is not None:
             self.repo.dm.net = self.client.service_net
         self.target(self._home()).claim()  # now: a used invite or a taken name shows at once
@@ -1223,6 +1225,39 @@ class Profile(ChatAPI, MicroblogAPI, GalleryAPI):
         repo = self.repo
         new = repo.set_signing(preset, [repo.recovery_signer(parse_recovery_key(recovery_key))])
         return {"recovery": [k.seed.hex() for k in new], "signing": repo.signing}
+
+    @api(read_only=True, needs="read")
+    def trusted_recoveries(self) -> list[str]:
+        """The self-recoveries (C.P.7; digests, hex) I've chosen to trust: their people aren't
+        marked unchecked for me."""
+        got = self.repo.store.state("trusted-recoveries")
+        return list(got) if isinstance(got, list) else []
+
+    @api(needs="secret")
+    def reshape_recovery(self, recovery_key: str, shares: int) -> dict:
+        """With a recovery key: a recovery (a new controller; everything else stays) whose next
+        policy is any one of `shares` new keys. Returns {"recovery": them (hex)}."""
+        if shares not in (1, 2):
+            raise ValueError("one or two recovery keys")
+        repo = self.repo
+        new = repo.recover([repo.recovery_signer(parse_recovery_key(recovery_key))], shares=shares)
+        return {"recovery": [k.seed.hex() for k in new]}
+
+    @api(needs="follow")
+    def trust_recovery(self, digest: str, on: bool = True):
+        """Trust (or no longer) someone's recovery made by their own device (C.P.7)."""
+        bytes.fromhex(digest)
+        got = [d for d in self.trusted_recoveries() if d != digest] + ([digest] if on else [])
+        self.repo.store.set_state("trusted-recoveries", got[-1000:])
+
+    @api(needs="secret")
+    def self_recover(self, shares: int = 1) -> dict:
+        """The recovery key is lost: this device, holding the controller, makes a new one by
+        itself (C.P.7). Others see the identity marked as recovered without its recovery key
+        until they trust it (or, for those who don't follow it, a while); the old key, if it's
+        ever found and used, undoes this. Returns {"recovery": the new keys (hex)}."""
+        new = self.repo.self_recover(shares)
+        return {"recovery": [k.seed.hex() for k in new]}
 
     @api(needs="follow")
     def follow(self, identity: str, location: str):

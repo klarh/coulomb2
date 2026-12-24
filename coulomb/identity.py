@@ -264,6 +264,25 @@ def make_recovery(iid: bytes, n: int, prev: bytes, policy: dict, controller: byt
     return {**body, "sigs": sorted(sigs)}
 
 
+SELF_RECOVERY = "coulomb.self-recovery"
+
+
+def make_self_recovery(iid: bytes, n: int, prev: bytes, controller: bytes, next_policy: dict,
+                       next_seeds: list[bytes], at: int, old_controller: SigningKey) -> dict:
+    """Self-recovery n (C.P.7): the current controller alone replaces the
+    recovery commitment (the recovery key is lost) and names the next
+    controller. Readers accept it, marked unchecked (`VerifiedAuthority.unchecked`),
+    and a recovery that meets the commitment it replaced overrides it."""
+    policy_leaves(next_policy)
+    body = {"t": SELF_RECOVERY, "id": iid, "n": n, "prev": prev, "controller": controller,
+            "next": policy_digest(next_policy), "sealed": seal_policy(next_policy, next_seeds), "at": at}
+    return {**body, "sig": old_controller.sign("self-recovery", body)}
+
+
+def is_self_recovery(ev) -> bool:
+    return isinstance(ev, dict) and ev.get("t") == SELF_RECOVERY
+
+
 def chain_locations(env: dict, after: int = 0) -> set[str]:
     """Location factors of the recovery events after position `after`: a
     reader must see each event served at these (C.P.3)."""
@@ -375,6 +394,7 @@ class VerifiedAuthority:
     revoked: frozenset = frozenset()  # admin keys revoked in this generation
     signer: bytes | None = None  # key that signed the authority (controller or an admin)
     chain: bytes | None = None  # digest of the latest recovery event (None: never recovered)
+    unchecked: tuple = ()  # self-recoveries in the chain (C.P.7), oldest first: ({"n", "digest", "at"}, ...)
     box: dict | None = None  # the identity's box key {"n", "suite", "pub", "tag", "prev"?: [n, tag], "stale"?: True} (C.B.2, C.K.3)
     services: list = field(default_factory=list)  # live services [{"kind", "url", "key"}] (C.B.9)
     aggregate: str | None = None  # consent to aggregation (C.A.1): None, "index" or "serve"
@@ -399,7 +419,16 @@ class VerifiedAuthority:
 
     @property
     def seen(self) -> tuple:
-        return (self.gen, self.rev, self.digest, sorted(self.revoked), self.chain)
+        return (self.gen, self.rev, self.digest, sorted(self.revoked), self.chain, self.anchor)
+
+    @property
+    def anchor(self) -> tuple | None:
+        """(position, prev) of the first self-recovery in the chain (C.P.7): what a recovery
+        meeting the commitment it replaced overrides."""
+        if not self.unchecked:
+            return None
+        n = self.unchecked[0]["n"]
+        return (n, self.envelope["chain"][n - 1]["prev"])
 
 
 def valid_location(u) -> bool:
@@ -487,8 +516,30 @@ def verify_identity(env, expected_id: bytes, last_seen=None, served=None) -> Ver
              "recovery chain does not match the generation")
     lgen = last_seen[0] if last_seen is not None else 0
     lchain = last_seen[4] if last_seen is not None and len(last_seen) > 4 else None
+    # C.P.7: the first self-recovery this reader holds is overridden by a recovery at its place
+    # that meets the commitment it replaced (the original recovery key wins)
+    anchor = last_seen[5] if last_seen is not None and len(last_seen) > 5 else None
+    overriding = bool(anchor) and len(chain) >= anchor[0] and isinstance(chain[anchor[0] - 1], dict) \
+        and chain[anchor[0] - 1].get("t") == "coulomb.recovery" and chain[anchor[0] - 1].get("prev") == anchor[1]
+    fresh = anchor[0] - 1 if overriding else lgen  # (events after this are new to the reader)
     controller, commitment, prev, head = g["controller"], g["next"], expected_id, None
+    unchecked = []
     for n, ev in enumerate(chain, 1):
+        if is_self_recovery(ev):
+            _require(set(ev) == {"t", "id", "n", "prev", "controller", "next", "sealed", "at", "sig"}
+                     and isinstance(ev["at"], int), "bad self-recovery")
+            _require(ev["id"] == expected_id and ev["n"] == n and ev["prev"] == prev, "recovery event out of place")
+            check_pubkey(ev["controller"])
+            _require(isinstance(ev["next"], bytes) and len(ev["next"]) >= 32, "bad recovery commitment")
+            _require(isinstance(ev["sealed"], list) and len(ev["sealed"]) <= POLICY_LEAVES, "bad sealed policy")
+            head = recovery_digest(ev)
+            if fresh >= n == lgen and lchain is not None and head != lchain:
+                raise ConflictError("a different recovery at a position already seen")
+            _require(verify(controller, "self-recovery", {k: v for k, v in ev.items() if k != "sig"}, ev["sig"]),
+                     f"self-recovery {n} isn't signed by the controller")
+            unchecked.append({"n": n, "digest": head, "at": ev["at"]})
+            controller, commitment, prev = ev["controller"], ev["next"], head
+            continue
         _require(isinstance(ev, dict) and set(ev) == {"t", "id", "n", "prev", "policy", "controller", "next",
                                                       "sealed", "at", "sigs"} and ev["t"] == "coulomb.recovery",
                  "bad recovery event")
@@ -508,13 +559,13 @@ def verify_identity(env, expected_id: bytes, last_seen=None, served=None) -> Ver
             key = f.get("share") or (controller if f == CONTROLLER else None)
             if key is not None and verify(key, "recovery", body, sig):
                 met.add(idx)
-        if n > lgen:  # new to this reader: location factors are checked now (C.P.3)
+        if n > fresh:  # new to this reader: location factors are checked now (C.P.3)
             for i, f in enumerate(leaves):
                 if "location" in f and (served is EVERY_LOCATION or head in (served or {}).get(f["location"], [])[n - 1:n]):
                     met.add(i)
         elif n == lgen and lchain is not None and head != lchain:
             raise ConflictError("a different recovery at a position already seen")
-        if n > lgen or lchain is None:
+        if n > fresh or lchain is None:
             _require(policy_satisfied(ev["policy"], met.__contains__),
                      f"recovery {n} doesn't satisfy its policy")
         controller, commitment, prev = ev["controller"], ev["next"], head
@@ -596,7 +647,7 @@ def verify_identity(env, expected_id: bytes, last_seen=None, served=None) -> Ver
     digest = struct_digest("authority", auth)
 
     # 5. monotonicity; within a generation, revoked admins stay revoked
-    if last_seen is not None:
+    if last_seen is not None and not overriding:
         lgen, lrev, ldig = last_seen[:3]
         if (gen, auth["rev"]) < (lgen, lrev):
             raise RollbackError(f"authority {(gen, auth['rev'])} older than seen {(lgen, lrev)}")
@@ -620,6 +671,7 @@ def verify_identity(env, expected_id: bytes, last_seen=None, served=None) -> Ver
         revoked=frozenset(revoked),
         signer=signer,
         chain=head,
+        unchecked=tuple(unchecked),
         box=box,
         services=list(services),
         aggregate=aggregate,

@@ -40,6 +40,7 @@ DOMAINS = frozenset(
         "object",
         "recovery-policy",
         "recovery",
+        "self-recovery",
         "authority",
         "commit",
         "checkpoint",

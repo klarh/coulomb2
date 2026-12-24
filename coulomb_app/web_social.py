@@ -229,6 +229,7 @@ class Social(Part):
             "everyone-order": (lambda: p().set_everyone_order(form.get("preset", "")) and None, None),
             "site-rank": (lambda: [p().set_site_rank(self._weights(form)), None][1], "Saved."),
             "mute": (lambda: p().mute(form["identity"], form.get("on") != "0"), None),
+            "trust-recovery": (lambda: p().trust_recovery(form["digest"], form.get("on") != "0"), None),
             "label": (lambda: p().label(form["subject"], form.get("value", ""), form.get("on") != "0",
                                         form.get("note") or None), None),
             "report": (lambda: p().report(form["subject"], form.get("reason", ""), form.get("note") or None),
@@ -989,7 +990,15 @@ class Social(Part):
             locs = (f["locations"] if f is not None else None) or ([site] if site else [])
         ours = tuple(u for u in (getattr(self.web, "public", ""), getattr(self.web.host, "sites_url", "")) if u)
         where = "".join(_whereabout(u, ours) for u in locs)
-        head = (f"<section class=profile><div class=who>{_avatar(prof, ident, 56)}<div><h2>{_e(prof['name'])}</h2>"
+        u = read(lambda app: app.unchecked(iid)) if iid != me else None
+        warn = self.web.unchecked_note(acct, iid, u, f is not None) if u else ""
+        if warn:  # (C.P.7: the evidence, and the choice)
+            body = (f"<div class=unchecked-note><p>{_e(warn)}</p><p class=muted>Their device signed it; their "
+                    "recovery key didn't. People do this after losing that key, and so might someone who took "
+                    "their device.</p>" + button(sess, "trust-recovery", "Trust it", base, digest=u["digest"])
+                    + "</div>" + body)
+        head = (f"<section class='profile{' unchecked' if warn else ''}'><div class=who>{_avatar(prof, ident, 56)}"
+                f"<div><h2>{_e(prof['name'])}</h2>"
                 + (f"<p class=bio>{_e(prof['bio'])}</p>" if prof["bio"] else "") + "</div></div>"
                 + f"<dl class=whereabouts><dt>ID</dt><dd>{copyable(ident)}</dd>"
                 + (f"<dt>Publishes to</dt><dd><ul class=plain>{where}</ul></dd>" if where else "") + "</dl>"
@@ -1107,6 +1116,18 @@ class Links(render.Links):
 
     def _here(self, c: dict) -> str:
         return f"{self.back}#p-{c['id']}"
+
+    def unchecked(self, c: dict) -> str:
+        u = c.get("unchecked")
+        if not u or c.get("mine"):
+            return ""
+        try:
+            owner = _iid(c["owner"])
+        except (KeyError, ValueError):
+            return ""
+        if self.acct is not None and not hasattr(self, "_follows"):
+            self._follows = set(self.acct.p.app.following())
+        return self.web.web.unchecked_note(self.acct, owner, u, owner in getattr(self, "_follows", ()))
 
     def note(self, c: dict) -> str:
         """On the author's own post that this server withholds (others aren't shown it at all)."""

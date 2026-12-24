@@ -40,6 +40,12 @@ coulomb_config_base:
     visitor_lookups_burst: "{{ coulomb_web_visitor_lookups_burst | int }}"
     visitor_searches_minute: "{{ coulomb_web_visitor_searches_minute | int }}"
     visitor_searches_burst: "{{ coulomb_web_visitor_searches_burst | int }}"
+    unchecked_days: "{{ coulomb_web_unchecked_days | float }}"
+    unchecked_posts: "{{ coulomb_web_unchecked_posts | int }}"
+    unchecked_gap_hours: "{{ coulomb_web_unchecked_gap_hours | float }}"
+    unchecked_staff_fades: "{{ coulomb_web_unchecked_staff_fades | bool }}"
+    standin: "{{ coulomb_web_standin }}"
+    standin_wait_days: "{{ coulomb_web_standin_wait_days | float }}"
   text: "{{ coulomb_web_texts }}"
   sites: "{{ coulomb_sites_config | combine({'cache_mb': coulomb_sites_cache_mb | int} if coulomb_sites_domain else {}) }}"
 

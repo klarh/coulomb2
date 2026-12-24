@@ -179,14 +179,14 @@ class Client:
         return self.create_hosted(name, inv, site, bio, passphrase)
 
     def create_hosted(self, name: str, inv: dict, site: str = "", bio: str | None = None,
-                      passphrase: str | None = None) -> dict:
+                      passphrase: str | None = None, shares: int = 1) -> dict:
         """The same, from what `coulomb.host.resolve_invite` gives (or the
         server, in-process: `coulomb.serve.hosted_invite`)."""
         site = (site or inv["name"] or "").strip().lower()
         if not site:
             raise ValueError("choose a name for your site: letters, digits and -")
         name = name.strip() or "anonymous"
-        pid, rec = self._new_profile(lambda p: p.create_hosted(name, inv, site, bio), [], passphrase)
+        pid, rec = self._new_profile(lambda p: p.create_hosted(name, inv, site, bio, shares), [], passphrase)
         return {"id": pid, "recovery": rec, "location": self.profile(pid).repo.authority.locations[0]}
 
     @api(needs="secret")

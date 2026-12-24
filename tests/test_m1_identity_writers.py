@@ -304,3 +304,61 @@ def test_recovery_must_appear_at_every_factor_location(world):
         fetch_identity(carol.store, alice.iid, [world.url("alice")], world.fetcher)
     with pytest.raises(RepoError):
         recovery_policy([b"\1" * 32], 2)
+
+
+def test_self_recovery_is_unchecked_and_the_original_key_overrides_it():
+    """C.P.7: the controller alone replaces a lost recovery key; readers accept it, marked
+    unchecked, and a recovery with the replaced key (the original) overrides it, even for a
+    reader who saw the self-recovery and more after it -- but a thief's chain can't override
+    the owner's once a reader has that."""
+    from coulomb.identity import make_self_recovery, recovery_digest
+
+    g, iid, rec, ctl = _identity(k=1, n=1)
+    a0 = verify_identity(make_envelope(g, None, make_authority(iid, 0, 3, LOC, {}, {}, None, 1, ctl)), iid)
+    assert a0.unchecked == () and a0.anchor is None
+
+    thief, thief_rec = SigningKey.generate(), SigningKey.generate()
+    nxt = threshold(1, [share(thief_rec.public)])
+    s1 = make_self_recovery(iid, 1, iid, thief.public, nxt, [thief_rec.seed], 9, ctl)
+    with pytest.raises(IdentityError, match="signed by the controller"):  # (not the controller's)
+        bad = make_self_recovery(iid, 1, iid, thief.public, nxt, [thief_rec.seed], 9, SigningKey.generate())
+        verify_identity(make_envelope(g, [bad], make_authority(iid, 1, 0, LOC, {}, {}, None, 9, thief)), iid)
+    v1 = verify_identity(make_envelope(g, [s1], make_authority(iid, 1, 0, LOC, {}, {}, None, 9, thief)), iid, a0.seen)
+    assert v1.gen == 1 and [u["n"] for u in v1.unchecked] == [1] and v1.anchor == (1, iid)
+    assert open_policy(s1["sealed"], thief_rec.seed) == nxt  # (its new key opens the next policy)
+    # ...and a proper recovery with its new key: still descended from the unchecked step
+    t2 = SigningKey.generate()
+    ev2 = make_recovery(iid, 2, recovery_digest(s1), nxt, t2.public, threshold(1, [share(SigningKey.generate().public)]),
+                        [], 10, [thief_rec])
+    v2 = verify_identity(make_envelope(g, [s1, ev2], make_authority(iid, 2, 4, LOC, {}, {}, None, 10, t2)), iid, v1.seen)
+    assert v2.gen == 2 and len(v2.unchecked) == 1 and v2.anchor == (1, iid)
+
+    # the owner, with the original key: a recovery at position 1 overrides (a lower generation even)
+    owner = SigningKey.generate()
+    o1 = _event(g, iid, [rec[0]], owner)
+    back = make_envelope(g, [o1], make_authority(iid, 1, 0, LOC, {}, {}, None, 11, owner))
+    with pytest.raises(IdentityError):  # (no anchor: refused, as before)
+        verify_identity(back, iid, v2.seen[:5])
+    v3 = verify_identity(back, iid, v2.seen)
+    assert v3.gen == 1 and v3.unchecked == () and v3.anchor is None
+    # the thief's chain again: a conflict for a reader who has the owner's
+    with pytest.raises(ConflictError):
+        verify_identity(make_envelope(g, [s1, ev2], make_authority(iid, 2, 5, LOC, {}, {}, None, 12, t2)), iid, v3.seen)
+    # a self-recovery can't override anything: only a recovery meeting the replaced commitment
+    s1b = make_self_recovery(iid, 1, iid, SigningKey.generate().public, nxt, [thief_rec.seed], 13, ctl)
+    with pytest.raises(ConflictError):
+        verify_identity(make_envelope(g, [s1b], make_authority(iid, 1, 0, LOC, {}, {}, None, 13, thief)), iid, v1.seen)
+
+
+def test_repo_self_recovery_and_new_shapes(world):
+    alice = world.identity("alice")
+    alice.create({"type": POST, "text": "before"})
+    keys = alice.self_recover(shares=2)
+    assert alice.authority.gen == 1 and len(keys) == 2 and len(alice.authority.unchecked) == 1
+    with pytest.raises(RepoError, match="already used"):  # (the original commitment is gone)
+        alice.recovery_signer(alice.recovery[0].seed)
+    for k in keys:  # (either one)
+        assert alice.recovery_signer(k.seed)
+    new = alice.recover([alice.recovery_signer(keys[1].seed)], shares=1)  # (back to one key)
+    assert len(new) == 1 and alice.authority.gen == 2 and len(alice.authority.unchecked) == 1
+    alice.grant_publisher(SigningKey.generate().public, ["mine"])  # the new controller works

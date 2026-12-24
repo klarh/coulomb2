@@ -102,6 +102,9 @@ class Moderation:
         from .limits import Limits
 
         self.limits = Limits(kv, self.clock, self)  # (accounts' limits: groups and overrides, design C.Q)
+        # (iid -> the digest of a self-recovery it's held for (C.P.7), or None: a staff member
+        # recovered without their recovery key has no powers until an owner trusts it; the web sets it)
+        self.hold = None
 
     # --- staff ------------------------------------------------------------------------------
 
@@ -109,10 +112,28 @@ class Moderation:
         """"owner", "admin", "moderator" or None."""
         if not isinstance(iid, bytes):
             return None
-        if iid in self.owners:
-            return "owner"
-        r = self.kv.getc(NS, "role/" + _hx(iid))
-        return r["role"] if r else None
+        r = "owner" if iid in self.owners else (self.kv.getc(NS, "role/" + _hx(iid)) or {}).get("role")
+        if r is not None and self.held(iid) is not None:
+            return None
+        return r
+
+    def held(self, iid: bytes) -> bytes | None:
+        """The self-recovery (C.P.7) `iid`'s powers are held for, or None."""
+        return self.hold(iid) if self.hold is not None else None
+
+    def trusted_recovery(self, digest: bytes) -> bool:
+        return self.kv.getc(NS, "recovery-trust/" + digest.hex()) is not None
+
+    def trust_recovery(self, actor: bytes | None, iid: bytes, reason: str = "") -> None:
+        """(An owner, or the operator: `actor` None.) Trust `iid`'s self-recovery for this
+        server: their powers are back."""
+        if actor is not None and self.role(actor) != "owner":
+            raise ModerationError("only owners trust a recovery for the server")
+        digest = self.held(iid)
+        if digest is None:
+            return
+        self.kv.putc(NS, "recovery-trust/" + digest.hex(), {"iid": iid, "at": self.clock(), "by": actor})
+        self._log(actor, "trust-recovery", {"kind": "identity", "id": iid}, reason)
 
     def can(self, iid: bytes | None, what: str) -> bool:
         """"moderate" (reports, decisions), "staff" (grant roles), "keep" (open preserved copies),

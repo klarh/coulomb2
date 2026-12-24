@@ -59,6 +59,7 @@ from .identity import (
     make_genesis,
     make_recovery,
     make_retired,
+    make_self_recovery,
     make_writer_grant,
     open_policy,
     policy_leaves,
@@ -901,7 +902,8 @@ class Repo:
         self._change_box(lambda box: self._publish_authority(writers=writers, publishers=pubs, revoked=revoked,
                                                              box=box), g.get("box", True) is not False)
 
-    def take_over(self, recovery_signers: list[SigningKey], label: str = "recovered device") -> list[SigningKey]:
+    def take_over(self, recovery_signers: list[SigningKey], label: str = "recovered device",
+                  shares: int | None = None) -> list[SigningKey]:
         """Recovery with the recovery key(s), on a device that joined and
         bootstrapped (it holds every published commit): one new controller
         generation in which this device is the controller and the only
@@ -909,10 +911,12 @@ class Repo:
         published commit (what's published stays, nothing later is accepted),
         and every old controller key and admin cert is void. For a lost or
         stolen device -- including the one holding the old controller key.
-        Returns the NEW recovery keys: the policy used is spent (C.P.2)."""
+        Returns the NEW recovery keys: the policy used is spent (C.P.2).
+        `shares`: the next policy is any one of that many new keys instead
+        of the same shape."""
         cur = self.authority
         controller = SigningKey.generate(*self.sign_spec)
-        chain, new_keys = self._recovery_chain(recovery_signers, controller)
+        chain, new_keys = self._recovery_chain(recovery_signers, controller, shares=shares)
         writers = {w: ({**g, "end": self._end_auto(w)} if g.get("end") is None else g)
                    for w, g in cur.writers.items()}
         wid = os.urandom(16)
@@ -1411,8 +1415,8 @@ class Repo:
         self._seal_backup(pub)
         return added
 
-    def _recovery_chain(self, signers: list[SigningKey], new_controller: SigningKey, spec=None
-                        ) -> tuple[list, list[SigningKey]]:
+    def _recovery_chain(self, signers: list[SigningKey], new_controller: SigningKey, spec=None,
+                        shares: int | None = None) -> tuple[list, list[SigningKey]]:
         """The chain with one more recovery event: the current policy (opened
         with any signer), the new controller, and a fresh next policy of the
         same shape (its keys made as `spec` says, default this device's).
@@ -1423,7 +1427,12 @@ class Repo:
         policy = self.recovery_policy(signers[0].seed)
         if policy is None:
             raise RepoError("that isn't a recovery key of this identity (or it was already used)")
-        nxt, keys = fresh_shares(policy, self.sign_spec if spec is None else spec)
+        spec = self.sign_spec if spec is None else spec
+        if shares:  # (a new shape: any one of `shares` new keys)
+            keys = [SigningKey.generate(*spec) for _ in range(shares)]
+            nxt = recovery_policy([k.public for k in keys], 1)
+        else:
+            nxt, keys = fresh_shares(policy, spec)
         chain = list(env["chain"])
         old_ctl = self._key("controller") if self._holds_controller and CONTROLLER in policy_leaves(policy) else None
         prev = recovery_digest(chain[-1]) if chain else self.iid
@@ -1461,13 +1470,35 @@ class Repo:
         if handles != list(self.authority.handles):
             self._publish_authority(handles=handles)
 
-    def recover(self, recovery_signers: list[SigningKey], new_controller: SigningKey | None = None) -> list[SigningKey]:
+    def recover(self, recovery_signers: list[SigningKey], new_controller: SigningKey | None = None,
+                shares: int | None = None) -> list[SigningKey]:
         """Controller loss/compromise: a recovery event (C.P) makes a new
         controller generation; everything else stays. Returns the new
-        recovery keys (the policy used is spent)."""
+        recovery keys (the policy used is spent; `shares`: as take_over)."""
         new_controller = new_controller or SigningKey.generate(*self.sign_spec)
         cur = self.authority
-        chain, new_keys = self._recovery_chain(recovery_signers, new_controller)
+        chain, new_keys = self._recovery_chain(recovery_signers, new_controller, shares=shares)
+        return self._new_generation(cur, chain, new_controller, new_keys)
+
+    def self_recover(self, shares: int = 1) -> list[SigningKey]:
+        """The recovery key is lost (C.P.7): this device, holding the controller, replaces
+        the recovery commitment by itself, with a new controller and `shares` new recovery
+        keys (any one of them). Readers accept it marked unchecked; a recovery with the
+        replaced key, if it's ever used, overrides it. Returns the new recovery keys."""
+        if not self._holds_controller:
+            raise RepoError("only the device holding the controller key can do this")
+        cur = self.authority
+        env = self.store.envelope(self.iid)
+        chain = list(env["chain"])
+        keys = [SigningKey.generate(*self.sign_spec) for _ in range(shares)]
+        nxt = recovery_policy([k.public for k in keys], 1)
+        new_controller = SigningKey.generate(*self.sign_spec)
+        prev = recovery_digest(chain[-1]) if chain else self.iid
+        ev = make_self_recovery(self.iid, len(chain) + 1, prev, new_controller.public, nxt, [k.seed for k in keys],
+                                self.clock(), self._key("controller"))
+        return self._new_generation(cur, chain + [ev], new_controller, keys)
+
+    def _new_generation(self, cur, chain, new_controller, new_keys):
         self._change_box(lambda box: self._publish_authority(gen=cur.gen + 1, chain=chain,
                                                              controller=new_controller, box=box))
         self.keys["controller"] = new_controller.seed

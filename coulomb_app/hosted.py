@@ -113,6 +113,7 @@ from .webpage import (
     button,
     copyable,
     csrf,
+    day_of,
     nav_link,
     person_card,
     reader_zone,
@@ -373,6 +374,8 @@ class Account:
 VISITOR_LOOKUPS = (6, 3)  # (handle lookups from one address not signed in: a minute, at once)
 KEY_CHECKS = (5, 5)  # (recovery key checks one account may make: a minute, at once)
 VISITOR_SEARCHES = (12, 4)  # (searches from one address not signed in: a minute, at once)
+UNCHECKED = (14.0, 10, 24.0)  # (C.P.7: days, posts, hours apart: --web-unchecked-*)
+STANDIN_WAIT_DAYS = 3.0  # (a stand-in reset takes effect this long after an admin starts it)
 
 
 class Lookups:
@@ -424,6 +427,7 @@ class Session:
         self.recovery: list[str] | None = None  # (shown once after signing up; never stored here)
         self.box_key: str | None = None  # (a new box backup key: shown once)
         self.invite: str | None = None  # (a new invite's link, made by an admin: shown once)
+        self.reset_link: str | None = None  # (a stand-in reset's link, made by an admin: shown once)
         self.greet = False  # (just signed up: the page after says the operator's first_run text)
 
 
@@ -437,7 +441,10 @@ class Web:
                  public_pages: bool = False, noindex: bool = False, texts: dict | None = None,
                  pages: str | None = None, security_contact: str | None = None,
                  visitor_lookups: tuple[int, int] = VISITOR_LOOKUPS,
-                 visitor_searches: tuple[int, int] = VISITOR_SEARCHES):
+                 visitor_searches: tuple[int, int] = VISITOR_SEARCHES,
+                 unchecked: tuple[float, int, float] = UNCHECKED, unchecked_staff_fades: bool = False,
+                 standin: str = "offer",
+                 standin_wait_days: float = STANDIN_WAIT_DAYS):
         """browser_device: pages run each account's browser device (C.L.7: a
         SharedWorker with Pyodide from `pyodide`, a URL ending in /).
         archive_opener: a command of the version that opens accounts moved
@@ -470,6 +477,21 @@ class Web:
         self._visitors_rates: dict[tuple, handles_mod.Rate] = {}  # ((what, address) -> its rate)
         self.visitor_lookups = visitor_lookups  # (a minute, at once: --web-visitor-lookups)
         self.visitor_searches = visitor_searches  # (a minute, at once: --web-visitor-searches)
+        # C.P.7: (days, posts, hours apart) before someone recovered by their own device isn't
+        # marked for those who don't follow them (--web-unchecked-*)
+        self.unchecked = unchecked
+        self.unchecked_staff_fades = unchecked_staff_fades  # (--web-unchecked-staff-fades)
+        self._holds: dict[bytes, tuple[float, dict | None]] = {}  # (staff: what was found, a few seconds)
+        self._made_here: dict[bytes, tuple[float, dict]] = {}  # (self-recoveries made here, till read)
+        if getattr(self.host, "mod", None) is not None:
+            self.host.mod.hold = self._staff_hold
+        from microblog import app as mb_app
+
+        mb_app.UNCHECKED_GAP_S = unchecked[2] * 3600
+        self.standin_offer, self.standin_wait = standin, standin_wait_days * 86400  # (--web-standin*)
+        from .standin import StandIn
+
+        self.stand = StandIn(self)  # ("The server can stand in for me": design C.P.8)
         self.security_contact = security_contact
         if noindex:
             self.html_headers["X-Robots-Tag"] = NOINDEX
@@ -606,6 +628,44 @@ class Web:
         if lookups is not None:
             return lookups(handle, Budget(1))
         return self.handles.lookup(handle, Budget(1), self._visitor_rate(current_peer.get()))
+
+    def _faded(self, u: dict) -> bool:
+        days, posts, _ = self.unchecked
+        return time.time() * 1000 - u["seen"] >= days * 86_400_000 and u["posts"] >= posts
+
+    def _staff_hold(self, iid: bytes) -> bytes | None:
+        """(coulomb.moderation's `hold`.) The self-recovery a staff member is held for: as this
+        server's directory saw it (or as they made it here, at once), not yet trusted by an owner,
+        and -- only with `unchecked_staff_fades` -- not yet faded."""
+        now = time.monotonic()
+        hit = self._holds.get(iid)
+        if hit is not None and now - hit[0] < 10:
+            u = hit[1]
+        else:
+            d = self._directory()
+            u = d.run(lambda app: app.unchecked(iid)) if d is not None else None
+            made = self._made_here.get(iid)
+            if not u and made is not None and now - made[0] < 600:  # (made here; the directory not caught up)
+                u = made[1]
+            self._holds[iid] = (now, u)
+        if not u:
+            return None
+        digest = bytes.fromhex(u["digest"])
+        if self.host.mod.trusted_recovery(digest) or (self.unchecked_staff_fades and self._faded(u)):
+            return None
+        return digest
+
+    def unchecked_note(self, acct, owner: bytes, u: dict, follows: bool) -> str:
+        """Why `owner` is marked for this reader (C.P.7: their latest recovery was made by
+        their own device, `u` the evidence: App.unchecked), or "": not marked -- the reader
+        trusted it; or doesn't follow them, and it's been `unchecked` days and posts since."""
+        if not u:
+            return ""
+        if acct is not None and u["digest"] in acct.p.trusted_recoveries():
+            return ""
+        if not follows and self._faded(u):
+            return ""
+        return f"Recovered on {day_of(u['seen'])} without their recovery key."
 
     def _visitor_rate(self, address: str, what: str = "lookups") -> handles_mod.Rate:
         """Handle lookups (or `what` "searches") someone not signed in may start from one
@@ -949,6 +1009,8 @@ class Web:
             ctype, data = STATIC[path]()
             return 200, {"Content-Type": ctype, "Cache-Control": "public, max-age=3600",
                          "X-Content-Type-Options": "nosniff"}, data
+        if path.startswith("/app/reset/") and method in ("GET", "HEAD"):  # (a stand-in reset's link)
+            return self._page(None, "Reset", self.stand.page(path[len("/app/reset/"):].strip("/")))
         if path.startswith("/app/join/") and method in ("GET", "HEAD"):
             return self._join(path[len("/app/join/"):].strip("/"))
         if path.startswith("/app/inbox/") and method in ("GET", "HEAD"):
@@ -983,7 +1045,7 @@ class Web:
             else:
                 form = {k: v[0] for k, v in urllib.parse.parse_qs(body.decode("utf-8", "replace"),
                                                                    keep_blank_values=True).items()}
-            if path not in ("/app/login", "/app/signup", "/app/kdf", "/app/reports/new", "/app/move-in",
+            if path not in ("/app/login", "/app/signup", "/app/reset", "/app/kdf", "/app/reports/new", "/app/move-in",
                             "/app/move-in/open", "/app/moved"):
                 if sess is None:
                     return 303, {"Location": "/app/"}, b""
@@ -1111,6 +1173,8 @@ class Web:
             return self._login(form)
         if route == "signup":
             return self._signup(form)
+        if route == "reset":
+            return self.stand.finish(form)
         if route == "move-in":
             return self.moves.move_in(form, files)
         if route == "move-in/open":
@@ -1168,6 +1232,10 @@ class Web:
             "devices/restore": (lambda: self._restore_box(acct, form), None),
             "devices/controller": (lambda: self._take_over(acct, sess, form), None),
             "devices/check-key": (lambda: self._check_key(acct, form), None),
+            "devices/self-recover": (lambda: self._self_recover(acct, sess, form), None),
+            "devices/standin-on": (lambda: self._standin_on(acct, sess, form), None),
+            "devices/standin-off": (lambda: self._standin_off(acct, sess, form), None),
+            "devices/standin-cancel": (lambda: self.stand.cancel(acct.name), "Reset cancelled."),
             "devices/signing": (lambda: self._set_signing(acct, sess, form), None),
             "password": (lambda: self._change_password(acct, sess, form), None),
             "archive/import": (lambda: self._import_archive(acct, form, files), None),
@@ -2055,17 +2123,19 @@ class Web:
             except ValueError as e:
                 return again(str(e))
         try:
-            key, recovery = self._create_account(name, display or name, kdf, server, raw,
-                                                 "posts" if self.browser_device and form.get("level") == "posts"
-                                                 else "full")
+            posts = self.browser_device and form.get("level") == "posts"
+            key, recovery = self._create_account(name, display or name, kdf, server, raw, "posts" if posts else "full",
+                                                 standin=self.standin_offer != "off" and not posts
+                                                 and form.get("standin") == "1")
         except ValueError as e:
             return again(str(e))
         return self._start(name, key, recovery, greet=True)
 
     def _create_account(self, name: str, display: str, kdf: dict, server: bytes, raw: bytes, level: str = "full",
-                        then=None) -> tuple[bytes, list[str]]:
+                        then=None, standin: bool = False) -> tuple[bytes, list[str]]:
         """A new account (its folder, identity and site, with invite `raw`;
         then `then(acct)` on its thread): (its key, its recovery words).
+        `standin`: the server can stand in for it (coulomb_app.standin).
         Anything going wrong undoes it (ValueError)."""
         invite = hosted_invite(self.roles, self.public, raw, name)
         if self.place is not None:
@@ -2083,8 +2153,11 @@ class Web:
         def create():
             acct.client = self._client(name)
             acct.client.master = KeyMaster(os.urandom(32))
-            made = acct.client.create_hosted(display, invite, name)
+            made = acct.client.create_hosted(display, invite, name, shares=2 if standin else 1)
             WebMaster.write(self.base / name, acct.client.master_key(), kdf, server)
+            if standin:
+                self.stand.write(name, master=acct.client.master_key(), recovery=bytes.fromhex(made["recovery"][1]))
+                made["recovery"] = made["recovery"][:1]
             self.moves.stamp(name)
             acct.pid = made["id"]
             self.claim_handle(acct.p, name, first=True)
@@ -2400,7 +2473,7 @@ class Web:
                 "<label class=check><input type=checkbox name=admin value=1> It may manage devices too (admin)"
                 "</label><label class=check><input type=checkbox name=history value=1> It may read message history "
                 "from before</label><button>Make a code</button></form>") + self._keys_forms(sess) \
-                + self._signing_form(p, sess), False
+                + self._recovery_forms(acct, sess) + self._signing_form(p, sess), False
         code = sess.pairing["code"]
         reqs = [r for r in p.device_requests() if r["id"] == sess.pairing["id"]]
         png = base64.b64encode(qr.png(qr.encode(code.upper()), scale=4)).decode()
@@ -2447,6 +2520,39 @@ class Web:
             rows.append(f"<tr><td><b>{label}</b><br><span class=muted>{' · '.join(w for w in what if w)}</span></td>"
                         f"<td class=muted>{_when(d['at']) if d['at'] else ''}</td><td>{acts}</td></tr>")
         return f"<table class=devices>{''.join(rows)}</table>"
+
+    def _recovery_forms(self, acct: Account, sess: Session) -> str:
+        """Lost the recovery key: a new one by this device (C.P.7); and the server standing in
+        (coulomb_app.standin): on with the recovery key, off with the password."""
+        back = "<input type=hidden name=back value=/app/settings/devices>"
+        cur = WebMaster.kdf(self.base / sess.name) or {"kdf": "password"}
+
+        def with_password(action: str, label: str, confirm: str, cls: str = "") -> str:
+            return (f"<form method=post action=/app/{action} data-kdf=open data-kdf-current='{_e(json.dumps(cur))}' "
+                    f"data-confirm='{_e(confirm)}'>{csrf(sess)}{back}"
+                    f"<input type=text name=name value='{_e(sess.name)}' autocomplete=username hidden>"
+                    "<label>Password <input name=old type=password autocomplete=current-password required></label>"
+                    f"<button{cls}>{label}</button></form>")
+
+        out = ""
+        if acct.trust == "full" and acct.p.whoami()["controller"]:  # (on the account's thread)
+            out += ("<h2>Lost your recovery key?</h2><p class=muted>This server makes you a new one. Others see "
+                    "that it wasn't made with your old key, until they trust it. Your old key, if it turns up, "
+                    "undoes this.</p>"
+                    + with_password("devices/self-recover", "Make a new recovery key",
+                                    "Make a new recovery key without the old one?", " class=danger"))
+        if self.stand.on(acct.name):
+            out += ("<h2>The server stands in for you</h2><p class=muted>It can reset your password and recovery "
+                    "key if you ask an admin, and open your account without you.</p>"
+                    + with_password("devices/standin-off", "Stop it", "Stop the server standing in for you? "
+                                    "You get a new recovery key."))
+        elif self.standin_offer != "off" and acct.trust == "full":
+            out += ("<h2>The server can stand in for you</h2><p class=muted>It could then reset your password and "
+                    "recovery key if you ask an admin, and open your account without you.</p>"
+                    f"<form method=post action=/app/devices/standin-on>{csrf(sess)}{back}"
+                    "<label>Recovery key <input name=key required autocomplete=off spellcheck=false "
+                    "autocapitalize=none></label><button>Let it</button></form>")
+        return out
 
     @staticmethod
     def _keys_forms(sess: Session) -> str:
@@ -2508,10 +2614,9 @@ class Web:
                 "<label>Recovery key <input name=key required autocomplete=off></label>"
                 "<button>Change signatures</button></form>")
 
-    @staticmethod
-    def _set_signing(acct: Account, sess: Session, form: dict) -> dict:
+    def _set_signing(self, acct: Account, sess: Session, form: dict) -> dict:
         got = acct.p.set_signing(form.get("preset", ""), form.get("key", ""))
-        sess.recovery = got["recovery"]
+        sess.recovery = self.stand.kept(acct.name, got["recovery"])
         return {"go": "/app/recovery", "flash": "Your signatures changed: this device has new keys."}
 
     @staticmethod
@@ -2525,9 +2630,44 @@ class Web:
             raise ValueError("That isn't one of your current recovery keys.")
         return "That's a working recovery key. Keep it safe and offline."
 
-    @staticmethod
-    def _take_over(acct: Account, sess: Session, form: dict) -> dict:
-        sess.recovery = acct.p.replace_controller(form.get("key", ""))["recovery"]
+    def _password_ok(self, acct: Account, sess: Session, form: dict) -> None:
+        """The account's password again (`old`, or kdf.js's `old_key`), for what a session alone
+        mustn't do: raises ValueError."""
+        base = self.base / sess.name
+        kdf = WebMaster.kdf(base)
+        try:
+            if kdf is None:
+                got = PassphraseMaster(base, form.get("old", "")).load()
+            else:
+                got = WebMaster.load(base, bytes.fromhex(form["old_key"]) if form.get("old_key")
+                                     else web_keys(form.get("old", ""), kdf)[0])
+        except (SecretsError, ValueError):
+            got = None
+        if not hmac.compare_digest(got or b"", acct.client.master_key()):
+            raise ValueError("The password isn't right.")
+
+    def _self_recover(self, acct: Account, sess: Session, form: dict) -> dict:
+        self._password_ok(acct, sess, form)
+        keys = acct.p.self_recover(2 if self.stand.on(acct.name) else 1)["recovery"]
+        auth = acct.p.repo.authority  # (held at once, as staff, before the directory reads it)
+        u = {"digest": auth.unchecked[-1]["digest"].hex(), "seen": int(time.time() * 1000), "posts": 0}
+        self._made_here[auth.id] = self._holds[auth.id] = (time.monotonic(), u)
+        sess.recovery = self.stand.kept(acct.name, keys)
+        return {"go": "/app/recovery", "flash": "You have a new recovery key."}
+
+    def _standin_on(self, acct: Account, sess: Session, form: dict) -> dict:
+        if self.standin_offer == "off" or acct.trust != "full":
+            raise ValueError("This server can't stand in for you.")
+        sess.recovery = self.stand.turn_on(acct, form.get("key", ""))
+        return {"go": "/app/recovery", "flash": "The server can stand in for you now."}
+
+    def _standin_off(self, acct: Account, sess: Session, form: dict) -> dict:
+        self._password_ok(acct, sess, form)
+        sess.recovery = self.stand.turn_off(acct)
+        return {"go": "/app/recovery", "flash": "The server no longer stands in for you."}
+
+    def _take_over(self, acct: Account, sess: Session, form: dict) -> dict:
+        sess.recovery = self.stand.kept(acct.name, acct.p.replace_controller(form.get("key", ""))["recovery"])
         return {"go": "/app/recovery", "flash": "This device is the controller now."}
 
     def _consent_form(self, acct: Account, sess: Session) -> str:
@@ -2768,19 +2908,23 @@ class Web:
         if not hmac.compare_digest(got or b"", current):
             raise ValueError("The current password isn't right.")
         WebMaster.write(base, current, *self._new_wrapping(form, "new_key", form.get("new", "")))
+        self._end_sessions(sess.name, sess.token)
+        return "Password changed."
+
+    def _end_sessions(self, name: str, keep: str | None = None):
+        """Every sign-in of `name` over, but `keep`'s."""
         with self.lock:
             for t, s in list(self.sessions.items()):
-                if s.name == sess.name and t != sess.token:
+                if s.name == name and t != keep:
                     del self.sessions[t]
-        mine = self._session_file(sess.token)
+        mine = self._session_file(keep) if keep else None
         for f in (self.base / "_sessions").glob("*.json"):
             try:
-                if f != mine and json.loads(f.read_text())["name"] == sess.name:
+                if f != mine and json.loads(f.read_text())["name"] == name:
                     f.unlink()
                     self._kept_by(-1)
             except (OSError, ValueError, KeyError):
                 pass
-        return "Password changed."
 
     # --- HTML -------------------------------------------------------------------------------
 
@@ -2808,7 +2952,12 @@ class Web:
             + f"<label>Display name <input name=display value='{_e(f.get('display', ''))}'></label>"
             "<label>Password <input name=password type=password minlength=8 autocomplete=new-password "
             "required></label>"
-            "<p class=muted>The password also locks your keys: it can't be reset.</p>"
+            + (("<label class=check><input type=checkbox name=standin value=1"
+                f"{' checked' if f.get('standin', '1' if self.standin_offer == 'default' else '') == '1' else ''}>"
+                " The server can stand in for me</label><p class=muted>It can then reset your password and "
+                "recovery key if you ask, and open your account without you.</p>")
+               if self.standin_offer != "off" else "")
+            + "<p class=muted>Otherwise the password also locks your keys: it can't be reset.</p>"
             + (f"<fieldset><legend>How much do you trust this server?</legend>"
                f"{self._trust_choice('posts' if f.get('level') == 'posts' else 'full')}</fieldset>"
                if self.browser_device else "")
@@ -2839,6 +2988,11 @@ class Web:
             sess.flash = None
             flash = f"<p class='flash {kind}'>{_e(msg)}</p>"
         acct = self.accounts.get(sess.name) if sess is not None else None
+        reset = self.stand.pending(sess.name) if acct is not None else None
+        if reset is not None:  # (a stand-in reset: until it's done, every page says so)
+            flash += (f"<div class='flash err'>The server will reset your password and recovery key on "
+                      f"{day_of(int(reset['due'] * 1000))}. "
+                      + button(sess, "devices/standin-cancel", "Cancel it", "/app/settings/devices") + "</div>")
         body_class, visitor = "", False
         if acct is not None:
             name = acct.about.get("name") or sess.name
