@@ -85,6 +85,13 @@ class _Account(Account):
     def run(fn, *args):
         return fn(*args)
 
+    def publish_soon(self, delay: float):
+        """Saved; the worker's next tick publishes it (with whatever else is saved by then, in one
+        commit), so a page comes back without waiting on GitHub."""
+
+    def publishing(self) -> bool:
+        return False
+
 
 class _NoAdmin:
     """No server, no moderators: nothing withheld, no notices."""
@@ -310,7 +317,7 @@ class StaticWeb(Web):
         self.browser_device, self.aggregator, self._local, self.secure = False, None, (), True
         self.host = _Host("")
         self.html_headers = dict(HTML_HEADERS)
-        self.publish_delay = None  # (in a browser: no threads to publish from later)
+        self.publish_delay = 0.0  # (an action's changes: saved, and published by the next tick)
         self._done_ids: dict = {}
         self.fetcher, self.net = client.fetcher, client.service_net
         self.admin = _NoAdmin()

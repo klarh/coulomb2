@@ -2924,7 +2924,10 @@ server at all: a folder of static files (`python -m coulomb_app.static_build OUT
 - **Addresses.** Every page has its own address under the folder; `404.html` is the app too,
   so opening one (or reloading) works on hosts that serve 404.html for missing paths.
 - **Background.** The worker's `tick` (every 5 s) fetches what's new when due (20 s with
-  a page open) and retries publishing with backoff.
+  a page open) and publishes what's saved, retrying with backoff. An action's changes are saved
+  (and the worker's files persisted to IndexedDB) and its page comes back at once; the next tick
+  publishes them, with whatever else was saved by then, in one commit (as a server's
+  publish_soon: write buffering). A tab closed first leaves them saved, published next time.
 - **Copies, and updating them** (`deploy`). On GitHub Pages a copy is in its site's own
   repository, in app/ (the site at its root, which never links there), and its 404 page at the
   root too (Pages serve the root's alone): one repository, one token. GitHub's uploader takes

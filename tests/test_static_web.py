@@ -51,12 +51,25 @@ def get(w: StaticWeb, path: str, **headers) -> str:
     return body.decode()
 
 
-def post(w: StaticWeb, route: str, **form) -> str:
-    """A form sent, its redirect followed: the page it lands on."""
+def post(w: StaticWeb, route: str, published: bool = True, **form) -> str:
+    """A form sent, its redirect followed: the page it lands on; `published`: and what it saved
+    published, as the worker's next tick does."""
     body = urllib.parse.urlencode({"csrf": w.sess.csrf, "back": "/app/", **form}).encode()
     status, h, out = w.handle("POST", "/app/" + route, body, {"Content-Type": "application/x-www-form-urlencoded"})
     assert status == 303, (route, status, out[:300])
-    return get(w, h["Location"])
+    page = get(w, h["Location"])
+    if published:
+        ticked(w)
+    return page
+
+
+def ticked(w: StaticWeb):
+    """The worker's background work until nothing saved is left to publish (a sync may come first)."""
+    for _ in range(3):
+        if w.state() != "ready" or not w.accounts["me"].p.status()["pending"]:
+            return
+        w.retry_at = 0.0
+        w.tick()
 
 
 def test_set_up_post_lock_unlock(tmp_path):
@@ -135,8 +148,13 @@ def test_github_destination(tmp_path):
     w = browser(tmp_path / "b", Web(), github=Net(gh))
     post(w, "setup/create", name="Alice", repo=gh.repo, branch="gh-pages", token="t", location=loc,
          passphrase=PASS, again=PASS)
-    post(w, "post", text="on GitHub Pages")
-    assert b"on GitHub Pages" in gh.files()["index.html"]
+    before = len(gh.commits)
+    post(w, "post", published=False, text="on GitHub Pages")  # (the page back at once: saved, not sent)
+    post(w, "post", published=False, text="and again")
+    assert b"on GitHub Pages" not in gh.files()["index.html"] and len(gh.commits) == before
+    ticked(w)  # (the worker's next tick: both, in one commit)
+    assert b"on GitHub Pages" in gh.files()["index.html"] and b"and again" in gh.files()["index.html"]
+    assert len(gh.commits) == before + 1
     page = get(w, "/app/settings/publish")
     assert "GitHub alice/alice.github.io" in page and "Published" in page
 
@@ -218,7 +236,9 @@ def post_files(w: StaticWeb, route: str, files: dict, **form) -> str:
     status, h, out = w.handle("POST", "/app/" + route, body,
                               {"Content-Type": f"multipart/form-data; boundary={bound}"})
     assert status == 303, (route, status, out[:300])
-    return get(w, h["Location"])
+    page = get(w, h["Location"])
+    ticked(w)
+    return page
 
 
 def test_devices(tmp_path):
@@ -296,7 +316,9 @@ def _send_picture(w: StaticWeb, caption: str, data: bytes, alt: str) -> str:
     status, h, out = w.handle("POST", "/app/gallery/post", body,
                               {"Content-Type": f"multipart/form-data; boundary={bound}"})
     assert status == 303, (status, out[:300])
-    return get(w, h["Location"])
+    page = get(w, h["Location"])
+    ticked(w)
+    return page
 
 
 def test_the_gallery_in_a_static_app(tmp_path):
@@ -375,6 +397,7 @@ def test_the_gallery_in_full_in_a_static_app(tmp_path):
     src = re.search(r"<img [^>]*src='(/app/gallery/sealed/[^']+)'", page).group(1)
     assert a.handle("GET", src, b"", {})[2] == PNG
     assert "just us" not in get(a, "/app/gallery")  # (the grid is public: the circle's are in its own)
+    ticked(a)
     b.tick(now=10**10)
     if cid in [v["id"] for v in b.accounts["me"].p.circle_invites()]:
         b.accounts["me"].p.circle_join(cid)
