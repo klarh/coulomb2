@@ -131,6 +131,10 @@ class _Host:
     def site_url(self, name: str) -> str:
         return f"{self.sites_url}{name}/"
 
+    @staticmethod
+    def handle_host() -> None:  # (no server's handles here: name@host)
+        return None
+
 
 class Shell:
     """The chat part over the browser device, and the circles' pages of the social and

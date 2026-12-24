@@ -1,8 +1,10 @@
 """The static app's files (design C.L.8): put them in a folder of any static
 host and open it. `base` is the folder's path on its host ("/" at a site's
-root, "/coulomb/" for https://you.github.io/coulomb/).
+root, "/app/" for https://you.github.io/app/: a repository "app" beside the site's
+you/you.github.io). Not "/coulomb/" there: a site keeps its data in its own coulomb/,
+which a repository of that name would hide.
 
-    python -m coulomb_app.static_build OUT [--base /coulomb/] [--pyodide URL] [--apps social,chat]
+    python -m coulomb_app.static_build OUT [--base /app/] [--pyodide URL] [--apps social,chat]
 
 --apps: the app's parts, as the server's --web-apps (social and chat always; gallery is on
 unless left out).

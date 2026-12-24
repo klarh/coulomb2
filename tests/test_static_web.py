@@ -1,6 +1,7 @@
 """The web front end with no server (static_web): one browser's own device
 draws the pages, holds the keys behind a passphrase, and publishes."""
 
+import html
 import re
 import typing
 import urllib.parse
@@ -74,10 +75,13 @@ def test_set_up_post_lock_unlock(tmp_path):
     assert ">so good</textarea>" in page and "example.com/a" in page
 
     assert "Unlock" in post(w, "lock") and w.state() == "locked"
-    assert w.handle("GET", "/app/messages", b"", {})[0] == 303  # (nothing but the passphrase while locked)
+    status, _, page = w.handle("GET", "/app/messages?f=people", b"", {})  # (an address opened while locked:
+    assert status == 200 and b"Passphrase" in page and b"hello" not in page  # nothing but the passphrase,
+    assert b"name=back value='/app/messages?f=people'" in page  # and then that page)
+    assert w.handle("POST", "/app/post", b"", {})[0] == 403
     page = post(w, "setup/unlock", passphrase="wrong guess")
     assert "flash err" in page and w.state() == "locked"
-    post(w, "setup/unlock", passphrase=PASS)
+    assert "Chat" in post(w, "setup/unlock", passphrase=PASS, back="/app/messages?f=people")
     assert w.state() == "ready" and "hello from a static page" in get(w, "/app/")
 
 
@@ -135,6 +139,39 @@ def test_github_destination(tmp_path):
     assert b"on GitHub Pages" in gh.files()["index.html"]
     page = get(w, "/app/settings/publish")
     assert "GitHub alice/alice.github.io" in page and "Published" in page
+
+
+def test_every_page_of_a_github_pages_app_opens_and_it_syncs(tmp_path):
+    """Each page linked from the app opens (none of the server's: moving, its limits), and a
+    sync goes through, as a browser on GitHub Pages has it."""
+    gh = FakeGitHub(repo="alice/alice.github.io")
+    loc = "https://alice.github.io/"
+
+    class Web:
+        log: typing.ClassVar[list] = []
+
+        def get(self, url, mutable=False):
+            return gh.files().get(url[len(loc):]) if url.startswith(loc) else None
+
+    w = browser(tmp_path / "b", Web(), github=Net(gh))
+    post(w, "setup/create", name="Alice", repo=gh.repo, branch="gh-pages", token="t", location=loc,
+         passphrase=PASS, again=PASS)
+    post(w, "post", text="on GitHub Pages #pages")
+    w.tick(now=10**10)
+    assert w.accounts["me"].sync_error is None
+    seen, todo = set(), ["/app/"]
+    while todo:
+        path = todo.pop(0)
+        if path in seen or path.startswith(("/app/lock", "/app/recovery", "/app/emoji/")):
+            continue
+        seen.add(path)
+        status, _, body = w.handle("GET", path, b"", {})
+        assert status in (200, 303), (path, status, body[:300])
+        todo += [html.unescape(h).split("#")[0] for h in re.findall(r"<a [^>]*href=['\"]?(/app/[^'\"\s>#]*)", body.decode())]
+    assert len(seen) > 30 and "/app/settings/devices" in seen
+    assert "Your domain" in get(w, "/app/settings")  # (Profile: a handle of one's own)
+    assert "/app/settings/archive" not in seen and "/app/settings/limits" not in seen
+    assert w.handle("GET", "/app/settings/limits", b"", {})[0] == 303
 
 
 def test_the_files_for_a_folder(tmp_path):

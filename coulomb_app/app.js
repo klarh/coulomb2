@@ -839,6 +839,8 @@
       const moved = at.pathname !== location.pathname;
       if (!$(".flash.err", doc) && !composer) {
         form.reset();  // (it's gone through: what was typed isn't yours to keep any more)
+        const f = document.activeElement;  // (a passphrase given: its form isn't kept for being in use)
+        if (f && form.contains(f) && f.matches("input[type=password]")) f.blur();
         const box = form.closest("details");  // (a reply box, the reactions: done with)
         if (box) box.open = false;
       }

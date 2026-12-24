@@ -438,6 +438,7 @@ class Session:
 
 class Web:
     max_request = MAX_UPLOAD
+    settings_tabs = SETTINGS  # (Settings' own tabs, before the parts')
 
     def __init__(self, roles: dict, public_url: str, base: str | Path, remember_days: int = 30,
                  background: bool = True, sync_every: float = SYNC_EVERY_S, apps=tuple(PARTS),
@@ -2440,7 +2441,7 @@ class Web:
         fns = {"profile": self._profile_tab, "devices": self._devices, "labels": self._labelers,
                "sign-in": lambda a, s: self._password_form(s), "archive": self._archive_tab, "app": self._app_tab,
                "limits": self._limits_tab}
-        tabs = [(slug, label, fns[slug]) for slug, label in SETTINGS]
+        tabs = [(slug, label, fns[slug]) for slug, label in self.settings_tabs]
         for part in self.parts:
             tabs += part.settings(acct, sess)
         fn = next((f for slug, _, f in tabs if slug == tab), None)
@@ -2479,7 +2480,8 @@ class Web:
         repo = acct.p.repo
         if acct.p.state() != "ready" or not repo.is_admin:
             return ""
-        auth, mine = repo.authority, f"{acct.name}@{self.host.handle_host()}"
+        at = self.host.handle_host()
+        auth, mine = repo.authority, f"{acct.name}@{at}" if at else None
         rows, files = [], []
         for i, h in enumerate(auth.handles):
             ok = self.handles.lookup(h) == repo.iid
@@ -2514,7 +2516,7 @@ class Web:
             repo.set_handles([*cur, h] if h not in cur else cur)
         elif do == "prefer" and h in cur:
             repo.set_handles([h, *[x for x in cur if x != h]])
-        elif do == "remove" and h in cur and h != f"{acct.name}@{self.host.handle_host()}":
+        elif do == "remove" and h in cur and h != f"{acct.name}@{self.host.handle_host() or ''}":
             repo.set_handles([x for x in cur if x != h])
         elif do == "check":
             self.handles.forget(h)

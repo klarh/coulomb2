@@ -37,6 +37,7 @@ from .web_chat import Chat
 from .web_gallery import Gallery
 from .web_social import Social
 from .webpage import (
+    SETTINGS,
     Part,
     _back,
     _e,
@@ -181,13 +182,40 @@ class _NoStandIn:
         return None
 
 
+class _NoNotifier:
+    """(No Web Push here: nothing runs to send one while the app is closed.)"""
+
+    def synced(self, acct):
+        pass
+
+    def what(self, acct) -> dict:
+        return {}
+
+    def section(self, acct, sess) -> str:
+        return ""
+
+
 class _NoForgot:
     @staticmethod
     def pending(name):
         return None
 
 
+def _handle_fetch(url: str, most: int) -> bytes | None:
+    """(A handle's file, fetched by the browser: https only, small.)"""
+    from coulomb.transport import http_request
+
+    if not url.startswith("https://"):
+        return None
+    try:
+        status, data = http_request("GET", url, {}, timeout=10)
+    except Exception:  # noqa: BLE001 -- not answering: not checked out
+        return None
+    return data if status == 200 and len(data) <= most else None
+
+
 class StaticWeb(Web):
+    settings_tabs = tuple(t for t in SETTINGS if t[0] not in ("archive", "limits"))  # (a server's: moving, its limits)
     def __init__(self, client: Client, apps=APPS):
         # (none of the server's: no accounts directory, sessions, content host, moderation)
         self.client, self.base, self.public = client, client.base, "/"
@@ -204,6 +232,10 @@ class StaticWeb(Web):
         self.admin = _NoAdmin()
         self.stand, self.standin_offer = _NoStandIn(), "off"  # (no server to stand in)
         self.forgot = _NoForgot()  # (nor to ask)
+        self.notifier = _NoNotifier()
+        from coulomb.handles import Checker
+
+        self.handles = Checker(_handle_fetch)  # (a domain of one's own: its file checked from here)
         from .hosted import UNCHECKED
 
         self.unchecked = UNCHECKED
@@ -350,12 +382,12 @@ class StaticWeb(Web):
             if route.startswith("setup/") and method == "POST":
                 return self._setup(route, form, st, files)
             if st != "ready":
-                if method == "POST" or route:
+                if method == "POST" or (route and st != "locked"):  # (locked: unlocked here, to go on here)
                     return 303, {"Location": "/app/"}, b""
                 flash, sess.flash = sess.flash, None  # (what went wrong, before there's an account to show it)
                 said = f"<p class='flash {flash[0]}'>{_e(flash[1])}</p>" if flash else ""
                 return self._page(None, {"locked": "Unlock", "waiting": "Joining"}.get(st, "Start"),
-                                  said + self._welcome_static(st))
+                                  said + self._welcome_static(st, path + (f"?{qs}" if qs else "")))
             acct = self.accounts["me"]
             acct.seen = time.time()
             if method == "POST":
@@ -466,7 +498,7 @@ class StaticWeb(Web):
         what = route[len("setup/"):]
         if what == "unlock":
             c.unlock(form.get("passphrase", ""))
-            return 303, {"Location": "/app/"}, b""
+            return 303, {"Location": _back(form)}, b""  # (the page that was opened)
         if st != "new":
             return 303, {"Location": "/app/"}, b""
         passphrase = form.get("passphrase", "")
@@ -511,7 +543,7 @@ class StaticWeb(Web):
             return 303, {"Location": "/app/recovery"}, b""
         return 404, {"Content-Type": "text/plain"}, b"not found"
 
-    def _welcome_static(self, st: str) -> str:
+    def _welcome_static(self, st: str, back: str = "/app/") -> str:
         sess = self.sess
         flash = ""
         if sess.flash:
@@ -519,8 +551,9 @@ class StaticWeb(Web):
             sess.flash = None
             flash = f"<p class='flash {kind}'>{_e(msg)}</p>"
         if st == "locked":
+            back = _back({"back": back})
             return (flash + f"<form method=post action=/app/setup/unlock>{csrf(sess)}<input type=hidden name=back "
-                    "value=/app/><label>Passphrase <input name=passphrase type=password autocomplete=current-password "
+                    f"value='{_e(back)}'><label>Passphrase <input name=passphrase type=password autocomplete=current-password "
                     "required autofocus></label><button>Unlock</button></form>")
         if st == "waiting":
             j = self.joining or {}
