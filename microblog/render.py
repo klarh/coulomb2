@@ -10,7 +10,9 @@ A card is App.card-shaped data (text ids): {"id", "owner", "state", "mine",
 
 Replies nest as a tree (reddit-style): each reply sits under the one it
 answers, with a line down its branch and a [–] to fold it, TREE_DEPTH
-levels deep; deeper branches continue on the reply's own page. In a feed,
+levels deep; deeper branches continue on the reply's own page. A reply
+that's the only one to what it answers isn't indented (a chain a → b → c
+reads as a list): the line and the [–] come where replies fork. In a feed,
 each post carries its newest replies the same way, FEED_DEPTH levels and
 FEED_WIDTH a level (the rest on the post's page). Reactions
 are any short emoji, counted per account (Slack-style chips); a like is
@@ -457,6 +459,8 @@ details.branch:not([open])>summary::after{content:attr(data-folded);font:.85rem 
 details.branch .replies{margin-left:.35rem;border-left:2px solid var(--line)}
 details.branch .replies>details.branch{padding-left:1.3rem;margin-left:-.1rem}
 details.branch article.card{padding:.6rem 0}.more{font-size:.85rem;padding:.2rem 0 .6rem}
+details.branch:only-child>summary{display:none}.replies:has(>details.branch:only-child){margin-left:0;border-left:0}
+details.branch .replies>details.branch:only-child{padding-left:0;margin-left:0}
 .post-thread{border-bottom:1px solid var(--line)}.post-thread>article.card,.post-thread>.repost>article.card{border-bottom:none}
 .post-thread>.tree{margin:-.5rem 0 .6rem 1.05rem;border-left:2px solid var(--line)}.post-thread>.tree>.more{padding-left:1.3rem}
 img.l-fit-square,img.l-fit-4x5,img.l-fit-16x9{object-fit:cover;width:100%;height:auto;max-height:none}
