@@ -34,6 +34,7 @@ coulomb_config_base:
     noindex: "{{ coulomb_web_noindex | bool }}"
     apps: "{{ coulomb_web_apps }}"
     browser_device: "{{ coulomb_web_browser_device | bool }}"
+    static_app: "{{ coulomb_web_static_app | bool }}"
     pages: "{{ (coulomb_root ~ '/pages') if coulomb_web_pages_src else '' }}"
     security_contact: "{{ coulomb_web_security_contact }}"
     visitor_lookups_minute: "{{ coulomb_web_visitor_lookups_minute | int }}"

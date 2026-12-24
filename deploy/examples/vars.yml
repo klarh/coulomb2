@@ -18,6 +18,9 @@ coulomb_quota_mb: 1024
 # asked to leave the pages out.
 coulomb_web_public: false
 coulomb_web_noindex: false
+# /static-app/: the app with no server, for anyone to set up on their own GitHub Pages (a
+# guide and a zip) and to update their copy from.
+coulomb_web_static_app: false
 # Your words on the pages, and your own pages (rules, terms, ...): see the
 # deploy README, "Your words on the pages".
 # coulomb_web_texts: {welcome: "", footer: "", ...}

@@ -19,6 +19,7 @@ coulomb_web_public: false    # anyone may read what's public here without signin
 coulomb_web_noindex: false   # the web pages ask search engines not to index them
 coulomb_web_apps: [social, chat, gallery]   # the web front end's parts
 coulomb_web_browser_device: false           # pages run each account's browser device (C.L.7)
+coulomb_web_static_app: false  # /static-app/: the app with no server to set up on GitHub Pages (a guide, a zip) and update from
 coulomb_sites_cache_mb: 16   # sites' files read back from the bucket, kept in memory (per worker)
 # The operator's words on the web pages, in Markdown ("" for none; YAML's `|`
 # for several lines). Where each shows: coulomb_app/server_text.py, TEXTS.
