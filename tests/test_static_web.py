@@ -377,3 +377,80 @@ def test_the_gallery_in_full_in_a_static_app(tmp_path):
     assert h["Location"] in page
     page = get(b, h["Location"])
     assert "just us" in page and b.handle("GET", src, b"", {})[2] == PNG
+
+
+def test_chat_between_sites_on_github_pages(tmp_path):
+    """Three browsers, each with its own GitHub Pages site and nothing else: they message,
+    have a group (sealed to its members), and a public room (no sequencer: read from the
+    sites of the people in it)."""
+    repos = {}
+
+    class Pages:
+        log: typing.ClassVar[list] = []
+
+        def get(self, url, mutable=False):
+            for name, gh in repos.items():
+                if url.startswith(f"https://{name}.github.io/"):
+                    return gh.files().get(url[len(f"https://{name}.github.io/"):])
+            return None
+
+    def user(name):
+        gh = repos[name] = FakeGitHub(repo=f"{name}/{name}.github.io")
+        w = browser(tmp_path / name, Pages(), github=Net(gh))
+        post(w, "setup/create", name=name.title(), repo=gh.repo, branch="gh-pages", token="t",
+             location=f"https://{name}.github.io/", passphrase=PASS, again=PASS)
+        return w
+
+    def tick():
+        for w in ws.values():
+            w.tick(now=10**10)
+            assert w.accounts["me"].sync_error is None
+
+    def say(w, path, text):
+        page = get(w, path)
+        form = re.search(r"<form[^>]*chat-compose[^>]*>.*?</form>", page, re.DOTALL).group(0)
+        route = re.search(r"action=['\"]?/app/([^'\" >]+)", form).group(1)
+        post(w, route, **dict(re.findall(r"<input type=hidden name=(\w+) value='([^']*)'", form)), text=text)
+
+    ws = {n: user(n) for n in ("alice", "bob", "carol")}
+    a, b, c = ws["alice"], ws["bob"], ws["carol"]
+    ids = {n: w.accounts["me"].identity for n, w in ws.items()}
+    for n, w in ws.items():
+        for m in ws:
+            if m != n:
+                post(w, "follow", identity=ids[m], location=f"https://{m}.github.io/", back="/app/people")
+    tick()
+
+    say(b, "/app/messages/" + urllib.parse.quote(ids["alice"]), "hi Alice")
+    tick()
+    assert "hi Alice" in get(a, "/app/messages/" + urllib.parse.quote(ids["bob"]))
+
+    page = post(a, "groups/new", name="Trio", **{"who-0": ids["bob"], "who-1": ids["carol"]}, back="/app/groups/new")
+    group = "/app/groups/" + re.search(r"data-chat='group/([^']+)'", page).group(1)
+    say(a, group, "hello trio")
+    tick()
+    say(c, group, "carol here")
+    tick()
+    assert all("hello trio" in get(w, group) and "carol here" in get(w, group) for w in ws.values())
+
+    assert "/app/rooms/new" in get(a, "/app/new-chat") and "rooms/browse" not in get(a, "/app/new-chat")
+    page = post(a, "rooms/new", name="Porch", back="/app/rooms/new")
+    room = "/app/rooms/" + re.search(r"data-chat='room/([^']+)'", page).group(1)
+    rid = urllib.parse.unquote(room.rsplit("/", 1)[1])
+    say(a, room, "welcome")
+    code = a.accounts["me"].p.rooms()["rooms"][0]["code"]
+    for w in (b, c):
+        post(w, "rooms/join", code=code, back="/app/rooms/join")
+    tick()
+    assert "welcome" in get(b, room) and "Ask someone in the room to add you" in get(b, room)
+    info = get(a, "/app/info/room/" + urllib.parse.quote(rid))
+    assert "1 in the room" in info and "On this server" not in info
+    post(a, "rooms/add", room=rid, identity=ids["bob"], back=room)
+    tick()
+    say(b, room, "thanks")
+    post(b, "rooms/add", room=rid, identity=ids["carol"], back=room)
+    tick()
+    say(c, room, "me too")
+    tick()
+    assert all(t in get(w, room) for w in ws.values() for t in ("welcome", "thanks", "me too"))
+    assert "3 in the room" in get(c, "/app/info/room/" + urllib.parse.quote(rid))

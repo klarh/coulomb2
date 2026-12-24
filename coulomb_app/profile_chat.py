@@ -337,15 +337,17 @@ class ChatAPI:
 
     @api(read_only=True, needs="read")
     def rooms(self) -> dict:
-        """{"can_create": (a sequencer among my services), "rooms": [{"id",
-        "name", "about", "code", "owner"}]}: rooms not read yet have no name."""
+        """{"can_create", "listing": (a sequencer among my services: rooms it orders, and lists),
+        "rooms": [{"id", "name", "about", "code", "owner"}]}: rooms not read yet have no name.
+        Without a sequencer a room is read from its people's sites."""
         r = self.chat.rooms
         out = []
         for rid in r.joined():
             rec = r.room(rid) or {}
             out.append({"id": object_text(rid), "name": rec.get("name", ""), "about": rec.get("about", ""),
                         "code": r.code(rid), "owner": identity_text(owner_of(rid))})
-        return {"can_create": self.repo.authority.service("sequencer") is not None,
+        seq = self.repo.authority.service("sequencer") is not None
+        return {"can_create": True, "listing": seq,
                 "rooms": sorted(out, key=lambda x: (x["name"].lower(), x["id"]))}
 
     @api(read_only=True, needs="read")
@@ -396,12 +398,15 @@ class ChatAPI:
 
         mods = r.mods(room) if rec else {}
         banned = r.moderation(room)[1] if rec else set()
+        static = bool(rec) and not r.sequenced(room)
+        members = r.members(room) if static else {}
         return {"id": object_text(room), "name": rec.get("name", ""), "about": rec.get("about", ""),
                 "code": r.code(room), "owner": identity_text(owner_of(room)), "ready": bool(rec),
                 "listed": rec.get("listed", True) is not False,
                 "mine": owner_of(room) == me, "mod": mod, "mods": who(set(mods) - {owner_of(room)}),
                 "banned": who(banned) if mod else [],
                 "people": who(set(r.people(room)) - set(mods) - banned - {me}) if mod else [],
+                "static": static, "member": me in members, "members": who(members),
                 "messages": [shown(m) for m in msgs if not gone(m)],
                 "older": older, "from": first, "withheld": withheld}
 
@@ -421,8 +426,9 @@ class ChatAPI:
 
     @api(needs="message")
     def create_room(self, name: str, about: str = "", listed: bool = True) -> dict:
-        """A public room (anyone can read it), ordered by your sequencer;
-        `listed`: in its list of rooms (else found by its address only)."""
+        """A public room (anyone can read it), ordered by your sequencer if you have one (else
+        read from the sites of the people in it); `listed`: in its list of rooms (else found by
+        its address only)."""
         return {"id": object_text(self.chat.rooms.create(name, about, bool(listed)))}
 
     @api(read_only=True, needs="read")
@@ -445,6 +451,11 @@ class ChatAPI:
     @api(needs="message")
     def room_mod(self, rid: ObjectId, identity: IdentityId, on: bool = True):
         self.chat.rooms.set_mod(rid, identity, bool(on))
+
+    @api(needs="message")
+    def room_add(self, rid: ObjectId, identity: IdentityId, location: str):
+        """(Someone in a room with no sequencer.) Add someone to it, by their site."""
+        self.chat.rooms.add(rid, identity, location)
 
     @api(needs="message")
     def join_room(self, code: str) -> dict:

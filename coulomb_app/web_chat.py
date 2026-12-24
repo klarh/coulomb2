@@ -162,6 +162,7 @@ class Chat(Part):
             "rooms/ban": (lambda: p.room_ban(form["room"], form["identity"], form.get("on") == "1"),
                           "Banned." if form.get("on") == "1" else "Unbanned."),
             "rooms/mod": (lambda: p.room_mod(form["room"], form["identity"], form.get("on") == "1"), None),
+            "rooms/add": (lambda: self._room_add(acct, form), "Added."),
             "rooms/join": (lambda: self._join(acct, form.get("code", "")), None),
             "rooms/say": (lambda: _quietly(p.say(form["room"], _text(form, "text"), reply, imgs)), None),
             "rooms/react": (lambda: self._room_react(acct, form), None),
@@ -386,12 +387,13 @@ class Chat(Part):
         local = self.web.local_names()
         people = "".join(f"<li><a href='/app/messages/{urllib.parse.quote(f['identity'])}'>"
                          f"{_e(_who(f['name'], f['identity'], local))}</a></li>" for f in p.following())
-        can = p.rooms()["can_create"]
+        rooms = p.rooms()
         return ("<h2>Message someone</h2>" + (f"<ul class=plain>{people}</ul>" if people else
                                               "<p class=muted>Follow someone first (People).</p>")
                 + f"<h2>Start</h2><p>{LOCK} <a href=/app/groups/new>A group</a>"
-                + (f"<br>{GLOBE} <a href=/app/rooms/new>A room</a>" if can else "")
-                + "</p><h2>Rooms</h2><p>" + ("<a href=/app/rooms/browse>Rooms on this server</a><br>" if can else "")
+                + (f"<br>{GLOBE} <a href=/app/rooms/new>A room</a>" if rooms["can_create"] else "")
+                + "</p><h2>Rooms</h2><p>"
+                + ("<a href=/app/rooms/browse>Rooms on this server</a><br>" if rooms.get("listing") else "")
                 + "</p>" + self._join_page(sess, ""))
 
     # --- one conversation screen --------------------------------------------------------------
@@ -673,7 +675,9 @@ class Chat(Part):
                                    "/app/info/room/" + q),
                 "how": how,
                 "compose": (lambda query: withheld_note(r["withheld"], "This room isn't shown on this server"))
-                if r.get("withheld") is not None else lambda query: self._composer(
+                if r.get("withheld") is not None else
+                (lambda query: "<div class=compose-wrap><p class=muted>Ask someone in the room to add you.</p></div>")
+                if r.get("static") and not r.get("member") else lambda query: self._composer(
                     sess, here, find_room, query, "rooms/say", {"room": cid}, "rooms/edit",
                     lambda m: {"room": cid, "msg": m["id"]}, "Say something"),
                 "mark": lambda: p.mark_room_read(cid)}
@@ -895,14 +899,14 @@ class Chat(Part):
                     pass
 
     def _new_room(self, acct: Account, sess: Session) -> str:
-        if not acct.p.rooms()["can_create"]:
-            return "<p class=muted>Making a room needs a sequencer, and this server doesn't run one.</p>"
+        listing = acct.p.rooms().get("listing")
         return (f"<form method=post action=/app/rooms/new>{csrf(sess)}"
                 "<input type=hidden name=back value=/app/rooms/new>"
                 "<label>Name <input name=name maxlength=80 required></label>"
                 "<label>About <input name=about maxlength=500></label>"
-                "<label class=check><input type=checkbox name=listed value=1 checked> List it on this server</label>"
-                "<p class=muted>Anyone can read a room.</p><button>Make the room</button></form>")
+                + ("<label class=check><input type=checkbox name=listed value=1 checked> List it on this server</label>"
+                   if listing else "")
+                + "<p class=muted>Anyone can read a room.</p><button>Make the room</button></form>")
 
     @staticmethod
     def _join_page(sess: Session, code: str) -> str:
@@ -972,9 +976,33 @@ class Chat(Part):
         return (top + f"<h2>{_e(r['name'] or 'A room')} {GLOBE}</h2>"
                 + (f"<p class=bio>{_e(r['about'])}</p>" if r["about"] else "")
                 + f"<h3>Its address</h3><p>{copyable(r['code'])}</p>"
-                f"<p class=muted>On this server: {copyable(join, href=join)}</p>"
+                + (f"<p class=muted>On this server: {copyable(join, href=join)}</p>"
+                   if self.web.public.startswith(("https://", "http://")) else "")  # (not the app with no server)
+                + (self._room_people(acct, r, sess, here) if r.get("static") else "")
                 + (self._moderating(r, sess, here) if r["mod"] else "")
                 + button(sess, "rooms/leave", "Leave the room", "/app/messages", room=cid, confirm="Leave this room?"))
+
+    def _room_people(self, acct: Account, r: dict, sess: Session, here: str) -> str:
+        """Who's in a room with no sequencer (read from their sites), and, for them, adding
+        someone they follow."""
+        local = self.web.local_names()
+        rows = "".join(f"<tr><td>{_e(_who(x['name'], x['identity'], local))}</td></tr>" for x in r["members"])
+        inside = {x["identity"] for x in r["members"]}
+        others = [f for f in acct.p.following() if f["identity"] not in inside]
+        add = (f"<form method=post action=/app/rooms/add class=bar-form>{csrf(sess)}"
+               f"<input type=hidden name=room value='{_e(r['id'])}'><input type=hidden name=back value='{_e(here)}'>"
+               "<select name=identity>" + "".join(
+                   f"<option value='{_e(f['identity'])}'>{_e(_who(f['name'], f['identity'], local))}</option>"
+                   for f in others) + "</select><button>Add</button></form>") if others and r["member"] else ""
+        return f"<h3>{len(r['members'])} in the room</h3><table>{rows}</table>{add}"
+
+    @staticmethod
+    def _room_add(acct: Account, form: dict):
+        who = form.get("identity", "")
+        f = next((f for f in acct.p.following() if f["identity"] == who), None)
+        if f is None:
+            raise ValueError("follow them first")
+        acct.p.room_add(form["room"], who, f["location"])
 
     @staticmethod
     def _moderating(r: dict, sess: Session, here: str) -> str:

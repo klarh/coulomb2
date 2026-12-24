@@ -48,8 +48,6 @@ def texts(chat, rid):
 def test_a_room_in_one_order_from_its_authors_sites(lobby):
     world, people, _ = lobby
     (alice, ac), (bob, bc), (carol, cc) = people["alice"], people["bob"], people["carol"]
-    with pytest.raises(RoomError, match="sequencer"):
-        bc.rooms.create("no sequencer")
     rid = ac.rooms.create("Lobby", "say hi")
     ac.rooms.say(rid, "welcome")
     publish(world, people, "alice")
@@ -111,6 +109,57 @@ def test_a_room_in_one_order_from_its_authors_sites(lobby):
     cc.rooms.leave(rid)
     carol.sync()
     assert cc.rooms.joined() == {} and bob.me not in {i for i in carol.store.q("SELECT id FROM subs")}
+
+
+def test_a_room_with_no_sequencer_from_its_peoples_sites(lobby):
+    """Someone with no sequencer (a site on a static host) makes a public room all the same:
+    read from the sites of the people in it, whoever someone in it added, in its messages'
+    own order; saying something takes being in it, and a ban takes out whoever they added."""
+    world, people, _ = lobby
+    (alice, ac), (bob, bc), (carol, cc) = people["alice"], people["bob"], people["carol"]
+    rid = bc.rooms.create("Porch", "no server here", listed=True)
+    assert "sequencer" not in bc.rooms.room(rid) and bc.rooms.room(rid)["listed"] is False
+    bc.rooms.say(rid, "welcome")
+    publish(world, people, "bob")
+    for app, chat in ((alice, ac), (carol, cc)):
+        chat.rooms.join(bc.rooms.code(rid))
+        app.sync()
+    assert texts(ac, rid) == ["welcome"] and texts(cc, rid) == ["welcome"]
+    with pytest.raises(RoomError, match="add you"):
+        ac.rooms.say(rid, "can I?")
+    with pytest.raises(RoomError, match="only someone in the room"):
+        ac.rooms.add(rid, carol.me, world.url("carol"))
+
+    bc.rooms.add(rid, alice.me, world.url("alice"))
+    publish(world, people, "bob")
+    alice.sync()
+    ac.rooms.say(rid, "thanks bob")
+    ac.rooms.add(rid, carol.me, world.url("carol"))  # (anyone in it adds someone)
+    publish(world, people, "alice")
+    carol.sync()
+    hi = cc.rooms.say(rid, "hi both")
+    cc.rooms.react(rid, cc.rooms.messages(rid)[0]["id"], "👋")
+    publish(world, people, "carol")
+    for app in (alice, bob, carol):
+        app.sync()
+    for chat in (ac, bc, cc):
+        assert texts(chat, rid) == ["welcome", "thanks bob", "hi both"]
+        assert set(chat.rooms.members(rid)) == {alice.me, bob.me, carol.me}
+    assert bc.rooms.messages(rid)[0]["reactions"] == {"👋": [carol.me]}
+    assert bc.rooms.summary(rid)["new"] == 2
+
+    # the owner bans carol: she isn't read, nor is anyone only she added
+    bc.rooms.ban(rid, carol.me)
+    publish(world, people, "bob")
+    alice.sync()
+    cc.rooms.edit(hi, "edited after")
+    publish(world, people, "carol")
+    world.fetcher.log.clear()
+    alice.sync()
+    assert texts(ac, rid) == ["welcome", "thanks bob"] and carol.me not in ac.rooms.members(rid)
+    assert not any(u.startswith(world.url("carol")) for u in world.fetcher.log)
+    with pytest.raises(RoomError, match="anyone can say"):
+        people["alice"][1].rooms.add(ac.rooms.create("Lobby"), carol.me, world.url("carol"))
 
 
 def test_a_pointer_proves_nothing(lobby):

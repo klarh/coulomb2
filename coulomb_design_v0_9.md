@@ -3248,6 +3248,17 @@ messages, so readers know to read the moderator again. The sequencer doesn't enf
 can't tell who the owner is); its per-room rate limit bounds what a banned person can still post
 there, and readers ignore it.
 
+**A room with no sequencer** (implemented). Someone with none among their services (a site on a
+static host, C.L.8) makes a room all the same: its record has no `sequencer`, and it is read from
+the sites of the people in it alone. Who is in it is records too: the owner, the moderators, and
+whoever someone already in it added, `chat.member@1 {location}`, link `chat-member` → identity
+(`room.members@1`: the closure from the owner and moderators, the banned and whoever only they
+added left out). Readers read every one of them at each sync (there is no log to say who has
+something new), and order is the messages' own times. Saying something takes being in it: anyone
+can read the room, but a stranger's messages would be on a site no reader knows. Nothing here is
+live; a room of a few dozen people costs each reader that many site reads a sync. Encrypted rooms
+are the circles' (C.G.3), live ones MLS's (C.G.4).
+
 **Room lists.** Creating a room points the sequencer at the room record itself, which tells it where
 the owner's site is (the first three sites given are kept, so a wrong one can't hide a room).
 `room_list` returns the rooms with such a pointer, most recently active first. The list is
