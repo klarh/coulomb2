@@ -581,8 +581,9 @@ def test_a_copy_set_up_from_its_zip_and_updated(tmp_path):
     assert files["app/app.js"].endswith(b"// newest")
     assert json.loads(files["app/version.json"])["version"] == json.loads(newer["version.json"])["version"]
 
-    # and again, but opened at app/ as ever: the site's own stylesheet (its picture's rule) comes back too
-    newest = {**static_build.shared_of(upstream), "app.js": upstream["app.js"] + b"\n// later"}
+    # and an older copy over the root, with app/ opened as ever: app/ stays, the site's own come back
+    # (its stylesheet among them: the rule for its picture)
+    newest = {**static_build.shared_of(upstream), "app.js": upstream["app.js"] + b"\n// older"}
     newest = {**newest, **static_build.pages(), "version.json": static_build.manifest(newest, UP)}
     for n, data in newest.items():
         r.push_file("main", n, data)
@@ -591,7 +592,7 @@ def test_a_copy_set_up_from_its_zip_and_updated(tmp_path):
     files = r.files("main")
     assert files["index.html"] == site_before["index.html"] and files["style.css"] == site_before["style.css"]
     assert b"span.avatar.me" in files["style.css"] and "version.json" not in files
-    assert files["app/app.js"].endswith(b"// later")
+    assert files["app/app.js"].endswith(b"// newest") and "app.js" not in files
     assert "It's at" not in get(w, "/app/")
 
 

@@ -674,8 +674,9 @@ class StaticWeb(Web):
         return _get(url)
 
     def _uploaded_over(self) -> str | None:
-        """A copy in its site's app/ whose site has a copy's files uploaded over it (a newer zip's,
-        to the root, then app/ opened as ever): the site's address. Looked at once a run."""
+        """A copy in its site's app/ whose site has a copy's files uploaded over it (to the root,
+        then app/ opened as ever): the site's address. Looked at once a run. The copy opened stays
+        (in app/: those files are only taken away, the site's put back)."""
         import json
 
         from .deploy import repo_of, site_of
@@ -707,7 +708,7 @@ class StaticWeb(Web):
         if not token:
             return None
         self._doing("Reading the app")
-        shared, source = fetch_app(root, self.fetch_url, lambda i, n: self.step(self._label, i, n))
+        shared, source = fetch_app(self.here, self.fetch_url, lambda i, n: self.step(self._label, i, n))  # (this copy's)
         site = acct.p.repo.store.files
         keep = {n: data for n in [*shared, MANIFEST, "index.html"] if (data := site.get(n)) is not None}
         self._doing("Moving it to app/")
