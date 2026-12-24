@@ -583,6 +583,9 @@ class StaticWeb(Web):
         box = (f"<form method=get action=/app/people class=search role=search><input type=search name=q "
                f"value='{_e(q)}' maxlength=100 placeholder='Search people' aria-label='Search people'>"
                f"<button>Search</button></form>")
+        found = self._found(acct, sess, q)
+        if found is not None:
+            return f"<h2>People</h2>{box}{found}"
         rows = "".join(
             person_card(f["identity"], "/app/people/" + urllib.parse.quote(f["identity"]), f["name"], "",
                         f.get("bio", ""), f.get("avatar"),

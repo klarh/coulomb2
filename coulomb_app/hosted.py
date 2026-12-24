@@ -2322,6 +2322,9 @@ class Web:
 
         query = query or {}
         q, after = query.get("q", "")[:100], query.get("after", "")[:200]
+        found = self._found(acct, sess, q)
+        if found is not None:
+            return f"<h2>People</h2>{people_box(q)}{found}"
         p = acct.p
         mine = p.whoami()["identity"]
         following = {f["identity"]: f for f in p.following()}
@@ -3058,6 +3061,33 @@ class Web:
                 pass
 
     # --- HTML -------------------------------------------------------------------------------
+
+    def _found(self, acct: Account, sess: Session, q: str) -> str | None:
+        """A search that's a handle or a link (not a name): whom it names, as a card to follow or
+        message them from; None: not one, searched as words."""
+        from coulomb.handles import key, kind
+        from coulomb.ids import identity_text
+
+        t = q.strip()
+        h = key(t.lstrip("@"))
+        if not t or " " in t or not any(c in t for c in "@/.") or (h and kind(h) == "local"):
+            return None
+        auth = self.handles.find(t)
+        if auth is None:
+            return f"<p class=muted>No one found at {_e(t)}.</p>"
+        ident, site = identity_text(auth.id), auth.locations[0]
+        handle = auth.handles[0] if auth.handles else ""
+        href = "/app/people/" + (urllib.parse.quote("@" + handle, safe="@:") if handle else urllib.parse.quote(ident))
+        here = "/app/people?" + urllib.parse.urlencode({"q": t})
+        if ident == acct.p.whoami()["identity"]:
+            acts = "<span class=muted>you</span>"
+        elif acct.p.followed(auth.id) is not None:
+            acts = button(sess, "unfollow", "Unfollow", here, identity=ident)
+        else:
+            acts = button(sess, "follow", "Follow", here, "primary", identity=ident, location=site)
+        if ident != acct.p.whoami()["identity"] and self.has("chat"):
+            acts += f"<a href='/app/messages/{urllib.parse.quote(ident)}'>Message</a>"
+        return f"<ul class=people>{person_card(ident, href, '', handle, '', None, acts, where=site)}</ul>"
 
     def _who(self, form: dict) -> tuple[str, str]:
         """Whom a form names, as (identity, site address): as given (a Follow button knows both),

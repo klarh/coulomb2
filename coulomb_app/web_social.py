@@ -919,7 +919,7 @@ class Social(Part):
 
         ident, _, rest = arg.partition("/")
         view, _, tag = rest.partition("/")
-        base = None
+        base = handle = None
         if ident.startswith("@"):  # (/@name, /@name@host, /@domain: see Web.person)
             handle = handle_key(urllib.parse.unquote(ident[1:]))
             iid = self.web.person(handle, acct) if handle else None
@@ -982,6 +982,8 @@ class Social(Part):
                              on="0" if f.get("muted") else "1"))
         elif site:
             acts = button(sess, "follow", "Follow", base, "primary", identity=ident, location=site)
+        elif handle:  # (someone elsewhere, by their handle: found again, and their site with it)
+            acts = button(sess, "follow", "Follow", base, "primary", who=handle)
         else:
             acts = ""
         if iid != me and self.web.has("chat"):

@@ -3,6 +3,7 @@ with their own text; lookups kept few and small; look-alikes flagged."""
 
 import json
 import re
+import urllib.parse
 
 import pytest
 
@@ -453,3 +454,22 @@ def test_follow_by_whatever_one_has(two):
     assert acct.run(lambda: acct.p.following()) == []
     _, page = a.get("/app/people")
     assert "name=who" in page and "Their site address" not in page  # (one box)
+
+
+def test_people_search_takes_handles_and_links(two):
+    """A search that's a handle or a link (not a name) shows whom it names, to follow or message."""
+    s, a, _b = two
+    acct = s.web.accounts["alice"]
+    bob = identity_text(_iid(s, "bob"))
+    host = BASE.split("://")[1].rstrip("/")
+    for q in (f"bob@{host}", f"@bob@{host}", f"{BASE}@bob", f"{BASE}s/bob/"):
+        _, page = a.get("/app/people?" + urllib.parse.urlencode({"q": q}))
+        assert f"@bob@{host}" in page and "value='http://localhost:8080/s/bob/'" in page, q
+        assert ">Follow</button>" in page and f"/app/messages/{bob}" in page, q
+    a.post("/app/follow", identity=bob, location=BASE + "s/bob/", back="/app/people")
+    _, page = a.get("/app/people?" + urllib.parse.urlencode({"q": f"bob@{host}"}))
+    assert ">Unfollow</button>" in page
+    _, page = a.get("/app/people?" + urllib.parse.urlencode({"q": "nobody@" + host}))
+    assert "No one found at nobody@" in page
+    _, page = a.get("/app/people?q=bob")  # (a name: searched as words, as before)
+    assert "No one found" not in page and acct is not None
