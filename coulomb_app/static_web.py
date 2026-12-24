@@ -207,6 +207,7 @@ class StaticWeb(Web):
         from .hosted import UNCHECKED
 
         self.unchecked = UNCHECKED
+        self.unchecked_staff_fades, self._holds, self._made_here = False, {}, {}
         import threading
 
         self.lock = threading.Lock()
@@ -228,7 +229,30 @@ class StaticWeb(Web):
         self.retry_at, self.backoff = 0.0, RETRY_S[0]
 
     def _recovery_forms(self, acct, sess) -> str:
-        return ""  # (a new recovery key by this browser, with the passphrase: not yet)
+        """Lost the recovery key: this browser holds the controller, so it makes a new one (C.P.7),
+        with the passphrase."""
+        if not acct.p.whoami()["controller"]:
+            return ""
+        return ("<h2>Lost your recovery key?</h2><p class=muted>This browser makes you a new one. Others see "
+                "that it wasn't made with your old key, until they trust it. Your old key, if it turns up, "
+                "undoes this.</p><form method=post action=/app/devices/self-recover "
+                f"data-confirm='Make a new recovery key without the old one?'>{csrf(sess)}"
+                "<input type=hidden name=back value=/app/settings/devices>"
+                "<label>Passphrase <input name=old type=password autocomplete=current-password required></label>"
+                "<button class=danger>Make a new recovery key</button></form>")
+
+    def _password_ok(self, acct, sess, form) -> None:
+        """The passphrase again (not a server's password: there's none)."""
+        import hmac
+
+        from .secrets import PassphraseMaster, SecretsError
+
+        try:
+            got = PassphraseMaster(self.client.base, form.get("old", "")).load()
+        except SecretsError:
+            got = None
+        if not hmac.compare_digest(got or b"", self.client.master_key()):
+            raise ValueError("The passphrase isn't right.")
 
     # --- the account ------------------------------------------------------------------------
 

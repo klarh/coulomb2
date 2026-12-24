@@ -663,6 +663,17 @@ class Web:
             return None
         return digest
 
+    def unchecked_banner(self, acct, sess, iid: bytes, back: str, follows: bool, u: dict | None) -> tuple[str, str]:
+        """(why, the profile's note with the choice) for someone recovered without their recovery
+        key (C.P.7), as `unchecked_note` decides for this reader; ("", "") if not."""
+        warn = self.unchecked_note(acct, iid, u, follows) if u else ""
+        if not warn:
+            return "", ""
+        return warn, (f"<div class=unchecked-note><p>{_e(warn)}</p><p class=muted>Their device signed it; their "
+                      "recovery key didn't. People do this after losing that key, and so might someone who took "
+                      "their device.</p>" + button(sess, "trust-recovery", "Trust it", back, digest=u["digest"])
+                      + "</div>")
+
     def unchecked_note(self, acct, owner: bytes, u: dict, follows: bool) -> str:
         """Why `owner` is marked for this reader (C.P.7: their latest recovery was made by
         their own device, `u` the evidence: App.unchecked), or "": not marked -- the reader
@@ -1257,6 +1268,7 @@ class Web:
             "devices/standin-off": (lambda: self._standin_off(acct, sess, form), None),
             "devices/standin-cancel": (lambda: self.stand.cancel(acct.name), "Reset cancelled."),
             "forgot/approve": (lambda: self.forgot.answer(acct, True, form.get("code", "")), None),
+            "trust-recovery": (lambda: p().trust_recovery(form.get("digest", ""), form.get("on") != "0"), None),
             "forgot/deny": (lambda: self.forgot.answer(acct, False), None),
             "recovery-contact": (lambda: self.forgot.set_contact(acct.name, form.get("email", ""),
                                                                  form.get("note", "")), None),

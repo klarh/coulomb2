@@ -130,6 +130,10 @@ class Links:
         key), for this reader; "": not."""
         return ""
 
+    def unchecked_action(self, c: dict) -> str:
+        """What the reader may do about it, on the card ("": nothing)."""
+        return ""
+
     def circle(self, c: dict) -> str | None:
         """Where a circle post's circle links to (None: not linked)."""
         return None
@@ -210,6 +214,8 @@ def card_html(c: dict, links: Links, nested: bool = False, tree: bool = False, f
             a(links.post(c["id"]), links.when(c.get("created")), "u-url")]
     if c.get("edited"):
         meta.append("edited")
+    if warn and (act := links.unchecked_action(c)):
+        meta.append(act)
     if c.get("circle"):
         meta.append(a(links.circle(c), "🔒 " + esc(c["circle"]["name"])))
     parts = [f'<div class=meta>{" · ".join(meta)}</div>', links.note(c)]

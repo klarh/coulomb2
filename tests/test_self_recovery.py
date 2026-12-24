@@ -220,3 +220,51 @@ def test_staff_recovered_that_way_are_held_until_an_owner_trusts_it(tmp_path):
         assert any(e["what"] == "trust-recovery" for e in mod.log(newest=True, limit=5))
     finally:
         s.web.stop()
+
+
+def test_trusted_from_a_card_and_marked_in_the_gallery(tmp_path):
+    """Someone recovered that way: Trust right on their card (Everyone), and the gallery's page of
+    them says it as the social one does."""
+    s = Server(tmp_path, apps=("social", "chat", "gallery"))
+    try:
+        a, b = Browser(s), Browser(s)
+        a.post("/app/signup", name="alice", display="Alice", password="correct horse")
+        b.post("/app/signup", name="bob", display="Bob", password="correct horse")
+        alice = s.web.accounts["alice"]
+        b.post("/app/follow", identity=alice.identity, location=s.web.host.site_url("alice"), back="/app/")
+        a.post("/app/devices/self-recover", old="correct horse", back="/app/settings/devices")
+        a.post("/app/post", text="after it", back="/app/")
+        s.web.sync_all(wait=True)
+        s.web._directory().sync()
+
+        page = b.get("/app/gallery/people/" + alice.identity)[1]
+        assert "class='profile unchecked'" in page and "Their device signed it" in page
+
+        page = b.get("/app/everyone")[1]
+        card = re.search(r'<article class="card unchecked[^"]*".*?</article>', page, re.DOTALL).group(0)
+        digest = re.search(r"action=/app/trust-recovery.*?name=digest value='?([0-9a-f]+)", card, re.DOTALL).group(1)
+        b.post("/app/trust-recovery", digest=digest, back="/app/everyone")
+        assert "card unchecked" not in b.get("/app/everyone")[1]
+        assert "unchecked-note" not in b.get("/app/gallery/people/" + alice.identity)[1]
+    finally:
+        s.web.stop()
+
+
+def test_in_the_browser_app_with_the_passphrase(tmp_path):
+    from coulomb.serve import invite_for
+
+    from .test_static_web import BASE, PASS, browser, get, post, server
+
+    roles, net, web = server()
+    w = browser(tmp_path / "b", web, net)
+    page = post(w, "setup/create", name="Alice", invite=invite_for(roles, BASE, "alice"), passphrase=PASS, again=PASS)
+    old = _key(page)
+    page = get(w, "/app/settings/devices")
+    assert "action=/app/devices/self-recover" in page and "Passphrase" in page
+    page = post(w, "devices/self-recover", old="not it", back="/app/settings/devices")
+    assert "The passphrase isn't right." in html.unescape(page)
+    page = post(w, "devices/self-recover", old=PASS, back="/app/settings/devices")
+    new = _key(page)
+    assert new != old
+    assert "That's a working recovery key" in html.unescape(post(w, "devices/check-key", key=new,
+                                                                 back="/app/settings/devices"))

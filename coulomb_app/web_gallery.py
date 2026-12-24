@@ -840,7 +840,15 @@ class Gallery(Part):
         social = self._social()
         tabs = person_tabs(ident, "pictures", social, True,
                            social and bool(p.app.page_by(iid, 1, articles=True)[0]))
-        head = (f"<section class=profile><div class=who>{_avatar(who, ident, 56)}<div><h2>{_e(who['name'])}</h2>"
+        u = None  # (C.P.7: as held here, else as the server's directory read them)
+        if not who["me"]:
+            u = p.app.unchecked(iid)
+            d = self.web._directory() if u is None and hasattr(self.web, "_directory") else None
+            if d is not None:
+                u = d.run(lambda app: app.unchecked(iid))
+        warn, note = self.web.unchecked_banner(acct, sess, iid, base, bool(who["followed"]), u)
+        grid = note + grid
+        head = (f"<section class='profile{' unchecked' if warn else ''}'><div class=who>{_avatar(who, ident, 56)}<div><h2>{_e(who['name'])}</h2>"
                 + (f"<p class=bio>{_e(who['bio'])}</p>" if who.get("bio") else "") + "</div></div>"
                 + f"<dl class=whereabouts><dt>ID</dt><dd>{copyable(ident)}</dd></dl>"
                 + f"<div class=profile-acts>{acts}</div></section>{tabs}")
