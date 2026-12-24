@@ -2386,10 +2386,20 @@ class Repo:
             if done["gone"]:
                 key = "deletes_owed:" + target.name
                 with self.store.tx():
-                    self.store.set_meta(key, sorted({*(self.store.get_meta(key) or []), *done["gone"]}))
+                    was = self.store.get_meta(key) or []
+                    self.store.set_meta(key, sorted({*was, *done["gone"]}))
+                    if not was:
+                        self.store.set_meta("deletes_owed_at:" + target.name, int(time.time()))
             return {"confirmed": True, "deleted": []}
         done = publish_journal(self.store, target, self.publishable_check(), puts=False)
         return {"confirmed": True, "deleted": done["deleted"]}
+
+    def deletes_due(self, name: str, wait: float, now: float | None = None) -> int:
+        """Confirmed deletions owed to one-commit target `name` (see `confirm_round`) that have
+        waited `wait` seconds for a round to go with: how many (they're a round's worth alone)."""
+        owed = self.store.get_meta("deletes_owed:" + name) or []
+        at = self.store.get_meta("deletes_owed_at:" + name) or 0
+        return len(owed) if owed and (time.time() if now is None else now) - at >= wait else 0
 
     def _owed_sent(self, key: str, owed: list):
         if owed:

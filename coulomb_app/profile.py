@@ -871,7 +871,8 @@ class Profile(ChatAPI, MicroblogAPI, GalleryAPI):
         """How many publishable paths haven't reached destination `d` (None:
         it has never been published to, so everything)."""
         store, repo = self.repo.store, self.repo
-        name = dst.build(d).name
+        t = dst.build(d)
+        name = t.name
         cursor = store.target_cursor(name)
         if cursor is None:
             return None
@@ -891,6 +892,8 @@ class Profile(ChatAPI, MicroblogAPI, GalleryAPI):
             from .webfolder import queued
 
             n += len(queued(self.client.folders, d["id"]))
+        if n == 0 and getattr(t, "one_commit", False):  # (deletions owed a while: on their own)
+            n = repo.deletes_due(name, t.deletes_wait)
         return n
 
     @api(read_only=True, needs="read")

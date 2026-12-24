@@ -7,6 +7,7 @@ recovery key -- replacing the controller from a device, and setting up a
 new device when every device is lost."""
 
 import base64
+import time
 
 import pytest
 
@@ -38,7 +39,7 @@ def setup(tmp_path):
     return gh, net, lap, made["id"], made["recovery"][0]
 
 
-def test_views_and_actions(tmp_path):
+def test_views_and_actions(tmp_path, monkeypatch):
     gh, _net, lap, a, _rec = setup(tmp_path)
     photo = jpeg(6)
     first = lap.post(a, "a photo #trip", images=[{"data": b64(photo), "alt": "the sea"},
@@ -88,8 +89,16 @@ def test_views_and_actions(tmp_path):
     card = next(c for c in lap.view(a, ["home"])["cards"] if c["id"] == first)
     assert card["counts"] == {"reply": 0, "repost": 0, "like": 0, "react": {}} and not card["liked"]
     assert lap.view(a, ["post", reply])["focus"]["state"] == "deleted"
+    commits = len(gh.commits)
     lap.flush()
-    assert "post/" + reply + ".html" not in gh.files()
+    assert "post/" + reply + ".html" in gh.files()  # (its deletion waits for the next round's commit,
+    with monkeypatch.context() as m:  # or a while: then in one of its own)
+        later = time.time() + 61
+        m.setattr("coulomb.repo.time.time", lambda: later)
+        lap.flush()
+    assert "post/" + reply + ".html" not in gh.files() and len(gh.commits) == commits + 2
+    lap.flush()
+    assert len(gh.commits) == commits + 2  # (and then nothing)
 
     # profile, with an avatar (stripped too): the header's (its picture from style.css)
     prof = lap.set_profile(a, "Alice A.", "sailing", avatar=b64(jpeg(1)))
