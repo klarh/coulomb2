@@ -1,13 +1,12 @@
 """The static app's files (design C.L.8): put them in a folder of any static
 host and open it. The pages find their folder themselves (`page`), so the files
-are the same wherever they are: https://you.github.io/app/ (a repository "app"
-beside the site's you/you.github.io), or any other name but "coulomb" there (a
-site keeps its data in its own coulomb/, which a repository of that name would
-hide). `--base` fixes the folder instead, for a host that serves its 404 page for
-other folders' addresses too.
+are the same wherever they are. On GitHub Pages they're in the site's own
+repository, in app/ (`in_repo`): the site at https://you.github.io/NAME/, the app
+at https://you.github.io/NAME/app/. `--base` fixes the folder instead, for a host
+that serves its 404 page for other folders' addresses too.
 
     python -m coulomb_app.static_build OUT [--base /app/] [--pyodide URL] [--apps social,chat] [--source URL]
-    python -m coulomb_app.static_build OUT.zip --zip --source URL   # (to upload to a repository "app")
+    python -m coulomb_app.static_build OUT.zip --zip --source URL   # (to upload to the site's repository)
     GITHUB_TOKEN=… python -m coulomb_app.static_build - --deploy you/app [--source URL]
 
 --source: where copies are updated from (Settings -> Publishing -> This app): a copy of these files
@@ -37,21 +36,23 @@ EVERY_S = 5  # (how often the worker does its background work: it decides what's
 
 # The folder, found by the page (a 404 page is served at any address in it): index.html's is its
 # own, and noted (localStorage); a 404 page's is the longest noted that the address is in, else
-# on GitHub Pages the address's first folder (a project's 404 page answers in its own alone).
+# the address's first app/ (a repository's: `in_repo`), else none (not the app's: not found).
 _FIND = ("var p=location.pathname,k=[],b;try{k=JSON.parse(localStorage.getItem('coulomb.bases'))||[]}catch(e){}"
          "if(%s){b=p.replace(/[^/]*$/,'');if(k.indexOf(b)<0){k.push(b);"
          "try{localStorage.setItem('coulomb.bases',JSON.stringify(k))}catch(e){}}}"
          "else{b=k.filter(function(x){return p.indexOf(x)==0}).sort(function(x,y){return y.length-x.length})[0];"
-         "var m=/[.]github[.]io$/i.test(location.hostname)&&p.match(/^[/][^/]+[/]/);b=b||(m?m[0]:'/')}")
+         "var m=p.match(/^.*?[/]app[/]/);b=b||(m?m[0]:'')}")
 
 
 def page(base: str | None = None, index: bool = True) -> str:
     """index.html (`index`) or 404.html: for the folder at `base`, or wherever it is (None)."""
     if base is None:
-        head = (f"<script>(function(){{{_FIND % ('true' if index else 'false')}window.coulombBase=b;"
+        head = (f"<script>(function(){{{_FIND % ('true' if index else 'false')}if(!b)return;window.coulombBase=b;"
                 "document.write('<link rel=stylesheet href=\"'+b+'style.css\"><script src=\"'+b+'static.js\"><\\/script>')"
                 "})()</script>")
-        tail = ("<script>(function(){var b=window.coulombBase;document.querySelector('a.me').href=b;"
+        tail = ("<script>(function(){var b=window.coulombBase;"
+                "if(!b){document.querySelector('main').textContent='Not found.';return}"
+                "document.querySelector('a.me').href=b;"
                 "document.write('<script src=\"'+b+'emoji.js\"><\\/script><script src=\"'+b+'app.js\"><\\/script>')"
                 "})()</script>")
         me = "."
@@ -112,6 +113,17 @@ def pages(base: str | None = None) -> dict[str, bytes]:
     return {"index.html": page(base).encode(), "404.html": page(base, index=False).encode()}
 
 
+FOLDER = "app"  # (in a site's repository: its app)
+
+
+def in_repo(got: dict[str, bytes]) -> dict[str, bytes]:
+    """The app's files as a site's repository has them: in app/, and its 404 page at the root too
+    (Pages serve the root's alone; the site has none, and it answers only in app/ for the app)."""
+    out = {f"{FOLDER}/{k}": v for k, v in got.items()}
+    out["404.html"] = pages()["404.html"]
+    return out
+
+
 def zipped(got: dict[str, bytes]) -> bytes:
     """The folder's files as a zip (flat, the same bytes for the same files): to unzip and upload."""
     import io
@@ -151,7 +163,8 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="python -m coulomb_app.static_build", description=__doc__.split("\n\n")[0])
     ap.add_argument("out")
     ap.add_argument("--base", default=None, help="the folder's path on its host, fixed (default: the pages find it)")
-    ap.add_argument("--zip", action="store_true", help="OUT is a zip of the files, not a folder")
+    ap.add_argument("--zip", action="store_true", help="OUT is a zip of the files, as a site's repository has "
+                    "them (app/, and 404.html)")
     ap.add_argument("--guide", metavar="ZIP_URL", default=None,
                     help="a folder for copies to update from (--source: its address), with a guide to setting "
                          "one up (the zip at ZIP_URL) instead of the app itself")
@@ -160,8 +173,8 @@ def main(argv=None) -> int:
     ap.add_argument("--source", default=None, help="where copies of it are updated from (its own address, if it's "
                     "to be installed from)")
     ap.add_argument("--deploy", metavar="OWNER/REPO", default=None,
-                    help="push it to this GitHub repository's default branch (the repository made if need be, "
-                         "Pages turned on; a token in $GITHUB_TOKEN)")
+                    help="put it in this GitHub repository's app/ (the site's: made if need be, Pages turned on; "
+                         "a token in $GITHUB_TOKEN)")
     a = ap.parse_args(argv)
     apps = a.apps.split(",") if a.apps else None
     if a.deploy:
@@ -175,7 +188,7 @@ def main(argv=None) -> int:
         print(gh.update(a.deploy, shared_of(got), a.source, make=True))
         return 0
     if a.zip:
-        Path(a.out).write_bytes(zipped(files(a.base, a.pyodide, apps, a.source)))
+        Path(a.out).write_bytes(zipped(in_repo(files(a.base, a.pyodide, apps, a.source))))
         print(a.out)
         return 0
     if a.guide:

@@ -238,21 +238,23 @@ with a small script (`app.js`) that makes them feel like an app. They run two wa
 
   **Getting one.** Download the app's zip: a release's `coulomb-app.zip`, or `/static-app/` on a
   Coulomb server that offers it (`coulomb-serve --web-static-app`). Then, on GitHub:
-  1. Make a public repository (`app`, say; any name but `coulomb`) with a README. *Add file →
-     Upload files*: the files in the zip, unzipped (GitHub doesn't unpack a zip). Its *Settings →
-     Pages*: deploy from a branch, `main`, root.
-  2. Make `you.github.io` (your GitHub name) the same way, with Pages on. Your site goes there.
-  3. A fine-grained token for only those two repositories, with **Contents: read and write**.
-  4. Open `https://you.github.io/app/` (the repository's name), Start: repository `you/you.github.io`, branch `main`, that
-     token, site address `https://you.github.io/`.
+  1. Make a public repository with a README. Its name is your site's address:
+     `https://you.github.io/NAME/` (or name it `you.github.io`: `https://you.github.io/`).
+  2. *Add file → Upload files*: what's in the zip, unzipped (GitHub doesn't unpack a zip): the
+     `app` folder and `404.html`. Its *Settings → Pages*: deploy from a branch, `main`, root.
+  3. A fine-grained token for only that repository, with **Contents: read and write**.
+  4. Open your site's address with `app/` on the end. Start: your name, the token, a passphrase
+     (the repository and site address are filled in).
 
-  The token stays in your copy (in this browser, behind your passphrase). With a token that can
-  also make repositories, `GITHUB_TOKEN=… python -m coulomb_app.static_build - --deploy you/app`
-  does step 1.
+  Your site is published beside the app, at the repository's root; nothing on it links to
+  `app/`, and the app there says whose it is, with a link to make your own. The token stays in
+  your copy (in this browser, behind your passphrase). With a token that can also make
+  repositories, `GITHUB_TOKEN=… python -m coulomb_app.static_build - --deploy you/NAME` does
+  steps 1 and 2.
 
   **Updating it.** Each copy's `version.json` says its version and where it's updated from (where
   its zip came from). Settings → Publishing → *This app* checks there and, when you choose, writes
-  the newer files to your `app` repository with your site's token. What runs is then that
+  the newer files to your repository's `app/` with your site's token. What runs is then that
   source's code, as it was when you updated.
 
   **Releasing it** (this repository): a tag `release/` + the minutes since 1970 in hex (they

@@ -463,9 +463,10 @@ def test_chat_between_sites_on_github_pages(tmp_path):
 
 
 def test_a_copy_set_up_from_its_zip_and_updated(tmp_path):
-    """The guide's way: two repositories made on GitHub (a README, Pages from main), the zip's
-    files uploaded to one, a token for both with Contents only (Pages settings out of its reach).
-    The copy is updated from where the zip came from, with the site's token, when you choose."""
+    """The guide's way: one repository made on GitHub (a README, Pages from main), the zip's
+    files uploaded to it (app/, and 404.html), a token for it with Contents only (Pages settings
+    out of its reach). The site is published beside the app; the app is updated from where the
+    zip came from, with the site's token, when you choose."""
     import io
     import json
     import zipfile
@@ -476,31 +477,32 @@ def test_a_copy_set_up_from_its_zip_and_updated(tmp_path):
     UP = "https://coulomb.example/static-app/"
     upstream = static_build.files(source=UP)
     gh = FakeGitHubAccount("alice")
-    for full in ("alice/app", "alice/alice.github.io"):
-        r = gh.repos[full] = FakeGitHub(full)
-        r.init("main")
-        r.pages, r.pages_forbidden = {"branch": "main", "path": "/"}, True
-    with zipfile.ZipFile(io.BytesIO(static_build.zipped(upstream))) as z:
+    r = gh.repos["alice/blog"] = FakeGitHub("alice/blog")
+    r.init("main")
+    r.pages, r.pages_forbidden = {"branch": "main", "path": "/"}, True
+    with zipfile.ZipFile(io.BytesIO(static_build.zipped(static_build.in_repo(upstream)))) as z:
+        assert "404.html" in z.namelist() and "app/index.html" in z.namelist()
         for n in z.namelist():  # (Add file -> Upload files)
-            gh.repos["alice/app"].push_file("main", n, z.read(n))
-    mine = gh.repos["alice/app"]
+            r.push_file("main", n, z.read(n))
+    SITE = "https://alice.github.io/blog/"
 
     class Pages:
         def get(self, url, mutable=False):
             if url.startswith(UP):
                 return upstream.get(url[len(UP):])
-            for full, at in (("alice/app", "https://alice.github.io/app/"),
-                             ("alice/alice.github.io", "https://alice.github.io/")):
-                if url.startswith(at):
-                    return gh.repos[full].files("main").get(url[len(at):] or "index.html")
+            if url.startswith(SITE):
+                return r.files("main").get(url[len(SITE):] or "index.html")
             return None
 
-    w = StaticWeb(Client(tmp_path / "mine", Pages(), gh, master=None), here="https://alice.github.io/app/")
-    assert "setup/install" not in get(w, "/app/")  # (no token asked for but in one's own copy)
-    page = post(w, "setup/create", name="Alice", repo="alice/alice.github.io", token="t", branch="main",
-                location="https://alice.github.io/", passphrase=PASS, again=PASS)
+    w = StaticWeb(Client(tmp_path / "mine", Pages(), gh, master=None), here=SITE + "app/")
+    start = get(w, "/app/")
+    assert "value='alice/blog'" in start and f"value='{SITE}'" in start  # (from where it is)
+    assert f"<a href='{SITE}'>" in start and f"<a href='{UP}'>Make your own</a>" in start
+    page = post(w, "setup/create", name="Alice", repo="alice/blog", token="t", branch="main",
+                location=SITE, passphrase=PASS, again=PASS)
     assert "Pages" not in page  # (on already, as the guide has them: nothing to say)
-    assert b"Alice" in gh.repos["alice/alice.github.io"].files("main")["index.html"]
+    files = r.files("main")
+    assert b"Alice" in files["index.html"] and "app/app.js" in files and files["README.md"] == b"# readme"
 
     v = json.loads(upstream["version.json"])["version"]
     assert f"Version {v[:8]}, from {UP}" in get(w, "/app/settings/publish")
@@ -515,13 +517,13 @@ def test_a_copy_set_up_from_its_zip_and_updated(tmp_path):
     page = post(w, "app/check", back="/app/settings/publish")
     new = json.loads(upstream["version.json"])["version"]
     update = page[page.index("action=/app/app/update"):]
-    assert f"Version {new[:8]} is there." in page and "Update alice/app" in update and "name=token" not in update
+    assert f"Version {new[:8]} is there." in page and "Update alice/blog" in update and "name=token" not in update
     post(w, "app/update", back="/app/settings/publish")
-    files = mine.files("main")
-    assert files["app.js"].endswith(b"// newer") and old_zip not in files and "coulomb-0123456789ab.zip" in files
-    assert files["README.md"] == b"# readme"  # (what isn't the app's is left)
-    m = json.loads(files["version.json"])
-    assert (m["version"], m["repo"], m["branch"], m["source"]) == (new, "alice/app", "main", UP)
+    files = r.files("main")
+    assert files["app/app.js"].endswith(b"// newer") and f"app/{old_zip}" not in files
+    assert "app/coulomb-0123456789ab.zip" in files and b"Alice" in files["index.html"]  # (the site's left)
+    m = json.loads(files["app/version.json"])
+    assert (m["version"], m["repo"], m["branch"], m["source"]) == (new, "alice/blog", "main", UP)
     assert files["404.html"] == static_build.pages()["404.html"]
     assert "Up to date." in post(w, "app/check", back="/app/settings/publish")
 
@@ -536,8 +538,9 @@ def test_deploy_makes_the_repository_and_turns_pages_on():
 
     gh = FakeGitHubAccount("alice")
     shared = static_build.shared_of(static_build.files())
-    assert GitHub("t", gh).update("alice/app", shared, make=True) == "https://alice.github.io/app/"
-    r = gh.repos["alice/app"]
+    assert GitHub("t", gh).update("alice/blog", shared, make=True) == "https://alice.github.io/blog/app/"
+    r = gh.repos["alice/blog"]
     assert r.pages == {"branch": "main", "path": "/"}
     files = r.files("main")
-    assert json.loads(files["version.json"])["repo"] == "alice/app" and files["404.html"] == static_build.pages()["404.html"]
+    assert json.loads(files["app/version.json"])["repo"] == "alice/blog"
+    assert files["404.html"] == static_build.pages()["404.html"]

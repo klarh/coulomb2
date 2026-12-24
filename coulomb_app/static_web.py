@@ -166,9 +166,9 @@ class Publish(Part):
 
     def _repo(self, mine: dict) -> str | None:
         """The repository this copy is in: as its last update wrote, else its github.io address's."""
-        from .deploy import repo_of
+        from .deploy import repo_of, site_of
 
-        return mine.get("repo") or repo_of(self.web.here)
+        return mine.get("repo") or repo_of(site_of(self.web.here))
 
     def _update(self, acct, form: dict):
         from .deploy import DeployError, GitHub, fetch_app
@@ -341,6 +341,7 @@ class StaticWeb(Web):
         self.joining: dict | None = None  # (join_with_code's answer, shown until the grant comes)
         self.retry_at, self.backoff = 0.0, RETRY_S[0]
         self.here = here  # (this app's folder's address: its own files, to update it)
+        self._source_url: str | None = None
 
     def _recovery_forms(self, acct, sess) -> str:
         """Lost the recovery key: this browser holds the controller, so it makes a new one (C.P.7),
@@ -635,6 +636,16 @@ class StaticWeb(Web):
 
         return _get(url)
 
+    def _source(self) -> str:
+        """Where this copy is updated from (its version.json), which has the guide to one's own."""
+        if self._source_url is None:
+            from .deploy import manifest_of
+            from .static_build import MANIFEST
+
+            src = manifest_of(self.fetch_url(self.here + MANIFEST)).get("source") if self.here else None
+            self._source_url = src if isinstance(src, str) and src.startswith(("https://", "http://")) else ""
+        return self._source_url
+
     def _pages_on(self, d: dict):
         """A site's repository on GitHub: Pages on (from its branch), once it has something."""
         from coulomb.transport import FetchError, HttpError
@@ -671,11 +682,20 @@ class StaticWeb(Web):
               "required></label><label>Again <input name=again type=password minlength=8 "
               "autocomplete=new-password required></label>")
         hidden = f"{csrf(sess)}<input type=hidden name=back value=/app/>"
-        return (flash + "<p>Your own site and messages, from this browser: it holds your keys and publishes your "
+        from .deploy import repo_of, site_of
+
+        site = site_of(self.here)  # (a copy in its site's repository's app/: where the site goes)
+        values = query or ({"repo": repo_of(site), "location": site} if repo_of(site) else {})
+        whose = ""
+        if repo_of(site):  # (someone else may have found it: whose it is, and how to have one's own)
+            guide = self._source()
+            whose = (f"<p class=muted><a href='{_e(site)}'>{_e(site)}</a>'s app."
+                     + (f" Not yours? <a href='{_e(guide)}'>Make your own</a>." if guide else "") + "</p>")
+        return (flash + whose + "<p>Your own site and messages, from this browser: it holds your keys and publishes your "
                 "site itself. The passphrase locks them here.</p>"
                 f"<form method=post action=/app/setup/create><h2>Start</h2>{hidden}"
                 "<label>Your name <input name=name required></label>"
-                + _github_form(sess, "", "Where your site goes", "", inner=True, values=query)
+                + _github_form(sess, "", "Where your site goes", "", inner=True, values=values)
                 + "<details><summary>Or a Coulomb host's invite</summary><label>Invite link <input name=invite>"
                 "</label><label>Site name <input name=site autocapitalize=none></label></details>"
                 + pw + "<button class=primary>Start</button></form>"
@@ -688,6 +708,6 @@ class StaticWeb(Web):
                 f"<form method=post action=/app/setup/recover><h2>Recover my identity</h2>{hidden}"
                 "<label>Identity <input name=identity required></label>"
                 "<label>Recovery key <input name=recovery required autocomplete=off></label>"
-                + _github_form(sess, "", "Where your site goes", "", inner=True)
+                + _github_form(sess, "", "Where your site goes", "", inner=True, values=values)
                 + pw + "<button>Recover</button></form>")
 
