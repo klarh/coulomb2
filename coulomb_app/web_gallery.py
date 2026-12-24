@@ -89,7 +89,7 @@ white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .g-tile img.g-blur{filter:blur(1.2rem)}.g-tile .g-why{position:absolute;left:.3rem;top:.3rem;background:#000b;color:#fff;
 font-size:.75rem;padding:0 .35rem;border-radius:.3rem}
 .g-tile.g-hidden{display:flex;align-items:center;justify-content:center;padding:.5rem;font-size:.8rem;color:var(--muted,#66717c)}
-.g-photo figure{margin:.75rem 0}.g-photo img{display:block;max-width:100%;max-height:80vh;height:auto;margin:0 auto;
+.g-photo figure{margin:.75rem 0}.g-photo img{display:block;max-width:100%;max-height:80vh;width:auto;height:auto;object-fit:contain;margin:0 auto;
 border-radius:.3rem}
 .g-react{display:flex;gap:.4rem;flex-wrap:wrap;align-items:center;margin:.4rem 0}.g-react button.on{font-weight:600}
 .g-comment{margin:.6rem 0}.g-comment .g-replies{margin-left:1.5rem}.g-comment .who{font-weight:600}

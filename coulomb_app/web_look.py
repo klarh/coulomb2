@@ -188,5 +188,5 @@ CSS = (
     ".bar a.button:hover{text-decoration:none;opacity:.9}"
     ".look-fields button[data-place]{font-size:.85rem}"
     "fieldset.pic-look{border:1px solid var(--line);border-radius:.3rem;margin:.6rem 0}"
-    "fieldset.pic-look img{max-width:8rem;max-height:8rem;display:block}"
+    "fieldset.pic-look img{max-width:8rem;max-height:8rem;width:auto;height:auto;object-fit:contain;display:block}"
 )

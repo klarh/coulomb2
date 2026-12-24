@@ -360,3 +360,59 @@ def test_audit_detects_dishonest_index(world):
     # ...an auditor replaying history can
     rep = audit_source(bob.iid, [world.url("bob")], world.fetcher)
     assert not rep.ok and rep.mismatched == ["links"]
+
+
+def test_pool_retries_on_a_new_connection_when_idle_ones_were_closed():
+    """A bucket closes kept-open connections it thinks idle: every one the pool holds, at once.
+    The retry mustn't take another of them (that was "Remote end closed connection without
+    response" while editing a post), and one idle too long isn't tried at all."""
+    import http.server
+    import socket
+    import threading
+    import time
+
+    from coulomb.transport import _Pool
+
+    socks: list[socket.socket] = []
+
+    class H(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def setup(self):
+            super().setup()
+            socks.append(self.connection)
+
+        def do_GET(self):
+            if self.path == "/slow":
+                time.sleep(0.3)
+            self.send_response(200)
+            self.send_header("Content-Length", "2")
+            self.end_headers()
+            self.wfile.write(b"ok")
+
+        def log_message(self, *a):
+            pass
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        pool = _Pool("http", f"127.0.0.1:{srv.server_address[1]}")
+        # two kept open at once (each request slow), both idle afterwards
+        ts = [threading.Thread(target=pool.request, args=("GET", "/slow", {}, None, 5)) for _ in range(2)]
+        for t in ts:
+            t.start()
+        for t in ts:
+            t.join()
+        assert len(pool.idle) == 2
+        for s in socks:  # (the bucket closes them all)
+            s.shutdown(socket.SHUT_RDWR)
+        time.sleep(0.1)
+        assert pool.request("GET", "/b", {}, None, 5) == (200, b"ok")
+
+        # idle past IDLE_S: not tried, a new one instead
+        old = pool.idle[0][0]
+        pool.idle = [(old, time.monotonic() - pool.IDLE_S - 1)]
+        assert pool.request("GET", "/c", {}, None, 5) == (200, b"ok")
+        assert old.sock is None  # (closed, not used)
+    finally:
+        srv.shutdown()

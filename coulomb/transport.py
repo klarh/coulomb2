@@ -503,16 +503,41 @@ def sigv4_headers(method: str, url: str, headers: dict, payload_hash: str, regio
 
 class _Pool:
     """Connections to one host kept open and reused (a bucket: no new connection, nor TLS
-    handshake, per object). A connection that went stale while idle is replaced once."""
+    handshake, per object). One idle past `IDLE_S` isn't reused (servers close them: B2, S3);
+    one found closed anyway is retried once on a new connection, and the rest idle with it
+    are dropped (closed alike, most likely)."""
 
     MAX_IDLE = 16
+    IDLE_S = 15.0
 
     def __init__(self, scheme: str, netloc: str):
         import threading
 
         self.scheme, self.netloc = scheme, netloc
-        self.idle: list = []
+        self.idle: list = []  # [(connection, when it went idle: monotonic)]
         self.lock = threading.Lock()
+
+    def _take(self):
+        """An idle connection fresh enough to reuse, else None (the stale ones closed)."""
+        import time
+
+        now, stale, got = time.monotonic(), [], None
+        with self.lock:
+            while self.idle:
+                conn, since = self.idle.pop()
+                if now - since <= self.IDLE_S:
+                    got = conn
+                    break
+                stale.append(conn)
+        for c in stale:
+            c.close()
+        return got
+
+    def _drop_idle(self):
+        with self.lock:
+            idle, self.idle = self.idle, []
+        for c, _ in idle:
+            c.close()
 
     def _new(self, timeout: float):
         import http.client
@@ -526,10 +551,10 @@ class _Pool:
     def request(self, method: str, target: str, headers: dict, body: bytes | None,
                 timeout: float) -> tuple[int, bytes]:
         import http.client
+        import time
 
         for attempt in (0, 1):
-            with self.lock:
-                conn = self.idle.pop() if self.idle else None
+            conn = self._take() if attempt == 0 else None  # (a retry: always a new connection)
             reused = conn is not None
             if conn is None:
                 conn = self._new(timeout)
@@ -543,7 +568,8 @@ class _Pool:
             except (http.client.RemoteDisconnected, ConnectionResetError, BrokenPipeError) as e:
                 conn.close()
                 if reused and attempt == 0:
-                    continue  # (closed by the other end while idle: once more, on a new one)
+                    self._drop_idle()  # (closed by the other end while idle: once more, on a new one)
+                    continue
                 raise FetchError(f"{method} {self.scheme}://{self.netloc}{target}: {e}") from e
             except (OSError, http.client.HTTPException) as e:
                 conn.close()
@@ -556,7 +582,7 @@ class _Pool:
             else:
                 with self.lock:
                     if len(self.idle) < self.MAX_IDLE:
-                        self.idle.append(conn)
+                        self.idle.append((conn, time.monotonic()))
                         conn = None
                 if conn is not None:
                     conn.close()
