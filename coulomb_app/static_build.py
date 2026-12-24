@@ -5,10 +5,11 @@ you/you.github.io). Not "/coulomb/" there: a site keeps its data in its own coul
 which a repository of that name would hide.
 
     python -m coulomb_app.static_build OUT [--base /app/] [--pyodide URL] [--apps social,chat] [--source URL]
+    python -m coulomb_app.static_build OUT.zip --zip --source URL   # (to upload to a repository "app")
     GITHUB_TOKEN=… python -m coulomb_app.static_build - --deploy you/app [--source URL]
 
-A copy installs others (its Start page: your own copy, on GitHub Pages), and each copy is
-updated from where it came from (Settings -> Publishing): `deploy`.
+--source: where copies are updated from (Settings -> Publishing -> This app): a copy of these files
+served with CORS (a release's Pages, a server's /static-app/: `deploy`).
 
 --apps: the app's parts, as the server's --web-apps (social and chat always; gallery is on
 unless left out).
@@ -89,6 +90,23 @@ def pages(base: str) -> dict[str, bytes]:
     return {"index.html": page(base).encode(), "404.html": page(base).encode()}
 
 
+def zipped(got: dict[str, bytes]) -> bytes:
+    """The folder's files as a zip (flat, the same bytes for the same files): to unzip and upload."""
+    import io
+    import zipfile
+
+    out = io.BytesIO()
+    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
+        for name in sorted(got):
+            z.writestr(zipfile.ZipInfo(name, (2020, 1, 1, 0, 0, 0)), got[name])
+    return out.getvalue()
+
+
+def shared_of(got: dict[str, bytes]) -> dict[str, bytes]:
+    """Of a folder's files, those the same wherever it is."""
+    return {k: v for k, v in got.items() if k not in (MANIFEST, *pages("/"))}
+
+
 def build(out: str | Path, base: str = "/", pyodide: str = PYODIDE_CDN, apps=None, source: str | None = None) -> Path:
     out = Path(out)
     got = files(base, pyodide, apps, source)
@@ -110,14 +128,19 @@ class _Bundle:
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="python -m coulomb_app.static_build", description=__doc__.split("\n\n")[0])
     ap.add_argument("out")
-    ap.add_argument("--base", default="/")
+    ap.add_argument("--base", default="/app/", help="the folder's path on its host (default /app/: a repository "
+                    "named app, on GitHub Pages)")
+    ap.add_argument("--zip", action="store_true", help="OUT is a zip of the files, not a folder")
+    ap.add_argument("--guide", metavar="ZIP_URL", default=None,
+                    help="a folder for copies to update from (--source: its address), with a guide to setting "
+                         "one up (the zip at ZIP_URL) instead of the app itself")
     ap.add_argument("--pyodide", default=PYODIDE_CDN)
     ap.add_argument("--apps", default=None, help="the app's parts, comma-separated (default: social,chat,gallery)")
     ap.add_argument("--source", default=None, help="where copies of it are updated from (its own address, if it's "
                     "to be installed from)")
     ap.add_argument("--deploy", metavar="OWNER/REPO", default=None,
-                    help="push it to this GitHub repository's gh-pages (made if need be) and turn Pages on "
-                         "(a token in $GITHUB_TOKEN)")
+                    help="push it to this GitHub repository's default branch (the repository made if need be, "
+                         "Pages turned on; a token in $GITHUB_TOKEN)")
     a = ap.parse_args(argv)
     apps = a.apps.split(",") if a.apps else None
     if a.deploy:
@@ -128,7 +151,21 @@ def main(argv=None) -> int:
         gh = GitHub(os.environ.get("GITHUB_TOKEN") or sys.exit("$GITHUB_TOKEN: a token that can make "
                                                                   "repositories and turn Pages on"))
         got = files("/", a.pyodide, apps, a.source)  # (its pages: for the repository's own folder)
-        print(gh.update(a.deploy, {k: v for k, v in got.items() if k not in (MANIFEST, *pages("/"))}, a.source))
+        print(gh.update(a.deploy, shared_of(got), a.source, make=True))
+        return 0
+    if a.zip:
+        Path(a.out).write_bytes(zipped(files(a.base, a.pyodide, apps, a.source)))
+        print(a.out)
+        return 0
+    if a.guide:
+        from .deploy import guide
+
+        if not a.source:
+            sys.exit("--guide: give --source, the folder's own address")
+        out = build(a.out, a.base, a.pyodide, apps, a.source)
+        (out / "404.html").unlink()
+        (out / "index.html").write_text(guide(a.source.rstrip("/") + "/", a.guide))
+        print(out)
         return 0
     print(build(a.out, a.base, a.pyodide, apps, a.source))
     return 0

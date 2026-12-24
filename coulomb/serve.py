@@ -349,7 +349,8 @@ def _site_view(web, headers: dict | None, path: str) -> str | None:
 
 def _respond(roles, method, path, body, headers, web, info):
     full, path = path, path.split("?")[0]
-    if web is not None and (path == "/" or path == "/app" or path.startswith(("/app/", "/@"))):
+    if web is not None and (path == "/" or path == "/app" or path.startswith(("/app/", "/@"))
+                            or (web.static_app and path.startswith("/static-app/"))):
         return web.handle(method, full, body, headers or {})  # (with its query: the emoji picker's search)
     if method == "OPTIONS":
         return 204, dict(CORS), b""
@@ -685,6 +686,7 @@ CONFIG = {
             "apps": ("web_apps", list), "browser_device": ("web_browser_device", bool),
             "public": ("web_public", bool), "noindex": ("web_noindex", bool),
             "pages": ("web_pages", str), "security_contact": ("web_security_contact", str),
+            "static_app": ("web_static_app", bool),
             "visitor_lookups_minute": ("web_visitor_lookups_minute", int),
             "visitor_lookups_burst": ("web_visitor_lookups_burst", int),
             "visitor_searches_minute": ("web_visitor_searches_minute", int),
@@ -931,6 +933,9 @@ def parse_args(argv=None):
                    help="a reset asked for by email takes effect this long after (the account can cancel it)")
     p.add_argument("--web-security-contact", metavar="URI", default=None,
                    help="/.well-known/security.txt's Contact (mailto:… or https://…)")
+    p.add_argument("--web-static-app", action="store_true",
+                   help="/static-app/: the app with no server for anyone to set up on GitHub Pages (a guide and "
+                        "a zip), and its files for their copies to update from")
     p.add_argument("--web-pyodide", metavar="URL", default=None,
                    help="where --web-browser-device pages load Pyodide from (a URL ending in /; default: jsDelivr, its files checked against pinned hashes)")
     p.add_argument("--quota-mb", type=int, default=1024, help="bytes per site on the content host, in MB")
@@ -1725,7 +1730,8 @@ def main(argv=None):  # pragma: no cover -- a server entry point
                       unchecked_staff_fades=bool(a.web_unchecked_staff_fades), standin=a.web_standin,
                       mailer=mail_from_config(a.mail_host, a.mail_from, a.mail_port, a.mail_user,
                                               a.mail_password_file),
-                      email_wait_hours=a.mail_reset_wait_hours, standin_wait_days=a.web_standin_wait_days, **extra)
+                      email_wait_hours=a.mail_reset_wait_hours, standin_wait_days=a.web_standin_wait_days,
+                      static_app=bool(a.web_static_app), **extra)
         except ValueError as e:
             raise SystemExit(f"coulomb-serve: --web-apps: {e}") from None
         print(f"\nin a browser (no app needed): {a.public_url}app/", flush=True)

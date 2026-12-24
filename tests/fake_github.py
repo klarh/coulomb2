@@ -18,6 +18,7 @@ class FakeGitHub:
         self.calls: list[tuple[str, str]] = []
         self.before_ref_update = None  # hook(branch): simulate another device pushing in between
         self.pages: dict | None = None  # (GitHub Pages: on, from {"branch", "path"})
+        self.pages_forbidden = False  # (a token with Contents only: Pages settings are 403)
 
     def _sha(self, kind, data: bytes) -> str:
         return hashlib.sha1(kind.encode() + b"\0" + data).hexdigest()
@@ -57,7 +58,9 @@ class FakeGitHub:
         assert path.startswith(pre), path
         path = path[len(pre):]
         if method == "GET" and path == "":
-            return 200, {"full_name": self.repo}
+            return 200, {"full_name": self.repo, "default_branch": "main" if "main" in self.refs else "gh-pages"}
+        if path == "/pages" and self.pages_forbidden:
+            return 403, {"message": "Resource not accessible by personal access token"}
         if path == "/pages":
             if method == "GET":
                 return (200, self._pages_out()) if self.pages else (404, {"message": "Not Found"})

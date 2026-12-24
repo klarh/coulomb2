@@ -1,27 +1,28 @@
-"""Copies of the app with no server (design C.L.8) on GitHub Pages: installing one (a
-repository of its own, made if need be, with Pages on) and updating it from where it came
-from. A copy is its folder's files (`static_build.files`): all but index.html and 404.html are
-the same in every folder, and version.json lists them, with their version (their hash),
-where the copy is updated from (`source`) and the repository it's in.
+"""Copies of the app with no server (design C.L.8) on GitHub Pages, and updating them from where
+they came from. A copy is its folder's files (`static_build.files`): all but index.html and
+404.html are the same in every folder, and version.json lists them, with their version (their
+hash), where the copy is updated from (`source`) and, once updated, its repository and branch.
 
-    gh = GitHub(token)
-    shared, src = fetch_app("https://someone.github.io/app/", get)   # (a copy's own files)
-    gh.install(shared, source=src)              # you/app, Pages on, and you/you.github.io for the site
-    gh.update("you/app", shared, source=src)    # a newer version, the folder's two pages kept as they were
+A copy starts as a zip (`static_build --zip`: a release's, or a server's /static-app/) whose files
+someone uploads to a repository of their own named "app" and serves with Pages (README.md: the
+guide). Updating it (Settings -> Publishing -> This app) writes the newer files there with the
+token they gave the app for their site (fine-grained: Contents, on both repositories):
 
-The token is the account's: classic with public_repo (or repo), or fine-grained with
-Administration, Contents and Pages (read and write) on the repositories.
+    shared, src = fetch_app(mine["source"], get)          # (a copy's own files, checked)
+    GitHub(token).update("you/app", shared, source=src)   # its default branch, unless named
+
+`--deploy` (static_build) puts one in a repository directly, made if need be, Pages turned on.
 """
 
 from __future__ import annotations
 
 import json
+import re
 
 from coulomb.transport import GitHubTarget, HttpError, http_request
 
-from .static_build import MANIFEST, pages, version_of
+from .static_build import MANIFEST, manifest, pages, version_of
 
-BRANCH = "gh-pages"
 MOST = 64 * 1024 * 1024  # (a copy's files, all told)
 
 
@@ -63,6 +64,15 @@ def manifest_of(raw: bytes | None) -> dict:
         return {}
 
 
+def repo_of(url: str | None) -> str | None:
+    """The repository a github.io address is served from (owner/name, or the owner's own
+    owner/owner.github.io); None for any other address."""
+    m = re.fullmatch(r"https://([A-Za-z0-9-]+)\.github\.io/(?:([A-Za-z0-9._-]+)/)?", url or "")
+    if m is None:
+        return None
+    return f"{m[1]}/{m[2]}" if m[2] else f"{m[1]}/{m[1].lower()}.github.io"
+
+
 def _get(url: str) -> bytes | None:
     status, data = http_request("GET", url, {}, timeout=60)
     return data if status == 200 else None
@@ -78,8 +88,7 @@ class GitHub:
         if not token:
             raise DeployError("a GitHub token")
         self.token, self.api = token, (api or self.API).rstrip("/")
-        self._http = GitHubTarget("-/-", token=token, api=self.api)._http
-        self._request = request or self._http
+        self._request = request or GitHubTarget("-/-", token=token, api=self.api)._http
         self._login: str | None = None
 
     def _call(self, method: str, path: str, body=None, ok=(200, 201)):
@@ -94,18 +103,21 @@ class GitHub:
             self._login = self._call("GET", "/user")[1]["login"]
         return self._login
 
-    def site_repo(self) -> str:
-        """The account's own site's repository (served at https://<login>.github.io/)."""
-        return f"{self.login()}/{self.login().lower()}.github.io"
-
-    def base(self, repo: str) -> str:
+    @staticmethod
+    def base(repo: str) -> str:
         """The folder a repository's Pages are served at."""
         owner, name = repo.split("/", 1)
         return "/" if name.lower() == f"{owner.lower()}.github.io" else f"/{name}/"
 
     def address(self, repo: str) -> str:
-        owner = repo.split("/", 1)[0].lower()
-        return f"https://{owner}.github.io{self.base(repo)}"
+        return f"https://{repo.split('/', 1)[0].lower()}.github.io{self.base(repo)}"
+
+    def default_branch(self, repo: str) -> str:
+        """The repository's default branch (what a repository made on GitHub serves: main)."""
+        status, out = self._call("GET", f"/repos/{repo}", ok=(200, 403, 404))
+        if status != 200:
+            raise DeployError(f"this token can't see {repo}: give it that repository too")
+        return out.get("default_branch") or "main"
 
     def ensure_repo(self, repo: str, about: str = "") -> bool:
         """Make the repository if there's none (public, with a first commit: the API can't add to
@@ -119,25 +131,33 @@ class GitHub:
                                   "has_issues": False, "has_wiki": False})
         return True
 
-    def ensure_pages(self, repo: str, branch: str = BRANCH) -> str:
-        """Pages on, from `branch`, if they aren't on at all (on already: left as they are).
-        The address they're served at."""
-        status, out = self._call("GET", f"/repos/{repo}/pages", ok=(200, 404))
+    def ensure_pages(self, repo: str, branch: str) -> str:
+        """Pages on, from `branch`, if they aren't on at all (on already: left as they are; a token
+        that can't see Pages settings: taken as on, as the guide has them). The address they're
+        served at."""
+        status, out = self._call("GET", f"/repos/{repo}/pages", ok=(200, 403, 404))
         if status == 404:
             status, out = self._call("POST", f"/repos/{repo}/pages", {"source": {"branch": branch, "path": "/"}},
-                                     ok=(201, 409))
+                                     ok=(201, 403, 404, 409, 422))
+            if status in (403, 404, 422):
+                raise DeployError(f"turn GitHub Pages on for {repo} (its Settings → Pages: from {branch})")
         url = out.get("html_url") if isinstance(out, dict) else None
         return url if isinstance(url, str) and url.startswith("https://") else self.address(repo)
 
-    def put_app(self, repo: str, files: dict[str, bytes], branch: str = BRANCH) -> str:
-        """Write a copy's files to the repository's `branch` (made if need be), in one commit,
-        with what the copy before had and this one doesn't (an older bundle) taken out; Pages
-        on. Its address."""
-        self.ensure_repo(repo, "Coulomb, in the browser")
+    def update(self, repo: str, shared: dict[str, bytes], source: str | None = None,
+               branch: str | None = None, make: bool = False) -> str:
+        """Write a copy's files (`shared`, and the two pages for the repository's folder) to its
+        `branch` (default: the repository's default), in one commit, with what the copy before
+        had and this one doesn't (an older bundle) taken out. `make`: the repository and its
+        Pages too, if need be. Its address."""
+        if make:
+            self.ensure_repo(repo, "Coulomb, in the browser")
+        branch = branch or self.default_branch(repo)
+        files = {**shared, **pages(self.base(repo))}
+        m = {**manifest_of(manifest(shared, source)), "repo": repo, "branch": branch}
         t = GitHubTarget(repo, branch, self.token, request=self._request, api=self.api,
-                         message="coulomb app " + manifest_of(files.get(MANIFEST)).get("version", ""))
+                         message="coulomb app " + m["version"])
         old = manifest_of(t.read(MANIFEST))
-        m = {**manifest_of(files.get(MANIFEST)), "repo": repo, "branch": branch}
         for n in old.get("files") or []:
             if isinstance(n, str) and "/" not in n and n not in files:
                 t.delete(n)
@@ -145,26 +165,35 @@ class GitHub:
             t.put(n, data)
         t.put(MANIFEST, json.dumps(m, indent=1).encode())
         t.finish()
-        return self.ensure_pages(repo, branch)
+        return self.ensure_pages(repo, branch) if make else self.address(repo)
 
-    def install(self, shared: dict[str, bytes], name: str = "app", source: str | None = None) -> dict:
-        """A copy of the app in the account's repository `name`, and the repository its site
-        goes to (made if need be; Pages turned on there once the site's first published:
-        `ensure_pages`). {"app", "repo", "site_repo", "site"}."""
-        name = name.strip().strip("/") or "app"
-        if "/" in name or name.lower() in ("coulomb", f"{self.login().lower()}.github.io"):
-            raise DeployError("a repository name of its own (not coulomb, nor your site's)")
-        repo = f"{self.login()}/{name}"
-        url = self.put_app(repo, self._files(repo, shared, source))
-        site = self.site_repo()
-        self.ensure_repo(site, "My site")
-        return {"app": url, "repo": repo, "site_repo": site, "site": self.address(site)}
 
-    def update(self, repo: str, shared: dict[str, bytes], source: str | None = None,
-               branch: str = BRANCH) -> str:
-        return self.put_app(repo, self._files(repo, shared, source), branch)
+def guide(here: str, zip_url: str | None = None) -> str:
+    """How to set the app up on GitHub Pages (README.md says the same): the page beside a copy's
+    files that copies are updated from (`here`), a server's /static-app/ or a release's Pages.
+    `zip_url`: where the zip is (default: here, for any repository name)."""
+    from html import escape
 
-    def _files(self, repo: str, shared: dict[str, bytes], source: str | None) -> dict[str, bytes]:
-        from .static_build import manifest
-
-        return {**shared, **pages(self.base(repo)), MANIFEST: manifest(shared, source)}
+    names = zip_url is None
+    zip_url = escape(zip_url or here + "coulomb-app.zip", quote=True)
+    here = escape(here, quote=True)
+    return ("<!doctype html><html lang=en><head><meta charset=utf-8>"
+            "<meta name=viewport content='width=device-width,initial-scale=1'>"
+            f"<title>Coulomb on GitHub Pages</title><link rel=stylesheet href='{here}style.css'></head><body>"
+            "<main><h1>Your own Coulomb, on GitHub Pages</h1><ol>"
+            f"<li><a href='{zip_url}'>Download the app</a> and unzip it.</li>"
+            "<li>On GitHub, make a public repository named <b>app</b>, with a README. "
+            "<i>Add file → Upload files</i>: everything you unzipped. Commit.</li>"
+            "<li>Its <i>Settings → Pages</i>: deploy from a branch, <b>main</b>, root. Save.</li>"
+            "<li>Make another, named <b><i>you</i>.github.io</b> (your GitHub name), with a README, and turn "
+            "Pages on the same way. Your site goes there.</li>"
+            "<li><i>Settings → Developer settings → Fine-grained tokens</i>: a token for only those two "
+            "repositories, with <b>Contents: read and write</b>.</li>"
+            "<li>In a minute or two, open <b>https://<i>you</i>.github.io/app/</b> and choose Start: repository "
+            "<i>you</i>/<i>you</i>.github.io, branch main, that token, site address "
+            "https://<i>you</i>.github.io/.</li></ol>"
+            f"<p>Updates come from {here}: in the app, <i>Settings → Publishing → This app</i>.</p>"
+            + (f"<form method=get action='{zip_url}'><label>Another name than app "
+               "<input name=name pattern='[A-Za-z0-9._\\-]+' required></label><button>Download</button></form>"
+               if names else "")
+            + "</main></body></html>")

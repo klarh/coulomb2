@@ -2982,3 +2982,42 @@ def test_change_signatures(server):
                                     back="/app/settings/devices")[1]
     a.post("/app/post", text="still posting")
     assert "still posting" in a.get("/app/")[1]
+
+
+def test_the_app_with_no_server_from_here(tmp_path):
+    """--web-static-app: a guide, the zip (for any repository's name), and the files copies are
+    updated from, to anyone (CORS); without it, none of them."""
+    import io
+    import json
+    import zipfile
+
+    from coulomb_app.deploy import fetch_app
+
+    s = Server(tmp_path, web_extra={"static_app": True})
+    try:
+        status, _, page = s.web.handle("GET", "/static-app/", b"", {})
+        assert status == 200 and b"coulomb-app.zip" in page
+        status, headers, data = s.web.handle("GET", "/static-app/coulomb-app.zip?name=mine", b"", {})
+        with zipfile.ZipFile(io.BytesIO(data)) as z:
+            assert 'coulombBase = "/mine/"' in z.read("404.html").decode()
+            m = json.loads(z.read("version.json"))
+        assert m["source"] == BASE + "static-app/"
+        assert s.web.handle("GET", "/static-app/coulomb-app.zip?name=x.github.io", b"", {})[0] == 400
+        status, headers, _ = s.web.handle("GET", "/static-app/version.json", b"", {})
+        assert status == 200 and headers["Access-Control-Allow-Origin"] == "*"
+
+        def get(url):
+            st, _, body = s.web.handle("GET", url.removeprefix(BASE.rstrip("/")), b"", {})
+            return body if st == 200 else None
+
+        shared, source = fetch_app(BASE + "static-app/", get)
+        assert source == BASE + "static-app/" and "app.js" in shared and "index.html" not in shared
+    finally:
+        s.web.stop()
+    from coulomb.serve import respond
+
+    s = Server(tmp_path / "off")
+    try:
+        assert respond(s.roles, "GET", "/static-app/version.json", b"", {}, web=s.web)[0] == 404
+    finally:
+        s.web.stop()

@@ -2927,13 +2927,17 @@ server at all: a folder of static files (`python -m coulomb_app.static_build OUT
   a page open) and retries publishing with backoff.
 - **Copies, and updating them** (`deploy`). All of a copy's files but index.html and 404.html
   are the same in every folder (the worker finds the bundle beside itself); `version.json` lists
-  them with their hash (the version), `source` (where the copy is updated from) and its
-  repository. Any copy's Start page makes one in the user's GitHub account (a repository of its
-  own, Pages on, and the site's repository beside it): the files are fetched from the copy's own
-  folder, checked against its version, and the two pages written for the new folder; the token is
-  used once. A copy is updated from its `source` the same way, when its owner chooses (Settings →
-  Publishing), with a GitHub destination's token of the same account. Trust is the copy you made
-  yours from, as it is already: it is the code you run.
+  them with their hash (the version), `source` (where the copy is updated from) and, once
+  updated, its repository and branch. A copy starts as a zip uploaded to a repository its owner
+  made, with Pages on (README: the guide), so no token goes into a page someone else serves; the
+  token the copy keeps for its site (Contents, on both repositories) is the one it updates itself
+  with. Zips and sources: a release (the `static app` workflow: the zip on the release, the guide
+  and the files on the project's Pages; nothing built is committed) or a server's /static-app/
+  (`--web-static-app`: a zip for any repository name, files with CORS; copies installed from a
+  server keep in step with it). An update is fetched from `source`, checked against its version,
+  and written in one commit, with what the old version listed and the new one doesn't taken out;
+  the bundle is the same bytes for the same code, so the version is too. Trust is the source, as
+  it is already: it is the code you run. A Pages setting the token can't reach is taken as done.
 - **Chat** is all there: messages and groups (sealed, no live service) and public rooms, a room
   with no sequencer read from its people's sites (C.O).
 - **Not yet:** a folder on this device as a destination (`webfolder`: needs a picker),

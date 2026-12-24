@@ -236,19 +236,24 @@ with a small script (`app.js`) that makes them feel like an app. They run two wa
   a Coulomb host from an invite. `static.js` answers the page's requests through the worker
   as a server would, so the pages are the same in both.
 
-  **Getting one.** Any copy of it makes you your own: its Start page's *Your own copy, on GitHub
-  Pages* takes a GitHub token and makes `you/app` (served at `https://you.github.io/app/`) with
-  the app in it and Pages on, and `you/you.github.io` for your site, then links to your copy with
-  its Start form filled in. The first copy comes from `GITHUB_TOKEN=… python -m
-  coulomb_app.static_build - --deploy you/app` (or `scripts/build.py web` and any static host).
-  The token: classic with `public_repo`, or fine-grained with Administration, Contents and Pages
-  (read and write). It's used once there and not kept; your copy keeps the one you give it for
-  your site.
+  **Getting one.** Download the app's zip: a release's `coulomb-app.zip`, or `/static-app/` on a
+  Coulomb server that offers it (`coulomb-serve --web-static-app`; its zip can be made for any
+  repository name). Then, on GitHub:
+  1. Make a public repository named `app` with a README. *Add file → Upload files*: everything
+     in the zip. Its *Settings → Pages*: deploy from a branch, `main`, root.
+  2. Make `you.github.io` (your GitHub name) the same way, with Pages on. Your site goes there.
+  3. A fine-grained token for only those two repositories, with **Contents: read and write**.
+  4. Open `https://you.github.io/app/`, Start: repository `you/you.github.io`, branch `main`, that
+     token, site address `https://you.github.io/`.
 
-  **Updating it.** Each copy's `version.json` says its version and where it's updated from (the
-  copy it was made from). Settings → Publishing → *This app* checks there and, when you choose,
-  writes the newer files to your repository (with your site's token, if it's the same account).
-  What runs is then that copy's code, as it was when you made yours.
+  The token stays in your copy (in this browser, behind your passphrase). With a token that can
+  also make repositories, `GITHUB_TOKEN=… python -m coulomb_app.static_build - --deploy you/app`
+  does step 1.
+
+  **Updating it.** Each copy's `version.json` says its version and where it's updated from (where
+  its zip came from). Settings → Publishing → *This app* checks there and, when you choose, writes
+  the newer files to your `app` repository with your site's token. What runs is then that
+  source's code, as it was when you updated.
 
 **Installing it.** On a server the front end is an installable app (`pwa.py`): a manifest,
 icons drawn in code, and a service worker (`sw.js`) on every server. The worker keeps only

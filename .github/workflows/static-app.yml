@@ -1,0 +1,54 @@
+# The app with no server (design C.L.8), for anyone to set up on GitHub Pages: on a release, its
+# zip (for a repository named "app") is attached to the release, and this repository's Pages get
+# the guide and the files copies are updated from. Nothing built is committed.
+name: static app
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: write  # (the release's zip)
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - id: pages
+        uses: actions/configure-pages@v5
+      - name: Build
+        env:
+          SOURCE: ${{ steps.pages.outputs.base_url }}/
+          ZIP: ${{ github.server_url }}/${{ github.repository }}/releases/latest/download/coulomb-app.zip
+        run: |
+          python -m coulomb_app.static_build coulomb-app.zip --zip --source "$SOURCE"
+          python -m coulomb_app.static_build site --guide "$ZIP" --source "$SOURCE"
+      - name: Attach the zip to the release
+        if: github.event_name == 'release'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "${{ github.event.release.tag_name }}" coulomb-app.zip --clobber
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4

@@ -18,6 +18,8 @@ passphrase until it's given.
 
 from __future__ import annotations
 
+import re
+import sys
 import time
 import urllib.parse
 from concurrent.futures import Future
@@ -162,15 +164,24 @@ class Publish(Part):
                     return token
         return ""
 
+    def _repo(self, mine: dict) -> str | None:
+        """The repository this copy is in: as its last update wrote, else its github.io address's."""
+        from .deploy import repo_of
+
+        return mine.get("repo") or repo_of(self.web.here)
+
     def _update(self, acct, form: dict):
         from .deploy import DeployError, GitHub, fetch_app
 
         mine = self._mine()
-        if not (mine.get("repo") and mine.get("source")):
-            raise DeployError("this copy doesn't say where it's from")
+        repo = self._repo(mine) or form.get("repo", "").strip()
+        if not mine.get("source"):
+            raise DeployError("this copy doesn't say where it's updated from")
+        if not re.fullmatch(r"[A-Za-z0-9-]+/[A-Za-z0-9._-]+", repo):
+            raise DeployError("the repository this copy is in (you/app)")
         shared, source = fetch_app(mine["source"], self.web.fetch_url)
-        token = form.get("token", "").strip() or self._token(acct, mine["repo"])
-        GitHub(token, self.web.client.github_request).update(mine["repo"], shared, source, mine.get("branch") or "gh-pages")
+        token = form.get("token", "").strip() or self._token(acct, repo)
+        GitHub(token, self.web.client.github_request).update(repo, shared, source, mine.get("branch"))
         self.latest = None
 
     def _app(self, sess) -> str:
@@ -180,16 +191,18 @@ class Publish(Part):
         here, latest = "/app/settings/publish", getattr(self, "latest", None)
         out = (f"<h2>This app</h2><p>Version {_e(mine['version'][:8])}"
                + (f", from {_e(mine['source'])}" if mine.get("source") else "") + "</p>")
-        if not (mine.get("source") and mine.get("repo")):
+        if not mine.get("source"):
             return out
+        repo = self._repo(mine)
         if latest and latest.get("version") == mine["version"]:
             return out + "<p class=muted>Up to date.</p>" + button(sess, "app/check", "Check again", here)
         if latest:
-            token = "" if self._token(self.web.accounts["me"], mine["repo"]) else \
-                "<label>Token <input name=token type=password autocomplete=off required></label>"
+            ask = ("" if repo else "<label>Its repository <input name=repo placeholder=you/app required></label>") \
+                + ("" if repo and self._token(self.web.accounts["me"], repo) else
+                   "<label>Token <input name=token type=password autocomplete=off required></label>")
             return (out + f"<p>Version {_e(latest['version'][:8])} is there.</p>"
                     f"<form method=post action=/app/app/update>{csrf(sess)}<input type=hidden name=back value={here}>"
-                    f"{token}<button class=primary>Update {_e(mine['repo'])}</button></form>")
+                    f"{ask}<button class=primary>Update{' ' + _e(repo) if repo else ''}</button></form>")
         return out + button(sess, "app/check", "Check for updates", here)
 
     def _page(self, acct, sess) -> str:
@@ -211,7 +224,7 @@ class Publish(Part):
 
 def _github(form: dict) -> dict:
     """A GitHub destination from a form (repo, branch, token, site address)."""
-    return {"kind": "github", "repo": form.get("repo", ""), "branch": form.get("branch") or "gh-pages",
+    return {"kind": "github", "repo": form.get("repo", ""), "branch": form.get("branch") or "main",
             "token": form.get("token", ""), "location": form.get("location", ""),
             "list": form.get("list") == "1"}
 
@@ -221,7 +234,7 @@ def _github_form(sess, action: str, title: str, label: str, list_it: bool = Fals
     req = "" if inner else " required"  # (setup: an invite may be given instead)
     v = {k: f" value='{_e(x)}'" for k, x in (values or {}).items() if x}
     fields = (f"<label>Repository <input name=repo placeholder=you/you.github.io{v.get('repo', '')}{req}></label>"
-              "<label>Branch <input name=branch placeholder=gh-pages></label>"
+              "<label>Branch <input name=branch placeholder=main></label>"
               f"<label>Token <input name=token type=password autocomplete=off{req}></label>"
               "<label>Site address <input name=location placeholder=https://you.github.io/"
               f"{v.get('location', '')}></label>"
@@ -327,8 +340,7 @@ class StaticWeb(Web):
         self.sess = Session("me", "static", b"")
         self.joining: dict | None = None  # (join_with_code's answer, shown until the grant comes)
         self.retry_at, self.backoff = 0.0, RETRY_S[0]
-        self.here = here  # (this app's folder's address: its files, to copy or update it)
-        self.installed: dict | None = None  # (a copy just made for someone: where it is)
+        self.here = here  # (this app's folder's address: its own files, to update it)
 
     def _recovery_forms(self, acct, sess) -> str:
         """Lost the recovery key: this browser holds the controller, so it makes a new one (C.P.7),
@@ -571,13 +583,6 @@ class StaticWeb(Web):
             return 303, {"Location": _back(form)}, b""  # (the page that was opened)
         if st != "new":
             return 303, {"Location": "/app/"}, b""
-        if what == "install":
-            from .deploy import GitHub, fetch_app
-
-            shared, source = fetch_app(self.here or "", self.fetch_url)
-            self.installed = GitHub(form.get("token", "").strip(), self.client.github_request).install(
-                shared, form.get("name", ""), source)
-            return 303, {"Location": "/app/"}, b""
         passphrase = form.get("passphrase", "")
         if len(passphrase) < 8:
             raise ValueError("The passphrase needs at least 8 characters.")
@@ -632,12 +637,16 @@ class StaticWeb(Web):
 
     def _pages_on(self, d: dict):
         """A site's repository on GitHub: Pages on (from its branch), once it has something."""
-        from .deploy import GitHub
+        from coulomb.transport import FetchError, HttpError
+
+        from .deploy import DeployError, GitHub
 
         try:
-            GitHub(d["token"], self.client.github_request).ensure_pages(d["repo"], d.get("branch") or "gh-pages")
-        except Exception as e:  # noqa: BLE001 -- said; GitHub's settings can do it too
-            self.sess.flash = ("err", f"Turning GitHub Pages on for {d['repo']}: {e}")
+            GitHub(d["token"], self.client.github_request).ensure_pages(d["repo"], d.get("branch") or "main")
+        except DeployError as e:  # (said: GitHub's settings do it)
+            self.sess.flash = ("err", str(e)[:1].upper() + str(e)[1:] + ".")
+        except (HttpError, FetchError, OSError) as e:  # (the site's status says what's wrong with the repository)
+            print(f"static: Pages for {d['repo']}: {e}", file=sys.stderr)
 
     def _welcome_static(self, st: str, back: str = "/app/", query: dict | None = None) -> str:
         sess = self.sess
@@ -662,12 +671,6 @@ class StaticWeb(Web):
               "required></label><label>Again <input name=again type=password minlength=8 "
               "autocomplete=new-password required></label>")
         hidden = f"{csrf(sess)}<input type=hidden name=back value=/app/>"
-        made = ""
-        if self.installed:
-            i = self.installed
-            go = i["app"] + "?" + urllib.parse.urlencode({"repo": i["site_repo"], "location": i["site"]})
-            made = (f"<p><b>Your copy: <a href='{_e(go)}'>{_e(i['app'])}</a></b><br>GitHub takes a minute "
-                    "or two to put it up. Start there, not here.</p>")
         return (flash + "<p>Your own site and messages, from this browser: it holds your keys and publishes your "
                 "site itself. The passphrase locks them here.</p>"
                 f"<form method=post action=/app/setup/create><h2>Start</h2>{hidden}"
@@ -686,12 +689,5 @@ class StaticWeb(Web):
                 "<label>Identity <input name=identity required></label>"
                 "<label>Recovery key <input name=recovery required autocomplete=off></label>"
                 + _github_form(sess, "", "Where your site goes", "", inner=True)
-                + pw + "<button>Recover</button></form>"
-                + ("" if self.here is None else
-                   f"<form method=post action=/app/setup/install><h2>Your own copy, on GitHub Pages</h2>{hidden}"
-                   "<p class=muted>This app, in a repository of yours, with your site's beside it; "
-                   f"updated from here when you choose.</p>{made}"
-                   "<label>Token <input name=token type=password autocomplete=off required></label>"
-                   "<label>Its repository <input name=name value=app autocapitalize=none required></label>"
-                   "<button>Make my copy</button></form>"))
+                + pw + "<button>Recover</button></form>")
 

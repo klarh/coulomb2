@@ -48,6 +48,7 @@ import functools
 import hashlib
 import hmac
 import json
+import mimetypes
 import os
 import re
 import secrets
@@ -450,7 +451,7 @@ class Web:
                  visitor_searches: tuple[int, int] = VISITOR_SEARCHES,
                  unchecked: tuple[float, int, float] = UNCHECKED, unchecked_staff_fades: bool = False,
                  standin: str = "offer", mailer=None, email_wait_hours: float = 24.0,
-                 standin_wait_days: float = STANDIN_WAIT_DAYS):
+                 standin_wait_days: float = STANDIN_WAIT_DAYS, static_app: bool = False):
         """browser_device: pages run each account's browser device (C.L.7: a
         SharedWorker with Pyodide from `pyodide`, a URL ending in /).
         archive_opener: a command of the version that opens accounts moved
@@ -462,7 +463,9 @@ class Web:
         server runs with PUBLISH_DELAY_S).
         build: what pages say they're drawn by (`page_build`, by default).
         public_pages: anyone may read what's public here without signing in (web_public).
-        noindex: its pages and images ask search engines not to index them (X-Robots-Tag)."""
+        noindex: its pages and images ask search engines not to index them (X-Robots-Tag).
+        static_app: /static-app/ has the app with no server, to set up on GitHub Pages (a guide and
+        a zip) and to update copies from (its files, to anyone: `_static_app`)."""
         self.build = build or page_build()
         self.archive_opener = archive_opener
         self.publish_delay = publish_delay
@@ -472,6 +475,7 @@ class Web:
         self.worker = placement.worker if placement is not None else None
         self.roles, self.public, self.base = roles, public_url, Path(base)
         self.browser_device, self.pyodide = browser_device, pyodide.rstrip("/") + "/"
+        self.static_app, self._static_files = static_app, None
         self._bundle: bytes | None = None
         self.host = roles.get("/host")
         self._local = (public_url,) + ((self.host.sites_url,) if self.host is not None else ())
@@ -1026,6 +1030,8 @@ class Web:
             return 303, {"Location": "/app/"}, b""
         if path.startswith("/@"):  # (someone's page by name: /@alice, /@alice@host, /@alice.example)
             path = "/app/people/" + path[1:]
+        if self.static_app and path.startswith("/static-app/") and method in ("GET", "HEAD"):
+            return self._static_app(path[len("/static-app/"):], query)
         if path in STATIC and method in ("GET", "HEAD"):
             ctype, data = STATIC[path]()
             return 200, {"Content-Type": ctype, "Cache-Control": "public, max-age=3600",
@@ -1713,6 +1719,33 @@ class Web:
     def _bundle_url(self) -> str:
         return "/app/page-py.zip?v=" + hashlib.sha256(self._python_bundle()).hexdigest()[:12]
 
+    def _static_app(self, name: str, query: dict):
+        """The app with no server (C.L.8) for anyone: a guide to setting it up on GitHub Pages,
+        its zip (for a repository named `?name=`, default app), and its files, version.json among
+        them, which copies are updated from (with CORS: from their own github.io). The files, not
+        the app: it isn't run here."""
+        from . import deploy, static_build
+
+        if self._static_files is None:
+            apps = self.apps if {"social", "chat"} <= set(self.apps) else None
+            self._static_files = static_build.files("/app/", self.pyodide, apps, self.public + "static-app/")
+        got = self._static_files
+        cors = {"Access-Control-Allow-Origin": "*", "X-Content-Type-Options": "nosniff"}
+        if name == "":
+            return 200, {**HTML_HEADERS, "Cache-Control": "no-cache"}, deploy.guide(self.public + "static-app/").encode()
+        if name == "coulomb-app.zip":
+            folder = query.get("name") or "app"
+            if not re.fullmatch(r"[A-Za-z0-9._-]{1,100}", folder) or folder.lower().endswith(".github.io"):
+                return 400, {"Content-Type": "text/plain"}, b"name: a repository's name"
+            data = static_build.zipped({**got, **static_build.pages(f"/{folder}/")})
+            return 200, {"Content-Type": "application/zip", "Cache-Control": "no-cache",
+                         "Content-Disposition": "attachment; filename=coulomb-app.zip", **cors}, data
+        if name not in got or name in static_build.pages("/"):
+            return 404, {"Content-Type": "text/plain", **cors}, b"not here"
+        fresh = "no-cache" if name == static_build.MANIFEST else "public, max-age=3600"
+        ctype = mimetypes.guess_type(name)[0] or "application/octet-stream"
+        return 200, {"Content-Type": ctype, "Cache-Control": fresh, **cors}, got[name]
+
     def _python_bundle(self) -> bytes:
         """Our packages' Python files, zipped once per process."""
         if self._bundle is None:
@@ -1728,7 +1761,9 @@ class Web:
                     for f in sorted(root.rglob("*")):
                         rel = f.relative_to(root.parent).as_posix()
                         if f.is_file() and "__pycache__" not in rel and f.suffix not in (".pyc", ".so", ".pyd"):
-                            z.writestr(rel, f.read_bytes())
+                            # (a fixed date: the same code, the same bundle -- and the same version, C.L.8)
+                            z.writestr(zipfile.ZipInfo(rel, (2020, 1, 1, 0, 0, 0)), f.read_bytes(),
+                                       zipfile.ZIP_DEFLATED)
             self._bundle = out.getvalue()
         return self._bundle
 
