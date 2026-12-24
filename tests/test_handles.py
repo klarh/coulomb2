@@ -432,3 +432,24 @@ def test_the_published_site_names_unknown_people_by_where_they_are(tmp_path):
         assert stand_in(alice) not in html
     finally:
         s.web.stop()
+
+
+def test_follow_by_whatever_one_has(two):
+    """Following takes one box: a handle (@ or not; a bare name: someone here), a page of theirs
+    on a server (server/@name), or their site's address -- each found, checked, followed at
+    their site."""
+    s, a, _b = two
+    acct = s.web.accounts["alice"]
+    bob = identity_text(_iid(s, "bob"))
+    host = BASE.split("://")[1].rstrip("/")
+    for who in ("bob", "@bob", f"bob@{host}", f"@bob@{host}", f"{BASE}@bob", f"{BASE}@bob@{host}",
+                f"{BASE}s/bob/", f"{BASE}s/bob"):
+        a.post("/app/follow", who=who, back="/app/people")
+        got = acct.run(lambda: [(f["identity"], f["location"]) for f in acct.p.following()])
+        assert got == [(bob, BASE + "s/bob/")], who
+        a.post("/app/unfollow", identity=bob, back="/app/people")
+    _, page = a.post("/app/follow", who="nobody", back="/app/people")
+    assert "No one found at nobody@" in page
+    assert acct.run(lambda: acct.p.following()) == []
+    _, page = a.get("/app/people")
+    assert "name=who" in page and "Their site address" not in page  # (one box)

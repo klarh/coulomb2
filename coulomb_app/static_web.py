@@ -596,9 +596,9 @@ class StaticWeb(Web):
         return ((f"<h2>Following</h2>{box}<ul class=people>{rows}</ul>" if rows else "")
                 + f"<h2>Follow someone</h2><form method=post action=/app/follow>{csrf(sess)}"
                 "<input type=hidden name=back value=/app/people>"
-                "<label>Their identity <input name=identity required></label>"
-                "<label>Their site address <input name=location required placeholder=https://…></label>"
-                "<button>Follow</button></form>")
+                + "<label>Handle or address <input name=who required autocapitalize=none "
+                "placeholder='name@server, or https://…'></label>"
+                + "<button>Follow</button></form>")
 
     # --- setting up -------------------------------------------------------------------------
 

@@ -1259,7 +1259,7 @@ class Web:
             "notify/on": (lambda: self.notifier.on(acct, form.get("endpoint", "")), "Notifications on."),
             "notify/off": (lambda: self.notifier.off(acct, form.get("endpoint") or None), "Notifications off."),
             "notify/test": (lambda: self.notifier.test(acct, form.get("endpoint", "")), None),
-            "follow": (lambda: p().follow(form["identity"], self._followable(form["location"])), "Following."),
+            "follow": (lambda: p().follow(*self._who(form)), "Following."),
             "unfollow": (lambda: p().unfollow(form["identity"]), "Unfollowed."),
             "devices/code": (lambda: self._make_code(acct, sess, form), None),
             "devices/trust": (lambda: self.set_server_trust(acct, form.get("level", "")), "Saved."),
@@ -1288,7 +1288,7 @@ class Web:
             "profile": (lambda: self._set_profile(acct, form, files), "Saved."),
             "aggregate": (lambda: p().set_aggregate(form.get("level") or None), "Saved."),
             "handles": (lambda: self._set_handles(acct, form), None),
-            "labeler": (lambda: p().set_labeler(form["identity"], self._followable(form["location"])), "Added."),
+            "labeler": (lambda: p().set_labeler(*self._who(form)), "Added."),
             "unlabeler": (lambda: p().set_labeler(form["identity"], on=False), "Removed."),
             "labeling": (lambda: p().set_labeling(form.get("on") == "1"), "Saved."),
             "syndication": (lambda: self._set_syndication(acct, form), "Saved."),
@@ -2364,9 +2364,9 @@ class Web:
                 + (f"<h2>Followed elsewhere</h2><ul class=people>{elsewhere}</ul>" if elsewhere else "")
                 + f"<h2>Follow someone elsewhere</h2><form method=post action=/app/follow>{csrf(sess)}"
                 f"<input type=hidden name=back value=/app/people>"
-                f"<label>Their identity <input name=identity required></label>"
-                f"<label>Their site address <input name=location required placeholder=https://…></label>"
-                f"<button>Follow</button></form>")
+                + "<label>Handle or address <input name=who required autocapitalize=none "
+                "placeholder='name@server, or https://…'></label>"
+                + "<button>Follow</button></form>")
 
     def _open_web(self, acct: Account, sess: Session) -> str:
         """Open-web syndication (microblog.syndication), each piece off until turned on, and
@@ -2444,9 +2444,9 @@ class Web:
         labeling = p.app.settings()["labeling"]
         return ("<h2>Labelers</h2>" + (f"<table>{rows}</table>" if rows else "")
                 + f"<form method=post action=/app/labeler>{csrf(sess)}<input type=hidden name=back value=/app/settings/labels>"
-                "<label>Identity <input name=identity required></label>"
-                "<label>Site address <input name=location required placeholder=https://…></label>"
-                "<button>Add</button></form>"
+                + "<label>Handle or address <input name=who required autocapitalize=none "
+                "placeholder='name@server, or https://…'></label>"
+                + "<button>Add</button></form>"
                 + f"<form method=post action=/app/labeling>{csrf(sess)}<input type=hidden name=back value=/app/settings/labels>"
                 + f"<input type=hidden name=on value={'0' if labeling else '1'}>"
                 + f"<button>{'Stop labeling' if labeling else 'Label posts myself'}</button></form>"
@@ -3058,6 +3058,26 @@ class Web:
                 pass
 
     # --- HTML -------------------------------------------------------------------------------
+
+    def _who(self, form: dict) -> tuple[str, str]:
+        """Whom a form names, as (identity, site address): as given (a Follow button knows both),
+        else from `who` as someone would write it -- a handle (name@server, a domain; a bare name:
+        someone here), a page of theirs (server/@name) or their site's address."""
+        if form.get("identity") and form.get("location"):
+            return form["identity"], self._followable(form["location"])
+        from coulomb.handles import key, kind
+        from coulomb.ids import identity_text
+
+        who = (form.get("who") or "").strip()
+        if not who:
+            raise ValueError("Give a handle or a site address.")
+        h, here = key(who.lstrip("@")), self.host.handle_host()
+        if h and kind(h) == "local" and here:
+            who = f"{h}@{here}"
+        auth = self.handles.find(who)
+        if auth is None:
+            raise ValueError(f"No one found at {who}.")
+        return identity_text(auth.id), self._followable(auth.locations[0])
 
     def _followable(self, location: str) -> str:
         loc = location.strip()

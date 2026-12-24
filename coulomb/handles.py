@@ -276,8 +276,56 @@ class Checker:
         return iid
 
     def _check(self, h: str) -> bytes | None:
+        got = self._found(h)
+        return got[0] if got is not None else None
+
+    def find(self, text: str):
+        """Whom someone means (to follow them), as they'd write it: a handle (`name@host`,
+        `@name@host`, a domain), a page of theirs on a server (`host/@name`), or their site's
+        address. Their identity, verified (its locations among it), or None. Not remembered: an
+        action of the user's, once."""
+        t = text.strip()
+        u = urllib.parse.urlsplit(t if "://" in t else "https://" + t.lstrip("@") if "/" in t else "")
+        m = re.fullmatch(r"/@([^/@]+)(?:@([^/]+))?/?", u.path or "") if u.netloc else None
+        if m:  # (a server's page of theirs: /@name, /@name@host)
+            return self._authority(key(f"{m[1]}@{m[2] or u.netloc}") or "")
+        h = key(t.lstrip("@"))
+        if h and kind(h) == "server":
+            return self._authority(h)
+        if h and kind(h) == "domain" and "/" not in t:
+            got = self._authority(h)
+            if got is not None:
+                return got
+        base = t if "://" in t else "https://" + t
+        base = base if base.endswith("/") else base + "/"
+        return identity_at(base, self._fetcher())
+
+    def _fetcher(self):
+        left = [FETCHES_MAX]
+
+        def fetch(url: str, most: int) -> bytes | None:
+            if left[0] <= 0:
+                return None
+            left[0] -= 1
+            try:
+                data = self.fetch(url, most)
+            except Exception:  # noqa: BLE001 -- anything a named domain does: not an answer
+                return None
+            return data if data is not None and len(data) <= most else None
+
+        return fetch
+
+    def _authority(self, h: str):
+        """The identity a handle names, verified, if it names it back (None: no one)."""
+        got = self._found(h)
+        return got[1] if got is not None else None
+
+    def _found(self, h: str):
+        """(id, its verified authority) a handle names, if it names it back (None: no one)."""
         from .ids import parse_identity
 
+        if not h or kind(h) == "local":
+            return None
         left = [FETCHES_MAX]
 
         def fetch(url: str, most: int) -> bytes | None:
@@ -301,7 +349,27 @@ class Checker:
             auth = self.verify(iid, locs, fetch)
         except Exception:  # noqa: BLE001 -- an identity that doesn't verify: no answer
             return None
-        return iid if auth is not None and h in auth.handles else None
+        return (iid, auth) if auth is not None and h in auth.handles else None
+
+
+def identity_at(base: str, fetch):
+    """The identity whose site is at `base` (its file there, verified: it names `base` among its
+    locations), or None."""
+    from . import layout
+    from .codec import decode
+    from .identity import identity_id
+
+    data = fetch(base + layout.IDENTITY, IDENTITY_MAX)
+    try:
+        iid = identity_id(decode(data)["genesis"]) if data else None
+    except (ValueError, TypeError, KeyError):
+        return None
+    if iid is None:
+        return None
+    try:
+        return authority_from(iid, [base], fetch)
+    except Exception:  # noqa: BLE001 -- not an identity that verifies
+        return None
 
 
 def authority_from(iid: bytes, locations: list[str], fetch):
