@@ -158,3 +158,35 @@ def test_searches_not_signed_in_have_their_own_limits(tmp_path):
         assert not d._found
     finally:
         s.web.stop()
+
+
+def test_what_i_do_shows_at_once_on_cards_the_directory_draws(tmp_path, monkeypatch):
+    """Everyone (and search, threads, people's pages) are drawn from the server's directory,
+    which reads what I did only once my site is published and read again: my reaction, like
+    or repost shows on them at once anyway, from my own store, with the counts to match."""
+    from coulomb_app.directory import Directory
+
+    s = Server(tmp_path, apps=("social", "chat"))
+    try:
+        a, b = Browser(s), Browser(s)
+        a.post("/app/signup", name="alice", password="correct horse")
+        b.post("/app/signup", name="bob", password="correct horse")
+        b.post("/app/post", text="a heron, at last", back="/app/")
+        s.web.sync_all(wait=True)
+        d = s.web._directory()
+        d.sync()
+        monkeypatch.setattr(Directory, "sync_soon", lambda self, only=None: None)  # (it doesn't read mine again)
+        pid = re.search(r'id="p-([^"]+)"', a.get("/app/everyone")[1]).group(1)
+
+        a.post("/app/react", id=pid, key="🎉", on="1", back="/app/everyone")
+        a.post("/app/react", id=pid, key="❤️", on="1", back="/app/everyone")
+        for page in (a.get("/app/everyone")[1], a.get("/app/everyone?q=heron")[1], a.get("/app/post/" + pid)[1]):
+            card = re.search(rf'<article class="card[^"]*" id="p-{pid}">.*?</article>', page, re.DOTALL).group(0)
+            assert re.search(r"class='?chip mine'?[^>]*>🎉 1<", card) and re.search(r"chip mine'?[^>]*>❤️ 1<", card)
+        assert "chip mine" not in b.get("/app/everyone")[1]  # (only mine, for me)
+
+        a.post("/app/react", id=pid, key="🎉", on="", back="/app/everyone")
+        card = re.search(rf'id="p-{pid}">.*?</article>', a.get("/app/everyone")[1], re.DOTALL).group(0)
+        assert not re.search(r"chip[^>]*>🎉 ", card) and re.search(r"chip mine'?[^>]*>❤️ 1<", card)
+    finally:
+        s.web.stop()

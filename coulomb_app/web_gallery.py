@@ -574,8 +574,8 @@ class Gallery(Part):
         hidden = f"<input type=hidden name=reply_to value='{_e(reply_to)}'>" if reply_to else ""
         return (f"<form method=post action=/app/gallery/comment class=compose data-outbox>{csrf(sess)}"
                 f"<input type=hidden name=on value='{_e(on)}'><input type=hidden name=back value='{_e(back)}'>{hidden}"
-                f"<textarea name=text data-mention rows=2 maxlength=2000 required placeholder="
-                f"'{'Write an answer' if reply_to else 'Add a comment'}'></textarea>"
+                f"<textarea name=text data-mention rows=2 maxlength=2000 required{' autofocus' if reply_to else ''} "
+                f"placeholder='{'Write an answer' if reply_to else 'Add a comment'}'></textarea>"
                 f"<div class=compose-bar>{preview_button_gallery()}"
                 f"<button>{'Answer' if reply_to else 'Comment'}</button></div></form>")
 

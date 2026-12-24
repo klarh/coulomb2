@@ -438,7 +438,7 @@ class Social(Part):
         can_all = bool(self.directory or (app.aggregator or {}).get("query"))
         everyone = can_all and query.get("all") == "1"
         if everyone and self.directory:
-            got = self.directory.about_link(url, *self._viewer(acct), PAGE)
+            got = app.with_mine(self.directory.about_link(url, *self._viewer(acct), PAGE))
         else:
             got = app.about_link(url, PAGE, everyone=everyone)
         card = next(((c.get("web") or {}).get("card") for c in got if (c.get("web") or {}).get("card")), None)
@@ -665,7 +665,8 @@ class Social(Part):
                 got = None
         v = acct.p.view(["post", eid])
         if (v["focus"] or {}).get("state") != "ok":  # (someone not followed: the directory may hold it)
-            other = self.directory.thread(eid, *self._viewer(acct)) if self.directory else {"focus": None}
+            other = app.with_mine(self.directory.thread(eid, *self._viewer(acct))) if self.directory \
+                else {"focus": None}
             if (other["focus"] or {}).get("state") == "ok":
                 v = other
                 v["more"] = app.more_replies(parse_object(eid), _tree_ids(v["tree"]), app.muted())
@@ -770,7 +771,7 @@ class Social(Part):
         if (focus or {}).get("state") == "ok":
             return focus
         if self.directory:
-            other = self.directory.thread(eid, *self._viewer(acct))["focus"]
+            other = acct.p.app.with_mine(self.directory.thread(eid, *self._viewer(acct))["focus"])
             if (other or {}).get("state") == "ok":
                 return other
         elif acct.p.app.aggregator:
@@ -873,7 +874,8 @@ class Social(Part):
                 except SearchError as e:
                     return box + f"<p class=err>{_e(str(e))}</p>"
                 here = f"/app/everyone?q={urllib.parse.quote(q)}"
-                cards = "".join(self._card(c, sess, here, acct=acct) for c in self.directory.cards(eids, viewer))
+                cards = "".join(self._card(c, sess, here, acct=acct)
+                                for c in app.with_mine(self.directory.cards(eids, viewer)))
                 pager = (f"<nav class=pager><span></span><span><a href='{_e(here)}&before={older[0]}-{older[1]}'>"
                          "older →</a></span></nav>" if older else "")
                 return box + ((cards + pager) or "<p class=muted>Nothing found.</p>")
@@ -885,6 +887,7 @@ class Social(Part):
         if self.directory:  # (the posts held here: ordered within each page, as Home is)
             got, older = self.directory.everyone(*self._viewer(acct), PAGE, before, acct.p.everyone_order()["weights"],
                                                  set(acct.p.app.following()))
+            app.with_mine(got)  # (what I just did: the directory reads it once it's published)
             bar = "" if before else self._order_bar(acct, sess, everyone=True)
         else:  # (an aggregator's: newest first)
             got, older = app.everyone(PAGE, before)
@@ -898,7 +901,7 @@ class Social(Part):
         """`read(fn)`: fn(app) on whichever reader holds them: the directory
         (everyone here) or the account's own (someone followed elsewhere)."""
         if self.directory and self.directory.holds(iid):
-            return self.directory.run
+            return lambda fn: acct.p.app.with_mine(self.directory.run(fn))
         return lambda fn: fn(acct.p.app)
 
     def _person(self, acct: Account, sess: Session, arg: str, query: dict) -> str:
@@ -1204,7 +1207,7 @@ class Links(render.Links):
         else:
             k = render.replies(c)
             label = render.plural(k, "reply", "replies") if k else "Reply"
-            acts = [f"<a href='{self.post(cid)}'>{label}</a>"]
+            acts = [f"<a href='{self.post(cid)}{'' if k else '#compose'}'>{label}</a>"]  # (none yet: to write one)
         sealed = bool(c.get("circle"))  # (a circle's: no reposts or labels; it stays in the circle)
         if not sealed:
             acts.append(button(sess, "unrepost" if c.get("reposted") else "repost",

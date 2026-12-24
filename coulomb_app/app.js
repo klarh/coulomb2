@@ -228,8 +228,8 @@
     } else if (!stay) {
       toEnd();
     }
-    if (hash === "#compose") {
-      const ta = $(".chat-compose textarea");
+    if (hash === "#compose") {  // (a chat's, or a post's reply box: Reply)
+      const ta = $(".chat-compose textarea") || $("#compose textarea");
       if (ta) ta.focus();
     }
   }
@@ -451,8 +451,18 @@
     if (np) np.remove();
     settle(opts.hash || "");
     if (!opts.hash) scrollTo(0, 0);
+    const af = $("main [autofocus]");  // (another page: the browser's own autofocus is only at a load)
+    if (af) af.focus({preventScroll: true});
     return true;
   }
+
+  // A reply box opened: what's typed goes in it
+  document.addEventListener("toggle", ev => {
+    const box = ev.target;
+    if (!box.matches || !box.matches("details.reply-box") || !box.open) return;
+    const ta = box.querySelector("textarea");
+    if (ta) ta.focus({preventScroll: true});
+  }, true);
 
   // Where the thread's oldest shown message is: a chat's parts are asked for
   // from there (X-From), so what was scrolled back to stays.

@@ -1649,12 +1649,38 @@ class Microblog:
         if not nested:
             out["counts"] = eng.get("microblog.counts@1", eid)
             out["thread"] = eng.get("microblog.tree-size@1", [eid, 0])  # (replies at every level)
-            out["liked"] = bool(self._mine("links", links_prefix("like", eid), LIKE, me))
-            out["my_reactions"] = sorted({(e.record or {}).get("key") for e in
-                                          self._mine("links", links_prefix("react", eid), REACT, me)} - {None}
-                                         | ({HEART} if out["liked"] else set()))
-            out["reposted"] = bool(self._mine("links", links_prefix("repost", eid), REPOST, me))
+            out.update(self.marks(eid, me))
         return out
+
+    def marks(self, eid: bytes, me: bytes | None = None) -> dict:
+        """What `me` (default: this account) did to a post: {"liked", "my_reactions", "reposted"}."""
+        liked = bool(self._mine("links", links_prefix("like", eid), LIKE, me))
+        return {"liked": liked,
+                "my_reactions": sorted({(e.record or {}).get("key") for e in
+                                        self._mine("links", links_prefix("react", eid), REACT, me)} - {None}
+                                       | ({HEART} if liked else set())),
+                "reposted": bool(self._mine("links", links_prefix("repost", eid), REPOST, me))}
+
+    def with_mine(self, x):
+        """Cards another reader drew for me (the server's directory, which reads my site only
+        after it's published), with what I did to each as my own store has it now -- a
+        reaction, like or repost just made -- and their counts to match. Any shape: every
+        card in it (a thread's tree, a page's list, a repost's target) is brought up to date."""
+        if isinstance(x, list):
+            for v in x:
+                self.with_mine(v)
+        elif isinstance(x, dict):
+            if isinstance(x.get("counts"), dict) and "my_reactions" in x and isinstance(x.get("id"), str):
+                try:
+                    eid = parse_object(x["id"])
+                except ValueError:
+                    eid = None
+                if eid is not None:
+                    _remark(x, self.marks(eid))
+            for v in x.values():
+                if isinstance(v, (dict, list)):
+                    self.with_mine(v)
+        return x
 
     def _moderate(self, out: dict, eid: bytes):
         """A card's labels and the strongest action they call for (C.A.5)."""
@@ -1770,3 +1796,24 @@ class Microblog:
         self.engine.refresh()
         return {"index.html": self.engine.get("microblog.timeline@1", n).encode(),
                 "style.css": self.engine.get("microblog.static@1", "style.css").encode()}
+
+
+def _remark(c: dict, now: dict):
+    """A card's marks set to `now` (App.marks), its counts moved by the difference."""
+    counts = c["counts"] = dict(c["counts"])
+    for k, n in (("like", "liked"), ("repost", "reposted")):
+        if bool(c.get(n)) != now[n] and isinstance(counts.get(k), int):
+            counts[k] = max(0, counts[k] + (1 if now[n] else -1))
+    was, new = set(c.get("my_reactions") or ()), set(now["my_reactions"])
+    if was != new:
+        react = dict(counts.get("react") or {})
+        for k in new - was:
+            react[k] = react.get(k, 0) + 1
+        for k in was - new:
+            if react.get(k, 0) > 1:
+                react[k] -= 1
+            else:
+                react.pop(k, None)
+        counts["react"] = dict(sorted(react.items(), key=lambda kv: (-kv[1], kv[0])))
+    c.update(now)
+
