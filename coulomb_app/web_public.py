@@ -214,9 +214,8 @@ class Public:
 
     @staticmethod
     def _posts_head(on: str, q: str = "") -> str:
-        """The posts' views a visitor has, and search (as a member's: web_social)."""
-        return view_head([("everyone", "Everyone", "/app/everyone", 0), ("articles", "Articles", "/app/articles", 0)],
-                         on, search_tool("/app/everyone", q, "Search posts"))
+        """The posts' tools a visitor has: search (as a member's: web_social; the views: the menu's)."""
+        return view_head([], on, search_tool("/app/everyone", q, "Search posts"))
 
     def _everyone(self, query: dict) -> str:
         from coulomb.search import SearchError

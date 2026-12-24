@@ -161,15 +161,12 @@ class Social(Part):
                 + "</div></details>")
 
     def _head(self, acct: Account, sess: Session, on: str, q: str = "", order: bool = False, new: str = "") -> str:
-        """The posts' own views, above each (as the gallery's and chat's), and their tools: search
-        (Everyone's), the order (Home's, Everyone's), `new` (Articles: Write), Settings."""
+        """The posts' tools atop each of their views (their views themselves: the menu's), as the
+        gallery's and chat's: search (Everyone's), the order (Home's, Everyone's), `new`
+        (Articles: Write), Settings."""
         agg = getattr(acct.p.app, "aggregator", None) or {}
-        tabs = [("home", "Home", "/app/", 0),
-                *([("everyone", "Everyone", "/app/everyone", 0)] if self.engine or self.directory else []),
-                ("articles", "Articles", "/app/articles", 0), ("circles", "Circles", "/app/circles", 0),
-                ("notifications", "Notifications", "/app/notifications", getattr(acct, "unseen", 0))]
         find = search_tool("/app/everyone", q, "Search posts") if agg.get("search") or self.directory else ""
-        return view_head(tabs, on, find + (self._order_bar(acct, sess, on == "everyone") if order else "")
+        return view_head([], on, find + (self._order_bar(acct, sess, on == "everyone") if order else "")
                          + new + gear("posts"))
 
     @staticmethod

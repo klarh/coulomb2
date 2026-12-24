@@ -216,12 +216,13 @@ def settings_page(tabs, tab: str, body: str) -> str:
 
 def view_head(tabs, here: str, tools: str = "", label: str = "Views") -> str:
     """The row atop every view of a part (social, gallery, chat): its views as tabs, [(key,
-    label, href, new)] (`here` marked; `new`: how many new there), then the page's tools
+    label, href, new)] (`here` marked; `new`: how many new there; none where the menu has them
+    already, as the posts' views), then the page's tools
     (`search_tool`, an order menu, `new_tool`, `gear`), in that order, at its end. The same
     row, drawn the same, wherever a part shows its views."""
     links = "".join(f"<a href='{_e(h)}'{' class=on' if key == here else ''}>{text}"
                     + (f" <b class=dot>{n}</b>" if n else "") + "</a>" for key, text, h, n in tabs)
-    return (f"<div class=view-head><nav class=views aria-label='{_e(label)}'>{links}</nav>"
+    return ("<div class=view-head>" + (f"<nav class=views aria-label='{_e(label)}'>{links}</nav>" if links else "")
             + (f"<div class=view-tools>{tools}</div>" if tools else "") + "</div>")
 
 

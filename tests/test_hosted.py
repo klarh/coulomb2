@@ -808,21 +808,22 @@ def test_only_social(tmp_path):
 
 
 def test_every_view_has_the_same_head_and_pictures_step(tmp_path):
-    """Posts, the gallery and chat each open with their views as tabs and one row of tools
-    (webpage.view_head); a picture post's page steps to the same person's either side."""
+    """Posts, the gallery and chat each open with one row of tools, under their views as tabs
+    (but the posts': the menu has them) (webpage.view_head); a picture post's page steps to
+    the same person's either side."""
     s = Server(tmp_path, apps=("social", "chat", "gallery"))
     try:
         a = Browser(s)
         a.post("/app/signup", name="alice", display="Alice", password="correct horse")
-        for path, on, tools in (("/app/", "Home", ("Search posts", "gear")),
-                                ("/app/articles", "Articles", ("href='/app/write'>Write</a>", "gear")),
-                                ("/app/notifications", "Notifications", ("gear",)),
+        for path, on, tools in (("/app/", None, ("Search posts", "gear")),  # (the posts' views: the menu's)
+                                ("/app/articles", None, ("href='/app/write'>Write</a>", "gear")),
+                                ("/app/notifications", None, ("gear",)),
                                 ("/app/gallery", "Following", ("gear",)),
                                 ("/app/gallery/tags", "Tags", ("gear",)),
                                 ("/app/messages", "All", ("Search messages", "href='/app/new-chat'>New</a>", "gear"))):
             page = a.get(path)[1]
             head = page.split("<div class=view-head>", 1)[1].split("</div></div>", 1)[0]
-            assert f"class=on>{on}</a>" in head, path
+            assert (f"class=on>{on}</a>" in head) if on else "<nav" not in head, path
             assert all(t in head for t in tools), path
         ids = []
         for i in range(3):
