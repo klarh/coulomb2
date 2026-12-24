@@ -2934,7 +2934,10 @@ server at all: a folder of static files (`python -m coulomb_app.static_build OUT
   files, not folders, so the zip is flat and uploaded to the root; at Start (before the identity
   is made, so a failed move leaves Start to try again) the copy moves itself into app/ in one
   commit, its files at the root taken out but the 404 page, and the site is then published there;
-  the recovery key's page links on to app/, where it's unlocked once more (a new worker). A copy's files are the same
+  the recovery key's page links on to app/, where it's unlocked once more (a new worker). A copy
+  at the root of its site's repository once set up (a zip uploaded over the site) moves the same
+  way when opened there and unlocked, the site's own files at the paths it was uploaded over put
+  back (from the store) in the same commit; the page then links to app/. A copy's files are the same
   in every folder: the worker finds the bundle beside itself, and the pages their folder
   (index.html its own, noted in localStorage, any noted folder it's in dropped: moved from; 404.html, served at any address in the
   repository, the longest noted that the address is in, else its first app/, else it isn't the

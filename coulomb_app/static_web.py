@@ -491,6 +491,15 @@ class StaticWeb(Web):
             acct.seen = time.time()
             if method == "POST":
                 return self._post(route, form, files, sess)
+            from .deploy import at_root
+
+            if route != "recovery" and at_root(self.here):  # (uploaded over its site: back to app/)
+                try:
+                    moved = self._repair(acct)
+                except Exception as e:  # noqa: BLE001 -- said; tried again at the next page
+                    return self._page(sess, "This app", f"<p class='flash err'>Moving it to app/: {_e(str(e))}</p>")
+                if moved:
+                    return self._page(sess, "This app", f"<p>It's at <a href='{_e(moved)}'>{_e(moved)}</a>.</p>")
             if route == "recovery":
                 keys, sess.recovery = sess.recovery, None
                 if not keys:
@@ -659,6 +668,29 @@ class StaticWeb(Web):
         from .deploy import _get
 
         return _get(url)
+
+    def _repair(self, acct) -> str | None:
+        """A copy at the root of its site's own repository, set up already (its files uploaded over
+        the site's): into app/, the site's own files put back where they were uploaded over, in one
+        commit. Where it is then (None: not its site's repository)."""
+        if self.moved:
+            return self.moved
+        from .deploy import GitHub, at_root, fetch_app, repo_of
+        from .static_build import MANIFEST
+
+        repo = repo_of(at_root(self.here))
+        d = next((d for d in acct.p.destinations() if d["kind"] == "github" and d["repo"] == repo), None)
+        token = (acct.p.secrets().get(d["id"]) or {}).get("token") if d else None
+        if not token:
+            return None
+        self._doing("Reading the app")
+        shared, source = fetch_app(self.here, self.fetch_url, lambda i, n: self.step(self._label, i, n))
+        site = acct.p.repo.store.files
+        keep = {n: data for n in [*shared, MANIFEST, "index.html"] if (data := site.get(n)) is not None}
+        self._doing("Moving it to app/")
+        self.moved = GitHub(token, self.client.github_request).update(
+            repo, shared, source, d.get("branch") or None, from_root=True, keep=keep)
+        return self.moved
 
     def _doing(self, text: str):
         """A long request's step, for the page (with counts, as GitHub commits and fetches go)."""

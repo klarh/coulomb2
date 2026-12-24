@@ -163,13 +163,15 @@ class GitHub:
         return url if isinstance(url, str) and url.startswith("https://") else self.address(repo)
 
     def update(self, repo: str, shared: dict[str, bytes], source: str | None = None,
-               branch: str | None = None, make: bool = False, from_root: bool = False) -> str:
+               branch: str | None = None, make: bool = False, from_root: bool = False,
+               keep: dict[str, bytes] | None = None) -> str:
         """Write a copy's files (`shared`, and its two pages) to the site's repository's app/ (and
         its 404 page at the root), on `branch` (default: the repository's default), in one commit,
         with what the copy before had and this one doesn't (an older bundle) taken out; the site's
         own files are left as they are. `make`: the repository and its Pages too, if need be.
         `from_root`: the copy uploaded to the repository's root moves (its files there taken out
-        but the 404 page; the site's then put there). The app's address."""
+        but the 404 page; the site's then put there). `keep`: the site's own files at those paths
+        (uploaded over: put back). The app's address."""
         if make:
             self.ensure_repo(repo, "My site, and Coulomb")
         branch = branch or self.default_branch(repo)
@@ -187,7 +189,10 @@ class GitHub:
                 raise DeployError(f"no copy of the app at the root of {repo}")
             for n in [*(root.get("files") or []), MANIFEST, "index.html"]:
                 if isinstance(n, str) and "/" not in n and n not in files:
-                    t.delete(n)
+                    if keep and n in keep:
+                        t.put(n, keep[n])
+                    else:
+                        t.delete(n)
         for n, data in files.items():
             t.put(n, data)
         t.put(f"{FOLDER}/{MANIFEST}", json.dumps(m, indent=1).encode())

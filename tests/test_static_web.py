@@ -565,6 +565,22 @@ def test_a_copy_set_up_from_its_zip_and_updated(tmp_path):
     assert files["404.html"] == static_build.pages()["404.html"]
     assert "Up to date." in post(w, "app/check", back="/app/settings/publish")
 
+    # a newer zip's files uploaded to the root again, over the site: opened there, it moves back
+    site_before = {n: files[n] for n in ("index.html", "style.css")}
+    newer = {**static_build.shared_of(upstream), "app.js": upstream["app.js"] + b"\n// newest"}
+    newer = {**newer, **static_build.pages(), "version.json": static_build.manifest(newer, UP)}
+    for n, data in newer.items():
+        r.push_file("main", n, data)
+    assert r.files("main")["index.html"] == newer["index.html"]  # (the site's front page is the app's now)
+    w = StaticWeb(Client(tmp_path / "mine", Pages(), gh, master=None), here=SITE)  # (opened at the site's address)
+    post(w, "setup/unlock", passphrase=PASS)
+    assert f"It's at <a href='{SITE}app/'>" in get(w, "/app/")
+    files = r.files("main")
+    assert files["index.html"] == site_before["index.html"] and files["style.css"] == site_before["style.css"]
+    assert not {"app.js", "worker.js", "version.json"} & set(files)
+    assert files["app/app.js"].endswith(b"// newest")
+    assert json.loads(files["app/version.json"])["version"] == json.loads(newer["version.json"])["version"]
+
 
 def test_deploy_makes_the_repository_and_turns_pages_on():
     """static_build --deploy: the first copy, straight to a repository of one's own."""

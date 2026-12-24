@@ -249,7 +249,9 @@ with a small script (`app.js`) that makes them feel like an app. They run two wa
   At Start the app moves itself into the repository's `app/`, and your site is published in
   its place, at the root; from then on the app is your site's address with `app/` on the end
   (unlock it there once more). Nothing on the site links to it, and it says whose it is, with
-  a link to make your own. The token stays in
+  a link to make your own. A newer zip's files uploaded to the root again (over your site) are put right
+  when you next open your site's address and unlock it: the app moves back to `app/`, newer, and
+  your site's own files are put back. The token stays in
   your copy (in this browser, behind your passphrase). With a token that can also make
   repositories, `GITHUB_TOKEN=… python -m coulomb_app.static_build - --deploy you/NAME` does
   steps 1 and 2.
