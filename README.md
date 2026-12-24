@@ -237,13 +237,13 @@ with a small script (`app.js`) that makes them feel like an app. They run two wa
   as a server would, so the pages are the same in both.
 
   **Getting one.** Download the app's zip: a release's `coulomb-app.zip`, or `/static-app/` on a
-  Coulomb server that offers it (`coulomb-serve --web-static-app`; its zip can be made for any
-  repository name). Then, on GitHub:
-  1. Make a public repository named `app` with a README. *Add file → Upload files*: everything
-     in the zip. Its *Settings → Pages*: deploy from a branch, `main`, root.
+  Coulomb server that offers it (`coulomb-serve --web-static-app`). Then, on GitHub:
+  1. Make a public repository (`app`, say; any name but `coulomb`) with a README. *Add file →
+     Upload files*: the files in the zip, unzipped (GitHub doesn't unpack a zip). Its *Settings →
+     Pages*: deploy from a branch, `main`, root.
   2. Make `you.github.io` (your GitHub name) the same way, with Pages on. Your site goes there.
   3. A fine-grained token for only those two repositories, with **Contents: read and write**.
-  4. Open `https://you.github.io/app/`, Start: repository `you/you.github.io`, branch `main`, that
+  4. Open `https://you.github.io/app/` (the repository's name), Start: repository `you/you.github.io`, branch `main`, that
      token, site address `https://you.github.io/`.
 
   The token stays in your copy (in this browser, behind your passphrase). With a token that can

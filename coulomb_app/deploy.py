@@ -1,10 +1,10 @@
 """Copies of the app with no server (design C.L.8) on GitHub Pages, and updating them from where
-they came from. A copy is its folder's files (`static_build.files`): all but index.html and
-404.html are the same in every folder, and version.json lists them, with their version (their
-hash), where the copy is updated from (`source`) and, once updated, its repository and branch.
+they came from. A copy is its folder's files (`static_build.files`), the same in every folder,
+and version.json lists them (index.html and 404.html aside), with their version (their hash),
+where the copy is updated from (`source`) and, once updated, its repository and branch.
 
 A copy starts as a zip (`static_build --zip`: a release's, or a server's /static-app/) whose files
-someone uploads to a repository of their own named "app" and serves with Pages (README.md: the
+someone uploads to a repository of their own (app, say) and serves with Pages (README.md: the
 guide). Updating it (Settings -> Publishing -> This app) writes the newer files there with the
 token they gave the app for their site (fine-grained: Contents, on both repositories):
 
@@ -39,7 +39,7 @@ def fetch_app(url: str, get=None) -> tuple[dict[str, bytes], str]:
     raw = get(url + MANIFEST)
     try:
         m = json.loads(raw or b"")
-        names = [n for n in m["files"] if isinstance(n, str) and "/" not in n and n not in (MANIFEST, *pages("/"))]
+        names = [n for n in m["files"] if isinstance(n, str) and "/" not in n and n not in (MANIFEST, *pages())]
     except (ValueError, KeyError, TypeError):
         raise DeployError(f"no copy of the app at {url}") from None
     shared, total = {}, 0
@@ -146,14 +146,14 @@ class GitHub:
 
     def update(self, repo: str, shared: dict[str, bytes], source: str | None = None,
                branch: str | None = None, make: bool = False) -> str:
-        """Write a copy's files (`shared`, and the two pages for the repository's folder) to its
+        """Write a copy's files (`shared`, and its two pages) to its
         `branch` (default: the repository's default), in one commit, with what the copy before
         had and this one doesn't (an older bundle) taken out. `make`: the repository and its
         Pages too, if need be. Its address."""
         if make:
             self.ensure_repo(repo, "Coulomb, in the browser")
         branch = branch or self.default_branch(repo)
-        files = {**shared, **pages(self.base(repo))}
+        files = {**shared, **pages()}
         m = {**manifest_of(manifest(shared, source)), "repo": repo, "branch": branch}
         t = GitHubTarget(repo, branch, self.token, request=self._request, api=self.api,
                          message="coulomb app " + m["version"])
@@ -171,10 +171,9 @@ class GitHub:
 def guide(here: str, zip_url: str | None = None) -> str:
     """How to set the app up on GitHub Pages (README.md says the same): the page beside a copy's
     files that copies are updated from (`here`), a server's /static-app/ or a release's Pages.
-    `zip_url`: where the zip is (default: here, for any repository name)."""
+    `zip_url`: where the zip is (default: here)."""
     from html import escape
 
-    names = zip_url is None
     zip_url = escape(zip_url or here + "coulomb-app.zip", quote=True)
     here = escape(here, quote=True)
     return ("<!doctype html><html lang=en><head><meta charset=utf-8>"
@@ -182,18 +181,16 @@ def guide(here: str, zip_url: str | None = None) -> str:
             f"<title>Coulomb on GitHub Pages</title><link rel=stylesheet href='{here}style.css'></head><body>"
             "<main><h1>Your own Coulomb, on GitHub Pages</h1><ol>"
             f"<li><a href='{zip_url}'>Download the app</a> and unzip it.</li>"
-            "<li>On GitHub, make a public repository named <b>app</b>, with a README. "
-            "<i>Add file → Upload files</i>: everything you unzipped. Commit.</li>"
+            "<li>On GitHub, make a public repository (<b>app</b>, say), with a README. "
+            "<i>Add file → Upload files</i>: drop in the files you unzipped (not the zip). Commit.</li>"
             "<li>Its <i>Settings → Pages</i>: deploy from a branch, <b>main</b>, root. Save.</li>"
             "<li>Make another, named <b><i>you</i>.github.io</b> (your GitHub name), with a README, and turn "
             "Pages on the same way. Your site goes there.</li>"
             "<li><i>Settings → Developer settings → Fine-grained tokens</i>: a token for only those two "
             "repositories, with <b>Contents: read and write</b>.</li>"
-            "<li>In a minute or two, open <b>https://<i>you</i>.github.io/app/</b> and choose Start: repository "
+            "<li>In a minute or two, open <b>https://<i>you</i>.github.io/app/</b> (your repository's name, if "
+            "not app) and choose Start: repository "
             "<i>you</i>/<i>you</i>.github.io, branch main, that token, site address "
             "https://<i>you</i>.github.io/.</li></ol>"
             f"<p>Updates come from {here}: in the app, <i>Settings → Publishing → This app</i>.</p>"
-            + (f"<form method=get action='{zip_url}'><label>Another name than app "
-               "<input name=name pattern='[A-Za-z0-9._\\-]+' required></label><button>Download</button></form>"
-               if names else "")
-            + "</main></body></html>")
+            "</main></body></html>")

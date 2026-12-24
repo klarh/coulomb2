@@ -1,5 +1,5 @@
 # The app with no server (design C.L.8), for anyone to set up on GitHub Pages. A tag release/* makes
-# a release of that commit with its zip (for a repository named "app"), and this repository's Pages
+# a release of that commit with its zip (to upload to a repository of one's own), and this repository's Pages
 # get the guide and the files copies are updated from. Nothing built is committed.
 #
 #     git tag release/$(printf %x $(( $(date +%s) / 60 ))) && git push origin --tags   # (minutes, hex)

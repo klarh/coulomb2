@@ -2985,7 +2985,7 @@ def test_change_signatures(server):
 
 
 def test_the_app_with_no_server_from_here(tmp_path):
-    """--web-static-app: a guide, the zip (for any repository's name), and the files copies are
+    """--web-static-app: a guide, the zip, and the files copies are
     updated from, to anyone (CORS); without it, none of them."""
     import io
     import json
@@ -2997,12 +2997,11 @@ def test_the_app_with_no_server_from_here(tmp_path):
     try:
         status, _, page = s.web.handle("GET", "/static-app/", b"", {})
         assert status == 200 and b"coulomb-app.zip" in page
-        status, headers, data = s.web.handle("GET", "/static-app/coulomb-app.zip?name=mine", b"", {})
+        status, headers, data = s.web.handle("GET", "/static-app/coulomb-app.zip", b"", {})
         with zipfile.ZipFile(io.BytesIO(data)) as z:
-            assert 'coulombBase = "/mine/"' in z.read("404.html").decode()
+            assert "404.html" in z.namelist() and "app.js" in z.namelist()
             m = json.loads(z.read("version.json"))
         assert m["source"] == BASE + "static-app/"
-        assert s.web.handle("GET", "/static-app/coulomb-app.zip?name=x.github.io", b"", {})[0] == 400
         status, headers, _ = s.web.handle("GET", "/static-app/version.json", b"", {})
         assert status == 200 and headers["Access-Control-Allow-Origin"] == "*"
 

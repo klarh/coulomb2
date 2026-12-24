@@ -2925,15 +2925,17 @@ server at all: a folder of static files (`python -m coulomb_app.static_build OUT
   so opening one (or reloading) works on hosts that serve 404.html for missing paths.
 - **Background.** The worker's `tick` (every 5 s) fetches what's new when due (20 s with
   a page open) and retries publishing with backoff.
-- **Copies, and updating them** (`deploy`). All of a copy's files but index.html and 404.html
-  are the same in every folder (the worker finds the bundle beside itself); `version.json` lists
-  them with their hash (the version), `source` (where the copy is updated from) and, once
+- **Copies, and updating them** (`deploy`). A copy's files are the same in every folder: the
+  worker finds the bundle beside itself, and the pages their folder (index.html its own, noted
+  in localStorage; 404.html, served at any address in it, the longest noted that the address is
+  in, else on GitHub Pages the address's first folder). `version.json` lists them (the pages
+  aside) with their hash (the version), `source` (where the copy is updated from) and, once
   updated, its repository and branch. A copy starts as a zip uploaded to a repository its owner
   made, with Pages on (README: the guide), so no token goes into a page someone else serves; the
   token the copy keeps for its site (Contents, on both repositories) is the one it updates itself
   with. Zips and sources: a release (a tag `release/*`: the `static app` workflow makes it, the zip on it, the guide
   and the files on the project's Pages; nothing built is committed) or a server's /static-app/
-  (`--web-static-app`: a zip for any repository name, files with CORS; copies installed from a
+  (`--web-static-app`: the zip, files with CORS; copies installed from a
   server keep in step with it). An update is fetched from `source`, checked against its version,
   and written in one commit, with what the old version listed and the new one doesn't taken out;
   the bundle is the same bytes for the same code, so the version is too. Trust is the source, as

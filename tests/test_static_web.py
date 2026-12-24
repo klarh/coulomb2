@@ -191,7 +191,10 @@ def test_the_files_for_a_folder(tmp_path):
     assert zipped in names
     m = json.loads((out / "version.json").read_text())
     assert set(m["files"]) == names - {"index.html", "404.html", "version.json"} and "source" not in m
-    assert (out / "worker.js").read_bytes() == (build(tmp_path / "elsewhere", base="/app/") / "worker.js").read_bytes()
+    anywhere = build(tmp_path / "anywhere")  # (the pages find their folder: every file the same anywhere)
+    assert (out / "worker.js").read_bytes() == (anywhere / "worker.js").read_bytes()
+    assert "coulombBase" in (anywhere / "404.html").read_text() and "/coulomb/" not in (anywhere / "404.html").read_text()
+    assert (anywhere / "index.html").read_bytes() != (anywhere / "404.html").read_bytes()  # (only index.html notes it)
     with zipfile.ZipFile(out / zipped) as z:
         assert "coulomb_app/static_worker.py" in z.namelist() and "coulomb/repo.py" in z.namelist()
         assert "gallery/part.py" in z.namelist()
@@ -471,7 +474,7 @@ def test_a_copy_set_up_from_its_zip_and_updated(tmp_path):
     from tests.fake_github import FakeGitHubAccount
 
     UP = "https://coulomb.example/static-app/"
-    upstream = static_build.files("/app/", source=UP)
+    upstream = static_build.files(source=UP)
     gh = FakeGitHubAccount("alice")
     for full in ("alice/app", "alice/alice.github.io"):
         r = gh.repos[full] = FakeGitHub(full)
@@ -508,7 +511,7 @@ def test_a_copy_set_up_from_its_zip_and_updated(tmp_path):
     shared = {k: v for k, v in static_build.shared_of(upstream).items() if k != old_zip}
     shared["coulomb-0123456789ab.zip"], shared["app.js"] = b"newer bundle", upstream["app.js"] + b"\n// newer"
     upstream.clear()
-    upstream.update({**shared, **static_build.pages("/app/"), "version.json": static_build.manifest(shared, UP)})
+    upstream.update({**shared, **static_build.pages(), "version.json": static_build.manifest(shared, UP)})
     page = post(w, "app/check", back="/app/settings/publish")
     new = json.loads(upstream["version.json"])["version"]
     update = page[page.index("action=/app/app/update"):]
@@ -519,7 +522,7 @@ def test_a_copy_set_up_from_its_zip_and_updated(tmp_path):
     assert files["README.md"] == b"# readme"  # (what isn't the app's is left)
     m = json.loads(files["version.json"])
     assert (m["version"], m["repo"], m["branch"], m["source"]) == (new, "alice/app", "main", UP)
-    assert 'window.coulombBase = "/app/"' in files["index.html"].decode()
+    assert files["404.html"] == static_build.pages()["404.html"]
     assert "Up to date." in post(w, "app/check", back="/app/settings/publish")
 
 
@@ -532,9 +535,9 @@ def test_deploy_makes_the_repository_and_turns_pages_on():
     from tests.fake_github import FakeGitHubAccount
 
     gh = FakeGitHubAccount("alice")
-    shared = static_build.shared_of(static_build.files("/"))
+    shared = static_build.shared_of(static_build.files())
     assert GitHub("t", gh).update("alice/app", shared, make=True) == "https://alice.github.io/app/"
     r = gh.repos["alice/app"]
     assert r.pages == {"branch": "main", "path": "/"}
     files = r.files("main")
-    assert json.loads(files["version.json"])["repo"] == "alice/app" and 'coulombBase = "/app/"' in files["404.html"].decode()
+    assert json.loads(files["version.json"])["repo"] == "alice/app" and files["404.html"] == static_build.pages()["404.html"]

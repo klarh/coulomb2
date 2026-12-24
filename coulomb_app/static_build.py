@@ -1,8 +1,10 @@
 """The static app's files (design C.L.8): put them in a folder of any static
-host and open it. `base` is the folder's path on its host ("/" at a site's
-root, "/app/" for https://you.github.io/app/: a repository "app" beside the site's
-you/you.github.io). Not "/coulomb/" there: a site keeps its data in its own coulomb/,
-which a repository of that name would hide.
+host and open it. The pages find their folder themselves (`page`), so the files
+are the same wherever they are: https://you.github.io/app/ (a repository "app"
+beside the site's you/you.github.io), or any other name but "coulomb" there (a
+site keeps its data in its own coulomb/, which a repository of that name would
+hide). `--base` fixes the folder instead, for a host that serves its 404 page for
+other folders' addresses too.
 
     python -m coulomb_app.static_build OUT [--base /app/] [--pyodide URL] [--apps social,chat] [--source URL]
     python -m coulomb_app.static_build OUT.zip --zip --source URL   # (to upload to a repository "app")
@@ -33,27 +35,47 @@ from .hosted import PYODIDE_CDN, STATIC, Web, _asset, pyodide_worker
 EVERY_S = 5  # (how often the worker does its background work: it decides what's due)
 
 
-def page(base: str) -> str:
-    b = html.escape(base, quote=True)
+# The folder, found by the page (a 404 page is served at any address in it): index.html's is its
+# own, and noted (localStorage); a 404 page's is the longest noted that the address is in, else
+# on GitHub Pages the address's first folder (a project's 404 page answers in its own alone).
+_FIND = ("var p=location.pathname,k=[],b;try{k=JSON.parse(localStorage.getItem('coulomb.bases'))||[]}catch(e){}"
+         "if(%s){b=p.replace(/[^/]*$/,'');if(k.indexOf(b)<0){k.push(b);"
+         "try{localStorage.setItem('coulomb.bases',JSON.stringify(k))}catch(e){}}}"
+         "else{b=k.filter(function(x){return p.indexOf(x)==0}).sort(function(x,y){return y.length-x.length})[0];"
+         "var m=/[.]github[.]io$/i.test(location.hostname)&&p.match(/^[/][^/]+[/]/);b=b||(m?m[0]:'/')}")
+
+
+def page(base: str | None = None, index: bool = True) -> str:
+    """index.html (`index`) or 404.html: for the folder at `base`, or wherever it is (None)."""
+    if base is None:
+        head = (f"<script>(function(){{{_FIND % ('true' if index else 'false')}window.coulombBase=b;"
+                "document.write('<link rel=stylesheet href=\"'+b+'style.css\"><script src=\"'+b+'static.js\"><\\/script>')"
+                "})()</script>")
+        tail = ("<script>(function(){var b=window.coulombBase;document.querySelector('a.me').href=b;"
+                "document.write('<script src=\"'+b+'emoji.js\"><\\/script><script src=\"'+b+'app.js\"><\\/script>')"
+                "})()</script>")
+        me = "."
+    else:
+        b = html.escape(base, quote=True)
+        head = (f"<link rel=stylesheet href='{b}style.css'><script>window.coulombBase = {json.dumps(base)};</script>"
+                f"<script src='{b}static.js'></script><script src='{b}emoji.js' defer></script>"
+                f"<script src='{b}app.js' defer></script>")
+        tail, me = "", b
     return ("<!doctype html><html lang=en><head><meta charset=utf-8>"
             "<meta name=viewport content='width=device-width,initial-scale=1,interactive-widget=resizes-content'>"
-            f"<title>Coulomb</title><link rel=stylesheet href='{b}style.css'>"
-            f"<script>window.coulombBase = {json.dumps(base)};</script>"
-            f"<script src='{b}static.js'></script><script src='{b}emoji.js' defer></script>"
-            f"<script src='{b}app.js' defer></script></head><body class=app>"
-            f"<header class='site app'><a class=me href='{b}'><b>Coulomb</b></a></header>"
-            "<main><p class=muted>Opening…</p></main></body></html>")
+            f"<title>Coulomb</title>{head}</head><body class=app>"
+            f"<header class='site app'><a class=me href='{me}'><b>Coulomb</b></a></header>"
+            f"<main><p class=muted>Opening…</p></main>{tail}</body></html>")
 
 
 MANIFEST = "version.json"  # {"version", "files", ?"source", ?"repo", ?"branch"}: what a copy of the app is
 
 
-def files(base: str = "/", pyodide: str = PYODIDE_CDN, apps=None, source: str | None = None) -> dict[str, bytes]:
-    """The app's files for a folder at `base`. All but index.html and 404.html are the same
-    wherever the folder is (the worker finds the bundle beside itself), so a copy is made
-    (`deploy`) by fetching those and writing these two for its own folder. version.json
-    lists them, with the version (their hash) and `source`: where this copy is updated from."""
-    if not (base.startswith("/") and base.endswith("/")):
+def files(base: str | None = None, pyodide: str = PYODIDE_CDN, apps=None, source: str | None = None) -> dict[str, bytes]:
+    """The app's files, the same wherever their folder is (the pages find it, the worker finds
+    the bundle beside itself); `base`: index.html and 404.html for that folder alone. version.json
+    lists the others, with the version (their hash) and `source`: where this copy is updated from."""
+    if base is not None and not (base.startswith("/") and base.endswith("/")):
         raise ValueError("base: the folder's path on its host, from / to / (\"/\", \"/app/\")")
     bundle = Web._python_bundle(_Bundle())
     name = f"coulomb-{hashlib.sha256(bundle).hexdigest()[:12]}.zip"  # (a new one is fetched anew, not cached)
@@ -85,9 +107,9 @@ def manifest(shared: dict[str, bytes], source: str | None = None, **more) -> byt
     return json.dumps(m, indent=1).encode()
 
 
-def pages(base: str) -> dict[str, bytes]:
-    """The two files that name the folder."""
-    return {"index.html": page(base).encode(), "404.html": page(base).encode()}
+def pages(base: str | None = None) -> dict[str, bytes]:
+    """index.html and 404.html (for the folder at `base`, or wherever they are)."""
+    return {"index.html": page(base).encode(), "404.html": page(base, index=False).encode()}
 
 
 def zipped(got: dict[str, bytes]) -> bytes:
@@ -104,10 +126,10 @@ def zipped(got: dict[str, bytes]) -> bytes:
 
 def shared_of(got: dict[str, bytes]) -> dict[str, bytes]:
     """Of a folder's files, those the same wherever it is."""
-    return {k: v for k, v in got.items() if k not in (MANIFEST, *pages("/"))}
+    return {k: v for k, v in got.items() if k not in (MANIFEST, *pages())}
 
 
-def build(out: str | Path, base: str = "/", pyodide: str = PYODIDE_CDN, apps=None, source: str | None = None) -> Path:
+def build(out: str | Path, base: str | None = None, pyodide: str = PYODIDE_CDN, apps=None, source: str | None = None) -> Path:
     out = Path(out)
     got = files(base, pyodide, apps, source)
     out.mkdir(parents=True, exist_ok=True)
@@ -128,8 +150,7 @@ class _Bundle:
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="python -m coulomb_app.static_build", description=__doc__.split("\n\n")[0])
     ap.add_argument("out")
-    ap.add_argument("--base", default="/app/", help="the folder's path on its host (default /app/: a repository "
-                    "named app, on GitHub Pages)")
+    ap.add_argument("--base", default=None, help="the folder's path on its host, fixed (default: the pages find it)")
     ap.add_argument("--zip", action="store_true", help="OUT is a zip of the files, not a folder")
     ap.add_argument("--guide", metavar="ZIP_URL", default=None,
                     help="a folder for copies to update from (--source: its address), with a guide to setting "
@@ -150,7 +171,7 @@ def main(argv=None) -> int:
 
         gh = GitHub(os.environ.get("GITHUB_TOKEN") or sys.exit("$GITHUB_TOKEN: a token that can make "
                                                                   "repositories and turn Pages on"))
-        got = files("/", a.pyodide, apps, a.source)  # (its pages: for the repository's own folder)
+        got = files(None, a.pyodide, apps, a.source)
         print(gh.update(a.deploy, shared_of(got), a.source, make=True))
         return 0
     if a.zip:

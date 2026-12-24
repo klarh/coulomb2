@@ -475,7 +475,7 @@ class Web:
         self.worker = placement.worker if placement is not None else None
         self.roles, self.public, self.base = roles, public_url, Path(base)
         self.browser_device, self.pyodide = browser_device, pyodide.rstrip("/") + "/"
-        self.static_app, self._static_files = static_app, None
+        self.static_app, self._static_files, self._static_zip = static_app, None, None
         self._bundle: bytes | None = None
         self.host = roles.get("/host")
         self._local = (public_url,) + ((self.host.sites_url,) if self.host is not None else ())
@@ -1721,26 +1721,25 @@ class Web:
 
     def _static_app(self, name: str, query: dict):
         """The app with no server (C.L.8) for anyone: a guide to setting it up on GitHub Pages,
-        its zip (for a repository named `?name=`, default app), and its files, version.json among
+        its zip, and its files, version.json among
         them, which copies are updated from (with CORS: from their own github.io). The files, not
         the app: it isn't run here."""
         from . import deploy, static_build
 
         if self._static_files is None:
             apps = self.apps if {"social", "chat"} <= set(self.apps) else None
-            self._static_files = static_build.files("/app/", self.pyodide, apps, self.public + "static-app/")
+            self._static_files = static_build.files(None, self.pyodide, apps, self.public + "static-app/")
         got = self._static_files
         cors = {"Access-Control-Allow-Origin": "*", "X-Content-Type-Options": "nosniff"}
         if name == "":
             return 200, {**HTML_HEADERS, "Cache-Control": "no-cache"}, deploy.guide(self.public + "static-app/").encode()
         if name == "coulomb-app.zip":
-            folder = query.get("name") or "app"
-            if not re.fullmatch(r"[A-Za-z0-9._-]{1,100}", folder) or folder.lower().endswith(".github.io"):
-                return 400, {"Content-Type": "text/plain"}, b"name: a repository's name"
-            data = static_build.zipped({**got, **static_build.pages(f"/{folder}/")})
+            if self._static_zip is None:
+                self._static_zip = static_build.zipped(got)
+            data = self._static_zip
             return 200, {"Content-Type": "application/zip", "Cache-Control": "no-cache",
                          "Content-Disposition": "attachment; filename=coulomb-app.zip", **cors}, data
-        if name not in got or name in static_build.pages("/"):
+        if name not in got or name in static_build.pages():
             return 404, {"Content-Type": "text/plain", **cors}, b"not here"
         fresh = "no-cache" if name == static_build.MANIFEST else "public, max-age=3600"
         ctype = mimetypes.guess_type(name)[0] or "application/octet-stream"
