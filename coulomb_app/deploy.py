@@ -48,6 +48,8 @@ def fetch_app(url: str, get=None) -> tuple[dict[str, bytes], str]:
     shared, total = {}, 0
     for n in names:
         data = get(url + n)
+        if data is None and n == ".nojekyll":  # (empty; GitHub's uploader leaves out hidden files)
+            data = b""
         if data is None:
             raise DeployError(f"{url}{n} isn't there")
         total += len(data)

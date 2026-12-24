@@ -482,8 +482,9 @@ def test_a_copy_set_up_from_its_zip_and_updated(tmp_path):
     r.pages, r.pages_forbidden = {"branch": "main", "path": "/"}, True
     with zipfile.ZipFile(io.BytesIO(static_build.zipped(upstream))) as z:
         assert not [n for n in z.namelist() if "/" in n]  # (files alone: the uploader takes no folders)
-        for n in z.namelist():  # (Add file -> Upload files)
-            r.push_file("main", n, z.read(n))
+        for n in z.namelist():  # (Add file -> Upload files: hidden files left out)
+            if not n.startswith("."):
+                r.push_file("main", n, z.read(n))
     SITE = "https://alice.github.io/blog/"
 
     class Pages:
