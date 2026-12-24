@@ -453,7 +453,7 @@ article.card .body{min-width:0;flex:1}.meta{color:var(--muted);font-size:.85rem}
 .ancestors{border-left:2px solid var(--line);padding-left:.6rem}.focus{font-size:1.1rem}
 .replies-head,.page h2{font-size:1rem;color:var(--muted);margin:1rem 0 0}.gone{color:var(--muted);font-style:italic}
 nav.pager{display:flex;justify-content:space-between;padding:1rem 0}
-.imgs{display:flex;flex-wrap:wrap;gap:.4rem;margin:.4rem 0}img.embed{max-width:100%;max-height:28rem;border-radius:.5rem}
+.imgs{display:flex;flex-wrap:wrap;gap:.4rem;margin:.4rem 0}img.embed{max-width:100%;max-height:28rem;width:auto;height:auto;align-self:flex-start;object-fit:contain;border-radius:.5rem}
 .noimg{color:var(--muted);font-size:.85rem}
 ul.tags{columns:2;padding-left:1.2rem}code{background:var(--card);padding:0 .2rem;border-radius:.2rem}
 .reactions{display:flex;flex-wrap:wrap;gap:.3rem;margin:.35rem 0 .1rem;align-items:center}

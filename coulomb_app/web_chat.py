@@ -1078,7 +1078,7 @@ def _quietly(_out) -> None:
 CSS = (".chat-health{margin:.2rem 0 .6rem;font-size:.9rem;color:var(--muted)}.chat-health form{margin-left:.5rem}"
        ".msg.notice form{margin-left:.5rem}"
        ".msg-images{display:flex;flex-wrap:wrap;gap:.25rem;margin-top:.25rem}.msg-images img{max-width:min(16rem,100%);"
-       "max-height:16rem;border-radius:.4rem;display:block}.msg-link{display:block;margin-top:.3rem;padding:.3rem .5rem;"
+       "max-height:16rem;width:auto;height:auto;align-self:flex-start;object-fit:contain;border-radius:.4rem;display:block}.msg-link{display:block;margin-top:.3rem;padding:.3rem .5rem;"
        "border:1px solid var(--line);border-radius:.4rem;color:inherit;text-decoration:none;font-size:.9rem}"
        "img.embed,.msg-images img{cursor:zoom-in}"
        ".msg-images.fit-square img{width:8rem;height:8rem;object-fit:cover}"
