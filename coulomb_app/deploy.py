@@ -1,7 +1,8 @@
 """Copies of the app with no server (design C.L.8) on GitHub Pages, and updating them from where
 they came from. A copy is its folder's files (`static_build.files`), the same in every folder,
 and version.json lists them (index.html and 404.html aside), with their version (their hash),
-where the copy is updated from (`source`) and, once updated, its repository and branch.
+when it was made (`built`: of two copies, the later is the newer), where the copy is updated from
+(`source`) and, once updated, its repository and branch.
 
 On GitHub Pages a copy is in its site's repository, in app/ (`static_build.in_repo`): the site at
 https://you.github.io/NAME/, the app at .../NAME/app/. It starts as a zip (`static_build --zip`:
@@ -164,19 +165,21 @@ class GitHub:
 
     def update(self, repo: str, shared: dict[str, bytes], source: str | None = None,
                branch: str | None = None, make: bool = False, from_root: bool = False,
-               keep: dict[str, bytes] | None = None) -> str:
+               keep: dict[str, bytes] | None = None, built: int | None = None) -> str:
         """Write a copy's files (`shared`, and its two pages) to the site's repository's app/ (and
         its 404 page at the root), on `branch` (default: the repository's default), in one commit,
         with what the copy before had and this one doesn't (an older bundle) taken out; the site's
         own files are left as they are. `make`: the repository and its Pages too, if need be.
         `from_root`: the copy uploaded to the repository's root moves (its files there taken out
         but the 404 page; the site's then put there). `keep`: the site's own files at those paths
-        (uploaded over: put back). The app's address."""
+        (uploaded over: put back). `built`: when the copy was made (its version.json's). The app's
+        address."""
         if make:
             self.ensure_repo(repo, "My site, and Coulomb")
         branch = branch or self.default_branch(repo)
         files = in_repo({**shared, **pages()})
-        m = {**manifest_of(manifest(shared, source)), "repo": repo, "branch": branch}
+        m = {**manifest_of(manifest(shared, source, **({"built": built} if isinstance(built, int) else {}))),
+             "repo": repo, "branch": branch}
         t = GitHubTarget(repo, branch, self.token, request=self._request, api=self.api,
                          message="coulomb app " + m["version"])
         old = manifest_of(t.read(f"{FOLDER}/{MANIFEST}"))

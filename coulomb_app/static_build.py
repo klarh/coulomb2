@@ -75,10 +75,39 @@ def page(base: str | None = None, index: bool = True) -> str:
 MANIFEST = "version.json"  # {"version", "files", ?"source", ?"repo", ?"branch"}: what a copy of the app is
 
 
-def files(base: str | None = None, pyodide: str = PYODIDE_CDN, apps=None, source: str | None = None) -> dict[str, bytes]:
+def built_at() -> int:
+    """When this code was made (seconds since 1970), for telling which of two copies is newer:
+    $SOURCE_DATE_EPOCH, else its commit's time, else its newest file's."""
+    import os
+    import subprocess
+
+    if os.environ.get("SOURCE_DATE_EPOCH", "").isdigit():
+        return int(os.environ["SOURCE_DATE_EPOCH"])
+    top = Path(__file__).resolve().parent.parent
+    if (top / ".git").exists():
+        try:
+            out = subprocess.run(["git", "-C", str(top), "log", "-1", "--format=%ct"], capture_output=True, check=False,
+                                 text=True, timeout=10).stdout.strip()
+            if out.isdigit():
+                return int(out)
+        except (OSError, subprocess.SubprocessError):
+            pass
+    pkgs = (top / p for p in ("coulomb", "coulomb_app", "microblog"))
+    return int(max((f.stat().st_mtime for d in pkgs if d.is_dir() for f in d.rglob("*.py")), default=0))
+
+
+def newer(a: dict, b: dict) -> bool:
+    """Whether copy `a` (its version.json) was made after `b` (one that doesn't say: older)."""
+    at = lambda m: m.get("built") if isinstance(m.get("built"), int) else -1
+    return at(a) > at(b)
+
+
+def files(base: str | None = None, pyodide: str = PYODIDE_CDN, apps=None, source: str | None = None,
+          built: int | None = None) -> dict[str, bytes]:
     """The app's files, the same wherever their folder is (the pages find it, the worker finds
     the bundle beside itself); `base`: index.html and 404.html for that folder alone. version.json
-    lists the others, with the version (their hash) and `source`: where this copy is updated from."""
+    lists the others, with the version (their hash), when it was `built` (default: `built_at`) and
+    `source`: where this copy is updated from."""
     if base is not None and not (base.startswith("/") and base.endswith("/")):
         raise ValueError("base: the folder's path on its host, from / to / (\"/\", \"/app/\")")
     bundle = Web._python_bundle(_Bundle())
@@ -95,7 +124,7 @@ def files(base: str | None = None, pyodide: str = PYODIDE_CDN, apps=None, source
             raise ValueError(f"apps: social and chat, and gallery if wanted (not {', '.join(apps)})")
         config["apps"] = apps
     out["worker.js"] = pyodide_worker(config, "static_worker.js")
-    return {**out, **pages(base), MANIFEST: manifest(out, source)}
+    return {**out, **pages(base), MANIFEST: manifest(out, source, built=built_at() if built is None else built)}
 
 
 def version_of(shared: dict[str, bytes]) -> str:
@@ -187,7 +216,7 @@ def main(argv=None) -> int:
         gh = GitHub(os.environ.get("GITHUB_TOKEN") or sys.exit("$GITHUB_TOKEN: a token that can make "
                                                                   "repositories and turn Pages on"))
         got = files(None, a.pyodide, apps, a.source)
-        print(gh.update(a.deploy, shared_of(got), a.source, make=True))
+        print(gh.update(a.deploy, shared_of(got), a.source, make=True, built=json.loads(got[MANIFEST])["built"]))
         return 0
     if a.zip:
         Path(a.out).write_bytes(zipped(files(a.base, a.pyodide, apps, a.source)))

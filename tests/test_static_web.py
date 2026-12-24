@@ -550,8 +550,9 @@ def test_a_copy_set_up_from_its_zip_and_updated(tmp_path):
     old_zip = next(n for n in upstream if n.endswith(".zip"))
     shared = {k: v for k, v in static_build.shared_of(upstream).items() if k != old_zip}
     shared["coulomb-0123456789ab.zip"], shared["app.js"] = b"newer bundle", upstream["app.js"] + b"\n// newer"
+    was = json.loads(upstream["version.json"])["built"]
     upstream.clear()
-    upstream.update({**shared, **static_build.pages(), "version.json": static_build.manifest(shared, UP)})
+    upstream.update({**shared, **static_build.pages(), "version.json": static_build.manifest(shared, UP, built=was + 60)})
     page = post(w, "app/check", back="/app/settings/publish")
     new = json.loads(upstream["version.json"])["version"]
     update = page[page.index("action=/app/app/update"):]
@@ -568,7 +569,7 @@ def test_a_copy_set_up_from_its_zip_and_updated(tmp_path):
     # a newer zip's files uploaded to the root again, over the site: opened there, it moves back
     site_before = {n: files[n] for n in ("index.html", "style.css")}
     newer = {**static_build.shared_of(upstream), "app.js": upstream["app.js"] + b"\n// newest"}
-    newer = {**newer, **static_build.pages(), "version.json": static_build.manifest(newer, UP)}
+    newer = {**newer, **static_build.pages(), "version.json": static_build.manifest(newer, UP, built=was + 120)}
     for n, data in newer.items():
         r.push_file("main", n, data)
     assert r.files("main")["index.html"] == newer["index.html"]  # (the site's front page is the app's now)
@@ -584,7 +585,7 @@ def test_a_copy_set_up_from_its_zip_and_updated(tmp_path):
     # and an older copy over the root, with app/ opened as ever: app/ stays, the site's own come back
     # (its stylesheet among them: the rule for its picture)
     newest = {**static_build.shared_of(upstream), "app.js": upstream["app.js"] + b"\n// older"}
-    newest = {**newest, **static_build.pages(), "version.json": static_build.manifest(newest, UP)}
+    newest = {**newest, **static_build.pages(), "version.json": static_build.manifest(newest, UP, built=1)}
     for n, data in newest.items():
         r.push_file("main", n, data)
     w = StaticWeb(Client(tmp_path / "mine", Pages(), gh, master=None), here=SITE + "app/")
@@ -593,6 +594,21 @@ def test_a_copy_set_up_from_its_zip_and_updated(tmp_path):
     assert files["index.html"] == site_before["index.html"] and files["style.css"] == site_before["style.css"]
     assert b"span.avatar.me" in files["style.css"] and "version.json" not in files
     assert files["app/app.js"].endswith(b"// newest") and "app.js" not in files
+
+    # a newer one over the root (made later), app/ opened: the newer goes to app/, and the page says so
+    built = json.loads(files["app/version.json"])["built"]
+    assert isinstance(built, int) and built > 1
+    later = {**static_build.shared_of(upstream), "app.js": upstream["app.js"] + b"\n// later"}
+    later = {**later, **static_build.pages(), "version.json": static_build.manifest(later, UP, built=built + 60)}
+    for n, data in later.items():
+        r.push_file("main", n, data)
+    w = StaticWeb(Client(tmp_path / "mine", Pages(), gh, master=None), here=SITE + "app/")
+    page = post(w, "setup/unlock", passphrase=PASS)
+    assert f"It's at <a href='{SITE}app/'>" in page
+    files = r.files("main")
+    assert files["app/app.js"].endswith(b"// later") and "app.js" not in files
+    assert json.loads(files["app/version.json"])["built"] == built + 60
+    assert files["style.css"] == site_before["style.css"]
     assert "It's at" not in get(w, "/app/")
 
 

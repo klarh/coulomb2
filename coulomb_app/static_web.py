@@ -191,7 +191,8 @@ class Publish(Part):
                                    lambda i, n: self.web.step(self.web._label, i, n))
         self.web._doing(f"Writing it to {repo}")
         token = form.get("token", "").strip() or self._token(acct, repo)
-        GitHub(token, self.web.client.github_request).update(repo, shared, source, mine.get("branch"))
+        GitHub(token, self.web.client.github_request).update(repo, shared, source, mine.get("branch"),
+                                                              built=(self.latest or {}).get("built"))
         self.latest = None
 
     def _app(self, sess) -> str:
@@ -204,7 +205,9 @@ class Publish(Part):
         if not mine.get("source"):
             return out
         repo = self._repo(mine)
-        if latest and latest.get("version") == mine["version"]:
+        from .static_build import newer
+
+        if latest and (latest.get("version") == mine["version"] or newer(mine, latest)):
             return out + "<p class=muted>Up to date.</p>" + button(sess, "app/check", "Check again", here)
         if latest:
             ask = ("" if repo else "<label>Its repository <input name=repo placeholder=you/app required></label>") \
@@ -499,7 +502,7 @@ class StaticWeb(Web):
                     moved = self._repair(acct, over)
                 except Exception as e:  # noqa: BLE001 -- said; tried again at the next page
                     return self._page(sess, "This app", f"<p class='flash err'>Moving it to app/: {_e(str(e))}</p>")
-                if moved and over == self.here:  # (from app/: already there)
+                if moved and (over == self.here or getattr(self, "replaced", False)):  # (from app/, as it was: on)
                     return self._page(sess, "This app", f"<p>It's at <a href='{_e(moved)}'>{_e(moved)}</a>.</p>")
             if route == "recovery":
                 keys, sess.recovery = sess.recovery, None
@@ -675,8 +678,7 @@ class StaticWeb(Web):
 
     def _uploaded_over(self) -> str | None:
         """A copy in its site's app/ whose site has a copy's files uploaded over it (to the root,
-        then app/ opened as ever): the site's address. Looked at once a run. The copy opened stays
-        (in app/: those files are only taken away, the site's put back)."""
+        then app/ opened as ever): the site's address. Looked at once a run."""
         import json
 
         from .deploy import repo_of, site_of
@@ -694,12 +696,14 @@ class StaticWeb(Web):
 
     def _repair(self, acct, root: str | None = None) -> str | None:
         """A copy at the root of its site's own repository, set up already (its files uploaded over
-        the site's): into app/, the site's own files put back where they were uploaded over, in one
-        commit. Where it is then (None: not its site's repository)."""
+        the site's): the newer of it and the one in app/ (`static_build.newer`; the same age: the
+        one opened) in app/, the site's own files put back where they were uploaded over, in one
+        commit. Where it is then (None: not its site's repository). `self.replaced`: app/'s
+        files are another copy's now (the page opened is to be loaded again)."""
         if self.moved:
             return self.moved
-        from .deploy import GitHub, at_root, fetch_app, repo_of
-        from .static_build import MANIFEST
+        from .deploy import GitHub, at_root, fetch_app, manifest_of, repo_of
+        from .static_build import FOLDER, MANIFEST, newer
 
         root = root or at_root(self.here)
         repo = repo_of(root)
@@ -708,12 +712,17 @@ class StaticWeb(Web):
         if not token:
             return None
         self._doing("Reading the app")
-        shared, source = fetch_app(self.here, self.fetch_url, lambda i, n: self.step(self._label, i, n))  # (this copy's)
+        there = {u: manifest_of(self.fetch_url(u + MANIFEST)) for u in dict.fromkeys((self.here, root, root + FOLDER + "/"))}
+        other = next((u for u in there if u != self.here and there[u].get("version")), None)
+        use = other if other is not None and newer(there[other], there[self.here]) else self.here
+        shared, source = fetch_app(use, self.fetch_url, lambda i, n: self.step(self._label, i, n))
         site = acct.p.repo.store.files
-        keep = {n: data for n in [*shared, MANIFEST, "index.html"] if (data := site.get(n)) is not None}
+        names = [*shared, *(there[root].get("files") or []), MANIFEST, "index.html"]
+        keep = {n: data for n in names if isinstance(n, str) and (data := site.get(n)) is not None}
         self._doing("Moving it to app/")
         self.moved = GitHub(token, self.client.github_request).update(
-            repo, shared, source, d.get("branch") or None, from_root=True, keep=keep)
+            repo, shared, source, d.get("branch") or None, from_root=True, keep=keep, built=there[use].get("built"))
+        self.replaced = there[use].get("version") != there[self.here].get("version") and self.here != root
         return self.moved
 
     def _doing(self, text: str):
@@ -725,7 +734,8 @@ class StaticWeb(Web):
         """A copy uploaded to the root of its site's repository: into app/, before the site is
         published there (`deploy.GitHub.update`, from_root), and before the identity is made (a
         move that fails leaves Start to try again). Its pages then link to app/."""
-        from .deploy import GitHub, at_root, fetch_app, repo_of
+        from .deploy import GitHub, at_root, fetch_app, manifest_of, repo_of
+        from .static_build import MANIFEST
 
         here = at_root(self.here)
         if here is None or self.moved or repo_of(here) != d.get("repo") or d.get("location", "").rstrip("/") != here.rstrip("/"):
@@ -734,7 +744,8 @@ class StaticWeb(Web):
         shared, source = fetch_app(here, self.fetch_url, lambda i, n: self.step(self._label, i, n))
         self._doing("Moving it to app/")
         self.moved = GitHub(d["token"], self.client.github_request).update(
-            d["repo"], shared, source, d.get("branch") or None, from_root=True)
+            d["repo"], shared, source, d.get("branch") or None, from_root=True,
+            built=manifest_of(self.fetch_url(here + MANIFEST)).get("built"))
 
     def _source(self) -> str:
         """Where this copy is updated from (its version.json), which has the guide to one's own."""
