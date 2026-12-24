@@ -345,6 +345,16 @@ function setup() {
   top();
 }
 
+// ← → step through a picture post's neighbors (its nav.step), as its links do
+document.addEventListener("keydown", (ev) => {
+  const rel = {ArrowLeft: "prev", ArrowRight: "next"}[ev.key];
+  const t = ev.target;
+  if (!rel || ev.altKey || ev.ctrlKey || ev.metaKey || ev.shiftKey || ev.defaultPrevented ||
+      (t && (t.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName)))) return;
+  const a = document.querySelector(`nav.step a[rel=${rel}]`);
+  if (a) { ev.preventDefault(); a.click(); }
+});
+
 history.replaceState(history.state || {}, "");
 setup();
 })();

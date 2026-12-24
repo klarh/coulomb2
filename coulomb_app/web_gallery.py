@@ -55,15 +55,18 @@ from .webpage import (
     button,
     copyable,
     csrf,
+    gear,
     nav_link,
     person_tabs,
     pics_alts,
     pics_button,
     pics_list,
     preview_button,
+    search_tool,
     settings_page,
     site_media,
     stamp,
+    view_head,
     withheld_note,
 )
 
@@ -162,12 +165,6 @@ def _pager(here: str, older, extra: str = "") -> str:
     sep = "&" if "?" in here else "?"
     return (f"<nav class=pager><span></span><span><a href='{_e(here)}{sep}{extra}before={_e(older)}'>older →</a>"
             "</span></nav>")
-
-
-def _search_box(action: str, q: str, placeholder: str) -> str:
-    return (f"<form method=get action={action} class=search role=search><input type=search name=q "
-            f"value='{_e(q)}' maxlength=200 placeholder='{placeholder}' aria-label='{placeholder}'>"
-            "<button>Search</button></form>")
 
 
 class Gallery(Part):
@@ -401,18 +398,16 @@ class Gallery(Part):
 
     # --- the grid -----------------------------------------------------------------------------
 
-    def _tabs(self, acct: Account, on: str) -> str:
-        """The gallery's own pages, above each."""
-        p = acct.p
-        agg = p.app.aggregator or {}
-        n = acct.dots.get(HOME, 0)
-        tabs = [("", "Following", HOME), *([("everyone", "Everyone", HOME + "/everyone")]
-                                           if agg.get("query") or self._held() else []),
-                ("tags", "Tags", HOME + "/tags"), ("circles", "Circles", HOME + "/circles"),
-                ("notifications", "Notifications" + (f" <b class=dot>{n}</b>" if n else ""), HOME + "/notifications")]
-        links = "".join(f"<a href='{h}'{' class=on' if slug == on else ''}>{label}</a>" for slug, label, h in tabs)
-        return (f"<nav class=tabs>{links}<a class=gear href=/app/settings/gallery title=Settings "
-                "aria-label=Settings>⚙</a></nav>")
+    def _tabs(self, acct: Account, on: str, q: str = "") -> str:
+        """The gallery's own views, above each, and its tools: search (Everyone's), Settings."""
+        agg = acct.p.app.aggregator or {}
+        held = None if agg.get("query") else self._held()
+        tabs = [("", "Following", HOME, 0),
+                *([("everyone", "Everyone", HOME + "/everyone", 0)] if agg.get("query") or held else []),
+                ("tags", "Tags", HOME + "/tags", 0), ("circles", "Circles", HOME + "/circles", 0),
+                ("notifications", "Notifications", HOME + "/notifications", acct.dots.get(HOME, 0))]
+        find = search_tool(HOME + "/everyone", q, "Search pictures") if agg.get("search") or held else ""
+        return view_head(tabs, on, find + gear("gallery"))
 
     def _tile(self, x: dict, who: bool = True) -> str:
         c = x["cover"]
@@ -477,11 +472,7 @@ class Gallery(Part):
             else:
                 v = d.photos(before if isinstance(before, bytes) else None, skip=skip)
                 body = self._grid(v, f"{HOME}/everyone", "No pictures here yet.")
-            return self._tabs(acct, "everyone") + _search_box(f"{HOME}/everyone", q, "Search captions") + body
-        box = ""
-        if agg.get("search"):
-            box = (f"<form method=get action={HOME}/everyone class=search><input type=search name=q "
-                   f"value='{_e(q)}' maxlength=200 placeholder='Search captions'><button>Search</button></form>")
+            return self._tabs(acct, "everyone", q) + body
         before = _cursor(query)
         if q.strip() and agg.get("search"):
             v = p.photo_search(q, before or None)
@@ -489,7 +480,7 @@ class Gallery(Part):
         else:
             v = p.photo_everyone(before or None)
             body = self._grid(v, f"{HOME}/everyone", "No pictures here yet.")
-        return self._tabs(acct, "everyone") + box + body
+        return self._tabs(acct, "everyone", q) + body
 
     def _tags(self, acct: Account, sess: Session) -> str:
         items = "".join(f"<li><a href='{_e(tag_href(t['tag']))}'>#{_e(t['tag'])}</a> ({t['n']})</li>"
@@ -668,7 +659,17 @@ class Gallery(Part):
             f"<div class='g-comment hidden'><span class=muted>Hidden: {_e(h['name'])}: {_e(h['text'][:80])}</span> "
             f"{button(sess, 'gallery/hide', 'Unhide', here, 'quiet', id=h['id'], on='0')}</div>"
             for h in v.get("hidden") or [])
-        return (f"<article class=g-photo><p>{who}</p>{note}{body}"
+        step = ""
+        if not circle:  # (the same person's pictures either side: ← → as on their site)
+            near = acct.p.photo_around(eid)
+            if near["newer"] or near["older"]:
+                step = ("<nav class=step aria-label=Pictures><span>"
+                        + (f"<a rel=prev href='{_e(base_of(None))}/p/{_q(near['newer'])}'>← newer</a>"
+                           if near["newer"] else "") + "</span><span>"
+                        + (f"<a rel=next href='{_e(base_of(None))}/p/{_q(near['older'])}'>older →</a>"
+                           if near["older"] else "") + "</span></nav>")
+        return (self._tabs(acct, "circles" if circle else "-") + step
+                + f"<article class=g-photo><p>{who}</p>{note}{body}"
                 f"{self._reactions(acct, sess, eid, v['reactions'], here, cid)}"
                 f"<div class='acts muted'>{' '.join(tools)}</div></article>"
                 f"<section class=replies-section><h2 class=replies-head>"

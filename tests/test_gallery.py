@@ -134,6 +134,26 @@ def test_the_gallery_pages_like_the_feed(world):
     assert sum(p.startswith("gallery/p/") for p in files) == 12
 
 
+def test_a_picture_page_steps_to_its_neighbors(world):
+    """Each picture post's page links the one just newer (← , rel=prev) and just older (→,
+    rel=next), as the app's picture page does; a new post adds the link to the last newest's."""
+    a, g = setup(world)
+    ids = [g.post(f"p{i}", [(png(2 + i, 2), "image/png", f"pic {i}")]) for i in range(3)]
+    world.publish_app(a, "alice")
+    page = lambda i: g.site_files()["gallery/" + photo_path(ids[i])].decode()
+    href = lambda i: f'href="../../gallery/{photo_path(ids[i])}"'
+    assert f"<a rel=prev {href(1)}>" in page(0) and "rel=next" not in page(0)  # (the oldest)
+    assert f"<a rel=prev {href(2)}>" in page(1) and f"<a rel=next {href(0)}>" in page(1)
+    assert "rel=prev" not in page(2) and f"<a rel=next {href(1)}>" in page(2)
+    assert g.around(ids[1]) == (ids[2], ids[0]) and g.around(ids[2]) == (None, ids[1])
+    newest = g.post("p3", [(png(6, 2), "image/png", "pic 3")])
+    world.publish_app(a, "alice")
+    assert f'<a rel=prev href="../../gallery/{photo_path(newest)}">' in page(2)
+    g.delete(ids[1])
+    world.publish_app(a, "alice")
+    assert f"<a rel=next {href(0)}>" in page(2)  # (a gone one: stepped over)
+
+
 def test_a_shallow_phone_renders_the_same_gallery(world):
     lap, gl = setup(world)
     host = world.host("alice")

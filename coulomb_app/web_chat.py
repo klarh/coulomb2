@@ -46,13 +46,16 @@ from .webpage import (
     day_of,
     gear,
     nav_link,
+    new_tool,
     pics_alts,
     pics_button,
     pics_list,
     preview_button,
+    search_tool,
     settings_page,
     short_text,
     stamp,
+    view_head,
     withheld_note,
 )
 
@@ -250,8 +253,6 @@ class Chat(Part):
         chats = p.chats(kind) if kind else self._count(acct)
         if "rows" in want and chats:
             return Fragment(f"<div class=chat-rows>{self._rows(chats, self.web.local_names())}</div>")
-        tabs = "".join(f"<a href='/app/messages{'?f=' + k if k else ''}'{' class=on' if k == f else ''}>{label}</a>"
-                       for k, label in (("", "All"), ("people", "People"), ("groups", "Groups"), ("rooms", "Rooms")))
         empty = {"person": "No conversations yet. Message someone from People.", "group": "No groups yet.",
                  "room": "No rooms yet."}.get(kind, "Nothing here yet.")
         away = p.chat_away()
@@ -259,9 +260,7 @@ class Chat(Part):
             away = (f"<div class=chat-health>This device was away from {stamp(away['from'], 'date')} to "
                     f"{stamp(away['to'], 'date')}; some messages from then may be missing."
                     f"{button(sess, 'chat/away-seen', 'OK', '/app/messages')}</div>")
-        return (f"<div class=chat-top><nav class=chat-tabs>{tabs}</nav><a class=new-chat href=/app/new-chat>+ New</a>"
-                f"{gear('chat')}</div>"
-                + self._search_form("") + (away or "") + (f"<div class=chat-rows>{self._rows(chats, self.web.local_names())}</div>" if chats else
+        return (self._top(f, "") + (away or "") + (f"<div class=chat-rows>{self._rows(chats, self.web.local_names())}</div>" if chats else
                    f"<p class=muted>{empty}</p>") + self._notify())
 
     def _notify(self) -> str:
@@ -296,10 +295,13 @@ class Chat(Part):
                 f"<label>Pictures <select name=fit>{fits}</select></label></div><button>Save</button></form>")
 
     @staticmethod
-    def _search_form(q: str) -> str:
-        return (f"<form method=get action=/app/messages class=bar-form role=search><input type=search name=q "
-                f"value='{_e(q)}' maxlength=200 placeholder='Search messages' aria-label='Search messages'>"
-                "<button class=quiet>Search</button></form>")
+    def _top(f: str | None, q: str) -> str:
+        """Chat's views, above its list (as the posts' and the gallery's), and its tools: search,
+        New, Settings. `f`: the list shown (None: none, as for a search)."""
+        tabs = [(k, label, "/app/messages" + ("?f=" + k if k else ""), 0)
+                for k, label in (("", "All"), ("people", "People"), ("groups", "Groups"), ("rooms", "Rooms"))]
+        return view_head(tabs, f if f is not None else "-", search_tool("/app/messages", q, "Search messages")
+                         + new_tool("/app/new-chat", "New") + gear("chat"))
 
     def _search(self, acct: Account, q: str, before: str | None) -> str:
         """Messages found by this device's index (`Profile.search_messages`):
@@ -320,7 +322,7 @@ class Chat(Part):
         more = (f"<a class=earlier href='/app/messages?q={urllib.parse.quote(q)}&before={got['more']}'>More</a>"
                 if got["more"] else "")
         away = "<p class=muted>Your other device didn't answer.</p>" if got["remote"] == "unreachable" else ""
-        return (f"<div class=chat-top><a href=/app/messages>← Chat</a></div>{self._search_form(q)}{away}"
+        return (f"{self._top(None, q)}{away}"
                 + (f"<div class=chat-rows>{''.join(rows)}</div>{more}" if rows else "<p class=muted>Nothing found.</p>"))
 
     @staticmethod

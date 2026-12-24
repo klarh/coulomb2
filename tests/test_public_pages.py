@@ -80,7 +80,7 @@ def test_the_gallery(site):
     assert "the dot" in v.get("/app/gallery")[1] and "the dot" in v.get("/app/gallery/tag/dots")[1]
     assert "#dots" in v.get("/app/gallery/tags")[1]
     _, page = v.get("/app/gallery/p/" + pid)
-    assert "nice one" in page and "<form" not in page
+    assert "nice one" in page and "<form method=post" not in page
     src = re.search(r"<img class='[^']*' src='([^']+)'", page).group(1)
     st, data = v.get(src)
     assert st == 200 and data == PNG

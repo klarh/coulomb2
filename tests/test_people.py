@@ -58,12 +58,12 @@ def test_searching_posts_and_pictures_here(tmp_path):
         s.web._directory().sync()
 
         page = a.get("/app/everyone?q=heron")[1]
-        assert "Search posts here" in page and "marsh" in page and "kingfisher" in page
+        assert "Search posts" in page and "marsh" in page and "kingfisher" in page
         assert "field guide" in page and "at dawn" not in page  # (pictures: the gallery's)
         assert "kingfisher" not in a.get("/app/everyone?q=marsh")[1]
         assert "Nothing found." in a.get("/app/everyone?q=zebra")[1]
         _, page = a.get("/app/gallery/everyone?q=grey+bird")
-        assert "Search captions" in page and "a heron at dawn" in page
+        assert "Search pictures" in page and "a heron at dawn" in page
         assert ">Everyone</a>" in a.get("/app/gallery")[1]  # (no query service: the directory's)
 
         v = Browser(s)

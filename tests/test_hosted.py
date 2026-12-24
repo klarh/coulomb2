@@ -620,9 +620,9 @@ def test_everyone_through_the_servers_query_service(tmp_path):
             __import__("coulomb.ids").ids.parse_object(pid))) is None  # (looked up, not imported)
         # searching
         _, page = alice.get("/app/everyone")
-        assert "<form method=get action=/app/everyone class=search>" in page
+        assert "<form method=get action='/app/everyone' class=view-search role=search>" in page
         _, page = alice.get("/app/everyone?q=aggregated")
-        assert "bob, aggregated" in page and "carol" not in page.split("class=search>")[1].split("</form>", 1)[1]
+        assert "bob, aggregated" in page and "carol" not in page.split("class=view-search")[1].split("</form>", 1)[1]
         assert "Nothing found." in alice.get("/app/everyone?q=zebra")[1]
     finally:
         s.web.stop()
@@ -807,6 +807,37 @@ def test_only_social(tmp_path):
         s.web.stop()
 
 
+def test_every_view_has_the_same_head_and_pictures_step(tmp_path):
+    """Posts, the gallery and chat each open with their views as tabs and one row of tools
+    (webpage.view_head); a picture post's page steps to the same person's either side."""
+    s = Server(tmp_path, apps=("social", "chat", "gallery"))
+    try:
+        a = Browser(s)
+        a.post("/app/signup", name="alice", display="Alice", password="correct horse")
+        for path, on, tools in (("/app/", "Home", ("Search posts", "gear")),
+                                ("/app/articles", "Articles", ("href='/app/write'>Write</a>", "gear")),
+                                ("/app/notifications", "Notifications", ("gear",)),
+                                ("/app/gallery", "Following", ("gear",)),
+                                ("/app/gallery/tags", "Tags", ("gear",)),
+                                ("/app/messages", "All", ("Search messages", "href='/app/new-chat'>New</a>", "gear"))):
+            page = a.get(path)[1]
+            head = page.split("<div class=view-head>", 1)[1].split("</div></div>", 1)[0]
+            assert f"class=on>{on}</a>" in head, path
+            assert all(t in head for t in tools), path
+        ids = []
+        for i in range(3):
+            _, page = a.post("/app/gallery/post", text=f"p{i}", alt=f"pic {i}", files=[("p.png", PNG)])
+            ids.append(re.search(r"action=/app/gallery/comment.*?name=on value='([^']+)'", page).group(1))
+        page = a.get("/app/gallery/p/" + ids[1])[1]
+        assert f"<a rel=prev href='/app/gallery/p/{ids[2]}'>" in page
+        assert f"<a rel=next href='/app/gallery/p/{ids[0]}'>" in page
+        assert "class=on>Following" not in page  # (no view's own: it's one person's)
+        page = a.get("/app/gallery/p/" + ids[2])[1]
+        assert "rel=prev" not in page and f"<a rel=next href='/app/gallery/p/{ids[1]}'>" in page
+    finally:
+        s.web.stop()
+
+
 def test_the_gallery_tab(tmp_path):
     s = Server(tmp_path, apps=("social", "chat", "gallery"))
     try:
@@ -875,7 +906,7 @@ def test_the_gallery_in_full(tmp_path):
         s.web.sync_all(wait=True)
         _, page = alice.get("/app/gallery")
         assert re.search(r"<form [^>]*action=/app/gallery/post [^>]*data-outbox>", page)
-        assert "data-preview=gallery hidden" in page and "<nav class=tabs>" in page
+        assert "data-preview=gallery hidden" in page and "<div class=view-head>" in page
         status, out = alice.post("/app/preview", text="sunset #Beach with @bob", **{"as": "gallery"})
         assert status == 200 and 'href="/app/gallery/tag/beach"' in out
         assert f'href="/app/gallery/people/{urllib.parse.quote(b_id)}"' in out
@@ -2850,7 +2881,7 @@ def test_an_article_written_previewed_and_edited(every_part):
     _, page = alice.get("/app/articles")
     assert "href=/app/articles title='Articles' data-key=article aria-current=page" not in page  # (marked in order)
     assert "data-key=article" in page and "A shorter read" in page and "just a post" not in page
-    assert "href=/app/write>Write</a>" in page
+    assert "href='/app/write'>Write</a>" in page
     assert "A shorter read" in alice.get(f"/app/people/{me}")[1] and "A shorter read" in alice.get("/app/")[1]
     alice.post("/app/post-look", articles="apart", back="/app/settings/posts")
     assert "<option value=apart selected>" in alice.get("/app/settings/posts")[1]

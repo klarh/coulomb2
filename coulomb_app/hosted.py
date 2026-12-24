@@ -3531,7 +3531,24 @@ WELCOME_CSS = (  # (sign in, sign up)
     ".welcome .two{align-items:start}.welcome .moving form{max-width:21rem}"
 )
 
+VIEWS_CSS = (  # (webpage.view_head: a part's views and its tools; someone's sections, alike)
+    ".view-head{display:flex;align-items:center;flex-wrap:wrap;gap:.4rem;margin:.4rem 0 .8rem;"
+    "padding-bottom:.45rem;border-bottom:1px solid var(--line)}"
+    "nav.views{display:flex;flex-wrap:wrap;gap:.25rem;font-size:.95rem}"
+    "nav.views a{padding:.3rem .75rem;border-radius:1rem;color:var(--muted);text-decoration:none;white-space:nowrap}"
+    "nav.views a:hover{background:var(--chip);color:var(--fg)}"
+    "nav.views a.on{background:var(--chip-mine);color:var(--fg);font-weight:600}"
+    "nav.person-tabs{margin:.3rem 0 .7rem}"
+    # (its tools: a row of their own, under the tabs, so every view's sit alike, search first and widest)
+    ".view-tools{width:100%;display:flex;align-items:center;justify-content:flex-end;gap:.5rem}"
+    ".view-tools details.order{margin:0}"
+    "form.view-search{margin:0;flex:1}form.view-search input{margin:0;width:100%;padding:.3rem .8rem;"
+    "border-radius:1rem;font-size:.9rem}"
+    ".view-tools a.button{padding:.3rem .8rem;border-radius:.4rem;background:var(--accent);color:#fff;"
+    "font-size:.9rem;text-decoration:none;white-space:nowrap}.view-tools a.button:hover{opacity:.9}"
+    "nav.step{display:flex;justify-content:space-between;margin:.2rem 0 .4rem}"
+)
+
 STYLE = (render.CSS + render.APP_CSS + "main h2{font-size:1.05rem;margin:1.2rem 0 .4rem}"
-         "main>h2:first-child{margin-top:.8rem}" ".person-tabs{display:flex;gap:.9rem;margin:.2rem 0 .6rem}.person-tabs a{text-decoration:none}"
-         ".person-tabs a.on{font-weight:600}" + render.PICKER_CSS + CHAT_CSS + GALLERY_CSS + NAV_CSS + RAIL_CSS + LIVE_CSS + MOD_CSS + WELCOME_CSS + MENTION_CSS + PEOPLE_CSS + SERVER_TEXT_CSS
+         "main>h2:first-child{margin-top:.8rem}" + VIEWS_CSS + render.PICKER_CSS + CHAT_CSS + GALLERY_CSS + NAV_CSS + RAIL_CSS + LIVE_CSS + MOD_CSS + WELCOME_CSS + MENTION_CSS + PEOPLE_CSS + SERVER_TEXT_CSS
          + web_look.CSS + web_metrics.CSS).encode()

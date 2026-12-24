@@ -19,13 +19,22 @@ from __future__ import annotations
 
 import urllib.parse
 
-from coulomb.ids import identity_text, parse_identity, parse_object
+from coulomb.ids import identity_text, object_text, parse_identity, parse_object
 from coulomb.serve import server_info
 from microblog import render
 
 from .directory import Directory
 from .profile_common import _unhidden
-from .webpage import _avatar, _e, copyable, nav_link, person_tabs, stamp
+from .webpage import (
+    _avatar,
+    _e,
+    copyable,
+    nav_link,
+    person_tabs,
+    search_tool,
+    stamp,
+    view_head,
+)
 
 PAGE = 50  # posts on a page
 PHOTOS = 30  # picture posts on a page
@@ -203,15 +212,19 @@ class Public:
 
         return self.web._visitor_rate(current_peer.get(), "searches")
 
+    @staticmethod
+    def _posts_head(on: str, q: str = "") -> str:
+        """The posts' views a visitor has, and search (as a member's: web_social)."""
+        return view_head([("everyone", "Everyone", "/app/everyone", 0), ("articles", "Articles", "/app/articles", 0)],
+                         on, search_tool("/app/everyone", q, "Search posts"))
+
     def _everyone(self, query: dict) -> str:
         from coulomb.search import SearchError
 
         from .web_social import _pager
 
         q = query.get("q", "")[:200]
-        box = (f"<form method=get action=/app/everyone class=search role=search><input type=search name=q "
-               f"value='{_e(q)}' maxlength=200 placeholder='Search posts here' aria-label='Search posts here'>"
-               "<button>Search</button></form>")
+        box = self._posts_head("everyone", q)
         if q.strip():
             try:
                 created, rid = (int(x) for x in query.get("before", "").split("-"))
@@ -246,8 +259,9 @@ class Public:
         v, older = self.dir.run(go)
         older = older.hex() if older else None
         here = "/app/articles" + (f"?before={before.hex()}" if before else "")
-        return (self._feed(v, here) or ("<p class=muted>No older articles.</p>" if before else
-                                        "<p class=muted>No articles yet.</p>")) + _pager("/app/articles", bool(before), older)
+        return ("" if before else self._posts_head("articles")) + (self._feed(v, here) or (
+            "<p class=muted>No older articles.</p>" if before else "<p class=muted>No articles yet.</p>")) \
+            + _pager("/app/articles", bool(before), older)
 
     def _who(self, ident: str) -> tuple[bytes | None, str, str | None]:
         """(identity, its text, its page's address if by name) for /app/people/<ident> or /@name."""
@@ -369,19 +383,17 @@ class Public:
             before = parse_cursor(_cursor(query))
         except ValueError:
             before = None
-        tabs = ("<nav class=tabs>" + "".join(
-            f"<a href='{h}'{' class=on' if on else ''}>{label}</a>"
-            for label, h, on in (("Everyone", HOME, sub in ("", "people")), ("Tags", HOME + "/tags", sub in ("tags", "tag"))))
-            + "</nav>")
+        q = query.get("q", "")[:200]
+        tabs = view_head([("everyone", "Everyone", HOME, 0), ("tags", "Tags", HOME + "/tags", 0)],
+                         "everyone" if sub == "" else "tags" if sub in ("tags", "tag") else "",
+                         search_tool(HOME, q, "Search pictures"))
         if sub == "media" and rest:
             return self._media(rest)
         if sub == "" and not rest:
             from coulomb.search import SearchError
 
-            from .web_gallery import _q, _search_box
+            from .web_gallery import _q
 
-            q = query.get("q", "")[:200]
-            box = _search_box(HOME, q, "Search captions")
             if q.strip():
                 try:
                     v = self.dir.photos_found(q, before if isinstance(before, list) else None, PHOTOS,
@@ -389,9 +401,9 @@ class Public:
                     body = part._grid(v, f"{HOME}?q={_q(q)}", "Nothing found.")
                 except SearchError as e:
                     body = f"<p class=err>{_e(str(e))}</p>"
-                return page(None, "Gallery", tabs + box + body)
+                return page(None, "Gallery", tabs + body)
             v = self._photos(lambda g: g.feed(before, PHOTOS, None, self._skip_unlisted, held=True))
-            return page(None, "Gallery", tabs + ("" if before else box) + part._grid(v, HOME, "No pictures here yet."))
+            return page(None, "Gallery", ("" if before else tabs) + part._grid(v, HOME, "No pictures here yet."))
         if sub == "tags" and not rest:
             items = "".join(f"<li><a href='{HOME}/tag/{urllib.parse.quote(t['tag'], safe='')}'>#{_e(t['tag'])}</a> "
                             f"({t['n']})</li>" for t in self._photos(lambda g: g.tags()))
@@ -404,7 +416,7 @@ class Public:
         if sub == "people" and rest:
             return page(None, "Gallery", self._gallery_person(rest, before, part))
         if sub == "p" and rest:
-            return page(None, "Picture", self._photo(rest))
+            return page(None, "Picture", tabs + self._photo(rest))
         return None
 
     def _gallery_person(self, ident: str, before, part) -> str:
@@ -422,7 +434,7 @@ class Public:
         return self._head(iid, ident, prof, person_tabs(ident, "pictures", social, True, social and arts)) + grid
 
     def _photo(self, eid: str) -> str:
-        from .web_gallery import _img, _text_html, _why, person_href
+        from .web_gallery import HOME, _img, _text_html, _why, person_href
 
         try:
             oid = parse_object(eid)
@@ -458,7 +470,15 @@ class Public:
         who = (f"<a href='{_e(person_href(v['owner']))}'>{_e(v['name'])}</a> <span class=muted>{stamp(v['created'])}"
                f"</span>" + (" · edited" if v.get("edited") else ""))
         thread = "".join(comment(c) for c in v["thread"])
-        return (f"<article class=g-photo><p>{who}</p>{body}"
+        newer, older = self._photos(lambda g: g.around(oid, self._skip))
+        step = ""
+        if newer or older:  # (the same person's pictures either side: ← → as on their site)
+            step = ("<nav class=step aria-label=Pictures><span>"
+                    + (f"<a rel=prev href='{HOME}/p/{object_text(newer)}'>← newer</a>" if newer else "")
+                    + "</span><span>"
+                    + (f"<a rel=next href='{HOME}/p/{object_text(older)}'>older →</a>" if older else "")
+                    + "</span></nav>")
+        return (step + f"<article class=g-photo><p>{who}</p>{body}"
                 + (f"<div class=reactions>{chips(v['reactions'])}</div>" if v["reactions"] else "") + "</article>"
                 + (f"<section class=replies-section><h2 class=replies-head>"
                    f"{render.plural(v['comments'], 'comment', 'comments')}</h2>{thread}</section>" if thread else ""))

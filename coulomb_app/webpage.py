@@ -193,7 +193,7 @@ def person_tabs(ident: str, here: str, social: bool, gallery: bool, articles: bo
         tabs.append(("tags", "Tags", base + "/tags"))
     if len(tabs) < 2:
         return ""
-    return "<nav class=person-tabs>" + "".join(
+    return "<nav class='views person-tabs' aria-label=Sections>" + "".join(
         f"<a href='{h}'{' class=on aria-current=page' if key == here else ''}>{label}</a>" for key, label, h in tabs) + "</nav>"
 
 
@@ -212,6 +212,30 @@ def settings_page(tabs, tab: str, body: str) -> str:
     nav = "".join(f"<a href=/app/settings/{slug}{' class=on' if slug == tab else ''}>{label}</a>"
                   for slug, label in tabs)
     return f"<nav class='tabs settings'>{nav}</nav>{body}"
+
+
+def view_head(tabs, here: str, tools: str = "", label: str = "Views") -> str:
+    """The row atop every view of a part (social, gallery, chat): its views as tabs, [(key,
+    label, href, new)] (`here` marked; `new`: how many new there), then the page's tools
+    (`search_tool`, an order menu, `new_tool`, `gear`), in that order, at its end. The same
+    row, drawn the same, wherever a part shows its views."""
+    links = "".join(f"<a href='{_e(h)}'{' class=on' if key == here else ''}>{text}"
+                    + (f" <b class=dot>{n}</b>" if n else "") + "</a>" for key, text, h, n in tabs)
+    return (f"<div class=view-head><nav class=views aria-label='{_e(label)}'>{links}</nav>"
+            + (f"<div class=view-tools>{tools}</div>" if tools else "") + "</div>")
+
+
+def search_tool(action: str, q: str, placeholder: str, hidden: dict | None = None) -> str:
+    """A view's search box (Enter searches), as a site's header has one."""
+    extra = "".join(f"<input type=hidden name={k} value='{_e(v)}'>" for k, v in (hidden or {}).items())
+    return (f"<form method=get action='{_e(action)}' class=view-search role=search>{extra}"
+            f"<input type=search name=q value='{_e(q)}' maxlength=200 placeholder='{_e(placeholder)}' "
+            f"aria-label='{_e(placeholder)}'></form>")
+
+
+def new_tool(href: str, label: str) -> str:
+    """A view's one way to make something new there (a chat, an article)."""
+    return f"<a class='button new' href='{_e(href)}'>{_e(label)}</a>"
 
 
 def gear(tab: str) -> str:

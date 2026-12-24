@@ -34,17 +34,21 @@ from .webpage import (
     button,
     copyable,
     csrf,
+    gear,
     link_button,
     link_fields,
     media_src,
     nav_link,
+    new_tool,
     person_tabs,
     pics_alts,
     pics_button,
     pics_list,
     preview_button,
+    search_tool,
     short_text,
     stamp,
+    view_head,
     withheld_note,
 )
 
@@ -155,6 +159,18 @@ class Social(Part):
                 + ("" if everyone else
                    f"<a href=/app/settings/posts#order{' class=on' if cur == 'custom' else ''}>Custom…</a>")
                 + "</div></details>")
+
+    def _head(self, acct: Account, sess: Session, on: str, q: str = "", order: bool = False, new: str = "") -> str:
+        """The posts' own views, above each (as the gallery's and chat's), and their tools: search
+        (Everyone's), the order (Home's, Everyone's), `new` (Articles: Write), Settings."""
+        agg = getattr(acct.p.app, "aggregator", None) or {}
+        tabs = [("home", "Home", "/app/", 0),
+                *([("everyone", "Everyone", "/app/everyone", 0)] if self.engine or self.directory else []),
+                ("articles", "Articles", "/app/articles", 0), ("circles", "Circles", "/app/circles", 0),
+                ("notifications", "Notifications", "/app/notifications", getattr(acct, "unseen", 0))]
+        find = search_tool("/app/everyone", q, "Search posts") if agg.get("search") or self.directory else ""
+        return view_head(tabs, on, find + (self._order_bar(acct, sess, on == "everyone") if order else "")
+                         + new + gear("posts"))
 
     @staticmethod
     def _weights(form: dict) -> dict[str, float]:
@@ -391,8 +407,7 @@ class Social(Part):
         if st.get("pending") and any(r.get("error") for r in st.get("destinations", [])):
             status += f"<p class=err>{_e(st['summary'])}</p>"
         # (refreshing: its tab tapped again; when it last was: the tab held down. app.js)
-        return (status
-                + self._compose(sess, "/app/") + self._order_bar(acct, sess)
+        return (self._head(acct, sess, "home", order=True) + status + self._compose(sess, "/app/")
                 + (cards or "<p class=muted>Nothing yet: post something, or follow people (People).</p>") + pager)
 
     def _articles(self, acct: Account, sess: Session, query: dict) -> str:
@@ -407,7 +422,7 @@ class Social(Part):
                  "</span></nav>" if v["older"] else "")
         if before:
             return (cards or "<p class=muted>No older articles.</p>") + pager
-        return ("<div class=bar><a class=button href=/app/write>Write</a></div>"
+        return (self._head(acct, sess, "articles", new=new_tool("/app/write", "Write"))
                 + (cards or "<p class=muted>No articles yet.</p>") + pager)
 
     # --- posts about a page elsewhere (design C.LK) ---------------------------------------------
@@ -573,7 +588,8 @@ class Social(Part):
             if got:
                 elsewhere = ("<h2>From elsewhere</h2>" + "".join(self._item_html(x, sess, here) for x in got)
                              + "<p><a href='/app/elsewhere'>All from elsewhere →</a></p><h2>Here</h2>")
-        return elsewhere + ("".join(out) + pager or "<p class=muted>Nothing yet.</p>")
+        body = elsewhere + ("".join(out) + pager or "<p class=muted>Nothing yet.</p>")
+        return body if before else self._head(acct, sess, "notifications") + body
 
     def _edit_form(self, acct: Account, sess: Session, eid: str, query: dict) -> str:
         c = acct.p.view(["post", eid])["focus"]
@@ -780,7 +796,7 @@ class Social(Part):
         return focus
 
     def _circles(self, acct: Account, sess: Session) -> str:
-        return circles_html(self.web, acct, sess)
+        return self._head(acct, sess, "circles") + circles_html(self.web, acct, sess)
 
     def _mine(self, acct: Account, cid: str) -> bool:
         return is_mine(acct, cid)
@@ -840,11 +856,10 @@ class Social(Part):
         older = None
         query = query or {}
         app = acct.p.app
-        box = ""
+        q = query.get("q", "")[:200]
+        box = self._head(acct, sess, "everyone", q,
+                         order=bool(self.directory) and not q.strip() and not query.get("before"))
         if (app.aggregator or {}).get("search"):
-            q = query.get("q", "")[:200]
-            box = (f"<form method=get action=/app/everyone class=search><input type=search name=q value='{_e(q)}' "
-                   "maxlength=200 placeholder='Search'><button>Search</button></form>")
             if q.strip():
                 try:
                     created, rid = (int(x) for x in query.get("before", "").split("-"))
@@ -859,10 +874,6 @@ class Social(Part):
         elif self.directory:  # (posts here, searched by the directory: Directory.search)
             from coulomb.search import SearchError
 
-            q = query.get("q", "")[:200]
-            box = (f"<form method=get action=/app/everyone class=search role=search><input type=search name=q "
-                   f"value='{_e(q)}' maxlength=200 placeholder='Search posts here' aria-label='Search posts here'>"
-                   "<button>Search</button></form>")
             if q.strip():
                 viewer, muted = self._viewer(acct)
                 try:
@@ -884,19 +895,17 @@ class Social(Part):
             before = bytes.fromhex(query.get("before", "")) or None
         except ValueError:
             before = None
-        bar = ""
         if self.directory:  # (the posts held here: ordered within each page, as Home is)
             got, older = self.directory.everyone(*self._viewer(acct), PAGE, before, acct.p.everyone_order()["weights"],
                                                  set(acct.p.app.following()))
             app.with_my_replies(app.with_mine(got))  # (what I just did: the directory reads it once it's published)
-            bar = "" if before else self._order_bar(acct, sess, everyone=True)
         else:  # (an aggregator's: newest first)
             got, older = app.everyone(PAGE, before)
             got = app.threads(got)
         here = "/app/everyone" + (f"?before={before.hex()}" if before else "")
         cards = self._feed({"threads": got}, sess, here, acct)  # (as Home's: each post, its replies under it)
         pager = _pager("/app/everyone", bool(before), older.hex() if older else None)
-        return box + bar + ((cards + pager) or ("<p class=muted>No older posts.</p>" + pager if before
+        return box + ((cards + pager) or ("<p class=muted>No older posts.</p>" + pager if before
                                                  else "<p class=muted>Nothing here yet.</p>"))
 
     def _reader(self, acct: Account, iid: bytes):

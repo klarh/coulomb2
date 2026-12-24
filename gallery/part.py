@@ -11,11 +11,13 @@ from coulomb import mentions as core_mentions
 from coulomb.box import SEALED
 from coulomb.derive import Ctx, Engine
 from coulomb.ids import (
+    ckey,
     entity_of_key,
     identity_text,
     object_text,
     owner_of,
     prefix_range,
+    split_oid,
 )
 from coulomb.index import Entity, links_prefix, time_prefix
 from coulomb.mentions import at_map
@@ -62,7 +64,7 @@ _X = {"l": "left", "c": "center", "r": "right"}
 _Y = {"t": "top", "c": "center", "b": "bottom"}
 
 CSS = """\
-main,header.site{max-width:64rem}
+main{max-width:64rem}
 .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(10rem,1fr));grid-auto-rows:10rem;grid-auto-flow:dense;
 gap:.3rem;margin:1rem 0}
 .tile{position:relative;display:block;overflow:hidden;border-radius:.3rem;background:var(--line)}
@@ -71,7 +73,7 @@ gap:.3rem;margin:1rem 0}
 .tile .n{position:absolute;right:.3rem;top:.3rem;background:#0009;color:#fff;font-size:.75rem;padding:0 .35rem;border-radius:.6rem}
 .tile .t{position:absolute;left:0;right:0;bottom:0;padding:.2rem .4rem;background:#0008;color:#fff;font-size:.85rem;
 white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-nav.pager{display:flex;justify-content:space-between;padding:1rem 0}.gone{color:var(--muted);font-style:italic}
+nav.pager,nav.step{display:flex;justify-content:space-between;padding:1rem 0}nav.step{padding:.6rem 0 0}.gone{color:var(--muted);font-style:italic}
 .photo figure{margin:1rem 0}.photo img{display:block;max-width:100%;height:auto;margin:0 auto;border-radius:.3rem}
 .photo .caption{margin:.5rem 0}time{color:var(--muted);font-size:.85rem}
 .reactions{display:flex;gap:.6rem;flex-wrap:wrap;margin:.5rem 0}.reactions span{font-size:.9rem}
@@ -138,6 +140,27 @@ class _Far:
 
 def _targets(rec: dict, rel: str) -> set:
     return {x[1] for x in rec.get("links") or [] if isinstance(x, list) and len(x) >= 2 and x[0] == rel}
+
+
+def time_key(e: Entity) -> bytes:
+    """A picture post's key in the time index (`coulomb.index.time_rule`)."""
+    return ckey(PHOTO, e.created, *split_oid(e.id))
+
+
+def _step(range_, owner: bytes, lo: bytes, hi: bytes, reverse: bool, skip=None, n: int = 8) -> bytes | None:
+    """The first of `owner`'s picture posts in [lo, hi) (the last, `reverse`) not skipped."""
+    while True:
+        got = range_("time", lo, hi, owner=owner, limit=n, reverse=reverse)
+        for k, _ in got:
+            eid = entity_of_key(k)
+            if not (skip and skip(eid)):
+                return eid
+        if len(got) < n:
+            return None
+        if reverse:
+            hi = got[-1][0]
+        else:
+            lo = got[-1][0] + b"\x00"
 
 
 def attach(app) -> Gallery:
@@ -367,6 +390,16 @@ class Gallery:
         rows.sort(key=lambda r: r[0], reverse=True)
         page = rows[:n]
         return {"items": [self.summary(e, skip) for _, e in page], "older": page[-1][0] if len(rows) > n else None}
+
+    def around(self, eid: bytes, skip=None) -> tuple[bytes | None, bytes | None]:
+        """The same person's picture posts just newer and just older than `eid` (its page's
+        ← →): their ids, or None at either end (`skip(eid)`: what's passed over)."""
+        e = self.store.entity(eid)
+        if e is None or not e.live or not e.record or e.record.get("type") != PHOTO:
+            return None, None
+        lo, hi = prefix_range(time_prefix(PHOTO))
+        return (_step(self.store.range, e.owner, time_key(e) + b"\x00", hi, False, skip),
+                _step(self.store.range, e.owner, lo, time_key(e), True, skip))
 
     def summary(self, e: Entity, skip=None) -> dict:
         """A picture post as a tile: {"id", "owner", "name", "created", "caption", "cover",
@@ -859,6 +892,16 @@ def make_engine(store, me: bytes, page_target: int = PAGE_TARGET) -> Engine:
         """Every picture post of mine (each has its own page)."""
         return items(ctx, b"", None)
 
+    @eng.rule("gallery.around@1")
+    def around(ctx: Ctx, eid: bytes):
+        """[newer, older]: my picture posts either side of `eid` (None at an end)."""
+        e = ctx.entity(eid)
+        if e is None or not e.live:
+            return [None, None]
+        rng = lambda m, lo, hi, owner, limit, reverse: ctx.range(m, lo, hi, owner=owner, limit=limit, reverse=reverse)
+        return [_step(rng, me, time_key(e) + b"\x00", hi_all, False, n=1),
+                _step(rng, me, lo_all, time_key(e), True, n=1)]
+
     @eng.rule("gallery.presented@1")
     def presented(ctx: Ctx, eid: bytes):
         for k, _ in reversed(ctx.range("links", *prefix_range(links_prefix("style", eid)), owner=me)):
@@ -996,7 +1039,7 @@ def make_engine(store, me: bytes, page_target: int = PAGE_TARGET) -> Engine:
     def when(ms) -> str:
         return f"<time>{time.strftime('%Y-%m-%d', time.gmtime((ms or 0) / 1000))}</time>"
 
-    @eng.rule("gallery.photo-page@1")
+    @eng.rule("gallery.photo-page@1", revision=1)
     def photo_page(ctx: Ctx, eid: bytes):
         """A picture post's own page: every picture, the caption, reactions, and the comments
         held (mine and those of the people I follow)."""
@@ -1025,14 +1068,20 @@ def make_engine(store, me: bytes, page_target: int = PAGE_TARGET) -> Engine:
                     + (f"<div class=replies>{sub}</div>" if sub else "") + "</div>")
 
         comments = "".join(comment_html(c) for c in top)
-        body = (f"<article class=photo>{''.join(figs)}"
+        newer, older = ctx.get("gallery.around@1", eid)
+        step = ('<nav class=step aria-label="Pictures"><span>'
+                + (f'<a rel=prev href="{esc(rel + "gallery/" + photo_path(newer))}">← newer</a>' if newer else "")
+                + "</span><span>"
+                + (f'<a rel=next href="{esc(rel + "gallery/" + photo_path(older))}">older →</a>' if older else "")
+                + "</span></nav>")
+        body = (f"{step}<article class=photo>{''.join(figs)}"
                 + (f"<div class=caption>{render_text(cap)}</div>" if cap.strip() else "")
                 + f"<p>{when(e.created if e else 0)}</p>{reactions_html(ctx, eid)}"
                 + (f"<section class=comments><h2>Comments</h2>{comments}</section>" if comments else "")
                 + "</article>")
         return shell(ctx, cap.strip().split("\n", 1)[0][:80], 2, body)
 
-    @eng.rule("gallery.static@1")
+    @eng.rule("gallery.static@1", revision=1)
     def static(ctx: Ctx, name: str):
         return {"style.css": CSS}[name]
 
@@ -1045,6 +1094,10 @@ def make_engine(store, me: bytes, page_target: int = PAGE_TARGET) -> Engine:
             files[photo_path(eid)] = ["gallery.photo-page@1", eid]
         return {"files": files, "subs": []}
 
+    # (older memos recompute once: picture pages gained ← → to their neighbors, and the
+    # stylesheet keeps the site's header as wide as its other sections')
+    for rule in ("gallery.photo-page@1", "gallery.static@1"):
+        eng.upgrade(rule)
     return eng
 
 

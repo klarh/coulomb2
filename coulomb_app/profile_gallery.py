@@ -249,6 +249,13 @@ class GalleryAPI:
                              for c in self.gallery._linking(ON, eid, COMMENT) if c.id in marks]
         return _texts(out)
 
+    @api(read_only=True, needs="read")
+    def photo_around(self, eid: ObjectId) -> dict:
+        """The same person's picture posts either side of one (its page's ← →): {"newer",
+        "older"}, their ids, or None at either end."""
+        newer, older = self.gallery.around(eid, self._gallery_skip())
+        return {"newer": object_text(newer) if newer else None, "older": object_text(older) if older else None}
+
     @api(read_only=True, needs="read-private")
     def photo_notifications(self, before: str | None = None, n: int = 50) -> dict:
         """The gallery's notifications, newest first: others' comments on my picture posts
