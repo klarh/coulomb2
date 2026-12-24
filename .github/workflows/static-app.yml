@@ -2,7 +2,7 @@
 # a release of that commit with its zip (for a repository named "app"), and this repository's Pages
 # get the guide and the files copies are updated from. Nothing built is committed.
 #
-#     git tag release/$(date +%Y%m%d%H%M) && git push origin --tags
+#     git tag release/$(printf %x $(( $(date +%s) / 60 ))) && git push origin --tags   # (minutes, hex)
 name: static app
 
 on:

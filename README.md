@@ -255,8 +255,12 @@ with a small script (`app.js`) that makes them feel like an app. They run two wa
   the newer files to your `app` repository with your site's token. What runs is then that
   source's code, as it was when you updated.
 
-  **Releasing it** (this repository): `git tag release/$(date +%Y%m%d%H%M) && git push origin
-  --tags`. The `static app` workflow makes the release with its zip and puts the guide and the
+  **Releasing it** (this repository): a tag `release/` + the minutes since 1970 in hex (they
+  sort in order):
+
+      git tag release/$(printf %x $(( $(date +%s) / 60 ))) && git push origin --tags
+
+  The `static app` workflow makes the release with its zip and puts the guide and the
   update files on this repository's Pages. Once: *Settings → Pages*, source GitHub Actions; and
   *Settings → Environments → github-pages*, allow tags `release/*` to deploy.
 
