@@ -9,6 +9,7 @@ from __future__ import annotations
 import datetime
 import hashlib
 import hmac
+import itertools
 import json
 import os
 import shutil
@@ -720,6 +721,8 @@ class S3Target:
 
 
 PROGRESS = None  # (done, total) -> None: a commit's files sent (GitHubTarget), for a page to show
+_WROTE: dict[tuple[str, str, str], str] = {}  # (api, repo, branch) -> the commit this process last put there
+_ASKED = itertools.count()
 
 
 class GitHubTarget:
@@ -785,8 +788,10 @@ class GitHubTarget:
     # --- git objects ------------------------------------------------------------------------
 
     def _tip(self) -> str | None:
-        """The branch's commit sha (None: the branch doesn't exist yet)."""
-        status, out = self._call("GET", f"/repos/{self.repo}/git/ref/heads/{self.branch}", ok=(200, 404))
+        """The branch's commit sha (None: the branch doesn't exist yet). Asked anew each time (the
+        API's answers may be cached for a minute, and a browser's cache would keep an old one)."""
+        status, out = self._call("GET", f"/repos/{self.repo}/git/ref/heads/{self.branch}?_={next(_ASKED)}",
+                                 ok=(200, 404))
         return out["object"]["sha"] if status == 200 else None
 
     def _read_at(self, sha: str | None, path: str) -> bytes | None:
@@ -827,10 +832,12 @@ class GitHubTarget:
             status, _ = self._call("POST", f"/repos/{self.repo}/git/refs",
                                    {"ref": f"refs/heads/{self.branch}", "sha": c["sha"]}, ok=(201, 422))
         else:
-            status, _ = self._call("PATCH", f"/repos/{self.repo}/git/refs/heads/{self.branch}",
-                                   {"sha": c["sha"], "force": False}, ok=(200, 409, 422))
+            status, out = self._call("PATCH", f"/repos/{self.repo}/git/refs/heads/{self.branch}",
+                                     {"sha": c["sha"], "force": False}, ok=(200, 409, 422))
+            self.refused = out.get("message") if isinstance(out, dict) else None
         if status in (200, 201):
             self.commits += 1
+            _WROTE[(self.api, self.repo, self.branch)] = c["sha"]
             return True
         return False
 
@@ -852,11 +859,17 @@ class GitHubTarget:
         last-writer-wins pages, so a moved branch is simply rebased onto."""
         if not self.pending:
             return False
+        tried: set = set()
         for _ in range(attempts):
-            if self._commit(self.pending, self._tip()):
+            tip, mine = self._tip(), _WROTE.get((self.api, self.repo, self.branch))
+            # (refused on the branch's tip as read, read again the same: GitHub hasn't caught up with
+            # a commit of ours yet, so on that)
+            parent = mine if tip in tried and mine is not None and mine not in tried else tip
+            tried.add(parent)
+            if self._commit(self.pending, parent):
                 self.pending = {}
                 return True
-        raise PushRejected("branch kept moving")
+        raise PushRejected(f"branch kept moving ({getattr(self, 'refused', None) or 'refused'})")
 
     def put_if(self, path: str, data: bytes, expect: bytes | None, attempts: int = 8) -> bool:
         """Commit everything staged plus `path` iff `path` still holds `expect`."""

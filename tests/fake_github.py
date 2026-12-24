@@ -70,7 +70,7 @@ class FakeGitHub:
                 return 422, {"message": "The branch doesn't exist"}
             self.pages = body["source"]
             return 201, self._pages_out()
-        if method == "GET" and (m := re.fullmatch(r"/git/ref/heads/(.+)", path)):
+        if method == "GET" and (m := re.fullmatch(r"/git/ref/heads/([^?]+)(?:\?.*)?", path)):
             sha = self.refs.get(m[1])
             return (200, {"object": {"sha": sha}}) if sha else (404, {"message": "Not Found"})
         if method == "GET" and (m := re.fullmatch(r"/contents/(.+)\?ref=(\w+)", path)):

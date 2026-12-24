@@ -112,3 +112,28 @@ def test_two_devices_race_on_github(world):
         host.put(p, data)
     assert live["roots"] == replayed_roots(world, alice, "replay")
     assert encode(live) == gh.files()[layout.view_head("mine")]
+
+
+def test_a_branch_read_late_after_our_own_commit():
+    """GitHub may answer a read of the branch with where it was a moment ago (and a browser's cache
+    would keep that answer): the next commit is refused on it, so it goes on ours."""
+    gh = FakeGitHub(repo="alice/site")
+    gh.init("main")
+    stale = {}
+
+    def late(method, path, body=None):
+        if method == "GET" and "/git/ref/heads/main" in path and stale.get("sha"):
+            return 200, {"object": {"sha": stale["sha"]}}
+        return gh(method, path, body)
+
+    t = GitHubTarget("alice/site", "main", "t", request=late)
+    t.put("a.txt", b"one")
+    t.finish()
+    stale["sha"] = gh.commits[gh.refs["main"]]["parents"][0]  # (the branch as before that commit, from now on)
+    t2 = GitHubTarget("alice/site", "main", "t", request=late)
+    t2.put("b.txt", b"two")
+    assert t2.finish()
+    files = gh.files("main")
+    assert files["a.txt"] == b"one" and files["b.txt"] == b"two"
+    asks = [p for m, p in gh.calls if "/git/ref/heads/main" in p and m == "GET"]
+    assert len(asks) == len(set(asks))  # (each read its own address: no cache answers it)
