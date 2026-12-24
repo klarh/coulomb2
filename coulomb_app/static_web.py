@@ -493,12 +493,13 @@ class StaticWeb(Web):
                 return self._post(route, form, files, sess)
             from .deploy import at_root
 
-            if route != "recovery" and at_root(self.here):  # (uploaded over its site: back to app/)
+            over = at_root(self.here) or self._uploaded_over()
+            if route != "recovery" and over:  # (uploaded over its site: back to app/)
                 try:
-                    moved = self._repair(acct)
+                    moved = self._repair(acct, over)
                 except Exception as e:  # noqa: BLE001 -- said; tried again at the next page
                     return self._page(sess, "This app", f"<p class='flash err'>Moving it to app/: {_e(str(e))}</p>")
-                if moved:
+                if moved and over == self.here:  # (from app/: already there)
                     return self._page(sess, "This app", f"<p>It's at <a href='{_e(moved)}'>{_e(moved)}</a>.</p>")
             if route == "recovery":
                 keys, sess.recovery = sess.recovery, None
@@ -672,7 +673,25 @@ class StaticWeb(Web):
 
         return _get(url)
 
-    def _repair(self, acct) -> str | None:
+    def _uploaded_over(self) -> str | None:
+        """A copy in its site's app/ whose site has a copy's files uploaded over it (a newer zip's,
+        to the root, then app/ opened as ever): the site's address. Looked at once a run."""
+        import json
+
+        from .deploy import repo_of, site_of
+        from .static_build import MANIFEST
+
+        site = site_of(self.here)
+        if site is None or not repo_of(site) or getattr(self, "_looked_over", False):
+            return None
+        self._looked_over = True
+        try:
+            m = json.loads(self.fetch_url(site + MANIFEST) or b"")
+        except Exception:  # noqa: BLE001 -- none there, or not a copy's: the site's as it should be
+            return None
+        return site if isinstance(m, dict) and isinstance(m.get("files"), list) else None
+
+    def _repair(self, acct, root: str | None = None) -> str | None:
         """A copy at the root of its site's own repository, set up already (its files uploaded over
         the site's): into app/, the site's own files put back where they were uploaded over, in one
         commit. Where it is then (None: not its site's repository)."""
@@ -681,13 +700,14 @@ class StaticWeb(Web):
         from .deploy import GitHub, at_root, fetch_app, repo_of
         from .static_build import MANIFEST
 
-        repo = repo_of(at_root(self.here))
+        root = root or at_root(self.here)
+        repo = repo_of(root)
         d = next((d for d in acct.p.destinations() if d["kind"] == "github" and d["repo"] == repo), None)
         token = (acct.p.secrets().get(d["id"]) or {}).get("token") if d else None
         if not token:
             return None
         self._doing("Reading the app")
-        shared, source = fetch_app(self.here, self.fetch_url, lambda i, n: self.step(self._label, i, n))
+        shared, source = fetch_app(root, self.fetch_url, lambda i, n: self.step(self._label, i, n))
         site = acct.p.repo.store.files
         keep = {n: data for n in [*shared, MANIFEST, "index.html"] if (data := site.get(n)) is not None}
         self._doing("Moving it to app/")

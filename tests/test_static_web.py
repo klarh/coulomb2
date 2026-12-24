@@ -581,6 +581,19 @@ def test_a_copy_set_up_from_its_zip_and_updated(tmp_path):
     assert files["app/app.js"].endswith(b"// newest")
     assert json.loads(files["app/version.json"])["version"] == json.loads(newer["version.json"])["version"]
 
+    # and again, but opened at app/ as ever: the site's own stylesheet (its picture's rule) comes back too
+    newest = {**static_build.shared_of(upstream), "app.js": upstream["app.js"] + b"\n// later"}
+    newest = {**newest, **static_build.pages(), "version.json": static_build.manifest(newest, UP)}
+    for n, data in newest.items():
+        r.push_file("main", n, data)
+    w = StaticWeb(Client(tmp_path / "mine", Pages(), gh, master=None), here=SITE + "app/")
+    post(w, "setup/unlock", passphrase=PASS)
+    files = r.files("main")
+    assert files["index.html"] == site_before["index.html"] and files["style.css"] == site_before["style.css"]
+    assert b"span.avatar.me" in files["style.css"] and "version.json" not in files
+    assert files["app/app.js"].endswith(b"// later")
+    assert "It's at" not in get(w, "/app/")
+
 
 def test_deploy_makes_the_repository_and_turns_pages_on():
     """static_build --deploy: the first copy, straight to a repository of one's own."""
