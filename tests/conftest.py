@@ -16,6 +16,16 @@ from coulomb.transport import DirFetcher, DirTarget
 POST = "coulomb.microblog.post@1"
 
 
+@pytest.fixture(autouse=True)
+def _polite_fresh():
+    """What one test's fetches learned about hosts (transport.POLITE) isn't the next one's."""
+    from coulomb.transport import POLITE
+
+    POLITE.clear()
+    yield
+    POLITE.clear()
+
+
 class Clock:
     def __init__(self, t=1_700_000_000_000):
         self.t = t

@@ -72,7 +72,7 @@ from coulomb.moderation import ModerationError
 from coulomb.placement import OWNER_HEADER, NotOwner
 from coulomb.serve import PEER, hosted_invite, server_info
 from coulomb.services import Push
-from coulomb.transport import MirrorFetcher
+from coulomb.transport import MirrorFetcher, polling
 from coulomb.vault import Vault, VaultError, write_atomic
 from microblog import render
 from microblog.schema import TEXT_MAX as PREVIEW_MAX
@@ -979,7 +979,8 @@ class Web:
 
         t = time.perf_counter()
         try:
-            n = acct.p.sync()
+            with polling():  # (a timer's, or a wake-up's: other hosts asked politely)
+                n = acct.p.sync()
             acct.p.flush()
             if n:
                 acct.changed("posts")

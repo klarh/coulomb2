@@ -11,6 +11,12 @@ from __future__ import annotations
 
 
 def xhr_request(method: str, url: str, headers: dict, body: bytes | None, timeout: float) -> tuple[int, bytes]:
+    status, _, data = xhr_fetch(method, url, headers, body, timeout)
+    return status, data
+
+
+def xhr_fetch(method: str, url: str, headers: dict, body: bytes | None,
+              timeout: float) -> tuple[int, dict, bytes]:
     from js import Uint8Array, XMLHttpRequest  # type: ignore[import-not-found]
 
     from .transport import FetchError
@@ -27,8 +33,13 @@ def xhr_request(method: str, url: str, headers: dict, body: bytes | None, timeou
         raise FetchError(f"{method} {url}: {e}") from e
     if req.status == 0:
         raise FetchError(f"{method} {url}: no response (network or CORS)")
+    got = {}
+    for line in str(req.getAllResponseHeaders() or "").split("\r\n"):
+        k, sep, v = line.partition(":")
+        if sep:
+            got[k.strip().lower()] = v.strip()
     text = req.responseText
-    return req.status, bytes(ord(c) & 0xFF for c in text)
+    return req.status, got, bytes(ord(c) & 0xFF for c in text)
 
 
 # --- persistence: the device directory on IndexedDB -----------------------------------------

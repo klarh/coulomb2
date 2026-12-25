@@ -101,6 +101,7 @@ the web front end's address.
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import os
 import sys
 import tempfile
@@ -286,7 +287,25 @@ def respond(roles: dict[str, Service], method: str, path: str, body: bytes = b""
                     (time.perf_counter() - t) * 1000, area=area, method=method if method in _METHODS else "other")
     if status >= 500:
         metrics.count("request.5xx", area=area)
+    status, out_headers, out = validated(method, status, out_headers, out, headers)
     return status, {"X-Content-Type-Options": "nosniff", **out_headers}, out
+
+
+def validated(method: str, status: int, out_headers: dict, out: bytes, headers: dict | None):
+    """A file readers must check each time (Cache-Control: no-cache, or max-age=0: a
+    site's heads, identity) gets an ETag, and a reader holding that version gets 304 and
+    no body: a poll that finds nothing new costs a few bytes."""
+    cc = next((v for k, v in out_headers.items() if k.lower() == "cache-control"), "").lower()
+    if (method not in ("GET", "HEAD") or status != 200 or "no-store" in cc or "private" in cc
+            or not ("no-cache" in cc or "max-age=0" in cc)):
+        return status, out_headers, out
+    tag = '"' + hashlib.blake2b(out, digest_size=16).hexdigest() + '"'
+    out_headers = {**out_headers, "ETag": tag}
+    asked = (headers or {}).get("if-none-match")
+    if asked and (asked.strip() == "*" or tag in [x.strip().removeprefix("W/") for x in asked.split(",")]):
+        keep = {k: v for k, v in out_headers.items() if k.lower() != "content-type"}
+        return 304, keep, b""
+    return status, out_headers, out
 
 
 _METHODS = frozenset(("GET", "HEAD", "POST", "PUT", "DELETE", "OPTIONS"))
@@ -333,8 +352,9 @@ def respond_sites(roles: dict[str, Service], method: str, path: str, headers: di
     view = _site_view(web, headers, path.lstrip("/"))
     if view is not None:
         return 303, {"Location": host.base_url + view.lstrip("/")}, b""
-    status, headers, out = host.serve(path.lstrip("/"))
-    return status, {**headers, **CORS}, out if method == "GET" else b""
+    status, out_headers, out = host.serve(path.lstrip("/"))
+    status, out_headers, out = validated(method, status, out_headers, out, headers)
+    return status, {**out_headers, **CORS}, out if method == "GET" else b""
 
 
 def _site_view(web, headers: dict | None, path: str) -> str | None:
@@ -457,7 +477,7 @@ def wsgi_app(roles: dict[str, Service], web=None, info: dict | None = None, site
         status, headers, out = respond_sites(roles, method, path, hdrs, web) if sites else \
             respond(roles, method, path, body, hdrs, web, info)
         start_response(STATUS.get(status) or f"{status} {HTTPStatus(status).phrase}",
-                       [*headers.items(), ("Content-Length", str(len(out)))])
+                       [*headers.items(), *([("Content-Length", str(len(out)))] if status != 304 else [])])
         if isinstance(out, bytes):
             return [out]
         return (bytes(out[i:i + (1 << 20)]) for i in range(0, len(out), 1 << 20))  # (a mapped file: in pieces)
@@ -512,7 +532,8 @@ def serve(roles: dict[str, Service], host: str = "127.0.0.1", port: int = 8080,
             self.send_response(status)
             for k, v in headers.items():
                 self.send_header(k, v)
-            self.send_header("Content-Length", str(len(out)))
+            if status != 304:  # (its length would be the file's, not this empty answer's)
+                self.send_header("Content-Length", str(len(out)))
             self.end_headers()
             if method != "HEAD":
                 self.wfile.write(out)
@@ -565,7 +586,8 @@ def serve(roles: dict[str, Service], host: str = "127.0.0.1", port: int = 8080,
             self.send_response(status)
             for k, v in headers.items():
                 self.send_header(k, v)
-            self.send_header("Content-Length", str(len(out)))
+            if status != 304:  # (its length would be the file's, not this empty answer's)
+                self.send_header("Content-Length", str(len(out)))
             self.end_headers()
             if method != "HEAD":
                 self.wfile.write(out)

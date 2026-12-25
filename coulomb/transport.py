@@ -6,6 +6,9 @@ byte streams are testable offline (design §13).
 
 from __future__ import annotations
 
+import collections
+import contextlib
+import contextvars
 import datetime
 import hashlib
 import hmac
@@ -14,6 +17,7 @@ import json
 import os
 import shutil
 import subprocess
+import threading
 import time
 import urllib.parse
 import urllib.error
@@ -49,19 +53,27 @@ def http_request(method: str, url: str, headers: dict | None = None, body: bytes
     FetchError only when no response arrived, or a body passes RESPONSE_MAX.
     urllib natively; synchronous XMLHttpRequest under Pyodide (a browser has
     no sockets), see `webio`. `allow(url)`: whether a redirect may go there."""
+    status, _, data = http_fetch(method, url, headers, body, timeout, allow)
+    return status, data
+
+
+def http_fetch(method: str, url: str, headers: dict | None = None, body: bytes | None = None,
+               timeout: float = 30, allow=None) -> tuple[int, dict, bytes]:
+    """`http_request`, with the answer's headers (lower-case names; in a browser, only
+    those a cross-origin page may read: Cache-Control, Last-Modified, ...)."""
     import sys
 
     if sys.platform == "emscripten":
-        from .webio import xhr_request
+        from .webio import xhr_fetch
 
-        return xhr_request(method, url, headers or {}, body, timeout)
+        return xhr_fetch(method, url, headers or {}, body, timeout)
     req = urllib.request.Request(url, data=body, method=method, headers=headers or {})
     opener = urllib.request.build_opener(_Redirects(allow)) if allow else None
     try:
         with (opener.open if opener else urllib.request.urlopen)(req, timeout=timeout) as r:
-            return r.status, _read(r, url)
+            return r.status, {k.lower(): v for k, v in r.headers.items()}, _read(r, url)
     except urllib.error.HTTPError as e:
-        return e.code, _read(e, url)
+        return e.code, {k.lower(): v for k, v in (e.headers or {}).items()}, _read(e, url)
     except (urllib.error.URLError, TimeoutError, OSError) as e:
         raise FetchError(f"{method} {url}: {e}") from e
 
@@ -175,15 +187,162 @@ class DirFetcher:
         raise FetchError(f"no mapping for {url}")
 
 
+# --- being polite to the hosts we read (GitHub Pages above all: each request there counts) ---
+POLL_START_S = 20  # a polled file that hasn't changed: checked no sooner than this, then twice that, ...
+POLL_MAX_S = 30 * 60  # ... up to this (a change, or a read that isn't a poll, starts again)
+MAX_AGE_MOST_S = 3600  # a host's own Cache-Control max-age is kept to, up to this
+WAIT_FIRST_S, WAIT_MOST_S = 60, 3600  # a host answering 429/503 with no Retry-After: left this long, doubling
+KEPT_MOST, KEPT_BODY_MOST = 4096, 256 * 1024  # (mutable files remembered, and the largest one)
+
+_polling = contextvars.ContextVar("coulomb_polling", default=False)
+
+
+@contextlib.contextmanager
+def polling():
+    """Reads in here are a background poll (a sync on a timer), not someone asking: a
+    mutable file read lately -- by any account in this process -- is taken as it was,
+    and one that keeps coming back unchanged is asked for less and less often."""
+    token = _polling.set(True)
+    try:
+        yield
+    finally:
+        _polling.reset(token)
+
+
+class _Seen:
+    __slots__ = ("at", "data", "etag", "fresh", "modified", "status", "unchanged")
+
+    def __init__(self, at, status, data, etag, modified, fresh, unchanged):
+        self.at, self.status, self.data = at, status, data
+        self.etag, self.modified, self.fresh, self.unchanged = etag, modified, fresh, unchanged
+
+
+class Polite:
+    """What this process has learned reading mutable files (heads, identities) over HTTP,
+    shared by every fetcher in it, so many accounts following one site cost one request:
+    each file's last answer, its validators (ETag, Last-Modified: asked again
+    conditionally) and freshness (the host's max-age), how often it's come back the same;
+    and hosts that asked us to wait (429/503, Retry-After)."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.seen: collections.OrderedDict[str, _Seen] = collections.OrderedDict()
+        self.waits: dict[str, tuple[float, float]] = {}  # host -> (until, how long last time)
+
+    def clear(self):
+        with self.lock:
+            self.seen.clear()
+            self.waits.clear()
+
+    def kept(self, url: str, now: float, poll: bool) -> _Seen | None:
+        """The answer to give without asking, if there's one."""
+        with self.lock:
+            s = self.seen.get(url)
+        if s is None:
+            return None
+        if s.status == 200 and now < s.at + s.fresh:  # (the host said it's good this long)
+            return s
+        if poll:
+            from .layout import EDGE_HEAD_S
+
+            wait = EDGE_HEAD_S  # (what any reader here fetched this recently)
+            if s.unchanged:
+                wait = max(wait, min(POLL_MAX_S, POLL_START_S * 2 ** (s.unchanged - 1)))
+            if now < s.at + wait:
+                return s
+        return None
+
+    def validators(self, url: str) -> dict:
+        with self.lock:
+            s = self.seen.get(url)
+        if s is None or s.status != 200:
+            return {}
+        out = {}
+        if s.etag:
+            out["If-None-Match"] = s.etag
+        if s.modified:
+            out["If-Modified-Since"] = s.modified
+        return out
+
+    def keep(self, url: str, now: float, status: int, data: bytes | None, headers: dict) -> _Seen:
+        """(After an answer: 200, 304, or 404/410.) What to say now."""
+        with self.lock:
+            was = self.seen.pop(url, None)
+            if status == 304:
+                if was is None:  # (let go meanwhile: asked again, unconditionally, next time)
+                    raise FetchError(f"{url}: not modified, but no longer held")
+                status, data = was.status, was.data
+            same = was is not None and was.status == status and was.data == data
+            s = _Seen(now, status, data, headers.get("etag"), headers.get("last-modified"),
+                      _max_age(headers.get("cache-control", "")) if status == 200 else 0.0,
+                      (was.unchanged + 1) if same else 0)
+            if data is None or len(data) <= KEPT_BODY_MOST:
+                self.seen[url] = s
+                while len(self.seen) > KEPT_MOST:
+                    self.seen.popitem(last=False)
+            return s
+
+    def waiting(self, host: str, now: float) -> bool:
+        with self.lock:
+            w = self.waits.get(host)
+        return w is not None and now < w[0]
+
+    def wait(self, host: str, now: float, retry_after: str | None):
+        with self.lock:
+            last = self.waits.get(host, (0.0, 0.0))[1]
+            how = _retry_after(retry_after, now)
+            if how is None:
+                how = min(WAIT_MOST_S, max(WAIT_FIRST_S, last * 2))
+            self.waits[host] = (now + min(how, WAIT_MOST_S), how)
+
+    def answered(self, host: str):
+        with self.lock:
+            self.waits.pop(host, None)
+
+
+def _max_age(cc: str) -> float:
+    parts = [x.strip().lower() for x in cc.split(",")]
+    if any(x in ("no-cache", "no-store") for x in parts):
+        return 0.0
+    for x in parts:
+        if x.startswith("max-age="):
+            try:
+                return float(min(MAX_AGE_MOST_S, max(0, int(x[8:]))))
+            except ValueError:
+                return 0.0
+    return 0.0
+
+
+def _retry_after(v: str | None, now: float) -> float | None:
+    if not v:
+        return None
+    v = v.strip()
+    if v.isdigit():
+        return float(v)
+    try:
+        import email.utils
+
+        return max(0.0, email.utils.parsedate_to_datetime(v).timestamp() - now)
+    except (TypeError, ValueError):
+        return None
+
+
+POLITE = Polite()
+
+
 class HttpFetcher:
-    def __init__(self, timeout: float = 30, user_agent: str = "coulomb/0.9", allow=None):
-        """`allow(url)`: whether to fetch from there (and follow redirects there)."""
+    def __init__(self, timeout: float = 30, user_agent: str = "coulomb/0.9", allow=None, polite: Polite | None = None):
+        """`allow(url)`: whether to fetch from there (and follow redirects there).
+        `polite`: what's shared about the hosts read (POLITE: this process's)."""
         self.timeout = timeout
         self.user_agent = user_agent
         self.allow = allow
+        self.polite = polite or POLITE
         self.log: list[str] = []
 
     def get(self, url: str, mutable: bool = False) -> bytes | None:
+        import sys
+
         self.log.append(url)
         if self.allow and not self.allow(url):
             raise FetchError(f"{url}: not allowed from here")
@@ -192,15 +351,36 @@ class HttpFetcher:
                 return Path(url[7:]).read_bytes()
             except FileNotFoundError:
                 return None
+        now = time.time()
+        host = urllib.parse.urlsplit(url).netloc
+        kept = self.polite.kept(url, now, _polling.get()) if mutable else None
+        if kept is not None:
+            return kept.data
+        if self.polite.waiting(host, now):
+            with self.polite.lock:
+                was = self.polite.seen.get(url) if mutable else None
+            if was is not None:
+                return was.data
+            raise HttpError(f"{url}: {host} asked us to wait", 429)
+        headers = {"User-Agent": self.user_agent}
+        ask = url
         if mutable:  # defeat caches that ignore Cache-Control on mutable heads. In windows of a
             # few seconds, so readers of one site share a cached copy (a CDN's, or a static
             # host's) instead of each asking the origin: at most that much behind
             from .layout import EDGE_HEAD_S
 
             window = EDGE_HEAD_S * 1000
-            url += ("&" if "?" in url else "?") + f"_={int(time.time() * 1000) // window * window}"
-        status, data = http_request("GET", url, {"User-Agent": self.user_agent}, timeout=self.timeout,
-                                    allow=self.allow)
+            ask += ("&" if "?" in url else "?") + f"_={int(now * 1000) // window * window}"
+            if sys.platform != "emscripten":  # (a browser's cross-origin request can't add these)
+                headers.update(self.polite.validators(url))
+        status, got, data = http_fetch("GET", ask, headers, timeout=self.timeout, allow=self.allow)
+        if status in (429, 503):
+            self.polite.wait(host, now, got.get("retry-after"))
+            raise HttpError(f"{url}: HTTP {status}", status)
+        self.polite.answered(host)
+        if mutable and status in (200, 304, 404, 410):
+            return self.polite.keep(url, now, 404 if status == 410 else status,
+                                    None if status in (404, 410) else data, got).data
         if status in (404, 410):
             return None
         if status != 200:

@@ -2396,12 +2396,13 @@ class Repo:
 
     def deletes_due(self, name: str, wait: tuple[float, float], now: float | None = None) -> int:
         """Confirmed deletions owed to one-commit target `name` (see `confirm_round`) that have
-        waited for a round to go with long enough to be one alone: `wait` = (for the site's own
-        files -- a deleted post's page --, for internal ones, layout.ROOT's, that nothing links
-        to). How many (0: not yet; they wait for the next round)."""
+        waited for a round to go with long enough to be one alone: `wait` = (for what was
+        deleted -- a deleted post's page, an erased object, a message's image --, for the internal
+        files a round leaves behind, layout.ROOT's, that nothing links to). How many (0: not yet;
+        they wait for the next round)."""
         owed = self.store.get_meta("deletes_owed:" + name) or []
         waited = (time.time() if now is None else now) - (self.store.get_meta("deletes_owed_at:" + name) or 0)
-        pages = any(not p.startswith(layout.ROOT) for p in owed)
+        pages = any(not p.startswith(layout.ROOT) or p.startswith(layout.ROOT + "o/") for p in owed)
         return len(owed) if owed and waited >= (wait[0] if pages else wait[1]) else 0
 
     def _owed_sent(self, key: str, owed: list):

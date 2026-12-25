@@ -116,7 +116,7 @@ def test_purges_coalesce_and_never_fail_a_write():
 
 def test_head_fetches_share_windows(monkeypatch):
     got = []
-    monkeypatch.setattr(transport, "http_request", lambda m, url, *a, **k: got.append(url) or (200, b""))
+    monkeypatch.setattr(transport, "http_fetch", lambda m, url, *a, **k: got.append(url) or (200, {}, b""))
     monkeypatch.setattr(transport.time, "time", lambda: 1_000_007.3)
     f = transport.HttpFetcher()
     f.get("https://s/a/head.cbor", mutable=True)

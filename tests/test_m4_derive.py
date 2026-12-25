@@ -73,11 +73,11 @@ def test_strict_noop(world):
     alice.sync(world.fetcher)
     alice.build()
     out, _ = render(alice, eng, target)
-    assert out == {"written": [], "deleted": []}
+    assert out == {"written": [], "deleted": [], "gone": []}
     assert eng.recomputed == []
     # nothing at all changed: still nothing to do
     out, _ = render(alice, eng, target)
-    assert out == {"written": [], "deleted": []}
+    assert out == {"written": [], "deleted": [], "gone": []}
 
 
 def test_pagination_is_locally_stable(world):

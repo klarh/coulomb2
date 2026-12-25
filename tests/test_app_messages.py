@@ -1,6 +1,8 @@
 """Messages in the app, headless: two identities on their own fake GitHub
 sites follow each other and talk; nothing readable is published."""
 
+import time
+
 import pytest
 
 from coulomb_app.controller import Client
@@ -249,6 +251,10 @@ def test_images_and_posts_in_messages(tmp_path):
 
     alice.delete_message(a, bi, m["ref"])
     alice.flush()
+    later = time.time() + 61  # (GitHub: erasures go with the next round's commit, or alone after a minute)
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr("coulomb.repo.time.time", lambda: later)
+        alice.flush()
     assert path not in gha.files()  # (erased from her site)
     bob.receive(b, True)
     assert bob.message_image(b, ai, m["ref"], 0) is None
