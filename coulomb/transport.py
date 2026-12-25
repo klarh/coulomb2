@@ -209,6 +209,20 @@ def polling():
         _polling.reset(token)
 
 
+_fresh = contextvars.ContextVar("coulomb_fresh", default=False)
+
+
+@contextlib.contextmanager
+def fresh():
+    """Reads in here want what the host has now, whatever it said about caching: told
+    something changed (a ping), we look once ourselves (still conditionally)."""
+    token = _fresh.set(True)
+    try:
+        yield
+    finally:
+        _fresh.reset(token)
+
+
 class _Seen:
     __slots__ = ("at", "data", "etag", "fresh", "modified", "status", "unchanged")
 
@@ -353,7 +367,7 @@ class HttpFetcher:
                 return None
         now = time.time()
         host = urllib.parse.urlsplit(url).netloc
-        kept = self.polite.kept(url, now, _polling.get()) if mutable else None
+        kept = self.polite.kept(url, now, _polling.get()) if mutable and not _fresh.get() else None
         if kept is not None:
             return kept.data
         if self.polite.waiting(host, now):

@@ -216,12 +216,16 @@ class TrustedSet:
     labelers: list = field(default_factory=list)
     drop: tuple = DROP
     local: object = None  # () -> [(iid, [locations])]: this server's own sites (the content host)
+    followed: object = None  # () -> [(iid, [locations])]: others' sites accounts here follow (the head relay's
+    # alone, and only those naming this relay in their identity: `coulomb.heads` among its services)
 
     def describe(self) -> dict:
         """What the services say they cover (in /.well-known/coulomb.json)."""
         out: dict = {"explicit": [identity_text(i) for i, _ in self.explicit]}
         if self.local is not None:
             out["local"] = True
+        if self.followed is not None:
+            out["followed"] = True
         if self.hops:
             out["hops"] = {"seeds": [identity_text(i) for i, _ in self.hops["seeds"]], "k": self.hops["k"]}
         if self.lists:
@@ -283,7 +287,13 @@ class Aggregator:
         self.serving: set[bytes] = set()  # members whose consent is "serve"
         self._members_at = None
         self.heads: Heads | None = None
+        self.relay_key: bytes | None = None  # (the head relay's key: what identities naming it list)
+        self.local_ids: set[bytes] = set()  # (members hosted here: relayed whatever their consent)
+        self.relay_only: set[bytes] = set()  # (members only because accounts here follow them: relayed if they name it)
+        self.unnamed: dict[bytes, int] = {}  # (of those, ones that didn't name it: not asked again for an hour)
+        self.on_head: list = []  # f(iid): a member's head changed (the web front end wakes its followers)
         self.query = False  # (whether a query service needs members' index entries)
+        self.followers_min = 0  # (the head relay: how many accounts here follow a site elsewhere that names it)
         self.errors: dict[bytes, str] = {}
         self._stop = threading.Event()
 
@@ -367,8 +377,10 @@ class Aggregator:
 
         for iid, locs in t.explicit:
             add(iid, locs)
-        for iid, locs in (t.local() if t.local is not None else []):
+        local = list(t.local()) if t.local is not None else []
+        for iid, locs in local:
             add(iid, locs)
+        self.local_ids = {iid for iid, _ in local}
         if t.hops:
             frontier = list(t.hops["seeds"])
             for iid, locs in frontier:
@@ -384,11 +396,25 @@ class Aggregator:
             for sid, slocs in self._list_items(lid, locs).items():
                 if slocs:
                     add(sid, slocs)
+        chosen = set(out)
+        for iid, locs in (t.followed() if t.followed is not None else []):
+            add(iid, locs)
+        self.relay_only = set(out) - chosen
         gone = set(self.members) - set(out)
         for iid in gone:
             self._forget(iid)
         self.members, self._members_at = out, now
         return out
+
+    def relays(self, iid: bytes, auth) -> bool:
+        """Whether the head relay carries `iid`: hosted here, or its identity names this relay."""
+        return iid in self.local_ids or (self.relay_key is not None and any(
+            s.get("kind") == "coulomb.heads" and s.get("key") == self.relay_key for s in auth.services))
+
+    def asked_lately(self, iid: bytes) -> bool:
+        """A member only followed here, found not to name this relay within the hour: left alone."""
+        at = self.unnamed.get(iid)
+        return at is not None and 0 <= self.clock() - at < MEMBERS_EVERY_MS
 
     def _read_graph(self, iid: bytes, locs, prefix: bytes):
         """Follow `iid` in the graph store with one more `links` selection
@@ -445,18 +471,34 @@ class Aggregator:
             self.errors[iid] = str(e)
             return False
         self.errors.pop(iid, None)
-        if not auth.allows("index"):
+        relayed = self.relays(iid, auth)
+        if iid in self.relay_only and not relayed:
+            self.unnamed[iid] = self.clock()
             self._forget(iid)
             return False
-        self.indexed.add(iid)
-        (self.serving.add if auth.allows("serve") else self.serving.discard)(iid)
+        self.unnamed.pop(iid, None)
+        index = auth.allows("index") and iid not in self.relay_only
+        if not (index or relayed):
+            self._forget(iid)
+            return False
+        if index:
+            self.indexed.add(iid)
+            (self.serving.add if auth.allows("serve") else self.serving.discard)(iid)
+        else:  # (relayed only: its head, which its own site serves anyway; nothing indexed or kept)
+            self.indexed.discard(iid)
+            self.serving.discard(iid)
         last = store.latest_checkpoint(iid, "mine")[1]
         changed = last != cpd
         if changed:
             store.save_checkpoint(cp, cpd)
             if self.heads is not None:
                 self.heads.record(iid, cp, cpd)
-        if self.query:
+            for f in list(self.on_head):
+                try:
+                    f(iid)
+                except Exception as e:  # noqa: BLE001 -- a listener's trouble isn't the check's
+                    print(f"aggregate: {e}", flush=True)
+        if self.query and index:
             if iid not in subscriptions(store):
                 follow(store, iid, list(auth.locations) or list(locs),
                        [Selection("time", b""), Selection("links", b"")])
@@ -519,8 +561,11 @@ class Aggregator:
         """One round: the trusted set (if due), then every member's head.
         Returns the members whose head changed."""
         def go():
+            was = self._members_at
             self.refresh_members()
-            out = [iid for iid in list(self.members) if self.check(iid)]
+            hourly = self._members_at != was  # (sites hosted here tell us as they publish (`hint`): checked hourly)
+            out = [iid for iid in list(self.members)
+                   if (hourly or iid not in self.local_ids) and not self.asked_lately(iid) and self.check(iid)]
             if self.search is not None:
                 self.fill_search()
             return out
@@ -575,6 +620,7 @@ class Heads(Service):
         super().__init__(key, kv, clock, net)
         self.agg = agg
         agg.heads = self
+        agg.relay_key = key.public
         self._lock = threading.Lock()
 
     def record(self, iid: bytes, cp: dict, cpd: bytes):
@@ -624,14 +670,23 @@ class Heads(Service):
     def ping(self, req):
         """A member published: check its head soon (rate-limited)."""
         iid = req["args"].get("iid")
-        if not isinstance(iid, bytes) or iid not in self.agg.members:
+        agg = self.agg
+        if not isinstance(iid, bytes) or agg.asked_lately(iid):
+            return False
+        new = iid not in agg.members  # (followed here since the set was last worked out, perhaps)
+        if new and not (agg.trusted.followed is not None and any(i == iid for i, _ in agg.trusted.followed())):
             return False
         if not self.kv.add(self.NS, "ping/" + iid.hex(), b"", PING_EVERY_MS):
             return False
 
         def go():
-            if self.agg.check(iid):
-                self.wake()
+            from .transport import fresh
+
+            if new:
+                agg.refresh_members(force=True)
+            with fresh():  # (whatever the host said about caching its head: it says it changed)
+                if agg.check(iid):
+                    self.wake()
         self.agg.submit(go)
         return True
 
@@ -929,22 +984,27 @@ def verify_pointer(item: dict, auth) -> bool:
 def relay_sync(store: Store, net, relay: dict, fetcher, skip=(), **sync_kw) -> dict:
     """Sync this store's subscriptions through a head relay ({"url", "key"}):
     the heads that changed since the last cursor are verified as if fetched
-    (`sync_source(head=...)`); sources not checked directly for
-    DIRECT_EVERY_MS are synced directly too, so a relay that withholds
-    heads is noticed. `skip`: sources not read this time. Returns {iid:
-    SyncReport}; a relay that can't be reached raises FetchError or
-    ServiceError (the caller syncs directly instead)."""
+    (`sync_source(head=...)`). Sources the relay carries (it has answered with
+    their heads) are also checked directly every DIRECT_EVERY_MS, so a relay that
+    withholds heads is noticed -- one found behind isn't counted as carrying them
+    any more; sources it doesn't carry are synced directly, as without it. `skip`:
+    sources not read this time. Returns {iid: SyncReport}; a relay that can't be
+    reached raises FetchError or ServiceError (the caller syncs directly instead)."""
     from .services import call
 
-    mk = "relay_cursor:" + relay["url"]
+    mk, ck = "relay_cursor:" + relay["url"], "relay_carries:" + relay["url"]
     got = call(net, relay, "changes", {"cursor": store.get_meta(mk) or 0})
     subs = {i: s for i, s in subscriptions(store).items() if i not in skip}
+    carried = set() if got.get("reset") else set(store.get_meta(ck) or [])
     out = {}
     for raw in got["heads"]:
         try:
             iid = decode(raw)["id"]
         except (ValueError, KeyError, TypeError):
             continue
+        if not isinstance(iid, bytes):
+            continue
+        carried.add(iid)
         if iid in subs:
             try:
                 out[iid] = sync_source(store, iid, fetcher, head=raw, **sync_kw)
@@ -952,13 +1012,21 @@ def relay_sync(store: Store, net, relay: dict, fetcher, skip=(), **sync_kw) -> d
                 continue  # (verified like a fetched head: a bad one is skipped; the direct check catches up)
     now = now_ms()
     for iid in subs:
+        if iid in out:
+            continue
         dk = "direct_at:" + iid.hex()
-        if iid not in out and now - (store.get_meta(dk) or 0) >= DIRECT_EVERY_MS:
-            try:
-                out[iid] = sync_source(store, iid, fetcher, **sync_kw)
-                store.set_meta(dk, now)
-            except (SyncError, FetchError, ValueError):
-                continue
+        if iid in carried and now - (store.get_meta(dk) or 0) < DIRECT_EVERY_MS:
+            continue
+        was = store.latest_checkpoint(iid, "mine")[0]
+        try:
+            out[iid] = sync_source(store, iid, fetcher, **sync_kw)
+            store.set_meta(dk, now)
+        except (SyncError, FetchError, ValueError):
+            continue
+        now_cp = store.latest_checkpoint(iid, "mine")[0]
+        if iid in carried and now_cp is not None and (was is None or now_cp["seq"] > was["seq"]):
+            carried.discard(iid)  # (the relay was behind: read directly from now on, until it answers again)
+    store.set_meta(ck, sorted(carried))
     store.set_meta(mk, got["cursor"])
     return out
 

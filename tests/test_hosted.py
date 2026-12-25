@@ -3040,3 +3040,32 @@ def test_the_app_with_no_server_from_here(tmp_path):
         assert respond(s.roles, "GET", "/static-app/version.json", b"", {}, web=s.web)[0] == 404
     finally:
         s.web.stop()
+
+
+def test_the_head_relay_hears_whom_accounts_here_follow_and_wakes_them(tmp_path):
+    """The web front end tells the server's head relay which sites elsewhere its accounts follow
+    (those it may carry, if they name it), and wakes those accounts when it sees one publish."""
+    from coulomb.aggregate import Aggregator, TrustedSet
+    from coulomb.serve import ROLES
+
+    agg = Aggregator(TrustedSet(), None)
+    agg.followers_min = 1
+    s = Server(tmp_path, roles=(*ROLES, "heads"), agg=agg)
+    try:
+        alice, bob = Browser(s), Browser(s)
+        alice.post("/app/signup", name="alice", password="12345678")
+        bob.post("/app/signup", name="bob", password="12345678")
+        follow_by_name(alice, "bob")
+        s.web.sync_all(wait=True)
+        assert agg.trusted.followed() == []  # (bob's site is here: the relay has it already)
+        far = bytes(32)
+        s.web._follows["alice"] = {**s.web._follows["alice"], far: ["https://far.example/s/x/"]}
+        assert agg.trusted.followed() == [(far, ["https://far.example/s/x/"])]
+        a = s.web.accounts["alice"]
+        a.woken = False
+        for f in agg.on_head:
+            f(far)
+        assert a.woken and not s.web.accounts["bob"].woken
+    finally:
+        s.web.stop()
+        agg.close()

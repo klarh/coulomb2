@@ -515,3 +515,68 @@ def test_lookups_share_identities_heads_and_nodes(three):
     assert world.fetcher.log == []  # (all held: nodes and the record are content-addressed)
     # nothing of theirs joins dave's files
     assert not any(identity_text(carol.iid)[3:] in p for p in dave.store.files.list(""))
+
+
+def test_the_head_relay_carries_its_own_sites_and_followed_ones_that_name_it(three, net):
+    """A server's head relay: its own sites whatever their consent (it serves their heads anyway),
+    and a site elsewhere that accounts here follow only if that site's identity names the relay
+    (`coulomb.heads` among its services). Pings wake the accounts following it."""
+    world, alice, bob, carol, _ = three
+    followed = []  # (what the web front end says accounts here follow)
+    t = ag.TrustedSet(local=lambda: [(bob.iid, [world.url("bob")])], followed=lambda: list(followed))
+    agg = ag.Aggregator(t, world.fetcher)
+    key = SigningKey.generate()
+    relay = net.add("https://relay.example/heads/", ag.Heads(key, agg))
+    woke = []
+    agg.on_head.append(woke.append)
+    assert agg.check_all() == [bob.iid] and woke == [bob.iid]  # (no consent: relayed, not indexed)
+    assert agg.indexed == set()
+
+    # carol is followed here, but her identity doesn't name the relay: left alone (an hour)
+    followed.append((carol.iid, [world.url("carol")]))
+    agg._members_at = None
+    assert agg.check_all() == [] and agg.asked_lately(carol.iid)
+    assert call(net, relay, "ping", {"iid": carol.iid}) is False
+    world.fetcher.log.clear()
+    agg.check_all()
+    assert not [u for u in world.fetcher.log if u.startswith(world.url("carol"))]
+
+    # she names it: relayed (not indexed, although she consents: only followed here), and her
+    # pings come through, waking her followers
+    carol.set_services([{"kind": "coulomb.heads", "url": relay["url"], "key": key.public}])
+    world.build_publish(carol, "carol")
+    agg.unnamed.clear()
+    woke.clear()
+    assert agg.check_all() == [carol.iid] and woke == [carol.iid] and carol.iid not in agg.indexed
+    carol.create({"type": POST, "text": "news"})
+    world.build_publish(carol, "carol")
+    assert call(net, relay, "ping", {"iid": carol.iid}) is True
+    agg.pool.submit(lambda: None).result()
+    assert woke == [carol.iid, carol.iid]
+    got = call(net, relay, "changes", {"cursor": 0})
+    assert {decode(h)["id"] for h in got["heads"]} == {bob.iid, carol.iid}
+
+    # alice isn't followed here: her pings are refused, naming the relay or not
+    alice.set_services([{"kind": "coulomb.heads", "url": relay["url"], "key": key.public}])
+    world.build_publish(alice, "alice")
+    assert call(net, relay, "ping", {"iid": alice.iid}) is False
+
+
+def test_sources_a_relay_doesnt_carry_are_read_directly_each_time(three, net):
+    world, alice, bob, _carol, _ = three
+    dave = world.identity("dave")
+    dave.follow(alice.iid, [world.url("alice")], [ALL])
+    dave.follow(bob.iid, [world.url("bob")], [ALL])
+    agg = _agg(world, ("alice", alice))
+    relay = net.add("https://relay.example/heads/", ag.Heads(SigningKey.generate(), agg))
+    agg.check_all()
+    ag.relay_sync(dave.store, net, relay, world.fetcher)
+    ag.relay_sync(dave.store, net, relay, world.fetcher)  # (alice's first direct check: then hourly)
+    news = bob.create({"type": POST, "text": "bob again"})
+    world.build_publish(bob, "bob")
+    alice.create({"type": POST, "text": "alice again"})
+    world.build_publish(alice, "alice")  # (published, but the relay hasn't looked yet)
+    world.fetcher.log.clear()
+    out = ag.relay_sync(dave.store, net, relay, world.fetcher)
+    assert news in out[bob.iid].added  # (not carried: read as without a relay)
+    assert alice.iid not in out and not [u for u in world.fetcher.log if u.startswith(world.url("alice"))]

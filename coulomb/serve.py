@@ -703,7 +703,8 @@ CONFIG = {
          "key": ("key", str), "signing": ("signing", str), "open": ("open", bool), "tenants": ("tenant", list),
          "owners": ("owner", list),
          "trust_proxy": ("trust_proxy", bool), "workers": ("workers", int)},
-    "host": {"open_signup": ("open_signup", bool), "quota_mb": ("quota_mb", int), "cdn": ("cdn", str)},
+    "host": {"open_signup": ("open_signup", bool), "quota_mb": ("quota_mb", int), "cdn": ("cdn", str),
+             "relay_followers": ("relay_followers", int)},
     "web": {"enabled": ("web", bool), "dir": ("web_dir", str), "remember_days": ("web_remember_days", int),
             "apps": ("web_apps", list), "browser_device": ("web_browser_device", bool),
             "public": ("web_public", bool), "noindex": ("web_noindex", bool),
@@ -883,8 +884,9 @@ def parse_args(argv=None):
                                                "store inside (delete DIR to start over)")
     p.add_argument("--invite", action="append", default=[], metavar="NAME",
                    help="print an invite for a site called NAME (repeatable; with the host role)")
-    p.add_argument("--roles", default="all", help="comma-separated: " + ", ".join(ROLES) + ", or all; and "
-                   "the aggregation roles " + ", ".join(AGG_ROLES) + " (only when named, e.g. all,heads)")
+    p.add_argument("--roles", default="all", help="comma-separated: " + ", ".join(ROLES) + ", or all (with "
+                   "the head relay, for this server's sites); and the aggregation roles " + ", ".join(AGG_ROLES)
+                   + " (only when named, e.g. all,query)")
     p.add_argument("--key", help="the server's signing key, created if missing (default: service.key beside "
                                  "a sqlite store; none is kept with memory:)")
     p.add_argument("--signing", choices=["classic", "standard", "all"],
@@ -961,6 +963,9 @@ def parse_args(argv=None):
     p.add_argument("--web-pyodide", metavar="URL", default=None,
                    help="where --web-browser-device pages load Pyodide from (a URL ending in /; default: jsDelivr, its files checked against pinned hashes)")
     p.add_argument("--quota-mb", type=int, default=1024, help="bytes per site on the content host, in MB")
+    p.add_argument("--relay-followers", type=int, default=1, metavar="N",
+                   help="the head relay also carries a site elsewhere that names it once N accounts here "
+                        "follow it (0: only this server's sites)")
     p.add_argument("--tenant", action="append", default=[], metavar="ID=URL",
                    help="serve this identity (found at URL); repeatable")
     p.add_argument("--host", default="127.0.0.1", help="the address to listen on (0.0.0.0: every interface)")
@@ -1082,7 +1087,7 @@ def build(a) -> dict[str, Service]:
     from .loopback import LoopFetcher
 
     names = [r.strip() for r in a.roles.split(",") if r.strip()]
-    roles = tuple(dict.fromkeys(x for r in names for x in (ROLES if r == "all" else (r,))))
+    roles = tuple(dict.fromkeys(x for r in names for x in ((*ROLES, "heads") if r == "all" else (r,))))
     tenants = []
     for t in a.tenant:
         iid, _, url = t.partition("=")
@@ -1110,6 +1115,9 @@ def build(a) -> dict[str, Service]:
 
         trusted = TrustedSet.parse(a.trust, a.trust_seed, a.trust_hops, a.trust_list, a.block,
                                    block_lists=a.block_list, labelers=a.labeler, drop=a.drop_label)
+        if "host" in roles and not ({"query", "cache"} & set(roles)) and not (trusted.explicit or trusted.hops
+                                                                               or trusted.lists):
+            a.trust_local = True  # (the head relay alone, as "all" has it: this server's own sites)
         local = a.trust_local and "host" in roles
         if not (trusted.explicit or trusted.hops or trusted.lists or local):
             raise SystemExit("coulomb-serve: the aggregation roles need --trust, --trust-seed, --trust-list or "
@@ -1138,6 +1146,14 @@ def build(a) -> dict[str, Service]:
     if agg is not None and a.trust_local and "/host" in out:
         host = out["/host"]
         agg.trusted.local = lambda: [(s["iid"], [host.site_url(s["name"])]) for s in host.sites() if s["published"]]
+
+        def changed(name: str):  # (a site here published: relayed now, not at the next round's check)
+            site = host._site_of_name(name)
+            if site is not None:
+                agg.hint(site["iid"])
+        host.on_change.append(changed)
+    if agg is not None:
+        agg.followers_min = max(0, getattr(a, "relay_followers", 1))  # (the web front end gives who's followed)
     return out
 
 

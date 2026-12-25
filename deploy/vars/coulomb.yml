@@ -26,6 +26,7 @@ coulomb_config_base:
     open_signup: "{{ coulomb_open_signup | bool }}"
     quota_mb: "{{ coulomb_quota_mb | int }}"
     cdn: "{{ coulomb_cdn }}"
+    relay_followers: "{{ coulomb_relay_followers | int }}"
   web:
     enabled: "{{ coulomb_web | bool }}"
     dir: "{{ coulomb_state }}/web"

@@ -572,6 +572,7 @@ class Web:
         self._by_mailbox: dict[bytes, str] = {}  # (push mailbox -> account name)
         self._by_site: dict[str, set[str]] = {}  # (site here -> names of the accounts following it)
         self._indexed: dict[str, tuple[bytes | None, frozenset[str]]] = {}  # (name -> its mailbox, sites)
+        self._follows: dict[str, dict[bytes, list[str]]] = {}  # (name -> who it follows elsewhere, where)
         # signed-in accounts closed for now (Web.sweep): name -> {"synced", "woken"}; opened to sync
         self._closed: dict[str, dict] = {}
         self._waking: set[str] = set()
@@ -582,10 +583,17 @@ class Web:
             self.roles["/push"].on_mailbox.append(self._mailbox_woken)
         if self.host is not None:
             self.host.on_change.append(self._site_changed)
+        agg = getattr(self.roles.get("/heads"), "agg", None)  # (the head relay: sites elsewhere that ping it)
+        if agg is not None:
+            if agg.followers_min > 0:
+                agg.trusted.followed = lambda: self.followed(agg.followers_min)
+            agg.on_head.append(self._head_changed)
         if bus is not None:  # (and the other workers, whose accounts they may be)
             if isinstance(self.roles.get("/push"), Push):
                 self.roles["/push"].on_mailbox.append(lambda mid: bus.publish("mailbox", mid.hex()))
             self.host.on_change.append(lambda name: bus.publish("site", name))
+            if agg is not None:
+                agg.on_head.append(lambda iid: bus.publish("head", iid.hex()))
         if placement is not None:
             placement.start(on_fenced=self._fenced)
         self.background = background  # (False: tests; long work done while they wait)
@@ -811,6 +819,8 @@ class Web:
                         self._mailbox_woken(bytes.fromhex(key))
                     elif topic == "site":
                         self._site_changed(key)
+                    elif topic == "head":
+                        self._head_changed(bytes.fromhex(key))
                 except ValueError:
                     pass
         if now - self._swept >= SWEEP_S:
@@ -874,6 +884,33 @@ class Web:
             elif not (self.host.resolve(n) == name and acct.syncing):  # (not its own publish, from this sync)
                 self._wake(acct)
 
+    def followed(self, least: int) -> list[tuple[bytes, list[str]]]:
+        """Identities elsewhere that at least `least` accounts here follow, with where they are
+        (what the head relay may carry, if they name it)."""
+        with self._index:
+            counts: dict[bytes, int] = {}
+            where: dict[bytes, list[str]] = {}
+            for follows in self._follows.values():
+                for iid, locs in follows.items():
+                    counts[iid] = counts.get(iid, 0) + 1
+                    where.setdefault(iid, locs)
+        return [(iid, where[iid]) for iid, n in counts.items() if n >= least]
+
+    def _head_changed(self, iid: bytes):
+        """The head relay saw `iid` publish (pinged, or checked): the accounts here following
+        it sync now. (Its sites here wake them already, through `_site_changed`.)"""
+        with self._index:
+            names = [n for n, f in self._follows.items() if iid in f]
+            for n in names:
+                if n in self._closed:
+                    self._closed[n]["woken"] = True
+        for n in names:
+            acct = self.accounts.get(n)
+            if acct is None:
+                self._kick.set()
+            else:
+                self._wake(acct)
+
     def _sync_closed(self, name: str):
         """(A waker thread.) A closed account woken or due: opened with a sign-in's key,
         synced (notifications go out), and closed again unless a page came meanwhile."""
@@ -909,6 +946,7 @@ class Web:
     def _forget(self, name: str):
         """(Under _index.) Its wake-ups no longer matter here: not open, not signed in."""
         self._closed.pop(name, None)
+        self._follows.pop(name, None)
         mailbox, local = self._indexed.pop(name, (None, frozenset()))
         if mailbox is not None and self._by_mailbox.get(mailbox) == name:
             del self._by_mailbox[mailbox]
@@ -932,7 +970,12 @@ class Web:
                                 for sub in subscriptions(acct.p.repo.store).values() for loc in sub["locations"]
                                 if prefix and loc.startswith(prefix)}}
         name = acct.name
+        subs = subscriptions(acct.p.repo.store)
+        here = {self.host.sites_url, self.public + "s/"} if self.host is not None else set()
+        elsewhere = {iid: list(sub["locations"]) for iid, sub in subs.items()
+                     if not any(loc.startswith(tuple(here)) for loc in sub["locations"])}
         with self._index:
+            self._follows[name] = elsewhere
             had, had_local = self._indexed.get(name, (None, frozenset()))
             if had != mailbox:
                 if had is not None and self._by_mailbox.get(had) == name:
