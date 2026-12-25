@@ -732,7 +732,8 @@ class GitHubTarget:
 
     `one_commit`: a publish round's files go in one commit (each is a Pages build), and its
     confirmed deletions in the next round's (coulomb.repo.push_round) -- a round of their own
-    if none comes within `deletes_wait` seconds (a deleted post's page doesn't stay up).
+    if none comes within `deletes_wait` seconds: (pages, files, e.g. a deleted post's page, that
+    don't stay up), else (internal files nobody links to: superseded objects).
 
     Puts and deletes are staged; one commit carries them (blobs, a tree on the
     previous tree, a commit, a fast-forward ref update). `put_if` makes the
@@ -745,7 +746,7 @@ class GitHubTarget:
     is injectable (tests use an in-memory fake)."""
 
     one_commit = True
-    deletes_wait = 60.0
+    deletes_wait = (60.0, 3600.0)
 
     API = "https://api.github.com"
 

@@ -99,6 +99,19 @@ def test_views_and_actions(tmp_path, monkeypatch):
     assert "post/" + reply + ".html" not in gh.files() and len(gh.commits) == commits + 2
     lap.flush()
     assert len(gh.commits) == commits + 2  # (and then nothing)
+    # a post leaves only internal files to take out (superseded, linked from nowhere): they wait
+    # for the next post's commit, or an hour
+    lap.post(a, "and another")
+    lap.flush()
+    commits = len(gh.commits)
+    owed = lap.profile(a).repo.store.get_meta("deletes_owed:" + "github:alice/site@gh-pages/") or []
+    assert owed and all(p.startswith(layout.ROOT) for p in owed)
+    for wait, more in ((61, 0), (3601, 1)):
+        with monkeypatch.context() as m:
+            later = time.time() + wait
+            m.setattr("coulomb.repo.time.time", lambda later=later: later)
+            lap.flush()
+        assert len(gh.commits) == commits + more, wait
 
     # profile, with an avatar (stripped too): the header's (its picture from style.css)
     prof = lap.set_profile(a, "Alice A.", "sailing", avatar=b64(jpeg(1)))

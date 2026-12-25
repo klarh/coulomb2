@@ -64,12 +64,17 @@ def post(w: StaticWeb, route: str, published: bool = True, **form) -> str:
 
 
 def ticked(w: StaticWeb):
-    """The worker's background work until nothing saved is left to publish (a sync may come first)."""
-    for _ in range(3):
-        if w.state() != "ready" or not w.accounts["me"].p.status()["pending"]:
-            return
-        w.retry_at = 0.0
-        w.tick()
+    """The worker's background work until nothing saved is left to publish (a sync may come first;
+    no wait for more to go with it: BATCH_S)."""
+    was, w.batch_quiet, w.batch_most = (w.batch_quiet, w.batch_most), 0, 0
+    try:
+        for _ in range(3):
+            if w.state() != "ready" or not w.accounts["me"].p.status()["pending"]:
+                return
+            w.retry_at = 0.0
+            w.tick()
+    finally:
+        w.batch_quiet, w.batch_most = was
 
 
 def test_set_up_post_lock_unlock(tmp_path):
@@ -664,3 +669,24 @@ def test_one_commit_a_post_and_none_while_idle(tmp_path):
         w.retry_at = 0.0
         w.tick(now=10**10 + i * 5)
     assert len(gh.commits) == n
+
+    # posts a few seconds apart: one commit, once they've stopped for a while (BATCH_S)
+    t = 10**10 + 100
+    w.accounts["me"].synced = t + 10**6  # (no syncs in the way)
+    for i in range(3):
+        post(w, "post", published=False, text=f"quick {i}")
+        for _ in range(2):  # (the worker's ticks between them)
+            t += 2
+            w.tick(now=t)
+    assert len(gh.commits) == n
+    t += w.batch_quiet
+    w.tick(now=t)
+    assert len(gh.commits) == n + 1 and not w.accounts["me"].p.status()["pending"]
+    # and one that keeps on: out once the first has waited long enough
+    for i in range(20):
+        post(w, "post", published=False, text=f"steady {i}")
+        t += 5
+        w.tick(now=t)
+        if len(gh.commits) > n + 1:
+            break
+    assert len(gh.commits) == n + 2 and (i + 1) * 5 >= w.batch_most

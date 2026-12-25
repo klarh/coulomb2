@@ -2394,12 +2394,15 @@ class Repo:
         done = publish_journal(self.store, target, self.publishable_check(), puts=False)
         return {"confirmed": True, "deleted": done["deleted"]}
 
-    def deletes_due(self, name: str, wait: float, now: float | None = None) -> int:
+    def deletes_due(self, name: str, wait: tuple[float, float], now: float | None = None) -> int:
         """Confirmed deletions owed to one-commit target `name` (see `confirm_round`) that have
-        waited `wait` seconds for a round to go with: how many (they're a round's worth alone)."""
+        waited for a round to go with long enough to be one alone: `wait` = (for the site's own
+        files -- a deleted post's page --, for internal ones, layout.ROOT's, that nothing links
+        to). How many (0: not yet; they wait for the next round)."""
         owed = self.store.get_meta("deletes_owed:" + name) or []
-        at = self.store.get_meta("deletes_owed_at:" + name) or 0
-        return len(owed) if owed and (time.time() if now is None else now) - at >= wait else 0
+        waited = (time.time() if now is None else now) - (self.store.get_meta("deletes_owed_at:" + name) or 0)
+        pages = any(not p.startswith(layout.ROOT) for p in owed)
+        return len(owed) if owed and waited >= (wait[0] if pages else wait[1]) else 0
 
     def _owed_sent(self, key: str, owed: list):
         if owed:

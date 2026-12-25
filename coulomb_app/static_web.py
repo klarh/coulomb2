@@ -56,6 +56,8 @@ from .webpage import (
 SYNC_EVERY_S = 20  # a page open: fetch what's new this often
 IDLE_SYNC_S = 120  # (the tab hidden: the browser slows the worker anyway)
 RETRY_S = (5, 300)  # publishing that failed: tried again after this, doubling
+BATCH_S = (10, 60)  # changes published once quiet this long, or once the first has waited this long
+                    # (each publish to GitHub is a commit and a Pages build: a few posts, one of each)
 
 
 class _InlinePool:
@@ -353,6 +355,8 @@ class StaticWeb(Web):
         self.sess = Session("me", "static", b"")
         self.joining: dict | None = None  # (join_with_code's answer, shown until the grant comes)
         self.retry_at, self.backoff = 0.0, RETRY_S[0]
+        self.batch_quiet, self.batch_most = BATCH_S
+        self._changes: tuple | None = None  # (journal top, last change seen at, first pending at)
         self.here = here  # (this app's folder's address: its own files, to update it)
         self._source_url: str | None = None
         self.moved: str | None = None  # (a copy that moved into its site's app/ at Start: its address)
@@ -437,14 +441,26 @@ class StaticWeb(Web):
         every = self.sync_every if now - acct.seen < 60 else self.idle_every
         if now - acct.synced >= every:
             return {"wrote": True, "synced": self._sync(acct)}
-        if now >= self.retry_at and acct.p.status()["pending"]:
+        if now >= self.retry_at and acct.p.status()["pending"] and self._batched(acct, now):
             got = acct.p.flush()
+            self._changes = None
             if got["pending"] and got["retry"]:
                 self.retry_at, self.backoff = now + self.backoff, min(RETRY_S[1], self.backoff * 2)
             else:
                 self.retry_at, self.backoff = 0.0, RETRY_S[0]
             return {"wrote": True, "synced": 0}
         return {"wrote": False, "synced": 0}
+
+    def _batched(self, acct, now: float) -> bool:
+        """Whether what's pending is due out (BATCH_S): no change for `batch_quiet` seconds, or the
+        first unpublished one `batch_most` seconds old."""
+        top = acct.p.repo.store.q1("SELECT MAX(seq) FROM journal")[0] or 0
+        was = self._changes
+        if was is None:
+            self._changes = was = (top, now, now)
+        elif was[0] != top:
+            self._changes = was = (top, now, was[2])
+        return now - was[1] >= self.batch_quiet or now - was[2] >= self.batch_most
 
     # --- requests ---------------------------------------------------------------------------
 
