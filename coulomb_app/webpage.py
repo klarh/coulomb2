@@ -253,6 +253,8 @@ class Part:
 
     name = ""
     home = "/app/"  # its front page
+    routes: tuple[str, ...] = ()  # (the first segments of its pages' /app/<route>: installed from them, it's
+                                  # this projection's app, pwa.APPS)
 
     def __init__(self, web):
         self.web = web

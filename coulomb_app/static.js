@@ -8,7 +8,7 @@
 (() => {
   const A = window.coulombBase || "/";
   const ASSETS = new Set(["index.html", "404.html", "app.js", "emoji.js", "emoji.json", "style.css", "static.js",
-                          "worker.js", ".nojekyll", "version.json"]);
+                          "worker.js", ".nojekyll", "version.json", "sw.js"]);
   const tz = (() => { try { return Intl.DateTimeFormat().resolvedOptions().timeZone || ""; } catch { return ""; } })();
   const b64 = (u) => { let s = ""; for (let i = 0; i < u.length; i += 0x8000) s += String.fromCharCode(...u.subarray(i, i + 0x8000)); return btoa(s); };
   const unb64 = (s) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
@@ -63,7 +63,10 @@
 
   const toApp = (u) => "/app/" + u.pathname.slice(A.length) + u.search;
   const toPage = (p) => new URL(A + p.slice("/app/".length), location.href).href;
-  const asset = (u) => ASSETS.has(u.pathname.slice(A.length)) || u.pathname.endsWith(".zip");
+  const asset = (u) => {  // (the folder's own files: its manifests and icons too, pwa.APPS)
+    const name = u.pathname.slice(A.length);
+    return ASSETS.has(name) || name.endsWith(".zip") || /^[\w-]+\.(?:png|webmanifest)$/.test(name);
+  };
   const mine = (u) => u.origin === location.origin && u.pathname.startsWith(A) && !asset(u);
 
   // (links and forms to our folder; images and links to them, opened by the device: data-app-*)
@@ -169,6 +172,8 @@
     coulombApp.redraw();
   }
   connect();
+  // (installable: its manifest comes with each page, app.js; this keeps the files for when GitHub isn't there)
+  if ("serviceWorker" in navigator) navigator.serviceWorker.register(A + "sw.js", {scope: A}).catch(() => {});
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", start);
   else start();
 })();

@@ -31,6 +31,7 @@ import json
 import sys
 from pathlib import Path
 
+from . import pwa
 from .hosted import PYODIDE_CDN, STATIC, Web, _asset, pyodide_worker
 
 EVERY_S = 5  # (how often the worker does its background work: it decides what's due)
@@ -115,6 +116,11 @@ def files(base: str | None = None, pyodide: str = PYODIDE_CDN, apps=None, source
     out = {name: bundle, ".nojekyll": b"", "static.js": _asset("static.js")}
     for path in ("/app/style.css", "/app/emoji.js", "/app/emoji.json", "/app/app.js"):
         out[path[len("/app/"):]] = STATIC[path]()[1]
+    out["sw.js"] = _asset("static_sw.js")  # (installable: each projection an app, pwa.APPS)
+    for a in [a for a in pwa.APPS if apps is None or a in apps]:
+        out[pwa.manifest_name(a)] = pwa.manifest(a, "./")
+        for n in pwa.SIZES:
+            out[pwa.icon_name(a, n)] = pwa.icon(n, a)
     config = {"pyodide": pyodide.rstrip("/") + "/", "bundle": name, "every": EVERY_S}
     if apps is not None:
         from .static_web import APPS

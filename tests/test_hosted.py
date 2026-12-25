@@ -2425,7 +2425,7 @@ def test_sharing_a_link_to_the_app(server):
         a.post("/app/logout")
 
 
-def test_the_front_end_installs_as_an_app(server):
+def test_the_front_end_installs_as_an_app(server, tmp_path):
     """A manifest, icons, a service worker on every server, and an offline
     page: what it keeps is hashed files and that page, never a page itself."""
     import json as _json
@@ -2444,6 +2444,26 @@ def test_the_front_end_installs_as_an_app(server):
         status, png = a.get(i["src"])
         side = int(i["sizes"].split("x")[0])
         assert status == 200 and png[:8] == b"\x89PNG\r\n\x1a\n" and struct.unpack(">II", png[16:24]) == (side, side)
+    # each projection is an app of its own: its manifest on its pages, opening at its page, its icons
+    every = Server(tmp_path / "every", apps=("social", "chat", "gallery"))
+    b = Browser(every)
+    b.post("/app/signup", name="installer", password="12345678")
+    seen = set()
+    for path, app, start in (("/app/", "", "/app/"), ("/app/messages", "-chat", "/app/messages"),
+                             ("/app/gallery", "-gallery", "/app/gallery")):
+        _, page = b.get(path)
+        assert f"<link rel=manifest href=/app/manifest{app}.webmanifest crossorigin=use-credentials>" in page, path
+        assert f"<link rel=apple-touch-icon href=/app/icon{app}-180.png>" in page, path
+        m = _json.loads(b.get(f"/app/manifest{app}.webmanifest")[1])
+        assert m["start_url"] == start and m["scope"] == "/app/" and "id" not in m  # (its id: where it opens)
+        assert ("share_target" in m) == (app == "")  # (sharing makes a post: the social app's)
+        for i in m["icons"]:
+            status, png = b.get(i["src"])
+            assert status == 200 and png[:8] == b"\x89PNG\r\n\x1a\n" and i["src"].startswith(f"/app/icon{app}-")
+            seen.add(png)
+    assert len(seen) == 6 and len({_json.loads(b.get(f"/app/manifest{x}.webmanifest")[1])["name"]
+                                   for x in ("", "-chat", "-gallery")}) == 3
+    every.web.stop()
     status, sw = a.get("/app/sw.js")  # (without browser devices too)
     sw = sw.decode() if isinstance(sw, bytes) else sw
     style = re.search(r"/app/style\.css\?v=\w+", page).group(0)

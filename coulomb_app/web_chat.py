@@ -80,6 +80,7 @@ def _person_href(at: dict, h: str) -> str | None:
 class Chat(Part):
     name = "chat"
     home = "/app/messages"
+    routes = ("messages", "rooms", "groups")
 
     def nav(self, acct, sess) -> list[str]:
         return [nav_link("/app/messages", "Chat", "chat", acct.unread)]

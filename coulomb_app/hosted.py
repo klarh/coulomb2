@@ -3259,7 +3259,7 @@ class Web:
             meta += f"<meta name=coulomb-build content={self.build}>"
         page = (f"<!doctype html><html lang=en><head><meta charset=utf-8>{meta}"
                 f"<meta name=viewport content='width=device-width,initial-scale=1,interactive-widget=resizes-content'><title>{_e(title)} · Coulomb"
-                f"</title>{pwa.head()}<link rel=stylesheet href={_v('/app/style.css')}><script src={_v('/app/emoji.js')} defer></script><script src={_v('/app/kdf.js')} defer></script><script src={_v('/app/passkey.js')} defer></script><script src={_v('/app/app.js')} defer></script></head><body{f" class='app{body_class}' data-me='{_e(acct.name)}'" if acct is not None else " class='app visitor'" if visitor else ''}>{header}<main{' class=wide' if wide else ''}>{banner}{flash}{body}{footer}</main>"
+                f"</title>{pwa.head(self._installs_as())}<link rel=stylesheet href={_v('/app/style.css')}><script src={_v('/app/emoji.js')} defer></script><script src={_v('/app/kdf.js')} defer></script><script src={_v('/app/passkey.js')} defer></script><script src={_v('/app/app.js')} defer></script></head><body{f" class='app{body_class}' data-me='{_e(acct.name)}'" if acct is not None else " class='app visitor'" if visitor else ''}>{header}<main{' class=wide' if wide else ''}>{banner}{flash}{body}{footer}</main>"
                 f"</body></html>")
         return 200, dict(self.html_headers), page.encode()
 
@@ -3272,6 +3272,14 @@ class Web:
 
     def _circles_page(self) -> str:
         return "/app/circles" if self._part("social") or not self._part("gallery") else "/app/gallery/circles"
+
+    def _installs_as(self) -> str:
+        """Which projection this page's app is (pwa.APPS: installed from here, that one): the part
+        whose page it is, else the first (social, where there is one)."""
+        seg = current_path.get().removeprefix("/app/").split("/", 1)[0]
+        part = next((p for p in self.parts if seg in p.routes), None) or self._part("social") or \
+            (self.parts[0] if self.parts else None)
+        return part.name if part is not None and part.name in pwa.APPS else "social"
 
     def _spaces(self, acct: Account) -> tuple[list[dict], str | None, int]:
         """(the account's circles shown as spaces, the one this page is in, how
@@ -3531,9 +3539,9 @@ STATIC = {  # (public: needs no session)
     "/app/app.js": lambda: ("text/javascript; charset=utf-8", _asset("app.js")),
     "/app/kdf.js": lambda: ("text/javascript; charset=utf-8", _asset("kdf.js")),
     "/app/passkey.js": lambda: ("text/javascript; charset=utf-8", _asset("passkey.js")),
-    "/app/manifest.webmanifest": lambda: ("application/manifest+json", pwa.manifest()),
+    **{p: (lambda a=a: ("application/manifest+json", pwa.manifest(a))) for p, a in pwa.MANIFESTS.items()},
     "/app/offline": lambda: ("text/html; charset=utf-8", pwa.offline(_v("/app/style.css"))),
-    **{p: (lambda n=n: ("image/png", pwa.icon(n))) for p, n in pwa.ICONS.items()},
+    **{p: (lambda a=a, n=n: ("image/png", pwa.icon(n, a))) for p, (a, n) in pwa.ICONS.items()},
 }
 SCRIPT = _asset("emoji.js")
 

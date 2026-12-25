@@ -690,3 +690,24 @@ def test_one_commit_a_post_and_none_while_idle(tmp_path):
         if len(gh.commits) > n + 1:
             break
     assert len(gh.commits) == n + 2 and (i + 1) * 5 >= w.batch_most
+
+
+def test_each_part_installs_from_a_copy(tmp_path):
+    """A copy's folder has each projection's manifest and icons (addressed from the folder,
+    wherever it is) and a service worker; its pages link theirs (static.js points /app/ at it)."""
+    import json
+
+    from coulomb_app import static_build
+
+    got = static_build.files(apps=["social", "chat"])
+    m = json.loads(got["manifest-chat.webmanifest"])
+    assert m["start_url"] == "./messages" and m["scope"] == "./" and m["name"] == "Coulomb Chat"
+    assert all(i["src"].startswith("./icon-chat-") and i["src"][2:] in got for i in m["icons"])
+    assert json.loads(got["manifest.webmanifest"])["share_target"]["action"] == "./share"
+    assert "manifest-gallery.webmanifest" not in got and "sw.js" in got  # (only the parts it has)
+    assert {"sw.js", "icon-chat-180.png", "manifest-chat.webmanifest"} <= set(json.loads(got["version.json"])["files"])
+    roles, net, web = server()
+    w = browser(tmp_path / "b", web, net)
+    post(w, "setup/create", name="Alice", invite=invite_for(roles, BASE, "alice"), passphrase=PASS, again=PASS)
+    assert "<link rel=manifest href=/app/manifest-chat.webmanifest" in get(w, "/app/messages")
+    assert "<link rel=manifest href=/app/manifest.webmanifest" in get(w, "/app/")

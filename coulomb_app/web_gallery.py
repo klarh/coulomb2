@@ -170,6 +170,7 @@ def _pager(here: str, older, extra: str = "") -> str:
 class Gallery(Part):
     name = "gallery"
     home = HOME
+    routes = ("gallery",)
 
     def __init__(self, web):
         super().__init__(web)

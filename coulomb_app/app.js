@@ -410,6 +410,7 @@
     else if (oldRail) oldRail.remove();
     document.body.classList.toggle("spaces", doc.body.classList.contains("spaces"));
     document.title = doc.title;
+    installsAs(doc);
     const flash = takeFlash(newMain);
     if (how === "live") {
       if (sameChat(doc)) swapChat(oldMain, newMain, false);
@@ -1793,6 +1794,19 @@
   restore(document);
   previews(document);
   settle(location.hash);
+  // Which app installing from here gives (each projection is one: pwa.APPS): the page's manifest,
+  // icons and name, kept in step as pages change in place.
+  function installsAs(doc) {
+    for (const sel of ["link[rel=manifest]", "link[rel=icon]", "link[rel=apple-touch-icon]",
+                       "meta[name=apple-mobile-web-app-title]"]) {
+      const want = doc.head && doc.head.querySelector(sel);
+      if (!want) continue;
+      const have = document.head.querySelector(sel);
+      if (!have) document.head.append(want.cloneNode());
+      else if (have.outerHTML !== want.outerHTML) have.replaceWith(want.cloneNode());
+    }
+  }
+
   // (installable, and the offline page: sw.js; the static app has its own worker)
   if (!window.coulombBase && "serviceWorker" in navigator) navigator.serviceWorker.register("/app/sw.js", {scope: "/app/"});
   if ($("header.site nav")) listen.start();  // (signed in)
