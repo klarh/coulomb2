@@ -90,9 +90,29 @@ def test_the_sending_runs_elsewhere_after_being_marked_done(world, alice):
     jobs = []
     alice.syndicate(spawn=jobs.append)
     assert alice.sent == [] and len(jobs) == 1  # (the account's thread doesn't wait on the sites)
-    assert alice.syndicate(spawn=jobs.append) == {"pinged": False, "sent": 0, "failed": 0} and len(jobs) == 1
+    alice.syndicate(spawn=jobs.append)
+    assert len(jobs) == 1  # (one run at a time)
+    alice._syndicating = None  # (a restart, before it ran: what was due is still kept, and goes)
+    alice.syndicate(spawn=jobs.append)
+    jobs[1]()
+    wm = world.url("bob") + "wm"
+    assert [u for u, _ in alice.sent] == ["https://hub.example/", "https://hub.example/", wm]
+    alice.sent.clear()
+    alice.syndicate(spawn=jobs.append)  # (done: taken off, the hub's feed noted)
+    assert len(jobs) == 2 and alice.sent == []
+
+
+def test_a_hub_that_failed_is_pinged_again(world, alice, monkeypatch):
+    real = syndication.http_request
+    alice.set_syndication("https://hub.example/")
+    monkeypatch.setattr(syndication, "http_request", lambda *a, **k: (503, b""))
+    alice.post("hello")
+    world.publish_app(alice, "alice")
+    monkeypatch.setattr(syndication, "http_request", real)
+    jobs = []
+    alice.syndicate(spawn=jobs.append)
     jobs[0]()
-    assert [u for u, _ in alice.sent] == ["https://hub.example/", "https://hub.example/", world.url("bob") + "wm"]
+    assert [u for u, _ in alice.sent] == ["https://hub.example/"] * 2
 
 
 def test_a_failed_send_never_fails_the_publish(world, alice, monkeypatch):

@@ -81,11 +81,18 @@ AGGREGATE_CHOICES = (("", "Off"), ("index", "Index my posts"), ("serve", "Index 
 WEB = sys.platform == "emscripten"
 
 
-def _spawn(fn):
-    """Run `fn` on a thread of its own (network work no account should wait on)."""
-    import threading
+SYNDICATE_THREADS = 4  # (open-web sending, every account's: one run each at a time, on these)
+_pool = None
 
-    threading.Thread(target=fn, daemon=True, name="syndicate").start()
+
+def _spawn(fn):
+    """Run `fn` on the process's few syndication threads (network work no account should wait on)."""
+    global _pool
+    if _pool is None:
+        from concurrent.futures import ThreadPoolExecutor
+
+        _pool = ThreadPoolExecutor(max_workers=SYNDICATE_THREADS, thread_name_prefix="syndicate")
+    _pool.submit(fn)
 
 
 SPAWN = None if WEB else _spawn  # (the app with no server: its one thread does it, as before)

@@ -80,6 +80,7 @@ from .views import HEADER, RANK_TABLE, make_engine, post_path
 
 DAY_MS = 86_400_000
 QUEUE, QUEUE_MAX = "syndication.queue", 5000  # post pages written or removed since the last send: {path: "live" | "gone"}
+SENDING, SENDING_MAX = "syndication.sending", 500  # webmentions due, kept until tried: [[post address, [pages]]]
 KEPT = keep.Kind("public_text", "Posts you follow", False, sizes=False)  # (a time window read of each follow)
 MORE_TTL_S = 300  # replies from people not followed (an aggregator's): kept this long
 NOTIFY_RELS = ("reply", "quote", "mention", "like", "repost", "react", "follow")
@@ -658,15 +659,23 @@ class Microblog:
         """After a publish: ping the hub if the feed changed, and send webmentions
         for public posts written or edited since the last ones sent, to the pages
         a post links to or acts on (`mentions`). Best effort: what fails is logged ({"pinged",
-        "sent", "failed"}). O(posts changed). `spawn(fn)`: runs the network half (the hub's ping,
-        each page's endpoint found and its webmention sent) elsewhere, so the account's thread
-        never waits on other sites; what's due is marked done here first (and `out` isn't filled)."""
+        "sent", "failed"}). O(posts changed).
+
+        `spawn(fn)`: runs the network half (the hub's ping, each page's endpoint found and its
+        webmention sent) elsewhere, so the account's thread never waits on other sites -- one
+        run at a time; `out` isn't filled. What's to send is kept (SENDING) until it's been
+        tried, so a restart sends it then; the hub counts as pinged once it answered."""
         import sys
 
         log = log or (lambda m: print(f"syndication: {m}", file=sys.stderr))
+        out = {"pinged": False, "sent": 0, "failed": 0}
+        job = getattr(self, "_syndicating", None)
+        if job is not None:
+            if not job["done"]:
+                return out  # (one at a time: what's new goes with the next)
+            self._syndicated(job)
         s = self.settings()["syndication"]
         base = self.store.config("microblog.base_url")
-        out = {"pinged": False, "sent": 0, "failed": 0}
         if not base or not s:
             return out
         allow = getattr(self.fetcher, "allow", None)
@@ -676,7 +685,7 @@ class Microblog:
             digest = hashlib.sha256(self.engine.get("microblog.atom@1", None).encode()).hexdigest()
             if self.store.state("syndication.feed") != digest:
                 hub = s["websub"]
-        sends: list[tuple[str, list[str]]] = []  # (a post's address, the pages it names)
+        sends = list(self.store.state(SENDING) or [])  # ([a post's address, the pages it names]; kept till tried)
         if s.get("mentions"):
             upto = self.store.state("syndication.sent_upto", 0)
             live = []
@@ -693,40 +702,58 @@ class Microblog:
             for e in sorted(live, key=lambda e: e.entry["m"]):
                 web = web_of(e.record)
                 links = syndication.links_in(str(e.record.get("text", "")))
-                sends.append((base + post_path(e.id), list(dict.fromkeys(([web["url"]] if web else []) + links))))
+                targets = list(dict.fromkeys(([web["url"]] if web else []) + links))
+                if targets:
+                    sends.append([base + post_path(e.id), targets])
                 upto = max(upto, e.entry["m"])
+            sends = sends[-SENDING_MAX:]
+            self.store.set_state(SENDING, sends or None)
             self.store.set_state("syndication.sent_upto", upto)
             self.store.set_state(QUEUE, None)
+        if not hub and not sends:
+            return out
         fetcher = self.fetcher
+        job = {"done": False, "digest": None, "tried": 0}
 
         def network():
-            if hub:
-                try:
-                    syndication.ping_hub(hub, [base + "feed.xml", base + "feed.json"], allow)
-                    out["pinged"] = True
-                    if spawn is None:
-                        self.store.set_state("syndication.feed", digest)
-                except FetchError as e:
-                    log(f"hub: {e}")
-            for source, targets in sends:
-                for target in targets:
-                    endpoint = syndication.discover(target, fetcher)
-                    if not endpoint:
-                        continue
+            try:
+                if hub:
                     try:
-                        syndication.send(source, target, endpoint, allow)
-                        out["sent"] += 1
-                    except FetchError as ex:
-                        out["failed"] += 1
-                        log(f"webmention to {target}: {ex}")
+                        syndication.ping_hub(hub, [base + "feed.xml", base + "feed.json"], allow)
+                        out["pinged"], job["digest"] = True, digest
+                    except FetchError as e:
+                        log(f"hub: {e}")
+                for source, targets in sends:
+                    for target in targets:
+                        endpoint = syndication.discover(target, fetcher)
+                        if not endpoint:
+                            continue
+                        try:
+                            syndication.send(source, target, endpoint, allow)
+                            out["sent"] += 1
+                        except FetchError as ex:  # (tried: not again, as ever)
+                            out["failed"] += 1
+                            log(f"webmention to {target}: {ex}")
+                    job["tried"] += 1
+            finally:
+                job["done"] = True
 
-        if spawn is None or not (hub or any(t for _, t in sends)):
+        if spawn is None:
             network()
-            return out
-        if hub:
-            self.store.set_state("syndication.feed", digest)  # (sent once, elsewhere: a failure is logged)
-        spawn(network)
+            self._syndicated(job)
+        else:
+            self._syndicating = job
+            spawn(network)
         return out
+
+    def _syndicated(self, job: dict):
+        """(The account's thread.) What a finished run did, kept: the feed the hub was told of,
+        and the sends it tried taken off SENDING."""
+        self._syndicating = None
+        if job["digest"]:
+            self.store.set_state("syndication.feed", job["digest"])
+        if job["tried"]:
+            self.store.set_state(SENDING, (self.store.state(SENDING) or [])[job["tried"]:] or None)
 
     def set_labeling(self, on: bool):
         """Offer a Label action on others' posts and accounts (I'm a labeler)."""

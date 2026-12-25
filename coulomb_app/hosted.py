@@ -213,6 +213,9 @@ PRIVATE_OPS = {"lease": "_op_lease", "chunks": "_op_chunks", "feed": "_op_feed",
 MOVED = {"profile": "/app/settings/profile", "devices": "/app/settings/devices"}  # (old settings pages)
 
 
+CARD_ROUTES = ("post", "elsewhere")  # (the actions that post about a page elsewhere: its card read first)
+
+
 def _card_first(acct, form: dict) -> dict | None:
     """The card of the page a link post (or a reply or quote of a page elsewhere) is about,
     fetched now, on the request's thread, into the cache posting then reads it from
@@ -1423,7 +1426,8 @@ class Web:
                     acct.publish_soon(self.publish_delay)  # (saved: it goes out after the page is served)
             return out
 
-        _card_first(acct, form)  # (the page a link post is about, read here: the account's thread never waits on it)
+        if route in CARD_ROUTES and not acct.page_device and not (cid and self._done_before(acct.name, cid)):
+            _card_first(acct, form)  # (the page a link post is about, read here: the account's thread never waits on it)
         got = acct.run(act)
         if whose[route] is not None:
             whose[route].acted(route, form, acct)
