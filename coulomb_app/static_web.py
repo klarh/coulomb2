@@ -351,6 +351,12 @@ class StaticWeb(Web):
                 client.parts.append(gallery.Gallery)
         self.parts.append(Publish(self))
         self.sync_every, self.idle_every = SYNC_EVERY_S, IDLE_SYNC_S
+        from coulomb.services import HttpNet
+
+        from .relays import Relays
+
+        # (the head relays carrying whom it follows: read while a page is open; no wake-ups here)
+        self.relays = Relays(self.net or HttpNet(timeout=10), self.fetcher, None, every=(SYNC_EVERY_S, IDLE_SYNC_S))
         self.accounts: dict[str, Account] = {}
         self.sess = Session("me", "static", b"")
         self.joining: dict | None = None  # (join_with_code's answer, shown until the grant comes)
@@ -417,7 +423,12 @@ class StaticWeb(Web):
         acct.about = acct.p.about()
 
     def _reindex(self, acct: Account):
-        pass  # (the server's index of mailboxes and sites; none here)
+        """(After a sync.) Whom it follows, for the relays carrying them."""
+        from coulomb.sync import subscriptions
+
+        store = acct.p.repo.store
+        self.relays.set_follows("me", {iid: list(sub["locations"]) for iid, sub in subscriptions(store).items()},
+                                store.authority)
 
     def tick(self, now: float | None = None) -> dict:
         """Background work, every few seconds: fetch what's new when it's due,
@@ -438,8 +449,13 @@ class StaticWeb(Web):
         if st != "ready":
             return {"wrote": False, "synced": 0}
         acct = self.accounts["me"]
-        every = self.sync_every if now - acct.seen < 60 else self.idle_every
-        if now - acct.synced >= every:
+        active = now - acct.seen < 60
+        for url in self.relays.due(active, now):
+            if self.relays.read(url, now):
+                acct.woken = True  # (someone followed published: fetched now, not at the next poll)
+        every = self.sync_every if active else self.idle_every
+        if acct.woken or now - acct.synced >= every:
+            acct.woken = False
             return {"wrote": True, "synced": self._sync(acct)}
         if now >= self.retry_at and acct.p.status()["pending"] and self._batched(acct, now):
             got = acct.p.flush()

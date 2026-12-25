@@ -956,6 +956,7 @@ class Profile(ChatAPI, MicroblogAPI, GalleryAPI):
                     self.repo.dm.wake_pending()
                 except Exception:  # noqa: BLE001, S110 -- a wake-up is only a hint; they'll poll
                     pass
+                self.ping_relays()
         if home_ok and self._pending(home) == 0:
             self.chat.rooms.announce()  # (what I said in rooms is on my site now: point the rooms at it)
             try:
@@ -971,6 +972,57 @@ class Profile(ChatAPI, MicroblogAPI, GalleryAPI):
                 continue
             self._attempt(d, offline, lambda d=d: self.repo.publish(self.target(d)))
         return self.status()
+
+    def ping_relays(self) -> int:
+        """Tell the head relays this identity names (`coulomb.heads` services) that it published:
+        the head's seq, once each, so a relay looks until its host serves it (a GitHub Pages build
+        is a minute or so behind the commit) and wakes the servers reading it. Best effort: a
+        relay that isn't told finds out at its next check. How many were told."""
+        relays = [s for s in self.repo.authority.services if s["kind"] == "coulomb.heads"]
+        cp = self.repo.store.latest_checkpoint(self.repo.iid, "mine")[0] if relays else None
+        if cp is None or cp["seq"] <= (self.repo.store.get_meta("relays_pinged") or 0):
+            return 0
+        from coulomb.services import HttpNet, call
+
+        net, told = self.client.service_net or HttpNet(timeout=10), 0
+        for s in relays:
+            try:
+                told += bool(call(net, {"url": s["url"], "key": s["key"]}, "ping",
+                                  {"iid": self.repo.iid, "seq": cp["seq"]}))
+            except Exception:  # noqa: BLE001, S112 -- a hint; the relay checks anyway
+                continue
+        self.repo.store.set_meta("relays_pinged", cp["seq"])
+        return told
+
+    @api(read_only=True, needs="read")
+    def relay(self) -> str | None:
+        """The head relay this identity names, if any (its address)."""
+        return next((s["url"] for s in self.repo.authority.services if s["kind"] == "coulomb.heads"), None)
+
+    @api(needs="settings")
+    def set_relay(self, url: str | None) -> str | None:
+        """Name a server's head relay in this identity (`url`: the server's address; "" or None:
+        none), so servers reading it hear at once when this publishes -- the server carries it
+        once enough of its accounts follow it."""
+        import json as _json
+
+        from coulomb.ids import unb32
+
+        keep = [s for s in self.repo.authority.services if s["kind"] != "coulomb.heads"]
+        if url and url.strip():
+            base = url.strip()
+            if "://" not in base:
+                base = "https://" + base
+            base = base.split("/.well-known/")[0].rstrip("/") + "/"
+            try:
+                info = _json.loads(self.client.fetcher.get(base + ".well-known/coulomb.json") or b"null")
+                heads, key = info["roles"]["heads"], unb32(info["key"])
+            except (ValueError, KeyError, TypeError, FetchError):
+                raise ValueError("No relay found there.") from None
+            keep.append({"kind": "coulomb.heads", "url": heads, "key": key})
+        self.repo.set_services(keep)
+        self.repo.store.set_meta("relays_pinged", 0)
+        return self.relay()
 
     def _attempt(self, d: dict, offline: bool, fn) -> bool:
         if offline:

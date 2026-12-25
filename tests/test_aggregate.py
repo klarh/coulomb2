@@ -580,3 +580,74 @@ def test_sources_a_relay_doesnt_carry_are_read_directly_each_time(three, net):
     out = ag.relay_sync(dave.store, net, relay, world.fetcher)
     assert news in out[bob.iid].added  # (not carried: read as without a relay)
     assert alice.iid not in out and not [u for u in world.fetcher.log if u.startswith(world.url("alice"))]
+
+
+def test_a_ping_naming_a_head_not_served_yet_is_looked_for_again(three, net, monkeypatch):
+    """A GitHub site pings as it commits; Pages serves it a minute or so later: the relay looks
+    again a few times, until it's there."""
+    world, alice, _bob, _carol, _ = three
+    monkeypatch.setattr(ag, "WAKE_EVERY_S", 0)
+    agg = _agg(world, ("alice", alice))
+    heads = ag.Heads(SigningKey.generate(), agg)
+    relay = net.add("https://relay.example/heads/", heads)
+    later = []
+    heads.later = lambda delay, fn: later.append((delay, fn))
+    agg.check_all()
+    seq = alice.store.latest_checkpoint(alice.iid)[0]["seq"]
+    woke = []
+    agg.on_head.append(woke.append)
+    assert call(net, relay, "ping", {"iid": alice.iid, "seq": seq + 1}) is True
+    agg.pool.submit(lambda: None).result()
+    assert woke == [] and [d for d, _ in later] == [ag.PING_WAITS_S[0]]  # (not there yet)
+    assert call(net, relay, "ping", {"iid": alice.iid, "seq": seq + 2}) is True  # (a second post meanwhile)
+    for text in ("one", "two"):
+        alice.create({"type": POST, "text": text})
+        world.build_publish(alice, "alice")  # ("Pages" serves both now)
+    later.pop()[1]()
+    agg.pool.submit(lambda: None).result()
+    assert woke == [alice.iid] and later == [] and heads.awaited == {}
+
+
+def test_a_server_reads_each_relay_once_and_is_woken_by_it(three, net):
+    from coulomb.services import Push
+    from coulomb.transport import POLITE
+    from coulomb_app.relays import Relays
+
+    world, alice, bob, _carol, _ = three
+    agg = _agg(world, ("alice", alice), ("bob", bob))
+    agg.trusted.local = lambda: [(bob.iid, [world.url("bob")])]  # (bob's site is on the relay's server)
+    heads = ag.Heads(SigningKey.generate(), agg, net=net)
+    heads.later = lambda delay, fn: fn()
+    relay = net.add("https://far.example/heads/", heads)
+    push = Push(SigningKey.generate())
+    net.add("https://here.example/push/", push)
+
+    class Auth:  # (alice's identity names the relay; bob's doesn't: his server runs one)
+        services = ({"kind": "coulomb.heads", "url": relay["url"], "key": relay["key"]},)
+
+    from coulomb.ids import b32
+
+    class Fetch:  # (bob's server says where its relay is)
+        def get(self, url, mutable=False):
+            assert url == "https://bob.example/.well-known/coulomb.json"
+            return ('{"roles": {"heads": "https://far.example/heads/"}, "sites": "https://bob.example/", '
+                    f'"key": "{b32(relay["key"])}"}}').encode()
+
+    rel = Relays(net, Fetch(), {"svc": push, "url": "https://here.example/push/"})
+    push.on_mailbox.append(rel.woken)
+    rel.set_follows("x", {alice.iid: [world.url("alice")], bob.iid: [world.url("bob")]},
+                    lambda iid: Auth if iid == alice.iid else None)
+    rel.set_follows("y", {alice.iid: [world.url("alice")]}, lambda iid: Auth if iid == alice.iid else None)
+    assert list(rel.relays) == [relay["url"]] and rel.followers(alice.iid) == ["x", "y"]
+    agg.check_all()
+    assert rel.due(active=True) == [relay["url"]]
+    assert rel.read(relay["url"]) == set()  # (first sight: nothing to say), and a wake token given
+    assert rel.relays[relay["url"]]["watched_at"] and rel.due(active=True) == []
+
+    POLITE.keep(world.url("alice") + "coulomb/x", 0, 200, b"old", {"cache-control": "max-age=600"})
+    alice.create({"type": POST, "text": "news"})
+    world.build_publish(alice, "alice")
+    agg.check_all()  # (the relay sees it, and wakes its watchers: this server)
+    assert rel.due(active=False) == [relay["url"]]
+    assert rel.read(relay["url"]) == {alice.iid}
+    assert POLITE.kept(world.url("alice") + "coulomb/x", 1, False) is None  # (asked for again)

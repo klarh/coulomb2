@@ -351,3 +351,44 @@ def test_only_admins_change_addresses(tmp_path):
         phone.add_location(p, "https://alice.example/")
     with pytest.raises(DestinationError):  # a shallow device can't fill a new destination
         phone.add_destination(p, {"kind": "dir", "path": str(tmp_path / "m")})
+
+
+def test_a_site_names_a_relay_and_pings_it_as_it_publishes(tmp_path):
+    """A GitHub site names a server's head relay (from the server's address), and each publish
+    tells it the new head's seq, once."""
+    from coulomb.crypto import SigningKey
+    from coulomb.ids import b32
+    from coulomb.services import Service, op
+
+    pings = []
+
+    class Relay(Service):
+        kind = "heads"
+
+        @op
+        def ping(self, req):
+            pings.append(req["args"])
+            return True
+
+    relay = Relay(SigningKey.generate())
+    srv = tmp_path / "srv"
+    (srv / ".well-known").mkdir(parents=True)
+    (srv / ".well-known" / "coulomb.json").write_text(json.dumps(
+        {"roles": {"heads": "https://relay.example/heads/"}, "key": b32(relay.key.public)}))
+    gh = FakeGitHub()
+    lap = Client(tmp_path / "lap", DirFetcher({"https://relay.example/": srv}), Net(gh))
+    lap.service_net = lambda url, body: relay.handle(body)
+    a = lap.create("Alice", LOC, [github(gh)])["id"]
+    lap.flush()
+    with pytest.raises(ValueError):
+        lap.set_relay(a, "nowhere.example")
+    assert lap.set_relay(a, "relay.example") == "https://relay.example/heads/"
+    assert lap.relay(a) == "https://relay.example/heads/"
+    lap.flush()
+    lap.post(a, "hello")
+    lap.flush()
+    seqs = [p["seq"] for p in pings]
+    assert len(seqs) == 2 and seqs[0] < seqs[1]  # (naming it was a publish too)
+    lap.flush()
+    assert len(pings) == 2  # (nothing new: not told again)
+    assert lap.set_relay(a, "") is None

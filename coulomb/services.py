@@ -204,7 +204,7 @@ class Service:
             except (ServiceError, FetchError, OSError, ValueError, KeyError, TypeError):
                 pass
 
-    def _watch(self, ns: str, prefix: str, wake, replaces=None) -> bool:
+    def _watch(self, ns: str, prefix: str, wake, replaces=None, most: int = 0) -> bool:
         """Register a wake token ({"url", "key", "token"} of a push service);
         `replaces`: the device's earlier token, dropped (it changed channel)."""
         if not (isinstance(wake, dict) and set(wake) == {"url", "key", "token"} and isinstance(wake["url"], str)
@@ -214,7 +214,7 @@ class Service:
         key = prefix + _h(wake["token"]).hex()
         if isinstance(replaces, bytes) and replaces != wake["token"]:
             self.kv.delete(ns, prefix + _h(replaces).hex())
-        if self.kv.get(ns, key) is None and self.kv.count(ns, prefix) >= WATCHERS_MAX:
+        if self.kv.get(ns, key) is None and self.kv.count(ns, prefix) >= (most or WATCHERS_MAX):
             raise ServiceError("too many wake tokens")
         self.kv.putc(ns, key, wake, WATCH_TTL_MS)
         return True

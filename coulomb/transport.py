@@ -266,6 +266,14 @@ class Polite:
                 return s
         return None
 
+    def expire(self, prefix: str):
+        """Told something under `prefix` changed (a relay said so): what's kept of it is asked
+        for again at the next read, poll or not (conditionally: the copy stays till then)."""
+        with self.lock:
+            for url, s in self.seen.items():
+                if url.startswith(prefix):
+                    s.at, s.fresh, s.unchanged = 0.0, 0.0, 0
+
     def validators(self, url: str) -> dict:
         with self.lock:
             s = self.seen.get(url)

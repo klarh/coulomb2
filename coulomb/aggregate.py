@@ -64,6 +64,9 @@ MEMBERS_EVERY_MS = 3_600_000  # how often the trusted set is worked out again
 HEADS_WINDOW_MS = 7 * 86_400_000  # the head relay's log of changes
 CHANGES_MAX = 500  # heads in one answer
 PING_EVERY_MS = 10_000  # per member
+PING_WAITS_S = (20, 40, 80, 160, 320)  # a ping naming a head not served yet (a Pages build): looked again after these
+WAKE_EVERY_S = 5  # the relay's watchers are woken at most this often (a change meanwhile: at the end of it)
+HEAD_WATCHERS_MAX = 4096  # wake tokens a head relay keeps (servers reading it)
 QUERY_MAX = 100
 SET_MAX = 10_000
 REVALIDATE_MS = 3_600_000  # a cached object is checked against its origin again after this
@@ -622,6 +625,10 @@ class Heads(Service):
         agg.heads = self
         agg.relay_key = key.public
         self._lock = threading.Lock()
+        self._waking = False  # (a wake-up is due at the end of the window: WAKE_EVERY_S)
+        self._woke_at = 0.0
+        self.awaited: dict[bytes, int] = {}  # member -> the seq a ping named, not seen yet
+        self.later = _later  # (delay seconds, fn): tests run them at once
 
     def record(self, iid: bytes, cp: dict, cpd: bytes):
         with self._lock:
@@ -635,6 +642,28 @@ class Heads(Service):
         self.kv.delete(self.NS, "h/" + iid.hex())
 
     def wake(self):
+        """Wake whoever watches (servers reading this relay): at most every WAKE_EVERY_S, a
+        change within that going out at its end."""
+        import time
+
+        with self._lock:
+            if self._waking:
+                return
+            wait = self._woke_at + WAKE_EVERY_S - time.monotonic()
+            if wait > 0:
+                self._waking = True
+            else:
+                self._woke_at = time.monotonic()
+        if wait > 0:
+            self.later(wait, self._wake_now)
+        else:
+            self._wake_all(self.NS, "w/")
+
+    def _wake_now(self):
+        import time
+
+        with self._lock:
+            self._waking, self._woke_at = False, time.monotonic()
         self._wake_all(self.NS, "w/")
 
     @op
@@ -668,35 +697,63 @@ class Heads(Service):
 
     @op
     def ping(self, req):
-        """A member published: check its head soon (rate-limited)."""
-        iid = req["args"].get("iid")
+        """A member published: check its head soon (rate-limited). `seq`: the head it published,
+        which its host may not serve yet (a GitHub Pages build takes a minute or so): looked for
+        again a few times (PING_WAITS_S) until it's there."""
+        iid, seq = req["args"].get("iid"), req["args"].get("seq")
         agg = self.agg
-        if not isinstance(iid, bytes) or agg.asked_lately(iid):
+        if not isinstance(iid, bytes) or agg.asked_lately(iid) or not (seq is None or isinstance(seq, int)):
             return False
         new = iid not in agg.members  # (followed here since the set was last worked out, perhaps)
         if new and not (agg.trusted.followed is not None and any(i == iid for i, _ in agg.trusted.followed())):
             return False
+        if seq is not None:
+            with self._lock:
+                if iid in self.awaited:  # (being looked for already: the newer seq is what's looked for now)
+                    self.awaited[iid] = max(self.awaited[iid], seq)
+                    return True
         if not self.kv.add(self.NS, "ping/" + iid.hex(), b"", PING_EVERY_MS):
             return False
-
-        def go():
-            from .transport import fresh
-
-            if new:
-                agg.refresh_members(force=True)
-            with fresh():  # (whatever the host said about caching its head: it says it changed)
-                if agg.check(iid):
-                    self.wake()
-        self.agg.submit(go)
+        if seq is not None:
+            with self._lock:
+                self.awaited[iid] = seq
+        self.agg.submit(self._look, iid, new, 0)
         return True
+
+    def _look(self, iid: bytes, new: bool, tries: int):
+        """(The aggregator's thread.) Check a pinged member's head now, past caches; if the seq
+        it named isn't there yet, again later."""
+        from .transport import fresh
+
+        agg = self.agg
+        if new:
+            agg.refresh_members(force=True)
+        with fresh():  # (whatever the host said about caching its head: it says it changed)
+            if agg.check(iid):
+                self.wake()
+        with self._lock:
+            want = self.awaited.get(iid)
+            if want is None:
+                return
+            cp = agg.index.latest_checkpoint(iid, "mine")[0]
+            if (cp is not None and cp["seq"] >= want) or tries >= len(PING_WAITS_S) or iid not in agg.members:
+                del self.awaited[iid]
+                return
+        self.later(PING_WAITS_S[tries], lambda: agg.submit(self._look, iid, False, tries + 1))
 
     @op
     def watch(self, req):
-        return self._watch(self.NS, "w/", req["args"].get("wake"))
+        return self._watch(self.NS, "w/", req["args"].get("wake"), most=HEAD_WATCHERS_MAX)
 
     @op
     def info(self, req):
         return self.agg.describe()
+
+
+def _later(delay: float, fn):
+    t = threading.Timer(delay, fn)
+    t.daemon = True
+    t.start()
 
 
 # --- the query service (C.A.3, 2) ------------------------------------------------------------

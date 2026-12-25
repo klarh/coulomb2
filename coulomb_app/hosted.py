@@ -579,6 +579,14 @@ class Web:
         self._waker = ThreadPoolExecutor(max_workers=WAKING_AT_ONCE, thread_name_prefix="web-wake")
         self._parts_at = 0.0
         self._swept = 0.0
+        from .relays import Relays
+
+        push = self.roles.get("/push")  # (other servers' head relays: read once for everyone here)
+        self.relays = Relays(self.net, self.fetcher,
+                             {"svc": push, "url": self.public + "push/"} if isinstance(push, Push) else None,
+                             here=self.public)
+        self._relay_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="web-relays")
+        self._relay_reading: set[str] = set()
         if isinstance(self.roles.get("/push"), Push):
             self.roles["/push"].on_mailbox.append(self._mailbox_woken)
         if self.host is not None:
@@ -606,6 +614,7 @@ class Web:
     def stop(self):
         self._stop.set()
         self._waker.shutdown(wait=False, cancel_futures=True)
+        self._relay_pool.shutdown(wait=False, cancel_futures=True)
         for acct in list(self.accounts.values()):
             acct.finish_publishing()
             acct.client = None  # (releases pages waiting for a change)
@@ -809,6 +818,11 @@ class Web:
                     if n not in self._waking and (c["woken"] or now - c["synced"] >= CLOSED_SYNC_S)]
             self._waking.update(wake)
         futs += [self._waker.submit(self._sync_closed, n) for n in wake]
+        active = any(now - a.seen < ACTIVE_S for a in list(self.accounts.values()))
+        for url in self.relays.due(active, now):
+            if url not in self._relay_reading:
+                self._relay_reading.add(url)
+                futs.append(self._relay_pool.submit(self._read_relay, url))
         if wait:
             for f in futs:
                 f.result()
@@ -847,8 +861,22 @@ class Web:
         acct.woken = True
         self._kick.set()
 
+    def _read_relay(self, url: str):
+        """(A relay thread.) What changed there: the accounts following it here sync now."""
+        try:
+            for iid in self.relays.read(url):
+                self._head_changed(iid)
+        finally:
+            self._relay_reading.discard(url)
+
     def _mailbox_woken(self, mid: bytes):
-        """This server's push service woke a mailbox: if it's an account's, sync it now."""
+        """This server's push service woke a mailbox: if it's an account's, sync it now (if it's
+        a relay's we gave a wake token, read that relay)."""
+        if self.relays.woken(mid):
+            push = self.roles["/push"]
+            push.kv.delete(push.NS, "m/" + mid.hex())
+            self._kick.set()
+            return
         with self._index:
             name = self._by_mailbox.get(mid)
             closed = self._closed.get(name) if name is not None else None
@@ -947,6 +975,7 @@ class Web:
         """(Under _index.) Its wake-ups no longer matter here: not open, not signed in."""
         self._closed.pop(name, None)
         self._follows.pop(name, None)
+        self.relays.forget(name)
         mailbox, local = self._indexed.pop(name, (None, frozenset()))
         if mailbox is not None and self._by_mailbox.get(mailbox) == name:
             del self._by_mailbox[mailbox]
@@ -974,6 +1003,7 @@ class Web:
         here = {self.host.sites_url, self.public + "s/"} if self.host is not None else set()
         elsewhere = {iid: list(sub["locations"]) for iid, sub in subs.items()
                      if not any(loc.startswith(tuple(here)) for loc in sub["locations"])}
+        self.relays.set_follows(name, elsewhere, acct.p.repo.store.authority)
         with self._index:
             self._follows[name] = elsewhere
             had, had_local = self._indexed.get(name, (None, frozenset()))
@@ -1331,6 +1361,7 @@ class Web:
             "archive/import": (lambda: self._import_archive(acct, form, files), None),
             "profile": (lambda: self._set_profile(acct, form, files), "Saved."),
             "aggregate": (lambda: p().set_aggregate(form.get("level") or None), "Saved."),
+            "relay": (lambda: p().set_relay(form.get("url") or None), "Saved."),
             "handles": (lambda: self._set_handles(acct, form), None),
             "labeler": (lambda: p().set_labeler(*self._who(form)), "Added."),
             "unlabeler": (lambda: p().set_labeler(form["identity"], on=False), "Removed."),
@@ -2550,7 +2581,8 @@ class Web:
         return (self._profile_form(acct, sess)
                 + f"<p class=muted>Your identity is {copyable(me['identity'])} and your site is "
                 f"{copyable(me['location'])}.</p>"
-                + self._handles_form(acct, sess) + self._consent_form(acct, sess) + self._open_web(acct, sess))
+                + self._handles_form(acct, sess) + self._consent_form(acct, sess) + self._relay_form(acct, sess)
+                + self._open_web(acct, sess))
 
     def _handles_form(self, acct: Account, sess: Session) -> str:
         """Settings → Profile: the names the account answers to (coulomb.handles), each with
@@ -2816,6 +2848,18 @@ class Web:
     def _take_over(self, acct: Account, sess: Session, form: dict) -> dict:
         sess.recovery = self.stand.kept(acct.name, acct.p.replace_controller(form.get("key", ""))["recovery"])
         return {"go": "/app/recovery", "flash": "This device is the controller now."}
+
+    def _relay_form(self, acct: Account, sess: Session) -> str:
+        """A site not hosted here (the app with no server's): the server whose head relay it
+        names, so readers hear at once when it publishes."""
+        if "/host" in self.roles:  # (a site here: this server's relay carries it already)
+            return ""
+        cur = acct.p.relay() or ""
+        shown = cur.split("://", 1)[-1].split("/")[0] if cur else ""
+        return (f"<h2>Relay</h2><form method=post action=/app/relay>{csrf(sess)}"
+                "<input type=hidden name=back value=/app/settings/profile>"
+                f"<label>Server <input name=url value='{_e(shown)}' placeholder='social.example' "
+                "autocapitalize=none></label><button>Save</button></form>")
 
     def _consent_form(self, acct: Account, sess: Session) -> str:
         from .profile import AGGREGATE_CHOICES
