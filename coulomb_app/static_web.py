@@ -381,7 +381,7 @@ class StaticWeb(Web):
                 "that it wasn't made with your old key, until they trust it. Your old key, if it turns up, "
                 "undoes this.</p><form method=post action=/app/devices/self-recover "
                 f"data-confirm='Make a new recovery key without the old one?'>{csrf(sess)}"
-                "<input type=hidden name=back value=/app/settings/devices>"
+                "<input type=hidden name=back value=/app/settings/sign-in>"
                 "<label>Passphrase <input name=old type=password autocomplete=current-password required></label>"
                 "<button class=danger>Make a new recovery key</button></form>")
 

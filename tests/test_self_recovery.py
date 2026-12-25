@@ -43,11 +43,11 @@ def test_self_recovery_is_marked_until_trusted_or_it_fades(tmp_path):
         d.sync()
         assert not _marked(c.get("/app/everyone")[1], "Alice")
 
-        page = a.get("/app/settings/devices")[1]
+        page = a.get("/app/settings/sign-in")[1]
         assert "action=/app/devices/self-recover" in page
-        _, page = a.post("/app/devices/self-recover", old="wrong", back="/app/settings/devices")
+        _, page = a.post("/app/devices/self-recover", old="wrong", back="/app/settings/sign-in")
         assert "The password isn't right." in html.unescape(page)
-        _, page = a.post("/app/devices/self-recover", old="correct horse", back="/app/settings/devices")
+        _, page = a.post("/app/devices/self-recover", old="correct horse", back="/app/settings/sign-in")
         new = _key(page)
         assert alice.run(lambda: alice.p.check_recovery_key(new))
         a.post("/app/post", text="after it", back="/app/")
@@ -136,7 +136,7 @@ def test_the_server_standing_in(tmp_path):
         _, page = a.post("/app/admin/reset", name="alice", reason="asked in person", back="/app/admin/resets")
         link = re.search(r"(http[^<'\"]*/app/reset/[^<'\"]+)", page).group(1)
         assert "The server will reset your password" in a.get("/app/")[1]
-        a.post("/app/devices/standin-cancel", back="/app/settings/devices")
+        a.post("/app/devices/standin-cancel", back="/app/settings/sign-in")
         assert "The server will reset your password" not in a.get("/app/")[1]
         v = Browser(s)
         assert "used, cancelled" in v.get("/app/reset/" + link.rsplit("/", 1)[1])[1]
@@ -166,11 +166,11 @@ def test_the_server_standing_in(tmp_path):
         assert w.post("/app/login", name="alice", password="a new password")[0] in (200, 303)
 
         # stopping it: with the password; a new key of their own, nothing kept
-        _, page = v.post("/app/devices/standin-off", old="a new password", back="/app/settings/devices")
+        _, page = v.post("/app/devices/standin-off", old="a new password", back="/app/settings/sign-in")
         own = _key(page)
         assert not s.web.stand.on("alice") and alice.run(lambda: alice.p.check_recovery_key(own))
         # and on again, with the recovery key
-        _, page = v.post("/app/devices/standin-on", key=own, back="/app/settings/devices")
+        _, page = v.post("/app/devices/standin-on", key=own, back="/app/settings/sign-in")
         assert s.web.stand.on("alice") and alice.run(lambda: alice.p.check_recovery_key(_key(page)))
     finally:
         s.web.stop()
@@ -190,7 +190,7 @@ def test_staff_recovered_that_way_are_held_until_an_owner_trusts_it(tmp_path):
         mod.grant(None, alice.p.repo.iid, "admin")
         assert a.get("/app/admin/staff")[0] == 200
 
-        a.post("/app/devices/self-recover", old="correct horse", back="/app/settings/devices")
+        a.post("/app/devices/self-recover", old="correct horse", back="/app/settings/sign-in")
         assert mod.role(alice.p.repo.iid) is None and a.get("/app/admin/staff")[0] == 404  # (at once)
         s.web.sync_all(wait=True)
         s.web._directory().sync()
@@ -232,7 +232,7 @@ def test_trusted_from_a_card_and_marked_in_the_gallery(tmp_path):
         b.post("/app/signup", name="bob", display="Bob", password="correct horse")
         alice = s.web.accounts["alice"]
         b.post("/app/follow", identity=alice.identity, location=s.web.host.site_url("alice"), back="/app/")
-        a.post("/app/devices/self-recover", old="correct horse", back="/app/settings/devices")
+        a.post("/app/devices/self-recover", old="correct horse", back="/app/settings/sign-in")
         a.post("/app/post", text="after it", back="/app/")
         s.web.sync_all(wait=True)
         s.web._directory().sync()
@@ -259,12 +259,12 @@ def test_in_the_browser_app_with_the_passphrase(tmp_path):
     w = browser(tmp_path / "b", web, net)
     page = post(w, "setup/create", name="Alice", invite=invite_for(roles, BASE, "alice"), passphrase=PASS, again=PASS)
     old = _key(page)
-    page = get(w, "/app/settings/devices")
+    page = get(w, "/app/settings/sign-in")
     assert "action=/app/devices/self-recover" in page and "Passphrase" in page
-    page = post(w, "devices/self-recover", old="not it", back="/app/settings/devices")
+    page = post(w, "devices/self-recover", old="not it", back="/app/settings/sign-in")
     assert "The passphrase isn't right." in html.unescape(page)
-    page = post(w, "devices/self-recover", old=PASS, back="/app/settings/devices")
+    page = post(w, "devices/self-recover", old=PASS, back="/app/settings/sign-in")
     new = _key(page)
     assert new != old
     assert "That's a working recovery key" in html.unescape(post(w, "devices/check-key", key=new,
-                                                                 back="/app/settings/devices"))
+                                                                 back="/app/settings/sign-in"))

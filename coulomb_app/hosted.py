@@ -211,6 +211,12 @@ PRIVATE_OPS = {"lease": "_op_lease", "chunks": "_op_chunks", "feed": "_op_feed",
 
 
 MOVED = {"profile": "/app/settings/profile", "devices": "/app/settings/devices"}  # (old settings pages)
+
+
+def _folds(html_: str) -> str:
+    """Each <h2>'s section of `html_` closed, its heading the summary that opens it."""
+    return "".join(f"<details class=fold><summary>{m.group(1)}</summary>{m.group(2)}</details>"
+                   for m in re.finditer(r"<h2>(.*?)</h2>(.*?)(?=<h2>|$)", html_, re.DOTALL))
 _SHARED_URL = re.compile(r"https?://[^\s<>\"']+")
 
 
@@ -1230,10 +1236,10 @@ class Web:
         if route == "box-key":
             key, sess.box_key = sess.box_key, None  # (once: no copy is kept)
             if not key:
-                return 303, {"Location": "/app/settings/devices"}, b""
+                return 303, {"Location": "/app/settings/sign-in"}, b""
             return self._page(sess, "Your box backup key", (
                 "<h2>Your box backup key</h2><p>Keep it offline, apart from your recovery key. It can't be shown "
-                f"again.</p><pre class=key>{_e(key)}</pre><p><a href=/app/settings/devices>I've written it down</a></p>"))
+                f"again.</p><pre class=key>{_e(key)}</pre><p><a href=/app/settings/sign-in>I've written it down</a></p>"))
         out = self.admin.page(route, acct, sess, query or {})
         if out is not None:
             return out
@@ -2463,7 +2469,7 @@ class Web:
         shows = lambda value, label: (f"<label class=check><input type=radio name=display value={value}"
                                       f"{' checked' if display == value else ''}> {label}</label>")
         return (f"<h2>Open web</h2><form method=post action=/app/syndication>{csrf(sess)}"
-                "<input type=hidden name=back value=/app/settings/profile>"
+                "<input type=hidden name=back value=/app/settings/sharing>"
                 + box("mentions", "Tell the pages my posts link to or reply to (webmentions)")
                 + f"<label>WebSub hub <input name=websub value='{_e(s.get('websub') or '')}' placeholder=https://…></label>"
                 "<fieldset><legend>Replies, likes, reposts and mentions from other sites (webmentions)</legend>"
@@ -2550,9 +2556,9 @@ class Web:
     def _settings(self, acct: Account, sess: Session, tab: str):
         """Settings, by what they're about: this identity's public face, its
         devices, labels, signing in here (and what the parts add)."""
-        fns = {"profile": self._profile_tab, "devices": self._devices, "labels": self._labelers,
-               "sign-in": lambda a, s: self._password_form(s), "archive": self._archive_tab, "app": self._app_tab,
-               "limits": self._limits_tab}
+        fns = {"profile": self._profile_tab, "sharing": self._sharing_tab, "devices": self._devices,
+               "labels": self._labelers, "sign-in": self._security_tab, "archive": self._archive_tab,
+               "app": self._app_tab, "limits": self._limits_tab}
         tabs = [(slug, label, fns[slug]) for slug, label in self.settings_tabs]
         for part in self.parts:
             tabs += part.settings(acct, sess)
@@ -2581,8 +2587,18 @@ class Web:
         return (self._profile_form(acct, sess)
                 + f"<p class=muted>Your identity is {copyable(me['identity'])} and your site is "
                 f"{copyable(me['location'])}.</p>"
-                + self._handles_form(acct, sess) + self._consent_form(acct, sess) + self._relay_form(acct, sess)
-                + self._open_web(acct, sess))
+                + self._handles_form(acct, sess))
+
+    def _sharing_tab(self, acct: Account, sess: Session) -> str:
+        """Where my posts go besides my site: aggregators, a head relay, the open web."""
+        return self._consent_form(acct, sess) + self._relay_form(acct, sess) + self._open_web(acct, sess)
+
+    def _security_tab(self, acct: Account, sess: Session) -> str:
+        """Signing in here, then what's for when something's lost (each opened when needed), then
+        which signatures the keys make."""
+        rare = _folds(self._keys_forms(sess) + self._recovery_forms(acct, sess))
+        return (self._password_form(sess) + "<h2>Recovery</h2><p class=muted>For a lost key or device.</p>" + rare
+                + self._signing_form(acct.p, sess))
 
     def _handles_form(self, acct: Account, sess: Session) -> str:
         """Settings → Profile: the names the account answers to (coulomb.handles), each with
@@ -2651,8 +2667,7 @@ class Web:
                 "</select></label>"
                 "<label class=check><input type=checkbox name=admin value=1> It may manage devices too (admin)"
                 "</label><label class=check><input type=checkbox name=history value=1> It may read message history "
-                "from before</label><button>Make a code</button></form>") + self._keys_forms(sess) \
-                + self._recovery_forms(acct, sess) + self._signing_form(p, sess), False
+                "from before</label><button>Make a code</button></form>"), False
         code = sess.pairing["code"]
         reqs = [r for r in p.device_requests() if r["id"] == sess.pairing["id"]]
         png = base64.b64encode(qr.png(qr.encode(code.upper()), scale=4)).decode()
@@ -2703,7 +2718,7 @@ class Web:
     def _recovery_forms(self, acct: Account, sess: Session) -> str:
         """Lost the recovery key: a new one by this device (C.P.7); and the server standing in
         (coulomb_app.standin): on with the recovery key, off with the password."""
-        back = "<input type=hidden name=back value=/app/settings/devices>"
+        back = "<input type=hidden name=back value=/app/settings/sign-in>"
         cur = WebMaster.kdf(self.base / sess.name) or {"kdf": "password"}
 
         def with_password(action: str, label: str, confirm: str, cls: str = "") -> str:
@@ -2736,11 +2751,11 @@ class Web:
     @staticmethod
     def _keys_forms(sess: Session) -> str:
         """The box backup key (made, or used), and taking the identity over with the recovery key."""
-        back = "<input type=hidden name=back value=/app/settings/devices>"
+        back = "<input type=hidden name=back value=/app/settings/sign-in>"
         return ("<h2>Box backup key</h2><p class=muted>Your follows, mutes, drafts and backed-up messages are sealed "
                 "to your devices. If every device is lost, the recovery key brings your identity back but not "
                 "those, unless you keep this key too.</p>"
-                + button(sess, "devices/backup", "Make a box backup key", "/app/settings/devices",
+                + button(sess, "devices/backup", "Make a box backup key", "/app/settings/sign-in",
                          confirm="Make a new box backup key? Any old one stops working.")
                 + f"<form method=post action=/app/devices/restore>{csrf(sess)}{back}"
                 "<label>Box backup key <input name=key required autocomplete=off></label>"
@@ -2786,12 +2801,13 @@ class Web:
             return out
         opts = "".join(f"<option value='{v}'{' selected' if v == me.get('signing') else ''}>{_e(t)}</option>"
                        for v, t in self.SIGNING_CHOICES)
-        return (out + f"<form method=post action=/app/devices/signing data-confirm='Change your signatures? "
+        return (out + "<details class=fold><summary>Change them</summary>"
+                f"<form method=post action=/app/devices/signing data-confirm='Change your signatures? "
                 f"Your other devices will need adding again.'>{csrf(sess)}"
-                "<input type=hidden name=back value=/app/settings/devices>"
+                "<input type=hidden name=back value=/app/settings/sign-in>"
                 f"<label>Signatures <select name=preset>{opts}</select></label>"
                 "<label>Recovery key <input name=key required autocomplete=off></label>"
-                "<button>Change signatures</button></form>")
+                "<button>Change signatures</button></form></details>")
 
     def _set_signing(self, acct: Account, sess: Session, form: dict) -> dict:
         got = acct.p.set_signing(form.get("preset", ""), form.get("key", ""))
@@ -2857,7 +2873,7 @@ class Web:
         cur = acct.p.relay() or ""
         shown = cur.split("://", 1)[-1].split("/")[0] if cur else ""
         return (f"<h2>Relay</h2><form method=post action=/app/relay>{csrf(sess)}"
-                "<input type=hidden name=back value=/app/settings/profile>"
+                "<input type=hidden name=back value=/app/settings/sharing>"
                 f"<label>Server <input name=url value='{_e(shown)}' placeholder='social.example' "
                 "autocapitalize=none></label><button>Save</button></form>")
 
@@ -2868,7 +2884,8 @@ class Web:
         opts = "".join(f"<option value='{v}'{' selected' if v == cur else ''}>{t}</option>"
                        for v, t in AGGREGATE_CHOICES)
         return (f"<h2>Aggregators</h2><form method=post action=/app/aggregate>{csrf(sess)}"
-                f"<input type=hidden name=back value=/app/settings/profile><select name=level>{opts}</select>"
+                f"<input type=hidden name=back value=/app/settings/sharing>"
+                f"<label>What they may do with your posts <select name=level>{opts}</select></label>"
                 "<button>Save</button></form>")
 
     def _profile_form(self, acct: Account, sess: Session) -> str:
@@ -3082,7 +3099,7 @@ class Web:
                    f"<input type=text name=name value='{_e(sess.name)}' autocomplete=username hidden>"
                    "<label>New password <input name=password type=password minlength=8 "
                    "autocomplete=new-password required></label><button>Set it</button></form>")
-        return new + self._passkeys_form(sess) + self.forgot.contact_form(sess, "/app/settings/sign-in") + (
+        return new + (
                 "<h2>Password</h2><form method=post action=/app/password data-kdf=change "
                 f"data-kdf-current='{_e(json.dumps(cur))}' data-kdf-params='{_e(json.dumps(WEB_KDF))}'>"
                 f"{csrf(sess)}<input type=hidden name=back value=/app/settings/sign-in>"
@@ -3090,7 +3107,8 @@ class Web:
                 "<label>Current password <input name=old type=password autocomplete=current-password required>"
                 "</label><label>New password <input name=new type=password minlength=8 "
                 "autocomplete=new-password required></label><button>Change password</button></form>"
-                f"<p class=sign-out>{button(sess, 'logout', 'Sign out', '/app/')}</p>")
+                f"<p class=sign-out>{button(sess, 'logout', 'Sign out', '/app/')}</p>"
+                + self._passkeys_form(sess) + self.forgot.contact_form(sess, "/app/settings/sign-in"))
 
     def _passkeys_form(self, sess: Session) -> str:
         rows = "".join(
@@ -3275,7 +3293,7 @@ class Web:
         if reset is not None:  # (a stand-in reset: until it's done, every page says so)
             flash += (f"<div class='flash err'>The server will reset your password and recovery key on "
                       f"{day_of(int(reset['due'] * 1000))}. "
-                      + button(sess, "devices/standin-cancel", "Cancel it", "/app/settings/devices") + "</div>")
+                      + button(sess, "devices/standin-cancel", "Cancel it", "/app/settings/sign-in") + "</div>")
         body_class, visitor = "", False
         if acct is not None:
             name = acct.about.get("name") or sess.name
@@ -3571,7 +3589,18 @@ LIVE_CSS = (  # (app.js's: a toast for what happened, "New posts", a message on 
     ".pulling>span{width:.95rem;height:.95rem;border:2px solid currentColor;border-right-color:transparent;"
     "border-radius:50%;animation:pulling .7s linear infinite}@keyframes pulling{to{transform:rotate(360deg)}}"
     "@media (prefers-reduced-motion:reduce){.pulling>span{animation-duration:2s}}"
-    "nav.tabs.settings{margin-bottom:1rem}nav.tabs.settings a{font-size:1rem;padding:.4rem .7rem}"
+    "nav.tabs.settings{display:flex;flex-direction:column;align-items:stretch;gap:.15rem;margin-bottom:1rem;border:0}"
+    "nav.tabs.settings .tab-group{display:flex;flex-wrap:wrap;align-items:baseline;justify-content:flex-start;gap:0 .1rem;"
+    "border-bottom:1px solid var(--line)}"
+    "nav.tabs.settings .tab-group>span{font-size:.75rem;text-transform:uppercase;letter-spacing:.05em;"
+    "color:var(--muted);width:3.6rem;flex:none}"
+    "nav.tabs.settings a{font-size:.95rem;padding:.4rem .45rem}"
+    ".settings-body{display:flex;flex-direction:column;gap:1rem}"
+    "section.card-set{border:1px solid var(--line);border-radius:.6rem;padding:.9rem 1rem;background:var(--card)}"
+    "section.card-set>h2:first-child{margin-top:0}section.card-set>:last-child{margin-bottom:0}"
+    "section.card-set form button:not([type=button]):last-child{margin-top:.4rem}"
+    "details.fold{border-top:1px solid var(--line);padding:.55rem 0}details.fold:last-child{padding-bottom:0}"
+    "details.fold>summary{cursor:pointer;font-weight:600}details.fold[open]>summary{margin-bottom:.5rem}"
     "a.gear{display:inline-flex;color:var(--muted)}a.gear:hover{color:var(--fg)}a.gear .icon{width:1.25rem;height:1.25rem}"
     ".toast{position:fixed;left:50%;bottom:1.2rem;transform:translate(-50%,1rem);opacity:0;pointer-events:none;"
     "background:var(--fg);color:var(--bg);padding:.5rem .9rem;border-radius:.5rem;font-size:.9rem;z-index:10;"

@@ -203,15 +203,59 @@ def pics_alts(form: dict, n: int) -> list[str]:
     return [form.get(f"alt{i}", "").strip() or every for i in range(n)]
 
 # Settings (`/app/settings/<tab>`): the core's tabs; a part adds its own (`Part.settings`)
-SETTINGS = (("profile", "Profile"), ("devices", "Devices"), ("labels", "Labels"), ("sign-in", "Sign-in"),
-            ("archive", "Move"), ("limits", "Limits"), ("app", "App"))
+SETTINGS = (("profile", "Profile"), ("sharing", "Sharing"), ("devices", "Devices"), ("sign-in", "Security"),
+            ("labels", "Labels"), ("archive", "Move"), ("limits", "Limits"), ("app", "App"))
+# (fields that aren't a sign-in -- keys, codes, names, addresses -- say so to password managers too)
+NOT_LOGIN = "autocomplete=off data-1p-ignore data-lpignore=true data-bwignore data-form-type=other"
+_INPUT = re.compile(r"<(input|textarea)\b([^>]*)>", re.IGNORECASE)
 
 
 def settings_page(tabs, tab: str, body: str) -> str:
-    """Settings' tab bar ([(slug, label)]), `tab` shown, above `body`."""
-    nav = "".join(f"<a href=/app/settings/{slug}{' class=on' if slug == tab else ''}>{label}</a>"
-                  for slug, label in tabs)
-    return f"<nav class='tabs settings'>{nav}</nav>{body}"
+    """Settings' tabs ([(slug, label)]: the account's, SETTINGS, then each part's under Apps),
+    `tab` shown, above `body` -- in cards, one from each top-level heading to the next."""
+    own = {slug for slug, _ in SETTINGS}
+
+    def links(group):
+        return "".join(f"<a href=/app/settings/{slug}{' class=on' if slug == tab else ''}>{label}</a>"
+                       for slug, label in group)
+
+    rows = [(name, g) for name, g in (("Account", [t for t in tabs if t[0] in own]),
+                                      ("Apps", [t for t in tabs if t[0] not in own])) if g]
+    nav = "".join(f"<div class=tab-group><span>{name}</span>{links(g)}</div>" for name, g in rows)
+    return f"<nav class='tabs settings'>{nav}</nav><div class=settings-body>{_cards(_not_logins(body))}</div>"
+
+
+def _cards(body: str) -> str:
+    """`body` cut into <section class=card-set>s at each <h2> not inside anything else."""
+    cuts, depth = [0], 0
+    for m in re.finditer(r"<(/?)(div|section|details|form|fieldset|table|ul|ol|dialog)\b|<h2\b", body, re.IGNORECASE):
+        if m.group(0).lower().startswith("<h2"):
+            if depth == 0 and m.start() > 0:
+                cuts.append(m.start())
+        else:
+            depth += -1 if m.group(1) else 1
+            depth = max(depth, 0)
+    cuts.append(len(body))
+    import itertools
+
+    parts = [body[a:b] for a, b in itertools.pairwise(cuts) if body[a:b].strip()]
+    return "".join(f"<section class=card-set>{x}</section>" for x in parts)
+
+
+def _not_logins(body: str) -> str:
+    """Every field one types in, but a password's own (autocomplete current-, new-password,
+    username), told it's not a sign-in, so password managers leave it be."""
+    def mark(m):
+        tag, attrs = m.group(1), m.group(2)
+        low = attrs.lower()
+        if re.search(r"type=['\"]?(hidden|checkbox|radio|file|submit|button|range|color)\b", low) \
+                or re.search(r"\breadonly\b", low) or re.search(r"autocomplete=['\"]?(current-password|new-password|username)", low):
+            return m.group(0)
+        attrs = re.sub(r"\s+autocomplete=(['\"][^'\"]*['\"]|\S+)", "", attrs)
+        closing = "/" if attrs.rstrip().endswith("/") else ""
+        attrs = attrs.rstrip().removesuffix("/") if closing else attrs
+        return f"<{tag}{attrs} {NOT_LOGIN}{closing}>"
+    return _INPUT.sub(mark, body)
 
 
 def view_head(tabs, here: str, tools: str = "", label: str = "Views") -> str:

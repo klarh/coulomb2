@@ -111,7 +111,7 @@ class Social(Part):
         acct.unseen = acct.p.unseen()
 
     def settings(self, acct, sess):
-        return [("posts", "Posts", self._settings)]
+        return [("posts", "Social", self._settings)]
 
     def _settings(self, acct: Account, sess: Session) -> str:
         """How my posts look where they say nothing, and the formatting my site draws."""
@@ -134,7 +134,7 @@ class Social(Part):
         w = acct.p.site_rank()
         fields = "".join(f"<label>{_e(rank.AXES[name].label)} <input type=number name=w_{name} min=-1 max=1 "
                          f"step=0.1 value='{w.get(name, 0):g}'></label>" for name in rank.SITE_AXES)
-        return (f"<h3 id=top>Top</h3><form method=post action=/app/site-rank class=look-settings>"
+        return (f"<h2 id=top>Top</h2><form method=post action=/app/site-rank class=look-settings>"
                 f"{csrf(sess)}<input type=hidden name=back value=/app/settings/posts#top>"
                 f"<div class=look-fields>{fields}</div><button>Save</button></form>")
 
@@ -143,7 +143,7 @@ class Social(Part):
         w = acct.p.home_order()["weights"]
         fields = "".join(f"<label>{_e(ax.label)} <input type=number name=w_{name} min=-1 max=1 step=0.1 "
                          f"value='{w.get(name, 0):g}'></label>" for name, ax in rank.AXES.items())
-        return (f"<h3 id=order>Home order</h3><form method=post action=/app/home-order class=look-settings>"
+        return (f"<h2 id=order>Home order</h2><form method=post action=/app/home-order class=look-settings>"
                 f"{csrf(sess)}<input type=hidden name=back value=/app/settings/posts#order>"
                 f"<input type=hidden name=custom value=1><div class=look-fields>{fields}</div><button>Save</button></form>")
 

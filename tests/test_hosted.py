@@ -493,15 +493,20 @@ def test_settings_by_what_they_are_about(server):
     a = Browser(server)
     a.post("/app/signup", name="hal", password="12345678")
     _, page = a.get("/app/settings")
-    assert "class=on>Profile</a>" in page and "name=bio" in page and "Aggregators" in page
+    assert "class=on>Profile</a>" in page and "name=bio" in page and "Aggregators" not in page
     for tab, has, hasnt in (("devices", "Add a device", "name=bio"), ("labels", "Labelers", "Add a device"),
-                            ("sign-in", "Change password", "Labelers")):
+                            ("sign-in", "Change password", "Labelers"), ("sharing", "Aggregators", "name=bio"),
+                            ("sign-in", "Check your recovery key", "Add a device")):
         page = a.get("/app/settings/" + tab)[1]
         assert has in page and hasnt not in page, tab
     assert "Add a device" in a.get("/app/devices")[1]  # (the old addresses lead there)
     assert "Labelers" not in a.get("/app/people")[1]
     page = a.get("/app/settings/chat")[1]  # (a part's own tab)
     assert "class=on>Chat</a>" in page and "Rooms in the chat list" in page and "Search on this device" in page
+    assert "<span>Apps</span>" in page and page.count("<section class=card-set>") >= 3  # (grouped; a card each)
+    page = a.get("/app/settings/sign-in")[1]  # (password managers fill sign-ins only, not keys and codes)
+    assert re.search(r"<input name=key [^>]*data-1p-ignore", page)
+    assert not re.search(r"<input name=old [^>]*data-1p-ignore", page)
     page = a.get("/app/messages")[1]
     assert "href=/app/settings/chat" in page and "rooms-in-list" not in page  # (a gear, not the forms)
 
@@ -509,10 +514,10 @@ def test_settings_by_what_they_are_about(server):
 def test_consent_to_aggregators(server):
     a = Browser(server)
     a.post("/app/signup", name="gil", password="12345678")
-    _, page = a.get("/app/settings/profile")
+    _, page = a.get("/app/settings/sharing")
     assert "<option value='' selected>Off</option>" in page
-    a.post("/app/aggregate", level="serve", back="/app/settings/profile")
-    assert "<option value='serve' selected>" in a.get("/app/settings/profile")[1]
+    a.post("/app/aggregate", level="serve", back="/app/settings/sharing")
+    assert "<option value='serve' selected>" in a.get("/app/settings/sharing")[1]
     acct = server.web.accounts["gil"]
     assert acct.run(lambda: acct.p.repo.authority.aggregate) == "serve"
     a.post("/app/aggregate", level="", back="/app/settings/devices")
@@ -2992,12 +2997,12 @@ def test_change_signatures(server):
     a = Browser(server)
     _, page = a.post("/app/signup", name="sig", password="12345678")
     words = re.search(r"<pre class=key>([^<]+)</pre>", page).group(1)
-    _, page = a.get("/app/settings/devices")
+    _, page = a.get("/app/settings/sign-in")
     assert "<h2>Signatures</h2>" in page and "Now: Post-quantum for your identity and checkpoints" in page
-    _, page = a.post("/app/devices/signing", preset="all", key=words, back="/app/settings/devices")
+    _, page = a.post("/app/devices/signing", preset="all", key=words, back="/app/settings/sign-in")
     fresh = re.search(r"<pre class=key>([^<]+)</pre>", page).group(1)  # (the new recovery key, shown once)
     assert fresh != words and "Your signatures changed" in page
-    assert "Now: Post-quantum for everything" in a.get("/app/settings/devices")[1]
+    assert "Now: Post-quantum for everything" in a.get("/app/settings/sign-in")[1]
     assert "already used" in a.post("/app/devices/signing", preset="classic", key=words,
                                     back="/app/settings/devices")[1]
     a.post("/app/post", text="still posting")

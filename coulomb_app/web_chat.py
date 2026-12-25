@@ -274,7 +274,7 @@ class Chat(Part):
         """Chat's settings: what the list shows, and this device's search and storage."""
         p = acct.p
         mode = p.preferences()["rooms_in_list"]
-        return (f"<form method=post action=/app/chat/rooms-in-list>{csrf(sess)}"
+        return (f"<h2>Chat list</h2><form method=post action=/app/chat/rooms-in-list>{csrf(sess)}"
                 "<input type=hidden name=back value=/app/settings/chat><label>Rooms in the chat list "
                 "<select name=mode>"
                 f"<option value=all{' selected' if mode == 'all' else ''}>All of them</option>"
@@ -290,7 +290,7 @@ class Chat(Part):
         """How messages are drawn for me: math in them, and pictures whole or cropped."""
         fits = "".join(f"<option value={v}{' selected' if lk['fit'] == v else ''}>{n}</option>"
                        for v, n in (("original", "Whole"), ("square", "Cropped square")))
-        return (f"<form method=post action=/app/chat/look class=look-settings>{csrf(sess)}"
+        return (f"<h2>Messages</h2><form method=post action=/app/chat/look class=look-settings>{csrf(sess)}"
                 "<input type=hidden name=back value=/app/settings/chat><div class=look-fields>"
                 f"<label class=check><input type=checkbox name=math value=1{' checked' if lk['math'] else ''}> "
                 "Math in messages</label>"
