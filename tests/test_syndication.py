@@ -74,6 +74,27 @@ def test_hub_receiver_and_mentions(world, alice):
     assert alice.sent == []  # (nothing new: nothing sent, the hub not pinged again)
 
 
+def test_the_sending_runs_elsewhere_after_being_marked_done(world, alice):
+    alice.set_syndication("https://hub.example/", mentions=True)
+    target = world.url("bob") + "page.html"
+    (world.hosts.setdefault("bob", world.host("bob")).root / "page.html").write_text(
+        '<html><link rel="webmention" href="/wm"><p>bob')
+    world.publish_app(alice, "alice")
+    alice.sent.clear()
+    alice.post(f"see {target}")
+    world.publish_app(alice, "alice")
+    alice.sent.clear()
+    alice.post(f"again {target}")
+    alice.after_publish = lambda: None  # (published; syndicated below, as Profile.flush does)
+    world.publish_app(alice, "alice")
+    jobs = []
+    alice.syndicate(spawn=jobs.append)
+    assert alice.sent == [] and len(jobs) == 1  # (the account's thread doesn't wait on the sites)
+    assert alice.syndicate(spawn=jobs.append) == {"pinged": False, "sent": 0, "failed": 0} and len(jobs) == 1
+    jobs[0]()
+    assert [u for u, _ in alice.sent] == ["https://hub.example/", "https://hub.example/", world.url("bob") + "wm"]
+
+
 def test_a_failed_send_never_fails_the_publish(world, alice, monkeypatch):
     def down(*a, **k):
         raise FetchError("down")

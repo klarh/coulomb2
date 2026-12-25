@@ -166,6 +166,23 @@ def server(tmp_path, monkeypatch):
     s.web.stop()
 
 
+def test_the_page_is_read_off_the_accounts_thread(tmp_path, monkeypatch):
+    import threading
+
+    where = []
+    monkeypatch.setattr(linkcard, "CARDS", linkcard.Cards(lambda url: where.append(
+        threading.current_thread().name) or HTML))
+    s = Server(tmp_path)
+    try:
+        b = Browser(s)
+        b.post("/app/signup", name="alice", display="Alice", password="correct horse alice")
+        b.post("/app/post", text="", link_on="1", link=PAGE, link_as="quote")
+        b.post("/app/preview", text="", **{"as": "post"}, link=PAGE + "?page=2")
+        assert len(where) == 2 and not any(n.startswith("web-alice") for n in where)  # (a slow site holds no one up)
+    finally:
+        s.web.stop()
+
+
 def test_the_link_button_and_the_link_page(server):
     b = Browser(server)
     b.post("/app/signup", name="alice", display="Alice", password="correct horse alice")

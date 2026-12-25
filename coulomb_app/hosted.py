@@ -213,6 +213,27 @@ PRIVATE_OPS = {"lease": "_op_lease", "chunks": "_op_chunks", "feed": "_op_feed",
 MOVED = {"profile": "/app/settings/profile", "devices": "/app/settings/devices"}  # (old settings pages)
 
 
+def _card_first(acct, form: dict) -> dict | None:
+    """The card of the page a link post (or a reply or quote of a page elsewhere) is about,
+    fetched now, on the request's thread, into the cache posting then reads it from
+    (microblog.linkcard), so the account's thread isn't held up by a slow site."""
+    from coulomb.ids import parse_identity
+    from microblog import linkcard
+
+    if form.get("link_on") == "1":
+        url = (form.get("link") or "").strip()
+    elif form.get("what") in ("reply", "quote"):
+        url = (form.get("url") or "").strip()
+    else:
+        return None
+    if not url:
+        return None
+    try:
+        return linkcard.CARDS.card(url, parse_identity(acct.identity) if acct.identity else None)
+    except Exception:  # noqa: BLE001 -- best effort: posting reads it itself, as ever
+        return None
+
+
 def _folds(html_: str) -> str:
     """Each <h2>'s section of `html_` closed, its heading the summary that opens it."""
     return "".join(f"<details class=fold><summary>{m.group(1)}</summary>{m.group(2)}</details>"
@@ -1402,6 +1423,7 @@ class Web:
                     acct.publish_soon(self.publish_delay)  # (saved: it goes out after the page is served)
             return out
 
+        _card_first(acct, form)  # (the page a link post is about, read here: the account's thread never waits on it)
         got = acct.run(act)
         if whose[route] is not None:
             whose[route].acted(route, form, acct)
@@ -1475,10 +1497,7 @@ class Web:
             if url is None:
                 out += "<p class='flash err'>The link isn't a page's http(s) address.</p>"
             else:
-                try:
-                    card = acct.run(lambda: acct.p.link_card(url))
-                except Exception:  # noqa: BLE001 -- (no card to show: the post can still go)
-                    card = None
+                card = _card_first(acct, {"link_on": "1", "link": url})
                 web = {"rel": "reply" if form.get("link_as") == "reply" else "quote", "url": url,
                        **({"card": card} if card else {})}
                 out += render.link_card_html(web, render.Links())

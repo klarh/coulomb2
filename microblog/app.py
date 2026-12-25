@@ -654,11 +654,13 @@ class Microblog:
             q = dict(list(q.items())[-QUEUE_MAX:])
         self.store.set_state(QUEUE, q)
 
-    def syndicate(self, log=None) -> dict:
+    def syndicate(self, log=None, spawn=None) -> dict:
         """After a publish: ping the hub if the feed changed, and send webmentions
         for public posts written or edited since the last ones sent, to the pages
         a post links to or acts on (`mentions`). Best effort: what fails is logged ({"pinged",
-        "sent", "failed"}). O(posts changed)."""
+        "sent", "failed"}). O(posts changed). `spawn(fn)`: runs the network half (the hub's ping,
+        each page's endpoint found and its webmention sent) elsewhere, so the account's thread
+        never waits on other sites; what's due is marked done here first (and `out` isn't filled)."""
         import sys
 
         log = log or (lambda m: print(f"syndication: {m}", file=sys.stderr))
@@ -668,55 +670,62 @@ class Microblog:
         if not base or not s:
             return out
         allow = getattr(self.fetcher, "allow", None)
+        hub = digest = None
         if s.get("websub"):
             self.engine.refresh()
             digest = hashlib.sha256(self.engine.get("microblog.atom@1", None).encode()).hexdigest()
             if self.store.state("syndication.feed") != digest:
+                hub = s["websub"]
+        sends: list[tuple[str, list[str]]] = []  # (a post's address, the pages it names)
+        if s.get("mentions"):
+            upto = self.store.state("syndication.sent_upto", 0)
+            live = []
+            for path in self.store.state(QUEUE) or {}:
                 try:
-                    syndication.ping_hub(s["websub"], [base + "feed.xml", base + "feed.json"], allow)
-                    self.store.set_state("syndication.feed", digest)
+                    eid = parse_object(path[len("post/"):-len(".html")])
+                except ValueError:
+                    continue
+                if owner_of(eid) != self.me:
+                    continue
+                e = self.store.entity(eid)
+                if e is not None and e.live and e.record and e.record.get("type") in WRITTEN and e.entry["m"] > upto:
+                    live.append(e)  # (new, or edited since it was sent)
+            for e in sorted(live, key=lambda e: e.entry["m"]):
+                web = web_of(e.record)
+                links = syndication.links_in(str(e.record.get("text", "")))
+                sends.append((base + post_path(e.id), list(dict.fromkeys(([web["url"]] if web else []) + links))))
+                upto = max(upto, e.entry["m"])
+            self.store.set_state("syndication.sent_upto", upto)
+            self.store.set_state(QUEUE, None)
+        fetcher = self.fetcher
+
+        def network():
+            if hub:
+                try:
+                    syndication.ping_hub(hub, [base + "feed.xml", base + "feed.json"], allow)
                     out["pinged"] = True
+                    if spawn is None:
+                        self.store.set_state("syndication.feed", digest)
                 except FetchError as e:
                     log(f"hub: {e}")
-        if not s.get("mentions"):
+            for source, targets in sends:
+                for target in targets:
+                    endpoint = syndication.discover(target, fetcher)
+                    if not endpoint:
+                        continue
+                    try:
+                        syndication.send(source, target, endpoint, allow)
+                        out["sent"] += 1
+                    except FetchError as ex:
+                        out["failed"] += 1
+                        log(f"webmention to {target}: {ex}")
+
+        if spawn is None or not (hub or any(t for _, t in sends)):
+            network()
             return out
-        upto = self.store.state("syndication.sent_upto", 0)
-        queue = self.store.state(QUEUE) or {}
-        live = []
-        for path in queue:
-            try:
-                eid = parse_object(path[len("post/"):-len(".html")])
-            except ValueError:
-                continue
-            if owner_of(eid) != self.me:
-                continue
-            e = self.store.entity(eid)
-            if e is not None and e.live and e.record and e.record.get("type") in WRITTEN and e.entry["m"] > upto:
-                live.append(e)  # (new, or edited since it was sent)
-        live.sort(key=lambda e: e.entry["m"])
-
-        def send(source, target, endpoint):
-            try:
-                syndication.send(source, target, endpoint, allow)
-                out["sent"] += 1
-            except FetchError as ex:
-                out["failed"] += 1
-                log(f"webmention to {target}: {ex}")
-
-        for e in live:
-            source = base + post_path(e.id)
-            sends = []
-            web = web_of(e.record)
-            links = syndication.links_in(str(e.record.get("text", "")))
-            for target in dict.fromkeys(([web["url"]] if web else []) + links):
-                endpoint = syndication.discover(target, self.fetcher)
-                if endpoint:
-                    sends.append((target, endpoint))
-            for target, endpoint in sends:
-                send(source, target, endpoint)
-            upto = max(upto, e.entry["m"])
-            self.store.set_state("syndication.sent_upto", upto)
-        self.store.set_state(QUEUE, None)
+        if hub:
+            self.store.set_state("syndication.feed", digest)  # (sent once, elsewhere: a failure is logged)
+        spawn(network)
         return out
 
     def set_labeling(self, on: bool):

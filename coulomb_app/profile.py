@@ -81,6 +81,16 @@ AGGREGATE_CHOICES = (("", "Off"), ("index", "Index my posts"), ("serve", "Index 
 WEB = sys.platform == "emscripten"
 
 
+def _spawn(fn):
+    """Run `fn` on a thread of its own (network work no account should wait on)."""
+    import threading
+
+    threading.Thread(target=fn, daemon=True, name="syndicate").start()
+
+
+SPAWN = None if WEB else _spawn  # (the app with no server: its one thread does it, as before)
+
+
 def now_ms() -> int:
     return int(time.time() * 1000)
 
@@ -960,7 +970,7 @@ class Profile(ChatAPI, MicroblogAPI, GalleryAPI):
         if home_ok and self._pending(home) == 0:
             self.chat.rooms.announce()  # (what I said in rooms is on my site now: point the rooms at it)
             try:
-                self.app.syndicate()  # (open-web pings and webmentions, when turned on)
+                self.app.syndicate(spawn=SPAWN)  # (open-web pings and webmentions, when turned on)
             except Exception:  # noqa: BLE001, S110 -- best effort; never fails a publish
                 pass
         for d in self.destinations():
