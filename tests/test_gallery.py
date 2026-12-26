@@ -367,3 +367,34 @@ def test_hiding_a_comment_on_my_picture_post(world):
     assert "spam spam" in (world.hosts["alice"].root / "gallery" / photo_path(p)).read_text()
     with pytest.raises(ValueError):
         gb.hide_comment(ok)  # (not bob's picture post)
+
+
+def test_a_tags_pictures_have_pages_of_their_own(world):
+    """gallery/tag/<tag>.html: my picture posts with a #tag, as the app's /app/gallery/tag/<tag>, newest
+    first, its older pages cut where the site's tag pages are; gallery/tags.html lists them."""
+    a, g = setup(world)
+    a.post("a feed post #sea")  # (the feed's: not the gallery's)
+    first = g.post("one #sea", [(png(4, 4), "image/png", "first")])
+    g.post("other #sky", [(png(4, 4), "image/png", "sky")])
+    world.publish_app(a, "alice")
+    root = world.hosts["alice"].root
+    page = (root / "gallery/tag/sea.html").read_text()
+    assert "<h2>#sea</h2>" in page and 'alt="first"' in page and 'alt="sky"' not in page and "a feed post" not in page
+    assert 'href="../tags.html" aria-current=page>Tags</a>' in page and "aria-current=page>Pictures</a>" in page
+    tags = (root / "gallery/tags.html").read_text()
+    assert '<a href="tag/sea.html">#sea</a> (1)' in tags and '<a href="tag/sky.html">#sky</a> (1)' in tags
+    assert 'href="tags.html">Tags</a>' in (root / "gallery/index.html").read_text()
+
+    for i in range(80):  # (enough for older pages)
+        g.post(f"more #sea {i}", [(png(4, 4), "image/png", f"sea {i}")])
+    world.publish_app(a, "alice")
+    older = sorted((root / "gallery/tag/sea").glob("*.html"))
+    assert older
+    seen = (root / "gallery/tag/sea.html").read_text() + "".join(x.read_text() for x in older)
+    assert all(f'alt="sea {i}"' in seen for i in range(80)) and 'alt="first"' in seen
+    head = (root / "gallery/tag/sea.html").read_text()
+    assert 'rel=next href="../tag/sea/' in head and 'alt="sea 79"' in head
+
+    g.delete(first)
+    world.publish_app(a, "alice")
+    assert 'alt="first"' not in "".join(x.read_text() for x in (root / "gallery/tag").rglob("*.html"))

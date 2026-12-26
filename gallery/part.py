@@ -83,6 +83,7 @@ gap:.3rem;margin:1rem 0}
 .tile .n{position:absolute;right:.3rem;top:.3rem;background:#0009;color:#fff;font-size:.75rem;padding:0 .35rem;border-radius:.6rem}
 .tile .t{position:absolute;left:0;right:0;bottom:0;padding:.2rem .4rem;background:#0008;color:#fff;font-size:.85rem;
 white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+nav.gtabs{display:flex;gap:1.2rem;margin:.8rem 0 0}nav.gtabs a[aria-current]{font-weight:600;text-decoration:none}
 nav.pager,nav.step{display:flex;justify-content:space-between;padding:1rem 0}nav.step{padding:.6rem 0 0}.gone{color:var(--muted);font-style:italic}
 .photo figure{margin:1rem 0}.photo img{display:block;max-width:100%;height:auto;margin:0 auto;border-radius:.3rem}
 .photo .caption{margin:.5rem 0}time{color:var(--muted);font-size:.85rem}
@@ -1023,6 +1024,13 @@ def make_engine(store, me: bytes, page_target: int = PAGE_TARGET) -> Engine:
                 + site_header(rel, who["name"], avatar, who["bio"], shown, "pictures")
                 + f"<main>{body.replace(ME_NAME, esc(who['name']))}</main></html>")  # (my name: as this page says it)
 
+    def gtabs(depth: int, on: str) -> str:
+        """The gallery's own tabs (as the app's Gallery has): all my pictures, and their #tags."""
+        here = "../" * (depth - 1)  # (to gallery/)
+        return ("<nav class=gtabs>" + "".join(
+            f'<a href="{here}{href}"{" aria-current=page" if k == on else ""}>{label}</a>'
+            for k, label, href in (("all", "All", "index.html"), ("tags", "Tags", "tags.html"))) + "</nav>")
+
     def grid_html(ctx: Ctx, start: bytes | None, depth: int) -> str:
         rel = "../" * depth
         d = ctx.get("gallery.page-data@1", start) if start is not None else None
@@ -1037,13 +1045,13 @@ def make_engine(store, me: bytes, page_target: int = PAGE_TARGET) -> Engine:
                 if d["older"] is not None else ""
             body = (f'<div class=grid>{"".join(tile_html(t, rel) for t in d["tiles"])}</div>'
                     f"<nav class=pager><span>{newer_a}</span><span>{older_a}</span></nav>")
-        return shell(ctx, "", depth, body, depth == 1)  # (the newest page follows who the site is)
+        return shell(ctx, "", depth, gtabs(depth, "all") + body, depth == 1)  # (the newest page follows who the site is)
 
-    @eng.rule("gallery.head@1")
+    @eng.rule("gallery.head@1", revision=1)
     def head(ctx: Ctx, _=None):
         return grid_html(ctx, ctx.get("gallery.start@1"), 1)
 
-    @eng.rule("gallery.page@1")
+    @eng.rule("gallery.page@1", revision=1)
     def page(ctx: Ctx, start: bytes):
         return grid_html(ctx, start, 2)
 
@@ -1070,8 +1078,8 @@ def make_engine(store, me: bytes, page_target: int = PAGE_TARGET) -> Engine:
         return shown_squares(ctx)
 
     def text_html(ctx: Ctx, rec: dict, depth: int, tags: bool) -> str:
-        """A caption's or comment's words, linked as the site's posts are: #tags (a caption's: the
-        site's tag pages list it) to those pages, @mentions to whose site they meant (my own: its front page), +names to squares."""
+        """A caption's or comment's words, linked as the site's posts are: a caption's #tags to the
+        gallery's tag pages (as the app's are), @mentions to whose site they meant (my own: its front page), +names to squares."""
         rel = "../" * depth
         at = at_map(rec)
 
@@ -1082,10 +1090,10 @@ def make_engine(store, me: bytes, page_target: int = PAGE_TARGET) -> Engine:
         shown = ctx.get("gallery.squares-shown@1") if names else []
         at_href = square_refs.href(person if at else None, {k: list(v) for k, v in names.items()},
                                    lambda room, site: square_link(ctx, shown, room, site, depth))
-        return render_text(rec.get("text") or "", (lambda t: f"{rel}tag/{tag_slug(t)}.html") if tags else None,
+        return render_text(rec.get("text") or "", (lambda t: f"{rel}gallery/tag/{tag_slug(t)}.html") if tags else None,
                            at_href=at_href)
 
-    @eng.rule("gallery.photo-page@1", revision=2)
+    @eng.rule("gallery.photo-page@1", revision=3)
     def photo_page(ctx: Ctx, eid: bytes):
         """A picture post's own page: every picture, the caption, reactions, and the comments
         held (mine and those of the people I follow)."""
@@ -1127,18 +1135,89 @@ def make_engine(store, me: bytes, page_target: int = PAGE_TARGET) -> Engine:
                 + "</article>")
         return shell(ctx, cap.strip().split("\n", 1)[0][:80], 2, body)
 
-    @eng.rule("gallery.static@1", revision=1)
+    @eng.rule("gallery.static@1", revision=2)
     def static(ctx: Ctx, name: str):
         return {"style.css": CSS}[name]
 
+    # --- a #tag's picture posts (as the app's /app/gallery/tag/<tag>, of mine): gallery/tag/<slug>.html,
+    # its newest; older pages at gallery/tag/<slug>/<name>.html, cut where the site's tag index
+    # marks its pages (the microblog's #tag pages' marks: posts count toward them, so a range
+    # with no picture post is no page) ---------------------------------------------------------
+
+    @eng.rule("gallery.tags@1")
+    def tags(ctx: Ctx, _=None):
+        """{tag: n} of my picture posts' #tags."""
+        out: dict[str, int] = {}
+        for eid in ctx.get("gallery.photos@1"):
+            for t in _targets(live(ctx, eid, PHOTO) or {}, "tag"):
+                if isinstance(t, str):
+                    out[t] = out.get(t, 0) + 1
+        return dict(sorted(out.items()))
+
+    def tagged(ctx: Ctx, t: str, lo: bytes, hi: bytes | None, limit=None) -> list[bytes]:
+        pre = links_prefix("tag", t)
+        rows = ctx.range("links", pre + lo, pre + hi if hi is not None else prefix_range(pre)[1], owner=me)
+        out = []
+        for k, _ in rows:
+            eid = entity_of_key(k)
+            if live(ctx, eid, PHOTO) is not None:
+                out.append(eid)
+                if limit is not None and len(out) >= limit:
+                    break
+        return out
+
+    @eng.rule("gallery.tag-pages@1")
+    def tag_pages(ctx: Ctx, t: str):
+        """[[lo, hi]] of a tag's pages that hold picture posts of mine, oldest first (hi None: the newest)."""
+        pre = links_prefix("tag", t)
+        starts = [k[len(pre):] for k, _ in ctx.range("links", *prefix_range(pre), owner=me, marks=marks)]
+        if not starts or starts[0] != b"":
+            starts.insert(0, b"")
+        spans = [[lo, starts[i + 1] if i + 1 < len(starts) else None] for i, lo in enumerate(starts)]
+        return [sp for sp in spans if tagged(ctx, t, sp[0], sp[1], 1)]
+
+    def tag_file(t: str, spans: list, i: int) -> str:
+        return f"tag/{tag_slug(t)}.html" if i == len(spans) - 1 else f"tag/{tag_slug(t)}/{page_name(spans[i][0])}.html"
+
+    @eng.rule("gallery.tag-page@1")
+    def tag_page(ctx: Ctx, key):
+        t, lo = key
+        spans = ctx.get("gallery.tag-pages@1", t)
+        i = next((j for j, sp in enumerate(spans) if sp[0] == lo), None)
+        head = i is None or i == len(spans) - 1
+        depth = 2 if head else 3
+        rel, here = "../" * depth, "../" * (depth - 1)  # (to the site's root; to gallery/)
+        if i is None:
+            return shell(ctx, "#" + t, depth, gtabs(depth, "tags") + f"<h2>#{esc(t)}</h2><p class=gone>No pictures "
+                         "with this tag.</p>")
+        eids = list(reversed(tagged(ctx, t, *spans[i])))
+        tiles = "".join(tile_html(x, rel) for eid in eids for x in ctx.get("gallery.tile@1", eid))
+        newer = f'<a rel=prev href="{esc(here + tag_file(t, spans, i + 1))}">← newer</a>' if not head else ""
+        older = f'<a rel=next href="{esc(here + tag_file(t, spans, i - 1))}">older →</a>' if i > 0 else ""
+        return shell(ctx, "#" + t, depth, gtabs(depth, "tags") + f"<h2>#{esc(t)}</h2><div class=grid>{tiles}</div>"
+                     f"<nav class=pager><span>{newer}</span><span>{older}</span></nav>")
+
+    @eng.rule("gallery.tag-files@1")
+    def tag_files(ctx: Ctx, t: str):
+        spans = ctx.get("gallery.tag-pages@1", t)
+        return {"files": {tag_file(t, spans, i): ["gallery.tag-page@1", [t, sp[0]]] for i, sp in enumerate(spans)}}
+
+    @eng.rule("gallery.tags-page@1")
+    def tags_page(ctx: Ctx, _=None):
+        items = "".join(f'<li><a href="tag/{tag_slug(t)}.html">#{esc(t)}</a> ({n})</li>'
+                        for t, n in ctx.get("gallery.tags@1").items())
+        return shell(ctx, "Tags", 1, gtabs(1, "tags") + (f"<ul class=tags>{items}</ul>" if items else
+                                                         "<p class=gone>No tags yet.</p>"))
+
     @eng.rule("gallery.site@1")
     def site(ctx: Ctx, _=None):
-        files = {"index.html": ["gallery.head@1", None], "style.css": ["gallery.static@1", "style.css"]}
+        files = {"index.html": ["gallery.head@1", None], "style.css": ["gallery.static@1", "style.css"],
+                 "tags.html": ["gallery.tags-page@1", None]}
         for s in ctx.get("gallery.pages@1"):
             files[f"page/{page_name(s)}.html"] = ["gallery.page@1", s]
         for eid in ctx.get("gallery.photos@1"):
             files[photo_path(eid)] = ["gallery.photo-page@1", eid]
-        return {"files": files, "subs": []}
+        return {"files": files, "subs": [["gallery.tag-files@1", t] for t in ctx.get("gallery.tags@1")]}
 
     # (older memos recompute once: picture pages gained ← → to their neighbors, and the
     # stylesheet keeps the site's header as wide as its other sections')

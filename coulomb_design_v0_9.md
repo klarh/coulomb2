@@ -4445,8 +4445,13 @@ and a picture post is not in the feed (2026-12-17, superseding the shared-record
   has the grid (`gallery/index.html`, `gallery/page/*`) and a page per post (`gallery/p/<id>.html`)
   with its comments. A caption's and a comment's words are linked there as the site's posts'
   are: @mentions to whose site they meant (`microblog.views.location_of`), +names to squares
-  (C.SQ), a caption's #tags to the site's tag pages. Those pages list picture posts too (their
-  `tag` links are the site's), linked to the gallery's page for each, and so does the app
+  (C.SQ), a caption's #tags to the gallery's own tag pages, as the app's link to
+  `/app/gallery/tag/<tag>`: `gallery/tag/<tag>.html` holds my picture posts with the tag, newest
+  first, its older pages at `gallery/tag/<tag>/<name>.html`, cut where the site's tag index marks
+  its pages (a range with no picture post is no page); `gallery/tags.html` lists the tags, and the
+  gallery's pages have tabs for both (All, Tags), as the app's Gallery has. The site's own tag
+  pages list picture posts too (their `tag` links are the site's), linked to the gallery's page
+  for each, and so does the app
   (`/app/post/<id>` of a picture post goes to `/app/gallery/p/<id>`): a part registers the pages
   of its records in `microblog.views.OTHER_PAGES`, so the microblog imports no part. `Profile` (`GalleryAPI`) exposes `photo_post`, `photo_edit`, `photo_comment`,
   `photo_react`, `photo_delete`, `photos` and `photo`, and renders every part on sync.

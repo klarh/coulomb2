@@ -574,7 +574,7 @@ def test_a_gallerys_pages_link_names_people_and_tags(town):
     cap = page[page.index("<div class=caption>"):]
     assert f'href="{world.url("bob")}">@bob</a>' in cap
     assert f'<a class=square-ref href="../../sq/{object_text(rid)}.html">+gardening</a>' in cap  # (shown here)
-    assert '<a class=tag href="../../tag/plots.html">#plots</a>' in cap
+    assert '<a class=tag href="../../gallery/tag/plots.html">#plots</a>' in cap  # (the gallery's, as the app's)
     assert 'href="../../index.html">@alice</a>' in page.split("class=comments")[1]  # (my own: my front page)
     assert ">Squares</a>" in page[:page.index("<main")]  # (the site's tabs, Squares among them)
     tag = site_page(world, "alice", "tag/plots.html")
