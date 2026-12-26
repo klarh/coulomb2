@@ -213,8 +213,12 @@ class Social(Part):
             return page(sess, "Report", acct.run(self._report_form, acct, sess, arg, query))
         if parts[0] == "media" and arg:
             return acct.run(self._media, acct, arg)
-        if route == "circles":
-            return page(sess, "Circles", acct.run(self._circles, acct, sess))
+        if route in ("circles", "spaces"):
+            return page(sess, "Circles and squares", acct.run(self._circles, acct, sess))
+        if parts[0] == "square" and arg.endswith("/people"):
+            return page(sess, "Square", acct.run(self._square_people, acct, sess, arg[:-len("/people")]))
+        if parts[0] == "square" and arg:
+            return page(sess, "Square", acct.run(self._square, acct, sess, arg, query))
         if parts[0] == "circle" and arg.endswith("/members"):
             return page(sess, "Members", acct.run(self._members, acct, sess, arg[:-len("/members")]))
         if parts[0] == "circle" and arg:
@@ -257,6 +261,9 @@ class Social(Part):
                            "Hidden." if form.get("on") != "0" else "Shown again."),
             "elsewhere": (lambda: self._elsewhere_post(acct, form), "Posted."),
             **circle_actions(acct, form),
+            **square_actions(acct, form),
+            "circles/hide": (lambda: p().circle_hide(form["id"], form.get("on") != "0"),
+                             "Hidden for the circle." if form.get("on") != "0" else "Shown again."),
         }
 
     def acted(self, route, form, acct):
@@ -291,7 +298,7 @@ class Social(Part):
                     [{"data": base64.b64encode(d).decode(), "alt": a, **({"look": lk} if lk else {})}
                      for (_, _, d), a, lk in zip(images, alts, looks, strict=True)],
                     circle=form.get("circle") or None, hints=web_look.feed_hints(form) or None,
-                    link=link or None, link_as=link_as)
+                    link=link or None, link_as=link_as, square=form.get("square") or None)
 
     def _images(self, files: list, most: int) -> list:
         from coulomb.media import IMAGE_MAX, sniff
@@ -318,7 +325,7 @@ class Social(Part):
             raise ValueError("not a circle")
         eid = acct.p.article(title, text, [{"data": base64.b64encode(d).decode(), "alt": a, **({"look": lk} if lk else {})}
                                            for (_, _, d), a, lk in zip(images, alts, looks, strict=True)],
-                             web_look.feed_hints(form) or None, circle=circle)
+                             web_look.feed_hints(form) or None, circle=circle, square=form.get("square") or None)
         return {"go": "/app/post/" + urllib.parse.quote(eid), "flash": "Published."}
 
     def _do_edit(self, acct: Account, form: dict):
@@ -615,8 +622,11 @@ class Social(Part):
 
         circle = query.get("circle", "")
         circle = circle if re.fullmatch(r"[0-9a-f]{1,64}", circle) else ""
-        back = f"/app/circle/{circle}" if circle else "/app/"
-        hidden = f"<input type=hidden name=circle value='{circle}'>" if circle else ""
+        square = query.get("square", "")
+        square = square if SQUARE_ID.fullmatch(square) else ""
+        back = f"/app/circle/{circle}" if circle else f"/app/square/{square}" if square else "/app/"
+        hidden = (f"<input type=hidden name=circle value='{circle}'>" if circle else
+                  f"<input type=hidden name=square value='{_e(square)}'>" if square else "")
         return (f"<h2>Article</h2><form method=post action=/app/article enctype=multipart/form-data "
                 f"class='compose article' data-outbox>{csrf(sess)}<input type=hidden name=back value='{back}'>{hidden}"
                 f"<input name=title class=title maxlength={TITLE_MAX} required placeholder=Title aria-label=Title>"
@@ -626,12 +636,14 @@ class Social(Part):
                 f"<a href='{back}'>Cancel</a><button>Publish</button></div></form>")
 
     def _compose(self, sess: Session, back: str, reply_to: str = "", quote: str = "",
-                 placeholder: str = "What's happening?", circle: str = "", link: str = "", text: str = "") -> str:
-        """`circle`: posts go to that circle; `link`: a post about that page (Link ticked); `text`: in
-        the box to start with (what was shared with it)."""
+                 placeholder: str = "What's happening?", circle: str = "", link: str = "", text: str = "",
+                 square: str = "") -> str:
+        """`circle`: posts go to that circle; `square`: to that square; `link`: a post about that page
+        (Link ticked); `text`: in the box to start with (what was shared with it)."""
         about = not (reply_to or quote)  # (a link post is about its page alone; in a circle, kept in it)
         hidden = "".join(f"<input type=hidden name={k} value='{_e(v)}'>"
-                         for k, v in (("reply_to", reply_to), ("quote", quote), ("back", back), ("circle", circle))
+                         for k, v in (("reply_to", reply_to), ("quote", quote), ("back", back), ("circle", circle),
+                                      ("square", square))
                          if v)
         return (f"<form method=post action=/app/post enctype=multipart/form-data class=compose id=compose data-outbox>"
                 f"{csrf(sess)}{hidden}"
@@ -639,8 +651,8 @@ class Social(Part):
                 f"{link_fields(link) if about else ''}"
                 f"{pics_list()}{web_look.image_template(feed=True)}{'' if reply_to else web_look.feed_fields()}"
                 f"<div class=compose-bar>{pics_button()}{link_button(bool(link)) if about else ''}"
-                + ("" if reply_to else f"<a class=write href='/app/write{'?circle=' + _e(circle) if circle else ''}'>"
-                   "Article</a>")
+                + ("" if reply_to else f"<a class=write href='/app/write"
+                   f"{'?circle=' + _e(circle) if circle else '?square=' + _e(square) if square else ''}'>Article</a>")
                 + f"{preview_button(True)}"
                 f"<button>{'Reply' if reply_to else 'Post'}</button></div></form>")
 
@@ -793,7 +805,38 @@ class Social(Part):
         return focus
 
     def _circles(self, acct: Account, sess: Session) -> str:
-        return self._head(acct, sess, "circles") + circles_html(self.web, acct, sess)
+        """Every space: circles (closed), then squares (open, design C.SQ)."""
+        return (self._head(acct, sess, "circles") + "<h2>Circles</h2>"
+                "<p class=muted>Closed: only the people in a circle can read it.</p>"
+                + circles_html(self.web, acct, sess) + "<h2>Squares</h2>"
+                "<p class=muted>Open: anyone can read a square, and anyone who joins can post in it. "
+                "Its team keeps it, and grows itself: moderators name moderators.</p>"
+                + squares_html(acct, sess))
+
+    def _square(self, acct: Account, sess: Session, arg: str, query: dict) -> str:
+        """A square's threads, newest first, with what to post in it (design C.SQ)."""
+        sid = arg.split("/", 1)[0]
+        if not SQUARE_ID.fullmatch(sid) or sid not in {s["id"] for s in acct.p.squares()}:
+            return "<p class=err>Not a square you're in.</p>" + (
+                "<p class=muted>It may not have been read yet: try again after the next sync.</p>"
+                if SQUARE_ID.fullmatch(sid) else "")
+        before = query.get("before", "")
+        if before and not re.fullmatch(r"[0-9a-f]+", before):
+            before = ""
+        here = f"/app/square/{sid}"
+        v = acct.p.view(["square", sid, *([before] if before else [])])
+        cards = self._feed(v, sess, here, acct)
+        pager = (f"<nav class=pager><span></span><span><a href='{here}?before={v['older'][-1]}'>older →</a></span></nav>"
+                 if v["older"] else "")
+        if before:
+            return (cards or "<p class=muted>No older posts.</p>") + pager
+        sq = v.get("square") or {}
+        about = f"<p class=muted>{_e(sq['about'])}</p>" if sq.get("about") else ""
+        return (about + self._compose(sess, here, square=sid, placeholder=f"Post in {sq.get('name') or 'the square'}")
+                + (cards or "<p class=muted>Nothing here yet.</p>") + pager)
+
+    def _square_people(self, acct: Account, sess: Session, sid: str) -> str:
+        return square_people_html(acct, sess, sid)
 
     def _mine(self, acct: Account, cid: str) -> bool:
         return is_mine(acct, cid)
@@ -1094,6 +1137,107 @@ def members_html(acct, sess, cid: str, links: dict = CIRCLES) -> str:
             f"<p>{button(sess, 'circles/leave', 'Leave this circle', home, 'danger', id=cid, confirm='Leave this circle?')}</p>")
 
 
+SQUARE_ID = re.compile(r"c1o[a-z2-7]{20,}\.[a-z2-7]{20,}")  # (a square's id: its room's, as text)
+
+
+def square_actions(acct, form: dict) -> dict:
+    """The squares' actions (design C.SQ)."""
+    p = lambda: acct.p
+    sq = lambda: form.get("square") or form.get("id") or ""
+    on = form.get("on") != "0"
+    go = lambda out: {"go": "/app/square/" + urllib.parse.quote(out["id"]), "flash": None}
+    return {
+        "squares/create": (lambda: go(p().create_square(form.get("name", ""), form.get("about", ""),
+                                                        form.get("listed") == "1")), None),
+        "squares/join": (lambda: go(_join_square(acct, form.get("code", ""))), None),
+        "squares/leave": (lambda: {"go": "/app/spaces", "flash": p().leave_square(sq()) or "You left the square."},
+                          None),
+        "squares/hide": (lambda: p().square_hide(sq(), form["id"], on), "Hidden." if on else "Shown again."),
+        "squares/ban": (lambda: p().square_ban(sq(), form["identity"], on), "Banned." if on else "Unbanned."),
+        "squares/mod": (lambda: p().square_mod(sq(), form["identity"], on, form.get("admin") == "1"),
+                        "Saved."),
+    }
+
+
+def _join_square(acct, code: str) -> dict:
+    out = acct.p.join_square(code)
+    try:
+        acct.p.sync()  # (its owner's site, then its log: so the square shows at once)
+    except Exception as e:  # noqa: BLE001 -- the background sync tries again
+        import sys
+
+        print(f"web: reading a square for {acct.name}: {e}", file=sys.stderr, flush=True)
+    return out
+
+
+def squares_html(acct, sess) -> str:
+    """My squares, one to make, one to join by its address, and those my sequencer lists."""
+    mine = acct.p.squares()
+    rows = "".join(f"<li><a href='/app/square/{_e(s['id'])}'>▢ {_e(s['name'] or 'not read yet')}</a> "
+                   f"<span class=muted>{_e(s['about'][:80])}</span></li>" for s in mine)
+    try:
+        listed = [x for x in acct.p.listed_squares() if not x["joined"]]
+    except Exception:  # noqa: BLE001 -- the sequencer's list is extra: never fail the page
+        listed = []
+    found = "".join(f"<li>▢ {_e(x['name'])} <span class=muted>{_e(x['about'][:80])}</span> "
+                    + button(sess, "squares/join", "Join", "/app/spaces", "primary", code=x["code"]) + "</li>"
+                    for x in listed)
+    return ((f"<ul class=circles>{rows}</ul>" if rows else "<p class=muted>You're in no square yet.</p>")
+            + (f"<h3>On this server</h3><ul class=circles>{found}</ul>" if found else "")
+            + f"<form method=post action=/app/squares/create class=row>{csrf(sess)}"
+            "<input type=hidden name=back value=/app/spaces>"
+            "<input name=name maxlength=80 required placeholder='New square'>"
+            "<input name=about maxlength=500 placeholder='What it’s about'>"
+            "<label><input type=checkbox name=listed value=1 checked> listed</label><button>Create</button></form>"
+            f"<form method=post action=/app/squares/join class=row>{csrf(sess)}"
+            "<input type=hidden name=back value=/app/spaces>"
+            "<input name=code required placeholder='A square’s address (https://…#c1o…)'><button>Join</button></form>")
+
+
+def square_people_html(acct, sess, sid: str) -> str:
+    """A square's team and people: its address to share; for its team, naming and taking off
+    moderators (and, for admins, admins), banning and unbanning; leaving."""
+    if not SQUARE_ID.fullmatch(sid):
+        return "<p class=err>Not a square.</p>"
+    try:
+        info = acct.p.square(sid)
+    except ValueError as e:
+        return f"<p class=err>{_e(str(e))}</p>"
+    here = f"/app/square/{sid}/people"
+    who = lambda m: (f"<a href='/app/people/{urllib.parse.quote(m['identity'])}'>"
+                     f"{_e(m['name'] or short_text(m['identity']))}</a>")
+
+    def tools(m, team: bool) -> str:
+        out = ""
+        if info["mod"] and team:
+            out += button(sess, "squares/mod", "Take off the team", here, square=sid, identity=m["identity"], on="0")
+        elif info["mod"]:
+            out += button(sess, "squares/mod", "Make moderator", here, square=sid, identity=m["identity"])
+            out += button(sess, "squares/ban", "Ban", here, "danger", square=sid, identity=m["identity"],
+                          confirm=f"Ban {m['name'] or 'them'} from the square?")
+        if info["admin"] and not m.get("admin"):
+            out += button(sess, "squares/mod", "Make admin", here, square=sid, identity=m["identity"], admin="1")
+        return out
+
+    owner = (f"<li><a href='/app/people/{urllib.parse.quote(info['owner'])}'>"
+             f"{_e(acct.p.app.name(_iid(info['owner'])) or short_text(info['owner']))}</a> "
+             "<span class=muted>owner</span></li>")
+    team = "".join(f"<li>{who(m)} <span class=muted>{'admin' if m['admin'] else 'moderator'}</span> {tools(m, True)}</li>"
+                   for m in info["mods"])
+    people = "".join(f"<li>{who(m)} {tools(m, False)}</li>" for m in info["people"])
+    banned = "".join(f"<li>{who(m)} " + button(sess, "squares/ban", "Unban", here, square=sid, identity=m["identity"],
+                                               on="0") + "</li>" for m in info["banned"])
+    return (f"<h2>{_e(info['name'])}</h2>"
+            + (f"<p class=muted>{_e(info['about'])}</p>" if info["about"] else "")
+            + f"<p>Its address, to share: <code>{_e(info['code'])}</code></p>"
+            + f"<h2>Team</h2><p class=muted>The owner and admins name admins; every moderator names moderators. "
+            "Taking someone off the team takes off whoever only they named.</p>"
+            f"<ul class=members>{owner}{team}</ul>"
+            + (f"<h2>People here</h2><ul class=members>{people}</ul>" if people else "")
+            + (f"<h2>Banned</h2><ul class=members>{banned}</ul>" if banned else "")
+            + f"<p>{button(sess, 'squares/leave', 'Leave this square', '/app/spaces', 'danger', square=sid, confirm='Leave this square?')}</p>")
+
+
 def _whereabout(u: str, ours: tuple[str, ...] = ()) -> str:
     """One of the places someone says they publish (theirs to say: any address): https, or
     this server's own addresses (`ours`, http on a test or local server), linked; other plain
@@ -1184,6 +1328,9 @@ class Links(render.Links):
     def circle(self, c):
         return "/app/circle/" + urllib.parse.quote(c["circle"]["id"])
 
+    def square(self, c):
+        return "/app/square/" + urllib.parse.quote(c["square"]["id"])
+
     def at_href(self, c):
         at = c.get("at") or {}
         return (lambda h: "/app/people/" + urllib.parse.quote(at[h]) if h in at else None) if at else None
@@ -1261,6 +1408,21 @@ class Links(render.Links):
                 acts.append(f"<a href='/app/report/{q}'>Report</a>")
             if not sealed and (c.get("labelable") or can["label"]):
                 acts.append(f"<a href='/app/label/{q}'>Label</a>")
+            team = (c.get("square") or c.get("circle") or {})
+            if team.get("mod"):  # (the square's or the circle's team: for everyone in it, design C.SQ)
+                hidden = bool(team.get("hidden"))
+                if c.get("square"):
+                    acts.append(button(sess, "squares/hide", "Show again" if hidden else "Hide for everyone",
+                                       self.back, square=c["square"]["id"], id=cid, on="0" if hidden else "1",
+                                       tip="Leave it out of the square for everyone in it (it isn't deleted: "
+                                           "it's theirs)"))
+                    acts.append(button(sess, "squares/ban", "Ban", self.back, "danger", square=c["square"]["id"],
+                                       identity=c["owner"], on="1",
+                                       confirm=f"Ban {c.get('name') or 'them'} from the square?"))
+                else:
+                    acts.append(button(sess, "circles/hide", "Show again" if hidden else "Hide for everyone",
+                                       self.back, id=cid, on="0" if hidden else "1",
+                                       tip="Leave it out of the circle's feed for everyone in it"))
             if self._to_me(c):  # (someone's reply to my post: mine to hide from my pages, or the circle's feed)
                 acts.append(button(sess, "hide-reply", "Hide", self.back, id=cid,
                                    tip="Leave it out of the circle for everyone in it (it isn't deleted: it's "

@@ -3272,7 +3272,7 @@ so readers verify it like the rest:
 
 | Record | Who counts | Effect |
 |---|---|---|
-| `chat.mod@1` `{location}`, link `chat-mod` → identity | the owner's only | a moderator (read in full, never "quiet") |
+| `chat.mod@1` `{location}`, link `chat-mod` → identity | the owner's only (C.SQ: the team's) | a moderator (read in full, never "quiet") |
 | `chat.hide@1`, link `chat-hide` → a say | the owner's or a moderator's | not shown (moderators see it, marked) |
 | `chat.ban@1`, link `chat-ban` → identity | the owner's; a moderator's, of a non-moderator | their messages and reactions aren't shown, and their site isn't read |
 
@@ -5381,4 +5381,68 @@ doesn't look up a handle still being typed at the end of the draft.
 - safety words;
 - devices other than a server's: no network lookups yet, so mentions by handle there go
   through the people the app knows only.
+
+## C.SQ — Squares: open communities beside circles (built, 2026-12-26)
+
+**What it is.** A circle is a closed community; a **square** is an open one, the coulomb way to
+have something like a subreddit. Anyone can read a square, anyone who joins can post in it,
+and its team keeps it. It isn't a new projection: a square is a public room (C.O) whose
+`chat.room@1` says `"square": true`, so it has a room's owner, sequencer, list, address and
+chat, and its posts are the microblog's.
+
+**Posts in a square.** A post, an article or a reaction in a square is the microblog's ordinary
+public record with a `room` link to the square (`App.post(..., square=room)`,
+`App.article(..., square=)`; a reply to a square's post, and a reaction or like of one, is in
+its square). It's on its author's site like any post. The square's readers read it as they
+read the room: for a joined room, chat reads whatever its people link to it, and the author's
+device points the room's sequencer at it after publishing (`App.on_room` → `Rooms.note`). An
+edit or a delete is pointed at again.
+
+- **Feed:** `App.view(["square", room(, start)])`, its threads newest first, cut by time like
+  Home's pages, from an engine of the microblog's own (`microblog.squares`, map `mb.sq`, its
+  work sealed like the circles' feeds'). Replies are the microblog's, so a post's page, counts
+  and notifications are as for any post.
+- **Home** shows the people I follow: a square's posts by people I don't follow stay in it.
+- A square's card says so (`card["square"]`: its id, its name, whether I'm on its team, whether
+  the team hid it).
+
+**The team grows by itself** (`coulomb.standing`, used by every room, in public and in circles):
+
+| Record | Counts from | Effect |
+|---|---|---|
+| `chat.mod@1` `{location, ?admin}`, link `chat-mod` | a moderator (an `admin` naming: an owner or admin) | a moderator (an admin) while whoever named them counts |
+| `chat.unmod@1`, link `chat-unmod` | an admin (against an admin: an owner) | off the team, whoever named them |
+| `chat.ban@1`, link `chat-ban` | a moderator against someone off the team; an admin against a moderator; an owner against an admin | banned, and off the team |
+| `chat.hide@1`, link `chat-hide` | a moderator | hidden for everyone; only whoever hid it shows it again |
+
+The owners are a room's owner (a circle's admins, for a circle's rooms) and can't be taken
+off or banned. Taking someone off the team takes off whoever only they named. Undoing one's own
+naming is deleting it. An app from before reads an admin as a moderator and doesn't read an
+unmod.
+
+**What the team decides applies wherever a square's posts show.** `mb.square@1` (the public
+engine's) works out a square's standing from the moderation records held; what it hid and what
+its banned wrote is left out of the square's feed, of a post's replies (`microblog.replies@1`,
+so on my site's pages too), of reaction counts and of notifications. The team sees what it hid
+in the feed, marked.
+
+**Circles get the same** (Matthew's rule: circles are treated as public posts are). A circle's
+team is its admins and the moderators they and theirs name in its chat (its default room's
+records, sealed in the circle). The team hides a post or a reply in the circle's feed for every
+member (`CirclePosts.hide`: a `chat.hide@1` sealed in the circle, linked to the circle's default
+room); what it hid, or what someone it banned wrote, is left out of every member's feed,
+threads and notifications, and the team sees it, marked. Removing someone from a circle is still
+the circle's own act (C.C.4).
+
+**The web app.** Circles and squares are both **spaces**: the rail lists them together (a
+square's icon has square corners and an open middle), and `/app/spaces` lists every circle and
+square I'm in, circle invitations, the squares my server's sequencer lists, and forms to make a
+square or join one by its address. A square's space has its Feed (`/app/square/<id>`, with the
+composer), its Chat (the room's page) and its People (`/app/square/<id>/people`: its address,
+its team with naming and taking off, the people in it, the banned). The team's cards have
+"Hide for everyone" and "Ban"; a circle's team's, "Hide for everyone". A square's chat isn't
+listed among the account's chats: it's in the square.
+
+**With no sequencer** (a static host) a square is a room with no sequencer: read from its
+people's sites, and posting takes being added by someone in it.
 

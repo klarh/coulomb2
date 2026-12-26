@@ -215,7 +215,7 @@ def test_moderation(lobby):
     alice.sync()
     with pytest.raises(RoomError, match="moderators"):
         bc.rooms.hide(rid, spam)
-    with pytest.raises(RoomError, match="owner"):
+    with pytest.raises(RoomError, match="moderators"):
         bc.rooms.set_mod(rid, carol.me)
 
     # the owner makes bob a moderator; bob hides carol's message, then bans her

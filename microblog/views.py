@@ -56,7 +56,7 @@ from coulomb.profiles import ROBOTS
 from coulomb.store import Store
 
 from . import look as look_mod
-from . import rank, render
+from . import rank, render, squares
 from .render import FEED_DEPTH, FEED_WIDTH, HEART, TREE_DEPTH
 from .schema import (
     ARTICLE,
@@ -184,6 +184,7 @@ def _time_type(key: bytes):
 
 def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engine:
     eng = Engine(store)
+    squares.rules(eng)
 
     # --- people -------------------------------------------------------------------------
 
@@ -282,11 +283,12 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
                                ctx.get("microblog.profile@1", owner_of(parent))["name"]) if parent else None,
                 "quote": first_oid(e.record, "quote"), "web": web_of(e.record)}
 
-    @eng.rule("microblog.counts@1", revision=4)
+    @eng.rule("microblog.counts@1", revision=5)
     def counts(ctx: Ctx, eid: bytes):
         """{"reply", "repost", "like", "react": {emoji: n}}: replies count
         entities; reposts, likes and each reaction count distinct accounts.
-        Likes are shown as ❤️ reactions (an account that did both counts once)."""
+        Likes are shown as ❤️ reactions (an account that did both counts once). In a square,
+        not the reactions of those its team banned (design C.SQ)."""
         out = {r: len({entity_of_key(k) if r == "reply" else owner_of(entity_of_key(k))
                        for k, _ in ctx.range("links", *prefix_range(links_prefix(r, eid)))})
                for r in ("repost", "like")}
@@ -297,7 +299,8 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
         for k, _ in ctx.range("links", *prefix_range(links_prefix("react", eid))):
             e = ctx.entity(entity_of_key(k))
             key = reaction_key((e.record or {}).get("key")) if e and e.live else None
-            if key is not None:  # (others' too: what we'd accept ourselves, as we'd store it)
+            if key is not None and not squares.moderated(ctx, e.record, e.id):  # (others' too: what we'd
+                # accept ourselves, as we'd store it)
                 who.setdefault(key, set()).add(e.owner)
         out["react"] = {k: len(v) for k, v in sorted(who.items(), key=lambda kv: (-len(kv[1]), kv[0]))}
         return out
@@ -637,11 +640,13 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
         (the curator layer; design C.AP.9)."""
         return (ctx.get("microblog.presented@1", eid).get("hints") or {}).get("hidden") in (True, "all")
 
-    @eng.rule("microblog.replies@1", revision=2)
+    @eng.rule("microblog.replies@1", revision=3)
     def replies(ctx: Ctx, eid: bytes):
-        """Direct replies to a post (entity ids), oldest first; not those I hid."""
+        """Direct replies to a post (entity ids), oldest first; not those I hid, nor, in a square,
+        those its moderators left out (design C.SQ)."""
         rs = (ctx.entity(entity_of_key(k)) for k, _ in ctx.range("links", *prefix_range(links_prefix("reply", eid))))
-        return [r.id for r in sorted((r for r in rs if r is not None and not hidden(ctx, r.id)),
+        return [r.id for r in sorted((r for r in rs if r is not None and not hidden(ctx, r.id)
+                                      and not squares.moderated(ctx, r.record, r.id)),
                                      key=lambda r: (r.created or 0, r.id))]
 
     @eng.rule("microblog.thread@1")

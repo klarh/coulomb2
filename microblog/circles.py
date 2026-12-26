@@ -25,6 +25,12 @@ member's app leaves out what a post's author hid under it), notifications, tags 
 articles. What a circle post never does is leave the circle: no reposts, no webmentions,
 no public page, no labels or reports to anyone outside it.
 
+A circle's team keeps its feed as a square's keeps a square's (design C.SQ): the circle's admins,
+and the moderators they and their moderators name in its chat (its default room's chat.mod@1,
+coulomb.standing), hide a post or a reply with a chat.hide@1 sealed in the circle, and what they
+hid, or what someone its team banned wrote, is left out of every member's feed, threads and
+notifications. The team sees what it hid, marked, to show it again.
+
 Posts work in any circle I'm in, whatever its kind (the kind only says
 where the app lists a circle, C.G.2).
 """
@@ -33,8 +39,8 @@ from __future__ import annotations
 
 from coulomb import media
 from coulomb.box import BoxError, open_blob
+from coulomb.circle import ADMINS, _record
 from coulomb.circle import APP as CIRCLE
-from coulomb.circle import _record
 from coulomb.derive import Engine, Items
 from coulomb.ids import (
     ckey,
@@ -49,6 +55,7 @@ from coulomb.ids import (
 from coulomb.mentions import at_map
 from coulomb.scope import Scoped
 from coulomb.scope import rules as scope_rules
+from coulomb.standing import HIDE, KINDS, STANDING_KINDS, decide, entries, room_of
 
 from . import look as look_mod
 from . import render, schema
@@ -153,12 +160,39 @@ class Index(dict):
     "names"}, each looked up in the built maps as it's asked (a page costs
     what it shows). `app_hidden`: what I hid in my app only (the box)."""
 
-    def __init__(self, eng, items, names: dict, app_hidden=frozenset()):
+    def __init__(self, eng, items, names: dict, app_hidden=frozenset(), me: bytes | None = None):
         posts = _Posts(items, names)
         super().__init__(posts=posts, replies=_Replies(eng, posts, self.hidden), reacts=_Reacts(eng, items, names),
                          names=names)
-        self.eng, self.items, self.app_hidden = eng, items, app_hidden
+        self.eng, self.items, self.app_hidden, self.me = eng, items, app_hidden, me
         self._pres: dict = {}
+        self._teams: dict = {}
+
+    def team(self, cid: bytes) -> dict:
+        """A circle's team, as its chat's default room says (coulomb.standing; its owners, the
+        circle's admins): {"mods": {iid}, "banned": {iid}, "hidden": {item}} (what the team hid)."""
+        if cid not in self._teams:
+            found = []
+            sc = Scoped(self.eng)
+            for t in KINDS:
+                for v in sc.latest(t, cid):
+                    x = self.items.get(v["id"], CIRCLE)
+                    if x is not None and isinstance(x.get("inner"), dict) and room_of(x["inner"]) == cid:
+                        found += [{"kind": k, **e} for k, _t, e in entries(x["inner"], x["from"])]
+            top = set((self.items.config(ADMINS) or {}).get(cid.hex(), []))
+            got = decide(top, [v for v in found if v["kind"] in STANDING_KINDS])
+            team = set(got["mods"])
+            self._teams[cid] = {"mods": team, "banned": got["banned"],
+                                "hidden": {v["target"] for v in found if v["kind"] == "hide" and v["by"] in team}}
+        return self._teams[cid]
+
+    def moderated(self, eid: bytes) -> bool:
+        """Whether a circle's team left a post out: it hid it, or banned its author."""
+        r = self["posts"].get(eid)
+        if r is None:
+            return False
+        t = self.team(r["cid"])
+        return eid in t["hidden"] or r["author"] in t["banned"]
 
     def presented(self, eid: bytes, by: bytes, cid: bytes) -> dict:
         """`by`'s newest presentation record about `eid`, sealed in circle `cid` ({"hints",
@@ -182,7 +216,7 @@ class Index(dict):
     def hidden(self, rid: bytes, parent: bytes) -> bool:
         """Whether a reply is left out under `parent`: its author hid it (sealed in the circle, so
         every member's app leaves it out, as the author's site would), or I did, in my app only."""
-        if rid in self.app_hidden:
+        if rid in self.app_hidden or self.moderated(rid):
             return True
         r = self["posts"].get(rid)
         if r is None:
@@ -278,6 +312,27 @@ class CirclePosts:
                 self.app.repo.delete(eid)
         return None
 
+    def hide(self, target: bytes, on: bool = True) -> bytes | None:
+        """(The circle's team.) Hide a post or a reply in its circle, for every member, or show it
+        again: a chat.hide@1 sealed in the circle, as its chat's are (coulomb.standing)."""
+        cid = self.of(target)
+        if cid is None:
+            raise ValueError("not a circle's")
+        idx = self.index()
+        if self.app.me not in idx.team(cid)["mods"]:
+            raise ValueError("only the circle's admins and moderators can")
+        mine = [v["id"] for v in Scoped(idx.eng).linking("chat-hide", target, HIDE)
+                if v["from"] == self.app.me and v["circle"] == cid]
+        if on:
+            return mine[0] if mine else self.circles.seal(cid, {"type": HIDE,
+                                                                "links": [["chat-hide", target], ["room", cid]]})
+        if not mine:
+            raise ValueError("only whoever on the team hid it can show it again")
+        with self.app.repo.batch():
+            for eid in mine:
+                self.app.repo.delete(eid)
+        return None
+
     def presentation_of(self, target: bytes) -> tuple[bytes, bytes, dict] | None:
         """My newest presentation record about a circle's record, sealed in its circle:
         (its id, the circle, the record), or None."""
@@ -330,7 +385,7 @@ class CirclePosts:
         {"posts": {eid: rec}, "replies": {parent: [eid]}, "reacts": {target:
         [rec]}, "names": {cid: name}} (rec: `Circles.records`' item plus "cid")."""
         names = {c["cid"]: c["name"] for c in self.circles.list()}
-        return Index(self.built(), self.app.repo.items, names, self.app._app_hidden())
+        return Index(self.built(), self.app.repo.items, names, self.app._app_hidden(), self.app.me)
 
     def card(self, eid: bytes, idx: dict, nested: bool = False, viewer: bytes | None = None) -> dict:
         app, me = self.app, viewer or self.app.me
@@ -354,7 +409,9 @@ class CirclePosts:
                "quote": self.card(quote, idx, True, viewer) if quote and not nested and quote in idx["posts"]
                else None,
                "web": web_of(inner),
-               "circle": {"id": r["cid"].hex(), "name": idx["names"].get(r["cid"], "")}}
+               "circle": {"id": r["cid"].hex(), "name": idx["names"].get(r["cid"], ""),
+                          "mod": self.app.me in idx.team(r["cid"])["mods"],
+                          "hidden": eid in idx.team(r["cid"])["hidden"]}}
         mine = author == app.me
         out["features"] = app.engine.get("microblog.features@1") if out["syntax"] else []
         out["look"] = look_mod.card_look(inner, mine, idx.presented(eid, app.me, r["cid"]),
@@ -383,7 +440,8 @@ class CirclePosts:
              n: int = 50) -> list[tuple[bytes, bytes]]:
         """Top-level posts (of one circle, or all), newest first, as (key, eid)
         rows that sort with Home's: the key is (created, owner, digest). An article is
-        among them if its author keeps articles among their posts (as on Home)."""
+        among them if its author keeps articles among their posts (as on Home). Not what the
+        circle's team left out, but for the team, who see what it hid (marked on the card)."""
         eng, names = idx.eng, idx["names"]
         m, prefix = ("mb.cpost.by", (cid,)) if cid is not None else ("mb.cpost", ())
         bound = (unckey(before)[0] + 1,) if before is not None else None
@@ -391,6 +449,10 @@ class CirclePosts:
 
         def keep(eid):
             r = idx["posts"].get(eid)
+            if r is not None and idx.moderated(eid):
+                t = idx.team(r["cid"])
+                if r["author"] in t["banned"] or self.app.me not in t["mods"]:
+                    return False
             if r is None or r["inner"].get("type") != ARTICLE:
                 return True
             if r["author"] not in among:
@@ -455,6 +517,8 @@ class CirclePosts:
                 continue
             if v["rel"] == "reply" and idx.hidden(v["id"], v["target"]):
                 continue
+            if v["rel"] != "react" and idx.moderated(v["id"]):
+                continue
             if v["rel"] != "react" and v["id"] not in idx["posts"]:
                 continue
             out.append(v)
@@ -476,7 +540,7 @@ class CirclePosts:
                "tree": self._tree(kids, idx, 0, viewer, muted), "hidden": []}
         if owner_of(eid) == self.app.me:  # (what I hid under my post: to show again)
             for r in idx["replies"].all(eid):
-                if idx.hidden(r, eid):
+                if idx.hidden(r, eid) and not idx.moderated(r):  # (the team's hides are the team's to undo)
                     out["hidden"].append({**self.card(r, idx, viewer=viewer), "public": r not in idx.app_hidden})
         return out
 

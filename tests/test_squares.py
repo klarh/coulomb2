@@ -1,0 +1,359 @@
+"""Squares (design C.SQ): open communities. A square is a public room whose
+posts are the microblog's, each on its author's site with a `room` link;
+its team grows by itself (moderators name moderators, coulomb.standing),
+and what the team hides or bans is left out wherever its posts show."""
+
+import pytest
+
+from chat import attach
+from chat.rooms import RoomError
+from coulomb.crypto import SigningKey
+from coulomb.ids import object_text
+from coulomb.services import LocalNet, Sequencer
+from coulomb.standing import decide
+from microblog.app import App
+
+SEQ = "https://seq.example/"
+
+
+# --- who counts (coulomb.standing) -----------------------------------------------------------
+
+
+def _name(by, target, admin=False):
+    return {"kind": "mod", "by": by, "target": target, "loc": None, "admin": admin}
+
+
+def _v(kind, by, target):
+    return {"kind": kind, "by": by, "target": target, "loc": None, "admin": False}
+
+
+def test_moderators_name_moderators_and_go_with_whoever_named_them():
+    o, a, b, c, d = b"o", b"a", b"b", b"c", b"d"
+    found = [_name(o, a), _name(a, b), _name(b, c), _name(d, b)]  # (d isn't on the team: its naming doesn't count)
+    got = decide({o}, found)
+    assert set(got["mods"]) == {o, a, b, c} and set(got["admins"]) == {o}
+    # a takes back its naming of b: b goes, and c with it (named only by b)
+    got = decide({o}, [x for x in found if x["target"] != b or x["by"] != a])
+    assert set(got["mods"]) == {o, a}
+    # named twice: one naming is enough
+    assert set(decide({o}, [*found, _name(a, c)])["mods"]) == {o, a, b, c}
+
+
+def test_admins_take_moderators_off_and_bans_go_by_rank():
+    o, a, m, n, x = b"o", b"a", b"m", b"n", b"x"
+    found = [_name(o, a, admin=True), _name(a, m), _name(m, n)]
+    got = decide({o}, found)
+    assert set(got["admins"]) == {o, a} and set(got["mods"]) == {o, a, m, n}
+    # an admin takes m off the team, whoever named them; n goes too
+    assert set(decide({o}, [*found, _v("unmod", a, m)])["mods"]) == {o, a}
+    # a moderator's unmod doesn't count, nor an admin's against an admin (only the owner's)
+    assert set(decide({o}, [*found, _v("unmod", m, n)])["mods"]) == {o, a, m, n}
+    assert set(decide({o}, [*found, _name(o, x, admin=True), _v("unmod", a, x)])["admins"]) == {o, a, x}
+    assert set(decide({o}, [*found, _v("unmod", o, a)])["admins"]) == {o}
+    # bans: a moderator bans someone off the team; banning a moderator takes an admin, an admin the owner
+    assert decide({o}, [*found, _v("ban", n, x)])["banned"] == {x}
+    assert decide({o}, [*found, _v("ban", n, m)])["banned"] == set()
+    got = decide({o}, [*found, _v("ban", a, m)])
+    assert got["banned"] == {m} and set(got["mods"]) == {o, a}  # (n was m's: gone too)
+    assert decide({o}, [*found, _v("ban", a, o)])["banned"] == set()  # (the owner can't be banned)
+    assert decide({o}, [*found, _v("ban", o, a)])["banned"] == {a}
+
+
+# --- squares over rooms ---------------------------------------------------------------------
+
+
+@pytest.fixture
+def town(world):
+    net = LocalNet()
+    seq = Sequencer(SigningKey.generate(), clock=world.clock)
+    net.services[SEQ] = seq
+    people = {}
+    for name in ("alice", "bob", "carol", "dave"):
+        app = App(world.identity(name), world.fetcher)
+        app.set_profile(name.title())
+        chat = attach(app)
+        app.repo.dm.net = net
+        world.build_publish(app.repo, name)
+        people[name] = (app, chat)
+    alice = people["alice"][0]
+    alice.repo.set_services([{"kind": "sequencer", "url": SEQ, "key": seq.key.public}])
+    world.build_publish(alice.repo, "alice")
+    return world, people
+
+
+def publish(world, people, *names):
+    for name in names:
+        app, chat = people[name]
+        world.build_publish(app.repo, name)
+        chat.rooms.announce()
+
+
+def feed(app, rid):
+    return [c["text"] for c in app.view(["square", object_text(rid)])["cards"]]
+
+
+def test_a_squares_posts_from_people_not_followed(town):
+    world, people = town
+    (alice, ac), (bob, bc), (carol, _), _ = people.values()
+    rid = ac.rooms.create("Gardening", "dirt and seeds", square=True)
+    publish(world, people, "alice")
+    for name in ("bob", "carol"):
+        app, chat = people[name]
+        chat.rooms.join(ac.rooms.code(rid))
+        app.sync()
+    assert bc.rooms.is_square(rid) and bc.rooms.squares() == [rid]
+    with pytest.raises(ValueError, match="join it first"):
+        people["dave"][0].post("not in it", square=rid)
+
+    tomatoes = bob.post("my tomatoes are in #garden", square=rid)
+    publish(world, people, "bob")
+    carol.sync()
+    assert feed(carol, rid) == ["my tomatoes are in #garden"] and bob.me not in carol.following()
+    assert carol.view(["home"])["cards"] == []  # (Home is whom I follow: the square's posts stay in it)
+    card = carol.view(["post", object_text(tomatoes)])["focus"]
+    assert card["square"] == {"id": object_text(rid), "name": "Gardening", "mod": False, "hidden": False}
+
+    # a reply stays in the square; a reaction too: everyone in it reads them
+    reply = carol.post("what kind?", reply_to=tomatoes)
+    carol.react(tomatoes, "🍅")
+    carol.like(tomatoes)
+    publish(world, people, "carol")
+    for app in (alice, bob):
+        app.sync()
+    v = alice.view(["square", object_text(rid)])
+    assert [c["text"] for c in v["cards"]] == ["my tomatoes are in #garden"]
+    assert v["threads"][0]["replies"][0]["card"]["text"] == "what kind?"
+    assert v["cards"][0]["counts"]["react"] == {"❤️": 1, "🍅": 1}
+    assert carol.store.entity(reply).record["links"].count(["room", rid]) == 1
+    assert [n["kind"] for n in bob.view(["notifications"])["notes"]][:1] in (["reply"], ["react"])
+
+    # an article in the square, and an edit: pointed at again, read again
+    alice.article("Composting", "start with leaves", square=rid)
+    bob.edit_post(tomatoes, "my tomatoes are in! #garden")
+    publish(world, people, "alice", "bob")
+    carol.sync()
+    assert feed(carol, rid) == ["start with leaves", "my tomatoes are in! #garden"]
+    with pytest.raises(ValueError, match="square"):
+        carol.post("elsewhere", reply_to=tomatoes, square=b"\x01" * 33)
+
+
+def test_the_team_grows_by_itself_and_its_hides_and_bans_apply(town):
+    world, people = town
+    (alice, ac), (bob, bc), (carol, cc), (dave, dc) = people.values()
+    rid = ac.rooms.create("Gardening", square=True)
+    publish(world, people, "alice")
+    for name in ("bob", "carol", "dave"):
+        app, chat = people[name]
+        chat.rooms.join(ac.rooms.code(rid))
+        app.sync()
+    for name, app in (("bob", bob), ("carol", carol), ("dave", dave)):
+        app.post(f"hello from {name}", square=rid)
+    publish(world, people, "bob", "carol", "dave")
+    for app in people.values():
+        app[0].sync()
+
+    with pytest.raises(RoomError, match="moderators"):
+        bc.rooms.set_mod(rid, carol.me)
+    ac.rooms.set_mod(rid, bob.me)  # (the owner names bob; bob names carol: moderators name moderators)
+    publish(world, people, "alice")
+    bob.sync()
+    with pytest.raises(RoomError, match="admins"):
+        bc.rooms.set_mod(rid, carol.me, admin=True)
+    bc.rooms.set_mod(rid, carol.me)
+    publish(world, people, "bob")
+    for app, _ in people.values():
+        app.sync()
+    assert set(dc.rooms.mods(rid)) == {alice.me, bob.me, carol.me}
+    assert dave.view(["square", object_text(rid)])["square"]["mod"] is False
+
+    # carol hides dave's post: gone for everyone; the team sees it, marked
+    daves = next(c for c in alice.view(["square", object_text(rid)])["cards"] if c["text"] == "hello from dave")
+    cc.rooms.hide(rid, dave.posts_by(dave.me)[0])
+    publish(world, people, "carol")
+    for app, _ in people.values():
+        app.sync()
+    assert feed(dave, rid) == ["hello from carol", "hello from bob"]
+    team = alice.view(["square", object_text(rid)])["cards"]
+    assert [c["square"]["hidden"] for c in team] == [True, False, False] and team[0]["id"] == daves["id"]
+
+    # dave is banned: his replies are left out under anyone's post, on its page and in counts
+    bobs = bob.posts_by(bob.me)[0]
+    cc.rooms.hide(rid, dave.posts_by(dave.me)[0], False)
+    dave.post("buy my stuff", reply_to=bobs)
+    publish(world, people, "carol", "dave")
+    bob.sync()
+    assert bob.card(bobs)["counts"]["reply"] == 1
+    cc.rooms.ban(rid, dave.me)
+    publish(world, people, "carol")
+    bob.sync()
+    assert bob.card(bobs)["counts"]["reply"] == 0 and bob.view(["post", object_text(bobs)])["replies"] == []
+    assert "hello from dave" not in feed(bob, rid)
+
+    # the owner takes bob off the team: carol, whom only bob named, goes with him
+    ac.rooms.set_mod(rid, bob.me, False)
+    publish(world, people, "alice")
+    for app, _ in people.values():
+        app.sync()
+    assert set(dc.rooms.mods(rid)) == {alice.me} and "hello from dave" in feed(dave, rid)
+
+
+def test_an_admin_takes_a_moderator_off_whoever_named_them(town):
+    world, people = town
+    (alice, ac), (bob, bc), (carol, cc), (dave, _) = people.values()
+    rid = ac.rooms.create("Birds", square=True)
+    publish(world, people, "alice")
+    for name in ("bob", "carol", "dave"):
+        app, chat = people[name]
+        chat.rooms.join(ac.rooms.code(rid))
+        app.sync()
+        app.post(f"{name} was here", square=rid)
+        publish(world, people, name)
+    for app, _ in people.values():
+        app.sync()
+    ac.rooms.set_mod(rid, bob.me, admin=True)  # (an admin: the owner's stand-in)
+    publish(world, people, "alice")
+    bob.sync()
+    bc.rooms.set_mod(rid, carol.me)
+    publish(world, people, "bob")
+    carol.sync()
+    cc.rooms.set_mod(rid, dave.me)
+    publish(world, people, "carol")
+    for app, _ in people.values():
+        app.sync()
+    assert set(ac.rooms.mods(rid)) == {alice.me, bob.me, carol.me, dave.me} and set(ac.rooms.admins(rid)) == {alice.me, bob.me}
+    with pytest.raises(RoomError, match="owner"):
+        bc.rooms.set_mod(rid, alice.me, False)
+    bc.rooms.set_mod(rid, dave.me, False)  # (named by carol, not bob: an unmod takes him off)
+    publish(world, people, "bob")
+    alice.sync()
+    assert set(ac.rooms.mods(rid)) == {alice.me, bob.me, carol.me}
+    assert alice.view(["square", object_text(rid)])["square"]["admin"] is True
+
+
+def test_a_square_with_no_sequencer(town):
+    """Made on a static host: read from its people's sites, as a room with no sequencer; posting
+    takes being in it (added by someone in it)."""
+    world, people = town
+    _, (bob, bc), (carol, cc), _ = people.values()
+    rid = bc.rooms.create("Porch", square=True)
+    publish(world, people, "bob")
+    cc.rooms.join(bc.rooms.code(rid))
+    carol.sync()
+    bc.rooms.add(rid, carol.me, world.url("carol"))
+    bob.post("sit a while", square=rid)
+    publish(world, people, "bob")
+    carol.sync()
+    carol.post("thanks", square=rid)
+    publish(world, people, "carol")
+    bob.sync()
+    assert feed(bob, rid) == ["thanks", "sit a while"] and feed(carol, rid) == ["thanks", "sit a while"]
+
+
+# --- circles: the same team keeps a circle's feed (C.SQ's parity with circles) ----------------
+
+
+def test_a_circles_team_hides_posts_and_replies(world):
+    from chat import attach as attach_chat
+
+    apps = {n: App(world.identity(n), world.fetcher) for n in ("alice", "bob", "carol")}
+    chats = {}
+    for n, a in apps.items():
+        a.set_profile(n.title())
+        a.repo.dm.ensure_devkeys()
+        chats[n] = attach_chat(a)
+    for n, a in apps.items():
+        world.publish_app(a, n)
+    a, b, c = apps.values()
+    for x, y in ((a, "bob"), (a, "carol"), (b, "alice"), (c, "alice")):
+        x.follow(apps[y].me, world.url(y))
+    for x in apps.values():
+        x.sync()
+    cid = a.repo.circles.create("Book club")
+    a.repo.circles.add(cid, [b.me, c.me])
+    world.rounds(apps)
+    pid = c.post("chapter 3 spoilers", circle=cid)
+    keep = b.post("chapter 3 thoughts", circle=cid)
+    world.rounds(apps)
+    reply = c.post("more spoilers", reply_to=keep)
+    world.rounds(apps)
+    with pytest.raises(ValueError, match="admins and moderators"):
+        b.circle_posts.hide(pid)
+    # the admin names bob a moderator, in the circle's chat; bob hides carol's post and reply
+    chats["alice"].circle_chats.moderate("circle-" + cid.hex(), "mod", b.me)
+    world.rounds(apps)
+    assert b.view(["circle", cid.hex()])["cards"][0]["circle"]["mod"] is True
+    b.circle_posts.hide(pid)
+    b.circle_posts.hide(reply)
+    world.rounds(apps)
+    assert [x["text"] for x in c.view(["circle", cid.hex()])["cards"]] == ["chapter 3 thoughts"]
+    assert c.view(["post", object_text(keep)])["tree"] == []
+    team = a.view(["circle", cid.hex()])["cards"]  # (the team sees what it hid, marked)
+    assert [(x["text"], x["circle"]["hidden"]) for x in team] == [("chapter 3 thoughts", False),
+                                                                    ("chapter 3 spoilers", True)]
+    b.circle_posts.hide(pid, False)
+    world.rounds(apps)
+    assert [x["text"] for x in c.view(["circle", cid.hex()])["cards"]] == ["chapter 3 thoughts", "chapter 3 spoilers"]
+
+
+# --- the web app: squares beside circles ---------------------------------------------------------
+
+
+def test_squares_on_the_web(tmp_path):
+    import html
+    import re
+
+    from .test_hosted import Browser, Server, card_of
+
+    server = Server(tmp_path)
+    try:
+        _squares_on_the_web(server, html, re, Browser, card_of)
+    finally:
+        server.web.stop()
+
+
+def _squares_on_the_web(server, html, re, Browser, card_of):
+
+    bs = {n: Browser(server) for n in ("alice", "bob", "carol")}
+    for n, b in bs.items():
+        b.post("/app/signup", name=n, password="correct horse " + n)
+    a, b, c = bs.values()
+    _, page = a.post("/app/squares/create", name="Gardening", about="dirt and seeds", listed="1", back="/app/spaces")
+    sid = re.search(r"/app/square/(c1o[a-z2-7.]+)/people", page).group(1)
+    assert "<span class=space-title>▢ Gardening</span>" in page and re.search(r"class='space c\d sq on'", page)
+    assert "dirt and seeds" in page and "Post in Gardening" in page
+    _, page = b.get("/app/spaces")
+    assert "<h2>Circles</h2>" in page and "<h2>Squares</h2>" in page and "▢ Gardening" in page
+    code = html.unescape(re.search(r"name=code value='([^']+)'", page).group(1))
+    for x in (b, c):
+        _, page = x.post("/app/squares/join", code=code, back="/app/spaces")
+    assert f"/app/square/{sid}" in page and "▢ Gardening" in page
+    b.post("/app/post", text="my tomatoes are in", square=sid, back=f"/app/square/{sid}")
+    server.web.sync_all(wait=True)
+    server.web.sync_all(wait=True)
+
+    _, page = c.get(f"/app/square/{sid}")
+    assert "my tomatoes are in" in page
+    pid = re.search(r'<article class="card[^"]*" id="p-([^"]+)"', page).group(1)
+    assert f'href="/app/square/{sid}">▢ Gardening' in card_of(page, pid) and "Hide for everyone" not in page
+    assert "my tomatoes are in" not in c.get("/app/")[1]  # (carol doesn't follow bob: it stays in the square)
+    assert "Gardening" not in c.get("/app/messages")[1].split("<main")[1]  # (its chat is in the square)
+    side = re.search(r"<header class='site app'[^>]*>.*?</header>", page, re.DOTALL).group(0)
+    assert f"/app/rooms/{sid}" in side and f"/app/square/{sid}/people" in side
+
+    # the owner's team: hide for everyone, and name bob a moderator from the people page
+    _, page = a.get(f"/app/square/{sid}")
+    assert "Hide for everyone" in card_of(page, pid) and "Ban" in card_of(page, pid)
+    a.post("/app/squares/hide", square=sid, id=pid, on="1", back=f"/app/square/{sid}")
+    _, page = a.get(f"/app/square/{sid}")
+    assert "hidden by its team" in card_of(page, pid) and "Show again" in card_of(page, pid)
+    server.web.sync_all(wait=True)
+    assert "my tomatoes are in" not in c.get(f"/app/square/{sid}")[1]
+    _, page = a.get(f"/app/square/{sid}/people")
+    assert "Make moderator" in page and "Its address, to share" in page
+    bob_id = re.search(r"/app/people/(c1i[a-z2-7]+)'>bob</a>", page).group(1)
+    a.post("/app/squares/mod", square=sid, identity=bob_id, on="1", back=f"/app/square/{sid}/people")
+    server.web.sync_all(wait=True)
+    _, page = b.get(f"/app/square/{sid}/people")
+    assert "Take off the team" not in page.split("bob</a>")[0] and "moderator" in page
+    _, page = b.get(f"/app/square/{sid}")
+    assert "hidden by its team" in page  # (bob is on the team now: he sees what it hid)

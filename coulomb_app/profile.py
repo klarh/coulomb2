@@ -33,6 +33,7 @@ from coulomb.ids import (
     b32,
     identity_text,
     object_text,
+    owner_of,
     parse_identity,
     parse_object,
     unb32,
@@ -50,7 +51,7 @@ from coulomb.vault import VaultError, write_atomic
 from microblog.app import App
 
 from . import destinations as dst
-from .api import CircleId, IdentityId, api
+from .api import CircleId, IdentityId, ObjectId, api
 from .profile_chat import ChatAPI
 from .profile_common import (
     _cid,
@@ -1072,11 +1073,96 @@ class Profile(ChatAPI, MicroblogAPI, GalleryAPI):
 
     @api(read_only=True, needs="read-private")
     def spaces(self) -> list[dict]:
-        """The circles shown as spaces (circles of posts I'm in), each with
-        its own chat: [{"id", "name", "unread" (in its chat)}]."""
+        """The spaces I'm in, each with its own feed and chat: the circles of posts (closed) and
+        the squares (open, design C.SQ): [{"id", "name", "kind": "circle" | "square", "unread"
+        (in its chat)}]; circles first, then squares, each as made or joined."""
         cc = self.chat.circle_chats
-        return [{"id": c["id"], "name": c["name"], "unread": cc.unread("circle-" + c["id"])}
-                for c in self.circles() if c["status"] == "in"]
+        out = [{"id": c["id"], "name": c["name"], "kind": "circle", "unread": cc.unread("circle-" + c["id"])}
+               for c in self.circles() if c["status"] == "in"]
+        return out + [{"id": s["id"], "name": s["name"], "kind": "square", "unread": s["unread"]}
+                      for s in self.squares()]
+
+    # --- squares (C.SQ): open communities, on public rooms --------------------------------
+
+    @api(read_only=True, needs="read")
+    def squares(self) -> list[dict]:
+        """The squares I'm in (read once joined): [{"id", "name", "about", "code", "owner", "mod",
+        "unread" (in its chat)}]."""
+        r, out = self.chat.rooms, []
+        for rid in r.squares():
+            rec = r.room(rid) or {}
+            out.append({"id": object_text(rid), "name": rec.get("name", ""), "about": rec.get("about", ""),
+                        "code": r.code(rid), "owner": identity_text(owner_of(rid)), "mod": r.is_mod(rid),
+                        "unread": r.summary(rid)["new"]})
+        return out
+
+    @api(needs="message")
+    def create_square(self, name: str, about: str = "", listed: bool = True) -> dict:
+        """An open community (design C.SQ): anyone can read it, anyone who joins can post in it,
+        and its team (me, and whoever I and they name) keeps it. Ordered and listed by my
+        sequencer if I have one; else read from its people's sites, posting by being added."""
+        return {"id": object_text(self.chat.rooms.create(name, about, bool(listed), square=True))}
+
+    @api(read_only=True, needs="read")
+    def listed_squares(self) -> list[dict]:
+        """The squares my sequencer lists: [{"id", "code", "name", "about", "owner", "at", "joined"}]."""
+        joined = self.chat.rooms.joined()
+        return [{"id": object_text(x["room"]), "code": x["code"], "name": x["name"], "about": x["about"],
+                 "owner": identity_text(x["owner"]), "at": x["at"], "joined": x["room"] in joined}
+                for x in self.chat.rooms.listed() if x.get("square")]
+
+    @api(read_only=True, needs="read")
+    def square(self, rid: ObjectId) -> dict:
+        """{"id", "name", "about", "code", "owner", "ready", "mine", "mod", "admin", "admins",
+        "mods" (the team but its owner: [{"identity", "name", "admin"}]), "banned", "people"
+        (the team's to see: who has posted or said something), "static", "member", "members"}."""
+        r = self.chat.rooms
+        if rid not in r.joined():
+            raise ValueError("you're not in that square")
+        rec = r.room(rid) or {}
+        if rec and not rec.get("square"):
+            raise ValueError("that's a room, not a square")
+        me, name = self.repo.iid, self.app.name
+
+        def who(iids, admins=()):
+            return sorted(({"identity": identity_text(i), "name": name(i) or "", "admin": i in admins} for i in iids),
+                          key=lambda x: (not x["admin"], x["name"].lower(), x["identity"]))
+
+        mods, admins = (r.mods(rid), r.admins(rid)) if rec else ({}, {})
+        mod = me in mods
+        banned = r.moderation(rid)[1] if rec else set()
+        static = bool(rec) and not r.sequenced(rid)
+        members = r.members(rid) if static else {}
+        return {"id": object_text(rid), "name": rec.get("name", ""), "about": rec.get("about", ""),
+                "code": r.code(rid), "owner": identity_text(owner_of(rid)), "ready": bool(rec),
+                "listed": rec.get("listed", True) is not False, "mine": owner_of(rid) == me, "mod": mod,
+                "admin": me in admins, "mods": who(set(mods) - {owner_of(rid)}, admins),
+                "banned": who(banned) if mod else [],
+                "people": who(set(r.people(rid)) - set(mods) - banned - {me}) if mod else [],
+                "static": static, "member": me in members, "members": who(members)}
+
+    @api(needs="message")
+    def join_square(self, code: str) -> dict:
+        return {"id": object_text(self.chat.rooms.join(code))}
+
+    @api(needs="message")
+    def leave_square(self, rid: ObjectId):
+        self.chat.rooms.leave(rid)
+
+    @api(needs="message")
+    def square_hide(self, rid: ObjectId, item: ObjectId, on: bool = True):
+        """(Its team.) Hide a post, a reply or a message in a square, for everyone, or show it again."""
+        self.chat.rooms.hide(rid, item, bool(on))
+
+    @api(needs="message")
+    def square_ban(self, rid: ObjectId, identity: IdentityId, on: bool = True):
+        self.chat.rooms.ban(rid, identity, bool(on))
+
+    @api(needs="message")
+    def square_mod(self, rid: ObjectId, identity: IdentityId, on: bool = True, admin: bool = False):
+        """(Its team.) Name someone to it (`admin`: an admin, as the owner and admins can), or take
+        them off it: whoever only they named goes too (coulomb.standing)."""
+        self.chat.rooms.set_mod(rid, identity, bool(on), bool(admin))
 
     @api(read_only=True, needs="read-private")
     def circle_of(self, eid: str) -> str | None:

@@ -45,6 +45,7 @@ from coulomb.index import Entity, links_prefix, time_prefix
 from coulomb.mentions import at_map
 from coulomb.reading import Want
 from coulomb.repo import Repo
+from coulomb.standing import room_of
 from coulomb.sync import ALL, Selection, subscriptions
 from coulomb.transport import Fetcher, FetchError
 
@@ -145,6 +146,12 @@ class Microblog:
         from .circles import CirclePosts
 
         self.circle_posts = CirclePosts(self)
+        from .squares import Squares
+
+        self.squares = Squares(self)
+        # (something of mine in a square was made, changed or deleted: (room, entity) -> its room's
+        # sequencer hears of it once it's published; chat's rooms, where chat is attached)
+        self.on_room = next((p.rooms.note for p in host.parts if hasattr(getattr(p, "rooms", None), "note")), None)
         self.fediverse = fediverse.Fediverse(self)  # (replies, likes and reposts from elsewhere: C.AP)
         locs = repo.authority.locations
         self.store.set_config("microblog.base_url", locs[0] if locs else None)
@@ -261,7 +268,7 @@ class Microblog:
 
     def post(self, text: str, reply_to: bytes | None = None, quote: bytes | None = None,
              images: list[tuple] = (), circle: bytes | None = None, hints: dict | None = None,
-             web: tuple[str, str] | None = None, card: dict | None = None) -> bytes:
+             web: tuple[str, str] | None = None, card: dict | None = None, square: bytes | None = None) -> bytes:
         """Create a post. images: [(bytes, mime, alt)]: each is checked and
         stripped of metadata (`media.clean`; the type comes from the bytes,
         the given mime is ignored) and stored as a blob of this identity, so
@@ -272,7 +279,9 @@ class Microblog:
         carry a fourth element, its look ({"fit", "focus", "role"}: microblog.look);
         `hints`: how the post looks (design C.H); `web`: ("reply" | "quote" | "like" | "repost",
         url): it acts on a page elsewhere, such as someone's blog post (C.AP, C.LK; in a circle
-        only "quote" and "reply", kept in the circle and never sent to the page), with `card` (`schema.check_card`) the page as read when posting (`microblog.linkcard`)."""
+        only "quote" and "reply", kept in the circle and never sent to the page), with `card` (`schema.check_card`) the page as read when posting (`microblog.linkcard`).
+        `square`: put in that square (a room's id, design C.SQ), public like any post; a reply to
+        a square's post is in its square."""
         if len(images) > media.IMAGES_PER_POST:
             raise media.MediaError(f"at most {media.IMAGES_PER_POST} images per post")
         cleaned = _clean_images(images)
@@ -284,6 +293,8 @@ class Microblog:
         if inherited is not None and circle not in (None, inherited):
             raise ValueError("a reply or a quote stays in its post's circle")
         circle = circle or inherited
+        if circle is not None and square is not None:
+            raise ValueError("a circle's posts stay in the circle; a square's are public")
         if circle is not None:
             if web is not None and web[0] not in schema.CARDED:  # (a like or a repost is for the page to hear)
                 raise ValueError("a like or a repost of a page elsewhere is public")
@@ -296,12 +307,29 @@ class Microblog:
         if reply_to is not None:
             parent = self.store.entity(reply_to)
             root = first_oid(parent.record, "root") if parent and parent.record else None
+        square = self._square_for(square, reply_to)
         embeds = [{"id": self.repo.put_blob(data), "mime": mime, "alt": alt, **look}
                   for data, mime, alt, look in cleaned]
-        return self.repo.create(schema.post(text, reply_to, root, quote, mentions, embeds, at, hints, web, card))
+        return self._in_square(square, self.repo.create(
+            schema.post(text, reply_to, root, quote, mentions, embeds, at, hints, web, card, room=square)))
+
+    def _square_for(self, square: bytes | None, reply_to: bytes | None = None) -> bytes | None:
+        """The square a new post goes in: the one asked for, or its parent's (a reply stays in it)."""
+        inherited = self.squares.of(reply_to)
+        if square is not None and inherited is not None and square != inherited:
+            raise ValueError("a reply stays in its post's square")
+        square = square or inherited
+        if square is not None and self.squares.room(square) is None:
+            raise ValueError("not a square that's been read here: join it first")
+        return square
+
+    def _in_square(self, square: bytes | None, eid: bytes) -> bytes:
+        if square is not None and self.on_room is not None:
+            self.on_room(square, eid)
+        return eid
 
     def article(self, title: str, text: str, images: list[tuple] = (), hints: dict | None = None,
-                circle: bytes | None = None) -> bytes:
+                circle: bytes | None = None, square: bytes | None = None) -> bytes:
         """Write an article: long text with a title, shown whole on its own page and collapsed
         in feeds (`microblog.collapse`). Its images are placed in the text by
         `![alt](embed:N)` (N counts from 0); ones not placed show after the text."""
@@ -309,11 +337,15 @@ class Microblog:
             raise media.MediaError(f"at most {media.ARTICLE_IMAGES} images per article")
         cleaned = _clean_images(images)
         mentions, at = self.resolve_mentions(text)
+        if circle is not None and square is not None:
+            raise ValueError("a circle's posts stay in the circle; a square's are public")
         if circle is not None:
             return self.circle_posts.article(circle, title, text, mentions, cleaned, at, hints)
+        square = self._square_for(square)
         embeds = [{"id": self.repo.put_blob(data), "mime": mime, "alt": alt, **look}
                   for data, mime, alt, look in cleaned]
-        return self.repo.create(schema.article(title, text, mentions, embeds, at, hints))
+        return self._in_square(square, self.repo.create(schema.article(title, text, mentions, embeds, at, hints,
+                                                                       room=square)))
 
     # --- mentions ---------------------------------------------------------------------------
 
@@ -375,7 +407,9 @@ class Microblog:
         e = self.store.entity(eid)
         if owner_of(eid) != self.me or e is None or not e.live or (e.record or {}).get("type") not in WRITTEN:
             raise ValueError("can only edit your own posts")
-        return self.repo.edit(eid, self._edited(e.record, text, hints, images, title))
+        out = self.repo.edit(eid, self._edited(e.record, text, hints, images, title))
+        self._in_square(room_of(e.record), eid)  # (pointed at again: readers read it again)
+        return out
 
     def _edited(self, old: dict, text, hints, images, title) -> dict:
         text = old.get("text", "") if text is None else text
@@ -387,8 +421,10 @@ class Microblog:
             embeds = [{**{k: v for k, v in emb.items() if k not in ("fit", "focus", "role")},
                        **look_mod.check_embed_look(lk)} for emb, lk in zip(embeds, images)]
         mentions, at = self.resolve_mentions(text, at_map(old))
+        room = room_of(old)  # (in a square: it stays there)
         if old.get("type") == ARTICLE:
-            return schema.article(old.get("title", "") if title is None else title, text, mentions, embeds, at, hints)
+            return schema.article(old.get("title", "") if title is None else title, text, mentions, embeds, at, hints,
+                                  room=room)
         if title is not None:
             raise ValueError("only an article has a title")
         web = web_of(old)  # (the page it acts on, and its card, stay as they were)
@@ -397,29 +433,34 @@ class Microblog:
             raise ValueError("empty post")
         return schema.post(text, first_oid(old, "reply"), first_oid(old, "root"), first_oid(old, "quote"),
                            mentions, embeds, at, hints, (web["rel"], web["url"]) if web else None,
-                           (web or {}).get("card"))
+                           (web or {}).get("card"), room=room)
 
     def react(self, target: bytes, key: str, on: bool = True) -> bytes | None:
         """Add (or, with on=False, take back) a reaction to a post."""
         cid = self.circle_posts.of(target)
         if cid is not None:
             return self.circle_posts.react(cid, target, key, on)
-        rec = schema.react(target, key)
+        square = self.squares.of(target)  # (a reaction in a square: its readers read it there)
+        rec = schema.react(target, key, room=square)
         mine = [e for e in self._mine("links", links_prefix("react", target), REACT)
                 if (e.record or {}).get("key") == rec["key"]]
         if on:
-            return mine[0].id if mine else self.repo.create(rec)
+            return mine[0].id if mine else self._in_square(square, self.repo.create(rec))
         if rec["key"] == HEART:  # (a like shows as ❤️: taking ❤️ back takes the like back too)
             mine += self._mine("links", links_prefix("like", target), LIKE)
         with self.repo.batch():
             for e in mine:
                 self.repo.delete(e.id)
+        for e in mine:
+            self._in_square(room_of(e.record or {}), e.id)
         return None
 
     def _toggle(self, rel: str, type_: str, target: bytes, on: bool) -> bytes | None:
         if self.circle_posts.of(target) is not None:
             if rel == "repost":
                 raise ValueError("a circle's posts stay in the circle")
+            return self.react(target, HEART, on)
+        if rel == "like" and self.squares.of(target) is not None:  # (in a square, a ❤️ its readers read)
             return self.react(target, HEART, on)
         existing = self._mine("links", links_prefix(rel, target), type_)
         if on:
@@ -449,7 +490,9 @@ class Microblog:
         cid = self.circle_posts.of(eid)
         if cid is not None:
             return self.circle_posts.delete(cid, eid)
+        e = self.store.entity(eid)
         self.repo.delete(eid)
+        self._in_square(room_of((e.record if e is not None else None) or {}), eid)
 
     # --- following ------------------------------------------------------------------------
 
@@ -1329,8 +1372,9 @@ class Microblog:
         those who keep them among their posts), newest first, older than `before`; and where
         the next older page starts (None: no more). Cut at a (created, owner, digest) key."""
         rows = []
+        shown = self._home_keeps()
         for t in (POST, REPOST):
-            rows += self._newest(t, n + 1, before)
+            rows += self._newest(t, n + 1, before, shown)
         rows.sort(reverse=True)
         self.engine.refresh()
         among: dict[bytes, bool] = {}
@@ -1339,7 +1383,7 @@ class Microblog:
             o = owner_of(eid)
             if o not in among:
                 among[o] = self.engine.get("microblog.site-prefs@1", o)["articles_in_posts"]
-            return among[o]
+            return among[o] and shown(eid)
         # (no older than the page's last post: an article past it can't be on this page)
         rows += self._newest(ARTICLE, n + 1, before, keep, rows[n][0] if len(rows) > n else None)
         rows.sort(reverse=True)
@@ -1347,8 +1391,20 @@ class Microblog:
 
     def articles_page(self, n: int = 50, before: bytes | None = None) -> tuple[list[bytes], bytes | None]:
         """A page of everyone's articles (mine and those synced), as `home_page`."""
-        rows = self._newest(ARTICLE, n + 1, before)
+        rows = self._newest(ARTICLE, n + 1, before, self._home_keeps())
         return [eid for _, eid in rows[:n]], rows[n - 1][0] if len(rows) > n else None
+
+    def _home_keeps(self):
+        """What Home keeps of what's held: not the posts in squares (design C.SQ) of people I
+        don't follow, read only because they're in a square I'm in (those stay in the square)."""
+        follows = set(self.following()) | {self.me}
+
+        def keep(eid):
+            if owner_of(eid) in follows:
+                return True
+            e = self.store.entity(eid)
+            return room_of((e.record if e is not None else None) or {}) is None
+        return keep
 
     def _newest(self, t: str, n: int, before: bytes | None, keep=None,
                 after: bytes | None = None) -> list[tuple[bytes, bytes]]:
@@ -1382,6 +1438,8 @@ class Microblog:
                 e = self.store.entity(eid)
                 if rel == "mention" and e is not None and (e.record or {}).get("type") not in WRITTEN:
                     continue  # (another part's records that mention me: that part's to tell)
+                if e is not None and room_of(e.record or {}) is not None and self.squares.moderated(eid, e.record):
+                    continue  # (left out by a square's team: hidden, or its author banned)
                 if e and e.live and (before is None or (e.created or 0, eid) < before):
                     tgt = next((t for t in link_targets(e.record, rel)
                                 if isinstance(t, bytes) and t[:len(self.me)] == self.me), self.me)
@@ -1506,6 +1564,20 @@ class Microblog:
                        circle={"id": route[1], "name": name,
                                "articles": bool(cp.articles(idx, cid, None, 0))})
             out["threads"] = cp.threads(out["cards"], idx, self.muted())
+        elif kind == "square":  # a square's threads (["square", room(, start)]): design C.SQ
+            sq, rid = self.squares, parse_object(route[1])
+            room = sq.room(rid)
+            if room is None:
+                raise ValueError("not a square that's been read here")
+            st, muted = sq.standing(rid), self.muted()
+            mod = self.me in st["mods"]
+            rows = sq.rows(rid, bytes.fromhex(route[2]) if len(route) > 2 else None, n, hidden=mod, muted=muted)
+            name = str(room.get("name") or "")
+            out.update(title=name, heading=name, cards=[self.card(e) for _, e in rows[:n]],
+                       older=["square", route[1], rows[n - 1][0].hex()] if len(rows) > n else None,
+                       square={"id": route[1], "name": name, "about": str(room.get("about") or ""), "mod": mod,
+                               "admin": self.me in st["admins"], "owner": identity_text(owner_of(rid))})
+            out["threads"] = self.threads(out["cards"], muted=muted)
         elif kind == "notifications":  # private, like Home
             before = None
             if len(route) > 1:
@@ -1743,6 +1815,11 @@ class Microblog:
                            for m in d["embeds"]],
                    quote=self.card(d["quote"], True, viewer) if d["quote"] and not nested else None,
                    web=d.get("web"))
+        sq = room_of(rec)
+        if sq is not None and (room := self.squares.room(sq)) is not None:  # (in a square: which, and as its team says)
+            st = self.squares.standing(sq)
+            out["square"] = {"id": object_text(sq), "name": str(room.get("name") or ""), "mod": me in st["mods"],
+                             "hidden": eid in st["hidden"]}
         if not nested:
             out["counts"] = eng.get("microblog.counts@1", eid)
             out["thread"] = eng.get("microblog.tree-size@1", [eid, 0])  # (replies at every level)

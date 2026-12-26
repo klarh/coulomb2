@@ -26,7 +26,7 @@ from coulomb.derive import Items
 from coulomb.dm import REACTION_MAX
 from coulomb.ids import identity_text, owner_of
 
-from .rooms import BAN, HIDE, MENTION_RE, MOD, ROOM, SAY, _Rec, _room_of
+from .rooms import BAN, HIDE, MENTION_RE, MOD, ROOM, SAY, UNMOD, _Rec, _room_of
 from .rooms import REACT as ROOM_REACT
 
 PREFIX = "circle-"
@@ -378,10 +378,12 @@ class CircleChats:
     # --- moderation (the circle's admins, the people they name, a room's creator) --------------
 
     def moderate(self, gid: str, kind: str, target: bytes, on: bool = True):
-        """Hide a message, ban someone from a room, or (as a circle's admin) name
-        a moderator: chat.hide@1 / chat.ban@1 / chat.mod@1 sealed to the circle."""
+        """Hide a message, ban someone from a room, name a moderator (the circle's admins and its
+        moderators: coulomb.standing), or (as an admin) take one off the team: chat.hide@1 /
+        chat.ban@1 / chat.mod@1 / chat.unmod@1 sealed to the circle."""
         cid, rid = self._room(gid)
-        type_, rel = {"hide": (HIDE, "chat-hide"), "ban": (BAN, "chat-ban"), "mod": (MOD, "chat-mod")}[kind]
+        type_, rel = {"hide": (HIDE, "chat-hide"), "ban": (BAN, "chat-ban"), "mod": (MOD, "chat-mod"),
+                      "unmod": (UNMOD, "chat-unmod")}[kind]
         mine = [v["id"] for v in self.history.circle_mods(rid, kind, target) if v["by"] == self.chat.me]
         if on:
             return mine[0] if mine else self.circles.seal(cid, {"type": type_, "links": [["room", rid], [rel, target]]})
