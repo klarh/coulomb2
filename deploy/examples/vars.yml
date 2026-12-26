@@ -28,19 +28,18 @@ coulomb_web_static_app: false
 # coulomb_web_security_contact: "mailto:admin@example.com"
 
 # Published sites live in a public B2 bucket. Make the bucket (public), and
-# an application key that can only reach it.
+# an application key that can only reach it: its name and region come from B2.
 coulomb_sites_storage: b2
-coulomb_b2_region: us-east-005
-coulomb_b2_sites_bucket: my-coulomb-sites
 coulomb_b2_sites_key_id: "005..."
 coulomb_b2_sites_key: !vault |
   $ANSIBLE_VAULT;1.1;AES256
   ...
 # Once readers come, have Cloudflare serve the bucket instead of this host's
-# Caddy (README, "Sites through Cloudflare"):
+# Caddy; ./run setup sets the zone up (README, "Sites through Cloudflare"):
 # coulomb_sites_front: cloudflare
-# coulomb_cdn: "cloudflare:ZONE_ID"
-# coulomb_cdn_token: !vault |
+# coulomb_cloudflare_token: !vault |   # sets it up; stays here
+#   ...
+# coulomb_cdn_token: !vault |          # the server's: Cache Purge only
 #   ...
 # Or keep them on the server's disk instead:
 # coulomb_sites_storage: local

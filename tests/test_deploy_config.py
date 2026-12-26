@@ -26,7 +26,8 @@ def test_every_server_and_web_option_is_an_ansible_setting():
                 missing.append(f"{section or '(top)'}.{key}")
                 continue
             for var in re.findall(r"\b(coulomb_[a-z0-9_]+)", line[1]):
-                if not re.search(rf"^{var}:", defaults, re.MULTILINE) and var not in ("coulomb_state", "coulomb_root"):
+                if (not re.search(rf"^{var}:", defaults, re.MULTILINE) and var not in ("coulomb_state", "coulomb_root")
+                        and not re.search(rf"^{var}:", mapping, re.MULTILINE)):  # (worked out there, from settings)
                     undefaulted.append(var)
     assert not missing, f"not set in deploy/vars/coulomb.yml: {missing}"
     assert not undefaulted, f"no default in deploy/group_vars/all/defaults.yml: {undefaulted}"

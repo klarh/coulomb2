@@ -14,8 +14,8 @@ def test_the_bucket_front_has_coulombs_sandbox():
     assert " ".join(line.strip() for line in block.splitlines()) == SITE_HEADERS["Content-Security-Policy"]
     caddy = (DEPLOY / "roles" / "caddy" / "templates" / "Caddyfile.j2").read_text()
     assert "{{ coulomb_site_csp }}" in caddy and "X-Content-Type-Options nosniff" in caddy and "defer" in caddy
-    readme = (DEPLOY / "README.md").read_text()
-    assert SITE_HEADERS["Content-Security-Policy"] in readme  # (the Cloudflare rule's value)
+    setup = (DEPLOY / "setup.yml").read_text()
+    assert 'csp: "{{ coulomb_site_csp }}"' in setup  # (the Cloudflare rule's value: test_deploy_cloudflare)
 
 
 def test_backups_upload_with_a_write_only_key():

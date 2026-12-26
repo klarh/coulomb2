@@ -72,8 +72,14 @@ coulomb_mail_from: ""
 coulomb_mail_reset_wait_hours: 24
 coulomb_owners: []           # identities with every moderation power (/app/admin)
 coulomb_workers: 0           # N worker processes behind a router; 0 = one process
-coulomb_cdn: ""              # "cloudflare:ZONE_ID" or "bunny" (needs coulomb_cdn_token)
-coulomb_cdn_token: ""
+# A CDN in front of the sites that coulomb purges as they change: "cloudflare" (its zone looked
+# up), "cloudflare:ZONE_ID" or "bunny". "" is "cloudflare" when coulomb_sites_front is.
+coulomb_cdn: ""
+coulomb_cdn_token: ""        # the server's: Cloudflare's, Zone › Cache Purge only (vault it)
+# Cloudflare's, kept here and used only from here (never sent to the server): sets up the
+# zone for coulomb_sites_front cloudflare, and looks up its id (README, "Sites through Cloudflare").
+coulomb_cloudflare_token: ""
+coulomb_cloudflare_zone: ""  # (looked up with coulomb_cloudflare_token, or the id in coulomb_cdn)
 # Anything else coulomb-serve's config file takes, as a dict merged over the
 # generated one (a table's keys into its table): every setting a running server
 # has is there (coulomb/serve.py, CONFIG; deploy/README.md, "Other settings").
@@ -85,15 +91,17 @@ coulomb_env_extra: {}
 # "b2": a Backblaze B2 bucket holds the files and Caddy serves them from it.
 # "local": this host's disk, served by coulomb itself.
 coulomb_sites_storage: b2
-coulomb_b2_region: ""        # the bucket's region, e.g. us-east-005
-coulomb_b2_sites_bucket: ""
-coulomb_b2_sites_key_id: ""  # an application key limited to that bucket
+coulomb_b2_sites_key_id: ""  # an application key limited to the bucket
 coulomb_b2_sites_key: ""     # (vault it: ./run vault-string)
+# Asked of B2 with that key (README, "Asked, not copied"); given, they must agree with it.
+coulomb_b2_sites_bucket: ""
+coulomb_b2_region: ""
 # What serves https://<coulomb_sites_domain>/ from the bucket:
 # "caddy": this host's Caddy proxies it (every read of a site passes through here);
 # "cloudflare": Cloudflare's proxied DNS sends it to the bucket itself, and this
-# host doesn't serve that name at all (set it up once by hand: README, "Sites
-# through Cloudflare"). Either way readers get the same addresses and headers.
+# host doesn't serve that name at all (./run setup sets the zone up, with
+# coulomb_cloudflare_token: README, "Sites through Cloudflare"). Either way
+# readers get the same addresses and headers.
 coulomb_sites_front: caddy
 
 # --- What gets deployed ----------------------------------------------------

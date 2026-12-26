@@ -13,7 +13,8 @@ upgrades it later. One run does all of it:
   `/var/lib/coulomb`;
 - puts Caddy in front, which gets HTTPS certificates for your names;
 - serves published sites from a public Backblaze B2 bucket (or from the
-  server's disk if you'd rather);
+  server's disk if you'd rather), through this host or through Cloudflare,
+  which it sets up too;
 - optionally backs up to a second B2 bucket, encrypted with age, on a schedule
   and before every upgrade.
 
@@ -23,9 +24,11 @@ which you already use to build coulomb: `./run` fetches Ansible through `uvx`.
 ## First time
 
 1. Make a server and point DNS at it: an A (and AAAA) record for the app's
-   name, e.g. `coulomb.example.com`, and one for sites, e.g. `sites.example.com`.
+   name, e.g. `coulomb.example.com`, and one for sites, e.g. `sites.example.com`
+   (with sites through Cloudflare, `./run setup` makes that one).
 2. For sites in B2: make a **public** bucket, and an application key that can
-   only reach that bucket.
+   only reach that bucket (see Sites in B2). The bucket's name and region
+   come from B2 with that key.
 3. Describe the server:
 
        mkdir -p inventory/host_vars/coulomb.example.com
@@ -110,7 +113,8 @@ least in the way.
 ## Other commands
 
     ./run setup -t caddy           only one part: base, backup, coulomb or caddy
-    ./run setup --check --diff     what would change, changing nothing
+    ./run setup --check --diff     what would change, changing nothing (B2 and
+                                   Cloudflare are still asked, and say what they'd change)
     ./run setup -l HOST            one server of several
     ./run backup                   a backup now
     ./run switch status            which release runs, and the data's level
@@ -177,8 +181,9 @@ Once, in B2's web console:
 4. **Your own key, for restores:** a second key, "Read Only", for the same
    bucket, kept off the server with the age identity. (Or download backups
    from the bucket's page in the web console.)
-5. **Try it:** `./run setup`, then `./run backup`, and see the file arrive in
-   the bucket.
+5. **Try it:** `./run setup` (which checks the key and the bucket with B2:
+   Asked, not copied), then `./run backup`, and see the file arrive in the
+   bucket.
 
 To fetch one with your own key:
 
@@ -230,8 +235,8 @@ for the S3-compatible API.
 Its key: Application Keys, Add a New Application Key, access to that bucket
 only, "Read and Write". `coulomb_b2_sites_key_id` is the `keyID` B2 shows
 (hex digits, not the key's name) and `coulomb_b2_sites_key` the
-`applicationKey`, shown once. `coulomb_b2_region` is the region in the
-bucket's S3 endpoint (`us-west-000` in `s3.us-west-000.backblazeb2.com`).
+`applicationKey`, shown once. That's all the settings need: the bucket's
+name and region are asked of B2 with the key (see Asked, not copied).
 
 Something has to serve `https://sites…/` from the bucket, adding what B2
 can't: a folder's address sent on as its `index.html` (coulomb also writes
@@ -249,29 +254,65 @@ without limit through Cloudflare (a Bandwidth Alliance partner).
 
 ### Sites through Cloudflare
 
-Once, in the Cloudflare dashboard for the zone of `coulomb_sites_domain`
-(the Free plan has all of it):
+The zone the sites' name is in has to be on Cloudflare (the Free plan has
+all of this). Make two API tokens (My Profile › API Tokens › Create Token ›
+Custom token), each for that zone only (Zone Resources: Include, Specific
+zone):
 
-1. DNS: a proxied (orange cloud) CNAME from the sites name to the bucket's
-   download host, `f00N.backblazeb2.com` (the bucket's "Friendly URL" shows
-   which N).
-2. Rules → Transform Rules → Rewrite URL, for requests to the sites name:
-   the path rewritten dynamically to
-   `concat("/file/BUCKET", http.request.uri.path)`, and a second rule
-   before it, for paths ending in `/`, to
-   `concat("/file/BUCKET", http.request.uri.path, "index.html")`.
-3. Rules → Transform Rules → Modify Response Header, for the sites name:
-   set `Content-Security-Policy` to
-   `sandbox; default-src 'none'; img-src 'self' data:; style-src 'self'; media-src 'self'; base-uri 'none'; form-action 'none'`,
-   `X-Content-Type-Options` to `nosniff`, and
-   `Access-Control-Allow-Origin` to `*`.
-4. An API token that can purge this zone's cache, as `coulomb_cdn_token`,
-   with `coulomb_cdn: "cloudflare:ZONE_ID"`, so a publish shows at once.
+1. **To set it up**, kept with you: Zone › Zone › Read, Zone › DNS › Edit,
+   Zone › Transform Rules › Edit, Zone › Cache Rules › Edit and Zone ›
+   Config Rules › Edit. It's `coulomb_cloudflare_token`, used only from the
+   machine you run `./run` on, never sent to the server.
+2. **For the server**, to purge what changes: Zone › Cache Purge › Purge,
+   and nothing else. It's `coulomb_cdn_token`, kept on the server.
 
-Then set `coulomb_sites_front: cloudflare` and run `./run setup`: Caddy
-stops answering for the sites name, and coulomb keeps writing the bucket
-and purging the cache. Check a page's headers with
-`curl -sI https://sites…/NAME/`.
+Vault both (`./run vault-string coulomb_cloudflare_token`, and the same for
+`coulomb_cdn_token`), set `coulomb_sites_front: cloudflare`, and run
+`./run setup`. It finds the zone, checks the server's token can purge it
+(and warns if it can do more), and sets the zone up for the sites' name
+alone, leaving the rest of the zone as it is:
+
+- rewrite rules sending an address to the bucket's file (`/file/BUCKET/…`,
+  a folder's to its `index.html`);
+- a response header rule with the headers coulomb serves sites with (its
+  sandbox, `nosniff`, CORS), taking off B2's own `x-bz-*`;
+- a cache rule, so pages stay at the edge as long as the bucket's
+  `Cache-Control` says (coulomb purges each path as it changes);
+- a configuration rule checking the bucket's certificate (Full, strict);
+- then, the rules in place, DNS: the sites' name a proxied CNAME to the
+  bucket's download host (`f00N.backblazeb2.com`, from B2), in place of
+  whatever A, AAAA or CNAME it had.
+
+Each rule is marked as coulomb's (its ref, `coulomb_sites_<name>_…`), so a
+later run puts back only what changed, and changes nothing otherwise.
+`./run setup --check` lists what it would do. The same run stops Caddy
+answering for the sites' name, so readers whose resolvers still hold its
+old address get no answer from this host until that runs out (the old
+record's TTL): lower it beforehand to make that short. Check a page's
+headers with `curl -sI https://sites…/NAME/`.
+
+With Cloudflare in front of this host instead (the sites' name proxied to
+Caddy), set `coulomb_cdn: cloudflare` and both tokens: setup only looks up
+the zone and checks the server's token. `coulomb_cdn: "cloudflare:ZONE_ID"`
+names the zone without the setup token.
+
+## Asked, not copied
+
+Whatever a service can say, `./run setup` asks it (from your machine, before
+anything else, whatever `-t` picks), rather than having you copy it into
+the settings, and checks what you did set against it:
+
+- **The sites' bucket**, with its key: the bucket's name (a key limited to
+  one bucket names it), its region, its download host; that it's public,
+  and has a CORS rule for all origins (a warning if not).
+- **The backups' bucket**, with the server's key: that the key is for the
+  bucket in `coulomb_backup_remote` and can't read or delete files, and that
+  the bucket is private; Object Lock on, and a lifecycle rule for the
+  backups' folder (warnings if not).
+- **Cloudflare**: the zone's id, and that the server's token purges.
+
+Set `coulomb_b2_sites_bucket` or `coulomb_b2_region` only if you want them
+checked; a key that isn't limited to one bucket needs the bucket named.
 
 ## Other settings
 

@@ -2,6 +2,14 @@
 # coulomb_config_extra): coulomb-serve's config file and environment.
 coulomb_b2_endpoint: "https://s3.{{ coulomb_b2_region }}.backblazeb2.com"
 
+# The CDN the server purges: Cloudflare's zone as looked up (or given), Bunny as given.
+coulomb_cdn_cloudflare: >-
+  {{ coulomb_cdn == 'cloudflare' or coulomb_cdn.startswith('cloudflare:')
+     or (not coulomb_cdn and coulomb_sites_front == 'cloudflare') }}
+coulomb_cdn_spec: >-
+  {%- if not coulomb_cdn_cloudflare | bool -%}{{ coulomb_cdn }}
+  {%- else -%}cloudflare:{{ coulomb_cloudflare_zone or coulomb_cdn.partition(':')[2] }}{%- endif -%}
+
 coulomb_sites_config: >-
   {%- if not coulomb_sites_domain -%}
   {{ {} }}
@@ -25,7 +33,7 @@ coulomb_config_base:
   host:
     open_signup: "{{ coulomb_open_signup | bool }}"
     quota_mb: "{{ coulomb_quota_mb | int }}"
-    cdn: "{{ coulomb_cdn }}"
+    cdn: "{{ coulomb_cdn_spec }}"
     relay_followers: "{{ coulomb_relay_followers | int }}"
   web:
     enabled: "{{ coulomb_web | bool }}"
@@ -60,7 +68,7 @@ coulomb_config: "{{ coulomb_config_base | combine(coulomb_config_extra, recursiv
 coulomb_env: >-
   {{ ({'COULOMB_S3_KEY': coulomb_b2_sites_key_id, 'COULOMB_S3_SECRET': coulomb_b2_sites_key}
       if coulomb_sites_domain and coulomb_sites_storage == 'b2' else {})
-     | combine({'COULOMB_CDN_TOKEN': coulomb_cdn_token} if coulomb_cdn else {})
+     | combine({'COULOMB_CDN_TOKEN': coulomb_cdn_token} if coulomb_cdn_spec else {})
      | combine({'COULOMB_MAIL_PASSWORD': coulomb_mail_password} if coulomb_mail_host else {})
      | combine(coulomb_env_extra) }}
 

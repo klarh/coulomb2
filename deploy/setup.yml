@@ -2,6 +2,7 @@
 #   ./run setup            everything
 #   ./run setup -t coulomb just the server: build, install, configure, restart
 #   ./run setup -t caddy   just the web server in front
+# (B2 and Cloudflare are asked first, whatever the tags: README, "Asked, not copied")
 #   ./run backup           a backup now (stops coulomb for a moment)
 - name: Set up coulomb
   hosts: all
@@ -27,16 +28,95 @@
           - coulomb_sites_front in ['caddy', 'cloudflare']
           - coulomb_sites_front == 'caddy' or coulomb_sites_storage == 'b2'
           - coulomb_sites_domain | length == 0 or coulomb_sites_storage != 'b2' or
-            [coulomb_b2_region, coulomb_b2_sites_bucket, coulomb_b2_sites_key_id, coulomb_b2_sites_key] is all
+            [coulomb_b2_sites_key_id, coulomb_b2_sites_key] is all
           - not coulomb_backup | bool or [coulomb_backup_remote, coulomb_backup_age_recipient] is all
-          - coulomb_cdn | length == 0 or coulomb_cdn_token | length > 0
+          - coulomb_cdn_spec | length == 0 or coulomb_cdn_token | length > 0
+          - coulomb_sites_front != 'cloudflare' or
+            (coulomb_cloudflare_token | length > 0 and coulomb_cdn_cloudflare | bool)
+          - not coulomb_cdn_cloudflare | bool or coulomb_cloudflare_token | length > 0 or
+            coulomb_cdn_spec != 'cloudflare:'
+          - coulomb_cloudflare_token | length == 0 or coulomb_cloudflare_token != coulomb_cdn_token
         fail_msg: >-
           Check inventory/host_vars/{{ inventory_hostname }}/vars.yml against examples/vars.yml.
           This needs Debian 13 or Ubuntu 24.04 or later (Python 3.12+), coulomb_domain,
-          the four coulomb_b2_* settings for sites in B2 (and B2 for coulomb_sites_front
-          cloudflare), and coulomb_backup_remote and
-          coulomb_backup_age_recipient for backups.
+          the sites' B2 key (coulomb_b2_sites_key_id and coulomb_b2_sites_key) for sites in B2
+          (and B2 for coulomb_sites_front cloudflare), for Cloudflare two tokens
+          (coulomb_cloudflare_token, to set it up, and coulomb_cdn_token, the server's, to purge),
+          and coulomb_backup_remote and coulomb_backup_age_recipient for backups.
         quiet: true
+      tags: always
+
+    # What B2 and Cloudflare say, asked from here (their keys and the setup token never go to the
+    # server for this): settings that could be copied wrong come from there, or are checked there.
+    - name: Ask B2 about the sites' bucket
+      b2_bucket:
+        key_id: "{{ coulomb_b2_sites_key_id }}"
+        key: "{{ coulomb_b2_sites_key }}"
+        bucket: "{{ coulomb_b2_sites_bucket }}"
+        region: "{{ coulomb_b2_region }}"
+        want: public
+        cors: true
+      delegate_to: localhost
+      become: false
+      check_mode: false
+      register: _b2
+      when: coulomb_sites_domain | length > 0 and coulomb_sites_storage == 'b2'
+      tags: always
+    - name: Take the bucket, its region and its download host from B2
+      set_fact:
+        coulomb_b2_sites_bucket: "{{ _b2.bucket }}"
+        coulomb_b2_region: "{{ _b2.region }}"
+        coulomb_b2_download_host: "{{ _b2.download_host }}"
+      when: _b2 is not skipped
+      tags: always
+    - name: Ask B2 about the backups' bucket
+      b2_bucket:
+        key_id: "{{ coulomb_backup_b2_key_id }}"
+        key: "{{ coulomb_backup_b2_key }}"
+        bucket: "{{ coulomb_backup_remote[3:].split('/')[0] }}"
+        want: private
+        lock: true
+        folder: "{{ coulomb_backup_remote[3:].partition('/')[2] }}"
+      delegate_to: localhost
+      become: false
+      check_mode: false
+      register: _b2_backup
+      when: coulomb_backup | bool and coulomb_backup_remote.startswith('b2:') and coulomb_backup_b2_key_id | length > 0
+      tags: always
+    - name: Check the backups' key can only add files
+      assert:
+        that: "_b2_backup.capabilities | intersect(['deleteFiles', 'readFiles']) | length == 0"
+        fail_msg: >-
+          coulomb_backup_b2_key can {{ _b2_backup.capabilities | intersect(['deleteFiles', 'readFiles'])
+          | map('replace', 'Files', '') | join(' and ') }} files: a key kept on the server shouldn't
+          (README, "The backup bucket in B2": a "Write Only" key).
+        quiet: true
+      when: _b2_backup is not skipped
+      tags: always
+    - name: Set up Cloudflare for the sites' name, and check the server's purge token
+      cloudflare_sites:
+        token: "{{ coulomb_cloudflare_token }}"
+        purge_token: "{{ coulomb_cdn_token }}"
+        host: "{{ coulomb_sites_domain }}"
+        front: "{{ coulomb_sites_front == 'cloudflare' }}"
+        bucket: "{{ coulomb_b2_sites_bucket if coulomb_sites_front == 'cloudflare' else '' }}"
+        download_host: "{{ coulomb_b2_download_host | default('') }}"
+        csp: "{{ coulomb_site_csp }}"
+        zone: "{{ coulomb_cloudflare_zone or coulomb_cdn.partition(':')[2] }}"
+      delegate_to: localhost
+      become: false
+      register: _cloudflare
+      when: coulomb_cloudflare_token | length > 0 and coulomb_sites_domain | length > 0 and coulomb_cdn_cloudflare | bool
+      tags: always
+    - name: Take the zone from Cloudflare
+      set_fact:
+        coulomb_cloudflare_zone: "{{ _cloudflare.zone }}"
+      when: _cloudflare is not skipped and _cloudflare.zone is defined
+      tags: always
+    - name: What changed at Cloudflare
+      debug:
+        msg: "{{ _cloudflare.actions }}"
+      when: _cloudflare is not skipped and _cloudflare.actions | default([]) | length > 0
       tags: always
   roles:
     - { role: base, tags: base }
