@@ -1,8 +1,12 @@
 """The gallery's own records (design C.H.6): picture posts, comments on them, reactions.
 
-    photo    {"text": caption, "embeds": [image, ...], ?"hints", ?"handles"}   rels: tag, mention
-    comment  {"text", "links": [["gallery.on", photo], ?["gallery.reply", comment]], ?"handles"}   rels: mention
-    react    {"links": [["gallery.react", photo or comment]], "key": emoji}   one per account, item and key
+    photo    {"text": caption, "embeds": [image, ...], ?"hints", ?"handles"}   rels: tag, mention, ?room
+    comment  {"text", "links": [["gallery.on", photo], ?["gallery.reply", comment]], ?"handles"}   rels: mention, ?room
+    react    {"links": [["gallery.react", photo or comment]], "key": emoji}   one per account, item and key; ?room
+
+A picture post in a square (design C.SQ) has a `room` link to it, as the microblog's posts in
+one do, and its comments and reactions have it too: the square's readers read them, and its
+team's records apply to them.
 
 They are the gallery's alone: the microblog doesn't list, count or notify them, and the
 gallery doesn't show the microblog's posts. Its relations have their own names
@@ -30,7 +34,7 @@ IMAGES_MAX = 10  # pictures in one photo post
 
 
 def photo(caption: str, embeds: list[dict], hints: dict | None = None, mentions: list[bytes] = (),
-          at: dict[str, bytes] | None = None) -> dict:
+          at: dict[str, bytes] | None = None, room: bytes | None = None) -> dict:
     """`mentions`, `at`: whom the caption's @handles name (`coulomb.mentions.attach`)."""
     from microblog.look import check_hints
 
@@ -39,7 +43,7 @@ def photo(caption: str, embeds: list[dict], hints: dict | None = None, mentions:
     if not embeds or len(embeds) > IMAGES_MAX:
         raise ValueError(f"a picture post has 1 to {IMAGES_MAX} pictures")
     rec = {"type": PHOTO, "text": caption, "embeds": list(embeds)}
-    links = [["tag", t] for t in tags_in(caption)]
+    links = [["tag", t] for t in tags_in(caption)] + ([["room", room]] if room is not None else [])
     if links:
         rec["links"] = _links(links)
     if hints:
@@ -48,15 +52,15 @@ def photo(caption: str, embeds: list[dict], hints: dict | None = None, mentions:
 
 
 def comment(on: bytes, text: str, reply_to: bytes | None = None, mentions: list[bytes] = (),
-            at: dict[str, bytes] | None = None) -> dict:
+            at: dict[str, bytes] | None = None, room: bytes | None = None) -> dict:
     if not isinstance(text, str) or not text.strip() or len(text) > COMMENT_MAX:
         raise ValueError(f"a comment is 1 to {COMMENT_MAX} characters")
-    links = [[ON, on]] + ([[REPLY, reply_to]] if reply_to is not None else [])
+    links = [[ON, on]] + ([[REPLY, reply_to]] if reply_to is not None else []) + ([["room", room]] if room else [])
     return core_mentions.attach({"type": COMMENT, "text": text, "links": _links(links)}, mentions, at)
 
 
-def react(target: bytes, key: str) -> dict:
+def react(target: bytes, key: str, room: bytes | None = None) -> dict:
     k = reaction_key(key)
     if k is None:
         raise ValueError("a reaction is an emoji, or a short text on one line")
-    return {"type": REACT, "links": [[REACTS, target]], "key": k}
+    return {"type": REACT, "links": _links([[REACTS, target]] + ([["room", room]] if room else [])), "key": k}

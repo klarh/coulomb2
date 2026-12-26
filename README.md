@@ -599,6 +599,10 @@ lets you look at it before joining. Write `+gardening` (or
 `[text](+gardening)`) to link a square in a post, message or caption, as
 `@handle` links a person; compose boxes suggest squares as you type `+`.
 
+A square has everything a circle has: its feed (with a tag's posts and its
+articles), its chat, its gallery (picture posts put in it, on the sites that
+show it too) and its people.
+
 ## Aggregation
 
 People opt in: `Profile.set_aggregate` (Settings → Profile in the web front end)

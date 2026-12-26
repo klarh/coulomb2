@@ -210,6 +210,9 @@ NOT_LOGIN = "autocomplete=off data-1p-ignore data-lpignore=true data-bwignore da
 _INPUT = re.compile(r"<(input|textarea)\b([^>]*)>", re.IGNORECASE)
 
 
+SQUARE_ID = re.compile(r"c1o[a-z2-7]{20,}\.[a-z2-7]{20,}")  # (a square's id: its room's, as text)
+
+
 def square_href(room: str, site: str) -> str:
     """Where a +name (coulomb.square_refs) leads in the app: the square, looked at from its owner's
     site if I'm not in it."""

@@ -400,6 +400,32 @@ def _squares_on_the_web(server, html, re, Browser, card_of):
     assert re.search(rf'<a class=square-ref href="/app/square/{sid}\?at=[^"]+">\+gardening</a>', page)
     assert c.get(f"/app/post/{pic}")[1] == page
 
+    # a square's post's #tag: the square's posts with it
+    c.post("/app/post", text="#seeds sown", square=sid, back=f"/app/square/{sid}")
+    _, page = c.get(f"/app/square/{sid}")
+    assert f"href=\"/app/square/{sid}/tag/seeds\"" in page
+    _, page = c.get(f"/app/square/{sid}/tag/seeds")
+    assert "<h2>#seeds</h2>" in page and "</a> sown" in page and "my tomatoes" not in page
+
+    # the square's own pictures: its Gallery, with its feed, chat and people
+    _, page = c.get(f"/app/gallery/square/{sid}")
+    assert f"href=/app/gallery/square/{sid}" in page and "Post in Gardening" in page  # (its menu; its composer)
+    c.post("/app/gallery/post", text="in the square", alt="seeds", square=sid, files=[("dot.png", PNG)])
+    _, page = c.get(f"/app/gallery/square/{sid}")
+    sqpic = re.search(r"href='/app/gallery/p/([^'?]+)'", page).group(1)
+    _, page = c.get(f"/app/gallery/p/{sqpic}")
+    assert f"href='/app/gallery/square/{sid}'>▢ Gardening</a>" in page
+    server.web.sync_all(wait=True)
+    server.web.sync_all(wait=True)
+    _, page = a.get(f"/app/gallery/p/{sqpic}")  # (its owner: the team's buttons)
+    assert "Hide for everyone" in page and ">Ban</button>" in page
+    a.post("/app/squares/hide", square=sid, id=sqpic, on="1", back=f"/app/gallery/p/{sqpic}")
+    assert "hidden by its team" in a.get(f"/app/gallery/p/{sqpic}")[1]
+    server.web.sync_all(wait=True)
+    assert "seeds" not in d.get(f"/app/gallery/square/{sid}")[1]  # (someone looking: what it hid is left out)
+    _, page = d.get(f"/app/gallery/square/{sid}")
+    assert ">Join</button>" in page and "Post in Gardening" not in page
+
 
 def test_looking_at_a_square_without_joining_it(town):
     from chat import rooms as rooms_mod
@@ -588,3 +614,104 @@ def test_a_gallerys_pages_link_names_people_and_tags(town):
     assert ">Squares</a>" in page[:page.index("<main")]  # (the site's tabs, Squares among them)
     tag = site_page(world, "alice", "tag/plots.html")
     assert f'href="../gallery/{photo_path(pic)}"' in tag and f"post/{object_text(pic)}" not in tag
+
+
+def test_picture_posts_in_a_square(town):
+    """The gallery in a square, as its feed: picture posts with a room link, read from its people,
+    their comments and reactions in it too; posting takes joining; what its team hid or its
+    banned posted is left out, wherever its pictures show (its team sees what it hid, marked)."""
+    import gallery
+    from gallery.schema import COMMENT, REACT
+
+    from .test_look import png
+
+    world, people = town
+    (alice, ac), (bob, _bc), (carol, _cc), (dave, _) = people.values()
+    g = {n: gallery.attach(people[n][0].host) for n in people}
+    rid = ac.rooms.create("Gardening", "dirt and seeds", square=True)
+    publish(world, people, "alice")
+    for name in ("bob", "carol"):
+        people[name][1].rooms.join(ac.rooms.code(rid))
+        people[name][0].sync()
+    pic = lambda: [(png(4, 4), "image/png", "a plot")]
+
+    with pytest.raises(ValueError, match="join"):
+        g["dave"].post("not in it", pic(), square=rid)
+    tomatoes = g["bob"].post("my tomatoes", pic(), square=rid)
+    g["carol"].post("beans", pic(), square=rid)
+    elsewhere = g["bob"].post("not in the square", pic())
+    publish(world, people, "bob", "carol")
+    for name in ("alice", "bob", "carol"):
+        people[name][0].sync()
+    feed = lambda n, **kw: [x["caption"] for x in g[n].feed(square=rid, **kw)["items"]]
+    assert feed("alice") == ["beans", "my tomatoes"] and "not in the square" not in feed("alice")
+    assert g["alice"].photo(tomatoes)["square"]["name"] == "Gardening"
+
+    note = g["alice"].comment(tomatoes, "lovely")
+    g["alice"].react(tomatoes, "🍅")
+    held = lambda eid: alice.store.entity(eid).record
+    assert held(note)["type"] == COMMENT and ["room", rid] in held(note)["links"]
+    react = next(e for e in g["alice"]._linking("gallery.react", tomatoes, REACT))
+    assert ["room", rid] in react.record["links"]
+    people["dave"][1].rooms.peek(ac.rooms.code(rid))  # (looking, not joined: reading, not posting)
+    dave.sync()
+    assert "my tomatoes" in [x["caption"] for x in g["dave"].feed(square=rid)["items"]]
+    with pytest.raises(ValueError, match="join"):
+        g["dave"].comment(tomatoes, "hi")
+    with pytest.raises(ValueError, match="join"):
+        g["dave"].react(tomatoes, "👀")
+
+    # its team: alice (its owner) hides bob's, bans carol
+    ac.rooms.hide(rid, tomatoes)
+    ac.rooms.ban(rid, carol.me)
+    publish(world, people, "alice")
+    bob.sync()
+    assert feed("bob") == []  # (hidden; carol banned)
+    assert feed("alice") == ["my tomatoes"] and g["alice"].photo(tomatoes)["square"]["hidden"]  # (marked)
+    bob.follow(carol.me, world.url("carol"))
+    bob.sync()
+    home = [x["caption"] for x in g["bob"].feed()["items"]]
+    assert "beans" not in home and "not in the square" in home  # (Home too leaves it out)
+    assert elsewhere
+
+
+    # on the sites: the square's pictures on a site that shows it, as its feed is (and Pictures beside it)
+    from gallery import photo_path
+
+    ac.rooms.hide(rid, tomatoes, False)
+    mine = g["alice"].post("my own plot", pic(), square=rid)
+    alice.show_square(rid)
+    alice.sync()  # (its people's sites noted: their pictures' pages)
+    world.publish_app(alice, "alice")
+    world.publish_app(bob, "bob")
+    sid = object_text(rid)
+    page = site_page(world, "alice", f"gallery/sq/{sid}.html")
+    assert f'href="../../sq/{sid}.html">Gardening</a>' in page
+    assert f'href="../../gallery/{photo_path(mine)}"' in page and 'alt="a plot"' in page  # (mine: its picture)
+    assert f'href="{world.url("bob")}gallery/{photo_path(tomatoes)}"' in page  # (bob's: on his site, elsewhere)
+    assert "my tomatoes" in page and "beans" not in page  # (carol's banned)
+    assert f'href="../gallery/sq/{sid}.html">Pictures</a>' in site_page(world, "alice", f"sq/{sid}.html")
+    assert f'href="../sq/{sid}.html">▢ Gardening</a>' in site_page(world, "alice", f"gallery/{photo_path(mine)}")
+    theirs = site_page(world, "bob", f"gallery/{photo_path(tomatoes)}")  # (bob doesn't show it: its owner's site)
+    assert f'href="{world.url("alice")}sq/{sid}.html">▢ Gardening</a>' in theirs
+
+
+def test_a_squares_tags_and_articles(town):
+    """As a circle's: a square's posts with a #tag, and its articles, each a view of its own."""
+    world, people = town
+    (_alice, ac), (bob, bc), _, _ = people.values()
+    rid = ac.rooms.create("Gardening", square=True)
+    publish(world, people, "alice")
+    bc.rooms.join(ac.rooms.code(rid))
+    bob.sync()
+    bob.post("my #tomatoes are in", square=rid)
+    bob.post("and #beans", square=rid)
+    bob.post("#tomatoes elsewhere")
+    bob.article("Growing tomatoes", "Words.", square=rid)
+    sid = object_text(rid)
+    texts = lambda *r: [c.get("title") or c["text"] for c in bob.view(["square", sid, *r])["cards"]]
+    assert texts("tag", "tomatoes") == ["my #tomatoes are in"]
+    assert texts("articles") == ["Growing tomatoes"]
+    v = bob.view(["square", sid])
+    assert v["square"]["articles"] and len(v["cards"]) == 3
+    assert bob.view(["square", sid, "tag", "Tomatoes"])["heading"] == "#tomatoes"

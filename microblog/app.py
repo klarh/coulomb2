@@ -1185,6 +1185,12 @@ class Microblog:
             rid = entity_of_key(k)
             if owner_of(rid) != self.me and self.squares.room(rid) is not None:
                 self._note_location(owner_of(rid), None)
+        rooms = self._rooms()  # (the people in the squares my site shows: their pages, their pictures)
+        for rid in (self.squares_shown() if rooms is not None else ()):
+            if rid in rooms.reading():
+                for iid, locs in rooms.people(rid).items():
+                    if iid != self.me:
+                        self._note_location(iid, (list(locs) or [None])[0])
 
     def more_replies(self, eid: bytes, known=(), muted=(), n: int = 20) -> list[dict]:
         """Replies to `eid` from people not followed, as the aggregator's query
@@ -1610,19 +1616,30 @@ class Microblog:
                        circle={"id": route[1], "name": name,
                                "articles": bool(cp.articles(idx, cid, None, 0))})
             out["threads"] = cp.threads(out["cards"], idx, self.muted())
-        elif kind == "square":  # a square's threads (["square", room(, start)]): design C.SQ
+        elif kind == "square":  # a square's threads (["square", room(, "tag", t | "articles")(, start)]): C.SQ
             sq, rid = self.squares, parse_object(route[1])
             room = sq.room(rid)
             if room is None:
                 raise ValueError("not a square that's been read here")
             st, muted = sq.standing(rid), self.muted()
             mod = self.me in st["mods"]
-            rows = sq.rows(rid, bytes.fromhex(route[2]) if len(route) > 2 else None, n, hidden=mod, muted=muted)
+            rest, base, keep = list(route[2:]), ["square", route[1]], None
             name = str(room.get("name") or "")
-            out.update(title=name, heading=name, cards=[self.card(e) for _, e in rows[:n]],
-                       older=["square", route[1], rows[n - 1][0].hex()] if len(rows) > n else None,
+            title = name
+            if rest[:1] == ["tag"] and len(rest) > 1:  # (as a circle's: its posts with a tag)
+                tag, rest = str(rest[1]).lower(), rest[2:]
+                base, title = base + ["tag", tag], f"#{tag}"
+                keep = lambda r: tag in {t for t in link_targets(r, "tag") if isinstance(t, str)}
+            elif rest[:1] == ["articles"]:
+                rest, base, title = rest[1:], base + ["articles"], "Articles"
+                keep = lambda r: r.get("type") == ARTICLE
+            rows = sq.rows(rid, bytes.fromhex(rest[0]) if rest else None, n, hidden=mod, muted=muted, keep=keep)
+            out.update(title=title, heading=title, cards=[self.card(e) for _, e in rows[:n]],
+                       older=base + [rows[n - 1][0].hex()] if len(rows) > n else None,
                        square={"id": route[1], "name": name, "about": str(room.get("about") or ""), "mod": mod,
-                               "admin": self.me in st["admins"], "owner": identity_text(owner_of(rid))})
+                               "admin": self.me in st["admins"], "owner": identity_text(owner_of(rid)),
+                               "articles": bool(sq.rows(rid, None, 0, hidden=mod, muted=muted,
+                                                        keep=lambda r: r.get("type") == ARTICLE))})
             out["threads"] = self.threads(out["cards"], muted=muted)
         elif kind == "notifications":  # private, like Home
             before = None

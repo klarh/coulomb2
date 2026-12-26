@@ -1199,6 +1199,19 @@ class Profile(ChatAPI, MicroblogAPI, GalleryAPI):
         them off it: whoever only they named goes too (coulomb.standing)."""
         self.chat.rooms.set_mod(rid, identity, bool(on), bool(admin))
 
+    @api(read_only=True, needs="read")
+    def square_of(self, eid: str) -> str | None:
+        """The square a public post or picture post held is in (None: none)."""
+        from gallery import Gallery
+
+        try:
+            oid = parse_object(eid)
+        except ValueError:
+            return None
+        g = self.app.host.part(Gallery)
+        rid = self.app.squares.of(oid) or (g.square_of(oid) if g is not None else None)
+        return object_text(rid) if rid else None
+
     @api(read_only=True, needs="read-private")
     def circle_of(self, eid: str) -> str | None:
         """The circle a post is sealed to (None: public)."""

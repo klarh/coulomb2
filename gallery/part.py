@@ -5,11 +5,12 @@ from __future__ import annotations
 import dataclasses
 import time
 import typing
+import urllib.parse
 
 from coulomb import layout, media, square_refs
 from coulomb import mentions as core_mentions
 from coulomb.box import SEALED
-from coulomb.derive import Ctx, Engine
+from coulomb.derive import Ctx, Engine, Entities
 from coulomb.ids import (
     ckey,
     entity_of_key,
@@ -23,6 +24,7 @@ from coulomb.index import Entity, links_prefix, time_prefix
 from coulomb.mentions import at_map
 from coulomb.pages import page_name
 from coulomb.reading import Want
+from coulomb.standing import ROOM, room_of, square_standing
 from coulomb.sync import Selection
 from microblog import look as look_mod
 from microblog.look import FITS, FOCUS, ROLES, Key, Schema
@@ -38,6 +40,8 @@ from microblog.views import (
     location_of,
     shown_squares,
     square_link,
+    square_path,
+    square_room,
     tag_slug,
 )
 
@@ -49,6 +53,7 @@ SPANS = ("1x1", "2x1", "1x2", "2x2")
 PAGE_TARGET = 32  # (tiles a page holds, on average: a power of two)
 NAV = "microblog.nav_gallery"  # (the microblog's pages link here while it's set)
 FEED_PAGE = 30  # (picture posts on a page of the app's gallery)
+SQ_PICTURES = 60  # (a square's newest picture posts, on its page of a site's gallery)
 
 
 def _guess_span(item) -> str:
@@ -235,19 +240,70 @@ class Gallery:
             return None
         return self.cp.of(eid)
 
+    # --- squares (design C.SQ): picture posts in a square, read and kept as its posts are ---------
+
+    def _rooms(self):
+        """Chat's rooms, where it's attached (the gallery doesn't import chat)."""
+        return next((p.rooms for p in self.host.parts if hasattr(getattr(p, "rooms", None), "note")), None)
+
+    def square_room(self, rid: bytes) -> dict | None:
+        """A square's record ({"name", "about", ...}), once read; None if it isn't one."""
+        e = self.store.entity(rid)
+        rec = e.record if e is not None and e.live else None
+        return rec if rec and rec.get("type") == ROOM and rec.get("square") else None
+
+    def square_of(self, eid: bytes | None) -> bytes | None:
+        """The square a public record held is in, or None."""
+        e = self.store.entity(eid) if eid is not None else None
+        rid = room_of(e.record) if e is not None and e.live and e.record else None
+        return rid if rid is not None and self.square_room(rid) is not None else None
+
+    def _joined_square(self, rid: bytes | None):
+        if rid is None:
+            return
+        rooms = self._rooms()
+        if rooms is None or rid not in rooms.joined():
+            raise ValueError("join the square first")
+
+    def _in_square(self, rid: bytes | None, eid: bytes) -> bytes:
+        """(Something of mine put in a square: its sequencer hears of it after it's published.)"""
+        if rid is not None:
+            self._rooms().note(rid, eid)
+        return eid
+
+    def square_standing(self, rid: bytes) -> dict:
+        """{"mods", "banned", "hidden"} (sets) of a square, from the records held."""
+        s = square_standing(lambda lo, hi: [k for k, _ in self.store.range("time", lo, hi)], self.store.entity, rid)
+        return {"mods": {i for i, _ in s["mods"]}, "banned": set(s["banned"]), "hidden": set(s["hidden"])}
+
+    def _square_gone(self, rid: bytes | None):
+        """What a square's team left out of it (hidden, or by someone banned): a test of an id,
+        or None outside a square. Its team still sees what it hid (marked)."""
+        if rid is None:
+            return None
+        s = self.square_standing(rid)
+        team = self.me in s["mods"]
+        return lambda eid: owner_of(eid) in s["banned"] or (eid in s["hidden"] and not team)
+
     # --- writing ----------------------------------------------------------------------------
 
     def post(self, caption: str, images: list[tuple], hints: dict | None = None,
-             circle: bytes | None = None) -> bytes:
+             circle: bytes | None = None, square: bytes | None = None) -> bytes:
         """A picture post: 1 to IMAGES_MAX images [(bytes, mime, alt[, look])], each checked
         and stripped of metadata (as the microblog's), and a caption. `circle`: sealed to that
-        circle (its pictures sealed too) instead of published."""
+        circle (its pictures sealed too) instead of published; `square`: published, in that
+        square (one I'm in)."""
         from microblog.app import _clean_images
 
         if not images:
             raise ValueError("a picture post needs a picture")
         if len(images) > schema.IMAGES_MAX:
             raise media.MediaError(f"at most {schema.IMAGES_MAX} pictures in one post")
+        if circle is not None and square is not None:
+            raise ValueError("a circle's posts stay in the circle; a square's are public")
+        if square is not None and self.square_room(square) is None:
+            raise ValueError("not a square that's been read here: join it first")
+        self._joined_square(square)
         cleaned = _clean_images(images)
         if circle is not None:
             if circle not in self.cp.names():
@@ -256,7 +312,8 @@ class Gallery:
                                                                  *self._mentions(caption)), caption))
         embeds = [{"id": self.repo.put_blob(data), "mime": mime, "alt": alt, **look}
                   for data, mime, alt, look in cleaned]
-        return self.repo.create(self._named(schema.photo(caption, embeds, hints, *self._mentions(caption)), caption))
+        return self._in_square(square, self.repo.create(self._named(
+            schema.photo(caption, embeds, hints, *self._mentions(caption), room=square), caption)))
 
     def edit(self, eid: bytes, caption: str | None = None, hints: dict | None = None,
              images: list[dict] | None = None) -> bytes:
@@ -274,8 +331,10 @@ class Gallery:
                        **look_mod.check_embed_look(lk)} for emb, lk in zip(embeds, images, strict=True)]
         caption = rec.get("text", "") if caption is None else caption
         new = self._named(schema.photo(caption, embeds, rec.get("hints") if hints is None else hints,
-                                       *self._mentions(caption, at_map(rec))), caption, rec)
-        return self.cp.edit(e.circle, eid, new) if isinstance(e, Sealed) else self.repo.edit(eid, new)
+                                       *self._mentions(caption, at_map(rec)), room=room_of(rec)), caption, rec)
+        if isinstance(e, Sealed):
+            return self.cp.edit(e.circle, eid, new)
+        return self._in_square(self.square_of(eid), self.repo.edit(eid, new))  # (pointed at again)
 
     def comment(self, on: bytes, text: str, reply_to: bytes | None = None) -> bytes:
         """A comment on a picture post (`reply_to`: an answer to one of its comments; answers
@@ -289,8 +348,12 @@ class Gallery:
             if not rec or rec.get("type") != COMMENT or _first(rec, ON) != on:  # (held, or a stranger's just shown)
                 raise ValueError("not a comment on that picture post")
             reply_to = _first(rec, REPLY) or reply_to
-        rec = self._named(schema.comment(on, text, reply_to, *self._mentions(text)), text)
-        return self.cp.seal(cid, rec) if cid is not None else self.repo.create(rec)
+        if cid is not None:
+            return self.cp.seal(cid, self._named(schema.comment(on, text, reply_to, *self._mentions(text)), text))
+        square = self.square_of(on)  # (a comment in a square: its readers read it there)
+        self._joined_square(square)
+        rec = self._named(schema.comment(on, text, reply_to, *self._mentions(text), room=square), text)
+        return self._in_square(square, self.repo.create(rec))
 
     def hide_comment(self, eid: bytes, on: bool = True, public: bool = True):
         """Hide someone's comment on my picture post (with its answers): left out of my gallery
@@ -316,19 +379,25 @@ class Gallery:
         if owner_of(eid) != self.me or e is None or not e.live or (e.record or {}).get("type") != COMMENT:
             raise ValueError("not a comment of yours")
         rec = e.record
-        new = self._named(schema.comment(_first(rec, ON), text, _first(rec, REPLY), *self._mentions(text, at_map(rec))),
-                          text, rec)
-        return self.cp.edit(e.circle, eid, new) if isinstance(e, Sealed) else self.repo.edit(eid, new)
+        new = self._named(schema.comment(_first(rec, ON), text, _first(rec, REPLY), *self._mentions(text, at_map(rec)),
+                                         room=room_of(rec)), text, rec)
+        if isinstance(e, Sealed):
+            return self.cp.edit(e.circle, eid, new)
+        return self._in_square(self.square_of(eid), self.repo.edit(eid, new))
 
     def react(self, target: bytes, key: str, on: bool = True) -> bytes | None:
         """Add (or, with on=False, take back) a reaction to a picture post or a comment."""
-        rec = schema.react(target, key)
+        cid = self.circle_of(target)
+        square = self.square_of(target) if cid is None else None  # (a reaction in a square: read there)
+        rec = schema.react(target, key, room=square)
         mine = [e for e in self._linking(REACTS, target, REACT) if e.owner == self.me and e.record.get("key") == rec["key"]]
         if on:
             if mine:
                 return mine[0].id
-            cid = self.circle_of(target)
-            return self.cp.seal(cid, rec) if cid is not None else self.repo.create(rec)
+            if cid is not None:
+                return self.cp.seal(cid, rec)
+            self._joined_square(square)
+            return self._in_square(square, self.repo.create(rec))
         with self.repo.batch():
             for e in mine:
                 self.repo.delete(e.id)
@@ -374,15 +443,44 @@ class Gallery:
     # --- views (for an app's pages) ---------------------------------------------------------
 
     def feed(self, before: bytes | None = None, n: int = FEED_PAGE, owner: bytes | None = None,
-             skip=None, circle: bytes | None = None, held: bool = False) -> dict:
+             skip=None, circle: bytes | None = None, held: bool = False, square: bytes | None = None) -> dict:
         """Picture posts, newest first: mine and those of the people I follow (`owner`: one
         person's; `held`: every one held, as a server's directory holds everyone's there), all
         public; or (`circle`) one circle's, as the microblog's Home and circles are apart. `skip(eid)`: what not to show (mutes, what a server doesn't carry).
         {"items": [summary], "older": the key to pass as `before` (created, owner, digest), or
         None}."""
         rows: list[tuple[bytes, typing.Any]] = []
-        if circle is None:
+        if square is not None:  # (a square's: everyone's in it, held -- by its `room` links, newest first)
+            gone = self._square_gone(square)
+            prefix = links_prefix("room", square)
+            lo, hi = prefix_range(prefix)
+            at = prefix + before if before is not None else hi
+            while len(rows) <= n:
+                got = self.store.range("links", lo, at, limit=n * 2, reverse=True)
+                for k, _ in got:
+                    at = k
+                    eid = entity_of_key(k)
+                    if (skip and skip(eid)) or gone(eid):
+                        continue
+                    e = self.store.entity(eid)
+                    if e is None or not e.live or not e.record or e.record.get("type") != PHOTO:
+                        continue
+                    rows.append((k[len(prefix):], e))
+                    if len(rows) > n:
+                        break
+                if len(got) < n * 2:
+                    break
+        elif circle is None:
             people = None if owner is not None or held else {self.me, *self.host.follows.following()}
+            tests: dict = {}  # (a square's picture post, where else it shows: what its team left out, too)
+
+            def gone(e) -> bool:
+                rid = room_of(e.record)
+                if rid is None or self.square_room(rid) is None:
+                    return False
+                if rid not in tests:
+                    tests[rid] = self._square_gone(rid)
+                return tests[rid](e.id)
             prefix = time_prefix(PHOTO)
             lo, hi = prefix_range(prefix)
             at = prefix + before if before is not None else hi
@@ -394,7 +492,7 @@ class Gallery:
                     if (people is not None and owner_of(eid) not in people) or (skip and skip(eid)):
                         continue
                     e = self.store.entity(eid)
-                    if e is None or not e.live or not e.record:
+                    if e is None or not e.live or not e.record or gone(e):
                         continue
                     rows.append((k[len(prefix):], e))
                     if len(rows) > n:
@@ -425,8 +523,10 @@ class Gallery:
         imgs = _images(rec)
         looks = lk["embeds"]
         cover = next((i for i, l_ in enumerate(looks) if l_.get("role") == "cover"), 0)
+        sq = None if isinstance(e, Sealed) or getattr(e, "stranger", False) else self.square_of(e.id)
+        gone = self._square_gone(sq) or (lambda _eid: False)
         comments = [c for c in self._linking(ON, e.id, COMMENT) if not (skip and skip(c.id))
-                    and not self._author_hid(e, c)]
+                    and not self._author_hid(e, c) and not gone(c.id)]
         far = getattr(e, "stranger", False)
         out = {"id": e.id, "owner": e.owner, "name": self._stranger_name(e.owner) if far else self._name(e.owner),
                "created": e.created, "stranger": far, "url": None if isinstance(e, Sealed) else self.url(e.id, getattr(e, "locations", ())),
@@ -441,6 +541,12 @@ class Gallery:
             out["circle"] = {"id": e.circle.hex(), "name": self.cp.names().get(e.circle, "")}
             if out["cover"]:
                 out["cover"]["sealed"] = True
+        if sq is not None:
+            st = self.square_standing(sq)
+            out["square"] = {"id": object_text(sq), "name": str(self.square_room(sq).get("name") or ""),
+                             "team": self.me in st["mods"], "hidden": e.id in st["hidden"],
+                             "joined": sq in (self._rooms().joined() if self._rooms() is not None else {})}
+            out["reactions"] = self.reactions(e.id, lambda x: (skip and skip(x)) or gone(x))
         return self._moderate(out, e.id)
 
     def look(self, e) -> dict:
@@ -506,6 +612,11 @@ class Gallery:
         gone = {t for t in mb.hidden_marks() if isinstance(t, bytes)} if mb is not None else set()
         if isinstance(e, Sealed):  # (and in a circle, what its author hid under it, for every member)
             gone |= {c.id for c in self._linking(ON, eid, COMMENT) if self._author_hid(e, c)}
+        sq = self.square_of(eid) if not isinstance(e, Sealed) else None
+        sq_gone = self._square_gone(sq)
+        team_hid = self.square_standing(sq)["hidden"] if sq is not None else set()  # (its team sees them, marked)
+        if sq_gone is not None:  # (in a square: what its team left out)
+            skip = (lambda x, _s=skip: bool(_s and _s(x)) or sq_gone(x))
         held = [c for c in self._linking(ON, eid, COMMENT) if not (skip and skip(c.id)) and c.id not in
                 (gone if isinstance(e, Sealed) else ()) and _first(c.record, REPLY) not in gone]
         # (an answer to a comment I hid goes with it)
@@ -522,6 +633,7 @@ class Gallery:
                     "at": {h: identity_text(i) for h, i in at_map(c.record).items()},
                     "squares": square_refs.shown(c.record), "edited": _edited(c),
                     "stranger": far, "reactions": self.reactions(c.id, skip, more=more and not far),
+                    "team_hid": c.id in team_hid,
                     "replies": [one(r) for r in answers.get(c.id, [])]} | self._moderate({"mine": c.owner == self.me}, c.id)
         out["thread"] = [one(c) for c in top]
         return out
@@ -837,6 +949,7 @@ class Gallery:
     def render(self) -> dict[str, bytes | None]:
         """Bring gallery/ up to date (only pages whose inputs changed)."""
         self.host.profiles.robots()
+        self.engine.build()  # (its indexes: a square's pictures)
         changes = {self.site + p: v for p, v in self.engine.sync_outputs("gallery.site@1").items()}
         if self.store.config(OFF):  # (on again after `unpublish`: every page, not only what changed)
             changes = {**self.site_files(), **changes}
@@ -845,6 +958,7 @@ class Gallery:
         return changes
 
     def site_files(self) -> dict[str, bytes]:
+        self.engine.build()
         return {self.site + p: v for p, v in self.engine.outputs("gallery.site@1").items()}
 
     def tiles(self, start: bytes | None = None) -> dict:
@@ -1093,7 +1207,21 @@ def make_engine(store, me: bytes, page_target: int = PAGE_TARGET) -> Engine:
         return render_text(rec.get("text") or "", (lambda t: f"{rel}gallery/tag/{tag_slug(t)}.html") if tags else None,
                            at_href=at_href)
 
-    @eng.rule("gallery.photo-page@1", revision=3)
+    def in_square_html(ctx: Ctx, rec: dict) -> str:
+        """A picture post's square: its pictures here, if the site shows it; else its feed on its owner's site."""
+        rid = room_of(rec)
+        room = square_room(ctx, rid) if rid is not None else None
+        if room is None:
+            return ""
+        if rid in shown_squares(ctx):
+            href = f"../sq/{object_text(rid)}.html"
+        else:
+            base = ctx.get("gallery.location@1", owner_of(rid))
+            href = base + square_path(rid) if base else None
+        name = "▢ " + esc(str(room.get("name") or ""))
+        return f' · <a href="{esc(href)}">{name}</a>' if href else f" · {name}"
+
+    @eng.rule("gallery.photo-page@1", revision=4)
     def photo_page(ctx: Ctx, eid: bytes):
         """A picture post's own page: every picture, the caption, reactions, and the comments
         held (mine and those of the people I follow)."""
@@ -1130,7 +1258,7 @@ def make_engine(store, me: bytes, page_target: int = PAGE_TARGET) -> Engine:
                 + "</span></nav>")
         body = (f"{step}<article class=photo>{''.join(figs)}"
                 + (f"<div class=caption>{text_html(ctx, rec, 2, True)}</div>" if cap.strip() else "")
-                + f"<p>{when(e.created if e else 0)}</p>{reactions_html(ctx, eid)}"
+                + f"<p>{when(e.created if e else 0)}{in_square_html(ctx, rec)}</p>{reactions_html(ctx, eid)}"
                 + (f"<section class=comments><h2>Comments</h2>{comments}</section>" if comments else "")
                 + "</article>")
         return shell(ctx, cap.strip().split("\n", 1)[0][:80], 2, body)
@@ -1209,6 +1337,54 @@ def make_engine(store, me: bytes, page_target: int = PAGE_TARGET) -> Engine:
         return shell(ctx, "Tags", 1, gtabs(1, "tags") + (f"<ul class=tags>{items}</ul>" if items else
                                                          "<p class=gone>No tags yet.</p>"))
 
+    # --- a square's pictures (design C.SQ), for each square the site shows: gallery/sq/<room>.html,
+    # its newest picture posts, everyone's in it the account holds, less what its team left out.
+    # Others' pictures show where the browser may load them (the site's own origin: one server's
+    # sites, one bucket); elsewhere, a tile with its caption, linked to it on their site -----------
+
+    @eng.index("gallery.sq", Entities("links", links_prefix("room")))
+    def in_square(ctx: Ctx, eid: bytes):
+        rec = live(ctx, eid, PHOTO)
+        rid = room_of(rec) if rec is not None else None
+        e = ctx.entity(eid)
+        return [((rid, e.created or 0, eid), {"id": eid})] if rid is not None else []
+
+    def origin(url: str | None) -> str | None:
+        p = urllib.parse.urlsplit(url or "")
+        return f"{p.scheme}://{p.netloc}" if p.scheme and p.netloc else None
+
+    @eng.rule("gallery.sq-page@1")
+    def sq_page(ctx: Ctx, rid: bytes):
+        room = square_room(ctx, rid) or {}
+        st = square_standing(lambda lo, hi: [k for k, _ in ctx.range("time", lo, hi)], ctx.entity, rid)
+        gone, banned = set(st["hidden"]), set(st["banned"])
+        eids, before = [], None
+        while len(eids) < SQ_PICTURES:
+            got = ctx.scan("gallery.sq", (rid,), before=before, reverse=True, limit=2 * SQ_PICTURES)
+            eids += [v["id"] for _, v in got if v["id"] not in gone and owner_of(v["id"]) not in banned]
+            if len(got) < 2 * SQ_PICTURES:
+                break
+            before = got[-1][0]
+        rel, here = "../../", ctx.config("microblog.base_url")
+        tiles = []
+        for eid in eids[:SQ_PICTURES]:
+            if owner_of(eid) == me:
+                tiles += [tile_html(t, rel) for t in ctx.get("gallery.tile@1", eid)]
+                continue
+            rec, base = live(ctx, eid, PHOTO), ctx.get("gallery.location@1", owner_of(eid))
+            if rec is None or not base:
+                continue
+            cap = (rec.get("text") if isinstance(rec.get("text"), str) else "").strip().split("\n", 1)[0][:80]
+            imgs = _images(rec)
+            img = (f'<img class="g-fit-square g-focus-c-c" src="{esc(base + layout.obj(imgs[0]["id"]))}" '
+                   f'alt="{esc(imgs[0]["alt"])}" loading=lazy>' if imgs and origin(base) == origin(here) else "")
+            tiles.append(f'<a class="tile g-span-1x1{"" if img else " g-text"}" href="{esc(base + "gallery/" + photo_path(eid))}">'
+                         f'{img}<span class=t>{esc(cap) or "…"}</span></a>')
+        name = esc(str(room.get("name") or ""))
+        head = f'<h2>▢ <a href="{rel}{esc(square_path(rid))}">{name}</a></h2>'
+        body = f"<div class=grid>{''.join(tiles)}</div>" if tiles else "<p class=gone>No pictures here yet.</p>"
+        return shell(ctx, "▢ " + str(room.get("name") or ""), 2, head + body)
+
     @eng.rule("gallery.site@1")
     def site(ctx: Ctx, _=None):
         files = {"index.html": ["gallery.head@1", None], "style.css": ["gallery.static@1", "style.css"],
@@ -1217,6 +1393,8 @@ def make_engine(store, me: bytes, page_target: int = PAGE_TARGET) -> Engine:
             files[f"page/{page_name(s)}.html"] = ["gallery.page@1", s]
         for eid in ctx.get("gallery.photos@1"):
             files[photo_path(eid)] = ["gallery.photo-page@1", eid]
+        for rid in shown_squares(ctx):  # (the squares the site shows: their pictures too)
+            files[f"sq/{object_text(rid)}.html"] = ["gallery.sq-page@1", rid]
         return {"files": files, "subs": [["gallery.tag-files@1", t] for t in ctx.get("gallery.tags@1")]}
 
     # (older memos recompute once: picture pages gained ← → to their neighbors, and the

@@ -5457,6 +5457,26 @@ listed among the account's chats: it's in the square.
 **With no sequencer** (a static host) a square is a room with no sequencer: read from its
 people's sites, and posting takes being added by someone in it.
 
+**A square has what a circle has** (Matthew's rule: squares and circles get every projection
+there is). Its space's menu is Feed, Chat, Gallery and People, arranged with a circle's (one
+order for every space, Settings › App › Menu). Its feed has a tag's posts
+(`["square", room, "tag", t]`, where a square post's #tags lead) and its articles
+(`["square", room, "articles"]`), as a circle's. Its **gallery**: a picture post put in a square
+(`Gallery.post(..., square=room)`) is the gallery's public record with a `room` link, and comments
+on it and reactions to it carry the link too, so the square's readers read them as they read its
+posts (no change to reading: a room's people are read whatever they link to it); posting,
+commenting and reacting in it take joining, and it's pointed at its sequencer as a post is. Its
+pictures (`Gallery.feed(square=room)`, `/app/gallery/square/<id>`) are everyone's in it held,
+newest first; what its team hid, and what its banned posted or commented, is left out there, in
+Home and on a picture's page (`coulomb.standing.square_standing`, the microblog's mb.square@1 and
+the gallery's both), and its team sees what it hid, marked, with the team's buttons on pictures
+and comments. On a site that shows the square, `gallery/sq/<room>.html` has its newest 60
+picture posts (the gallery engine's index `gallery.sq`), linked from the square's page
+(Pictures) and from a picture post's own page; others' pictures show there where the browser may
+load them (the site's own origin: one server's sites, one bucket), else as a tile with its
+caption, linked to it on their site, whose location the microblog's upkeep notes for everyone in
+the squares a site shows.
+
 **Squares work with no app** (Matthew's rule: a square must work in static-only flows). A site
 can give a square pages of its own (`App.show_square`, config `microblog.squares.shown`; my own
 squares from when they're made, anyone in one from its People page): its newest threads at

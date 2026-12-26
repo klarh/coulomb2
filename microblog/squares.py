@@ -33,9 +33,9 @@ people I follow.
 from __future__ import annotations
 
 from coulomb.derive import Ctx, Engine, Entities
-from coulomb.ids import ckey, entity_of_key, owner_of, prefix_range, split_oid, unckey
-from coulomb.index import links_prefix, time_prefix
-from coulomb.standing import KINDS, ROOM, STANDING_KINDS, decide, entries, room_of
+from coulomb.ids import ckey, owner_of, split_oid, unckey
+from coulomb.index import links_prefix
+from coulomb.standing import ROOM, room_of, square_standing
 
 from .schema import WRITTEN, first_oid
 
@@ -51,20 +51,8 @@ def rules(eng: Engine):
 
     @eng.rule("mb.square@1")
     def standing(ctx: Ctx, rid: bytes):
-        """Who counts in a square, and what its moderators hid: {"admins": [[iid, site]], "mods":
-        [[iid, site]] (admins among them), "banned": [iid], "hidden": [item]}."""
-        found = []
-        for t in KINDS:
-            for k, _ in ctx.range("time", *prefix_range(time_prefix(t))):
-                e = ctx.entity(entity_of_key(k))
-                if e is not None and e.live and e.record and room_of(e.record) == rid:
-                    found += [{"kind": kind, **v} for kind, _t, v in entries(e.record, e.owner)]
-        got = decide({owner_of(rid)}, [v for v in found if v["kind"] in STANDING_KINDS])
-        team = set(got["mods"])
-        hidden = sorted({v["target"] for v in found if v["kind"] == "hide" and v["by"] in team})
-        return {"admins": [[i, loc] for i, loc in got["admins"].items()],
-                "mods": [[i, loc] for i, loc in got["mods"].items()], "banned": sorted(got["banned"]),
-                "hidden": hidden}
+        """Who counts in a square, and what its moderators hid (coulomb.standing.square_standing)."""
+        return square_standing(lambda lo, hi: [k for k, _ in ctx.range("time", lo, hi)], ctx.entity, rid)
 
 
     @eng.index("mb.sq.site", DOMAIN)
@@ -156,10 +144,11 @@ class Squares:
         return moderated(eng, record, eid)
 
     def rows(self, rid: bytes, before: bytes | None = None, n: int = 50, hidden: bool = False,
-             muted=frozenset()) -> list[tuple[bytes, bytes]]:
+             muted=frozenset(), keep=None) -> list[tuple[bytes, bytes]]:
         """A square's threads (posts and articles starting one), newest first, as (key, eid) rows
         that sort with Home's: (created, owner, digest); one more than `n` when there are more.
-        Not what its moderators hid (`hidden`: those too, for its moderators) nor the banned's."""
+        Not what its moderators hid (`hidden`: those too, for its moderators) nor the banned's;
+        `keep(record)`: only those it keeps (a tag's, the articles)."""
         s = self.standing(rid)
         banned, gone = s["banned"], s["hidden"]
         eng = self.built()
@@ -175,7 +164,7 @@ class Squares:
                 if v["by"] in banned or v["by"] in muted or (eid in gone and not hidden):
                     continue
                 e = self.app.store.entity(eid)
-                if e is not None and e.live:
+                if e is not None and e.live and (keep is None or keep(e.record or {})):
                     out.append((k, eid))
             if len(got) < 2 * n + 2:
                 break

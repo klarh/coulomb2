@@ -91,3 +91,26 @@ def decide(top, found) -> dict:
             break
         gone_admin, gone_mod = nxt_admin, nxt_mod
     return {"admins": admins, "mods": mods, "banned": banned}
+
+
+def square_standing(rng, entity, rid: bytes) -> dict:
+    """A square's standing from the moderation records held (any part's reading of it: the
+    microblog's mb.square@1, the gallery's): {"admins": [[iid, site]], "mods": [[iid, site]]
+    (admins among them), "banned": [iid], "hidden": [item]}. `rng(lo, hi)`: the `time` index's
+    keys in [lo, hi); `entity(eid)`: what the store holds. Moderation records are few, so
+    they're read by type, not through an index."""
+    from .ids import entity_of_key, owner_of, prefix_range
+    from .index import time_prefix
+
+    found = []
+    for t in KINDS:
+        for k in rng(*prefix_range(time_prefix(t))):
+            e = entity(entity_of_key(k))
+            if e is not None and e.live and e.record and room_of(e.record) == rid:
+                found += [{"kind": kind, **v} for kind, _t, v in entries(e.record, e.owner)]
+    got = decide({owner_of(rid)}, [v for v in found if v["kind"] in STANDING_KINDS])
+    team = set(got["mods"])
+    hidden = sorted({v["target"] for v in found if v["kind"] == "hide" and v["by"] in team})
+    return {"admins": [[i, loc] for i, loc in got["admins"].items()],
+            "mods": [[i, loc] for i, loc in got["mods"].items()], "banned": sorted(got["banned"]),
+            "hidden": hidden}

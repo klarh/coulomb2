@@ -96,15 +96,16 @@ class GalleryAPI:
 
     @api(needs="post")
     def photo_post(self, caption: str, images: list[dict], hints: dict | None = None,
-                   circle: str | None = None) -> str:
+                   circle: str | None = None, square: ObjectId | None = None) -> str:
         """A picture post in the gallery: images [{"data": base64, "alt", "look": {"fit",
         "focus", "role"}}] (1 to 10), checked and stripped of metadata; a caption (its @handles
         and #tags linked); hints: how it looks in the grid (`gallery.span`, `gallery.stack`,
-        `feature`). `circle`: sealed to that circle (its id), not published."""
+        `feature`). `circle`: sealed to that circle (its id), not published; `square`: in that
+        square (one I'm in), published."""
         return object_text(self.gallery.post(caption, [(_unb64(i.get("data")), "", i.get("alt") or "",
                                                         *([i["look"]] if i.get("look") else []))
                                                        for i in images or ()], hints or None,
-                                             circle=bytes.fromhex(circle) if circle else None))
+                                             circle=bytes.fromhex(circle) if circle else None, square=square))
 
     @api(needs="post")
     def photo_edit(self, eid: ObjectId, caption: str | None = None, hints: dict | None = None,
@@ -134,17 +135,21 @@ class GalleryAPI:
 
     @api(read_only=True, needs="read-private")
     def photos(self, before: str | None = None, owner: IdentityId | None = None, n: int = 30,
-               circle: str | None = None) -> dict:
+               circle: str | None = None, square: ObjectId | None = None) -> dict:
         """Picture posts, newest first: mine, those of the people I follow and those in my
         circles (`owner`: one person's, through the aggregator if I don't follow them; `circle`:
-        one circle's). {"items": [{"id", "owner", "name", "created", "caption", "cover": {"id",
+        one circle's; `square`: one square's, everyone's in it held, less what its team left out).
+        {"items": [{"id", "owner", "name", "created", "caption", "cover": {"id",
         "alt", "w", "h", "fit", "focus"[, "sealed"]}, "count", "span", "comments", "reactions",
-        "mine", "at", "tags", "edited", "stranger", "url"[, "circle": {"id", "name"}, "labels",
+        "mine", "at", "tags", "edited", "stranger", "url"[, "circle": {"id", "name"}, "square": {"id",
+        "name", "team", "hidden", "joined"}, "labels",
         "moderation", "reportable", "labelable"]}], "older": what to pass as `before` for the
         next page, or None}."""
         g, b, n, skip = self.gallery, parse_cursor(before), _n(n), self._gallery_skip()
         if circle:
             return _texts(g.feed(b, n, None, skip, circle=bytes.fromhex(circle)))
+        if square is not None:
+            return _texts(g.feed(b, n, None, skip, square=square))
         if owner is not None:
             return _texts(g.posts_of(owner, b, n, skip))
         return _texts(g.feed(b, n, None, skip))

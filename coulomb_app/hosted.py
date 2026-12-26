@@ -2950,19 +2950,20 @@ class Web:
         return navs + [nav_link(f"{self._circle_home()}{q}/members", "Members", "people", key="members")]
 
     def _square_navs(self, q: str, unread: int = 0) -> list[str]:
-        """A square's menu (design C.SQ): its feed, its chat (the room's), its people."""
+        """A square's menu (design C.SQ): its feed, its chat (the room's), its pictures, its people
+        (the same keys as a circle's: one arrangement for both)."""
         navs = [nav_link(f"/app/square/{q}", "Feed", "feed")] if self._part("social") else []
         navs += [nav_link(f"/app/rooms/{q}", "Chat", "chat", unread)] if self._part("chat") else []
+        navs += [nav_link(f"/app/gallery/square/{q}", "Gallery", "image")] if self._part("gallery") else []
         return navs + [nav_link(f"/app/square/{q}/people", "People", "people", key="members")]
 
     def _app_tab(self, acct: Account, sess: Session) -> str:
         """This browser: installing the app (app.js says how, here), notifications (web_notify), and
         how its menus are arranged (app.js: the account's menu, from the page's; a circle's, from
         the template)."""
-        spaces = self._spaces(acct)[0]
-        circles = [x for x in spaces if x.get("kind") != "square"]
-        circle = (f"<h3>In a circle</h3><div class=menu-edit data-menu-edit=circle><template>"
-                  f"<nav>{''.join(self._circle_navs(circles[0]['id']))}</nav></template></div>") if circles else ""
+        spaces = self._spaces(acct)[0]  # (circles and squares share one arrangement: a circle's links)
+        circle = (f"<h3>In a circle or square</h3><div class=menu-edit data-menu-edit=circle><template>"
+                  f"<nav>{''.join(self._circle_navs(spaces[0]['id']))}</nav></template></div>") if spaces else ""
         return ("<h2>Install</h2><div data-install><p class=muted data-install-state>…</p>"
                 "<p><button type=button data-install-go hidden>Install</button></p></div>"
                 + self.notifier.section(acct, sess) + "<h2>Menu</h2><div class=menu-edit data-menu-edit=main></div>"
@@ -3446,12 +3447,16 @@ class Web:
                     up = c.get("parent") if c else None
                     here = (up.hex() if isinstance(up, bytes) else up) or here
             else:
-                m = re.match(r"/app/(?:square|rooms)/(c1o[a-z2-7]+\.[a-z2-7]+)", path)  # (a square: its feed, chat, people)
-                if m and m.group(1) in {s["id"] for s in spaces}:
+                m = re.match(r"/app/(?:square|rooms|gallery/square)/(c1o[a-z2-7]+\.[a-z2-7]+)", path)  # (a square: its
+                if m and m.group(1) in {s["id"] for s in spaces}:  # feed, chat, pictures, people)
                     here = m.group(1)
-                else:
-                    m = re.match(r"/app/(?:post|edit|quote)/([^/?#]+)", path)
-                    here = acct.p.circle_of(urllib.parse.unquote(m.group(1))) if m else None
+                else:  # (a post's page, or a picture post's: in its circle, or its square)
+                    m = re.match(r"/app/(?:post|edit|quote|gallery/p|gallery/edit)/([^/?#]+)", path)
+                    eid = urllib.parse.unquote(m.group(1)) if m else None
+                    here = (acct.p.circle_of(eid) if not path.startswith("/app/gallery/") else None) if m else None
+                    if m and here is None:
+                        sq = acct.p.square_of(eid)
+                        here = sq if sq in {s["id"] for s in spaces} else None
             return spaces, here, len(acct.p.circle_invites())
         if threading.current_thread().name.startswith(f"web-{acct.name}_"):
             return look()  # (already on the account's thread)

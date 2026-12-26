@@ -47,6 +47,7 @@ from . import web_look
 from .web_look import SPAN_NAMES
 from .webpage import (
     SETTINGS,
+    SQUARE_ID,
     Part,
     _avatar,
     _back,
@@ -240,6 +241,8 @@ class Gallery(Part):
         if not acct.run(lambda: acct.p.gallery_on()):
             return page(sess, "Gallery", "<p class=muted>The gallery isn't turned on for this account.</p>")
         cid = None
+        if sub == "square" and rest:  # (a square's pictures: square/<id>)
+            return page(sess, "Square", acct.run(self._square, acct, sess, rest, query))
         if sub == "circle":  # (a circle's: circle/<cid>[/p/<id>, /edit/<id>, /emoji/<id>, /members])
             cid, _, rest = rest.partition("/")
             if not CID.fullmatch(cid):
@@ -324,12 +327,15 @@ class Gallery(Part):
         circle = form.get("circle") or None
         if circle is not None and not CID.fullmatch(circle):
             raise ValueError("not a circle")
+        square = form.get("square") or None
+        if square is not None and not SQUARE_ID.fullmatch(square):
+            raise ValueError("not a square")
         alts = pics_alts(form, len(images))
         looks = web_look.image_looks(form, len(images))
         eid = acct.p.photo_post(_text(form, "text"),
                                 [{"data": base64.b64encode(d).decode(), "alt": a, **({"look": lk} if lk else {})}
                                  for (_, _, d), a, lk in zip(images, alts, looks, strict=True)],
-                                web_look.gallery_hints(form) or None, circle=circle)
+                                web_look.gallery_hints(form) or None, circle=circle, square=square)
         return {"go": base_of(circle) + "/p/" + _q(eid), "flash": "Posted."}
 
     def _edit_photo(self, acct: Account, form: dict):
@@ -432,10 +438,12 @@ class Gallery(Part):
         grid = f"<div class=g-grid>{tiles}</div>" if tiles else f"<p class=muted>{empty}</p>"
         return grid + _pager(here, v["older"], extra)
 
-    def _compose(self, acct: Account, sess: Session, circle: str | None = None, name: str = "") -> str:
-        back = base_of(circle)  # (a circle's posts are made in the circle: its page)
-        where = f"<input type=hidden name=circle value='{_e(circle)}'>" if circle else ""
-        place = f"Add a caption for {name}" if circle else "Add a caption"
+    def _compose(self, acct: Account, sess: Session, circle: str | None = None, name: str = "",
+                 square: str | None = None) -> str:
+        back = base_of(circle) if square is None else f"{HOME}/square/{square}"  # (made where it's put: its page)
+        where = (f"<input type=hidden name=circle value='{_e(circle)}'>" if circle else
+                 f"<input type=hidden name=square value='{_e(square)}'>" if square else "")
+        place = f"Add a caption for {name}" if circle else f"Post in {name}" if square else "Add a caption"
         return (f"<form method=post action=/app/gallery/post enctype=multipart/form-data class=compose id=compose "
                 f"data-outbox>{csrf(sess)}<input type=hidden name=back value='{_e(back)}'>"
                 f"<textarea name=text data-mention rows=2 maxlength=2200 placeholder='{_e(place)}'></textarea>"
@@ -586,8 +594,11 @@ class Gallery(Part):
         mod = v.get("moderation")
         who = (f"<a href='{_e(person_href(v['owner']))}'>{_e(v['name'])}</a> "
                f"<span class=muted>{stamp(v['created'])}</span>" + (" · edited" if v.get("edited") else "")
-               + (f" · <a href='{_e(base_of(cid))}'>🔒 {_e(circle['name'])}</a>" if circle else ""))
+               + (f" · <a href='{_e(base_of(cid))}'>🔒 {_e(circle['name'])}</a>" if circle else "")
+               + (f" · <a href='{HOME}/square/{_e(sq['id'])}'>▢ {_e(sq['name'])}</a>" if (sq := v.get("square")) else ""))
         tools = []
+        if sq and sq.get("hidden"):
+            who += " · <span class=muted>hidden by its team</span>"
         if v["mine"]:
             tools.append(f"<a href='{_e(base_of(cid))}/edit/{_q(eid)}'>Edit</a>")
             tools.append(button(sess, "gallery/delete", "Delete", here, "danger", id=eid, photo="1",
@@ -600,6 +611,7 @@ class Gallery(Part):
                 tools.append(f"<a href='{HOME}/label/{q}'>Label</a>")
         if v.get("url") and not v["mine"]:
             tools.append(f"<a href='{_e(v['url'])}' rel='nofollow noopener noreferrer'>At their site</a>")
+        tools += self._team_tools(sess, sq, eid, v["owner"], v["mine"], here, bool(sq and sq.get("hidden")))
         note = ""
         if v["mine"] and acct.p.withheld is not None:
             why = acct.p.withheld(parse_object(eid))
@@ -621,6 +633,7 @@ class Gallery(Part):
             anchor = f"c-{_e(ci[-12:])}"
             if c.get("moderation") == "hide":
                 return f"<div class='g-comment gone' id='{anchor}'>Hidden: {_e(_why(c))}</div>"
+            team_hid = " · <span class=muted>hidden by its team</span>" if c.get("team_hid") else ""
             acts = []
             far = c.get("stranger")
             if top and not far:
@@ -640,6 +653,8 @@ class Gallery(Part):
                     acts.append(f"<a href='{HOME}/report/{q}'>Report</a>")
                 if not circle and c.get("labelable"):
                     acts.append(f"<a href='{HOME}/label/{q}'>Label</a>")
+                if not far:
+                    acts += self._team_tools(sess, sq, ci, c["owner"], False, here, bool(c.get("team_hid")))
             subs = "".join(comment(r, False) for r in c["replies"])
             form = self._comment_form(sess, eid, here, ci) if top and reply == ci else ""
             if c["mine"] and editing == ci:
@@ -654,7 +669,7 @@ class Gallery(Part):
                     text = f"<details class=warn><summary>{_e(_why(c))}</summary>{text}</details>"
             return (f"<div class=g-comment id='{anchor}'><span class=who>"
                     f"<a href='{_e(person_href(c['owner']))}'>{_e(c['name'])}</a></span> "
-                    f"<span class=muted>{stamp(c['created'])}{' · edited' if c.get('edited') else ''}</span>{text}"
+                    f"<span class=muted>{stamp(c['created'])}{' · edited' if c.get('edited') else ''}</span>{team_hid}{text}"
                     f"{self._reactions(acct, sess, ci, c['reactions'], here, cid, can=not far)}"
                     f"<div class=muted>{' '.join(acts)}</div>"
                     + (f"<div class=g-replies>{subs}{form}</div>" if subs or form else "") + "</div>")
@@ -679,7 +694,7 @@ class Gallery(Part):
                 f"<div class='acts muted'>{' '.join(tools)}</div></article>"
                 f"<section class=replies-section><h2 class=replies-head>"
                 f"{render.plural(v['comments'], 'comment', 'comments') if v['comments'] else 'Comments'}</h2>"
-                f"{thread}{self._comment_form(sess, eid, here)}</section>"
+                f"{thread}{self._comment_form(sess, eid, here) if not sq or sq.get('joined') else ''}</section>"
                 + (f"<section class=replies-section><h2 class=replies-head>Hidden by you</h2>{hidden}</section>"
                    if hidden else ""))
 
@@ -887,6 +902,49 @@ class Gallery(Part):
         # (its feed, chat and members: the circle's own navigation)
         return (f"<h2>🔒 {_e(names[cid])}</h2>"
                 + self._compose(acct, sess, cid, names[cid]) + grid)
+
+    def _square(self, acct: Account, sess: Session, sid: str, query: dict) -> str:
+        """A square's picture posts, newest first (design C.SQ): everyone's in it, with what to
+        post in it; looked at from a link (?at=its owner's site) without joining, as its feed is."""
+        from .web_social import _read_now
+
+        if not SQUARE_ID.fullmatch(sid):
+            return "<p class=err>Not a square.</p>"
+        p = acct.p
+        try:
+            if query.get("at"):
+                p.peek_square(f"{query['at']}#{sid}")
+            info = p.square(sid)
+        except ValueError:
+            return "<p class=err>Not a square you're in.</p>"
+        if not info["ready"]:
+            _read_now(acct, "looking at a square")
+            info = p.square(sid)
+            if not info["ready"]:
+                return "<p class=err>Its owner's site can't be read right now.</p>"
+        before = _cursor(query)
+        here = f"{HOME}/square/{sid}"
+        grid = self._grid(p.photos(before or None, square=sid), here, "No pictures here yet.")
+        if before:
+            return grid
+        if not info["joined"]:
+            return (f"<h2>▢ {_e(info['name'])}</h2><p>"
+                    + button(sess, "squares/join", "Join", here, "primary", code=info["code"]) + "</p>" + grid)
+        return f"<h2>▢ {_e(info['name'])}</h2>" + self._compose(acct, sess, name=info["name"], square=sid) + grid
+
+    @staticmethod
+    def _team_tools(sess: Session, sq: dict | None, eid: str, owner: str, mine: bool, here: str,
+                    hidden: bool = False) -> list[str]:
+        """A square's team's buttons on a picture post or a comment in it: hide it for everyone
+        (or show it again), and ban its author."""
+        if not sq or not sq.get("team"):
+            return []
+        out = [button(sess, "squares/hide", "Show again" if hidden else "Hide for everyone", here, "quiet",
+                      square=sq["id"], id=eid, on="0" if hidden else "1")]
+        if not mine:
+            out.append(button(sess, "squares/ban", "Ban", here, "danger", square=sq["id"], identity=owner, on="1",
+                              confirm="Ban them from this square?"))
+        return out
 
     def _members(self, acct: Account, sess: Session, cid: str) -> str:
         from .web_social import members_html

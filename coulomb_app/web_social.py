@@ -24,6 +24,7 @@ from .directory import Directory
 from .profile_common import _unhidden
 from .webpage import (
     ICON,
+    SQUARE_ID,
     Part,
     _avatar,
     _back,
@@ -829,10 +830,18 @@ class Social(Part):
                 + squares_html(acct, sess))
 
     def _square(self, acct: Account, sess: Session, arg: str, query: dict) -> str:
-        """A square's threads, newest first, with what to post in it (design C.SQ)."""
-        sid = arg.split("/", 1)[0]
+        """A square's threads, newest first, with what to post in it (design C.SQ); `<id>/tag/<t>`:
+        its posts with a tag; `<id>/articles`: its articles (as a circle's)."""
+        sid, _, rest = arg.partition("/")
         if not SQUARE_ID.fullmatch(sid):
             return "<p class=err>Not a square.</p>"
+        sub: list = []
+        if rest.startswith("tag/") and rest[4:]:
+            sub = ["tag", urllib.parse.unquote(rest[4:])]
+        elif rest == "articles":
+            sub = ["articles"]
+        elif rest:
+            return "<p class=err>Not a page of this square.</p>"
         joined = sid in {s["id"] for s in acct.p.squares()}
         if not joined:  # (looked at, from a link: read here without joining)
             at = (query.get("at") or "").strip()
@@ -847,15 +856,19 @@ class Social(Part):
         before = query.get("before", "")
         if before and not re.fullmatch(r"[0-9a-f]+", before):
             before = ""
-        here = f"/app/square/{sid}"
-        v = acct.p.view(["square", sid, *([before] if before else [])])
+        here = f"/app/square/{sid}" + ("/" + "/".join(urllib.parse.quote(x, safe="") for x in sub) if sub else "")
+        v = acct.p.view(["square", sid, *sub, *([before] if before else [])])
         cards = self._feed(v, sess, here, acct)
         pager = (f"<nav class=pager><span></span><span><a href='{here}?before={v['older'][-1]}'>older →</a></span></nav>"
                  if v["older"] else "")
         if before:
             return (cards or "<p class=muted>No older posts.</p>") + pager
         sq = v.get("square") or {}
+        if sub:  # (a tag's or the articles: back to the feed)
+            return (f"<p class=muted><a href='/app/square/{sid}'>▢ {_e(sq.get('name') or '')}</a></p>"
+                    f"<h2>{_e(v['heading'] or '')}</h2>" + (cards or "<p class=muted>Nothing here yet.</p>") + pager)
         about = f"<p class=muted>{_e(sq['about'])}</p>" if sq.get("about") else ""
+        about += f"<p class=muted><a href='/app/square/{sid}/articles'>Articles</a></p>" if sq.get("articles") else ""
         if not joined:
             info = acct.p.square(sid)
             head = (f"<h2>▢ {_e(info['name'])}</h2>{about}<p>"
@@ -1166,7 +1179,6 @@ def members_html(acct, sess, cid: str, links: dict = CIRCLES) -> str:
             f"<p>{button(sess, 'circles/leave', 'Leave this circle', home, 'danger', id=cid, confirm='Leave this circle?')}</p>")
 
 
-SQUARE_ID = re.compile(r"c1o[a-z2-7]{20,}\.[a-z2-7]{20,}")  # (a square's id: its room's, as text)
 
 
 def square_actions(acct, form: dict) -> dict:
@@ -1393,6 +1405,9 @@ class Links(render.Links):
     def tag_href(self, c):
         if c.get("circle"):  # (a circle's post: the circle's posts with the tag)
             base = f"/app/circle/{urllib.parse.quote(c['circle']['id'])}/tag/"
+            return lambda t: base + urllib.parse.quote(t, safe="")
+        if c.get("square"):  # (a square's: the square's posts with the tag)
+            base = f"/app/square/{urllib.parse.quote(c['square']['id'])}/tag/"
             return lambda t: base + urllib.parse.quote(t, safe="")
         base = "/app/people/" + urllib.parse.quote(c["owner"]) + "/tags/"
         return lambda t: base + urllib.parse.quote(t, safe="")

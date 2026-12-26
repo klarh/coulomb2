@@ -1127,12 +1127,14 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
         months = ctx.get("microblog.square-months@1", rid)
         nav = " · ".join(f'<a href="{esc(rel + square_path(rid, m))}"'
                          f'{" aria-current=page" if m == month else ""}>{esc(m)}</a>' for m in months)
+        pics = (f'<p><a href="{esc(rel)}gallery/sq/{object_text(rid)}.html">Pictures</a></p>'
+                if ctx.config("microblog.nav_gallery") else "")  # (the gallery's page of it, while it's on)
         head = (f"<h2>{render.SQUARE} <a href=\"{esc(rel + square_path(rid))}\">{esc(name)}</a>"
-                + (f" · {esc(month)}" if month else "") + f"</h2>{about}{address}")
+                + (f" · {esc(month)}" if month else "") + f"</h2>{about}{address}{pics}")
         body = "".join(feed_threads(ctx, eids, depth)) or "<p class=gone>Nothing here yet.</p>"
         return head + body + (f"<nav class=square-months>{nav}</nav>" if len(months) > 1 or month else "")
 
-    @eng.rule("microblog.square-page@1", revision=1)
+    @eng.rule("microblog.square-page@1", revision=2)
     def square_page(ctx: Ctx, key):
         """A square's page (its newest threads: key [room, None]) or a month's ([room, "YYYY-MM"])."""
         rid, month = key
