@@ -593,6 +593,12 @@ for everyone, and bans. Every reader works this out from the team's records,
 so nobody has to be trusted to enforce it. A circle's admins and the
 moderators they name keep a circle's feed the same way.
 
+A square works without an app: a site can give it pages (`sq/<room>.html`, and
+one per month), so anyone can read it in a browser. In the app, a square's link
+lets you look at it before joining. Write `+gardening` (or
+`[text](+gardening)`) to link a square in a post, message or caption, as
+`@handle` links a person; compose boxes suggest squares as you type `+`.
+
 ## Aggregation
 
 People opt in: `Profile.set_aggregate` (Settings → Profile in the web front end)

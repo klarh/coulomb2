@@ -18,14 +18,16 @@ import hashlib
 import html
 import re
 
-from coulomb import handles
+from coulomb import handles, square_refs
 from coulomb.mentions import MENTION_RE
 
 from .schema import TAG_RE
 
 _URL = re.compile(r"\bhttps?://[^\s<>\"']+[^\s<>\"'.,;:!?)\]]", re.IGNORECASE)
 _LINK = re.compile(r"\[([^\]\n]{1,300})\]\(@(" + handles.TEXT + r")\)|"  # ([text](@handle): a mention)
-                   r"\[([^\]\n]{1,300})\]\((https?://[^\s<>\"')]+)\)|" + _URL.pattern, re.IGNORECASE)
+                   r"\[([^\]\n]{1,300})\]\((https?://[^\s<>\"')]+)\)|"
+                   r"\[([^\]\n]{1,300})\]\(\+(" + square_refs.TEXT + r")\)|"  # ([text](+name): a square)
+                   + _URL.pattern, re.IGNORECASE)
 _CODE = re.compile(r"`([^`\n]+)`")
 _BOLD = re.compile(r"\*\*([^*\n]+)\*\*")
 _EM = re.compile(r"(?<![*\w])\*([^*\n]+)\*(?![*\w])")
@@ -121,6 +123,11 @@ def _links_in(part: str, tag_href, at_href, ctx: _Ctx | None) -> str:
             chunks.append(_mention_link(m.group(1), m.group(2), at_href))
         elif m.group(3) is not None:  # [text](url): the text, without links of its own
             chunks.append(f'<a href="{esc(m.group(4))}"{_A}>{_plain(m.group(3), None)}</a>')
+        elif m.group(6) is not None:  # [text](+name): the text, linked to the square it meant
+            k = square_refs.key(m.group(6))
+            href = at_href("+" + k) if k and at_href is not None else None
+            label = _plain(m.group(5), None)
+            chunks.append(f'<a class=square-ref href="{esc(href)}" title="+{esc(k)}">{label}</a>' if href else label)
         else:
             chunks.append(f'<a href="{esc(m.group(0))}"{_A}>{esc(m.group(0))}</a>')
         pos = m.end()
@@ -140,6 +147,7 @@ def _plain(s: str, tag_href, at_href=None, ctx: _Ctx | None = None) -> str:
         s = TAG_RE.sub(lambda m: f'<a class=tag href="{esc(tag_href(m.group(1).lower()))}">#{m.group(1)}</a>', s)
     if at_href is not None:
         s = MENTION_RE.sub(lambda m: _at(m, at_href), s)
+        s = square_refs.REF_RE.sub(lambda m: _square(m, at_href), s)
     if refs:
         s = re.sub("\x00(\\d+)\x00", lambda m: refs[int(m.group(1))], s)
     return s
@@ -152,6 +160,13 @@ def _at(m, at_href) -> str:
         return m.group(0)
     text, flag = handles.shown(k) if handles.kind(k) != "local" else (m.group(1), False)
     return f'<a class="mention h-card u-url{" odd" if flag else ""}" href="{esc(href)}">@{esc(text)}</a>'
+
+
+def _square(m, at_href) -> str:
+    """+name: linked to the square its writer meant (`coulomb.square_refs`; at_href("+name"))."""
+    k = square_refs.key(m.group(1))
+    href = at_href("+" + k) if k else None
+    return f'<a class=square-ref href="{esc(href)}">+{esc(m.group(1))}</a>' if href else m.group(0)
 
 
 def _mention_link(text: str, written: str, at_href) -> str:

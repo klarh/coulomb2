@@ -24,6 +24,7 @@ import time
 import urllib.parse
 from typing import TYPE_CHECKING
 
+from coulomb import square_refs
 from coulomb.dm import REACTION_MAX
 from microblog import render
 from microblog.text import esc, render_text
@@ -54,6 +55,7 @@ from .webpage import (
     search_tool,
     settings_page,
     short_text,
+    square_href,
     stamp,
     view_head,
     withheld_note,
@@ -481,10 +483,10 @@ class Chat(Part):
             quote = (f"<div class=msg-reply>{_e(r.get('name') or '')}{': ' if r.get('name') else ''}"
                      f"{_e(_short(r.get('text') or '', 80))}</div>")
         look = d.get("look") or {}
-        said = m.get("handles") or {}  # (whom its @handles mean)
+        said = m.get("handles") or {}  # (whom its @handles mean, and which squares its +names)
         text = "<i>deleted</i>" if m.get("deleted") else \
             render_text(m.get("text") or "", features=("math",) if look.get("math") else (),
-                        at_href=lambda h: _person_href(said, h))
+                        at_href=square_refs.href(lambda h: _person_href(said, h), m.get("squares") or {}, square_href))
         if not m.get("deleted"):
             base = f"/app/chat-media/{urllib.parse.quote(d['cid'], safe='')}/{urllib.parse.quote(str(ref or ''))}/"
             imgs = "".join(f"<img src='{base}{i}' alt='{_e(img.get('alt') or '')}' loading=lazy>" for i, img in enumerate(m.get("images") or []) if ref is not None)

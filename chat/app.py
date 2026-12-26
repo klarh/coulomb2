@@ -28,6 +28,7 @@ import contextlib
 import re
 
 from coulomb import mentions as core_mentions
+from coulomb import square_refs
 from coulomb.app import App as Host
 from coulomb.box import BoxError, open_blob
 from coulomb.dm import GROUP, MLS_MEMBERS, MLS_WELCOME, RESET, UNOPENED, DMError
@@ -242,7 +243,10 @@ class Chat:
 
         mb = self._microblog()
         lookup = getattr(mb, "lookup_handle", None) if mb is not None else None
-        return core_mentions.attach(base, *core_mentions.resolve(text, known, keep, lookup))
+        out = core_mentions.attach(base, *core_mentions.resolve(text, known, keep, lookup))
+        # (and which squares its +names mean: coulomb.square_refs, as a post's)
+        return square_refs.attach(out, square_refs.resolve(text, lambda: square_refs.known(self.host),
+                                                           square_refs.of(rec)))
 
     def _people(self, conv) -> dict[bytes, list[str]]:
         """A conversation's or a group's people (`members`), by what the chat calls it."""
@@ -331,7 +335,8 @@ class Chat:
         text = text[:4000]
         x = self._find(conv, ref)
         said = self.mentioned({**(x or {}).get("inner", {}), "text": text}, text, self._people(conv))
-        fields = {"text": text, "links": said.get("links", []), "handles": said.get("handles", {})}
+        fields = {"text": text, "links": said.get("links", []), "handles": said.get("handles", {}),
+                  "squares": said.get("squares", {})}
         if circle_of(conv):
             return self.circle_chats.edit(conv, ref, fields)
         try:
@@ -445,6 +450,7 @@ class Chat:
                "link": None if x.get("deleted") else self.link_card(text),
                "handles": {} if x.get("deleted") else
                {h: identity_text(i) for h, i in core_mentions.at_map(x["inner"], text).items()},
+               "squares": {} if x.get("deleted") else square_refs.shown(x["inner"]),
                "reactions": {k: {"n": len(v), "mine": self.me in v, "names": [self.host.name(i) or "someone" for i in v]}
                              for k, v in x["reactions"].items()},
                "reply": None}

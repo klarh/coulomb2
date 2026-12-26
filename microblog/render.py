@@ -112,6 +112,23 @@ class Links:
         """A function handle -> href (or None) for this card's @mentions, or None (not linked)."""
         return
 
+    def square_ref(self, room: bytes, site: str) -> str | None:
+        """Where a +name (coulomb.square_refs) links: the square it meant (None: not linked)."""
+        return None
+
+    def mention_href(self, c: dict):
+        """Its text's @mentions and +names together (text.render_text asks for "+name" too)."""
+        at, names = self.at_href(c), c.get("squares") or {}
+        if at is None and not names:
+            return None
+
+        def href(h: str):
+            if h.startswith("+"):
+                hit = names.get(h[1:])
+                return self.square_ref(hit[0], hit[1]) if hit else None
+            return at(h) if at is not None else None
+        return href
+
     def tag_href(self, c: dict):
         """A function tag -> href for this card's #tags, or None (not linked)."""
         return
@@ -261,13 +278,13 @@ def card_html(c: dict, links: Links, nested: bool = False, tree: bool = False, f
         start = first_paragraph(c["text"])
         more = a(links.post(c["id"]), "Read more →") if links.post(c["id"]) else ""
         if start:
-            parts.append(f'<div class="text p-summary">{render_text(start, links.tag_href(c), at_href=links.at_href(c))}'
+            parts.append(f'<div class="text p-summary">{render_text(start, links.tag_href(c), at_href=links.mention_href(c))}'
                          f'</div>')
         if more:
             parts.append(f"<div class=more>{more}</div>")
     elif c.get("text"):
         feats = set(c.get("features") or ()) & set(c.get("syntax") or ())
-        body = render_text(c["text"], links.tag_href(c), at_href=links.at_href(c), features=feats, image=image,
+        body = render_text(c["text"], links.tag_href(c), at_href=links.mention_href(c), features=feats, image=image,
                            anchor=f'n{c["id"][-12:]}-')
         parts.append(f'<div class="text e-content">{body}</div>')
     imgs = []

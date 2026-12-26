@@ -1648,15 +1648,15 @@
   document.addEventListener("submit", ev => unpreview(ev.target), true);
 
   // --- @mentions suggested as they're typed (a compose box's [data-mention]; POST /app/mentions:
-  // who an @handle may mean, the people it would link). Arrows choose, Enter or Tab takes, Escape
+  // who an @handle may mean, the people it would link; for a +name, the squares). Arrows choose, Enter or Tab takes, Escape
   // closes; a tap takes one without the box losing focus (the phone's keyboard stays up).
   (() => {
-    const AT = /(?:^|[^\w@/])@([\w.-]{0,64})$/;
+    const AT = /(?:^|[^\w@/+])([@+])([\w.-]{0,64})$/;
     let ta = null, box = null, got = [], on = -1, timer = 0, asked = 0, last = null, inflight = null;
     const token = t => {
       if (t.selectionStart !== t.selectionEnd) return null;
       const m = AT.exec(t.value.slice(0, t.selectionStart));
-      return m ? {q: m[1], from: t.selectionStart - m[1].length - 1} : null;
+      return m ? {q: m[1] + m[2], from: t.selectionStart - m[2].length - 1} : null;
     };
     function hide() {
       clearTimeout(timer);
@@ -1710,7 +1710,7 @@
         li.dataset.i = i;
         li.setAttribute("role", "option");
         b.textContent = p.name;
-        s.textContent = p.insert && p.insert.startsWith("[") ? "" : "@" + p.handle;
+        s.textContent = p.insert && p.insert.startsWith("[") ? "" : p.shown || "@" + p.handle;
         li.append(b, " ", s);
         return li;
       }));

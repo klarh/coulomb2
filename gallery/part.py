@@ -6,7 +6,7 @@ import dataclasses
 import time
 import typing
 
-from coulomb import layout, media
+from coulomb import layout, media, square_refs
 from coulomb import mentions as core_mentions
 from coulomb.box import SEALED
 from coulomb.derive import Ctx, Engine
@@ -237,11 +237,11 @@ class Gallery:
         if circle is not None:
             if circle not in self.cp.names():
                 raise ValueError("not a circle you're in")
-            return self.cp.seal(circle, schema.photo(caption, self.cp.embeds(cleaned), hints,
-                                                     *self._mentions(caption)))
+            return self.cp.seal(circle, self._named(schema.photo(caption, self.cp.embeds(cleaned), hints,
+                                                                 *self._mentions(caption)), caption))
         embeds = [{"id": self.repo.put_blob(data), "mime": mime, "alt": alt, **look}
                   for data, mime, alt, look in cleaned]
-        return self.repo.create(schema.photo(caption, embeds, hints, *self._mentions(caption)))
+        return self.repo.create(self._named(schema.photo(caption, embeds, hints, *self._mentions(caption)), caption))
 
     def edit(self, eid: bytes, caption: str | None = None, hints: dict | None = None,
              images: list[dict] | None = None) -> bytes:
@@ -258,8 +258,8 @@ class Gallery:
             embeds = [{**{k: v for k, v in emb.items() if k not in ("fit", "focus", "role")},
                        **look_mod.check_embed_look(lk)} for emb, lk in zip(embeds, images, strict=True)]
         caption = rec.get("text", "") if caption is None else caption
-        new = schema.photo(caption, embeds, rec.get("hints") if hints is None else hints,
-                           *self._mentions(caption, at_map(rec)))
+        new = self._named(schema.photo(caption, embeds, rec.get("hints") if hints is None else hints,
+                                       *self._mentions(caption, at_map(rec))), caption, rec)
         return self.cp.edit(e.circle, eid, new) if isinstance(e, Sealed) else self.repo.edit(eid, new)
 
     def comment(self, on: bytes, text: str, reply_to: bytes | None = None) -> bytes:
@@ -274,7 +274,7 @@ class Gallery:
             if not rec or rec.get("type") != COMMENT or _first(rec, ON) != on:  # (held, or a stranger's just shown)
                 raise ValueError("not a comment on that picture post")
             reply_to = _first(rec, REPLY) or reply_to
-        rec = schema.comment(on, text, reply_to, *self._mentions(text))
+        rec = self._named(schema.comment(on, text, reply_to, *self._mentions(text)), text)
         return self.cp.seal(cid, rec) if cid is not None else self.repo.create(rec)
 
     def hide_comment(self, eid: bytes, on: bool = True, public: bool = True):
@@ -301,7 +301,8 @@ class Gallery:
         if owner_of(eid) != self.me or e is None or not e.live or (e.record or {}).get("type") != COMMENT:
             raise ValueError("not a comment of yours")
         rec = e.record
-        new = schema.comment(_first(rec, ON), text, _first(rec, REPLY), *self._mentions(text, at_map(rec)))
+        new = self._named(schema.comment(_first(rec, ON), text, _first(rec, REPLY), *self._mentions(text, at_map(rec))),
+                          text, rec)
         return self.cp.edit(e.circle, eid, new) if isinstance(e, Sealed) else self.repo.edit(eid, new)
 
     def react(self, target: bytes, key: str, on: bool = True) -> bytes | None:
@@ -418,7 +419,8 @@ class Gallery:
                "cover": self._image(imgs[cover], looks[cover]) if imgs else None, "count": len(imgs),
                "span": lk["post"]["gallery.span"], "comments": len(comments),
                "reactions": self.reactions(e.id, skip), "mine": e.owner == self.me,
-               "at": {h: identity_text(i) for h, i in at_map(rec).items()}, "tags": schema.tags_in(rec.get("text") or ""),
+               "at": {h: identity_text(i) for h, i in at_map(rec).items()}, "squares": square_refs.shown(rec),
+               "tags": schema.tags_in(rec.get("text") or ""),
                "edited": _edited(e)}
         if isinstance(e, Sealed):
             out["circle"] = {"id": e.circle.hex(), "name": self.cp.names().get(e.circle, "")}
@@ -502,7 +504,8 @@ class Gallery:
             far = getattr(c, "stranger", False)
             return {"id": c.id, "owner": c.owner, "name": self._stranger_name(c.owner) if far else self._name(c.owner),
                     "created": c.created, "text": c.record.get("text") or "", "mine": c.owner == self.me,
-                    "at": {h: identity_text(i) for h, i in at_map(c.record).items()}, "edited": _edited(c),
+                    "at": {h: identity_text(i) for h, i in at_map(c.record).items()},
+                    "squares": square_refs.shown(c.record), "edited": _edited(c),
                     "stranger": far, "reactions": self.reactions(c.id, skip, more=more and not far),
                     "replies": [one(r) for r in answers.get(c.id, [])]} | self._moderate({"mine": c.owner == self.me}, c.id)
         out["thread"] = [one(c) for c in top]
@@ -724,6 +727,11 @@ class Gallery:
         people[self.me] = (list(self.repo.authority.locations), self.host.name(self.me))
         return core_mentions.handles(people)
 
+    def _named(self, rec: dict, text: str, old: dict | None = None) -> dict:
+        """`rec` saying which squares its text's +names mean (coulomb.square_refs; an edit keeps them)."""
+        return square_refs.attach(rec, square_refs.resolve(text, lambda: square_refs.known(self.host),
+                                                           square_refs.of(old)))
+
     def _mentions(self, text: str, keep: dict[str, bytes] | None = None) -> tuple[list[bytes], dict]:
         mb = self._microblog()
         return core_mentions.resolve(text, self.handles, keep, mb.lookup_handle if mb is not None else None)
@@ -806,7 +814,7 @@ class Gallery:
                 "created": x.entity.created or 0, "id": x.entity.id,
                 "key": rec.get("key") if x.kind == "react" else None,
                 "text": rec.get("text") if x.kind != "react" else None,
-                "at": {h: identity_text(i) for h, i in at_map(rec).items()},
+                "at": {h: identity_text(i) for h, i in at_map(rec).items()}, "squares": square_refs.shown(rec),
                 "photo": summ and {"id": photo, "caption": summ["caption"], "cover": summ["cover"], "circle": circle}}
 
     # --- the site ---------------------------------------------------------------------------

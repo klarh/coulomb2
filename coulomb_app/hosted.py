@@ -62,6 +62,7 @@ from importlib.resources import files
 from pathlib import Path
 
 from coulomb import handles as handles_mod
+from coulomb import square_refs
 from coulomb.codec import CodecError, decode, encode
 from coulomb.durable import locked
 from coulomb.limits import UNLIMITED
@@ -122,6 +123,7 @@ from .webpage import (
     settings_page,
     short_text,
     site_media,
+    square_href,
     zone,
 )
 
@@ -1444,9 +1446,10 @@ class Web:
 
     def _mention_options(self, acct: Account, form: dict):
         """Who an @handle being typed may mean (app.js: a compose box's suggestions), as JSON."""
-        q, among = (form.get("q") or "").strip().lstrip("@")[:64], (form.get("in") or "")[:200]
+        q, among = (form.get("q") or "").strip()[:65], (form.get("in") or "")[:200]
         try:
-            got = acct.run(lambda: acct.p.mention_options(q, among))
+            got = acct.run(lambda: acct.p.square_options(q[1:]) if q.startswith("+")
+                           else acct.p.mention_options(q.lstrip("@"), among))
         except Exception:  # noqa: BLE001 -- (keys only in the browser, say: no suggestions)
             got = []
         return 200, {"Content-Type": "application/json", "Cache-Control": "no-store"}, json.dumps(got).encode()
@@ -1478,17 +1481,19 @@ class Web:
         if not post:
             out = render_text(text)
         else:
-            me, at, off = acct.identity or None, {}, []
-            if me is None or written_handles(text) or article:  # (else nothing to look up: no turn on its worker)
-                try:
-                    me, at, off = acct.run(lambda: (acct.p.about()["identity"], acct.p.mentions(text, typing=True),
-                                                    acct.p.post_look()["features_off"] if article else []))
+            me, at, off, named = acct.identity or None, {}, [], {}
+            if me is None or written_handles(text) or square_refs.written(text) or article:
+                try:  # (else nothing to look up: no turn on its worker)
+                    me, at, off, named = acct.run(lambda: (
+                        acct.p.about()["identity"], acct.p.mentions(text, typing=True),
+                        acct.p.post_look()["features_off"] if article else [], acct.p.square_refs(text)))
                 except Exception:  # noqa: BLE001 -- (keys only in the browser, say: drawn without the links)
-                    at = {}
+                    at, named = {}, {}
             people = "/app/gallery/people/" if gallery else "/app/people/"
             tags = "/app/gallery/tag/" if gallery else "/app/people/" + urllib.parse.quote(me or "") + "/tags/"
             out = render_text(text, (lambda t: tags + urllib.parse.quote(t, safe="")) if me or gallery else None,
-                              at_href=lambda h: people + urllib.parse.quote(at[h]) if h in at else None,
+                              at_href=square_refs.href(lambda h: people + urllib.parse.quote(at[h]) if h in at else None,
+                                                       named, square_href),
                               features=[f for f in FEATURES if f not in off] if article else (),
                               image=(lambda n, alt: f"<figure class=inline data-embed={n}><span class=noimg>"
                                      f"[{_e(alt or f'image {n + 1}')}]</span></figure>") if article else None)

@@ -5395,7 +5395,8 @@ public record with a `room` link to the square (`App.post(..., square=room)`,
 `App.article(..., square=)`; a reply to a square's post, and a reaction or like of one, is in
 its square). It's on its author's site like any post. The square's readers read it as they
 read the room: for a joined room, chat reads whatever its people link to it, and the author's
-device points the room's sequencer at it after publishing (`App.on_room` → `Rooms.note`). An
+device points the room's sequencer at it after publishing (chat's `Rooms.note`, found among the
+app's parts when needed: the microblog doesn't import chat). An
 edit or a delete is pointed at again.
 
 - **Feed:** `App.view(["square", room(, start)])`, its threads newest first, cut by time like
@@ -5445,4 +5446,34 @@ listed among the account's chats: it's in the square.
 
 **With no sequencer** (a static host) a square is a room with no sequencer: read from its
 people's sites, and posting takes being added by someone in it.
+
+**Squares work with no app** (Matthew's rule: a square must work in static-only flows). A site
+can give a square pages of its own (`App.show_square`, config `microblog.squares.shown`; my own
+squares from when they're made, anyone in one from its People page): its newest threads at
+`sq/<room>.html`, each month's at `sq/<room>/<YYYY-MM>.html`, and `squares.html` with a Squares
+tab. A page shows the square's about, its address (to join it in an app) and its threads with
+their replies, from the public engine's index of what the site's account holds (`mb.sq.site`),
+leaving out what its team hid and what its banned wrote (`mb.square@1`), as the app does. A post
+in a square says so on every site's pages, linked to the square's page there if that site shows
+it, else on its owner's site (whose location a reader notes: `upkeep`).
+
+**Looking without joining.** A square's link (a post's, `?at=<owner's site>`, or its address)
+reads it on this device as if joined (`Rooms.peek`, kept in `chat.rooms.peeking`: this device's
+alone, never told to the sequencer): from its sequencer's newest 200 pointers, or its people's
+sites. It's read (`Rooms.reading`: joined ∪ looked at) until it's joined, or for a week after
+it was last looked at; at most 20 at once. Its page shows a Join button where the composer
+would be; posting, replying and reacting in it take joining.
+
+**+name** (`coulomb.square_refs`) names a square as @handle names a person: `+gardening`, or
+`[text](+gardening)` to show its own text. A name is the square's name's letters and digits,
+lowercased (`+Book-Club` is the square "Book Club"); it starts with a letter and doesn't follow
+a word character, `+`, `@` or `/` (so `C++`, `+1` and `a+b` are left alone). When a text is
+written, a name means the one square the writer's app knows that answers to it (those it's in
+or looking at, and those its sequencer lists; two answering to one: neither), and the record
+keeps what it meant: `"squares": {name: [room, owner's site]}` (at most 10); an edit keeps
+what a name meant. Every part does this alike (posts, articles, chat messages in DMs, groups,
+circles and rooms, gallery captions and comments). It's drawn as a link where the record says
+what it meant: on sites, to the square's page there if that site shows it, else on its owner's
+site; in the app, to the square (looked at from its owner's site if I'm not in it). Compose
+boxes suggest squares as `+` is typed (`POST /app/mentions`, `q=+…`), and Preview links them.
 

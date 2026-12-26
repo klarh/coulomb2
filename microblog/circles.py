@@ -42,6 +42,7 @@ from coulomb.box import BoxError, open_blob
 from coulomb.circle import ADMINS, _record
 from coulomb.circle import APP as CIRCLE
 from coulomb.derive import Engine, Items
+from coulomb import square_refs
 from coulomb.ids import (
     ckey,
     identity_text,
@@ -274,14 +275,16 @@ class CirclePosts:
         return embeds
 
     def post(self, cid: bytes, text: str, reply_to, root, quote, mentions, cleaned, at=None, hints=None,
-             web=None, card=None) -> bytes:
+             web=None, card=None, squares=None) -> bytes:
         """(`web`, `card`: a link post's page and the card read of it, sealed in the post with the
         rest: nothing about the page leaves the circle.)"""
         return self.circles.seal(cid, schema.post(text, reply_to, root, quote, mentions, self._embeds(cleaned), at,
-                                                  hints, web, card))
+                                                  hints, web, card, squares=squares))
 
-    def article(self, cid: bytes, title: str, text: str, mentions, cleaned, at=None, hints=None) -> bytes:
-        return self.circles.seal(cid, schema.article(title, text, mentions, self._embeds(cleaned), at, hints))
+    def article(self, cid: bytes, title: str, text: str, mentions, cleaned, at=None, hints=None,
+                squares=None) -> bytes:
+        return self.circles.seal(cid, schema.article(title, text, mentions, self._embeds(cleaned), at, hints,
+                                                     squares=squares))
 
     def at(self, cid: bytes, eid: bytes) -> dict:
         """A circle post's {handle: identity} (what its @mentions meant)."""
@@ -402,6 +405,7 @@ class CirclePosts:
                "avatar": object_text(av) if av else None,
                "edited": r.get("edited") not in (None, r["created"]), "text": inner.get("text") or "",
                "tags": [t for t in link_targets(inner, "tag") if isinstance(t, str)], "at": {h: identity_text(i) for h, i in at_map(inner).items()},
+               "squares": {k: [object_text(r), site] for k, (r, site) in square_refs.of(inner).items()},
                "reply_to": object_text(parent) if parent else None,
                "reply_name": app.name(owner_of(parent)) if parent else None,
                "embeds": [{**look_mod.embed_fields(m), "id": object_text(m["id"]), "held": True}

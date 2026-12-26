@@ -34,6 +34,7 @@ import re
 import urllib.parse
 from typing import TYPE_CHECKING
 
+from coulomb import square_refs
 from coulomb.ids import owner_of, parse_identity, parse_object
 from gallery.schema import IMAGES_MAX
 from microblog import render
@@ -65,6 +66,7 @@ from .webpage import (
     search_tool,
     settings_page,
     site_media,
+    square_href,
     stamp,
     view_head,
     withheld_note,
@@ -144,9 +146,10 @@ def _at_href(at: dict):
     return (lambda h: person_href(at[h]) if h in at else None) if at else None
 
 
-def _text_html(text: str, at: dict | None) -> str:
-    """A caption's or comment's words: #tags to the gallery's tag pages, @mentions to people's."""
-    return render_text(text, tag_href, at_href=_at_href(at or {}))
+def _text_html(text: str, at: dict | None, squares: dict | None = None) -> str:
+    """A caption's or comment's words: #tags to the gallery's tag pages, @mentions to people's,
+    +names to squares."""
+    return render_text(text, tag_href, at_href=square_refs.href(_at_href(at or {}), squares or {}, square_href))
 
 
 def _why(x: dict) -> str:
@@ -519,7 +522,7 @@ class Gallery(Part):
             ph = x.get("photo")
             thumb = (f"<a class=g-thumb href='{_e(photo_href(ph))}'>{_img(ph['cover'])}</a>"
                      if ph and ph.get("cover") else "")
-            text = _text_html(x["text"], x.get("at")) if x.get("text") and x["kind"] != "react" else ""
+            text = _text_html(x["text"], x.get("at"), x.get("squares")) if x.get("text") and x["kind"] != "react" else ""
             link = f" · <a href='{_e(photo_href(ph))}'>Open</a>" if ph else ""
             out.append(f"<section class='note g-note'>{thumb}<div><p>{who} {what} "
                        f"<span class=muted>{stamp(x['created'])}</span>{link}</p>{text}</div></section>")
@@ -606,7 +609,8 @@ class Gallery(Part):
         figs = "".join(f"<figure>{_img(im, lazy=i > 0)}</figure>" for i, im in enumerate(v["images"]))
         if mod == "blur":
             figs = f"<details class=blur><summary>Media: {_e(_why(v))}</summary>{figs}</details>"
-        cap = f"<div class=caption>{_text_html(v['caption'], v.get('at'))}</div>" if v["caption"].strip() else ""
+        cap = (f"<div class=caption>{_text_html(v['caption'], v.get('at'), v.get('squares'))}</div>"
+               if v["caption"].strip() else "")
         body = figs + cap
         if mod == "warn":
             body = f"<details class=warn><summary>{_e(_why(v))}</summary>{body}</details>"
@@ -645,7 +649,7 @@ class Gallery(Part):
                         f"<div class=compose-bar>{preview_button_gallery()}<button>Save</button> "
                         f"<a href='{_e(here)}#{anchor}'>Cancel</a></div></form>")
             else:
-                text = _text_html(c["text"], c.get("at"))
+                text = _text_html(c["text"], c.get("at"), c.get("squares"))
                 if c.get("moderation") == "warn":
                     text = f"<details class=warn><summary>{_e(_why(c))}</summary>{text}</details>"
             return (f"<div class=g-comment id='{anchor}'><span class=who>"

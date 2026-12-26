@@ -33,6 +33,7 @@ from __future__ import annotations
 import re
 
 from coulomb import mentions as core_mentions
+from coulomb import square_refs
 from coulomb.codec import encode
 from coulomb.follows import FOLLOW  # noqa: F401 (the microblog's views read follows; following is the core's)
 from coulomb.ids import is_oid
@@ -82,8 +83,9 @@ def _written_links(text: str, embeds) -> list:
 def post(text: str, reply_to: bytes | None = None, root: bytes | None = None, quote: bytes | None = None,
          mentions: list[bytes] = (), embeds: list[dict] = (), at: dict[str, bytes] | None = None,
          hints: dict | None = None, web: tuple[str, str] | None = None, card: dict | None = None,
-         room: bytes | None = None) -> dict:
-    """`room`: the square it's put in (design C.SQ);
+         room: bytes | None = None, squares: dict | None = None) -> dict:
+    """`room`: the square it's put in (design C.SQ); `squares`: the squares its +names meant
+    (`coulomb.square_refs`);
     `mentions`, `at`: the core's (`coulomb.mentions.attach`); `hints`: how it looks (look.py);
     `web`: (what, url): this post replies to, quotes, likes or reposts ("reply", "quote", "like",
     "repost") a page elsewhere, such as someone's blog post (rendered as u-in-reply-to,
@@ -122,7 +124,7 @@ def post(text: str, reply_to: bytes | None = None, root: bytes | None = None, qu
     card = check_card(card) if web is not None and web[0] in CARDED else None
     if card:
         rec["web_card"] = card
-    return core_mentions.attach(rec, mentions, at)
+    return square_refs.attach(core_mentions.attach(rec, mentions, at), squares or {})
 
 
 def check_card(card) -> dict | None:
@@ -135,7 +137,8 @@ def check_card(card) -> dict | None:
 
 
 def article(title: str, text: str, mentions: list[bytes] = (), embeds: list[dict] = (),
-            at: dict[str, bytes] | None = None, hints: dict | None = None, room: bytes | None = None) -> dict:
+            at: dict[str, bytes] | None = None, hints: dict | None = None, room: bytes | None = None,
+            squares: dict | None = None) -> dict:
     """Long text with a title; images in it are placed by `![alt](embed:N)` (N: an index
     into `embeds`), so deleting or erasing one works as for a post's."""
     from .look import check_hints
@@ -152,7 +155,7 @@ def article(title: str, text: str, mentions: list[bytes] = (), embeds: list[dict
         rec["embeds"] = list(embeds)
     if hints:
         rec["hints"] = check_hints(hints)
-    return core_mentions.attach(rec, mentions, at)
+    return square_refs.attach(core_mentions.attach(rec, mentions, at), squares or {})
 
 
 def presentation(target, hints: dict | None = None, embeds_look: list | None = None) -> dict:

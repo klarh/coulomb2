@@ -26,7 +26,7 @@ import time
 from pathlib import Path
 
 from chat import Chat, attach
-from coulomb import pairing
+from coulomb import pairing, square_refs
 from coulomb.codec import decode, encode
 from coulomb.identity import valid_location
 from coulomb.ids import (
@@ -1149,6 +1149,24 @@ class Profile(ChatAPI, MicroblogAPI, GalleryAPI):
                 "people": who(set(r.people(rid)) - set(mods) - banned - {me}) if mod else [],
                 "static": static, "member": me in members, "members": who(members),
                 "shown": rid in self.app.squares_shown(), "joined": joined}
+
+    @api(read_only=True, needs="read")
+    def square_refs(self, text: str) -> dict:
+        """Which squares a draft's +names would mean: {name: [room, site]} (as square_refs.shown)."""
+        got = square_refs.resolve(text, lambda: square_refs.known(self.app.host))
+        return square_refs.shown({square_refs.FIELD: {k: list(v) for k, v in got.items()}})
+
+    @api(read_only=True, needs="read")
+    def square_options(self, prefix: str) -> list:
+        """Which squares a +name being typed may mean (a compose box's suggestions):
+        [{"name", "shown", "insert"}], those whose names start with it, by name."""
+        q = square_refs.key(prefix) or "".join(ch for ch in prefix.casefold() if ch.isalnum())
+        names = {}
+        for name, _ in square_refs.known(self.app.host).values():
+            if (k := square_refs.key(name)) and k.startswith(q):
+                names.setdefault(k, []).append(name)
+        got = sorted((ns[0], k) for k, ns in names.items() if len(ns) == 1)  # (two answering to one: neither)
+        return [{"name": name, "shown": "+" + k, "insert": "+" + k + " "} for name, k in got[:8]]
 
     @api(needs="read")
     def peek_square(self, code: str) -> dict:

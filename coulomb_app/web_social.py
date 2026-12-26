@@ -47,6 +47,7 @@ from .webpage import (
     preview_button,
     search_tool,
     short_text,
+    square_href,
     stamp,
     view_head,
     withheld_note,
@@ -1366,6 +1367,10 @@ class Links(render.Links):
         at = c["square"].get("at")
         return "/app/square/" + urllib.parse.quote(c["square"]["id"]) + (
             "?at=" + urllib.parse.quote(at, safe="") if at else "")
+
+    def square_ref(self, room: str, site: str) -> str:
+        """A +name: the square, looked at from its owner's site if I'm not in it."""
+        return square_href(room, site)
 
     def at_href(self, c):
         at = c.get("at") or {}

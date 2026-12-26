@@ -71,6 +71,7 @@ import sys
 from typing import TYPE_CHECKING
 
 from coulomb import mentions as core_mentions
+from coulomb import square_refs
 from coulomb.derive import Engine, Entities
 from coulomb.dm import REACTION_MAX
 from coulomb.ids import (
@@ -149,6 +150,7 @@ def _shown_public(r: _Rec, me: bytes) -> dict:
             "images": [{"id": m["id"], "mime": str(m.get("mime") or ""), "alt": str(m.get("alt") or "")}
                        for m in embeds],
             "edited": r.edited, "reply": reply, "mine": r.owner == me, "handles": {h: identity_text(i) for h, i in at.items()},
+            "squares": square_refs.shown(r.record),
             "to_me": me in at.values() or identity_text(me) in MENTION_RE.findall(text)
             or (reply is not None and owner_of(reply) == me)}
 
@@ -424,6 +426,20 @@ class Rooms:
         """{room: its owner's site} of the rooms looked at and not joined."""
         joined = self.joined()
         return {rid: loc for rid, loc, _ in self._peeks() if rid not in joined}
+
+    def known_squares(self) -> dict[bytes, tuple[str, str]]:
+        """The squares a +name can mean (coulomb.square_refs): {room: (its name, its owner's
+        site)}: those I'm in or look at, once read, and those my sequencer lists, as last checked."""
+        out = {}
+        for rid, x in self.store.get_meta("chat.rooms.listed") or []:
+            if isinstance(rid, bytes) and isinstance(x, dict) and x.get("ok") and x.get("square") \
+                    and isinstance(x.get("loc"), str):
+                out[rid] = (str(x.get("name") or ""), x["loc"])
+        for rid, loc in self.reading().items():
+            rec = self.room(rid)
+            if rec and rec.get("square"):
+                out[rid] = (str(rec.get("name") or ""), loc)
+        return out
 
     def reading(self) -> dict[bytes, str]:
         """{room: its owner's site} of every room read here: those I'm in, and those looked at."""

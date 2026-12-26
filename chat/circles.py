@@ -20,6 +20,7 @@ and chat.reaction@1 sealed to the circle) are read as the default room's.
 from __future__ import annotations
 
 from coulomb import mentions as core_mentions
+from coulomb import square_refs
 from coulomb.circle import ADMINS, CircleError
 from coulomb.circle import APP as CIRCLE
 from coulomb.derive import Items
@@ -128,6 +129,8 @@ class Sealed:
         said = [x for x in rec.get("links") or [] if isinstance(x, list) and x and x[0] == core_mentions.REL]
         if said:  # (whom its @handles mean)
             inner["links"], inner["handles"] = said, rec.get("handles") or {}
+        if rec.get(square_refs.FIELD):  # (which squares its +names mean)
+            inner[square_refs.FIELD] = rec[square_refs.FIELD]
         if rec.get("embeds"):
             inner["embeds"] = rec["embeds"]
         if isinstance(reply, bytes):
@@ -344,7 +347,8 @@ class CircleChats:
         if isinstance(message.get("reply"), bytes):
             rec["links"].append(["chat-reply", message["reply"]])
         # (whom its @handles mean: chat.app's `mentioned`)
-        return core_mentions.attach(rec, core_mentions.targets(message), message.get("handles"))
+        rec = core_mentions.attach(rec, core_mentions.targets(message), message.get("handles"))
+        return square_refs.attach(rec, square_refs.of(message))
 
     def edit(self, gid: str, ref: bytes, fields: dict) -> bytes:
         cid, rid = self._room(gid)

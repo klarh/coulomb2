@@ -3,15 +3,20 @@ posts are the microblog's, each on its author's site with a `room` link;
 its team grows by itself (moderators name moderators, coulomb.standing),
 and what the team hides or bans is left out wherever its posts show."""
 
+from urllib.parse import quote
+
 import pytest
 
 from chat import attach
 from chat.rooms import RoomError
+from coulomb import square_refs
 from coulomb.crypto import SigningKey
 from coulomb.ids import object_text
 from coulomb.services import LocalNet, Sequencer
 from coulomb.standing import decide
+from coulomb_app.webpage import square_href
 from microblog.app import App
+from microblog.text import render_text
 
 SEQ = "https://seq.example/"
 
@@ -374,6 +379,16 @@ def _squares_on_the_web(server, html, re, Browser, card_of):
     _, page = b.get(f"/app/square/{sid}")
     assert "hidden by its team" in page  # (bob is on the team now: he sees what it hid)
 
+    # +name: suggested as it's typed, and linked to the square in what's posted
+    import json
+    assert json.loads(c.post("/app/mentions", q="+gar")[1]) == [
+        {"name": "Gardening", "shown": "+gardening", "insert": "+gardening "}]
+    assert json.loads(c.post("/app/mentions", q="+zz")[1]) == []
+    assert f'href="/app/square/{sid}?at=' in c.post("/app/preview", text="come to +gardening", **{"as": "post"})[1]
+    c.post("/app/post", text="come to +gardening", back="/app/")
+    _, page = c.get("/app/")
+    assert re.search(rf'<a class=square-ref href="/app/square/{sid}\?at=[^"]+">\+gardening</a>', page)
+
 
 def test_looking_at_a_square_without_joining_it(town):
     from chat import rooms as rooms_mod
@@ -458,3 +473,65 @@ def test_a_square_has_pages_on_the_sites_that_show_it(town):
     world.publish_app(alice, "alice")
     assert site_page(world, "alice", f"sq/{sid}.html") is None and 'href="squares.html"' not in \
         site_page(world, "alice", "index.html")
+
+
+# --- +name: a text names a square, as @handle names a person -------------------------------------
+
+
+def test_a_post_names_a_square_with_a_plus(town):
+    world, people = town
+    (alice, ac), (bob, bc), (_carol, cc), _ = people.values()
+    rid = ac.rooms.create("Gardening", "dirt and seeds", square=True)
+    alice.show_square(rid)
+    other = cc.rooms.create("Book Club", square=True)
+    publish(world, people, "alice", "carol")
+    bc.rooms.join(ac.rooms.code(rid))
+    bob.sync()
+
+    eid = bob.post("come to +Gardening! not +bookclub, nor C++ or +1")
+    rec = bob.store.entity(eid).record
+    assert rec["squares"] == {"gardening": [rid, world.url("alice")]}  # (one it knows; the other it doesn't)
+    world.publish_app(bob, "bob")
+    page = site_page(world, "bob", f"post/{object_text(eid)}.html")
+    assert f'<a class=square-ref href="{world.url("alice")}sq/{object_text(rid)}.html">+Gardening</a>' in page
+    assert "+bookclub" in page and "sq/" + object_text(other) not in page
+    card = bob.view(["post", object_text(eid)])["focus"]
+    assert card["squares"] == {"gardening": [object_text(rid), world.url("alice")]}
+
+    # an edit keeps what a name meant; [text](+name) shows its own text
+    bc.rooms.peek(cc.rooms.code(other))
+    bob.sync()
+    bob.edit_post(eid, "come to [the garden](+gardening), and +book-club")
+    rec = bob.store.entity(eid).record
+    assert rec["squares"] == {"gardening": [rid, world.url("alice")], "bookclub": [other, world.url("carol")]}
+    world.publish_app(bob, "bob")
+    page = site_page(world, "bob", f"post/{object_text(eid)}.html")
+    assert ">the garden</a>" in page and f'{world.url("carol")}sq/{object_text(other)}.html">+book-club</a>' in page
+
+    # on alice's site, which shows the square: its page there
+    mine = alice.post("come to +gardening")
+    world.publish_app(alice, "alice")
+    page = site_page(world, "alice", f"post/{object_text(mine)}.html")
+    assert f'href="../sq/{object_text(rid)}.html">+gardening</a>' in page
+
+    # a chat message says it the same way: a room's (its square's chat) and a message's
+    said = bc.rooms.say(rid, "more at +bookclub")
+    msg = next(m for m in bc.rooms.messages(rid) if m["id"] == said)
+    assert msg["squares"] == {"bookclub": [object_text(other), world.url("carol")]}
+    # (messages and groups go the same way: `mentioned`, which an edit keeps what they meant by)
+    rec = bc.mentioned({"type": "x", "text": "see +gardening"}, "see +gardening")
+    assert square_refs.of(rec) == {"gardening": (rid, world.url("alice"))}
+    assert square_refs.of(bc.mentioned(rec, "see +gardening")) == square_refs.of(rec)
+    html = render_text("see +gardening", at_href=square_refs.href(None, square_refs.shown(rec), square_href))
+    assert f'href="/app/square/{object_text(rid)}?at={quote(world.url("alice"), safe="")}">+gardening</a>' in html
+
+    # one my sequencer lists counts too, once its list is read
+    dave, dc = people["dave"]
+    assert "squares" not in dave.store.entity(dave.post("+gardening?")).record
+    dave.repo.set_services(alice.repo.authority.services)
+    dc.rooms.listed()
+    assert square_refs.of(dave.store.entity(dave.post("+gardening!")).record) == {"gardening": (rid, world.url("alice"))}
+
+    # two squares answering to one name: neither is meant
+    ac.rooms.create("gardening!", square=True)
+    assert "squares" not in alice.store.entity(alice.post("see +gardening")).record

@@ -26,7 +26,7 @@ import time
 from dataclasses import dataclass
 from types import SimpleNamespace
 
-from coulomb import keep, layout, media
+from coulomb import keep, layout, media, square_refs
 from coulomb import mentions as core_mentions
 from coulomb.app import App as Host
 from coulomb.box import BoxError
@@ -73,8 +73,8 @@ DRAFT = "microblog.draft@1"  # {"text", "reply_to"?, "quote"?, "link"?, "link_as
 LABELER = "microblog.labeler@1"  # {"who", "locations", "actions": {value: action}} in the box (C.A.5)
 OWN_TYPES = (SETTINGS, MUTE, DRAFT, LABELER)  # (in the own box: `_mine`)
 from . import render
-from .text import FEATURES
 from .render import FEED_DEPTH, FEED_WIDTH, HEART, TREE_DEPTH
+from .text import FEATURES
 
 UNCHECKED_GAP_S = 86400  # (C.P.7: posts since a self-recovery count at most once this often; a server sets it)
 from .views import HEADER, RANK_TABLE, SQUARES_SHOWN, make_engine, post_path
@@ -313,7 +313,8 @@ class Microblog:
             if reply_to is not None:
                 got = self.repo.circles.find(reply_to)
                 root = first_oid(got[1]["inner"], "root") if got else None
-            return cp.post(circle, text, reply_to, root, quote, mentions, cleaned, at, hints, web, card)
+            return cp.post(circle, text, reply_to, root, quote, mentions, cleaned, at, hints, web, card,
+                           self.square_refs(text))
         root = None
         if reply_to is not None:
             parent = self.store.entity(reply_to)
@@ -322,7 +323,8 @@ class Microblog:
         embeds = [{"id": self.repo.put_blob(data), "mime": mime, "alt": alt, **look}
                   for data, mime, alt, look in cleaned]
         return self._in_square(square, self.repo.create(
-            schema.post(text, reply_to, root, quote, mentions, embeds, at, hints, web, card, room=square)))
+            schema.post(text, reply_to, root, quote, mentions, embeds, at, hints, web, card, room=square,
+                        squares=self.square_refs(text))))
 
     def _square_for(self, square: bytes | None, reply_to: bytes | None = None) -> bytes | None:
         """The square a new post goes in: the one asked for, or its parent's (a reply stays in it)."""
@@ -363,14 +365,18 @@ class Microblog:
         if circle is not None and square is not None:
             raise ValueError("a circle's posts stay in the circle; a square's are public")
         if circle is not None:
-            return self.circle_posts.article(circle, title, text, mentions, cleaned, at, hints)
+            return self.circle_posts.article(circle, title, text, mentions, cleaned, at, hints, self.square_refs(text))
         square = self._square_for(square)
         embeds = [{"id": self.repo.put_blob(data), "mime": mime, "alt": alt, **look}
                   for data, mime, alt, look in cleaned]
         return self._in_square(square, self.repo.create(schema.article(title, text, mentions, embeds, at, hints,
-                                                                       room=square)))
+                                                                       room=square, squares=self.square_refs(text))))
 
     # --- mentions ---------------------------------------------------------------------------
+
+    def square_refs(self, text: str, keep: dict | None = None) -> dict:
+        """The squares a text's +names mean (coulomb.square_refs), among those known here."""
+        return square_refs.resolve(text, lambda: square_refs.known(self.host), keep)
 
     def handles(self) -> dict[str, set[bytes]]:
         """Who an @handle can mean (`coulomb.mentions.handles`): me, the people
@@ -444,10 +450,11 @@ class Microblog:
             embeds = [{**{k: v for k, v in emb.items() if k not in ("fit", "focus", "role")},
                        **look_mod.check_embed_look(lk)} for emb, lk in zip(embeds, images)]
         mentions, at = self.resolve_mentions(text, at_map(old))
+        sq = self.square_refs(text, square_refs.of(old))  # (what its +names meant, kept)
         room = room_of(old)  # (in a square: it stays there)
         if old.get("type") == ARTICLE:
             return schema.article(old.get("title", "") if title is None else title, text, mentions, embeds, at, hints,
-                                  room=room)
+                                  room=room, squares=sq)
         if title is not None:
             raise ValueError("only an article has a title")
         web = web_of(old)  # (the page it acts on, and its card, stay as they were)
@@ -456,7 +463,7 @@ class Microblog:
             raise ValueError("empty post")
         return schema.post(text, first_oid(old, "reply"), first_oid(old, "root"), first_oid(old, "quote"),
                            mentions, embeds, at, hints, (web["rel"], web["url"]) if web else None,
-                           (web or {}).get("card"), room=room)
+                           (web or {}).get("card"), room=room, squares=sq)
 
     def react(self, target: bytes, key: str, on: bool = True) -> bytes | None:
         """Add (or, with on=False, take back) a reaction to a post."""
@@ -1357,6 +1364,7 @@ class Microblog:
                 "name": self.stranger_name(owner, locs), "created": r.entry.get("c") or 0, "avatar": None,
                 "edited": False, "text": text, "tags": schema.tags_in(text),
                 "at": {h: identity_text(i) for h, i in at_map(rec).items()},
+                "squares": {k: [object_text(r), site] for k, (r, site) in square_refs.of(rec).items()},
                 "reply_name": None, "reply_to": object_text(parent) if parent else None,
                 "embeds": [{**look_mod.embed_fields(m), "id": object_text(m["id"]), "held": False}
                            for m in rec.get("embeds") or [] if isinstance(m, dict) and isinstance(m.get("id"), bytes)
@@ -1848,6 +1856,7 @@ class Microblog:
                                            self.store.config("microblog.look_defaults") if mine else None,
                                            reader=self.reader_look()),
                    at={h: identity_text(i) for h, i in (d.get("at") or {}).items()},
+                   squares={k: [object_text(r), site] for k, (r, site) in (d.get("squares") or {}).items()},
                    reply_to=object_text(d["reply_to"]) if d["reply_to"] else None,
                    embeds=[{**m, "id": object_text(m["id"]), "held": self.store.holds_object(m["id"])}
                            for m in d["embeds"]],

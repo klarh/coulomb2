@@ -36,7 +36,7 @@ import re
 from datetime import UTC, datetime
 from types import SimpleNamespace
 
-from coulomb import layout
+from coulomb import layout, square_refs
 from coulomb.codec import encode
 from coulomb.derive import Ctx, Engine
 from coulomb.ids import (
@@ -261,7 +261,7 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
 
     # --- cards --------------------------------------------------------------------------
 
-    @eng.rule("microblog.card-data@1", revision=5)
+    @eng.rule("microblog.card-data@1", revision=6)
     def card_data(ctx: Ctx, eid: bytes):
         """What a post (or article, or repost) card shows, independent of where it's shown:
         the static pages render it as HTML (`card@1`), the app natively.
@@ -291,7 +291,8 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
                 "at": at_map(e.record), "embeds": embeds, "reply_to": parent,
                 "reply_name": (ME_NAME if owner_of(parent) == me else
                                ctx.get("microblog.profile@1", owner_of(parent))["name"]) if parent else None,
-                "quote": first_oid(e.record, "quote"), "web": web_of(e.record), "room": room_of(e.record)}
+                "quote": first_oid(e.record, "quote"), "web": web_of(e.record), "room": room_of(e.record),
+                "squares": {k: list(v) for k, v in square_refs.of(e.record).items()}}
 
     @eng.rule("microblog.counts@1", revision=5)
     def counts(ctx: Ctx, eid: bytes):
@@ -338,6 +339,7 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
             c.update(remote=d["remote"], mine=False)
             return c
         c.update(edited=d["edited"], title=d.get("title"), text=d["text"], tags=d["tags"], _at=d.get("at") or {},
+                 squares=d.get("squares") or {},
                  reply_name=site_name(ctx, owner_of(d["reply_to"]), d["reply_name"])
                  if d["reply_to"] is not None and d["reply_name"] else d["reply_name"], syntax=d.get("syntax") or [],
                  features=ctx.get("microblog.features@1") if d.get("syntax") else [],
@@ -415,6 +417,12 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
 
         def avatar(self, c):
             return avatar_html(self.ctx, c["_owner"], self.depth)
+
+        def square_ref(self, room: bytes, site: str) -> str | None:
+            """A +name: the square's page here, if this site shows it; else its owner's site's."""
+            if room in self.ctx.get("microblog.squares-shown@1"):
+                return _rel(self.depth) + square_path(room)
+            return site + square_path(room)
 
         def square(self, c):
             """A square's page: this site's, if it shows the square; else its owner's site's."""

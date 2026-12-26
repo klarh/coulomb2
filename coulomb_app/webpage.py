@@ -210,6 +210,12 @@ NOT_LOGIN = "autocomplete=off data-1p-ignore data-lpignore=true data-bwignore da
 _INPUT = re.compile(r"<(input|textarea)\b([^>]*)>", re.IGNORECASE)
 
 
+def square_href(room: str, site: str) -> str:
+    """Where a +name (coulomb.square_refs) leads in the app: the square, looked at from its owner's
+    site if I'm not in it."""
+    return f"/app/square/{urllib.parse.quote(room)}?at={urllib.parse.quote(site, safe='')}"
+
+
 def settings_page(tabs, tab: str, body: str) -> str:
     """Settings' tabs ([(slug, label)]: the account's, SETTINGS, then each part's under Apps),
     `tab` shown, above `body` -- in cards, one from each top-level heading to the next."""
