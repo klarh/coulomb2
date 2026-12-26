@@ -566,13 +566,32 @@ circle=cid)`): replies, reactions and quotes stay in it, it can't be reposted,
 and its images are sealed blobs. In chat a new group is a circle when no
 sequencer is listed (`chat/circles.py`).
 
-Once you're in a circle, the web and the app show **spaces**: 🌐 (public) and
-a square per circle, in a rail on the left of a wide screen (a row on top of a
-narrow one), with ＋ (circles) and ⚙ (your account: devices, publishing,
-profile) at the end. A space's menu is its own: public has Home, Notifications,
-Everyone, Chat and People; a circle has its Feed, its Chat (sealed to the same
-circle) and its Members. Home is public; a circle's posts and chat are only in
-its space, and a square shows a count of what's new in its chat.
+Once you're in a circle or a square, the web and the app show **spaces**: 🌐
+(public) and an icon per circle and per square, in a rail on the left of a wide
+screen (a row on top of a narrow one), with ＋ (circles and squares) and ⚙ (your
+account: devices, publishing, profile) at the end. A space's menu is its own:
+public has Home, Notifications, Everyone, Chat and People; a circle has its Feed,
+its Chat (sealed to the same circle) and its Members; a square has its Feed, its
+Chat and its People. Home is public; a circle's posts and chat are only in its
+space, and a space's icon shows a count of what's new in its chat.
+
+## Squares
+
+A square (design C.SQ) is an open community, beside circles (closed ones):
+anyone can read it, anyone who joins can post in it, and its team keeps it.
+It's a public room (`chat.rooms`) whose record says it's a square, so it has a
+room's sequencer, list and address to share, and its chat is the room's. Its
+posts are ordinary public posts (`App.post(..., square=room)`), on their
+authors' sites with a `room` link: whoever's in the square reads them from the
+people in it, replies and reactions stay in it, and Home stays the people you
+follow.
+
+The team grows by itself (`coulomb.standing`): the owner and admins name
+admins, every moderator names moderators, and taking someone off the team
+takes off whoever only they named. The team hides posts, replies and messages
+for everyone, and bans. Every reader works this out from the team's records,
+so nobody has to be trusted to enforce it. A circle's admins and the
+moderators they name keep a circle's feed the same way.
 
 ## Aggregation
 

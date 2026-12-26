@@ -29,7 +29,7 @@ class MicroblogAPI:
     @api(needs="post")
     def post(self, text: str, reply_to: ObjectId | None = None, quote: ObjectId | None = None,
              images: list[dict] = (), circle: str | None = None, hints: dict | None = None,
-             link: str | None = None, link_as: str = "quote") -> str:
+             link: str | None = None, link_as: str = "quote", square: ObjectId | None = None) -> str:
         """Commit a post on this device (instant, offline-safe); `flush`
         publishes it. images: [{"data": base64, "alt", "look": {"fit", "focus",
         "role"}}] -- checked and stripped of metadata, stored in this identity's
@@ -38,7 +38,8 @@ class MicroblogAPI:
         link: a page elsewhere this post is about, by its address, which it
         quotes (`link_as` "quote": shared with my followers) or replies to ("reply"); its
         title, site and description are read once now and kept on the post (design C.LK); in a
-        circle, sealed in the post with the rest."""
+        circle, sealed in the post with the rest. `square`: put in that square (design C.SQ),
+        public like any post."""
         web = card = None
         if link:
             if link_as not in ("quote", "reply"):
@@ -49,15 +50,21 @@ class MicroblogAPI:
         return object_text(self.app.post(text, reply_to,
                                          quote, _images(images),
                                          circle=_cid(circle) if circle else None, hints=hints or None,
-                                         web=web, card=card))
+                                         web=web, card=card, square=square))
 
     @api(needs="post")
     def article(self, title: str, text: str, images: list[dict] = (), hints: dict | None = None,
-                circle: str | None = None) -> str:
+                circle: str | None = None, square: ObjectId | None = None) -> str:
         """Write an article: a titled long text, collapsed in feeds and whole on its own page.
         `![alt](embed:N)` in the text places image N (from 0); images as in `post`."""
         return object_text(self.app.article(title, text, _images(images), hints or None,
-                                            circle=_cid(circle) if circle else None))
+                                            circle=_cid(circle) if circle else None, square=square))
+
+    @api(needs="post")
+    def circle_hide(self, post: ObjectId, on: bool = True):
+        """(A circle's admins and moderators.) Hide a post or a reply in its circle, for every
+        member, or show it again (design C.SQ: as a square's team does)."""
+        self.app.circle_posts.hide(post, bool(on))
 
     @api(read_only=True, needs="read-private")
     def about_link(self, url: str, everyone: bool = False, circle: str | None = None, n: int = 50) -> list[dict]:

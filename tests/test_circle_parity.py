@@ -147,7 +147,7 @@ def test_notifications_from_circles(four):  # noqa: F811
     kinds = sorted(n.kind for n in a.notifications())
     assert kinds == ["mention", "quote", "react", "reply"]
     notes = a.view(["notifications"])["notes"]
-    assert all(n["circle"] == {"id": cid.hex(), "name": "Family"} for n in notes)
+    assert all({k: n["circle"][k] for k in ("id", "name")} == {"id": cid.hex(), "name": "Family"} for n in notes)
     assert {n["kind"]: n for n in notes}["reply"]["card"]["text"] == "count me in"
     assert {n["kind"]: n for n in notes}["react"]["key"] == "🎉"
     assert a.unseen() == 0  # (looking marked them seen)

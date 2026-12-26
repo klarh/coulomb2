@@ -2944,13 +2944,20 @@ class Web:
         navs += [nav_link(f"/app/gallery/circle/{q}", "Gallery", "image")] if self._part("gallery") else []
         return navs + [nav_link(f"{self._circle_home()}{q}/members", "Members", "people", key="members")]
 
+    def _square_navs(self, q: str, unread: int = 0) -> list[str]:
+        """A square's menu (design C.SQ): its feed, its chat (the room's), its people."""
+        navs = [nav_link(f"/app/square/{q}", "Feed", "feed")] if self._part("social") else []
+        navs += [nav_link(f"/app/rooms/{q}", "Chat", "chat", unread)] if self._part("chat") else []
+        return navs + [nav_link(f"/app/square/{q}/people", "People", "people", key="members")]
+
     def _app_tab(self, acct: Account, sess: Session) -> str:
         """This browser: installing the app (app.js says how, here), notifications (web_notify), and
         how its menus are arranged (app.js: the account's menu, from the page's; a circle's, from
         the template)."""
         spaces = self._spaces(acct)[0]
+        circles = [x for x in spaces if x.get("kind") != "square"]
         circle = (f"<h3>In a circle</h3><div class=menu-edit data-menu-edit=circle><template>"
-                  f"<nav>{''.join(self._circle_navs(spaces[0]['id']))}</nav></template></div>") if spaces else ""
+                  f"<nav>{''.join(self._circle_navs(circles[0]['id']))}</nav></template></div>") if circles else ""
         return ("<h2>Install</h2><div data-install><p class=muted data-install-state>…</p>"
                 "<p><button type=button data-install-go hidden>Install</button></p></div>"
                 + self.notifier.section(acct, sess) + "<h2>Menu</h2><div class=menu-edit data-menu-edit=main></div>"
@@ -3325,7 +3332,10 @@ class Web:
                   f"{_avatar(acct.about, acct.identity, 32)}<b>{_e(name)}</b></a>")
             spaces, here, invited = self._spaces(acct)
             space = next((x for x in spaces if x["id"] == here), None)
-            if space is not None:  # (a circle: its feed, its chat, its members; nothing of the account's)
+            if space is not None and space.get("kind") == "square":  # (a square: its feed, its chat, its people)
+                navs, menu = self._square_navs(space["id"], space["unread"]), "circle"
+                where = f"▢ {_e(space['name'])}"
+            elif space is not None:  # (a circle: its feed, its chat, its members; nothing of the account's)
                 navs, menu = self._circle_navs(space["id"], space["unread"]), "circle"
                 where = f"🔒 {_e(space['name'])}"
             else:
@@ -3351,13 +3361,16 @@ class Web:
             if spaces:  # (spaces: public and each circle; the account's own things at the bottom)
                 body_class = " spaces"
                 icons = "".join(
-                    f"<a class='space c{_hue(x['id'])}{' on' if x is space else ''}' href={self._circle_home()}{x['id']} "
+                    f"<a class='space c{_hue(x['id'])}{' sq' if x.get('kind') == 'square' else ''}"
+                    f"{' on' if x is space else ''}' href="
+                    f"{'/app/square/' if x.get('kind') == 'square' else self._circle_home()}{x['id']} "
                     f"title='{_e(x['name'])}'>{_e(_initials(x['name']))}"
                     + (f"<b class=dot>{x['unread']}</b>" if x["unread"] else "") + "</a>" for x in spaces)
                 rail = (f"<nav class=rail aria-label=Spaces><a class='space pub{' on' if space is None else ''}' "
                         f"href=/app/ title=Public aria-label=Public>{ICON['pub']}</a>{icons}"
                         f"<span class=rail-title aria-hidden=true>{where}</span><span class=rail-end>"
-                        f"<a class='space add' href={self._circles_page()} title=Circles aria-label=Circles>{ICON['add']}</a>"
+                        f"<a class='space add' href={self._circles_page()} title='Circles and squares' "
+                        f"aria-label='Circles and squares'>{ICON['add']}</a>"
                         f"<a class='space gear' href=/app/settings title=Settings aria-label=Settings>{ICON['gear']}</a>"
                         f"{me}</span></nav>")
             # (when the account last synced, for its tab held down: app.js)
@@ -3428,8 +3441,12 @@ class Web:
                     up = c.get("parent") if c else None
                     here = (up.hex() if isinstance(up, bytes) else up) or here
             else:
-                m = re.match(r"/app/(?:post|edit|quote)/([^/?#]+)", path)
-                here = acct.p.circle_of(urllib.parse.unquote(m.group(1))) if m else None
+                m = re.match(r"/app/(?:square|rooms)/(c1o[a-z2-7]+\.[a-z2-7]+)", path)  # (a square: its feed, chat, people)
+                if m and m.group(1) in {s["id"] for s in spaces}:
+                    here = m.group(1)
+                else:
+                    m = re.match(r"/app/(?:post|edit|quote)/([^/?#]+)", path)
+                    here = acct.p.circle_of(urllib.parse.unquote(m.group(1))) if m else None
             return spaces, here, len(acct.p.circle_invites())
         if threading.current_thread().name.startswith(f"web-{acct.name}_"):
             return look()  # (already on the account's thread)
@@ -3586,6 +3603,10 @@ RAIL_CSS = (  # (spaces: public and each circle, as squares; the account's own a
     ".space.c0{background:#2563eb}.space.c1{background:#16a34a}.space.c2{background:#d97706}"
     ".space.c3{background:#dc2626}.space.c4{background:#7c3aed}.space.c5{background:#0891b2}"
     ".space.c6{background:#db2777}.space.c7{background:#4b5563}"
+    # (a square, design C.SQ: square corners and an open middle, beside the circles' round ones)
+    "nav.rail .space.sq,nav.rail .space.sq:hover,nav.rail .space.sq.on{border-radius:.15rem}"
+    "nav.rail .space.sq{box-shadow:inset 0 0 0 .3rem rgba(255,255,255,.28)}"
+    "nav.rail .space.sq.on{box-shadow:inset 0 0 0 .3rem rgba(255,255,255,.28),0 0 0 2px var(--bg),0 0 0 4px var(--accent)}"
     "header.app .space-title{font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;flex:none;"
     "max-width:40%}"
     # (narrow: the space's name in the rail, beside its square, so the menu below has the whole width)

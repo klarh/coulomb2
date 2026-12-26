@@ -29,6 +29,7 @@ from .text import esc, first_paragraph, identicon, render_text
 TREE_DEPTH = 8
 FEED_DEPTH, FEED_WIDTH = 3, 3  # (a feed's reply trees: levels, and replies a level)
 HEART = "❤️"
+SQUARE = "▢"  # (a square's mark, beside a circle's 🔒: design C.SQ)
 REACTIONS = ("👍", "❤️", "😂", "🎉", "😮", "😢", "🙏", "🔥", "👀", "🤔", "💯", "👎")
 
 
@@ -138,6 +139,10 @@ class Links:
         """Where a circle post's circle links to (None: not linked)."""
         return None
 
+    def square(self, c: dict) -> str | None:
+        """Where a square's post links to its square (None: not linked; design C.SQ)."""
+        return None
+
     def when(self, ms: int | None) -> str:
         return when(ms)
 
@@ -218,6 +223,10 @@ def card_html(c: dict, links: Links, nested: bool = False, tree: bool = False, f
         meta.append(act)
     if c.get("circle"):
         meta.append(a(links.circle(c), "🔒 " + esc(c["circle"]["name"])))
+    if c.get("square"):
+        meta.append(a(links.square(c), SQUARE + " " + esc(c["square"]["name"])))
+    if (c.get("square") or c.get("circle") or {}).get("hidden"):  # (only its team is shown it)
+        meta.append("<span class=muted>hidden by its team</span>")
     parts = [f'<div class=meta>{" · ".join(meta)}</div>', links.note(c)]
     if c.get("reply_to") and not tree:
         parts.append(f'<div class=meta>replying to '

@@ -12,6 +12,8 @@ me", ... with verified range reads, and selective sync can subscribe to them.
              a reply from elsewhere that I chose to show on my site (design C.AP.3)
     article  {"title", "text", ?"links", ?"embeds", ?"hints"}  long text: the same rels (design C.H.3)
     repost   {"links": [["repost", post]]}
+    (a post, an article or a reaction in a square, design C.SQ, has a `room` link to it too: the
+    square's readers read what links to it, and its moderators' records apply to it)
     like     {"links": [["like", post]]}
     react    {"links": [["react", post]], "key": emoji}   one per account, post and emoji
     follow   {"links": [["follow", identity]], "locations": [url]}
@@ -79,8 +81,10 @@ def _written_links(text: str, embeds) -> list:
 
 def post(text: str, reply_to: bytes | None = None, root: bytes | None = None, quote: bytes | None = None,
          mentions: list[bytes] = (), embeds: list[dict] = (), at: dict[str, bytes] | None = None,
-         hints: dict | None = None, web: tuple[str, str] | None = None, card: dict | None = None) -> dict:
-    """`mentions`, `at`: the core's (`coulomb.mentions.attach`); `hints`: how it looks (look.py);
+         hints: dict | None = None, web: tuple[str, str] | None = None, card: dict | None = None,
+         room: bytes | None = None) -> dict:
+    """`room`: the square it's put in (design C.SQ);
+    `mentions`, `at`: the core's (`coulomb.mentions.attach`); `hints`: how it looks (look.py);
     `web`: (what, url): this post replies to, quotes, likes or reposts ("reply", "quote", "like",
     "repost") a page elsewhere, such as someone's blog post (rendered as u-in-reply-to,
     u-quotation-of, u-like-of or u-repost-of, and sent there as a webmention: design C.AP, C.LK),
@@ -106,6 +110,8 @@ def post(text: str, reply_to: bytes | None = None, root: bytes | None = None, qu
         links.append(["root", root or reply_to])
     if quote is not None:
         links.append(["quote", quote])
+    if room is not None:
+        links.append(["room", _room(room)])
     rec = {"type": POST, "text": text}
     if links:
         rec["links"] = _links(links)
@@ -129,7 +135,7 @@ def check_card(card) -> dict | None:
 
 
 def article(title: str, text: str, mentions: list[bytes] = (), embeds: list[dict] = (),
-            at: dict[str, bytes] | None = None, hints: dict | None = None) -> dict:
+            at: dict[str, bytes] | None = None, hints: dict | None = None, room: bytes | None = None) -> dict:
     """Long text with a title; images in it are placed by `![alt](embed:N)` (N: an index
     into `embeds`), so deleting or erasing one works as for a post's."""
     from .look import check_hints
@@ -139,7 +145,7 @@ def article(title: str, text: str, mentions: list[bytes] = (), embeds: list[dict
     if not isinstance(text, str) or len(text) > ARTICLE_MAX:
         raise ValueError(f"article text must be a string of at most {ARTICLE_MAX} characters")
     rec = {"type": ARTICLE, "title": title.strip(), "text": text}
-    links = _written_links(title + "\n" + text, embeds)
+    links = _written_links(title + "\n" + text, embeds) + ([["room", _room(room)]] if room is not None else [])
     if links:
         rec["links"] = _links(links)
     if embeds:
@@ -195,11 +201,18 @@ def reaction_key(key) -> str | None:
     return key
 
 
-def react(target: bytes, key: str) -> dict:
+def react(target: bytes, key: str, room: bytes | None = None) -> dict:
     k = reaction_key(key)
     if k is None:
         raise ValueError(f"a reaction is an emoji, or a short text (one line, at most {REACTION_MAX} characters)")
-    return {"type": REACT, "links": [["react", target]], "key": k}
+    return {"type": REACT, "links": [["react", target]] + ([["room", _room(room)]] if room is not None else []),
+            "key": k}
+
+
+def _room(room) -> bytes:
+    if not is_oid(room):
+        raise ValueError("a square is named by its room's id")
+    return room
 
 
 def follow(identity: bytes, locations: list[str]) -> dict:

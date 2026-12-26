@@ -60,6 +60,9 @@ class Chat:
 
         self.host, self.repo, self.me = host, host.repo, host.repo.iid
         self.rooms = Rooms(self)
+        for part in host.parts:  # (a square's posts are another part's: its rooms hear of them, design C.SQ)
+            if hasattr(part, "on_room"):
+                part.on_room = self.rooms.note
         from .circles import CircleChats
 
         self.circle_chats = CircleChats(self)
@@ -185,6 +188,8 @@ class Chat:
             only_to_me = kind is None and self.settings()["rooms_in_list"] == "to_me"
             for rid in self.rooms.joined():
                 rec = self.rooms.room(rid) or {}
+                if rec.get("square"):
+                    continue  # (a square's chat is in the square: listed with the circles, design C.SQ)
                 x = self.rooms.summary(rid) if rec else {"at": 0, "last": "", "new": 0, "to_me": 0}
                 if only_to_me and not x["to_me"]:
                     continue

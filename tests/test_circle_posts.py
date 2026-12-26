@@ -39,7 +39,7 @@ def test_circle_posts_end_to_end(four):
 
     assert [x.get("text") for x in b.view(["home"])["cards"]] == ["public hello"]  # (Home is public)
     card = b.view(["circle", cid.hex()])["cards"][0]
-    assert card["circle"] == {"id": cid.hex(), "name": "Family"} and card["url"] is None
+    assert card["circle"] == {"id": cid.hex(), "name": "Family", "mod": False, "hidden": False} and card["url"] is None
     img = parse_object(card["embeds"][0]["id"])
     assert b.blob(img, fetch=True) == a.blob(img) and b.blob(img) is not None
     assert a.view(["circle", cid.hex()])["cards"][0]["text"] == "family dinner sunday"
