@@ -3,6 +3,8 @@ posts are the microblog's, each on its author's site with a `room` link;
 its team grows by itself (moderators name moderators, coulomb.standing),
 and what the team hides or bans is left out wherever its posts show."""
 
+import posixpath
+import re
 from urllib.parse import quote
 
 import pytest
@@ -464,6 +466,13 @@ def test_a_square_has_pages_on_the_sites_that_show_it(town):
     assert page.index("beans!") < page.index("my tomatoes are in")  # (newest first)
     month = next(iter((world.hosts["alice"].root / "sq" / sid).iterdir())).name
     assert "beans!" in site_page(world, "alice", f"sq/{sid}/{month}")
+    for path in (f"sq/{sid}.html", f"sq/{sid}/{month}"):  # (its pages' own links lead somewhere on the site)
+        here = site_page(world, "alice", path)
+        base = path.rsplit("/", 1)[0] + "/"
+        for href in re.findall(r'(?:href|src)="([^"#:]+)"', here):
+            target = posixpath.normpath(base + href)
+            assert (world.hosts["alice"].root / target).exists(), (path, href)
+        assert ('href="../style.css"' if path.count("/") == 1 else 'href="../../style.css"') in here
     assert f'href="sq/{sid}.html"' in site_page(world, "alice", "squares.html")
     assert 'href="squares.html"' in site_page(world, "alice", "index.html")  # (a Squares tab)
 

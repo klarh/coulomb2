@@ -1132,11 +1132,11 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
         body = "".join(feed_threads(ctx, eids, depth)) or "<p class=gone>Nothing here yet.</p>"
         return head + body + (f"<nav class=square-months>{nav}</nav>" if len(months) > 1 or month else "")
 
-    @eng.rule("microblog.square-page@1")
+    @eng.rule("microblog.square-page@1", revision=1)
     def square_page(ctx: Ctx, key):
         """A square's page (its newest threads: key [room, None]) or a month's ([room, "YYYY-MM"])."""
         rid, month = key
-        depth = 0 if month is None else 2
+        depth = 1 if month is None else 2  # (sq/<room>.html, sq/<room>/<month>.html)
         name = str((square_room(ctx, rid) or {}).get("name") or "")
         title = site_me(ctx, month is None)["name"] + f" · {render.SQUARE} {name}"
         return page(ctx, title, f"<div class=page>{square_body(ctx, rid, month, depth)}</div>", depth, "squares",
