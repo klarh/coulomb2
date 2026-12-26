@@ -521,6 +521,32 @@
 
   // --- links --------------------------------------------------------------------------------
 
+  // A link out of the app (its folder, A: someone's site, mine too when the static app shares its
+  // origin, a link post's page, a link in a post) opens in a new tab, so the app stays where it was: those pages have no way back to it. Installed, the
+  // platform already opens them in its own browser over the app (a Custom Tab, Safari's view),
+  // which a new tab would only swap for the whole browser: left as they are there.
+  let newTab = null;
+  function outward(root) {
+    if (standalone()) return;
+    const links = [...(root.matches && root.matches("a[href]") ? [root] : []), ...root.querySelectorAll("a[href]")];
+    for (const a of links) {
+      if (a.target || a.hasAttribute("download")) continue;
+      let u;
+      try { u = new URL(a.href, location.href); } catch { continue; }
+      if (!/^https?:$/.test(u.protocol) || (u.origin === location.origin && u.pathname.startsWith(A))) continue;
+      if (!newTab) {  // (one description for them all, for screen readers)
+        newTab = document.createElement("span");
+        newTab.id = "new-tab";
+        newTab.hidden = true;
+        newTab.textContent = "opens in a new tab";
+        document.body.append(newTab);
+      }
+      a.target = "_blank";
+      a.relList.add("noopener", "noreferrer");
+      a.setAttribute("aria-describedby", ((a.getAttribute("aria-describedby") || "") + " new-tab").trim());
+    }
+  }
+
   document.addEventListener("click", ev => {
     if (ev.defaultPrevented || ev.button !== 0 || ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey) return;
     const a = ev.target.closest && ev.target.closest("a[href]");
@@ -1779,11 +1805,13 @@
 
   arrange($("header.site nav.site"));
   localize(document);
+  outward(document);
   showApp();
   menuEditors();
   new MutationObserver(ms => {
     for (const m of ms) for (const n of m.addedNodes) if (n.nodeType === 1) {
       localize(n);
+      outward(n);
       restore(n);
       previews(n);
       const app = "[data-install], [data-push]";  // (itself, or inside it)
