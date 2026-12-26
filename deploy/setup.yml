@@ -93,11 +93,12 @@
         quiet: true
       when: _b2_backup is not skipped
       tags: always
-    - name: Set up Cloudflare for the sites' name, and check the server's purge token
+    - name: Set up Cloudflare for the sites' name (or back to this host), and check the server's purge token
       cloudflare_sites:
         token: "{{ coulomb_cloudflare_token }}"
-        purge_token: "{{ coulomb_cdn_token }}"
+        purge_token: "{{ coulomb_cdn_token if coulomb_cdn_cloudflare | bool else '' }}"
         host: "{{ coulomb_sites_domain }}"
+        app_host: "{{ coulomb_domain }}"
         front: "{{ coulomb_sites_front == 'cloudflare' }}"
         bucket: "{{ coulomb_b2_sites_bucket if coulomb_sites_front == 'cloudflare' else '' }}"
         download_host: "{{ coulomb_b2_download_host | default('') }}"
@@ -106,7 +107,7 @@
       delegate_to: localhost
       become: false
       register: _cloudflare
-      when: coulomb_cloudflare_token | length > 0 and coulomb_sites_domain | length > 0 and coulomb_cdn_cloudflare | bool
+      when: coulomb_cloudflare_token | length > 0 and coulomb_sites_domain | length > 0
       tags: always
     - name: Take the zone from Cloudflare
       set_fact:

@@ -81,7 +81,9 @@ class FakeCloudflare:
             return ok(self.rulesets[m.group(1)])
         if m := re.fullmatch(r"/zones/z1/rulesets/(\w+)/rules(?:/(\w+))?", path):
             rs = next(r for r in self.rulesets.values() if r["id"] == m.group(1))
-            if m.group(2) is None:
+            if method == "DELETE":
+                rs["rules"] = [r for r in rs["rules"] if r["id"] != m.group(2)]
+            elif m.group(2) is None:
                 rs["rules"].append(self._rule(data))
             else:
                 i = next(i for i, r in enumerate(rs["rules"]) if r["id"] == m.group(2))
@@ -99,6 +101,9 @@ class FakeCloudflare:
 
 PARAMS = {"token": "S", "purge_token": "P", "host": "sites.example.com", "bucket": "my-sites",
           "download_host": "f005.backblazeb2.com", "csp": CSP, "zone": ""}
+
+
+CADDY = {**PARAMS, "front": False, "app_host": "social.example.com"}
 
 
 @pytest.fixture
@@ -166,13 +171,15 @@ def test_the_tokens(api):
         cf.run(PARAMS, check=False, request=api)
     assert api.rulesets == {} and api.dns == {}  # (nothing set up for a server that couldn't purge)
     api.tokens["P"] = "purge setup"  # (one that can do more than purge: said)
-    out = cf.run({**PARAMS, "front": False}, check=False, request=api)  # (only the zone and the token)
-    assert out["warnings"] and "Cache Purge only" in out["warnings"][0] and out["actions"] == []
-    assert api.rulesets == {}
+    out = cf.run(PARAMS, check=True, request=api)
+    assert out["warnings"] and "Cache Purge only" in out["warnings"][0]
+    api.purged.clear()
+    cf.run({**CADDY, "purge_token": ""}, check=False, request=api, resolver=lambda h: [("A", "203.0.113.5")])
+    assert api.purged == []  # (no CDN: no token to check)
 
 
 def test_the_zone(api):
-    assert cf.run({**PARAMS, "front": False, "zone": "z1"}, check=False, request=api)["zone"] == "z1"
+    assert cf.run({**PARAMS, "zone": "z1"}, check=True, request=api)["zone"] == "z1"
     api.zones["z2"] = "other.org"
     with pytest.raises(cf.CloudflareError, match="not one sites.example.com is in"):
         cf.run({**PARAMS, "zone": "z2"}, check=False, request=api)
@@ -248,3 +255,57 @@ def test_b2_says_what_the_readme_asks_of_a_bucket():
     assert not b2.look(backups, request=FakeB2(kind="allPrivate", fileLockConfiguration={
         "isClientAuthorizedToRead": True, "value": {"isFileLockEnabled": True}}, lifecycleRules=[
         {"fileNamePrefix": "coulomb.example.com/", "daysFromHidingToDeleting": 1}]))["warnings"]
+
+
+def test_back_to_caddy_is_only_a_setting(api):
+    """coulomb_sites_front back to caddy: the sites' name points at this host again, as the app's
+    name does (its addresses, proxied as it is), and coulomb's rules come out; nothing else moves."""
+    api.dns["app"] = {"id": "app", "type": "A", "name": "social.example.com", "content": "203.0.113.5", "proxied": False}
+    api.dns["app6"] = {"id": "app6", "type": "AAAA", "name": "social.example.com", "content": "2001:db8::5",
+                       "proxied": False}
+    theirs = {"id": "x", "ref": "mine", "expression": "true", "action": "set_cache_settings", "enabled": True,
+              "action_parameters": {"cache": False}}
+    api.rulesets["http_request_cache_settings"] = {"id": "rs1", "rules": [theirs]}
+    cf.run(PARAMS, check=False, request=api)  # (to Cloudflare)
+    assert [r["type"] for r in api.dns.values() if r["name"] == "sites.example.com"] == ["CNAME"]
+
+    seen = cf.run(CADDY, check=True, request=api)
+    assert "DNS: removed CNAME sites.example.com → f005.backblazeb2.com" in seen["actions"]
+    assert [r["type"] for r in api.dns.values() if r["name"] == "sites.example.com"] == ["CNAME"]  # (check: as it was)
+
+    back = cf.run(CADDY, check=False, request=api)
+    assert back["changed"] and not back["warnings"]
+    sites = sorted((r["type"], r["content"], r["proxied"]) for r in api.dns.values() if r["name"] == "sites.example.com")
+    assert sites == [("A", "203.0.113.5", False), ("AAAA", "2001:db8::5", False)]
+    left = [r["ref"] for rs in api.rulesets.values() for r in rs["rules"]]
+    assert left == ["mine"]  # (coulomb's out; the zone's own kept)
+    assert cf.run(CADDY, check=False, request=api)["actions"] == []  # (again: nothing)
+
+    cf.run(PARAMS, check=False, request=api)  # (and to Cloudflare once more: a setting, again)
+    assert [r["type"] for r in api.dns.values() if r["name"] == "sites.example.com"] == ["CNAME"]
+
+
+def test_back_to_caddy_leaves_a_name_pointed_elsewhere(api):
+    api.dns["s"] = {"id": "s", "type": "A", "name": "sites.example.com", "content": "198.51.100.9", "proxied": True}
+    out = cf.run(CADDY, check=False, request=api, resolver=lambda h: [("A", "203.0.113.5")])
+    assert out["actions"] == [] and "points somewhere other than this host (198.51.100.9)" in out["warnings"][0]
+    assert api.dns["s"]["content"] == "198.51.100.9"
+
+
+def test_caddy_front_names_the_sites_for_this_host(api):
+    """No record for the sites' name yet (a first set-up): this host's, from DNS for an app's name
+    in a zone the token can't read."""
+    out = cf.run(CADDY | {"app_host": "app.other.net"}, check=False, request=api,
+                 resolver=lambda h: [("A", "203.0.113.7")] if h == "app.other.net" else [])
+    assert out["actions"] == ["DNS: added A sites.example.com → 203.0.113.7"]
+    with pytest.raises(cf.CloudflareError, match="no address for nowhere.net"):
+        api.dns.clear()
+        cf.run(CADDY | {"app_host": "nowhere.net"}, check=False, request=api, resolver=lambda h: [])
+
+
+def test_missing_arguments_stop_it_before_any_call(api):
+    with pytest.raises(cf.CloudflareError, match="missing app_host"):
+        cf.run({**CADDY, "app_host": ""}, check=False, request=api)
+    with pytest.raises(cf.CloudflareError, match="missing bucket, download_host"):
+        cf.run({**PARAMS, "bucket": "", "download_host": ""}, check=False, request=api)
+    assert api.writes == [] and api.purged == []

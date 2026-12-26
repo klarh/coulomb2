@@ -25,7 +25,8 @@ which you already use to build coulomb: `./run` fetches Ansible through `uvx`.
 
 1. Make a server and point DNS at it: an A (and AAAA) record for the app's
    name, e.g. `coulomb.example.com`, and one for sites, e.g. `sites.example.com`
-   (with sites through Cloudflare, `./run setup` makes that one).
+   (with the zone on Cloudflare and `coulomb_cloudflare_token`, `./run setup`
+   makes that one: Sites through Cloudflare).
 2. For sites in B2: make a **public** bucket, and an application key that can
    only reach that bucket (see Sites in B2). The bucket's name and region
    come from B2 with that key.
@@ -291,10 +292,17 @@ old address get no answer from this host until that runs out (the old
 record's TTL): lower it beforehand to make that short. Check a page's
 headers with `curl -sI https://sites…/NAME/`.
 
-With Cloudflare in front of this host instead (the sites' name proxied to
-Caddy), set `coulomb_cdn: cloudflare` and both tokens: setup only looks up
-the zone and checks the server's token. `coulomb_cdn: "cloudflare:ZONE_ID"`
-names the zone without the setup token.
+**Going back** is the setting too: `coulomb_sites_front: caddy` (the setup
+token still set) and `./run setup`. The sites' name points at this host
+again, with the same addresses as the app's name (proxied if that one is),
+coulomb's rules come out, and Caddy serves the name. The same goes for a
+first set-up with Caddy in front: setup makes the sites' name's record. A
+name you've pointed somewhere else yourself is left alone (setup says so).
+
+With Cloudflare in front of this host instead (the app's name proxied to
+Caddy, and so the sites' name too), set `coulomb_cdn: cloudflare` and both
+tokens, so coulomb purges. `coulomb_cdn: "cloudflare:ZONE_ID"` names the
+zone without the setup token.
 
 ## Asked, not copied
 
@@ -309,7 +317,9 @@ the settings, and checks what you did set against it:
   bucket in `coulomb_backup_remote` and can't read or delete files, and that
   the bucket is private; Object Lock on, and a lifecycle rule for the
   backups' folder (warnings if not).
-- **Cloudflare**: the zone's id, and that the server's token purges.
+- **Cloudflare**: the zone's id, that the server's token purges, and where
+  the sites' name should point (the bucket, or this host as the app's name
+  does).
 
 Set `coulomb_b2_sites_bucket` or `coulomb_b2_region` only if you want them
 checked; a key that isn't limited to one bucket needs the bucket named.

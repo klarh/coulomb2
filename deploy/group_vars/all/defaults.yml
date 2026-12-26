@@ -76,8 +76,9 @@ coulomb_workers: 0           # N worker processes behind a router; 0 = one proce
 # up), "cloudflare:ZONE_ID" or "bunny". "" is "cloudflare" when coulomb_sites_front is.
 coulomb_cdn: ""
 coulomb_cdn_token: ""        # the server's: Cloudflare's, Zone › Cache Purge only (vault it)
-# Cloudflare's, kept here and used only from here (never sent to the server): sets up the
-# zone for coulomb_sites_front cloudflare, and looks up its id (README, "Sites through Cloudflare").
+# Cloudflare's, kept here and used only from here (never sent to the server): points the sites'
+# name where coulomb_sites_front says (the bucket, with the zone's rules for it; or this host, as
+# the app's name), and looks up the zone's id (README, "Sites through Cloudflare").
 coulomb_cloudflare_token: ""
 coulomb_cloudflare_zone: ""  # (looked up with coulomb_cloudflare_token, or the id in coulomb_cdn)
 # Anything else coulomb-serve's config file takes, as a dict merged over the

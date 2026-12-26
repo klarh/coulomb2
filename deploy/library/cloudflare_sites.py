@@ -10,10 +10,14 @@ Cloudflare"): what this module sets in the zone of the sites' name, with a token
     then, the rules in place, DNS: the sites' name a proxied CNAME to the bucket's download host
     (an A/AAAA/CNAME it had replaced).
 
+With `front: false` (this host's Caddy serves the sites' name) it goes back: the name pointed at
+this host as the app's name is (its addresses, proxied or not as the app's are), if it pointed at
+the bucket or nowhere, and coulomb's rules for it taken out. So changing coulomb_sites_front is all
+a move either way takes.
+
 It also finds the zone (by the name, or checks the one given), and checks the other token, the
-one the server keeps, can purge the zone (a purge of a path that isn't there); with `front: false`
-(Cloudflare in front of this host, not the bucket) that's all it does. Check mode reads and
-reports, and changes nothing.
+one the server keeps, can purge the zone (a purge of a path that isn't there). Check mode reads
+and reports, and changes nothing.
 """
 
 from __future__ import annotations
@@ -173,6 +177,73 @@ def ensure_dns(api: Api, zone: str, host: str, target: str, check: bool) -> list
     return done
 
 
+def remove_rules(api: Api, zone: str, host: str, check: bool) -> list[str]:
+    """coulomb's rules for the sites' name taken out (this host's Caddy serves it again)."""
+    done, mark = [], f"coulomb_sites_{slug(host)}_"
+    for phase in PHASES:
+        rs = api.call("GET", f"/zones/{zone}/rulesets/phases/{phase}/entrypoint", missing_ok=True)
+        for rule in (rs or {}).get("rules") or []:
+            if str(rule.get("ref") or "").startswith(mark):
+                done.append(f"{phase}: removed {rule['ref']}")
+                if not check:
+                    api.call("DELETE", f"/zones/{zone}/rulesets/{rs['id']}/rules/{rule['id']}")
+    return done
+
+
+def resolve(host: str) -> list[tuple[str, str]]:
+    import socket
+
+    try:
+        got = socket.getaddrinfo(host, 443, proto=socket.IPPROTO_TCP)
+    except OSError:
+        return []
+    return sorted({("AAAA" if fam == socket.AF_INET6 else "A", addr[0]) for fam, _, _, _, addr in got})
+
+
+def app_addresses(api: Api, app_host: str, resolver=resolve) -> list[dict]:
+    """Where the app's name points (its A and AAAA, and whether Cloudflare proxies them): from its
+    zone if the token can read it, else as DNS answers (proxied names are in a zone it reads)."""
+    try:
+        zone, _ = find_zone(api, app_host)
+        recs = [r for r in api.call("GET", f"/zones/{zone}/dns_records?name={app_host}&per_page=100") or []
+                if r.get("name") == app_host and r.get("type") in ("A", "AAAA")]
+        if recs:
+            return [{"type": r["type"], "content": r["content"], "proxied": bool(r.get("proxied"))} for r in recs]
+    except CloudflareError:
+        pass
+    return [{"type": t, "content": a, "proxied": False} for t, a in resolver(app_host)]
+
+
+def ensure_caddy_dns(api: Api, zone: str, host: str, app_host: str, check: bool,
+                     resolver=resolve) -> tuple[list[str], list[str]]:
+    """The sites' name pointed at this host, as the app's name is, if it points at the bucket (or
+    nowhere); pointed anywhere else, it's left (and said)."""
+    recs = [r for r in api.call("GET", f"/zones/{zone}/dns_records?name={host}&per_page=100") or []
+            if r.get("name") == host and r.get("type") in ("A", "AAAA", "CNAME")]
+    bucket = [r for r in recs if r["type"] == "CNAME" and str(r.get("content", "")).endswith(".backblazeb2.com")]
+    if recs and not bucket:
+        want = {(a["type"], a["content"]) for a in app_addresses(api, app_host, resolver)}
+        if all((r["type"], r.get("content")) in want or (r["type"] == "CNAME" and r.get("content") == app_host)
+               for r in recs):
+            return [], []
+        where = ", ".join(str(r.get("content")) for r in recs)
+        return [], [f"{host} points somewhere other than this host ({where}): left as it is"]
+    targets = app_addresses(api, app_host, resolver)
+    if not targets:
+        raise CloudflareError(f"no address for {app_host} to point {host} at")
+    done = []
+    for r in bucket:
+        done.append(f"DNS: removed CNAME {host} → {r.get('content')}")
+        if not check:
+            api.call("DELETE", f"/zones/{zone}/dns_records/{r['id']}")
+    for t in targets:
+        done.append(f"DNS: added {t['type']} {host} → {t['content']}" + (" (proxied)" if t["proxied"] else ""))
+        if not check:
+            api.call("POST", f"/zones/{zone}/dns_records", {
+                **t, "name": host, "ttl": 1, "comment": f"coulomb: published sites, served here as {app_host} is"})
+    return done, []
+
+
 def check_purge_token(purge: Api, zone: str, host: str) -> list[str]:
     """The server's token: can it purge the zone (a path that isn't there), and is it only that?"""
     try:
@@ -188,17 +259,25 @@ def check_purge_token(purge: Api, zone: str, host: str) -> list[str]:
              "Zone › Cache Purge only")]
 
 
-def run(p: dict, check: bool, request=urllib_request) -> dict:
-    if p["token"] == p["purge_token"]:
+def run(p: dict, check: bool, request=urllib_request, resolver=resolve) -> dict:
+    """`front`: Cloudflare serves the bucket (rules, then DNS); else this host's Caddy serves the
+    sites' name (DNS back to it, then the rules out). `purge_token` (the server's), if given, checked."""
+    need = ("bucket", "download_host", "csp") if p.get("front", True) else ("app_host",)
+    if missing := [k for k in need if not p.get(k)]:
+        raise CloudflareError(f"missing {', '.join(missing)}")
+    if p.get("purge_token") and p["token"] == p["purge_token"]:
         raise CloudflareError("coulomb_cloudflare_token and coulomb_cdn_token are the same token: the server's "
                               "should only purge (README, \"Sites through Cloudflare\")")
-    api, purge = Api(p["token"], request), Api(p["purge_token"], request)
+    api = Api(p["token"], request)
     zone, zone_name = find_zone(api, p["host"], p.get("zone") or "")
-    warnings = check_purge_token(purge, zone, p["host"])
-    done = []
-    if p.get("front", True):  # (else only the zone, and the purge token: Cloudflare before this host)
+    warnings = check_purge_token(Api(p["purge_token"], request), zone, p["host"]) if p.get("purge_token") else []
+    if p.get("front", True):
         done = ensure_rules(api, zone, rules(p["host"], p["bucket"], p["csp"]), check)
         done += ensure_dns(api, zone, p["host"], p["download_host"], check)  # (once the rules are there)
+    else:
+        done, said = ensure_caddy_dns(api, zone, p["host"], p["app_host"], check, resolver)
+        warnings += said
+        done += remove_rules(api, zone, p["host"], check)  # (once nothing sends the name through them)
     return {"changed": bool(done), "zone": zone, "zone_name": zone_name, "actions": done, "warnings": warnings}
 
 
@@ -207,14 +286,15 @@ def main():
 
     m = AnsibleModule(argument_spec={
         "token": {"type": "str", "required": True, "no_log": True},
-        "purge_token": {"type": "str", "required": True, "no_log": True},
+        "purge_token": {"type": "str", "default": "", "no_log": True},
         "host": {"type": "str", "required": True},
+        "app_host": {"type": "str", "default": ""},
         "front": {"type": "bool", "default": True},
         "bucket": {"type": "str", "default": ""},
         "download_host": {"type": "str", "default": ""},
         "csp": {"type": "str", "default": ""},
         "zone": {"type": "str", "default": ""},
-    }, required_if=[("front", True, ("bucket", "download_host", "csp"))], supports_check_mode=True)
+    }, supports_check_mode=True)
     try:
         out = run(m.params, m.check_mode)
     except (CloudflareError, OSError, KeyError, TypeError) as e:
