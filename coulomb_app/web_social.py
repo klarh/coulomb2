@@ -1156,6 +1156,7 @@ def square_actions(acct, form: dict) -> dict:
         "squares/ban": (lambda: p().square_ban(sq(), form["identity"], on), "Banned." if on else "Unbanned."),
         "squares/mod": (lambda: p().square_mod(sq(), form["identity"], on, form.get("admin") == "1"),
                         "Saved."),
+        "squares/show": (lambda: p().show_square(sq(), on), "Saved."),
     }
 
 
@@ -1230,12 +1231,25 @@ def square_people_html(acct, sess, sid: str) -> str:
     return (f"<h2>{_e(info['name'])}</h2>"
             + (f"<p class=muted>{_e(info['about'])}</p>" if info["about"] else "")
             + f"<p>Its address, to share: <code>{_e(info['code'])}</code></p>"
+            + _shown_html(acct, sess, info, here)
             + f"<h2>Team</h2><p class=muted>The owner and admins name admins; every moderator names moderators. "
             "Taking someone off the team takes off whoever only they named.</p>"
             f"<ul class=members>{owner}{team}</ul>"
             + (f"<h2>People here</h2><ul class=members>{people}</ul>" if people else "")
             + (f"<h2>Banned</h2><ul class=members>{banned}</ul>" if banned else "")
             + f"<p>{button(sess, 'squares/leave', 'Leave this square', '/app/spaces', 'danger', square=sid, confirm='Leave this square?')}</p>")
+
+
+def _shown_html(acct, sess, info: dict, here: str) -> str:
+    """Whether the square has pages on my site (read there with no app), and the switch."""
+    from microblog.views import square_path
+
+    if info["shown"]:
+        url = acct.site + square_path(parse_object(info["id"])) if getattr(acct, "site", None) else None
+        where = f"<a href='{_e(url)}'>On your site</a>" if url else "On your site"
+        return (f"<p>{where} " + button(sess, "squares/show", "Take it off", here, square=info["id"], on="0")
+                + "</p>")
+    return "<p>" + button(sess, "squares/show", "Show it on your site", here, square=info["id"]) + "</p>"
 
 
 def _whereabout(u: str, ours: tuple[str, ...] = ()) -> str:

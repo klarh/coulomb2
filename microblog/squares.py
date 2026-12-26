@@ -67,6 +67,19 @@ def rules(eng: Engine):
                 "hidden": hidden}
 
 
+    @eng.index("mb.sq.site", DOMAIN)
+    def threads(ctx: Ctx, eid: bytes):
+        """(The public engine's: the pages of the squares a site shows.) Each post or article
+        starting a thread in a square: (room, created, id)."""
+        e = ctx.entity(eid)
+        if e is None or not e.live or not e.record or e.record.get("type") not in WRITTEN:
+            return []
+        rid = room_of(e.record)
+        if rid is None or first_oid(e.record, "reply") is not None:
+            return []
+        return [((rid, e.created or 0, eid), {"id": eid, "created": e.created or 0})]
+
+
 def feed_rules(eng: Engine):
     @eng.index("mb.sq", DOMAIN)
     def posts(ctx: Ctx, eid: bytes):

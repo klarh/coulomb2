@@ -53,6 +53,7 @@ from coulomb.index import links_prefix, time_prefix
 from coulomb.mentions import at_map, location_handle, stand_in
 from coulomb.pages import mark_level, page_name
 from coulomb.profiles import ROBOTS
+from coulomb.standing import ROOM, room_of
 from coulomb.store import Store
 
 from . import look as look_mod
@@ -63,11 +64,11 @@ from .schema import (
     FOLLOW,
     POST,
     PRESENTATION,
-    WRITTEN,
     PROFILE,
     REMOTE,
     REPOST,
     SITE,
+    WRITTEN,
     first_oid,
     link_targets,
     reaction_key,
@@ -78,6 +79,8 @@ from .site_js import SITE_JS
 from .text import FEATURES, esc, identicon, render_text
 
 ME_NAME = "\ue000me\ue000"  # (my name in a card: the page it's on puts in its own, `page`)
+SQUARES_SHOWN = "microblog.squares.shown"  # (config: the squares this site has pages for: sorted room ids)
+SQ_PAGE, SQ_MONTH_MOST = 30, 300  # a square's page: its newest threads; a month's page: at most this many
 HEADER = "microblog.site_header"  # (config: who the site is, as its pages' headers say: App sets it)
 RANK_TABLE = "microblog.rank_table"  # (config: the Top pages' reference, rank.Table.to_json: App makes it daily)
 _SAFE_PATH = re.compile(r"[A-Za-z0-9._/-]{1,200}")
@@ -103,6 +106,11 @@ def remote_fields(rec: dict) -> dict:
 
 def post_path(eid: bytes) -> str:
     return f"post/{object_text(eid)}.html"
+
+
+def square_path(rid: bytes, month: str | None = None) -> str:
+    """A square's page on a site that shows it (its newest threads), or one month's."""
+    return f"sq/{object_text(rid)}.html" if month is None else f"sq/{object_text(rid)}/{month}.html"
 
 
 def tag_slug(tag: str) -> str:
@@ -229,10 +237,12 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
         h = ctx.config(HEADER, None, lazy=not fresh)
         if not isinstance(h, dict):  # (an engine without an app to set it: from the profile)
             prof = ctx.get("microblog.profile@1", me)
-            return {"name": prof["name"], "bio": prof["bio"], "articles": False, "gallery": False, "top": False}
+            return {"name": prof["name"], "bio": prof["bio"], "articles": False, "gallery": False, "top": False,
+                    "squares": False}
         return {"name": str(h.get("name") or identity_text(me)[:12] + "…")[:80],
                 "bio": h["bio"][:400] if isinstance(h.get("bio"), str) else None,
-                "articles": bool(h.get("articles")), "gallery": bool(h.get("gallery")), "top": bool(h.get("top"))}
+                "articles": bool(h.get("articles")), "gallery": bool(h.get("gallery")), "top": bool(h.get("top")),
+                "squares": bool(h.get("squares"))}
 
     def avatar_html(ctx: Ctx, owner: bytes, depth: int, size: int = 40) -> str:
         if owner == me:  # (mine: drawn by style.css, which names the picture of the moment)
@@ -251,7 +261,7 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
 
     # --- cards --------------------------------------------------------------------------
 
-    @eng.rule("microblog.card-data@1", revision=4)
+    @eng.rule("microblog.card-data@1", revision=5)
     def card_data(ctx: Ctx, eid: bytes):
         """What a post (or article, or repost) card shows, independent of where it's shown:
         the static pages render it as HTML (`card@1`), the app natively.
@@ -281,7 +291,7 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
                 "at": at_map(e.record), "embeds": embeds, "reply_to": parent,
                 "reply_name": (ME_NAME if owner_of(parent) == me else
                                ctx.get("microblog.profile@1", owner_of(parent))["name"]) if parent else None,
-                "quote": first_oid(e.record, "quote"), "web": web_of(e.record)}
+                "quote": first_oid(e.record, "quote"), "web": web_of(e.record), "room": room_of(e.record)}
 
     @eng.rule("microblog.counts@1", revision=5)
     def counts(ctx: Ctx, eid: bytes):
@@ -336,6 +346,9 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
                  embeds=[{**m, "id": object_text(m["id"]), "_oid": m["id"]} for m in d["embeds"]],
                  quote=card_dict(ctx, d["quote"], True) if d["quote"] is not None and not nested else None,
                  web=d.get("web"))
+        room = square_room(ctx, d["room"]) if d.get("room") is not None else None
+        if room is not None:  # (in a square: its name, linked to its page)
+            c["square"] = {"id": object_text(d["room"]), "name": str(room.get("name") or ""), "_rid": d["room"]}
         if not nested:
             c["counts"] = ctx.get("microblog.counts@1", eid)
             c["thread"] = ctx.get("microblog.tree-size@1", [eid, 0])
@@ -403,6 +416,13 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
         def avatar(self, c):
             return avatar_html(self.ctx, c["_owner"], self.depth)
 
+        def square(self, c):
+            """A square's page: this site's, if it shows the square; else its owner's site's."""
+            rid = c["square"]["_rid"]
+            if rid in self.ctx.get("microblog.squares-shown@1"):
+                return _rel(self.depth) + square_path(rid)
+            return square_where(self.ctx, rid)
+
     @eng.rule("microblog.card@1", revision=5)
     def card(ctx: Ctx, key):
         """One post (article, or repost) as HTML. key = [entity, depth, nested(, in a reply
@@ -419,7 +439,7 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
         rel = _rel(depth)
         prof = site_me(ctx, fresh)
         shown = ["posts", *(["articles"] if prof["articles"] else []), *(["top"] if prof["top"] else []),
-                 *(["pictures"] if prof["gallery"] else []), "tags"]
+                 *(["pictures"] if prof["gallery"] else []), *(["squares"] if prof["squares"] else []), "tags"]
         # discovery for the open web (microblog.syndication): where webmentions go
         wm = ctx.config("microblog.webmention")
         extra = f'<link rel=webmention href="{esc(wm)}">' if wm else ""
@@ -968,6 +988,10 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
         subs += [["microblog.tag-files@1", t] for t in ctx.get("microblog.tags@1")]
         subs.append(["microblog.articles-files@1", None])  # (articles.html always: old pages' tabs link to it)
         subs.append(["microblog.top-files@1", None])  # (none without weights)
+        shown = ctx.get("microblog.squares-shown@1")
+        if shown:
+            files["squares.html"] = ["microblog.squares-page@1", None]
+        subs += [["microblog.square-files@1", rid] for rid in shown]
         return {"files": files, "subs": subs}
 
     def list_page_files(ctx: Ctx, spec, start: bytes) -> dict:
@@ -1004,6 +1028,104 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
         files = {f"tag/{tag_slug(t)}.html": ["microblog.list-head@1", spec]}
         for n, start in ctx.get("microblog.pages@1", spec):
             files[_list_path(spec, n)] = ["microblog.page@1", [spec, start]]
+        return {"files": files}
+
+    # --- squares (design C.SQ): the ones this site shows, from what it holds of them -----
+
+    def square_room(ctx: Ctx, rid: bytes) -> dict | None:
+        e = ctx.entity(rid)
+        rec = e.record if e is not None and e.live else None
+        return rec if rec and rec.get("type") == ROOM and rec.get("square") else None
+
+    @eng.rule("microblog.squares-shown@1")
+    def squares_shown(ctx: Ctx, _=None) -> list:
+        """The squares this site has pages for (SQUARES_SHOWN), those whose record is held."""
+        return [r for r in ctx.config(SQUARES_SHOWN) or [] if isinstance(r, bytes) and square_room(ctx, r)]
+
+    def square_where(ctx: Ctx, rid: bytes) -> str | None:
+        """A square's page on its owner's site (its owner's site shows it, unless they chose not to)."""
+        base = ctx.get("microblog.location@1", owner_of(rid))
+        return base + square_path(rid) if base else None
+
+    def square_rows(ctx: Ctx, rid: bytes, lo: int | None, hi: int | None, n: int) -> list:
+        """The threads of a square from [lo, hi) ms, newest first, at most `n`: not what its team
+        hid, nor what its banned wrote."""
+        st = ctx.get("mb.square@1", rid)
+        gone, banned = set(st["hidden"]), set(st["banned"])
+        out, before = [], (hi,) if hi is not None else None
+        while len(out) < n:
+            got = ctx.scan("mb.sq.site", (rid,), after=(lo,) if lo is not None else None, before=before,
+                           reverse=True, limit=2 * n)
+            for _, v in got:
+                if v["id"] not in gone and owner_of(v["id"]) not in banned:
+                    out.append(v["id"])
+            if len(got) < 2 * n:
+                break
+            before = got[-1][0]
+        return out[:n]
+
+    @eng.rule("microblog.square-months@1")
+    def square_months(ctx: Ctx, rid: bytes) -> list:
+        """The months a square has threads in, newest first (a seek a month: O(months))."""
+        out, before = [], None
+        while True:
+            got = ctx.scan("mb.sq.site", (rid,), before=before, reverse=True, limit=1)
+            if not got:
+                return out
+            m = rank.month_of(got[0][1]["created"])
+            out.append(m)
+            before = (rank.month_bounds(m)[0],)
+
+    def square_body(ctx: Ctx, rid: bytes, month: str | None, depth: int) -> str:
+        room = square_room(ctx, rid) or {}
+        name = str(room.get("name") or "")
+        about = f"<p class=muted>{esc(room['about'])}</p>" if room.get("about") else ""
+        base = ctx.get("microblog.location@1", owner_of(rid))
+        address = (f"<p class='muted square-address'>Join it in a Coulomb app: <code>{esc(base)}#{object_text(rid)}"
+                   "</code></p>") if base else ""
+        rel = _rel(depth)
+        if month is None:
+            lo, hi, n = None, None, SQ_PAGE
+        else:
+            lo, hi = rank.month_bounds(month)
+            n = SQ_MONTH_MOST
+        eids = square_rows(ctx, rid, lo, hi, n)
+        months = ctx.get("microblog.square-months@1", rid)
+        nav = " · ".join(f'<a href="{esc(rel + square_path(rid, m))}"'
+                         f'{" aria-current=page" if m == month else ""}>{esc(m)}</a>' for m in months)
+        head = (f"<h2>{render.SQUARE} <a href=\"{esc(rel + square_path(rid))}\">{esc(name)}</a>"
+                + (f" · {esc(month)}" if month else "") + f"</h2>{about}{address}")
+        body = "".join(feed_threads(ctx, eids, depth)) or "<p class=gone>Nothing here yet.</p>"
+        return head + body + (f"<nav class=square-months>{nav}</nav>" if len(months) > 1 or month else "")
+
+    @eng.rule("microblog.square-page@1")
+    def square_page(ctx: Ctx, key):
+        """A square's page (its newest threads: key [room, None]) or a month's ([room, "YYYY-MM"])."""
+        rid, month = key
+        depth = 0 if month is None else 2
+        name = str((square_room(ctx, rid) or {}).get("name") or "")
+        title = site_me(ctx, month is None)["name"] + f" · {render.SQUARE} {name}"
+        return page(ctx, title, f"<div class=page>{square_body(ctx, rid, month, depth)}</div>", depth, "squares",
+                    month is None)
+
+    @eng.rule("microblog.squares-page@1")
+    def squares_page(ctx: Ctx, _=None):
+        """squares.html: the squares this site shows."""
+        rows = []
+        for rid in ctx.get("microblog.squares-shown@1"):
+            room = square_room(ctx, rid) or {}
+            about = f"<p class=muted>{esc(room['about'])}</p>" if room.get("about") else ""
+            rows.append(f'<li><a href="{esc(square_path(rid))}">{render.SQUARE} {esc(str(room.get("name") or ""))}'
+                        f"</a>{about}</li>")
+        body = f"<ul class=squares>{''.join(rows)}</ul>" if rows else "<p class=gone>No squares.</p>"
+        return page(ctx, site_me(ctx, True)["name"] + " · Squares", f"<div class=page>{body}</div>", 0, "squares",
+                    True)
+
+    @eng.rule("microblog.square-files@1")
+    def square_files(ctx: Ctx, rid: bytes):
+        files = {square_path(rid): ["microblog.square-page@1", [rid, None]]}
+        for m in ctx.get("microblog.square-months@1", rid):
+            files[square_path(rid, m)] = ["microblog.square-page@1", [rid, m]]
         return {"files": files}
 
     # --- routes: what a change can affect (shallow devices, design C.D) -----------------
@@ -1110,6 +1232,11 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
                 dels.add(f"top/{m[:4]}.html")
             add_file("top.html", "microblog.top-index@1", None)
 
+        def square_change(rid):
+            """Something in a square this site shows: its pages (each re-rendered to the same bytes
+            if it didn't change; a new month's page appears)."""
+            mans[("microblog.square-files@1", encode(rid))] = ("microblog.square-files@1", rid)
+
         def time_suffixes(x):
             return [(k, t) for k, t in ((k, _time_type(k)) for k, _ in store.q(
                 "SELECT key, value FROM emissions WHERE map='time' AND entity=?", x)) if t in (*WRITTEN, REPOST)]
@@ -1189,6 +1316,9 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
                         full = True
                     else:
                         author_cards(owner_of(eid))
+                elif t == ROOM and eid in eng.get("microblog.squares-shown@1"):
+                    square_change(eid)  # (its name or about)
+                    add_file("squares.html", "microblog.squares-page@1", None)
                 elif t == PROFILE:
                     if own:  # (its pages draw it as of when they're drawn: only those that follow it)
                         for path, rule, key in head_files():
@@ -1215,6 +1345,9 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
             elif map_ == "links":
                 el = unckey(k)
                 rel = el[0]
+                if rel == "room" and len(el) >= 3 and isinstance(el[1], bytes) and isinstance(el[2], bytes) \
+                        and el[1] + el[2] in eng.get("microblog.squares-shown@1"):
+                    square_change(el[1] + el[2])
                 if rel in ("react", "like", "root", "repost", "quote") and len(el) >= 3 \
                         and isinstance(el[1], bytes) and isinstance(el[2], bytes) and el[1] == me:
                     target = store.entity(el[1] + el[2])  # (one of my posts' engagement: its Top files)

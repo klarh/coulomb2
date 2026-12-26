@@ -1101,7 +1101,14 @@ class Profile(ChatAPI, MicroblogAPI, GalleryAPI):
         """An open community (design C.SQ): anyone can read it, anyone who joins can post in it,
         and its team (me, and whoever I and they name) keeps it. Ordered and listed by my
         sequencer if I have one; else read from its people's sites, posting by being added."""
-        return {"id": object_text(self.chat.rooms.create(name, about, bool(listed), square=True))}
+        rid = self.chat.rooms.create(name, about, bool(listed), square=True)
+        self.app.show_square(rid)  # (my squares have pages on my site: read with no app)
+        return {"id": object_text(rid)}
+
+    @api(needs="settings")
+    def show_square(self, rid: ObjectId, on: bool = True):
+        """Give a square pages on my site, so it's read there with no app (design C.SQ), or stop."""
+        self.app.show_square(rid, bool(on))
 
     @api(read_only=True, needs="read")
     def listed_squares(self) -> list[dict]:
@@ -1139,7 +1146,8 @@ class Profile(ChatAPI, MicroblogAPI, GalleryAPI):
                 "admin": me in admins, "mods": who(set(mods) - {owner_of(rid)}, admins),
                 "banned": who(banned) if mod else [],
                 "people": who(set(r.people(rid)) - set(mods) - banned - {me}) if mod else [],
-                "static": static, "member": me in members, "members": who(members)}
+                "static": static, "member": me in members, "members": who(members),
+                "shown": rid in self.app.squares_shown()}
 
     @api(needs="message")
     def join_square(self, code: str) -> dict:

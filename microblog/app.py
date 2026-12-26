@@ -45,7 +45,7 @@ from coulomb.index import Entity, links_prefix, time_prefix
 from coulomb.mentions import at_map
 from coulomb.reading import Want
 from coulomb.repo import Repo
-from coulomb.standing import room_of
+from coulomb.standing import ROOM, room_of
 from coulomb.sync import ALL, Selection, subscriptions
 from coulomb.transport import Fetcher, FetchError
 
@@ -67,7 +67,7 @@ from .schema import (
 )
 
 PAGE_CONFIG = {"microblog.webmention", "microblog.bridgy", "microblog.features_off",
-               "microblog.look_defaults", "coulomb.robots"}  # (the last: coulomb.profiles.ROBOTS)  # (in every page: a change re-renders all)
+               "microblog.look_defaults", "coulomb.robots", "microblog.squares.shown"}  # (the last: coulomb.profiles.ROBOTS)  # (in every page: a change re-renders all)
 SETTINGS, MUTE = "microblog.settings@1", "microblog.mute@1"
 DRAFT = "microblog.draft@1"  # {"text", "reply_to"?, "quote"?, "link"?, "link_as"?, "circle"?} in the box
 LABELER = "microblog.labeler@1"  # {"who", "locations", "actions": {value: action}} in the box (C.A.5)
@@ -77,7 +77,7 @@ from .text import FEATURES
 from .render import FEED_DEPTH, FEED_WIDTH, HEART, TREE_DEPTH
 
 UNCHECKED_GAP_S = 86400  # (C.P.7: posts since a self-recovery count at most once this often; a server sets it)
-from .views import HEADER, RANK_TABLE, make_engine, post_path
+from .views import HEADER, RANK_TABLE, SQUARES_SHOWN, make_engine, post_path
 
 DAY_MS = 86_400_000
 QUEUE, QUEUE_MAX = "syndication.queue", 5000  # post pages written or removed since the last send: {path: "live" | "gone"}
@@ -169,9 +169,22 @@ class Microblog:
              "bio": rec["bio"][:400] if isinstance(rec.get("bio"), str) else None,
              "avatar": layout.obj(av) if isinstance(av, bytes) else None,
              "articles": self._has_articles(), "gallery": bool(self.store.config("microblog.nav_gallery")),
-             "top": bool(self.site_rank())}
+             "top": bool(self.site_rank()), "squares": bool(self.store.config(SQUARES_SHOWN))}
         if self.store.config(HEADER) != h:
             self.store.set_config(HEADER, h)
+
+    def show_square(self, rid: bytes, on: bool = True):
+        """Give a square pages on my site (design C.SQ: read with no app), or stop. My own
+        squares have them from when they're made."""
+        if on and self.squares.room(rid) is None:
+            raise ValueError("not a square that's been read here")
+        shown = set(self.squares_shown())
+        shown = shown | {rid} if on else shown - {rid}
+        self.store.set_config(SQUARES_SHOWN, sorted(shown) or None)
+        self._header_config()
+
+    def squares_shown(self) -> list[bytes]:
+        return [r for r in self.store.config(SQUARES_SHOWN) or [] if isinstance(r, bytes)]
 
     def _rank_table_config(self):
         """The Top pages' reference (views.RANK_TABLE): the day's, from my newest posts made
@@ -1149,6 +1162,10 @@ class Microblog:
     def upkeep(self):
         for iid, locs in self.following().items():
             self._note_location(iid, (locs or [None])[0])
+        for k, _ in self.store.range("time", *prefix_range(time_prefix(ROOM))):  # (squares' owners: their pages)
+            rid = entity_of_key(k)
+            if owner_of(rid) != self.me and self.squares.room(rid) is not None:
+                self._note_location(owner_of(rid), None)
 
     def more_replies(self, eid: bytes, known=(), muted=(), n: int = 20) -> list[dict]:
         """Replies to `eid` from people not followed, as the aggregator's query
@@ -1951,6 +1968,8 @@ class Microblog:
         self.host.profiles.robots()
         self._rank_table_config()
         routed = self._routed()
+        if not routed:
+            self.engine.build()  # (its indexes: the pages of squares it shows)
         changes = self._render_routed() if routed else self.engine.sync_outputs("microblog.site@1")
         self.host.write_site(self, changes, remote_deletes=routed)
         self._note_for_syndication(changes)
@@ -1977,6 +1996,7 @@ class Microblog:
             files = [*files, *eng.head_files()]
         if any(kind == "config" and m == RANK_TABLE for _r, kind, m, _k in log):  # (a new reference: Top again)
             files = [*files, *eng.top_files()]
+        eng.build()  # (its indexes, after the routes have read what changed)
         out = eng.sync_routed(mans, files, dels)  # (also when full: what's gone goes, which only routes know here)
         if full:  # a change every page shows: the whole site, once
             out.update(eng.sync_outputs("microblog.site@1"))

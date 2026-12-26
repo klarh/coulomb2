@@ -350,6 +350,12 @@ def _squares_on_the_web(server, html, re, Browser, card_of):
     assert "my tomatoes are in" not in c.get(f"/app/square/{sid}")[1]
     _, page = a.get(f"/app/square/{sid}/people")
     assert "Make moderator" in page and "Its address, to share" in page
+    assert f"sq/{sid}.html'>On your site</a>" in page  # (the owner's square: pages on her site)
+    _, page = b.get(f"/app/square/{sid}/people")
+    assert "Show it on your site" in page
+    b.post("/app/squares/show", square=sid, back=f"/app/square/{sid}/people")
+    assert f"sq/{sid}.html'>On your site</a>" in b.get(f"/app/square/{sid}/people")[1]
+    _, page = a.get(f"/app/square/{sid}/people")
     bob_id = re.search(r"/app/people/(c1i[a-z2-7]+)'>bob</a>", page).group(1)
     a.post("/app/squares/mod", square=sid, identity=bob_id, on="1", back=f"/app/square/{sid}/people")
     server.web.sync_all(wait=True)
@@ -357,3 +363,56 @@ def _squares_on_the_web(server, html, re, Browser, card_of):
     assert "Take off the team" not in page.split("bob</a>")[0] and "moderator" in page
     _, page = b.get(f"/app/square/{sid}")
     assert "hidden by its team" in page  # (bob is on the team now: he sees what it hid)
+
+
+# --- a square's pages on sites: read with no app ------------------------------------------------
+
+
+def site_page(world, name, path):
+    p = world.hosts[name].root / path
+    return p.read_text() if p.exists() else None
+
+
+def test_a_square_has_pages_on_the_sites_that_show_it(town):
+    world, people = town
+    (alice, ac), (bob, bc), (carol, cc), _ = people.values()
+    rid = ac.rooms.create("Gardening", "dirt and seeds", square=True)
+    alice.show_square(rid)
+    publish(world, people, "alice")
+    for name in ("bob", "carol"):
+        people[name][1].rooms.join(ac.rooms.code(rid))
+        people[name][0].sync()
+    tomatoes = bob.post("my tomatoes are in", square=rid)
+    beans = carol.post("beans!", square=rid)
+    publish(world, people, "bob", "carol")
+    carol.sync()
+    carol.post("what kind?", reply_to=tomatoes)
+    publish(world, people, "carol")
+    alice.sync()
+    world.publish_app(alice, "alice")
+
+    sid = object_text(rid)
+    page = site_page(world, "alice", f"sq/{sid}.html")
+    assert "my tomatoes are in" in page and "beans!" in page and "what kind?" in page  # (threads, as the feed's)
+    assert "dirt and seeds" in page and f"#{sid}" in page  # (its address, to join it in an app)
+    assert page.index("beans!") < page.index("my tomatoes are in")  # (newest first)
+    month = next(iter((world.hosts["alice"].root / "sq" / sid).iterdir())).name
+    assert "beans!" in site_page(world, "alice", f"sq/{sid}/{month}")
+    assert f'href="sq/{sid}.html"' in site_page(world, "alice", "squares.html")
+    assert 'href="squares.html"' in site_page(world, "alice", "index.html")  # (a Squares tab)
+
+    # on bob's site, his post says which square, linked to the page of the site that shows it
+    world.publish_app(bob, "bob")
+    post = site_page(world, "bob", f"post/{object_text(tomatoes)}.html")
+    assert f"{world.url('alice')}sq/{sid}.html" in post and "Gardening" in post
+    assert site_page(world, "bob", f"sq/{sid}.html") is None  # (bob doesn't show it)
+
+    # the team hides beans: gone from the page
+    ac.rooms.hide(rid, beans)
+    world.publish_app(alice, "alice")
+    assert "beans!" not in site_page(world, "alice", f"sq/{sid}.html")
+
+    alice.show_square(rid, False)
+    world.publish_app(alice, "alice")
+    assert site_page(world, "alice", f"sq/{sid}.html") is None and 'href="squares.html"' not in \
+        site_page(world, "alice", "index.html")
