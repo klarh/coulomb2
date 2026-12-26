@@ -6,13 +6,18 @@
 #   ./run backup [options]    back up every host now
 #   ./run switch WHAT [-l H]  on the servers: status, back (to the previous
 #                             release) or commit (finish an upgrade's steps)
+#   ./run down [--note TEXT] [-l H]  down for maintenance: coulomb stops and
+#                             stays stopped, and visitors get a page saying so
+#                             (503), until ./run up; ./run setup still works
+#   ./run up [-l H]           start it again, and check it answers
 #   ./run vault-string NAME   encrypt a secret to paste into vars.yml
 #   ./run ansible ARGS...     any other ansible command, e.g. ./run ansible all -m ping
 #
 # Options go to ansible-playbook: -l HOST for one host, -t coulomb for one
 # part, --check --diff to see what would change.
 set -euo pipefail
-cd "$(dirname "$0")"
+self=$(readlink -f -- "$0")
+cd "$(dirname "$self")"
 ansible=(uvx --quiet --from 'ansible-core>=2.18,<2.21')
 
 vault=()
@@ -35,6 +40,16 @@ switch)
 	esac
 	what=$1; shift
 	exec "${ansible[@]}" ansible all "${vault[@]}" -b -m command -a "/usr/local/sbin/coulomb-switch $what" "$@" ;;
+down)
+	note=()
+	if [ "${1:-}" = --note ]; then
+		[ $# -ge 2 ] || { echo "usage: ./run down [--note TEXT] [-l HOST]" >&2; exit 2; }
+		note=("$2"); shift 2
+	fi
+	# (as argv, so the note reaches the server as written)
+	args=$(python3 -c 'import json, sys; print(json.dumps({"argv": ["/usr/local/sbin/coulomb-switch", "down", *sys.argv[1:]]}))' "${note[@]}")
+	exec "${ansible[@]}" ansible all "${vault[@]}" -b -m command -a "$args" "$@" ;;
+up) exec "${ansible[@]}" ansible all "${vault[@]}" -b -m command -a "/usr/local/sbin/coulomb-switch up" "$@" ;;
 ansible) exec "${ansible[@]}" ansible "$@" ;;
-*) sed -n '2,14s/^# \{0,1\}//p' "$0" >&2; exit 2 ;;
+*) sed -n '2,18s/^# \{0,1\}//p' "$self" >&2; exit 2 ;;
 esac

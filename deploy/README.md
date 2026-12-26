@@ -116,6 +116,26 @@ least in the way.
     ./run switch status            which release runs, and the data's level
     ./run ansible all -m ping      any other Ansible command
 
+## Down for maintenance
+
+    ./run down --note "Back by 6pm UTC"   stop coulomb and keep it stopped
+    ./run up                              start it again, and check it answers
+
+While it's down, Caddy answers the app's address (and the sites', when
+coulomb serves them itself) with a short page saying so, the note on it, as a
+503 with `Retry-After` (`coulomb_maintenance_retry_after`, 10 minutes by
+default): browsers and other servers try again later rather than take it for
+gone. Sites in B2 stay up, served from the bucket. Nothing starts coulomb
+meanwhile -- not a reboot, the backup timer or `./run setup`, which still
+works (a config change, even an upgrade: its steps run and the release
+switches, and it starts with `./run up`). `./run switch back` and `commit`
+wait for `up`. `./run switch status` says it's down, and since when. The page
+is `/var/lib/coulomb-maintenance/index.html`: it's both what Caddy serves and
+the flag, so `coulomb-switch up` on the server does the same.
+
+The page needs this release's Caddyfile and unit, so run `./run setup` once
+before the first `./run down`.
+
 ## Backups
 
 With `coulomb_backup: true`, `/usr/local/sbin/coulomb-backup` runs

@@ -5,9 +5,29 @@
 }
 
 {% endif %}
+{% macro down_for_maintenance() %}
+	# Down for maintenance (coulomb-switch down): its page, as a 503 with when
+	# to try again, while the page is there; coulomb as usual once it's gone.
+	@down file {
+		root {{ coulomb_maintenance_dir }}
+		try_files /index.html
+	}
+	handle @down {
+		root * {{ coulomb_maintenance_dir }}
+		rewrite * /index.html
+		header Retry-After {{ coulomb_maintenance_retry_after | int }}
+		header Cache-Control no-store
+		file_server {
+			status 503
+		}
+	}
+{% endmacro %}
 {{ coulomb_domain }} {
 	encode zstd gzip
-	reverse_proxy {{ coulomb_listen }}
+{{ down_for_maintenance() }}
+	handle {
+		reverse_proxy {{ coulomb_listen }}
+	}
 }
 {% if coulomb_sites_domain and not (coulomb_sites_storage == 'b2' and coulomb_sites_front == 'cloudflare') %}
 
@@ -39,7 +59,10 @@
 		}
 	}
 {% else %}
-	reverse_proxy {{ coulomb_sites_listen }}
+{{ down_for_maintenance() }}
+	handle {
+		reverse_proxy {{ coulomb_sites_listen }}
+	}
 {% endif %}
 }
 {% endif %}

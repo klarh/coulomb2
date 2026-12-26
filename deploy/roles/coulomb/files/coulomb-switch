@@ -15,6 +15,10 @@
 #   coulomb-switch back                    to the previous release, if it can read the data
 #   coulomb-switch commit                  the upgrade steps that waited for the previous release
 #   coulomb-switch status                  both slots, and where the data is
+#   coulomb-switch down [NOTE]             down for maintenance: stop it, and keep it stopped (its
+#                                          unit doesn't start while the page is there) while Caddy
+#                                          answers with the page (503, NOTE on it) until `up`
+#   coulomb-switch up                      start it again, and check it answers
 #   coulomb-switch stage RELEASE ETC       (the deploy) a deploy of RELEASE with the config
 #                                          in ETC: the current one if it's the same, else a
 #                                          new one (ETC moves into it); prints its path
@@ -38,6 +42,7 @@ health_url=${COULOMB_HEALTH_URL:-http://127.0.0.1:8080/.well-known/coulomb.json}
 tries=${COULOMB_HEALTH_TRIES:-15}
 delay=${COULOMB_HEALTH_DELAY:-2}
 trial=${COULOMB_TRIAL:-1}  # (0: no trial run of the steps on a copy of the store first)
+maint=${COULOMB_MAINTENANCE_DIR:-/var/lib/coulomb-maintenance}  # (its index.html: down for maintenance)
 read -r -a systemctl <<<"${SYSTEMCTL:-systemctl}"
 read -r -a health <<<"${COULOMB_HEALTH:-curl -fsS -o /dev/null --max-time 5}"
 if [ -n "${COULOMB_RUNAS+x}" ]; then
@@ -106,6 +111,12 @@ print(len(v) if isinstance(v, list) else ("" if v is None else v))' "$1"
 
 active() { "${systemctl[@]}" is-active --quiet "$service"; }
 
+down() { [ -e "$maint/index.html" ]; }
+
+not_down() {  # (what would start it: not while it's down for maintenance)
+	if down; then die "down for maintenance: \`up\` first"; fi
+}
+
 healthy() {  # (says only the last try's error: the first ones, just after a start, are expected)
 	local i err=""
 	for ((i = 0; i < tries; i++)); do
@@ -140,7 +151,9 @@ cmd_to() {
 	[ -x "$new/bin/coulomb-serve" ] || die "no release at $1"
 	cur=$(slot current)
 	if [ "$cur" = "$new" ]; then
-		if [ "${2:-}" = --restart ] || ! active; then
+		if down; then
+			say "down for maintenance: ${new##*/} starts with \`up\`"
+		elif [ "${2:-}" = --restart ] || ! active; then
 			"${systemctl[@]}" restart "$service"
 			healthy || die "${new##*/} doesn't answer after a restart (journalctl -u $service)"
 			say "restarted ${new##*/}"
@@ -170,6 +183,10 @@ cmd_to() {
 		point previous "$cur"
 	fi
 	point current "$new"
+	if down; then  # (set up while it's down: it starts, and is checked, with `up`)
+		say "switched to ${new##*/} (level $lnew)${cur:+; ${cur##*/} stays as previous}; down for maintenance: it starts with \`up\`"
+		return
+	fi
 	"${systemctl[@]}" restart "$service"
 	if healthy; then
 		say "switched to ${new##*/} (level $lnew)${cur:+; ${cur##*/} stays as previous}"
@@ -187,6 +204,7 @@ cmd_to() {
 }
 
 cmd_back() {
+	not_down
 	local cur prev lcur lprev floor
 	cur=$(slot current)
 	prev=$(slot previous)
@@ -211,6 +229,7 @@ cmd_back() {
 
 cmd_commit() {
 	local cur st waiting
+	not_down
 	cur=$(slot current)
 	[ -n "$cur" ] || die "nothing is installed"
 	if [ "$(level "$cur")" -eq 0 ]; then
@@ -238,11 +257,42 @@ cmd_status() {
 	local cur prev
 	cur=$(slot current)
 	prev=$(slot previous)
+	if down; then echo "down for maintenance since $(date -u -r "$maint/index.html" '+%Y-%m-%d %H:%M UTC')"; fi
 	echo "current:  ${cur:-(none)}${cur:+ (level $(level "$cur"))}"
 	echo "previous: ${prev:-(none)}${prev:+ (level $(level "$prev"))}"
 	if [ -n "$cur" ] && [ "$(level "$cur")" -gt 0 ]; then
 		serve_as "$cur" upgrade --status | python3 -m json.tool
 	fi
+}
+
+cmd_down() {
+	local note=${*:-} body
+	mkdir -p -m 0755 -- "$maint"
+	body="<p>Down for maintenance. Back soon.</p>"
+	if [ -n "$note" ]; then
+		body="$body<p>$(sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g' <<<"${note:0:500}")</p>"
+	fi
+	# (the page is the flag: Caddy answers with it, and the unit doesn't start while it's there)
+	printf '%s\n' "<!doctype html><html lang=en><meta charset=utf-8><meta name=viewport content=\"width=device-width,initial-scale=1\"><title>Down for maintenance</title><body style=\"font:1rem/1.5 system-ui,sans-serif;max-width:32rem;margin:4rem auto;padding:0 1rem\">$body</body></html>" >"$maint/.index.html.new"
+	chmod 0644 -- "$maint/.index.html.new"
+	mv -f -- "$maint/.index.html.new" "$maint/index.html"
+	if active; then "${systemctl[@]}" stop "$service"; fi
+	say "down for maintenance${note:+ ($note)}: \`up\` starts it again"
+}
+
+cmd_up() {
+	local cur
+	if ! down; then
+		say "not down"
+		active || die "but not running either (journalctl -u $service)"
+		return
+	fi
+	rm -f -- "$maint/index.html"
+	cur=$(slot current)
+	[ -n "$cur" ] || die "nothing is installed"
+	"${systemctl[@]}" start "$service"
+	healthy || die "${cur##*/} doesn't answer (journalctl -u $service); \`down\` again, or \`back\` to the previous release"
+	say "up: ${cur##*/} answers"
 }
 
 same_etc() {  # do two etc/ folders hold the same files?
@@ -310,10 +360,12 @@ to) cmd_to "$@" ;;
 back) cmd_back ;;
 commit) cmd_commit ;;
 status) cmd_status ;;
+down) cmd_down "$@" ;;
+up) cmd_up ;;
 stage) cmd_stage "$@" ;;
 prune) cmd_prune "$@" ;;
 *)
-	sed -n '11,22s/^# \{0,1\}//p' "$0" >&2
+	sed -n '11,26s/^# \{0,1\}//p' "$0" >&2
 	exit 2
 	;;
 esac

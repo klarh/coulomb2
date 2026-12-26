@@ -3,6 +3,8 @@
 Description=coulomb server
 After=network-online.target
 Wants=network-online.target
+# (down for maintenance: not started, by anything, until `coulomb-switch up`)
+ConditionPathExists=!{{ coulomb_maintenance_dir }}/index.html
 
 [Service]
 User={{ coulomb_user }}

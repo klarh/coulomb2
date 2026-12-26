@@ -61,7 +61,8 @@ class World:
                     "COULOMB_ROOT": str(self.root), "COULOMB_CONFIG": str(tmp / "config.toml"),
                     "COULOMB_ENV_FILE": str(tmp / "coulomb.env"), "COULOMB_RUNAS": "",
                     "SYSTEMCTL": str(tmp / "systemctl"), "COULOMB_HEALTH": str(tmp / "health"),
-                    "COULOMB_HEALTH_TRIES": "2", "COULOMB_HEALTH_DELAY": "0"}
+                    "COULOMB_HEALTH_TRIES": "2", "COULOMB_HEALTH_DELAY": "0",
+                    "COULOMB_MAINTENANCE_DIR": str(tmp / "maintenance")}
 
     def release(self, name: str, level: int | None, healthy: bool = True) -> Path:
         r = self.root / "releases" / name
@@ -328,3 +329,50 @@ def test_a_failure_nothing_expected_says_where(world):
     got = subprocess.run(["bash", str(SWITCH), "back"], env=world.env, capture_output=True, text=True)
     assert got.returncode != 0 and "coulomb-switch: stopped: line" in got.stderr and "stop" in got.stderr
     assert world.slot("current") == "b"  # (and nothing switched)
+
+
+def test_down_for_maintenance_and_up_again(world):
+    """`down` stops it and keeps it down (the page Caddy serves is the flag the unit won't start
+    beside); setting up still works meanwhile, starting nothing; `up` starts it and checks it."""
+    a = world.release("a", 1)
+    world.run("to", a)
+    got = world.run("down", "Moving to a <CDN> & back")
+    assert got.returncode == 0, got.stderr
+    page = (world.d / "maintenance" / "index.html").read_text()
+    assert "Down for maintenance" in page and "Moving to a &lt;CDN&gt; &amp; back" in page and "<CDN>" not in page
+    assert world.running() is None and world.log() == ["stop"]
+    assert "down for maintenance since" in world.run("status").stdout
+
+    got = world.run("to", a, "--restart")  # (setup again, a config change: no restart while down)
+    assert got.returncode == 0 and world.log() == [] and world.running() is None and "starts with `up`" in got.stdout
+    b = world.release("b", 2)
+    got = world.run("to", b)  # (an upgrade while down: the steps and the switch, no start)
+    assert got.returncode == 0, got.stderr
+    assert world.slot("current") == "b" and world.running() is None and "restart b" not in world.log()
+    for cmd in ("back", "commit"):
+        got = world.run(cmd)
+        assert got.returncode == 1 and "`up` first" in got.stderr and world.running() is None
+
+    got = world.run("up")
+    assert got.returncode == 0, got.stderr
+    assert world.running() == "b" and world.log() == ["start b"] and "b answers" in got.stdout
+    assert not (world.d / "maintenance" / "index.html").exists()
+    got = world.run("up")
+    assert got.returncode == 0 and "not down" in got.stdout
+
+
+def test_up_says_when_it_doesnt_answer(world):
+    world.run("to", world.release("a", 1))
+    (world.root / "releases" / "a" / "healthy").unlink()
+    world.run("down")
+    got = world.run("up")
+    assert got.returncode == 1 and "doesn't answer" in got.stderr and "`back`" in got.stderr
+
+
+def test_the_unit_and_caddy_keep_to_the_page():
+    deploy = SWITCH.parent.parent.parent.parent
+    unit = (deploy / "roles" / "coulomb" / "templates" / "coulomb.service.j2").read_text()
+    assert "ConditionPathExists=!{{ coulomb_maintenance_dir }}/index.html" in unit
+    caddy = (deploy / "roles" / "caddy" / "templates" / "Caddyfile.j2").read_text()
+    assert caddy.count("{{ down_for_maintenance() }}") == 2 and "status 503" in caddy and "Retry-After" in caddy
+    assert "COULOMB_MAINTENANCE_DIR" in (deploy / "roles" / "coulomb" / "templates" / "switch.env.j2").read_text()

@@ -110,6 +110,9 @@ coulomb_keep_releases: 3
 coulomb_health_tries: 15
 # Before an upgrade stops coulomb, try its steps on a copy of the store (needs room for one copy beside it).
 coulomb_upgrade_trial: true
+# Down for maintenance (./run down): how long Caddy tells browsers and other
+# servers to wait before trying again (Retry-After, in seconds).
+coulomb_maintenance_retry_after: 600
 
 # --- Backups ---------------------------------------------------------------
 # Off until you set a place to put them and an age recipient to encrypt to.
@@ -135,3 +138,4 @@ coulomb_etc: /etc/coulomb
 coulomb_state: /var/lib/coulomb
 coulomb_listen: 127.0.0.1:8080
 coulomb_sites_listen: 127.0.0.1:8081
+coulomb_maintenance_dir: /var/lib/coulomb-maintenance  # (its index.html, while down for maintenance)

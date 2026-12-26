@@ -82,6 +82,14 @@
     dest: /usr/local/sbin/coulomb-switch
     mode: "0755"
 
+- name: Make the folder for the maintenance page (coulomb-switch down writes it; Caddy serves it)
+  file:
+    path: "{{ coulomb_maintenance_dir }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
 - name: Write its settings
   template:
     src: switch.env.j2
