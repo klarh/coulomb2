@@ -1,6 +1,6 @@
-# Copy to inventory/host_vars/<host>/vars.yml and fill in. Every setting and
-# its default is in group_vars/all/defaults.yml. Encrypt secrets with
-# ./run vault-string NAME and paste the result in place of the value.
+# Copy to inventory/host_vars/<host>/vars.yml and fill in (./run init HOST does). Every
+# setting and its default is in group_vars/all/defaults.yml. Secrets go in vault.yml beside
+# this file, encrypted: ./run secret NAME (and not here too: this file would win).
 
 # Both names need DNS records pointing at the server before the first run,
 # so Caddy can get certificates.
@@ -31,16 +31,12 @@ coulomb_web_static_app: false
 # an application key that can only reach it: its name and region come from B2.
 coulomb_sites_storage: b2
 coulomb_b2_sites_key_id: "005..."
-coulomb_b2_sites_key: !vault |
-  $ANSIBLE_VAULT;1.1;AES256
-  ...
+# coulomb_b2_sites_key: ./run secret coulomb_b2_sites_key
 # Once readers come, have Cloudflare serve the bucket instead of this host's
 # Caddy; ./run setup sets the zone up (README, "Sites through Cloudflare"):
 # coulomb_sites_front: cloudflare
-# coulomb_cloudflare_token: !vault |   # sets it up; stays here
-#   ...
-# coulomb_cdn_token: !vault |          # the server's: Cache Purge only
-#   ...
+# coulomb_cloudflare_token: ./run secret coulomb_cloudflare_token   (sets it up; stays here)
+# coulomb_cdn_token: ./run secret coulomb_cdn_token                 (the server's: Cache Purge only)
 # Or keep them on the server's disk instead:
 # coulomb_sites_storage: local
 
@@ -49,8 +45,6 @@ coulomb_b2_sites_key: !vault |
 coulomb_backup: true
 coulomb_backup_remote: "b2:my-coulomb-backups/coulomb.example.com"
 coulomb_backup_b2_key_id: "005..."
-coulomb_backup_b2_key: !vault |
-  $ANSIBLE_VAULT;1.1;AES256
-  ...
+# coulomb_backup_b2_key: ./run secret coulomb_backup_b2_key
 coulomb_backup_age_recipient: age1...   # from `age-keygen`; keep the identity file safe, off the server
 coulomb_backup_schedule: "Sun 04:00"   # and always before an upgrade

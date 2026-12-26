@@ -24,30 +24,35 @@ which you already use to build coulomb: `./run` fetches Ansible through `uvx`.
 ## First time
 
 1. Make a server and point DNS at it: an A (and AAAA) record for the app's
-   name, e.g. `coulomb.example.com`, and one for sites, e.g. `sites.example.com`
-   (with the zone on Cloudflare and `coulomb_cloudflare_token`, `./run setup`
-   makes that one: Sites through Cloudflare).
+   name, e.g. `coulomb.example.com`, and one for sites, e.g. `sites.example.com`.
+   (With the zone on Cloudflare and `coulomb_cloudflare_token`, `./run setup`
+   makes whichever has none: Sites through Cloudflare.)
 2. For sites in B2: make a **public** bucket, and an application key that can
    only reach that bucket (see Sites in B2). The bucket's name and region
    come from B2 with that key.
 3. Describe the server:
 
-       mkdir -p inventory/host_vars/coulomb.example.com
-       cp examples/hosts.yml inventory/hosts.yml
-       cp examples/vars.yml inventory/host_vars/coulomb.example.com/vars.yml
+       ./run init coulomb.example.com
 
-   and edit both. `inventory/` is ignored by git, so your servers and secrets
-   stay out of the repository. Every setting and its default is in
-   [`group_vars/all/defaults.yml`](group_vars/all/defaults.yml).
-4. Encrypt each secret, and paste what it prints in place of the value:
+   makes `inventory/hosts.yml` and `inventory/host_vars/coulomb.example.com/vars.yml`
+   from `examples/`; edit them. `inventory/` is ignored by git, so your
+   servers and secrets stay out of the repository. Every setting and its
+   default is in [`group_vars/all/defaults.yml`](group_vars/all/defaults.yml).
+4. Type each secret (it's encrypted into `vault.yml` beside `vars.yml`):
 
-       ./run vault-string coulomb_b2_sites_key
+       ./run secret coulomb_b2_sites_key
 
-   (`./run` then asks for the vault password each time, or set
-   `ANSIBLE_VAULT_PASSWORD_FILE`.)
+   The first one sets the vault's password; `./run` then asks for it each
+   time, or set `ANSIBLE_VAULT_PASSWORD_FILE`. (`./run vault-string NAME`
+   still prints one to paste into `vars.yml` yourself; a setting in
+   `vars.yml` wins over `vault.yml`.)
 5. Run it:
 
        ./run setup
+
+   It checks the names point at the server before Caddy asks for
+   certificates, and at the end that the app and the sites answer as
+   readers will see them (Asked, not copied).
 
 ## Upgrading
 
@@ -113,6 +118,9 @@ least in the way.
 
 ## Other commands
 
+    ./run init HOST                start describing a server (inventory/ from examples/)
+    ./run secret NAME [HOST]       type a secret setting into the host's vault.yml
+    ./run restore FILE             put a backup back (Backups, Restoring)
     ./run setup -t caddy           only one part: base, backup, coulomb or caddy
     ./run setup --check --diff     what would change, changing nothing (B2 and
                                    Cloudflare are still asked, and say what they'd change)
@@ -178,7 +186,7 @@ Once, in B2's web console:
    backups but not read, list or delete them. When it's made, B2 shows a
    `keyID` and an `applicationKey`, once. `coulomb_backup_b2_key_id` is the
    keyID (a string of hex digits, not the name you gave the key) and
-   `coulomb_backup_b2_key` the applicationKey (vault it: `./run vault-string`).
+   `coulomb_backup_b2_key` the applicationKey (`./run secret coulomb_backup_b2_key`).
 4. **Your own key, for restores:** a second key, "Read Only", for the same
    bucket, kept off the server with the age identity. (Or download backups
    from the bucket's page in the web console.)
@@ -211,14 +219,22 @@ as it was when the backup was made while people's devices have moved on:
 The nearer the backup, the less of this there is: take a backup right
 before restoring when the old data is still readable.
 
-To restore, on a fresh server after `./run setup`:
+### Restoring
 
-    age -d -i identity.txt coulomb-….tar.gz.age > backup.tar.gz
-    systemctl stop coulomb
-    mv /var/lib/coulomb /var/lib/coulomb.old && mkdir -m 700 /var/lib/coulomb
-    set -a; . /opt/coulomb/current/etc/coulomb.env; set +a   # (the bucket's keys, for a deep backup)
-    /opt/coulomb/current/bin/coulomb-serve restore backup.tar.gz --config /opt/coulomb/current/etc/config.toml
-    chown -R coulomb:coulomb /var/lib/coulomb && systemctl start coulomb
+On a server set up with `./run setup` (a fresh one, or the same):
+
+    ./run restore coulomb-….tar.gz.age --identity identity.txt -l coulomb.example.com
+
+It decrypts the backup here (the age identity never goes to the server; it
+needs [age](https://age-encryption.org)), asks you to type the server's name,
+and sends the backup to it. There `coulomb-switch restore` stops coulomb, moves
+the data aside (`/var/lib/coulomb.before-restore-<time>`: kept, never
+removed), has the running release restore the backup (the sites' files too,
+for a deep backup, into the bucket the config names) and upgrade it to what
+that release reads, then starts it and checks it answers. A restore that
+fails puts the data back as it was. The backup's copy is taken off the
+server either way. Down for maintenance, it restores and starts with
+`./run up`.
 
 ## Sites in B2
 
@@ -267,7 +283,7 @@ zone):
 2. **For the server**, to purge what changes: Zone › Cache Purge › Purge,
    and nothing else. It's `coulomb_cdn_token`, kept on the server.
 
-Vault both (`./run vault-string coulomb_cloudflare_token`, and the same for
+Type both in (`./run secret coulomb_cloudflare_token`, and the same for
 `coulomb_cdn_token`), set `coulomb_sites_front: cloudflare`, and run
 `./run setup`. It finds the zone, checks the server's token can purge it
 (and warns if it can do more), and sets the zone up for the sites' name
@@ -307,7 +323,7 @@ zone without the setup token.
 ## Asked, not copied
 
 Whatever a service can say, `./run setup` asks it (from your machine, before
-anything else, whatever `-t` picks), rather than having you copy it into
+anything else, whatever `-t` picks; the readers' check last), rather than having you copy it into
 the settings, and checks what you did set against it:
 
 - **The sites' bucket**, with its key: the bucket's name (a key limited to
@@ -319,7 +335,16 @@ the settings, and checks what you did set against it:
   backups' folder (warnings if not).
 - **Cloudflare**: the zone's id, that the server's token purges, and where
   the sites' name should point (the bucket, or this host as the app's name
-  does).
+  does); a name with no record yet gets one (the app's, the server's public
+  addresses).
+- **DNS**, before Caddy asks Let's Encrypt for certificates (enough failed
+  asks lock them out for a while): that each name Caddy serves points at
+  this server, as Cloudflare has it for a proxied name, else as DNS answers
+  here. Set `coulomb_dns_check: false` if one is right in a way that can't
+  see.
+- **What readers see**, at the end: the app answers at its address, and a
+  site's address comes with coulomb's sandbox headers (through Cloudflare,
+  when it's the front).
 
 Set `coulomb_b2_sites_bucket` or `coulomb_b2_region` only if you want them
 checked; a key that isn't limited to one bucket needs the bucket named.

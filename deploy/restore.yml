@@ -1,0 +1,56 @@
+# A backup put back: ./run restore FILE [--identity AGE_KEY] [-l HOST] (README, "Restoring").
+# ./run decrypts it here first; this sends it to the one server, has coulomb-switch replace the
+# data with it (the data there kept aside, never removed), and takes the copy off the server.
+- name: Restore coulomb from a backup
+  hosts: all
+  become: true
+  gather_facts: false
+  vars_files: [vars/coulomb.yml]
+  vars:
+    restore_dir: /var/backups/coulomb-restore
+  tasks:
+    - name: Check it's one server, and a backup
+      assert:
+        that:
+          - ansible_play_hosts_all | length == 1
+          - restore_file is defined and restore_file is file
+        fail_msg: "Restore one server at a time (-l HOST), from a backup file."
+        quiet: true
+      run_once: true
+
+    - name: Check it's the server whose name was typed (./run asks)
+      assert:
+        that: (restore_confirmed | default('')) | trim == inventory_hostname
+        fail_msg: >-
+          {{ restore_confirmed | default('nothing') }} isn't {{ inventory_hostname }}, the server this would
+          replace the data of, so nothing changed.
+        quiet: true
+
+    - name: Restore
+      block:
+        - name: Make a place for the backup (root's and the service's only)
+          file:
+            path: "{{ restore_dir }}"
+            state: directory
+            owner: root
+            group: "{{ coulomb_user }}"
+            mode: "0750"
+        - name: Send the backup
+          copy:
+            src: "{{ restore_file }}"
+            dest: "{{ restore_dir }}/backup.tar.gz"
+            owner: root
+            group: "{{ coulomb_user }}"
+            mode: "0640"
+        - name: Replace the data with it (coulomb stops, restores, starts and is checked)
+          command: /usr/local/sbin/coulomb-switch restore {{ restore_dir }}/backup.tar.gz
+          register: _restored
+          changed_when: true
+        - name: Report
+          debug:
+            msg: "{{ _restored.stdout_lines + _restored.stderr_lines }}"
+      always:
+        - name: Take the backup off the server
+          file:
+            path: "{{ restore_dir }}/backup.tar.gz"
+            state: absent

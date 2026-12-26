@@ -2,6 +2,8 @@
 # Deploys coulomb with Ansible, run through uvx so nothing else needs
 # installing here (just uv, which builds coulomb too).
 #
+#   ./run init HOST           start describing a server: inventory/hosts.yml and
+#                             inventory/host_vars/HOST/vars.yml from examples/
 #   ./run setup [options]     set up or upgrade every host in inventory/hosts.yml
 #   ./run backup [options]    back up every host now
 #   ./run switch WHAT [-l H]  on the servers: status, back (to the previous
@@ -10,7 +12,11 @@
 #                             stays stopped, and visitors get a page saying so
 #                             (503), until ./run up; ./run setup still works
 #   ./run up [-l H]           start it again, and check it answers
-#   ./run vault-string NAME   encrypt a secret to paste into vars.yml
+#   ./run secret NAME [HOST]  type a secret setting (coulomb_b2_sites_key, ...) into
+#                             inventory/host_vars/HOST/vault.yml, encrypted
+#   ./run restore FILE [--identity AGE_KEY] [-l HOST]  put a backup back: decrypted
+#                             here, then the server's data replaced (and kept aside)
+#   ./run vault-string NAME   encrypt a secret to paste into vars.yml yourself
 #   ./run ansible ARGS...     any other ansible command, e.g. ./run ansible all -m ping
 #
 # Options go to ansible-playbook: -l HOST for one host, -t coulomb for one
@@ -51,5 +57,103 @@ down)
 	exec "${ansible[@]}" ansible all "${vault[@]}" -b -m command -a "$args" "$@" ;;
 up) exec "${ansible[@]}" ansible all "${vault[@]}" -b -m command -a "/usr/local/sbin/coulomb-switch up" "$@" ;;
 ansible) exec "${ansible[@]}" ansible "$@" ;;
-*) sed -n '2,18s/^# \{0,1\}//p' "$self" >&2; exit 2 ;;
+init)
+	[ $# -eq 1 ] && [[ $1 =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ ]] || {
+		echo "usage: ./run init HOST (the server's name, e.g. coulomb.example.com)" >&2; exit 2; }
+	host=$1 vars=inventory/host_vars/$1/vars.yml
+	[ ! -e "$vars" ] || { echo "$vars is there already" >&2; exit 1; }
+	mkdir -p "inventory/host_vars/$host"
+	# (the example's settings, with its name as the app's: the sites' name is yours to pick)
+	sed "s/^coulomb_domain: .*/coulomb_domain: $host/" examples/vars.yml >"$vars"
+	entry=$(printf '    %s:
+      ansible_user: root           # or a user with sudo
+      # ansible_host: 203.0.113.10 # if the name does not resolve to it yet
+' "$host")
+	if [ ! -e inventory/hosts.yml ]; then
+		{ sed -n '1,/^  hosts:/p' examples/hosts.yml; printf '%s
+' "$entry"; } >inventory/hosts.yml
+	elif grep -q "^    $host:" inventory/hosts.yml; then
+		:
+	elif [ "$(grep -Ev '^[[:space:]]*(#.*)?$' inventory/hosts.yml | tail -1 | cut -c1-4)" = "    " ]; then
+		printf '%s
+' "$entry" >>inventory/hosts.yml  # (the hosts are the file's last part: one more)
+	else
+		echo "add $host under all: hosts: in inventory/hosts.yml:" >&2; printf '%s
+' "$entry" >&2
+	fi
+	echo "Now: DNS for $host, the settings in $vars, secrets with ./run secret NAME, then ./run setup" ;;
+secret)
+	[ $# -ge 1 ] && [ $# -le 2 ] || { echo "usage: ./run secret NAME [HOST] (then type it)" >&2; exit 2; }
+	name=$1
+	grep -q "^$name:" group_vars/all/defaults.yml || {
+		echo "$name isn't a setting (group_vars/all/defaults.yml)" >&2
+		echo "secret ones:" >&2
+		grep -Eo '^coulomb_[a-z0-9_]*(_key|token|password|secret)[a-z0-9_]*:' group_vars/all/defaults.yml |
+			tr -d : | grep -v _key_id | sed 's/^/  /' >&2
+		exit 2; }
+	if [ $# -eq 2 ]; then host=$2; else
+		hosts=(inventory/host_vars/*/)
+		[ ${#hosts[@]} -eq 1 ] && [ -d "${hosts[0]}" ] || { echo "which host? ./run secret $name HOST" >&2; exit 2; }
+		host=$(basename "${hosts[0]}")
+	fi
+	dir=inventory/host_vars/$host
+	[ -d "$dir" ] || { echo "no $dir (./run init $host)" >&2; exit 1; }
+	read -rs -p "$name: " value; echo >&2
+	[ -n "$value" ] || { echo "nothing typed: nothing changed" >&2; exit 1; }
+	pwf=${ANSIBLE_VAULT_PASSWORD_FILE:-}
+	if [ -n "$pwf" ]; then
+		pw=$(if [ -x "$pwf" ]; then "$pwf"; else cat -- "$pwf"; fi)
+	else
+		read -rs -p "Vault password: " pw; echo >&2
+		if [ ! -e "$dir/vault.yml" ]; then
+			read -rs -p "Again (a new vault.yml): " again; echo >&2
+			[ "$pw" = "$again" ] || { echo "not the same: nothing changed" >&2; exit 1; }
+		fi
+	fi
+	tmp=$(umask 077 && mktemp -d)
+	trap 'rm -rf -- "$tmp"' EXIT
+	unset ANSIBLE_VAULT_PASSWORD_FILE  # (the password goes in by itself, once: not that file as well)
+	if [ -e "$dir/vault.yml" ]; then
+		"${ansible[@]}" ansible-vault decrypt --vault-password-file <(printf '%s' "$pw") --output "$tmp/plain" \
+			"$dir/vault.yml" 2>/dev/null || { echo "couldn't open $dir/vault.yml with that password" >&2; exit 1; }
+	else
+		printf '# Secret settings, encrypted (./run secret NAME writes them).\n' >"$tmp/plain"
+	fi
+	# (each a line of its own, its value a JSON string -- YAML reads it as one -- passed on stdin, never argv)
+	printf '%s' "$value" | python3 -c 'import json, sys
+name, path = sys.argv[1], sys.argv[2]
+lines = [x for x in open(path).read().splitlines() if not x.startswith(name + ":")]
+lines.append(name + ": " + json.dumps(sys.stdin.read(), ensure_ascii=False))
+open(path, "w").write("\n".join(lines) + "\n")' "$name" "$tmp/plain"
+	"${ansible[@]}" ansible-vault encrypt --vault-password-file <(printf '%s' "$pw") --output "$tmp/vault.yml" \
+		"$tmp/plain" >/dev/null 2>&1 || { echo "couldn't encrypt it: nothing changed" >&2; exit 1; }
+	mv -f -- "$tmp/vault.yml" "$dir/vault.yml"
+	echo "$name is in $dir/vault.yml"
+	if grep -qs "^$name:" "$dir/vars.yml"; then
+		echo "but $dir/vars.yml sets it too, and that one wins: take it out there" >&2
+	fi ;;
+restore)
+	file=${1:-}
+	[ -n "$file" ] && [ -f "$file" ] || { echo "usage: ./run restore FILE [--identity AGE_KEY] [-l HOST]" >&2; exit 2; }
+	shift
+	identity=""
+	if [ "${1:-}" = --identity ]; then identity=${2:-}; shift 2 || true; fi
+	tmp=$(umask 077 && mktemp -d)
+	trap 'rm -rf -- "$tmp"' EXIT
+	if [[ $file == *.age ]]; then  # (decrypted here: the age identity never goes to the server)
+		command -v age >/dev/null || { echo "decrypting needs age (https://age-encryption.org)" >&2; exit 1; }
+		[ -n "$identity" ] || { echo "a .age backup needs --identity (the age key that can decrypt it)" >&2; exit 2; }
+		plain=$tmp/$(basename "${file%.age}")
+		age -d -i "$identity" -o "$plain" "$file"
+	else
+		plain=$(readlink -f -- "$file")
+	fi
+	echo "This replaces the server's data with $(basename "$file") (what's there now is kept aside;"
+	echo "README, \"What a restore rewinds\")."
+	read -r -p "Type the server's name to go on: " sure
+	# (not exec: the decrypted copy is removed after)
+	"${ansible[@]}" ansible-playbook "${vault[@]}" restore.yml -e "$(python3 -c 'import json, sys
+print(json.dumps({"restore_file": sys.argv[1], "restore_name": sys.argv[2], "restore_confirmed": sys.argv[3]}))' \
+		"$plain" "$(basename "$file")" "$sure")" "$@" ;;
+*) sed -n '2,25s/^# \{0,1\}//p' "$self" >&2; exit 2 ;;
 esac

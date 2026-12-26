@@ -99,6 +99,7 @@
         purge_token: "{{ coulomb_cdn_token if coulomb_cdn_cloudflare | bool else '' }}"
         host: "{{ coulomb_sites_domain }}"
         app_host: "{{ coulomb_domain }}"
+        server_addresses: "{{ ansible_facts.all_ipv4_addresses + ansible_facts.all_ipv6_addresses + [ansible_host | default('')] }}"
         front: "{{ coulomb_sites_front == 'cloudflare' }}"
         bucket: "{{ coulomb_b2_sites_bucket if coulomb_sites_front == 'cloudflare' else '' }}"
         download_host: "{{ coulomb_b2_download_host | default('') }}"
@@ -119,8 +120,72 @@
         msg: "{{ _cloudflare.actions }}"
       when: _cloudflare is not skipped and _cloudflare.actions | default([]) | length > 0
       tags: always
+    - name: Check the names Caddy serves point at this server (before it asks for certificates)
+      dns_check:
+        names: >-
+          {{ [coulomb_domain] + ([coulomb_sites_domain] if coulomb_sites_domain and not
+             (coulomb_sites_storage == 'b2' and coulomb_sites_front == 'cloudflare') else []) }}
+        server_addresses: "{{ ansible_facts.all_ipv4_addresses + ansible_facts.all_ipv6_addresses }}"
+        connect_host: "{{ ansible_host | default(inventory_hostname) }}"
+        known: "{{ _cloudflare.records | default({}) }}"
+      delegate_to: localhost
+      become: false
+      check_mode: false
+      when: coulomb_dns_check | bool
+      tags: always
   roles:
     - { role: base, tags: base }
     - { role: backup, tags: backup, when: coulomb_backup | bool }
     - { role: coulomb, tags: coulomb }
     - { role: caddy, tags: caddy }
+  post_tasks:
+    # What readers see, asked from here as they would: the app answers, and the sites come with
+    # coulomb's sandbox (through Cloudflare, when it's their front). A first certificate, or DNS
+    # just changed, can take a minute: it's asked again until then.
+    - name: Check the app answers at its address
+      uri:
+        url: "https://{{ coulomb_domain }}/.well-known/coulomb.json"
+        status_code: [200, 503]
+      register: _app
+      until: _app.status in [200, 503]
+      retries: 10
+      delay: 6
+      delegate_to: localhost
+      become: false
+      when: not ansible_check_mode
+      tags: always
+    - name: Say it's down for maintenance
+      debug:
+        msg: "{{ coulomb_domain }} answers that it's down for maintenance: ./run up starts it"
+      when: not ansible_check_mode and _app.status == 503
+      tags: always
+    - name: Check the sites come as coulomb serves them
+      uri:
+        url: "https://{{ coulomb_sites_domain }}/.coulomb-check"
+        status_code: [200, 404, 503]
+      register: _site
+      until: _site.status in [200, 404, 503]
+      retries: 10
+      delay: 6
+      delegate_to: localhost
+      become: false
+      when: not ansible_check_mode and coulomb_sites_domain | length > 0
+      tags: always
+    - name: Check its headers
+      assert:
+        that:
+          - _site.content_security_policy | default('') == coulomb_site_csp
+          - _site.x_content_type_options | default('') == 'nosniff'
+          - coulomb_sites_storage != 'b2' or _site.access_control_allow_origin | default('') == '*'
+          - coulomb_sites_front != 'cloudflare' or _site.server | default('') == 'cloudflare'
+        fail_msg: >-
+          https://{{ coulomb_sites_domain }}/ doesn't come with coulomb's headers
+          {{- ' through Cloudflare' if coulomb_sites_front == 'cloudflare' else '' }}: it sent
+          Content-Security-Policy {{ _site.content_security_policy | default('(none)') }},
+          X-Content-Type-Options {{ _site.x_content_type_options | default('(none)') }},
+          Access-Control-Allow-Origin {{ _site.access_control_allow_origin | default('(none)') }},
+          Server {{ _site.server | default('(none)') }}. (A resolver here holding the name's old
+          address can be it, for a few minutes after DNS changed.)
+        quiet: true
+      when: not ansible_check_mode and coulomb_sites_domain | length > 0 and _site.status != 503
+      tags: always

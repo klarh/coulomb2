@@ -10,6 +10,10 @@ Cloudflare"): what this module sets in the zone of the sites' name, with a token
     then, the rules in place, DNS: the sites' name a proxied CNAME to the bucket's download host
     (an A/AAAA/CNAME it had replaced).
 
+The app's name, too, if the token's zones hold it and it has no record yet: pointed at the
+server's public addresses. And it says where both names point as Cloudflare has them (`records`:
+a proxied name's origin, which DNS doesn't show), for the check that they're this server.
+
 With `front: false` (this host's Caddy serves the sites' name) it goes back: the name pointed at
 this host as the app's name is (its addresses, proxied or not as the app's are), if it pointed at
 the bucket or nowhere, and coulomb's rules for it taken out. So changing coulomb_sites_front is all
@@ -214,21 +218,61 @@ def app_addresses(api: Api, app_host: str, resolver=resolve) -> list[dict]:
     return [{"type": t, "content": a, "proxied": False} for t, a in resolver(app_host)]
 
 
+def public(addresses) -> list[dict]:
+    """The server's addresses others can reach it at, as records (A, AAAA)."""
+    import ipaddress
+
+    out = []
+    for a in addresses or []:
+        try:
+            ip = ipaddress.ip_address(str(a).split("%")[0])
+        except ValueError:
+            continue
+        if ip.is_global and {"type": "AAAA" if ip.version == 6 else "A", "content": str(ip)} not in out:
+            out.append({"type": "AAAA" if ip.version == 6 else "A", "content": str(ip)})
+    return out
+
+
+def ensure_app_dns(api: Api, app_host: str, server: list, check: bool) -> tuple[list[str], list[dict] | None]:
+    """The app's name, if it's in a zone the token can read and has no record yet: pointed at the
+    server's public addresses (not proxied: Caddy is its front). (what was done, its records as
+    they are or will be: None if its zone isn't one the token reads)."""
+    try:
+        zone, _ = find_zone(api, app_host)
+    except CloudflareError:
+        return [], None
+    recs = [r for r in api.call("GET", f"/zones/{zone}/dns_records?name={app_host}&per_page=100") or []
+            if r.get("name") == app_host and r.get("type") in ("A", "AAAA", "CNAME")]
+    if recs:
+        return [], [{"type": r["type"], "content": r.get("content"), "proxied": bool(r.get("proxied"))} for r in recs]
+    targets = [{**t, "proxied": False} for t in public(server)]
+    if not targets:  # (nothing to make it from: the check that the names are this server's says so)
+        return [], None
+    done = []
+    for t in targets:
+        done.append(f"DNS: added {t['type']} {app_host} → {t['content']}")
+        if not check:
+            api.call("POST", f"/zones/{zone}/dns_records", {**t, "name": app_host, "ttl": 1,
+                                                           "comment": "coulomb: the app, at this server"})
+    return done, targets
+
+
 def ensure_caddy_dns(api: Api, zone: str, host: str, app_host: str, check: bool,
-                     resolver=resolve) -> tuple[list[str], list[str]]:
+                     resolver=resolve, app: list | None = None) -> tuple[list[str], list[str]]:
     """The sites' name pointed at this host, as the app's name is, if it points at the bucket (or
     nowhere); pointed anywhere else, it's left (and said)."""
     recs = [r for r in api.call("GET", f"/zones/{zone}/dns_records?name={host}&per_page=100") or []
             if r.get("name") == host and r.get("type") in ("A", "AAAA", "CNAME")]
     bucket = [r for r in recs if r["type"] == "CNAME" and str(r.get("content", "")).endswith(".backblazeb2.com")]
+    app = [a for a in app or [] if a["type"] in ("A", "AAAA")] or app_addresses(api, app_host, resolver)
     if recs and not bucket:
-        want = {(a["type"], a["content"]) for a in app_addresses(api, app_host, resolver)}
+        want = {(a["type"], a["content"]) for a in app}
         if all((r["type"], r.get("content")) in want or (r["type"] == "CNAME" and r.get("content") == app_host)
                for r in recs):
             return [], []
         where = ", ".join(str(r.get("content")) for r in recs)
         return [], [f"{host} points somewhere other than this host ({where}): left as it is"]
-    targets = app_addresses(api, app_host, resolver)
+    targets = app
     if not targets:
         raise CloudflareError(f"no address for {app_host} to point {host} at")
     done = []
@@ -271,14 +315,24 @@ def run(p: dict, check: bool, request=urllib_request, resolver=resolve) -> dict:
     api = Api(p["token"], request)
     zone, zone_name = find_zone(api, p["host"], p.get("zone") or "")
     warnings = check_purge_token(Api(p["purge_token"], request), zone, p["host"]) if p.get("purge_token") else []
+    done, app = ensure_app_dns(api, p["app_host"], p.get("server_addresses") or [], check) if p.get("app_host") \
+        else ([], None)
+    records = {p["app_host"]: [a["content"] for a in app]} if app else {}
     if p.get("front", True):
-        done = ensure_rules(api, zone, rules(p["host"], p["bucket"], p["csp"]), check)
+        done += ensure_rules(api, zone, rules(p["host"], p["bucket"], p["csp"]), check)
         done += ensure_dns(api, zone, p["host"], p["download_host"], check)  # (once the rules are there)
     else:
-        done, said = ensure_caddy_dns(api, zone, p["host"], p["app_host"], check, resolver)
+        did, said = ensure_caddy_dns(api, zone, p["host"], p["app_host"], check, resolver, app)
+        done += did
         warnings += said
         done += remove_rules(api, zone, p["host"], check)  # (once nothing sends the name through them)
-    return {"changed": bool(done), "zone": zone, "zone_name": zone_name, "actions": done, "warnings": warnings}
+        recs = [r for r in api.call("GET", f"/zones/{zone}/dns_records?name={p['host']}&per_page=100") or []
+                if r.get("name") == p["host"] and r.get("type") in ("A", "AAAA")]
+        if check and did:  # (as it will be)
+            recs = app or []
+        records[p["host"]] = [r["content"] for r in recs]
+    return {"changed": bool(done), "zone": zone, "zone_name": zone_name, "actions": done, "warnings": warnings,
+            "records": records}
 
 
 def main():
@@ -289,6 +343,7 @@ def main():
         "purge_token": {"type": "str", "default": "", "no_log": True},
         "host": {"type": "str", "required": True},
         "app_host": {"type": "str", "default": ""},
+        "server_addresses": {"type": "list", "elements": "str", "default": []},
         "front": {"type": "bool", "default": True},
         "bucket": {"type": "str", "default": ""},
         "download_host": {"type": "str", "default": ""},

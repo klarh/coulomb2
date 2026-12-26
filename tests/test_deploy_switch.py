@@ -29,6 +29,13 @@ if [ "$1" = upgrade ]; then
     if [ -f "$here/fail-upgrade" ]; then echo "step 4 failed" >&2; exit 1; fi
     exit 0
 fi
+if [ "$1" = restore ]; then  # (into the state folder, empty: a backup saying "bad" fails half way)
+    [ -z "$(ls -A "$COULOMB_STATE")" ] || { echo "not empty" >&2; exit 1; }
+    cp "$2" "$COULOMB_STATE/restored"
+    echo "$(basename "$here") restore $(basename "$2") ${*:3}" >> "$WORLD/log"
+    if grep -q bad "$2"; then echo "not a backup" >&2; exit 1; fi
+    exit 0
+fi
 exit 2
 """
 
@@ -62,7 +69,8 @@ class World:
                     "COULOMB_ENV_FILE": str(tmp / "coulomb.env"), "COULOMB_RUNAS": "",
                     "SYSTEMCTL": str(tmp / "systemctl"), "COULOMB_HEALTH": str(tmp / "health"),
                     "COULOMB_HEALTH_TRIES": "2", "COULOMB_HEALTH_DELAY": "0",
-                    "COULOMB_MAINTENANCE_DIR": str(tmp / "maintenance")}
+                    "COULOMB_MAINTENANCE_DIR": str(tmp / "maintenance"), "COULOMB_STATE": str(tmp / "state"),
+                    "COULOMB_USER": "nobody-here-" + tmp.name}
 
     def release(self, name: str, level: int | None, healthy: bool = True) -> Path:
         r = self.root / "releases" / name
@@ -376,3 +384,34 @@ def test_the_unit_and_caddy_keep_to_the_page():
     caddy = (deploy / "roles" / "caddy" / "templates" / "Caddyfile.j2").read_text()
     assert caddy.count("{{ down_for_maintenance() }}") == 2 and "status 503" in caddy and "Retry-After" in caddy
     assert "COULOMB_MAINTENANCE_DIR" in (deploy / "roles" / "coulomb" / "templates" / "switch.env.j2").read_text()
+
+
+def test_restore_puts_the_data_back_and_keeps_what_was_there(world):
+    """`restore FILE`: the data moved aside (never removed), the current release restores the
+    backup into an empty place and upgrades it for itself, then starts and is checked; a restore
+    that fails puts the data back as it was and starts it again."""
+    world.run("to", world.release("a", 3))
+    (world.d / "state").mkdir()
+    (world.d / "state" / "state.db").write_text("now")
+    backup = world.d / "backup.tar.gz"
+    backup.write_text("then")
+    got = world.run("restore", backup)
+    assert got.returncode == 0, got.stderr
+    assert (world.d / "state" / "restored").read_text() == "then" and not (world.d / "state" / "state.db").exists()
+    kept = [d for d in world.d.iterdir() if d.name.startswith("state.before-restore-")]
+    assert len(kept) == 1 and (kept[0] / "state.db").read_text() == "now" and kept[0].name in got.stdout
+    assert world.log()[0] == "stop" and world.log()[-1] == "start a" and world.running() == "a"
+    assert any(x.startswith("a restore backup.tar.gz --config") for x in world.log())
+    assert any(x.startswith("a --config") and x.endswith("--keep-readable-by 3 --served-by 3")
+               for x in world.log())  # (its steps, for the release that runs)
+
+    backup.write_text("bad")
+    got = world.run("restore", backup)
+    assert got.returncode == 1 and "the data is as it was" in got.stderr
+    assert (world.d / "state" / "restored").read_text() == "then" and world.running() == "a"
+
+    world.run("down")
+    backup.write_text("again")
+    got = world.run("restore", backup)  # (down for maintenance: restored, not started)
+    assert got.returncode == 0 and "starts with `up`" in got.stdout and world.running() is None
+    assert world.run("restore", world.d / "missing").returncode == 1

@@ -239,7 +239,9 @@ def test_setup_asks_rather_than_copies():
     deploy = LIB.parent
     setup = (deploy / "setup.yml").read_text()
     assert "b2_bucket:" in setup and "cloudflare_sites:" in setup and 'csp: "{{ coulomb_site_csp }}"' in setup
-    assert setup.count("delegate_to: localhost") == 3 and setup.count("become: false") == 3
+    tasks = setup.split("    - name: ")
+    local = [t for t in tasks if "delegate_to: localhost" in t]
+    assert len(local) >= 6 and all("become: false" in t for t in local)
     for f in [deploy / "vars" / "coulomb.yml", *deploy.glob("roles/**/*.j2"), *deploy.glob("roles/**/*.yml")]:
         assert "coulomb_cloudflare_token" not in f.read_text(), f
 
@@ -309,3 +311,32 @@ def test_missing_arguments_stop_it_before_any_call(api):
     with pytest.raises(cf.CloudflareError, match="missing bucket, download_host"):
         cf.run({**PARAMS, "bucket": "", "download_host": ""}, check=False, request=api)
     assert api.writes == [] and api.purged == []
+
+
+dns = load("dns_check")
+
+
+def test_the_names_point_at_this_server():
+    table = {"social.example.com": ["203.0.113.5"], "sites.example.com": ["198.51.100.9"],
+             "ssh.example.com": ["203.0.113.5"]}
+    look = lambda h: table.get(h, [])
+    here = {"server_addresses": ["10.0.0.4", "fe80::1%eth0"], "connect_host": "ssh.example.com"}
+    assert dns.check({**here, "names": ["social.example.com"]}, look) == []  # (as Ansible reached it: NAT)
+    wrong = dns.check({**here, "names": ["social.example.com", "sites.example.com", "new.example.com"]}, look)
+    assert len(wrong) == 2 and "sites.example.com points at 198.51.100.9, not this server" in wrong[0]
+    assert "new.example.com doesn't resolve" in wrong[1]
+    known = {"sites.example.com": ["203.0.113.5"]}  # (proxied: Cloudflare says where to)
+    assert dns.check({**here, "names": ["sites.example.com"], "known": known}, look) == []
+
+
+def test_a_new_app_name_gets_the_servers_public_addresses(api):
+    out = cf.run({**CADDY, "server_addresses": ["10.0.0.4", "1.2.3.4", "2606:4700::6", "fe80::1%eth0",
+                                                "198.51.100.1", "ssh.example.com", ""]},
+                 check=False, request=api, resolver=lambda h: [])  # (only the public ones)
+    made = sorted((r["type"], r["name"], r["content"], r["proxied"]) for r in api.dns.values())
+    assert made == [("A", "sites.example.com", "1.2.3.4", False), ("A", "social.example.com", "1.2.3.4", False),
+                    ("AAAA", "sites.example.com", "2606:4700::6", False),
+                    ("AAAA", "social.example.com", "2606:4700::6", False)]
+    assert out["records"] == {"social.example.com": ["1.2.3.4", "2606:4700::6"],
+                              "sites.example.com": ["1.2.3.4", "2606:4700::6"]}
+    assert not cf.run(CADDY, check=False, request=api)["changed"]  # (there now: left as it is)

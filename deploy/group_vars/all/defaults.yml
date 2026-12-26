@@ -93,7 +93,7 @@ coulomb_env_extra: {}
 # "local": this host's disk, served by coulomb itself.
 coulomb_sites_storage: b2
 coulomb_b2_sites_key_id: ""  # an application key limited to the bucket
-coulomb_b2_sites_key: ""     # (vault it: ./run vault-string)
+coulomb_b2_sites_key: ""     # (./run secret coulomb_b2_sites_key)
 # Asked of B2 with that key (README, "Asked, not copied"); given, they must agree with it.
 coulomb_b2_sites_bucket: ""
 coulomb_b2_region: ""
@@ -104,6 +104,9 @@ coulomb_b2_region: ""
 # coulomb_cloudflare_token: README, "Sites through Cloudflare"). Either way
 # readers get the same addresses and headers.
 coulomb_sites_front: caddy
+# Before Caddy asks for certificates, setup checks the names it serves point at this server
+# (README, "Asked, not copied"); false if one is right as it is in a way that check can't see.
+coulomb_dns_check: true
 
 # --- What gets deployed ----------------------------------------------------
 # A coulomb checkout on the machine you run this from, and the git ref in it

@@ -19,6 +19,9 @@
 #                                          unit doesn't start while the page is there) while Caddy
 #                                          answers with the page (503, NOTE on it) until `up`
 #   coulomb-switch up                      start it again, and check it answers
+#   coulomb-switch restore FILE            the data from a backup (decrypted): the data there is
+#                                          moved aside (kept), the current release restores FILE
+#                                          and upgrades it for itself, and starts and is checked
 #   coulomb-switch stage RELEASE ETC       (the deploy) a deploy of RELEASE with the config
 #                                          in ETC: the current one if it's the same, else a
 #                                          new one (ETC moves into it); prints its path
@@ -43,6 +46,7 @@ tries=${COULOMB_HEALTH_TRIES:-15}
 delay=${COULOMB_HEALTH_DELAY:-2}
 trial=${COULOMB_TRIAL:-1}  # (0: no trial run of the steps on a copy of the store first)
 maint=${COULOMB_MAINTENANCE_DIR:-/var/lib/coulomb-maintenance}  # (its index.html: down for maintenance)
+state=${COULOMB_STATE:-/var/lib/coulomb}  # (the data: what a restore replaces)
 read -r -a systemctl <<<"${SYSTEMCTL:-systemctl}"
 read -r -a health <<<"${COULOMB_HEALTH:-curl -fsS -o /dev/null --max-time 5}"
 if [ -n "${COULOMB_RUNAS+x}" ]; then
@@ -295,6 +299,39 @@ cmd_up() {
 	say "up: ${cur##*/} answers"
 }
 
+cmd_restore() {
+	local file=${1:-} cur lcur old=""
+	[ -n "$file" ] && [ -r "$file" ] || die "restore what? (a backup, decrypted: .tar.gz)"
+	file=$(readlink -f -- "$file")
+	cur=$(slot current)
+	[ -n "$cur" ] || die "nothing is installed: set up first"
+	if active; then "${systemctl[@]}" stop "$service"; fi
+	if [ -e "$state" ]; then
+		old="$state.before-restore-$(date -u +%Y%m%dT%H%M%SZ)"
+		local n=1 base=$old
+		while [ -e "$old" ]; do old="$base-$((n++))"; done  # (never into one already there)
+		mv -T -- "$state" "$old"
+	fi
+	mkdir -m 0700 -- "$state"
+	if id -u "$user" >/dev/null 2>&1; then chown "$user:" -- "$state"; fi
+	lcur=$(level "$cur")
+	if ! serve_as "$cur" restore "$file" --config "$(config_of "$cur")" ||
+		{ [ "$lcur" -gt 0 ] && ! serve_as "$cur" upgrade --keep-readable-by "$lcur" --served-by "$lcur"; }; then
+		rm -rf -- "$state"
+		if [ -n "$old" ]; then mv -T -- "$old" "$state"; fi
+		if ! down; then "${systemctl[@]}" start "$service"; fi
+		die "the restore failed, so the data is as it was"
+	fi
+	say "restored $file${old:+; the data from before is in $old}"
+	if down; then
+		say "down for maintenance: it starts with \`up\`"
+		return
+	fi
+	"${systemctl[@]}" start "$service"
+	healthy || die "${cur##*/} doesn't answer after the restore (journalctl -u $service)${old:+; the data from before is in $old}"
+	say "up: ${cur##*/} answers"
+}
+
 same_etc() {  # do two etc/ folders hold the same files?
 	[ -d "$1" ] && [ -d "$2" ] && diff -rq -- "$1" "$2" >/dev/null 2>&1
 }
@@ -362,10 +399,11 @@ commit) cmd_commit ;;
 status) cmd_status ;;
 down) cmd_down "$@" ;;
 up) cmd_up ;;
+restore) cmd_restore "$@" ;;
 stage) cmd_stage "$@" ;;
 prune) cmd_prune "$@" ;;
 *)
-	sed -n '11,26s/^# \{0,1\}//p' "$0" >&2
+	sed -n '11,29s/^# \{0,1\}//p' "$0" >&2
 	exit 2
 	;;
 esac
