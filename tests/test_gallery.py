@@ -385,15 +385,18 @@ def test_a_tags_pictures_have_pages_of_their_own(world):
     assert '<a href="tag/sea.html">#sea</a> (1)' in tags and '<a href="tag/sky.html">#sky</a> (1)' in tags
     assert 'href="tags.html">Tags</a>' in (root / "gallery/index.html").read_text()
 
-    for i in range(80):  # (enough for older pages)
-        g.post(f"more #sea {i}", [(png(4, 4), "image/png", f"sea {i}")])
-    world.publish_app(a, "alice")
-    older = sorted((root / "gallery/tag/sea").glob("*.html"))
+    n, older = 0, []
+    while not older and n < 800:  # (until an older page: its cuts are content-defined, ~1 in 16)
+        for i in range(n, n + 40):
+            g.post(f"more #sea {i}", [(png(4, 4), "image/png", f"sea {i}")])
+        n += 40
+        world.publish_app(a, "alice")
+        older = sorted((root / "gallery/tag/sea").glob("*.html"))
     assert older
     seen = (root / "gallery/tag/sea.html").read_text() + "".join(x.read_text() for x in older)
-    assert all(f'alt="sea {i}"' in seen for i in range(80)) and 'alt="first"' in seen
+    assert all(f'alt="sea {i}"' in seen for i in range(n)) and 'alt="first"' in seen
     head = (root / "gallery/tag/sea.html").read_text()
-    assert 'rel=next href="../tag/sea/' in head and 'alt="sea 79"' in head
+    assert 'rel=next href="../tag/sea/' in head and f'alt="sea {n - 1}"' in head
 
     g.delete(first)
     world.publish_app(a, "alice")

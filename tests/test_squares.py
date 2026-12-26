@@ -715,3 +715,33 @@ def test_a_squares_tags_and_articles(town):
     v = bob.view(["square", sid])
     assert v["square"]["articles"] and len(v["cards"]) == 3
     assert bob.view(["square", sid, "tag", "Tomatoes"])["heading"] == "#tomatoes"
+
+
+def test_a_squares_site_pages_go_back_in_parts(town, monkeypatch):
+    """A square's pages on a site keep everything: its newest, then each month's, a month in parts
+    (counted from its start, so a full part never changes), for its feed and its pictures alike."""
+    import gallery
+    import gallery.part
+    import microblog.views
+    from gallery import photo_path
+    from microblog import rank
+
+    from .test_look import png
+
+    monkeypatch.setattr(microblog.views, "SQ_MONTH_PART", 2)
+    monkeypatch.setattr(gallery.part, "SQ_PICTURES", 2)
+    world, people = town
+    alice, ac = people["alice"]
+    g = gallery.attach(alice.host)
+    rid = ac.rooms.create("Gardening", square=True)
+    posts = [alice.post(f"post {i}", square=rid) for i in range(5)]
+    pics = [g.post(f"picture {i}", [(png(4, 4), "image/png", "a plot")], square=rid) for i in range(5)]
+    alice.show_square(rid)
+    world.publish_app(alice, "alice")
+    sid, m = object_text(rid), rank.month_of(alice.store.entity(posts[0]).created)
+    for pre, show in (("", lambda x: f"post {x}<"), ("gallery/", lambda x: f'gallery/{photo_path(pics[x])}"')):
+        part = lambda i, _pre=pre: site_page(world, "alice", f"{_pre}sq/{sid}/{m}{f'-{i}' if i else ''}.html")
+        assert show(0) in part(1) and show(1) in part(1) and show(2) not in part(1)
+        assert show(2) in part(2) and show(3) in part(2)
+        assert show(4) in part(0) and show(3) not in part(0)  # (its newest part: 1..n)
+        assert f"{m}-1.html" in part(0) and "aria-current=page>newest" in part(0)

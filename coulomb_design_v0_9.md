@@ -5471,7 +5471,8 @@ newest first; what its team hid, and what its banned posted or commented, is lef
 Home and on a picture's page (`coulomb.standing.square_standing`, the microblog's mb.square@1 and
 the gallery's both), and its team sees what it hid, marked, with the team's buttons on pictures
 and comments. On a site that shows the square, `gallery/sq/<room>.html` has its newest 60
-picture posts (the gallery engine's index `gallery.sq`), linked from the square's page
+picture posts, and its months and their parts as its feed's pages have (below; parts of 60)
+(the gallery engine's index `gallery.sq`), linked from the square's page
 (Pictures) and from a picture post's own page; others' pictures show there where the browser may
 load them (the site's own origin: one server's sites, one bucket), else as a tile with its
 caption, linked to it on their site, whose location the microblog's upkeep notes for everyone in
@@ -5481,7 +5482,9 @@ the squares a site shows.
 can give a square pages of its own (`App.show_square`, config `microblog.squares.shown`; my own
 squares from when they're made, anyone in one from its People page): its newest threads at
 `sq/<room>.html`, each month's at `sq/<room>/<YYYY-MM>.html`, and `squares.html` with a Squares
-tab. A page shows the square's about, its address (to join it in an app) and its threads with
+tab. Nothing is cut off: a month of more than 100 threads goes on in parts, counted from its
+start (`sq/<room>/<YYYY-MM>-<i>.html`, the i-th 100; `views.month_parts`), so a part once full
+never changes and a new thread redraws only the month's newest part (its page, 1..100). A page shows the square's about, its address (to join it in an app) and its threads with
 their replies, from the public engine's index of what the site's account holds (`mb.sq.site`),
 leaving out what its team hid and what its banned wrote (`mb.square@1`), as the app does. A post
 in a square says so on every site's pages, linked to the square's page there if that site shows

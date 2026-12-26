@@ -37,7 +37,11 @@ from microblog.views import (
     ME_NAME,
     OTHER_PAGES,
     ROBOTS,
+    index_months,
     location_of,
+    month_parts,
+    month_range,
+    parts_nav,
     shown_squares,
     square_link,
     square_path,
@@ -53,7 +57,7 @@ SPANS = ("1x1", "2x1", "1x2", "2x2")
 PAGE_TARGET = 32  # (tiles a page holds, on average: a power of two)
 NAV = "microblog.nav_gallery"  # (the microblog's pages link here while it's set)
 FEED_PAGE = 30  # (picture posts on a page of the app's gallery)
-SQ_PICTURES = 60  # (a square's newest picture posts, on its page of a site's gallery)
+SQ_PICTURES = 60  # (a square's picture posts on a page of a site's gallery: its newest; a month's part)
 
 
 def _guess_span(item) -> str:
@@ -1347,25 +1351,47 @@ def make_engine(store, me: bytes, page_target: int = PAGE_TARGET) -> Engine:
         rec = live(ctx, eid, PHOTO)
         rid = room_of(rec) if rec is not None else None
         e = ctx.entity(eid)
-        return [((rid, e.created or 0, eid), {"id": eid})] if rid is not None else []
+        return [((rid, e.created or 0, eid), {"id": eid, "created": e.created or 0})] if rid is not None else []
 
     def origin(url: str | None) -> str | None:
         p = urllib.parse.urlsplit(url or "")
         return f"{p.scheme}://{p.netloc}" if p.scheme and p.netloc else None
 
-    @eng.rule("gallery.sq-page@1")
-    def sq_page(ctx: Ctx, rid: bytes):
+    @eng.rule("gallery.sq-months@1")
+    def sq_months(ctx: Ctx, rid: bytes):
+        return index_months(ctx, "gallery.sq", rid)
+
+    @eng.rule("gallery.sq-parts@1")
+    def sq_parts(ctx: Ctx, key):
+        return month_parts(ctx, "gallery.sq", key[0], key[1], SQ_PICTURES)
+
+    def sq_path(rid: bytes, month: str | None = None, part: int = 0) -> str:
+        return "sq/" + square_path(rid, month, part)[3:]  # (gallery/sq/...: as the square's own pages)
+
+    @eng.rule("gallery.sq-page@1", revision=1)
+    def sq_page(ctx: Ctx, key):
+        """A square's picture posts on a site that shows it: its newest (key room, or [room, None]),
+        or a month's ([room, "YYYY-MM"(, part)]: in parts of SQ_PICTURES, as its feed's pages)."""
+        rid, month, part = (key, None, 0) if isinstance(key, bytes) else (key[0], key[1], key[2] if len(key) > 2 else 0)
         room = square_room(ctx, rid) or {}
         st = square_standing(lambda lo, hi: [k for k, _ in ctx.range("time", lo, hi)], ctx.entity, rid)
         gone, banned = set(st["hidden"]), set(st["banned"])
-        eids, before = [], None
+        cuts, parts = [], ""
+        rel = "../../" if month is None else "../../../"
+        if month is None:
+            after, before = None, None
+        else:
+            cuts = ctx.get("gallery.sq-parts@1", [rid, month])
+            after, before = month_range(month, cuts, part)
+            parts = parts_nav(month, cuts, part, lambda i: rel + "gallery/" + sq_path(rid, month, i))
+        eids = []
         while len(eids) < SQ_PICTURES:
-            got = ctx.scan("gallery.sq", (rid,), before=before, reverse=True, limit=2 * SQ_PICTURES)
+            got = ctx.scan("gallery.sq", (rid,), after=after, before=before, reverse=True, limit=2 * SQ_PICTURES)
             eids += [v["id"] for _, v in got if v["id"] not in gone and owner_of(v["id"]) not in banned]
             if len(got) < 2 * SQ_PICTURES:
                 break
             before = got[-1][0]
-        rel, here = "../../", ctx.config("microblog.base_url")
+        here = ctx.config("microblog.base_url")
         tiles = []
         for eid in eids[:SQ_PICTURES]:
             if owner_of(eid) == me:
@@ -1380,10 +1406,25 @@ def make_engine(store, me: bytes, page_target: int = PAGE_TARGET) -> Engine:
                    f'alt="{esc(imgs[0]["alt"])}" loading=lazy>' if imgs and origin(base) == origin(here) else "")
             tiles.append(f'<a class="tile g-span-1x1{"" if img else " g-text"}" href="{esc(base + "gallery/" + photo_path(eid))}">'
                          f'{img}<span class=t>{esc(cap) or "…"}</span></a>')
-        name = esc(str(room.get("name") or ""))
-        head = f'<h2>▢ <a href="{rel}{esc(square_path(rid))}">{name}</a></h2>'
+        name = str(room.get("name") or "")
+        months = ctx.get("gallery.sq-months@1", rid)
+        nav = " · ".join(f'<a href="{esc(rel + "gallery/" + sq_path(rid, m))}"'
+                         f'{" aria-current=page" if m == month else ""}>{esc(m)}</a>' for m in months)
+        head = (f'<h2>▢ <a href="{rel}{esc(square_path(rid))}">{esc(name)}</a>'
+                + (f" · {esc(month)}" if month else "") + "</h2>")
         body = f"<div class=grid>{''.join(tiles)}</div>" if tiles else "<p class=gone>No pictures here yet.</p>"
-        return shell(ctx, "▢ " + str(room.get("name") or ""), 2, head + body)
+        foot = f"<nav class=square-months>{nav}</nav>" if len(months) > 1 or month else ""
+        return shell(ctx, "▢ " + name + (f" · {month}" if month else ""), 2 if month is None else 3,
+                     head + parts + body + parts + foot)
+
+    @eng.rule("gallery.sq-files@1")
+    def sq_files(ctx: Ctx, rid: bytes):
+        files = {sq_path(rid): ["gallery.sq-page@1", [rid, None]]}
+        for m in ctx.get("gallery.sq-months@1", rid):
+            files[sq_path(rid, m)] = ["gallery.sq-page@1", [rid, m]]
+            for i in range(1, len(ctx.get("gallery.sq-parts@1", [rid, m])) + 1):
+                files[sq_path(rid, m, i)] = ["gallery.sq-page@1", [rid, m, i]]
+        return {"files": files}
 
     @eng.rule("gallery.site@1")
     def site(ctx: Ctx, _=None):
@@ -1393,9 +1434,9 @@ def make_engine(store, me: bytes, page_target: int = PAGE_TARGET) -> Engine:
             files[f"page/{page_name(s)}.html"] = ["gallery.page@1", s]
         for eid in ctx.get("gallery.photos@1"):
             files[photo_path(eid)] = ["gallery.photo-page@1", eid]
-        for rid in shown_squares(ctx):  # (the squares the site shows: their pictures too)
-            files[f"sq/{object_text(rid)}.html"] = ["gallery.sq-page@1", rid]
-        return {"files": files, "subs": [["gallery.tag-files@1", t] for t in ctx.get("gallery.tags@1")]}
+        subs = [["gallery.tag-files@1", t] for t in ctx.get("gallery.tags@1")]
+        subs += [["gallery.sq-files@1", rid] for rid in shown_squares(ctx)]  # (the squares the site shows)
+        return {"files": files, "subs": subs}
 
     # (older memos recompute once: picture pages gained ← → to their neighbors, and the
     # stylesheet keeps the site's header as wide as its other sections')

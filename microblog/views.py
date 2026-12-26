@@ -81,7 +81,7 @@ from .text import FEATURES, esc, identicon, render_text
 
 ME_NAME = "\ue000me\ue000"  # (my name in a card: the page it's on puts in its own, `page`)
 SQUARES_SHOWN = "microblog.squares.shown"  # (config: the squares this site has pages for: sorted room ids)
-SQ_PAGE, SQ_MONTH_MOST = 30, 300  # a square's page: its newest threads; a month's page: at most this many
+SQ_PAGE, SQ_MONTH_PART = 30, 100  # a square's page: its newest threads; a month's: in parts of this many
 HEADER = "microblog.site_header"  # (config: who the site is, as its pages' headers say: App sets it)
 RANK_TABLE = "microblog.rank_table"  # (config: the Top pages' reference, rank.Table.to_json: App makes it daily)
 _SAFE_PATH = re.compile(r"[A-Za-z0-9._/-]{1,200}")
@@ -109,9 +109,53 @@ def post_path(eid: bytes) -> str:
     return f"post/{object_text(eid)}.html"
 
 
-def square_path(rid: bytes, month: str | None = None) -> str:
-    """A square's page on a site that shows it (its newest threads), or one month's."""
-    return f"sq/{object_text(rid)}.html" if month is None else f"sq/{object_text(rid)}/{month}.html"
+def square_path(rid: bytes, month: str | None = None, part: int = 0) -> str:
+    """A square's page on a site that shows it (its newest threads), or one month's: its newest
+    (`part` 0), or one of the full parts before them (1, 2, ...: counted from the month's start,
+    so a part, once full, never changes)."""
+    if month is None:
+        return f"sq/{object_text(rid)}.html"
+    return f"sq/{object_text(rid)}/{month}{f'-{part}' if part else ''}.html"
+
+
+def index_months(ctx, index: str, rid: bytes) -> list[str]:
+    """The months an index keyed (room, created, id) has entries for a room in, newest first (a
+    seek a month: O(months))."""
+    out, before = [], None
+    while True:
+        got = ctx.scan(index, (rid,), before=before, reverse=True, limit=1)
+        if not got:
+            return out
+        m = rank.month_of(got[0][1]["created"])
+        out.append(m)
+        before = (rank.month_bounds(m)[0],)
+
+
+def month_parts(ctx, index: str, rid: bytes, month: str, n: int) -> list[bytes]:
+    """Where a room's month splits into parts of `n` (an index keyed (room, created, id)): the
+    places starting the 2nd, 3rd, ... entry-th `n` from the month's start. Part i (from 1) runs
+    up to the i-th; the month's newest part, from the last, holds 1..n."""
+    lo, hi = rank.month_bounds(month)
+    rows = ctx.scan(index, (rid,), after=(lo,), before=(hi,))
+    return [k for k, _ in rows[n::n]]
+
+
+def month_range(month: str, cuts: list[bytes], part: int) -> tuple:
+    """(after, before) of a month's part (0: its newest), for `scan`."""
+    lo, hi = rank.month_bounds(month)
+    if not part:
+        return (cuts[-1] if cuts else (lo,)), (hi,)
+    return (cuts[part - 2] if part > 1 else (lo,)), cuts[part - 1]
+
+
+def parts_nav(month: str, cuts: list[bytes], part: int, href) -> str:
+    """A month's parts, oldest first, the newest last (`href(part)`); "" for a month of one."""
+    if not cuts:
+        return ""
+    items = [*range(1, len(cuts) + 1), 0]
+    return ("<nav class=month-parts>" + " · ".join(
+        f'<a href="{esc(href(i))}"{" aria-current=page" if i == part else ""}>{i or "newest"}</a>'
+        for i in items) + "</nav>")
 
 
 def tag_slug(tag: str) -> str:
@@ -1081,15 +1125,14 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
         base = ctx.get("microblog.location@1", owner_of(rid))
         return base + square_path(rid) if base else None
 
-    def square_rows(ctx: Ctx, rid: bytes, lo: int | None, hi: int | None, n: int) -> list:
-        """The threads of a square from [lo, hi) ms, newest first, at most `n`: not what its team
-        hid, nor what its banned wrote."""
+    def square_rows(ctx: Ctx, rid: bytes, after, before, n: int) -> list:
+        """The threads of a square in [after, before) (scan bounds), newest first, at most `n`:
+        not what its team hid, nor what its banned wrote."""
         st = ctx.get("mb.square@1", rid)
         gone, banned = set(st["hidden"]), set(st["banned"])
-        out, before = [], (hi,) if hi is not None else None
+        out = []
         while len(out) < n:
-            got = ctx.scan("mb.sq.site", (rid,), after=(lo,) if lo is not None else None, before=before,
-                           reverse=True, limit=2 * n)
+            got = ctx.scan("mb.sq.site", (rid,), after=after, before=before, reverse=True, limit=2 * n)
             for _, v in got:
                 if v["id"] not in gone and owner_of(v["id"]) not in banned:
                     out.append(v["id"])
@@ -1101,16 +1144,14 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
     @eng.rule("microblog.square-months@1")
     def square_months(ctx: Ctx, rid: bytes) -> list:
         """The months a square has threads in, newest first (a seek a month: O(months))."""
-        out, before = [], None
-        while True:
-            got = ctx.scan("mb.sq.site", (rid,), before=before, reverse=True, limit=1)
-            if not got:
-                return out
-            m = rank.month_of(got[0][1]["created"])
-            out.append(m)
-            before = (rank.month_bounds(m)[0],)
+        return index_months(ctx, "mb.sq.site", rid)
 
-    def square_body(ctx: Ctx, rid: bytes, month: str | None, depth: int) -> str:
+    @eng.rule("microblog.square-parts@1")
+    def square_parts(ctx: Ctx, key):
+        """Where a square's month splits into parts (month_parts)."""
+        return month_parts(ctx, "mb.sq.site", key[0], key[1], SQ_MONTH_PART)
+
+    def square_body(ctx: Ctx, rid: bytes, month: str | None, depth: int, part: int = 0) -> str:
         room = square_room(ctx, rid) or {}
         name = str(room.get("name") or "")
         about = f"<p class=muted>{esc(room['about'])}</p>" if room.get("about") else ""
@@ -1118,12 +1159,13 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
         address = (f"<p class='muted square-address'>Join it in a Coulomb app: <code>{esc(base)}#{object_text(rid)}"
                    "</code></p>") if base else ""
         rel = _rel(depth)
+        cuts, parts = [], ""
         if month is None:
-            lo, hi, n = None, None, SQ_PAGE
+            eids = square_rows(ctx, rid, None, None, SQ_PAGE)
         else:
-            lo, hi = rank.month_bounds(month)
-            n = SQ_MONTH_MOST
-        eids = square_rows(ctx, rid, lo, hi, n)
+            cuts = ctx.get("microblog.square-parts@1", [rid, month])
+            eids = square_rows(ctx, rid, *month_range(month, cuts, part), SQ_MONTH_PART)
+            parts = parts_nav(month, cuts, part, lambda i: rel + square_path(rid, month, i))
         months = ctx.get("microblog.square-months@1", rid)
         nav = " · ".join(f'<a href="{esc(rel + square_path(rid, m))}"'
                          f'{" aria-current=page" if m == month else ""}>{esc(m)}</a>' for m in months)
@@ -1132,17 +1174,18 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
         head = (f"<h2>{render.SQUARE} <a href=\"{esc(rel + square_path(rid))}\">{esc(name)}</a>"
                 + (f" · {esc(month)}" if month else "") + f"</h2>{about}{address}{pics}")
         body = "".join(feed_threads(ctx, eids, depth)) or "<p class=gone>Nothing here yet.</p>"
-        return head + body + (f"<nav class=square-months>{nav}</nav>" if len(months) > 1 or month else "")
+        return head + parts + body + parts + (f"<nav class=square-months>{nav}</nav>" if len(months) > 1 or month
+                                               else "")
 
-    @eng.rule("microblog.square-page@1", revision=2)
+    @eng.rule("microblog.square-page@1", revision=3)
     def square_page(ctx: Ctx, key):
-        """A square's page (its newest threads: key [room, None]) or a month's ([room, "YYYY-MM"])."""
-        rid, month = key
-        depth = 1 if month is None else 2  # (sq/<room>.html, sq/<room>/<month>.html)
+        """A square's page (its newest threads: key [room, None]) or a month's ([room, "YYYY-MM"(, part)])."""
+        rid, month, part = key[0], key[1], (key[2] if len(key) > 2 else 0)
+        depth = 1 if month is None else 2  # (sq/<room>.html, sq/<room>/<month>[-<part>].html)
         name = str((square_room(ctx, rid) or {}).get("name") or "")
-        title = site_me(ctx, month is None)["name"] + f" · {render.SQUARE} {name}"
-        return page(ctx, title, f"<div class=page>{square_body(ctx, rid, month, depth)}</div>", depth, "squares",
-                    month is None)
+        title = site_me(ctx, month is None)["name"] + f" · {render.SQUARE} {name}" + (f" · {month}" if month else "")
+        return page(ctx, title, f"<div class=page>{square_body(ctx, rid, month, depth, part)}</div>", depth,
+                    "squares", month is None)
 
     @eng.rule("microblog.squares-page@1")
     def squares_page(ctx: Ctx, _=None):
@@ -1162,6 +1205,8 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
         files = {square_path(rid): ["microblog.square-page@1", [rid, None]]}
         for m in ctx.get("microblog.square-months@1", rid):
             files[square_path(rid, m)] = ["microblog.square-page@1", [rid, m]]
+            for i in range(1, len(ctx.get("microblog.square-parts@1", [rid, m])) + 1):
+                files[square_path(rid, m, i)] = ["microblog.square-page@1", [rid, m, i]]
         return {"files": files}
 
     # --- routes: what a change can affect (shallow devices, design C.D) -----------------
