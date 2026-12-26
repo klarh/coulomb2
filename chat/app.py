@@ -59,10 +59,7 @@ class Chat:
         from .rooms import Rooms
 
         self.host, self.repo, self.me = host, host.repo, host.repo.iid
-        self.rooms = Rooms(self)
-        for part in host.parts:  # (a square's posts are another part's: its rooms hear of them, design C.SQ)
-            if hasattr(part, "on_room"):
-                part.on_room = self.rooms.note
+        self.rooms = Rooms(self)  # (a square's posts are another part's: it finds them here, design C.SQ)
         from .circles import CircleChats
 
         self.circle_chats = CircleChats(self)

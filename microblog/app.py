@@ -149,9 +149,7 @@ class Microblog:
         from .squares import Squares
 
         self.squares = Squares(self)
-        # (something of mine in a square was made, changed or deleted: (room, entity) -> its room's
-        # sequencer hears of it once it's published; chat's rooms, where chat is attached)
-        self.on_room = next((p.rooms.note for p in host.parts if hasattr(getattr(p, "rooms", None), "note")), None)
+
         self.fediverse = fediverse.Fediverse(self)  # (replies, likes and reposts from elsewhere: C.AP)
         locs = repo.authority.locations
         self.store.set_config("microblog.base_url", locs[0] if locs else None)
@@ -334,11 +332,23 @@ class Microblog:
         square = square or inherited
         if square is not None and self.squares.room(square) is None:
             raise ValueError("not a square that's been read here: join it first")
+        self._joined_square(square)
         return square
 
+    def _rooms(self):
+        """Chat's rooms, where chat is attached (looked up when needed: it's attached after this)."""
+        return next((p.rooms for p in self.host.parts if hasattr(getattr(p, "rooms", None), "note")), None)
+
+    def _joined_square(self, square: bytes | None):
+        """A square only looked at is read, not posted in (nor replied or reacted in)."""
+        rooms = self._rooms()
+        if square is not None and rooms is not None and square not in rooms.joined():
+            raise ValueError("join the square first")
+
     def _in_square(self, square: bytes | None, eid: bytes) -> bytes:
-        if square is not None and self.on_room is not None:
-            self.on_room(square, eid)
+        rooms = self._rooms()  # (its room's sequencer hears of it once it's published)
+        if square is not None and rooms is not None:
+            rooms.note(square, eid)
         return eid
 
     def article(self, title: str, text: str, images: list[tuple] = (), hints: dict | None = None,
@@ -454,6 +464,8 @@ class Microblog:
         if cid is not None:
             return self.circle_posts.react(cid, target, key, on)
         square = self.squares.of(target)  # (a reaction in a square: its readers read it there)
+        if on:
+            self._joined_square(square)
         rec = schema.react(target, key, room=square)
         mine = [e for e in self._mine("links", links_prefix("react", target), REACT)
                 if (e.record or {}).get("key") == rec["key"]]
@@ -1358,6 +1370,15 @@ class Microblog:
         self._moderate(card, eid)
         return card
 
+    def _site_of(self, iid: bytes) -> str | None:
+        """Someone's site: as noted, else as their identity says (held once anything of theirs is)."""
+        loc = self.engine.get("microblog.location@1", iid)
+        if loc:
+            return loc
+        env = self.store.envelope(iid)
+        return next((u for u in (env["auth"]["locations"] if env else []) if u.startswith(("https://", "http://"))),
+                    None)
+
     def _note_location(self, iid: bytes, fallback: str | None):
         """Where links to `iid`'s posts point: its own canonical location once
         we've verified its identity, else where we followed it."""
@@ -1836,7 +1857,8 @@ class Microblog:
         if sq is not None and (room := self.squares.room(sq)) is not None:  # (in a square: which, and as its team says)
             st = self.squares.standing(sq)
             out["square"] = {"id": object_text(sq), "name": str(room.get("name") or ""), "mod": me in st["mods"],
-                             "hidden": eid in st["hidden"]}
+                             "hidden": eid in st["hidden"],
+                             "at": self._site_of(owner_of(sq))}  # (where to look at it from)
         if not nested:
             out["counts"] = eng.get("microblog.counts@1", eid)
             out["thread"] = eng.get("microblog.tree-size@1", [eid, 0])  # (replies at every level)

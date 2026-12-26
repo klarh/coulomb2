@@ -1124,7 +1124,8 @@ class Profile(ChatAPI, MicroblogAPI, GalleryAPI):
         "mods" (the team but its owner: [{"identity", "name", "admin"}]), "banned", "people"
         (the team's to see: who has posted or said something), "static", "member", "members"}."""
         r = self.chat.rooms
-        if rid not in r.joined():
+        joined = rid in r.joined()
+        if not joined and rid not in r.peeking():
             raise ValueError("you're not in that square")
         rec = r.room(rid) or {}
         if rec and not rec.get("square"):
@@ -1147,7 +1148,15 @@ class Profile(ChatAPI, MicroblogAPI, GalleryAPI):
                 "banned": who(banned) if mod else [],
                 "people": who(set(r.people(rid)) - set(mods) - banned - {me}) if mod else [],
                 "static": static, "member": me in members, "members": who(members),
-                "shown": rid in self.app.squares_shown()}
+                "shown": rid in self.app.squares_shown(), "joined": joined}
+
+    @api(needs="read")
+    def peek_square(self, code: str) -> dict:
+        """Read a square without joining it, by its address (design C.SQ): this device reads it
+        until it's joined or not looked at for a week; {"id", "ready" (read already)}."""
+        r = self.chat.rooms
+        rid = r.peek(code)
+        return {"id": object_text(rid), "ready": r.room(rid) is not None}
 
     @api(needs="message")
     def join_square(self, code: str) -> dict:

@@ -816,10 +816,19 @@ class Social(Part):
     def _square(self, acct: Account, sess: Session, arg: str, query: dict) -> str:
         """A square's threads, newest first, with what to post in it (design C.SQ)."""
         sid = arg.split("/", 1)[0]
-        if not SQUARE_ID.fullmatch(sid) or sid not in {s["id"] for s in acct.p.squares()}:
-            return "<p class=err>Not a square you're in.</p>" + (
-                "<p class=muted>It may not have been read yet: try again after the next sync.</p>"
-                if SQUARE_ID.fullmatch(sid) else "")
+        if not SQUARE_ID.fullmatch(sid):
+            return "<p class=err>Not a square.</p>"
+        joined = sid in {s["id"] for s in acct.p.squares()}
+        if not joined:  # (looked at, from a link: read here without joining)
+            at = (query.get("at") or "").strip()
+            try:
+                ready = acct.p.peek_square(f"{at}#{sid}")["ready"] if at else bool(acct.p.square(sid)["ready"])
+            except ValueError:
+                return "<p class=err>Not a square you're in.</p>"
+            if not ready:
+                _read_now(acct, "looking at a square")
+                if not acct.p.square(sid)["ready"]:
+                    return "<p class=err>Its owner's site can't be read right now.</p>"
         before = query.get("before", "")
         if before and not re.fullmatch(r"[0-9a-f]+", before):
             before = ""
@@ -832,6 +841,11 @@ class Social(Part):
             return (cards or "<p class=muted>No older posts.</p>") + pager
         sq = v.get("square") or {}
         about = f"<p class=muted>{_e(sq['about'])}</p>" if sq.get("about") else ""
+        if not joined:
+            info = acct.p.square(sid)
+            head = (f"<h2>▢ {_e(info['name'])}</h2>{about}<p>"
+                    + button(sess, "squares/join", "Join", here, "primary", code=info["code"]) + "</p>")
+            return head + (cards or "<p class=muted>Nothing here yet.</p>") + pager
         return (about + self._compose(sess, here, square=sid, placeholder=f"Post in {sq.get('name') or 'the square'}")
                 + (cards or "<p class=muted>Nothing here yet.</p>") + pager)
 
@@ -1162,13 +1176,18 @@ def square_actions(acct, form: dict) -> dict:
 
 def _join_square(acct, code: str) -> dict:
     out = acct.p.join_square(code)
+    _read_now(acct, "reading a square")
+    return out
+
+
+def _read_now(acct, what: str):
+    """A sync now: its owner's site, then its log, so the square shows at once."""
     try:
-        acct.p.sync()  # (its owner's site, then its log: so the square shows at once)
+        acct.p.sync()
     except Exception as e:  # noqa: BLE001 -- the background sync tries again
         import sys
 
-        print(f"web: reading a square for {acct.name}: {e}", file=sys.stderr, flush=True)
-    return out
+        print(f"web: {what} for {acct.name}: {e}", file=sys.stderr, flush=True)
 
 
 def squares_html(acct, sess) -> str:
@@ -1231,13 +1250,14 @@ def square_people_html(acct, sess, sid: str) -> str:
     return (f"<h2>{_e(info['name'])}</h2>"
             + (f"<p class=muted>{_e(info['about'])}</p>" if info["about"] else "")
             + f"<p>Its address, to share: <code>{_e(info['code'])}</code></p>"
-            + _shown_html(acct, sess, info, here)
+            + (_shown_html(acct, sess, info, here) if info["joined"] else "")
             + f"<h2>Team</h2><p class=muted>The owner and admins name admins; every moderator names moderators. "
             "Taking someone off the team takes off whoever only they named.</p>"
             f"<ul class=members>{owner}{team}</ul>"
             + (f"<h2>People here</h2><ul class=members>{people}</ul>" if people else "")
             + (f"<h2>Banned</h2><ul class=members>{banned}</ul>" if banned else "")
-            + f"<p>{button(sess, 'squares/leave', 'Leave this square', '/app/spaces', 'danger', square=sid, confirm='Leave this square?')}</p>")
+            + (f"<p>{button(sess, 'squares/leave', 'Leave this square', '/app/spaces', 'danger', square=sid, confirm='Leave this square?')}</p>"
+               if info["joined"] else ""))
 
 
 def _shown_html(acct, sess, info: dict, here: str) -> str:
@@ -1343,7 +1363,9 @@ class Links(render.Links):
         return "/app/circle/" + urllib.parse.quote(c["circle"]["id"])
 
     def square(self, c):
-        return "/app/square/" + urllib.parse.quote(c["square"]["id"])
+        at = c["square"].get("at")
+        return "/app/square/" + urllib.parse.quote(c["square"]["id"]) + (
+            "?at=" + urllib.parse.quote(at, safe="") if at else "")
 
     def at_href(self, c):
         at = c.get("at") or {}

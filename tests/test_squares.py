@@ -111,7 +111,8 @@ def test_a_squares_posts_from_people_not_followed(town):
     assert feed(carol, rid) == ["my tomatoes are in #garden"] and bob.me not in carol.following()
     assert carol.view(["home"])["cards"] == []  # (Home is whom I follow: the square's posts stay in it)
     card = carol.view(["post", object_text(tomatoes)])["focus"]
-    assert card["square"] == {"id": object_text(rid), "name": "Gardening", "mod": False, "hidden": False}
+    assert card["square"] == {"id": object_text(rid), "name": "Gardening", "mod": False, "hidden": False,
+                              "at": world.url("alice")}
 
     # a reply stays in the square; a reaction too: everyone in it reads them
     reply = carol.post("what kind?", reply_to=tomatoes)
@@ -334,7 +335,16 @@ def _squares_on_the_web(server, html, re, Browser, card_of):
     _, page = c.get(f"/app/square/{sid}")
     assert "my tomatoes are in" in page
     pid = re.search(r'<article class="card[^"]*" id="p-([^"]+)"', page).group(1)
-    assert f'href="/app/square/{sid}">▢ Gardening' in card_of(page, pid) and "Hide for everyone" not in page
+    link = re.search(rf'href="(/app/square/{sid}\?at=[^"]+)">▢ Gardening', card_of(page, pid)).group(1)
+    assert "Hide for everyone" not in page
+    d = Browser(server)  # (someone not in it, from the post's link: it's read for them, to look at)
+    d.post("/app/signup", name="dave", password="correct horse dave")
+    _, seen = d.get(html.unescape(link))
+    assert "my tomatoes are in" in seen and ">Join</button>" in seen and "Post in Gardening" not in seen
+    _, seen = d.get(f"/app/square/{sid}")  # (looked at: read until joined, or a week)
+    assert "my tomatoes are in" in seen
+    d.post("/app/post", text="sneaky", square=sid, back=f"/app/square/{sid}")
+    assert "sneaky" not in d.get(f"/app/square/{sid}")[1]
     assert "my tomatoes are in" not in c.get("/app/")[1]  # (carol doesn't follow bob: it stays in the square)
     assert "Gardening" not in c.get("/app/messages")[1].split("<main")[1]  # (its chat is in the square)
     side = re.search(r"<header class='site app'[^>]*>.*?</header>", page, re.DOTALL).group(0)
@@ -365,6 +375,38 @@ def _squares_on_the_web(server, html, re, Browser, card_of):
     assert "hidden by its team" in page  # (bob is on the team now: he sees what it hid)
 
 
+def test_looking_at_a_square_without_joining_it(town):
+    from chat import rooms as rooms_mod
+
+    world, people = town
+    (_alice, ac), (bob, bc), _, (dave, dc) = people.values()
+    rid = ac.rooms.create("Gardening", "dirt and seeds", square=True)
+    publish(world, people, "alice")
+    bc.rooms.join(ac.rooms.code(rid))
+    bob.sync()
+    tomatoes = bob.post("my tomatoes are in", square=rid)
+    publish(world, people, "bob")
+
+    assert dc.rooms.peek(ac.rooms.code(rid)) == rid
+    dave.sync()
+    assert feed(dave, rid) == ["my tomatoes are in"]  # (read as if in it)
+    assert dc.rooms.squares() == [] and rid not in dc.rooms.joined()  # (not in it: not among my spaces)
+    with pytest.raises(ValueError, match="join the square first"):
+        dave.post("me too", square=rid)
+    with pytest.raises(ValueError, match="join the square first"):
+        dave.post("what kind?", reply_to=tomatoes)
+    with pytest.raises(ValueError, match="join the square first"):
+        dave.react(tomatoes, "🍅")
+
+    # a week not looked at: no longer read
+    world.clock.t += rooms_mod.PEEK_FOR_MS + 1
+    assert dc.rooms.peeking() == {}
+    assert dc.rooms.peek(ac.rooms.code(rid)) == rid  # (looked at again)
+    dc.rooms.join(ac.rooms.code(rid))  # (joined: in it, no longer only looked at)
+    assert dc.rooms.peeking() == {} and dc.rooms.squares() == [rid]
+    dave.post("me too", square=rid)
+
+
 # --- a square's pages on sites: read with no app ------------------------------------------------
 
 
@@ -375,7 +417,7 @@ def site_page(world, name, path):
 
 def test_a_square_has_pages_on_the_sites_that_show_it(town):
     world, people = town
-    (alice, ac), (bob, bc), (carol, cc), _ = people.values()
+    (alice, ac), (bob, _bc), (carol, _cc), _ = people.values()
     rid = ac.rooms.create("Gardening", "dirt and seeds", square=True)
     alice.show_square(rid)
     publish(world, people, "alice")

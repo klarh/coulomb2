@@ -104,7 +104,12 @@ SAY, REACT = "chat.say@1", "chat.react@1"
 MENTION_RE = re.compile(r"@(c1i[a-z2-7]{20,})")
 LISTED_FOR_MS = 3_600_000  # a listed room's verified name and about, kept this long
 JOINED = "chat.joined@1"  # {"room", "location"} in the box: the owner's site
-JOINED_ROOMS = "chat.rooms.joined"  # items config: the rooms I'm in (the rules' copy of the box's), sorted
+JOINED_ROOMS = "chat.rooms.joined"  # items config: the rooms read here (the box's, and those peeked at), sorted
+PEEKING = "chat.rooms.peeking"  # items config: [[room, its owner's site, when last looked at (ms)]]: rooms read
+# here without joining them (a square looked at: design C.SQ), this device's alone
+PEEK_FOR_MS = 7 * 86_400_000  # a room looked at is read this long after the last look
+PEEKS_MOST = 20  # rooms looked at, at most (the oldest go)
+PEEK_ENTRIES = 200  # a room looked at is read from this many of its log's newest pointers
 TEXT_MAX = 4000
 KEEP = 2000  # pointers a device keeps of each room
 PENDING_MS = 86_400_000  # a pointer to what isn't on its author's site yet: read them again this long
@@ -356,7 +361,7 @@ class Rooms:
 
     def code(self, rid: bytes) -> str:
         """What to share: the owner's site and the room (`join` takes it)."""
-        return f"{self.joined().get(rid) or ''}#{object_text(rid)}"
+        return f"{self.reading().get(rid) or ''}#{object_text(rid)}"
 
     @staticmethod
     def parse_code(code: str) -> tuple[bytes, str]:
@@ -373,7 +378,56 @@ class Rooms:
         rid, loc = self.parse_code(code)
         if rid not in self.joined():
             self._remember(rid, loc)
+        self.unpeek(rid)
         return rid
+
+    def peek(self, code: str) -> bytes:
+        """Read a room without joining it (a square looked at: design C.SQ): this device reads it
+        as it reads those it's in, from its log's newest pointers, until it's joined or not looked
+        at for a while (PEEK_FOR_MS). Nothing is said to its sequencer or written anywhere."""
+        rid, loc = self.parse_code(code)
+        if rid in self.joined():
+            return rid
+        kept = [x for x in self._peeks() if x[0] != rid]
+        self._kept().set_config(PEEKING, [*kept, [rid, loc, self.repo.clock()]][-PEEKS_MOST:])
+        self._cache = None
+        self._note_joined()
+        return rid
+
+    def unpeek(self, rid: bytes):
+        kept = self._peeks()
+        if any(x[0] == rid for x in kept):
+            self._kept().set_config(PEEKING, [x for x in kept if x[0] != rid] or None)
+            if rid not in self.joined():
+                self._kept().set_state(LOG, rid, None)
+            self._cache = None
+            self._note_joined()
+
+    def _peeks(self) -> list:
+        """The rooms looked at, not too long ago (what was read of those that were, let go)."""
+        items = self._kept()
+        now, kept, gone = self.repo.clock(), [], False
+        for x in items.config(PEEKING) or []:
+            if isinstance(x, list) and len(x) == 3 and isinstance(x[0], bytes) and isinstance(x[1], str) \
+                    and isinstance(x[2], int) and now - x[2] < PEEK_FOR_MS:
+                kept.append(x)
+            else:
+                gone = True
+                if isinstance(x, list) and x and isinstance(x[0], bytes) and x[0] not in self.joined():
+                    items.set_state(LOG, x[0], None)
+        if gone:
+            items.set_config(PEEKING, kept or None)
+            self._cache = None
+        return kept
+
+    def peeking(self) -> dict[bytes, str]:
+        """{room: its owner's site} of the rooms looked at and not joined."""
+        joined = self.joined()
+        return {rid: loc for rid, loc, _ in self._peeks() if rid not in joined}
+
+    def reading(self) -> dict[bytes, str]:
+        """{room: its owner's site} of every room read here: those I'm in, and those looked at."""
+        return {**self.peeking(), **self.joined()}
 
     def _remember(self, rid: bytes, loc: str):
         if self.repo.authority.box is None:
@@ -429,7 +483,7 @@ class Rooms:
     def members(self, rid: bytes) -> dict[bytes, str | None]:
         """Who's in a room with no sequencer: {iid: their site}."""
         out = dict(self.engine.get("room.members@1", rid))
-        out[owner_of(rid)] = self.joined().get(rid)
+        out[owner_of(rid)] = self.reading().get(rid)
         return out
 
     def add(self, rid: bytes, iid: bytes, location: str):
@@ -459,18 +513,18 @@ class Rooms:
 
     def _note_joined(self):
         """The rooms I'm in, for the rules (the box says: another device may have joined or left one)."""
-        self._kept().set_config(JOINED_ROOMS, sorted(self.joined()))
+        self._kept().set_config(JOINED_ROOMS, sorted(self.reading()))
 
     def mods(self, rid: bytes) -> dict[bytes, str | None]:
         """The owner, the admins and the moderators (coulomb.standing): {iid: their site}."""
         out = dict(self.engine.get("room.mods@1", rid))
-        out[owner_of(rid)] = self.joined().get(rid)
+        out[owner_of(rid)] = self.reading().get(rid)
         return out
 
     def admins(self, rid: bytes) -> dict[bytes, str | None]:
         """The owner and the admins: {iid: their site}."""
         out = dict(self.engine.get("room.standing@1", rid)["admins"])
-        out[owner_of(rid)] = self.joined().get(rid)
+        out[owner_of(rid)] = self.reading().get(rid)
         return out
 
     def is_square(self, rid: bytes) -> bool:
@@ -716,7 +770,7 @@ class Rooms:
         seq = self.store.change_seq()  # (the joined rooms are box records: a change is in the log)
         if self._cache is not None and self._cache[0] == seq and self._cache[1] == self._logs(self._cache[2]):
             return self._cache[3]
-        joined = self.joined()
+        joined = self.reading()
         readable: dict[bytes, list[bytes]] = {}
         for rid in joined:
             for i in self._readable(rid):
@@ -744,7 +798,7 @@ class Rooms:
         they say about a room counts however old it is), everyone else in a
         room's log only when the log says they said something (`quiet`)."""
         out: dict[bytes, Want] = {}
-        for rid, loc in self.joined().items():
+        for rid, loc in self.reading().items():
             loud = set(self.mods(rid)) | (set(self.members(rid)) if self.sequenced(rid) is False else set())
             out.setdefault(owner_of(rid), Want([loc]))
             for iid, locs in self._readable(rid).items():
@@ -761,7 +815,8 @@ class Rooms:
         room (to subscribe, then read)."""
         new_people: set[bytes] = set()
         dirty: set[bytes] = set()
-        for rid in self.joined():
+        reading = self.reading()
+        for rid in reading:
             room = self.room(rid)
             if room is None or not isinstance(room.get("sequencer"), dict):
                 continue  # (no log: its people are read every time, `wants`)
@@ -773,7 +828,7 @@ class Rooms:
             new_people |= added
             dirty |= {owner_of(i) for i, _ in self._log(rid)["pending"]}
         subs = subscriptions(self.store)
-        banned = {i for rid in self.joined() for i in self.moderation(rid)[1]}
+        banned = {i for rid in reading for i in self.moderation(rid)[1]}
         for iid in dirty - new_people - banned - {self.me}:
             if iid in subs:
                 try:
@@ -781,7 +836,7 @@ class Rooms:
                 except Exception as e:  # noqa: BLE001 -- one participant's site failing doesn't stop the rest
                     self._problem(f"reading {object_text(iid)[:16]}…: {e}")
         now = self.repo.clock()
-        for rid in self.joined():  # what's read now (or too old to wait for) isn't pending any more
+        for rid in reading:  # what's read now (or too old to wait for) isn't pending any more
             log = self._log(rid)
             left = [[i, at] for i, at in log["pending"]
                     if self.store.entity(i) is None and now - at < PENDING_MS and owner_of(i) != self.me]
@@ -798,6 +853,10 @@ class Rooms:
         log = self._log(rid)
         key = room["sequencer"]["key"]
         got = call(self.repo.dm._net(), room["sequencer"], "room_read", {"room": rid, "after": log["seq"]})
+        if log["seq"] == 0 and rid not in self.joined() and isinstance(got.get("head"), int) \
+                and got["head"] - (got.get("base") or 0) > PEEK_ENTRIES:  # (looked at: from its newest)
+            got = call(self.repo.dm._net(), room["sequencer"], "room_read",
+                       {"room": rid, "after": got["head"] - PEEK_ENTRIES})
         entries = got.get("entries") or []
         if not entries:
             return set()
