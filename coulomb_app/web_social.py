@@ -203,6 +203,8 @@ class Social(Part):
         if parts[0] == "edit" and arg:
             return page(sess, "Edit", acct.run(self._edit_form, acct, sess, arg, query))
         if parts[0] == "post" and arg:
+            if acct.run(self._section_of, acct, arg) == "gallery":  # (a picture post, from a tag's page)
+                return 303, {"Location": "/app/gallery/p/" + urllib.parse.quote(arg)}, b""
             return page(sess, "Post", acct.run(self._thread, acct, sess, arg))
         if parts[0] == "emoji" and arg:
             return page(sess, "React", acct.run(self._emoji, acct, sess, arg, query))
@@ -677,6 +679,18 @@ class Social(Part):
 
     def _viewer(self, acct: Account) -> tuple[bytes, set]:
         return _iid(acct.identity), acct.p.app.muted()
+
+    @staticmethod
+    def _section_of(acct: Account, eid: str) -> str | None:
+        """The part that draws a record the feed's lists hold (microblog.views.OTHER_PAGES), if not the feed."""
+        from microblog.views import OTHER_PAGES
+
+        try:
+            e = acct.p.app.store.entity(parse_object(eid))
+        except ValueError:
+            return None
+        other = OTHER_PAGES.get(((e.record or {}) if e is not None else {}).get("type"))
+        return other[0] if other else None
 
     def _thread(self, acct: Account, sess: Session, eid: str) -> str:
         app = acct.p.app

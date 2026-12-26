@@ -29,7 +29,17 @@ from microblog.look import FITS, FOCUS, ROLES, Key, Schema
 from microblog.render import site_header
 from microblog.schema import PRESENTATION, PROFILE
 from microblog.text import esc, render_text
-from microblog.views import CSP, HEADER, ME_NAME, ROBOTS
+from microblog.views import (
+    CSP,
+    HEADER,
+    ME_NAME,
+    OTHER_PAGES,
+    ROBOTS,
+    location_of,
+    shown_squares,
+    square_link,
+    tag_slug,
+)
 
 from . import schema
 from .circles import GalleryCircles, Sealed
@@ -86,6 +96,10 @@ nav.pager,nav.step{display:flex;justify-content:space-between;padding:1rem 0}nav
 def photo_path(eid: bytes) -> str:
     """A picture post's page, within gallery/."""
     return f"p/{object_text(eid)}.html"
+
+
+# (a picture post the site's tag pages list, as their #tags are the site's: linked to its page here)
+OTHER_PAGES[PHOTO] = ("gallery", lambda eid: "gallery/" + photo_path(eid))
 
 
 def _images(rec: dict) -> list[dict]:
@@ -988,7 +1002,7 @@ def make_engine(store, me: bytes, page_target: int = PAGE_TARGET) -> Engine:
         h = h if isinstance(h, dict) else {}
         return {"name": str(h.get("name") or ctx.get("gallery.name@1", me))[:80],
                 "bio": h["bio"][:400] if isinstance(h.get("bio"), str) else None, "articles": bool(h.get("articles")),
-                "top": bool(h.get("top"))}
+                "top": bool(h.get("top")), "squares": bool(h.get("squares"))}
 
     def shell(ctx: Ctx, title: str, depth: int, body: str, fresh: bool = False) -> str:
         """A gallery page: the site's own header (as its other sections' pages: Pictures is
@@ -998,7 +1012,7 @@ def make_engine(store, me: bytes, page_target: int = PAGE_TARGET) -> Engine:
         who = about_me(ctx, fresh)
         avatar = '<span class="avatar me av56" aria-hidden=true></span>'
         shown = ["posts", *(["articles"] if who["articles"] else []), *(["top"] if who["top"] else []), "pictures",
-                 "tags"]
+                 *(["squares"] if who["squares"] else []), "tags"]
         robots = ctx.config(ROBOTS, None)  # (my profile asks not to be indexed: coulomb.profiles)
         return (f'<!doctype html><html lang=en><meta charset=utf-8>'
                 f'<meta name=viewport content="width=device-width,initial-scale=1">'
@@ -1047,7 +1061,31 @@ def make_engine(store, me: bytes, page_target: int = PAGE_TARGET) -> Engine:
     def when(ms) -> str:
         return f"<time>{time.strftime('%Y-%m-%d', time.gmtime((ms or 0) / 1000))}</time>"
 
-    @eng.rule("gallery.photo-page@1", revision=1)
+    @eng.rule("gallery.location@1")
+    def location(ctx: Ctx, owner: bytes):
+        return location_of(ctx, me, owner)
+
+    @eng.rule("gallery.squares-shown@1")
+    def squares_shown(ctx: Ctx, _=None) -> list:
+        return shown_squares(ctx)
+
+    def text_html(ctx: Ctx, rec: dict, depth: int, tags: bool) -> str:
+        """A caption's or comment's words, linked as the site's posts are: #tags (a caption's: the
+        site's tag pages list it) to those pages, @mentions to whose site they meant (my own: its front page), +names to squares."""
+        rel = "../" * depth
+        at = at_map(rec)
+
+        def person(h: str):
+            iid = at.get(h)
+            return None if iid is None else rel + "index.html" if iid == me else ctx.get("gallery.location@1", iid)
+        names = square_refs.of(rec)
+        shown = ctx.get("gallery.squares-shown@1") if names else []
+        at_href = square_refs.href(person if at else None, {k: list(v) for k, v in names.items()},
+                                   lambda room, site: square_link(ctx, shown, room, site, depth))
+        return render_text(rec.get("text") or "", (lambda t: f"{rel}tag/{tag_slug(t)}.html") if tags else None,
+                           at_href=at_href)
+
+    @eng.rule("gallery.photo-page@1", revision=2)
     def photo_page(ctx: Ctx, eid: bytes):
         """A picture post's own page: every picture, the caption, reactions, and the comments
         held (mine and those of the people I follow)."""
@@ -1072,7 +1110,7 @@ def make_engine(store, me: bytes, page_target: int = PAGE_TARGET) -> Engine:
             sub = "".join(comment_html(r) for r in answers.get(c.id, []))
             return (f"<div class=comment id=c{object_text(c.id)[-12:]}><span class=who>"
                     f"{ME_NAME if c.owner == me else esc(ctx.get('gallery.name@1', c.owner))}</span> {when(c.created)}"
-                    f"{render_text(c.record.get('text') or '')}{reactions_html(ctx, c.id)}"
+                    f"{text_html(ctx, c.record, 2, False)}{reactions_html(ctx, c.id)}"
                     + (f"<div class=replies>{sub}</div>" if sub else "") + "</div>")
 
         comments = "".join(comment_html(c) for c in top)
@@ -1083,7 +1121,7 @@ def make_engine(store, me: bytes, page_target: int = PAGE_TARGET) -> Engine:
                 + (f'<a rel=next href="{esc(rel + "gallery/" + photo_path(older))}">older →</a>' if older else "")
                 + "</span></nav>")
         body = (f"{step}<article class=photo>{''.join(figs)}"
-                + (f"<div class=caption>{render_text(cap)}</div>" if cap.strip() else "")
+                + (f"<div class=caption>{text_html(ctx, rec, 2, True)}</div>" if cap.strip() else "")
                 + f"<p>{when(e.created if e else 0)}</p>{reactions_html(ctx, eid)}"
                 + (f"<section class=comments><h2>Comments</h2>{comments}</section>" if comments else "")
                 + "</article>")

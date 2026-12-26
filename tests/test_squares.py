@@ -310,7 +310,7 @@ def test_squares_on_the_web(tmp_path):
 
     from .test_hosted import Browser, Server, card_of
 
-    server = Server(tmp_path)
+    server = Server(tmp_path, apps=("social", "chat", "gallery"))
     try:
         _squares_on_the_web(server, html, re, Browser, card_of)
     finally:
@@ -388,6 +388,15 @@ def _squares_on_the_web(server, html, re, Browser, card_of):
     c.post("/app/post", text="come to +gardening", back="/app/")
     _, page = c.get("/app/")
     assert re.search(rf'<a class=square-ref href="/app/square/{sid}\?at=[^"]+">\+gardening</a>', page)
+
+    # a picture post's caption too; and on a tag's page, a picture post opens the gallery's page for it
+    from .test_hosted import PNG
+    c.post("/app/gallery/post", text="my plot +gardening #plots", alt="dirt", files=[("dot.png", PNG)])
+    _, page = c.get("/app/gallery")
+    pic = re.search(r"href='/app/gallery/p/([^'?]+)'", page).group(1)
+    _, page = c.get(f"/app/gallery/p/{pic}")
+    assert re.search(rf'<a class=square-ref href="/app/square/{sid}\?at=[^"]+">\+gardening</a>', page)
+    assert c.get(f"/app/post/{pic}")[1] == page
 
 
 def test_looking_at_a_square_without_joining_it(town):
@@ -535,3 +544,38 @@ def test_a_post_names_a_square_with_a_plus(town):
     # two squares answering to one name: neither is meant
     ac.rooms.create("gardening!", square=True)
     assert "squares" not in alice.store.entity(alice.post("see +gardening")).record
+
+
+def test_a_gallerys_pages_link_names_people_and_tags(town):
+    """The gallery's own pages link a caption's and a comment's +names, @mentions and #tags as the
+    site's posts do; the site's tag pages, which list picture posts too, link them to theirs."""
+    import gallery
+    from gallery import photo_path
+
+    from .test_look import png
+
+    world, people = town
+    (alice, ac), (bob, _bc), _, _ = people.values()
+    ga, gb = gallery.attach(alice.host), gallery.attach(bob.host)
+    rid = ac.rooms.create("Gardening", "dirt and seeds", square=True)
+    alice.show_square(rid)
+    publish(world, people, "bob")
+    alice.follow(bob.me, world.url("bob"))
+    bob.follow(alice.me, world.url("alice"))
+    pic = ga.post("my plot with @bob, +gardening #plots", [(png(4, 4), "image/png", "dirt")])
+    world.publish_app(alice, "alice")
+    bob.sync()
+    gb.comment(pic, "lovely, @alice")
+    world.publish_app(bob, "bob")
+    alice.sync()
+    world.publish_app(alice, "alice")
+
+    page = site_page(world, "alice", "gallery/" + photo_path(pic))
+    cap = page[page.index("<div class=caption>"):]
+    assert f'href="{world.url("bob")}">@bob</a>' in cap
+    assert f'<a class=square-ref href="../../sq/{object_text(rid)}.html">+gardening</a>' in cap  # (shown here)
+    assert '<a class=tag href="../../tag/plots.html">#plots</a>' in cap
+    assert 'href="../../index.html">@alice</a>' in page.split("class=comments")[1]  # (my own: my front page)
+    assert ">Squares</a>" in page[:page.index("<main")]  # (the site's tabs, Squares among them)
+    tag = site_page(world, "alice", "tag/plots.html")
+    assert f'href="../gallery/{photo_path(pic)}"' in tag and f"post/{object_text(pic)}" not in tag

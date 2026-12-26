@@ -1857,6 +1857,7 @@ class Microblog:
                                            reader=self.reader_look()),
                    at={h: identity_text(i) for h, i in (d.get("at") or {}).items()},
                    squares={k: [object_text(r), site] for k, (r, site) in (d.get("squares") or {}).items()},
+                   section=d.get("section"),
                    reply_to=object_text(d["reply_to"]) if d["reply_to"] else None,
                    embeds=[{**m, "id": object_text(m["id"]), "held": self.store.holds_object(m["id"])}
                            for m in d["embeds"]],

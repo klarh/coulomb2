@@ -4443,7 +4443,12 @@ and a picture post is not in the feed (2026-12-17, superseding the shared-record
   types of everyone followed, and has views for an app (`feed`: me and those followed, or one
   owner, newest first; `photo`: the images, reactions and comments with their answers). The site
   has the grid (`gallery/index.html`, `gallery/page/*`) and a page per post (`gallery/p/<id>.html`)
-  with its comments. `Profile` (`GalleryAPI`) exposes `photo_post`, `photo_edit`, `photo_comment`,
+  with its comments. A caption's and a comment's words are linked there as the site's posts'
+  are: @mentions to whose site they meant (`microblog.views.location_of`), +names to squares
+  (C.SQ), a caption's #tags to the site's tag pages. Those pages list picture posts too (their
+  `tag` links are the site's), linked to the gallery's page for each, and so does the app
+  (`/app/post/<id>` of a picture post goes to `/app/gallery/p/<id>`): a part registers the pages
+  of its records in `microblog.views.OTHER_PAGES`, so the microblog imports no part. `Profile` (`GalleryAPI`) exposes `photo_post`, `photo_edit`, `photo_comment`,
   `photo_react`, `photo_delete`, `photos` and `photo`, and renders every part on sync.
 - **On or off:** the hosted web app's parts are `social`, `chat` and `gallery`, set by `[web] apps`
   in the config or `--web-apps`; all three by default. With `gallery` the app has a Gallery tab

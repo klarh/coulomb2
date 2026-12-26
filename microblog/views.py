@@ -33,6 +33,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import typing
 from datetime import UTC, datetime
 from types import SimpleNamespace
 
@@ -120,6 +121,49 @@ def tag_slug(tag: str) -> str:
 
 
 when = render.when
+
+
+def location_of(ctx: Ctx, me: bytes, owner: bytes) -> str | None:
+    """Where `owner`'s site lives: our own base URL; for others, their own
+    canonical location as we verified it when syncing them (public, and
+    independent of whether our follow is public: App sets this config), or
+    else the location in our latest public follow record for them. (Any part's
+    engine over the account's store: the gallery's pages link people too.)"""
+    if owner == me:
+        return ctx.config("microblog.base_url")
+    known = ctx.config("microblog.location:" + owner.hex())
+    if isinstance(known, str) and known.startswith("https://"):
+        return known
+    for k, _ in reversed(ctx.range("links", *prefix_range(links_prefix("follow", owner)), owner=me)):
+        e = ctx.entity(entity_of_key(k))
+        if e and e.live and e.record and e.record.get("type") == FOLLOW:
+            locs = e.record.get("locations")
+            if isinstance(locs, list) and locs and isinstance(locs[0], str) and locs[0].startswith("https://"):
+                return locs[0]
+    return None
+
+
+def square_room(ctx: Ctx, rid: bytes) -> dict | None:
+    e = ctx.entity(rid)
+    rec = e.record if e is not None and e.live else None
+    return rec if rec and rec.get("type") == ROOM and rec.get("square") else None
+
+
+def shown_squares(ctx: Ctx) -> list:
+    """The squares this site has pages for (SQUARES_SHOWN), those whose record is held."""
+    return [r for r in ctx.config(SQUARES_SHOWN) or [] if isinstance(r, bytes) and square_room(ctx, r)]
+
+
+def square_link(ctx: Ctx, shown: list, room: bytes, site: str, depth: int) -> str:
+    """A +name on a page `depth` deep: the square's page on this site, if it shows it; else its
+    owner's site's (coulomb.square_refs keeps that site with the name)."""
+    return (_rel(depth) if room in shown else site) + square_path(room)
+
+
+# Pages of records another part draws, which the microblog's lists still hold (a picture post
+# tagged #sea is on the site's tag page for #sea): {record type: (section, its path in the site)}.
+# The part fills it in (gallery: its picture posts' pages), so the microblog imports no part.
+OTHER_PAGES: dict[str, tuple[str, typing.Callable[[bytes], str]]] = {}
 
 
 def _rel(depth: int) -> str:
@@ -213,22 +257,7 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
 
     @eng.rule("microblog.location@1")
     def location(ctx: Ctx, owner: bytes):
-        """Where `owner`'s site lives: our own base URL; for others, their own
-        canonical location as we verified it when syncing them (public, and
-        independent of whether our follow is public: App sets this config), or
-        else the location in our latest public follow record for them."""
-        if owner == me:
-            return ctx.config("microblog.base_url")
-        known = ctx.config("microblog.location:" + owner.hex())
-        if isinstance(known, str) and known.startswith("https://"):
-            return known
-        for k, _ in reversed(ctx.range("links", *prefix_range(links_prefix("follow", owner)), owner=me)):
-            e = ctx.entity(entity_of_key(k))
-            if e and e.live and e.record and e.record.get("type") == FOLLOW:
-                locs = e.record.get("locations")
-                if isinstance(locs, list) and locs and isinstance(locs[0], str) and locs[0].startswith("https://"):
-                    return locs[0]
-        return None
+        return location_of(ctx, me, owner)
 
     def site_me(ctx: Ctx, fresh: bool = False) -> dict:
         """Who the site is, as its pages say ({"name", "bio", "articles", "gallery"}: App sets
@@ -254,14 +283,19 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
 
     def post_href(ctx: Ctx, eid: bytes, depth: int) -> str | None:
         owner = owner_of(eid)
+        path = post_path(eid)
+        if OTHER_PAGES:  # (a record another part draws: its page there)
+            e = ctx.entity(eid)
+            other = OTHER_PAGES.get((e.record or {}).get("type")) if e is not None else None
+            path = other[1](eid) if other else path
         if owner == me:
-            return _rel(depth) + post_path(eid)
+            return _rel(depth) + path
         base = ctx.get("microblog.location@1", owner)
-        return base + post_path(eid) if base else None  # assumes the same app layout
+        return base + path if base else None  # assumes the same app layout
 
     # --- cards --------------------------------------------------------------------------
 
-    @eng.rule("microblog.card-data@1", revision=6)
+    @eng.rule("microblog.card-data@1", revision=7)
     def card_data(ctx: Ctx, eid: bytes):
         """What a post (or article, or repost) card shows, independent of where it's shown:
         the static pages render it as HTML (`card@1`), the app natively.
@@ -292,7 +326,8 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
                 "reply_name": (ME_NAME if owner_of(parent) == me else
                                ctx.get("microblog.profile@1", owner_of(parent))["name"]) if parent else None,
                 "quote": first_oid(e.record, "quote"), "web": web_of(e.record), "room": room_of(e.record),
-                "squares": {k: list(v) for k, v in square_refs.of(e.record).items()}}
+                "squares": {k: list(v) for k, v in square_refs.of(e.record).items()},
+                **({"section": OTHER_PAGES[e.record["type"]][0]} if e.record.get("type") in OTHER_PAGES else {})}
 
     @eng.rule("microblog.counts@1", revision=5)
     def counts(ctx: Ctx, eid: bytes):
@@ -419,10 +454,7 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
             return avatar_html(self.ctx, c["_owner"], self.depth)
 
         def square_ref(self, room: bytes, site: str) -> str | None:
-            """A +name: the square's page here, if this site shows it; else its owner's site's."""
-            if room in self.ctx.get("microblog.squares-shown@1"):
-                return _rel(self.depth) + square_path(room)
-            return site + square_path(room)
+            return square_link(self.ctx, self.ctx.get("microblog.squares-shown@1"), room, site, self.depth)
 
         def square(self, c):
             """A square's page: this site's, if it shows the square; else its owner's site's."""
@@ -1040,15 +1072,9 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
 
     # --- squares (design C.SQ): the ones this site shows, from what it holds of them -----
 
-    def square_room(ctx: Ctx, rid: bytes) -> dict | None:
-        e = ctx.entity(rid)
-        rec = e.record if e is not None and e.live else None
-        return rec if rec and rec.get("type") == ROOM and rec.get("square") else None
-
     @eng.rule("microblog.squares-shown@1")
     def squares_shown(ctx: Ctx, _=None) -> list:
-        """The squares this site has pages for (SQUARES_SHOWN), those whose record is held."""
-        return [r for r in ctx.config(SQUARES_SHOWN) or [] if isinstance(r, bytes) and square_room(ctx, r)]
+        return shown_squares(ctx)
 
     def square_where(ctx: Ctx, rid: bytes) -> str | None:
         """A square's page on its owner's site (its owner's site shows it, unless they chose not to)."""
