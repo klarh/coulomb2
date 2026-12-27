@@ -1561,7 +1561,7 @@
       if (f.type === "checkbox" || f.type === "radio" ? f.checked !== f.defaultChecked
         : f.type === "file" ? f.files && f.files.length : f.value !== f.defaultValue) return true;
     }
-    return $$("select").some(s => [...s.options].some(o => o.selected !== o.defaultSelected));
+    return $$("select").some(dirty);
   }
   function upToDate() {
     if (!newer || newer === BUILD) return;
@@ -1573,6 +1573,31 @@
   function serverBuild(b) {
     if (b && BUILD && b !== BUILD) { newer = b; upToDate(); }
   }
+  // The app with no server: a newer copy on its site (the device says, /events "update"). Taken
+  // when no one's busy and the page is out of sight (it takes a while: the device starts again),
+  // once a version; meanwhile a bar offers it.
+  let siteNewer = null;
+  function siteUpdate(v) {
+    if (!v || !window.coulombStatic) return;
+    siteNewer = v;
+    try { if (sessionStorage.getItem(RELOADED) === v) return; } catch { return; }
+    if (!$(".update-bar")) {
+      const bar = document.createElement("div");
+      bar.className = "update-bar";
+      bar.setAttribute("role", "status");
+      bar.innerHTML = "<span>New version</span><button type=button data-reload-app>Reload</button>";
+      document.body.append(bar);
+    }
+    if (document.hidden) siteUpToDate();
+  }
+  function siteUpToDate() {
+    if (!siteNewer || !window.coulombStatic) return;
+    try { if (sessionStorage.getItem(RELOADED) === siteNewer) return; } catch { return; }
+    if (engaged() || typing() || $(".zoom") || $("[data-wait=device]") || String(getSelection() || "").trim()) return;
+    try { sessionStorage.setItem(RELOADED, siteNewer); } catch { return; }
+    coulombStatic.reloadApp();
+  }
+  document.addEventListener("visibilitychange", () => { if (document.hidden) siteUpToDate(); });
   document.addEventListener("focusout", () => setTimeout(upToDate, 0));  // (left a field: maybe nothing's busy now)
   document.addEventListener("visibilitychange", () => { if (document.hidden) upToDate(); });
 
@@ -1610,6 +1635,7 @@
         else if (got.devices && $("[data-wait=device]")) refresh();
         seen = {chat: got.chat, posts: got.posts};
         serverBuild(got.build);
+        siteUpdate(got.update);
       }
     }
     return {

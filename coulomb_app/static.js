@@ -179,6 +179,7 @@
     reloadApp();
   });
   const reloadButton = "<p><button type=button data-reload-app>Reload the app</button></p>";
+  window.coulombStatic = {reloadApp};  // (app.js: a newer copy on the site, taken when no one's busy)
 
   // --- starting ---------------------------------------------------------------------------
 

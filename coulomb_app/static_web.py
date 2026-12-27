@@ -56,6 +56,7 @@ from .webpage import (
 SYNC_EVERY_S = 20  # a page open: fetch what's new this often
 IDLE_SYNC_S = 120  # (the tab hidden: the browser slows the worker anyway)
 RETRY_S = (5, 300)  # publishing that failed: tried again after this, doubling
+UPDATE_S = 600  # how often a running copy looks at its site's version.json for a new bundle
 BATCH_S = (10, 60)  # changes published once quiet this long, or once the first has waited this long
                     # (each publish to GitHub is a commit and a Pages build: a few posts, one of each)
 
@@ -311,6 +312,10 @@ def _handle_fetch(url: str, most: int) -> bytes | None:
     return data if status == 200 and len(data) <= most else None
 
 
+def _short(bundle: str) -> str:
+    return bundle.removeprefix("coulomb-").removesuffix(".zip")[:8]
+
+
 def _iso(t: float) -> str:
     import datetime
 
@@ -445,6 +450,8 @@ class StaticWeb(Web):
         publish what's pending (retrying with backoff). {"wrote": something
         changed on disk, "synced": how many new}."""
         now = time.time() if now is None else now
+        if self.bundle and self.here:  # (a new copy on the site: open pages are told, app.js)
+            self._site_now(UPDATE_S)
         st = self.state()
         if st == "waiting":  # (the grant arrives with a sync: then the device is set up)
             acct = self.accounts["me"]
@@ -580,6 +587,8 @@ class StaticWeb(Web):
         for part in self.parts:
             part.watching(acct, query)
         out = {**acct.versions, "unread": acct.unread, "unseen": acct.unseen, "dots": acct.dots}
+        if self.update():
+            out["update"] = self.update()
         if query.get("c") == "devices":
             out["devices"] = len(acct.p.device_requests()) or int(self.joined)
             self.joined = False
@@ -847,26 +856,36 @@ class StaticWeb(Web):
         except (HttpError, FetchError, OSError) as e:  # (the site's status says what's wrong with the repository)
             print(f"static: Pages for {d['repo']}: {e}", file=sys.stderr)
 
-    def _version_line(self) -> str:
-        """The running version, at the foot of the opening screens; and the site's, when it has
-        another (this browser hasn't the new one yet). The site's is looked at once a minute."""
-        def short(name):
-            return name.removeprefix("coulomb-").removesuffix(".zip")[:8]
-        if not self.bundle:
-            return ""
+    def _site_now(self, older_than: float) -> str | None:
+        """The bundle the site's version.json lists (looked at again when what's known is older
+        than `older_than` seconds): None offline, or for a copy that doesn't say."""
         at, site = self._site_bundle
-        if self.here and time.time() - at > 60:
+        if self.here and time.time() - at > older_than:
             from .deploy import manifest_of
             from .static_build import MANIFEST
 
             try:
                 files = manifest_of(self.fetch_url(self.here + MANIFEST)).get("files") or []
                 site = next((f for f in files if f.startswith("coulomb-") and f.endswith(".zip")), None)
-            except Exception:  # noqa: BLE001 -- offline, or not a copy that says: the running one only
+            except Exception:  # noqa: BLE001 -- offline: the running one only
                 site = None
             self._site_bundle = (time.time(), site)
-        other = f" · on the site: {_e(short(site))}" if site and site != self.bundle else ""
-        return (f"<p class='muted version'>Version {_e(short(self.bundle))}{other}</p>"
+        return site
+
+    def update(self) -> str | None:
+        """A newer copy on the site than the one running (its bundle, shortened), for open pages to
+        reload onto when no one's busy (app.js)."""
+        site = self._site_bundle[1]
+        return _short(site) if self.bundle and site and site != self.bundle else None
+
+    def _version_line(self) -> str:
+        """The running version, at the foot of the opening screens; and the site's, when it has
+        another (this browser hasn't the new one yet). The site's is looked at once a minute."""
+        if not self.bundle:
+            return ""
+        site = self._site_now(60)
+        other = f" · on the site: {_e(_short(site))}" if site and site != self.bundle else ""
+        return (f"<p class='muted version'>Version {_e(_short(self.bundle))}{other}</p>"
                 "<p><button type=button data-reload-app>Reload the app</button></p>")
 
     def _welcome_static(self, st: str, back: str = "/app/", query: dict | None = None) -> str:

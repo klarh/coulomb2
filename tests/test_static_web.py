@@ -882,6 +882,17 @@ def test_the_opening_screen_says_its_version(tmp_path):
     site["files"] = ["coulomb-9a8b7c6d5e4f.zip"]
     w._site_bundle = (0.0, None)  # (a minute later)
     assert "Version 734c3d9c · on the site: 9a8b7c6d" in get(w, "/app/")
+    # a running copy notices by itself (its tick, every UPDATE_S): open pages are told (/events)
+    site["files"] = ["coulomb-734c3d9ca9c9.zip"]
+    w._site_bundle = (0.0, None)
+    w.tick()
+    assert w.update() is None
+    site["files"] = ["coulomb-fedcba987654.zip"]
+    w.tick()
+    assert w.update() is None  # (not looked at again yet)
+    w._site_bundle = (0.0, w._site_bundle[1])  # (UPDATE_S later)
+    w.tick()
+    assert w.update() == "fedcba98"
 
 
 def test_check_now_and_an_approval_not_yet_published(tmp_path, monkeypatch):

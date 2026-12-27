@@ -3924,6 +3924,9 @@ LIVE_CSS = (  # (app.js's: a toast for what happened, "New posts", a message on 
     "body.chat-app .msg{max-width:min(80%,44rem)}"
     "@media(min-width:56rem){body.app.chat-app{display:grid;grid-template-rows:minmax(0,1fr)}"
     "body.app.chat-app>main{height:100%}}"
+    ".update-bar{position:fixed;bottom:.75rem;left:50%;transform:translateX(-50%);display:flex;gap:.6rem;"
+    "align-items:center;background:var(--card);border:1px solid var(--line);border-radius:.5rem;"
+    "padding:.35rem .5rem .35rem .8rem;z-index:10;font-size:.9rem}"  # (the static app: app.js siteUpdate)
     # this device's display (display.js: classes on <html>, chosen in Settings → App)
     "html.dw-narrow main{max-width:34rem}html.dw-wide main{max-width:58rem}html.dw-full main{max-width:none}"
     "html.ds-small{font-size:15px}html.ds-large{font-size:18px}html.ds-larger{font-size:20px}"
