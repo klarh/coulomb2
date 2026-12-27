@@ -261,7 +261,7 @@ def test_cold_builder_from_checkpoint(world):
     alice.delete(posts[3])
     world.build_publish(alice, "alice")
     ci = Repo.join(world.tmp / "devices" / "ci", alice.iid, alice.envelope_bytes, "ci", clock=world.clock)
-    key = SigningKey.generate()
+    key = SigningKey(SigningKey.generate().seed, *alice.sign_spec)  # (the identity's kind of key)
     alice.grant_publisher(key.public)
     world.publish(alice, "alice")
     ci.keys["publisher"] = key.seed
