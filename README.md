@@ -707,8 +707,11 @@ To run each part where it's cheapest:
   A router takes the connections and starts N workers. Each signed-in account is held by one
   worker at a time, recorded in the shared store (`coulomb.placement`), and its requests go there.
   Everything else (sites, inboxes, push) any worker serves. A worker that stops is started again,
-  and its accounts move to another once its heartbeat lapses (15 s). Not yet with the aggregation
-  roles, nor across machines.
+  and its accounts move to another once its heartbeat lapses (15 s). The aggregation roles
+  (`heads`, `query`, `cache`) keep their state in one process, so one worker holds them the
+  same way and their requests go there; another takes them over when it stops. The web pages
+  on each worker then read every site here themselves for Everyone and search. Not yet across
+  machines.
 
 Phones and browsers can be woken by their platform instead of a mailbox: Web Push is always on
 (the VAPID key is in `/.well-known/coulomb.json`), APNs with `--apns-key KEY.p8 --apns-key-id …

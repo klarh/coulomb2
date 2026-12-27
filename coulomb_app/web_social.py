@@ -86,8 +86,9 @@ class Social(Part):
         # with this server's own query service, Everyone and people not followed come from it
         # (across servers, for those who consented); else a directory reads every site here
         agg = getattr(web, "aggregator", None)
+        # (one of several workers: only one runs them, so each reads every site itself instead)
         self.engine = next((s.agg for s in web.roles.values() if s.kind == "query"), None) \
-            if agg and agg.get("query") else None
+            if agg and agg.get("query") and web.worker is None else None
         # (one of several workers: a directory of its own, each reading every site; coulomb.placement)
         folder = "_directory" if web.worker is None else f"_directory-{web.worker}"
         self.directory = None if self.engine else Directory(web.base / folder, web.host, web.fetcher,

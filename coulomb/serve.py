@@ -378,6 +378,8 @@ def _respond(roles, method, path, body, headers, web, info):
         return web.handle(method, full, body, headers or {})  # (with its query: the emoji picker's search)
     if method == "OPTIONS":
         return 204, dict(CORS), b""
+    if (elsewhere := _agg_elsewhere(roles, path)) is not None:
+        return elsewhere
     host = roles.get("/host")
     if info is None and isinstance(host, Host):  # (in-process callers: what main() would say, less the web)
         info = server_info(roles, host.base_url, any(getattr(s, "open", False) for s in roles.values()))
@@ -1810,7 +1812,7 @@ def main(argv=None):  # pragma: no cover -- a server entry point
         for name in a.invite if a.worker_id in (None, "1") else ():
             print(f"\ninvite for {name}:\n{invite_for(roles, a.public_url, name)}",
                   flush=True)
-    web = None
+    web, place = None, None
     if a.web:
         from coulomb_app.hosted import Web
 
@@ -1825,9 +1827,9 @@ def main(argv=None):  # pragma: no cover -- a server entry point
                 from .placement import Bus, Placement
 
                 kv = roles["/host"].kv
-                extra["placement"] = Placement(kv, a.worker_id, "unix:" + a.listen_unix,
-                                               Path(web_dir(a)) / "_owners",
-                                               sites="unix:" + a.sites_unix if a.sites_unix else None)
+                extra["placement"] = place = Placement(kv, a.worker_id, "unix:" + a.listen_unix,
+                                                       Path(web_dir(a)) / "_owners",
+                                                       sites="unix:" + a.sites_unix if a.sites_unix else None)
                 extra["bus"] = Bus(kv, a.worker_id)
             from coulomb_app.hosted import PUBLISH_DELAY_S
             from coulomb_app.mail import from_config as mail_from_config
@@ -1848,9 +1850,18 @@ def main(argv=None):  # pragma: no cover -- a server entry point
         except ValueError as e:
             raise SystemExit(f"coulomb-serve: --web-apps: {e}") from None
         print(f"\nin a browser (no app needed): {a.public_url}app/", flush=True)
+    if a.worker_id and web is None:  # (a worker without a web front end: still one the router knows)
+        from .placement import Placement
+
+        place = Placement(roles[next(iter(roles))].kv, a.worker_id, "unix:" + a.listen_unix,
+                          Path(a.listen_unix).parent, sites="unix:" + a.sites_unix if a.sites_unix else None)
+        place.start()
     agg = next((s.agg for s in roles.values() if s.kind in AGG_ROLES), None)
     if agg is not None:
-        agg.start()
+        if place is not None:  # (one of several workers: whichever holds it aggregates; the others send it there)
+            AggHolder(place, agg).start()
+        else:
+            agg.start()
         print(f"\naggregating: {len(agg.trusted.explicit)} trusted, "
               f"{len(agg.trusted.hops['seeds']) if agg.trusted.hops else 0} seeds, {len(agg.trusted.lists)} lists "
               f"(identities that consented only)", flush=True)
@@ -1861,11 +1872,6 @@ def main(argv=None):  # pragma: no cover -- a server entry point
     if a.dev:
         print(f"\ndev server: everything is in {a.dev} (delete it to start over). More invites:\n"
               f"  coulomb-serve invite NAME --dev {a.dev}", flush=True)
-    if a.worker_id and web is None:  # (a worker without a web front end: still one the router knows)
-        from .placement import Placement
-
-        Placement(roles[next(iter(roles))].kv, a.worker_id, "unix:" + a.listen_unix, Path(a.listen_unix).parent,
-                  sites="unix:" + a.sites_unix if a.sites_unix else None).start()
     serve(roles, a.host, a.port, (a.tls_cert, a.tls_key) if a.tls_cert else None, web, info,
           _listen(a.sites_listen) if a.sites_listen and not a.worker_id else None,
           a.trust_proxy or bool(a.worker_id), a.listen_unix, a.sites_unix)
@@ -1901,11 +1907,71 @@ def settings_problem(a) -> str | None:
     return None
 
 
+AGG_HELD = "~aggregate"  # (the aggregation roles' placement name: no account's, which has no "~")
+AGG_PATHS = ("/heads", "/query", "/cache", "/c/")  # (what the router sends to the worker that holds them)
+
+
+class AggHolder:
+    """With --workers: the aggregation roles keep their state in one process, so one worker
+    holds them (`placement`, as it holds an account) and runs them; the others answer their
+    requests 421 with the holder (`elsewhere`), which the router follows. Whichever worker
+    claims it after the holder stops starts them there."""
+
+    def __init__(self, place, agg):
+        self.place, self.agg, self.held = place, agg, False
+        agg.gate = self
+
+    def owner(self) -> str | None:
+        from .placement import owner_of
+
+        return owner_of(self.place.kv, AGG_HELD)
+
+    def tick(self) -> bool:
+        from .placement import NotOwner
+
+        if not self.held:
+            try:
+                self.place.claim(AGG_HELD)
+            except NotOwner:
+                return False
+            self.held = True
+            self.agg.start()
+            print(f"coulomb-serve: worker {self.place.worker} aggregates", flush=True)
+        return True
+
+    def start(self):
+        import threading
+
+        from .placement import BEAT_S
+
+        def loop():
+            while True:
+                try:
+                    self.tick()
+                except Exception as e:  # noqa: BLE001 -- the next beat tries again
+                    print(f"coulomb-serve: aggregation: {e}", flush=True)
+                time.sleep(BEAT_S)
+
+        self.tick()
+        threading.Thread(target=loop, name="aggregate-holder", daemon=True).start()
+
+
+def _agg_elsewhere(roles: dict, path: str):
+    """An aggregation request to a worker that doesn't hold them: 421, and who does."""
+    if not path.startswith(AGG_PATHS):
+        return None
+    svc = roles.get("/cache") if path.startswith("/c/") else roles.get("/" + path.strip("/"))
+    gate = getattr(getattr(svc, "agg", None), "gate", None)
+    if gate is None or gate.held:
+        return None
+    from .placement import OWNER_HEADER
+
+    return 421, {"Content-Type": "text/plain", OWNER_HEADER: gate.owner() or ""}, b"held elsewhere"
+
+
 def _workers_problem(a) -> str | None:
     if not a.store.startswith(("sqlite:///", "postgres://", "postgresql://")):
         return "coulomb-serve: --workers needs a store they share on disk: --store sqlite:///... (or --dev)"
-    if any(r.strip() in AGG_ROLES for r in a.roles.split(",")):
-        return "coulomb-serve: the aggregation roles run in one process: not with --workers yet"
     if not 1 <= a.workers <= 64:
         return "coulomb-serve: --workers is 1 to 64"
     return None

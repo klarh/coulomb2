@@ -255,3 +255,74 @@ def test_the_router_sends_requests_to_the_holder(kv, tmp_path):
     assert all(x.endswith(b"a") for x in anyone)  # (b said "a has it": sent on there)
     assert got[0][0] == "a" and b"X-Forwarded-For: 127.0.0.1" in got[0][1] and b"6.6.6.6" not in got[0][1]
     assert [n for n, _ in got] == ["a", "b", "a", "b", "a"]  # (alice's straight to a; the others via b)
+
+
+def test_one_worker_holds_the_aggregation_roles(kv, tmp_path):
+    """--workers with aggregation: one worker holds them (as it holds an account) and runs them;
+    the others answer their requests 421 with the holder; another takes over when it stops."""
+    from types import SimpleNamespace
+
+    from coulomb.serve import AggHolder, _agg_elsewhere
+
+    now = [0.0]
+    started = []
+
+    def worker(name):
+        place = Placement(kv, name, "unix:/" + name, tmp_path / "locks", clock=lambda: now[0])
+        agg = SimpleNamespace(start=lambda: started.append(name))
+        return place, AggHolder(place, agg), {"/query": SimpleNamespace(kind="query", agg=agg),
+                                              "/cache": SimpleNamespace(kind="cache", agg=agg)}
+
+    pa, ha, ra = worker("a")
+    _pb, hb, rb = worker("b")
+    assert ha.tick() and not hb.tick() and started == ["a"]  # (a got there first: only a runs them)
+    assert _agg_elsewhere(ra, "/query") is None and _agg_elsewhere(rb, "/app/") is None
+    status, headers, _ = _agg_elsewhere(rb, "/query")
+    assert status == 421 and headers["X-Coulomb-Owner"] == "a"
+    assert _agg_elsewhere(rb, "/c/abc/x.cbor")[0] == 421
+
+    # a stops: its lease lapses; b takes them and starts them
+    pa.release("~aggregate")
+    assert hb.tick() and started == ["a", "b"] and _agg_elsewhere(rb, "/query") is None
+    assert hb.tick() and started == ["a", "b"]  # (once)
+
+
+def test_the_router_sends_aggregation_to_its_holder(kv, tmp_path):
+    from coulomb.router import Router
+
+    kv.putc("place", "w/a", {"address": "unix:/a", "sites": None}, 60_000)
+    kv.putc("place", "w/b", {"address": "unix:/b", "sites": None}, 60_000)
+    kv.putc("place", "a/~aggregate", {"owner": "b", "epoch": 1})
+    r = Router(kv)
+    r._choose = lambda ids: "a"
+    assert r.pick("~aggregate") == ("b", "unix:/b") and r.pick(None) == ("a", "unix:/a")
+
+    # over sockets: /query to b, whatever the cookie says; /app/ to anyone
+    got = []
+
+    async def main():
+        async def worker(name, path):
+            async def h(rd, wr):
+                got.append((name, (await rd.readuntil(b"\r\n\r\n")).split(b" ")[1]))
+                wr.write(b"HTTP/1.0 200 OK\r\nContent-Length: 0\r\n\r\n")
+                await wr.drain()
+                wr.close()
+            return await asyncio.start_unix_server(h, path)
+
+        socks = {w: str(tmp_path / f"{w}.sock") for w in "ab"}
+        for w, s in socks.items():
+            kv.putc("place", "w/" + w, {"address": "unix:" + s, "sites": None}, 60_000)
+        servers = [await worker(w, s) for w, s in socks.items()]
+        srv = await asyncio.start_server(r.handle, "127.0.0.1", 0)
+        port = srv.sockets[0].getsockname()[1]
+        for path in (b"/query", b"/app/", b"/c/x/y"):
+            rd, wr = await asyncio.open_connection("127.0.0.1", port)
+            wr.write(b"GET " + path + b" HTTP/1.1\r\nHost: x\r\nCookie: coulomb_session=nobody.t\r\n\r\n")
+            await rd.read()
+            wr.close()
+        srv.close()
+        for s in servers:
+            s.close()
+
+    asyncio.run(main())
+    assert got == [("b", b"/query"), ("a", b"/app/"), ("b", b"/c/x/y")]

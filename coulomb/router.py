@@ -28,6 +28,8 @@ BUFFER_MAX = 1024 * 1024  # (a request body kept, to send again to another worke
 IDLE_S = 60  # (for a request's head; a response may take longer: long polls)
 RESPONSE_S = 300
 COOKIES = (b"__Host-coulomb_session", b"coulomb_session")
+AGG_HELD = "~aggregate"  # (serve.AGG_HELD: who holds the aggregation roles, as an account's holder)
+AGG_PATHS = (b"/heads", b"/query", b"/cache", b"/c/")
 _HOP = {b"connection", b"keep-alive", b"proxy-connection", b"te", b"upgrade"}
 
 
@@ -101,7 +103,9 @@ class Router:
         n = int(raw_n) if raw_n.isdigit() else 0  # (not a length: the worker says so; nothing more is read)
         body = await asyncio.wait_for(reader.readexactly(n), IDLE_S) if n <= BUFFER_MAX else None
 
-        target = self.pick(_account(names.get(b"cookie", b"")), sites)
+        path = request.split(b" ")[1] if request.count(b" ") >= 2 else b""
+        held = AGG_HELD if not sites and path.startswith(AGG_PATHS) else None  # (the aggregation roles' worker)
+        target = self.pick(held or _account(names.get(b"cookie", b"")), sites)
         for attempt in (0, 1):
             if target is None:
                 writer.write(_plain(503, b"no worker is running"))
