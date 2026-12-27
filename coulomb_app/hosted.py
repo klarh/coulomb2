@@ -72,7 +72,7 @@ from coulomb.mentions import written as written_handles
 from coulomb.moderation import ModerationError
 from coulomb.placement import OWNER_HEADER, NotOwner
 from coulomb.serve import PEER, hosted_invite, server_info
-from coulomb.services import Push
+from coulomb.services import Push, ServiceError
 from coulomb.transport import MirrorFetcher, polling
 from coulomb.vault import Vault, VaultError, write_atomic
 from microblog import render
@@ -215,6 +215,8 @@ PRIVATE_OPS = {"lease": "_op_lease", "chunks": "_op_chunks", "feed": "_op_feed",
 MOVED = {"profile": "/app/settings/profile", "devices": "/app/settings/devices"}  # (old settings pages)
 
 
+WEB_POSTS = ("post", "article", "elsewhere", "gallery/post", "gallery/comment")  # (counted: "web.posts")
+NOT_UPLOADS = ("archive/import",)  # (its files aren't counted against "web.media": a whole account moving in)
 CARD_ROUTES = ("post", "elsewhere")  # (the actions that post about a page elsewhere: its card read first)
 
 
@@ -1444,12 +1446,48 @@ class Web:
                     acct.publish_soon(self.publish_delay)  # (saved: it goes out after the page is served)
             return out
 
-        if route in CARD_ROUTES and not acct.page_device and not (cid and self._done_before(acct.name, cid)):
+        again = bool(cid and self._done_before(acct.name, cid))
+        taken = [] if again else self._take_web(acct, route, files)  # (posts an hour, uploads a day)
+        if route in CARD_ROUTES and not acct.page_device and not again:
             _card_first(acct, form)  # (the page a link post is about, read here: the account's thread never waits on it)
-        got = acct.run(act)
+        try:
+            got = acct.run(act)
+        except Exception:
+            self._give_back(acct, taken)  # (it didn't happen: not counted)
+            raise
         if whose[route] is not None:
             whose[route].acted(route, form, acct)
         return 303, {"Location": acted(got, msg, form, sess)}, b""
+
+    def _limits_of(self, acct: Account):
+        mod = self.host.mod if self.host is not None else None
+        return (mod.limits, acct.p.app.me) if mod is not None and acct.pid else (None, None)
+
+    def _take_web(self, acct: Account, route: str, files: list) -> list[tuple[str, int]]:
+        """Count what a web action writes against the account's limits (design C.Q.9): a post
+        against "web.posts" (an hour), what it uploads against "web.media" (a day); refused past
+        them (LimitError, shown). [(attribute, how much)], to give back if the action fails."""
+        lim, me = self._limits_of(acct)
+        if lim is None:
+            return []
+        taken: list[tuple[str, int]] = []
+        try:
+            if route in WEB_POSTS:
+                lim.take(me, "web.posts")
+                taken.append(("web.posts", 1))
+            n = 0 if route in NOT_UPLOADS else sum(len(f[2]) for f in files)
+            if n:
+                lim.take(me, "web.media", n)
+                taken.append(("web.media", n))
+        except Exception:
+            self._give_back(acct, taken)
+            raise
+        return taken
+
+    def _give_back(self, acct: Account, taken: list[tuple[str, int]]):
+        lim, me = self._limits_of(acct)
+        for name, n in taken:
+            lim.give_back(me, name, n)
 
     def security_txt(self) -> str:
         """/.well-known/security.txt (RFC 9116): whom to tell about a security problem here."""
@@ -1571,6 +1609,16 @@ class Web:
         mod = self.host.mod
         if mod is None:
             return
+        me = acct.p.app.me
+
+        def keep_cap() -> int | None:  # (what it keeps of others' here: at most its "web.keep" limit)
+            from coulomb import keep
+            from coulomb.limits import UNLIMITED
+
+            v = mod.limits.value(me, "web.keep")
+            return None if v == UNLIMITED else max(1, v // keep.MB)
+
+        acct.p.repo.store.keep_cap = keep_cap
 
         def withheld(oid: bytes) -> str | None:
             did = mod.withheld_object(oid) or mod.withheld_room(oid)
@@ -2326,8 +2374,11 @@ class Web:
         except ValueError as e:
             return again(str(e))
         if raw is None:
-            if not self.host.open_signup:
-                return again("This server needs an invite to sign up: ask whoever runs it.")
+            mod = self.host.mod
+            try:  # (open sign-up: bounded per hour, per address a day, and by the server's budget)
+                self.host.take_signup(mod.source_of(current_peer.get()) if mod is not None else None)
+            except ServiceError as e:
+                return again(str(e))
             try:
                 raw = self.host.invite(name)
             except ValueError as e:

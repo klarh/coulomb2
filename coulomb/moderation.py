@@ -75,6 +75,10 @@ SOURCE_BLOCK_DAYS = 30  # (addresses change hands: a block lapses)
 KEEP_DAYS = 365
 
 
+ZERO = bytes(32)
+HASHES_MAX = 1000  # (the log's entry hashes in one answer)
+
+
 class ModerationError(ValueError):
     pass
 
@@ -166,14 +170,24 @@ class Moderation:
 
     # --- invites ----------------------------------------------------------------------------
 
-    def invite(self, actor: bytes | None, host, name: str | None, ttl_ms: int, note: str = "") -> bytes:
+    def invite(self, actor: bytes | None, host, name: str | None, ttl_ms: int, note: str = "",
+               groups: list[str] | tuple = ()) -> bytes:
         """A new invite code from `host` (coulomb.host.Host), made by `actor`
         (None: the operator), and the log's entry for it. Owners and admins make
         as many as they like; an account hosted here, as many a month as its
-        "invites.month" limit gives it (coulomb.limits)."""
+        "invites.month" limit gives it (coulomb.limits). `groups`: limits groups the
+        account it makes joins (an invite with more room: staff who set limits only)."""
         note = (note or "").strip()
         if len(note) > NOTE_MAX:
             raise ModerationError(f"a note is at most {NOTE_MAX} characters")
+        groups = list(dict.fromkeys(groups or ()))
+        if groups:
+            if actor is not None and not self.can(actor, "limits"):
+                raise ModerationError("only staff make invites that put the account in groups")
+            from .limits import EVERYONE, NEW
+
+            if any(g in (EVERYONE, NEW) or self.limits.group(g) is None for g in groups):
+                raise ModerationError("there's no such group")
         counted = actor is not None and not self.can(actor, "invite")
         if counted:
             from .limits import LimitError
@@ -187,13 +201,14 @@ class Moderation:
             except LimitError as e:
                 raise ModerationError(str(e)) from None
         try:
-            code = host.invite(name, ttl_ms, by=actor, note=note or None)
+            code = host.invite(name, ttl_ms, by=actor, note=note or None, groups=groups)
         except ValueError:
             if counted:
                 self.limits.give_back(actor, "invites.month")
             raise
         self._log(actor, "invite", {"kind": "invite", "name": name}, note,
-                  ref=hashlib.sha256(code).hexdigest()[:16], until=self.clock() + ttl_ms)
+                  ref=hashlib.sha256(code).hexdigest()[:16], until=self.clock() + ttl_ms,
+                  **({"groups": [self.limits.group(g)["name"] for g in groups]} if groups else {}))
         return code
 
     def revoke_invite(self, actor: bytes | None, host, ref: str, note: str = "") -> dict:
@@ -498,7 +513,9 @@ class Moderation:
                     **{k: v for k, v in extra.items() if v is not None}}
             entry = self.key.sign_struct("moderation-log", body)
             if self.kv.addc(NS, f"log/{body['seq']:012d}", entry):
-                self.kv.putc(NS, "loghead", {"seq": body["seq"], "hash": hashlib.sha256(encode(entry)).digest()})
+                h = hashlib.sha256(encode(entry)).digest()
+                acc = head.get("acc") if "acc" in head or head["seq"] == 0 else self._acc_upto(head["seq"])
+                self.kv.putc(NS, "loghead", {"seq": body["seq"], "hash": h, "acc": accumulate(acc or ZERO, h)})
                 self._index_entry(entry)
                 return
         raise ModerationError("the log is busy; try again")
@@ -544,17 +561,82 @@ class Moderation:
             return list(reversed([e for _, e in self.kv.scanc(NS, "log/", after=f"log/{after:012d}", limit=limit)]))
         return [e for _, e in self.kv.scanc(NS, "log/", after=f"log/{after:012d}", limit=limit)]
 
+    # --- the head others keep (design: the moderation log) --------------------------------------------------
+
+    def _acc_upto(self, seq: int) -> bytes:
+        """The accumulator after entry `seq`, from the entries (a log from before it was kept)."""
+        acc = ZERO
+        for _, e in self.kv.scanc(NS, "log/", limit=seq):
+            acc = accumulate(acc, hashlib.sha256(encode(e)).digest())
+        return acc
+
+    def head(self) -> dict:
+        """The log's head as anyone may keep it: {"seq", "acc", "at", "sig"}, signed (domain
+        `moderation-head`). `acc` folds in every entry's hash in turn, so a later head shows it
+        extends this one from the hashes between (`hashes`), without the entries themselves; a
+        log rewritten before `seq` can't, and two heads at one seq are proof of it."""
+        cur = self.kv.getc(NS, "loghead") or {"seq": 0}
+        kept = self.kv.getc(NS, "headsig")
+        if kept is not None and kept["seq"] == cur["seq"]:
+            return kept
+        acc = cur.get("acc") or (self._acc_upto(cur["seq"]) if cur["seq"] else ZERO)
+        signed = self.key.sign_struct("moderation-head", {"seq": cur["seq"], "acc": acc, "at": self.clock()})
+        self.kv.putc(NS, "headsig", signed)
+        return signed
+
+    def hashes(self, after: int, limit: int = HASHES_MAX) -> list[bytes]:
+        """The hashes of entries after seq `after`, in order (what nobody but staff may read
+        stays in the entries: a hash shows nothing of them)."""
+        limit = max(0, min(limit, HASHES_MAX))
+        return [hashlib.sha256(encode(e)).digest()
+                for _, e in self.kv.scanc(NS, "log/", after=f"log/{after:012d}", limit=limit)]
+
     def verify_log(self) -> tuple[bool, int]:
         """(whether every entry is signed by this server and chained to the one
         before, unbroken from the first; how many entries)."""
-        prev, n = bytes(32), 0
+        prev, acc, n = bytes(32), ZERO, 0
         for _, e in self.kv.scanc(NS, "log/"):
             n += 1
             if e.get("seq") != n or e.get("prev") != prev or not verify_struct(self.key.public, "moderation-log", e):
                 return False, n
             prev = hashlib.sha256(encode(e)).digest()
+            acc = accumulate(acc, prev)
         head = self.kv.getc(NS, "loghead") or {"seq": 0, "hash": bytes(32)}
-        return head["seq"] == n and head["hash"] == prev, n
+        signed = self.kv.getc(NS, "headsig")  # (the last head handed out: what others may hold)
+        return (head["seq"] == n and head["hash"] == prev and head.get("acc", acc) == acc
+                and (signed is None or signed["seq"] != n or signed["acc"] == acc)), n
+
+
+def accumulate(acc: bytes, entry_hash: bytes) -> bytes:
+    """The accumulator after one more entry."""
+    return hashlib.sha256(b"coulomb-moderation-acc\0" + acc + entry_hash).digest()
+
+
+def check_head(key: bytes, new: dict, kept: dict | None, hashes: Callable[[int], list[bytes]]) -> dict:
+    """Check a server's new log head (`head`) against the one kept from before, fetching the
+    hashes between with `hashes(after)`; returns the head to keep. Raises ModerationError when
+    it isn't signed by `key`, goes backwards, or doesn't extend the one kept (the log was
+    rewritten): then `kept` and `new`, both signed, are the evidence."""
+    for h in (new, kept):
+        if h is not None and not (isinstance(h.get("seq"), int) and isinstance(h.get("acc"), bytes)
+                                  and verify_struct(key, "moderation-head", h)):
+            raise ModerationError("that head isn't signed by this server")
+    if kept is None:
+        return new
+    if new["seq"] < kept["seq"]:
+        raise ModerationError(f"the log went back from {kept['seq']} entries to {new['seq']}")
+    acc, seq = kept["acc"], kept["seq"]
+    while seq < new["seq"]:
+        got = hashes(seq)[:new["seq"] - seq]
+        if not got or not all(isinstance(x, bytes) and len(x) == 32 for x in got):
+            raise ModerationError(f"no hashes after entry {seq}")
+        for x in got:
+            acc = accumulate(acc, x)
+        seq += len(got)
+    if acc != new["acc"]:
+        raise ModerationError(f"the log was rewritten: its head at {new['seq']} doesn't extend the one at "
+                              f"{kept['seq']}")
+    return new
 
 
 def parse_subject(text: str, host=None) -> tuple[str, bytes]:

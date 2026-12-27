@@ -16,7 +16,18 @@ from typing import TYPE_CHECKING
 
 from coulomb.host import invite_link
 from coulomb.ids import identity_text, parse_identity
-from coulomb.limits import EVERYONE, NEAR, UNLIMITED, LimitError, parse, show, size
+from coulomb.limits import (
+    EVERYONE,
+    NEAR,
+    NEW,
+    PER_WORD,
+    THIS,
+    UNLIMITED,
+    LimitError,
+    parse,
+    show,
+    size,
+)
 from coulomb.mentions import short_id
 from coulomb.moderation import ModerationError
 
@@ -128,11 +139,11 @@ class LimitsPages:
         out = []
         for e in lim.near(name):
             limit = lim.value(e["iid"], name)
-            if name == "host.bytes":
+            if name in ("host.bytes", "host.files"):
                 got = self.host._site_of(e["iid"])
                 if got is None:
                     continue
-                used = got[1].get("bytes", 0)
+                used = got[1].get("bytes", 0) if name == "host.bytes" else self.host.files_of(*got)
             else:
                 used = lim.used(e["iid"], name) if a.per else e["used"]
             if not (e["refused"] or lim.close(used, limit)):
@@ -151,7 +162,7 @@ class LimitsPages:
             refused = sum(1 for r in rows if r["refused"])
             bits = [f"{full} at the limit"] if full else []
             bits += [f"{len(rows) - full} near it"] if len(rows) > full else []
-            bits += [f"{refused} refused this month"] if refused else []
+            bits += [f"{refused} refused this month"] if refused else []  # (counted by month whatever the period)
             parts.append(f"<li>{_e(a.label)}: {', '.join(bits)}</li>")
         if not parts:
             return "<h2>Near their limits</h2><p class=muted>No account is near any of its limits.</p>"
@@ -162,7 +173,7 @@ class LimitsPages:
                "more, or refused by one this month (a site too full for a write, invites used up).</p>")
         for a in self.lim.attrs.values():
             rows = self._near(a.name)
-            when = " this month" if a.per else ""
+            when = " " + THIS[a.per] if a.per else ""
             body = "".join(
                 f"<tr><td>{self._who(r['iid'])}</td><td>{_e(show(a, r['used']) if a.kind == 'bytes' else str(r['used']))}"
                 f"{when}</td><td>{_e(show(a, r['limit']))}</td>"
@@ -189,6 +200,15 @@ class LimitsPages:
                     f"<p class=muted>Blank: the server's default ({defaults}).</p>")
         else:
             out += f"<h2>Everyone</h2><p>{self._summary(every['attrs'])}</p>"
+        new = lim.group(NEW)
+        if admin:
+            out += (f"<h2>New accounts</h2><form method=post action=/app/admin/limits/new>{csrf(sess)}"
+                    f"<input type=hidden name=back value={HOME}>"
+                    f"<label>For their first <input name=days type=number min=1 max=365 value={new['days']}> days"
+                    f"</label>{self._inputs(new['attrs'], 'as Everyone')}<button>Save</button></form>"
+                    "<p class=muted>In place of Everyone's, where set.</p>")
+        elif new["attrs"]:
+            out += f"<h2>New accounts</h2><p>First {new['days']} days: {self._summary(new['attrs'])}</p>"
         rows = "".join(
             f"<tr><td><a href='{HOME}/group/{g['id']}'>{_e(g['name'])}</a></td><td>{self._summary(g['attrs'])}</td>"
             f"<td>{lim.size_of(g['id'])}</td></tr>" for g in lim.groups())
@@ -213,7 +233,7 @@ class LimitsPages:
 
     def _group(self, me: bytes | None, sess: Session, gid: str, after: str | None) -> str | None:
         g = self.lim.group(gid)
-        if g is None or gid == EVERYONE:
+        if g is None or gid in (EVERYONE, NEW):
             return None
         here = f"{HOME}/group/{gid}"
         out = f"<p><a href={HOME}>Limits</a> · <a href='/app/admin/log?about={gid.encode().hex()}'>History</a></p>"
@@ -262,8 +282,11 @@ class LimitsPages:
             now = ""
             if a.name == "host.bytes" and use is not None:
                 now = f"{size(use['bytes'])} used"
+            elif a.name == "host.files" and use is not None:
+                now = f"{use['files']:,} kept"
             elif a.per:
-                now = f"{lim.used(iid, a.name)} used this month"
+                used = lim.used(iid, a.name)
+                now = f"{size(used) if a.kind == 'bytes' else used} used {THIS[a.per]}"
             where = {"override": "its own", "default": "server default"}.get(source, source)
             rows += (f"<tr><td>{_e(a.label)}</td><td><b>{_e(show(a, value))}</b></td><td>{_e(now)}</td>"
                      f"<td class=muted>{_e(where)}</td></tr>")
@@ -303,6 +326,13 @@ class LimitsPages:
 
         def everyone():
             lim.edit_group(me, EVERYONE, None, self._values(form), form.get("reason", ""))
+
+        def new_accounts():
+            try:
+                days = int(form.get("days", ""))
+            except ValueError:
+                raise LimitError("an account is new for 1 to 365 days") from None
+            lim.edit_group(me, NEW, None, self._values(form), form.get("reason", ""), days=days)
 
         def edit():
             lim.edit_group(me, form.get("group", ""), form.get("name", ""), self._values(form), form.get("reason", ""))
@@ -344,6 +374,7 @@ class LimitsPages:
 
         return {
             "admin/limits/everyone": (everyone, "Saved."),
+            "admin/limits/new": (new_accounts, "Saved."),
             "admin/limits/group-new": (lambda: lim.make_group(me, form.get("name", ""), self._values(form),
                                                               form.get("reason", "")), "Group made."),
             "admin/limits/group-edit": (edit, "Saved."),
@@ -374,10 +405,15 @@ class LimitsPages:
                 limit = "no limit" if use["limit"] is None else size(use["limit"])
                 pct = f" ({100 * use['bytes'] // use['limit']}%)" if use["limit"] else ""
                 out += f"<tr><td>{_e(a.label)}</td><td>{size(use['bytes'])} used of {limit}{pct}</td></tr>"
+            elif a.name == "host.files":
+                if use is not None and v is not None:
+                    out += f"<tr><td>{_e(a.label)}</td><td>{use['files']:,} of {_e(show(a, v))}</td></tr>"
             elif a.per and v not in (None, 0):
-                left = "unlimited" if v == UNLIMITED else f"{max(0, v - self.lim.used(me, a.name))} left this month"
-                out += f"<tr><td>{_e(a.label)}</td><td>{_e(left)} <span class=muted>({_e(show(a, v))} a month)" \
-                       f"</span></td></tr>" if v != UNLIMITED else f"<tr><td>{_e(a.label)}</td><td>unlimited</td></tr>"
+                n = max(0, v - self.lim.used(me, a.name)) if v != UNLIMITED else 0
+                left = f"{size(n) if a.kind == 'bytes' else n} left {THIS[a.per]}"
+                out += f"<tr><td>{_e(a.label)}</td><td>{_e(left)} <span class=muted>({_e(show(a, v))} " \
+                       f"{PER_WORD[a.per]})</span></td></tr>" if v != UNLIMITED else \
+                    f"<tr><td>{_e(a.label)}</td><td>unlimited</td></tr>"
             elif not a.per and v is not None:
                 out += f"<tr><td>{_e(a.label)}</td><td>{_e(show(a, v))}</td></tr>"
         out += "</table>"

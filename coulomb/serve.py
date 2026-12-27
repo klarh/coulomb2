@@ -68,6 +68,9 @@ command line win; relative paths are from the file's folder):
     [host]
     open_signup = false
     quota_mb = 1024
+    signups_hour = 100          # open sign-ups an hour (0: no bound)
+    signups_source_day = 3      # open sign-ups a day from one address
+    budget_mb = 0               # open sign-up closes once the sites keep this much together (0: no budget)
 
     [web]
     enabled = true
@@ -704,7 +707,8 @@ CONFIG = {
          "owners": ("owner", list),
          "trust_proxy": ("trust_proxy", bool), "workers": ("workers", int)},
     "host": {"open_signup": ("open_signup", bool), "quota_mb": ("quota_mb", int), "cdn": ("cdn", str),
-             "relay_followers": ("relay_followers", int)},
+             "relay_followers": ("relay_followers", int), "signups_hour": ("signups_hour", int),
+             "signups_source_day": ("signups_source_day", int), "budget_mb": ("budget_mb", int)},
     "web": {"enabled": ("web", bool), "dir": ("web_dir", str), "remember_days": ("web_remember_days", int),
             "apps": ("web_apps", list), "browser_device": ("web_browser_device", bool),
             "public": ("web_public", bool), "noindex": ("web_noindex", bool),
@@ -963,6 +967,13 @@ def parse_args(argv=None):
     p.add_argument("--web-pyodide", metavar="URL", default=None,
                    help="where --web-browser-device pages load Pyodide from (a URL ending in /; default: jsDelivr, its files checked against pinned hashes)")
     p.add_argument("--quota-mb", type=int, default=1024, help="bytes per site on the content host, in MB")
+    p.add_argument("--signups-hour", type=int, default=100, metavar="N",
+                   help="with --open-signup: sign-ups without an invite an hour on this server (0: no bound)")
+    p.add_argument("--signups-source-day", type=int, default=3, metavar="N",
+                   help="with --open-signup: sign-ups without an invite a day from one address (0: no bound)")
+    p.add_argument("--budget-mb", type=int, default=0, metavar="MB",
+                   help="with --open-signup: sign-up without an invite closes once the sites here keep this "
+                        "much together; invites still work (0: no budget)")
     p.add_argument("--relay-followers", type=int, default=1, metavar="N",
                    help="the head relay also carries a site elsewhere that names it once N accounts here "
                         "follow it (0: only this server's sites)")
@@ -1138,6 +1149,8 @@ def build(a) -> dict[str, Service]:
                                  a.apns_topic, a.fcm_account and Path(a.fcm_account).read_text())
     out = make_roles(server_key(a), kv, fetcher, roles, tenants, a.open, public_url=a.public_url, agg=agg,
                      quota=a.quota_mb * 1024 * 1024, open_signup=a.open_signup, sites_url=a.sites_url or None,
+                     signups_hour=a.signups_hour, signups_source_day=a.signups_source_day,
+                     budget=a.budget_mb * 1024 * 1024 or None,
                      bucket=bucket, platforms=platforms, owners=_owners(a.owner), cdn=cdn,
                      copy=a.sites_copy, cache_bytes=getattr(a, "sites_cache_mb", 16) * 1024 * 1024)
     fetcher.roles = out
@@ -1262,7 +1275,7 @@ def _admin(argv, spools: list) -> int:
     if argv[0] == "mod":
         p.add_argument("what", choices=["staff", "grant", "revoke", "act", "lift", "decisions", "reports", "log",
                                          "verify", "reindex", "purge-source", "unblock-source", "sources",
-                                         "recount", "limits", "everyone"])
+                                         "recount", "limits", "everyone", "head"])
         p.add_argument("args", nargs="*", help="grant ID ROLE | revoke ID | act ACTION SUBJECT | lift DECISION | "
                                                "purge-source SOURCE | unblock-source SOURCE | recount [SITE] | "
                                                "limits SITE | everyone [LIMIT VALUE]")
@@ -1361,6 +1374,9 @@ def _mod(host: Host, a) -> int:
             ok, n = mod.verify_log()
             print(f"{n} entries: " + ("intact" if ok else "BROKEN (altered, or out of order)"))
             return 0 if ok else 1
+        elif a.what == "head":
+            h = mod.head()
+            print(f"{h['seq']} entries, head {h['acc'].hex()}")
         elif a.what == "reindex":
             print(f"{host.reindex()} files indexed, {mod.index_log()} log entries")
         elif a.what == "recount":
@@ -1687,6 +1703,62 @@ def tune_process():  # pragma: no cover -- the process's own limits
         pass
 
 
+def check_log(argv) -> int:
+    """`coulomb-serve check-log URL FILE`: check another server's moderation log still extends
+    the head kept in FILE (its first run keeps one), and keep the new one. Run it now and then:
+    a log rewritten since is reported, with both signed heads as the evidence."""
+    import argparse
+    import json
+
+    from .codec import decode, encode
+    from .ids import unb32
+    from .moderation import ModerationError, check_head
+    from .services import ServiceError, call
+    from .transport import FetchError, public_fetch
+
+    p = argparse.ArgumentParser(prog="coulomb-serve check-log")
+    p.add_argument("url", help="the server's address (https://...)")
+    p.add_argument("file", help="where its head is kept between runs")
+    a = p.parse_args(argv[1:])
+    base = a.url.rstrip("/") + "/"
+    try:
+        status, _h, body = public_fetch("GET", base + WELL_KNOWN.lstrip("/"), {}, None)
+        info = json.loads(body) if status == 200 else None
+        if not info or not info.get("roles", {}).get("host"):
+            print(f"{base}: no host there")
+            return 2
+        svc = {"url": info["roles"]["host"], "key": unb32(info["key"])}
+
+        def net(url, data):
+            st, _hh, out = public_fetch("POST", url, {"Content-Type": "application/cbor"}, data)
+            if st != 200:
+                raise FetchError(f"{url}: HTTP {st}")
+            return out
+
+        new = call(net, svc, "log_head")
+        if new is None:
+            print(f"{base}: keeps no moderation log")
+            return 2
+        path = Path(a.file)
+        kept = decode(path.read_bytes()) if path.exists() else None
+        if kept is not None and kept.get("key") != svc["key"]:
+            print(f"{base}: its key changed since the head kept (a new server, or a different one)")
+            return 1
+        got = check_head(svc["key"], new, kept and kept["head"],
+                         lambda after: call(net, svc, "log_hashes", {"after": after}))
+    except ModerationError as e:
+        print(f"{base}: {e}")
+        return 1
+    except (FetchError, ServiceError, OSError, ValueError, KeyError) as e:
+        print(f"{base}: couldn't check: {e}")
+        return 2
+    tmp = path.with_suffix(".tmp")
+    tmp.write_bytes(encode({"key": svc["key"], "head": got, "url": base}))
+    tmp.replace(path)
+    print(f"{base}: {got['seq']} entries" + (f", extending the {kept['head']['seq']} kept" if kept else ", kept"))
+    return 0
+
+
 def main(argv=None):  # pragma: no cover -- a server entry point
     import sys
 
@@ -1700,6 +1772,8 @@ def main(argv=None):  # pragma: no cover -- a server entry point
         raise SystemExit(data(argv))
     if argv and argv[0] == "stats":
         raise SystemExit(stats(argv))
+    if argv and argv[0] == "check-log":
+        raise SystemExit(check_log(argv))
     if argv and argv[0] == "upgrade":
         raise SystemExit(upgrade_cmd(argv))
     a = parse_args(argv)

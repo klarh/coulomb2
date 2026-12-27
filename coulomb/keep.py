@@ -83,6 +83,13 @@ def _home(store):
         return None
 
 
+def cap(store) -> int | None:
+    """The most, in MB, the device may keep of each kind limited by size (None: no ceiling): a
+    hosted web account's server sets one (`store.keep_cap`: its "web.keep" limit, design C.Q.9)."""
+    got = getattr(store, "keep_cap", None)
+    return got() if callable(got) else got
+
+
 def policy(store) -> dict:
     home = _home(store)
     got = (home.config(POLICY) if home is not None else store.state(POLICY)) or {}
@@ -90,6 +97,11 @@ def policy(store) -> dict:
     for k in out:
         if isinstance(got.get(k), dict):
             out[k].update({f: v for f, v in got[k].items() if f in ("days", "mb")})
+    most = cap(store)
+    if most is not None:  # (the server's ceiling: the device's own setting, as far as it goes)
+        for k in kinds(store):
+            if k.sizes:
+                out[k.name]["mb"] = most if out[k.name]["mb"] is None else min(out[k.name]["mb"], most)
     return out
 
 

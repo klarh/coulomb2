@@ -23,6 +23,8 @@ Configured from the environment:
   COULOMB_OPEN          "1": any identity listing this server may enroll
   COULOMB_OPEN_SIGNUP   "1": the content host takes anyone
   COULOMB_QUOTA_MB      bytes per site, in MB (default 1024)
+  COULOMB_SIGNUPS_HOUR, COULOMB_SIGNUPS_SOURCE_DAY, COULOMB_BUDGET_MB
+                        open sign-up bounds (100, 3, 0: as coulomb-serve's --signups-hour ...)
   COULOMB_SITES_URL     the sites' own address (with COULOMB_SITES_S3)
   COULOMB_SITES_S3      https://ENDPOINT/BUCKET[/PREFIX]: the sites in object
                         storage (keys in COULOMB_S3_KEY, COULOMB_S3_SECRET)
@@ -85,6 +87,9 @@ def roles_from_env(env=os.environ) -> tuple[dict, dict]:
     roles = make_roles(key, kv, fetcher, names, (), is_open, public_url=public,
                        quota=int(env.get("COULOMB_QUOTA_MB", "1024")) * 1024 * 1024,
                        open_signup=env.get("COULOMB_OPEN_SIGNUP") == "1",
+                       signups_hour=int(env.get("COULOMB_SIGNUPS_HOUR", "100")),
+                       signups_source_day=int(env.get("COULOMB_SIGNUPS_SOURCE_DAY", "3")),
+                       budget=int(env.get("COULOMB_BUDGET_MB", "0")) * 1024 * 1024 or None,
                        sites_url=env.get("COULOMB_SITES_URL") or None, bucket=bucket,
                        cdn=_cdn(env.get("COULOMB_CDN"), background=False),  # (a function's threads stop with it)
                        platforms=platform_senders(env.get("COULOMB_APNS_KEY"), env.get("COULOMB_APNS_KEY_ID"),

@@ -3890,14 +3890,26 @@ change hands; the block lapses by TTL). Both are logged, with the count deleted.
 **The log.** Every grant, revoke, decision, lift, dismissal and look at kept copies is an entry
 signed by the server key (domain `moderation-log`). Each entry is chained to the hash of the one
 before, and claimed with an atomic add so concurrent processes can't fork it. `verify_log` checks
-the signatures and the chain from the first entry. A server could publish its log, or a digest of
-its head, so others can check it isn't rewritten later (not done yet).
+the signatures and the chain from the first entry.
+
+**The head, published** (2026-12-27). Beside the chain, the log keeps an accumulator: `acc` after
+entry *n* is `sha256("coulomb-moderation-acc\0" ‖ acc(n−1) ‖ sha256(entry n))`, from 32 zero bytes.
+The host answers anyone, unsigned requests: `log_head` gives `{seq, acc, at}` signed by the server
+key (domain `moderation-head`, the hybrid: it's kept as evidence), and `log_hashes {after}` the
+entries' hashes after a seq (1,000 at most), which show nothing of what the entries say. Whoever
+kept an earlier head checks a later one extends it by folding in the hashes between
+(`moderation.check_head`); a log changed before the kept head can't, even signed and chained
+anew, and the two signed heads are the proof. `coulomb-serve check-log URL FILE` does it for
+another server, keeping the head in FILE between runs (run it from cron); `coulomb-serve mod head`
+prints this server's, to post elsewhere. A log from before has its accumulator counted from its
+entries the first time. What it doesn't do: show a log isn't forked per asker (two askers would
+have to compare heads), or that entries weren't left out at the time.
 
 **Staff.** Owners come from configuration (`--owner`). Admins appoint and remove staff and open
 kept copies; moderators handle reports and decide. The operator's command line acts as nobody,
 and its entries say "operator".
 
-**Not done yet:** publishing the log or transparency reports; a hash list from outside (e.g.
+**Not done yet:** publishing the entries themselves or transparency reports; a hash list from outside (e.g.
 industry hash-matching); reporting to an authority from the queue; per-kind intake forms with
 legally required fields; blocking a sender at the inbox (an inbox can't tell who sent a sealed
 item: tokens and per-recipient limits are its levers); moderation inside circles (sealed: the
@@ -4527,8 +4539,9 @@ and a picture post is not in the feed (2026-12-17, superseding the shared-record
 
 ## C.Q — Limits per account: attributes, groups and overrides
 
-**Status: built (2026-12-17), first cut.** Two limits exist (`host.bytes`, `invites.month`);
-C.Q.9 lists the ones worth adding next. C.Q.1 records what the code did before, including the
+**Status: built (2026-12-17), first cut**, with C.Q.9's (2026-12-27): files, writes an hour, web
+posts and uploads, what a web account keeps, inbox items, room posts, bounded open sign-up, New
+accounts and invites with groups. C.Q.1 records what the code did before, including the
 bug this work fixed.
 
 **The thesis.** On an open server, how much an account may store and do can't be one number in
@@ -4720,27 +4733,42 @@ No data changes are needed. A server with no groups behaves as before, with the 
 config as everyone's storage, except for the two fixes (the reservation, and the slack for
 heads). Run `coulomb-serve mod recount` once.
 
-### C.Q.9 Limits worth adding next (not built)
+### C.Q.9 The limits next (built, 2026-12-27)
 
-In rough order of how much an open server needs them:
+Each is an `Attr` and a check where the act happens; the resolver, pages and log needed no change
+beyond periods shorter than a month and New accounts.
 
-- **Sign-ups** per source (the keyed address hash reports use, e.g. 3 a day) and per server (e.g.
-  100 an hour), and **a server budget** (`host.total_bytes`) past which open sign-up closes and
-  invites still work. Per-account limits don't bound how many accounts there are; this does.
-- **`host.files`**: files per site (e.g. 100,000). Each file costs index rows the byte count
-  doesn't see, so a gigabyte of tiny files costs far more than a gigabyte.
-- **`host.writes`**: write requests an hour per site (e.g. 600), against a client stuck in a loop.
-- **`web.posts` and `web.media`**: posts an hour and bytes uploaded a day, for hosted web
-  accounts only (the server writes their posts, so it can count them).
-- **`web.keep_mb`**: a ceiling on a hosted account's keep policy (C.X.8), which bounds its private
-  folder on the server.
-- **`inbox.items`** and **`room.posts`** (per identity, under the room's own limit): today's
-  constants, made per account.
-- **A "new accounts" group** that applies by age (smaller limits for the first week), and
-  **invites that put the new account in groups** ("an invite with more room").
-
-Each is an `Attr` plus a check where the act happens; the resolver, the pages and the log need
-no change.
+- **Periods.** A counted attribute is used up each `minute`, `hour`, `day` or `month` (UTC;
+  `limits.period`), its count kept a while past the period. Short periods are listed for staff as
+  near a limit only when they are (no write each time).
+- **Open sign-up, bounded** (the server's, not an account's: there's no account yet).
+  `Host.take_signup(source)`: so many an hour on the server (`--signups-hour`, 100), so many a day
+  from one address (`--signups-source-day`, 3; the keyed hash reports use, an IPv6 address by
+  its /64, given back when the hour's bound refuses), and none once every site here keeps
+  `--budget-mb` together (0: no budget; counted from the site records, a minute old at most).
+  Invites always work. The web front end counts its open sign-ups with the address; a device
+  claiming without an invite is counted by the hour. Deploy: `coulomb_signups_hour`,
+  `coulomb_signups_source_day`, `coulomb_budget_mb`; Lambda: `COULOMB_SIGNUPS_HOUR`, ...
+- **`host.files`** (100,000): files per site, reserved with the bytes (net of a batch's deletes)
+  and settled after. The site record keeps `files`; a site from before is counted from its rows
+  the first time it writes (`Host.files_of`), and `mod recount` counts files too.
+- **`host.writes`** (1,200 an hour): write requests (`apply`, `put_if`) per site, from all its
+  devices: a client stuck in a loop.
+- **`web.posts`** (60 an hour) and **`web.media`** (512 MB a day): what a hosted web account writes
+  through the server (posts, articles, replies elsewhere, picture posts, comments) and uploads
+  (any action's files but an archive moving in); taken before the action, given back if it fails.
+- **`web.keep`** (unlimited by default): a ceiling, in the keep policy itself (`keep.cap`: each kind
+  limited by size, at most this), on what a hosted account keeps of others on the server.
+- **`inbox.items`** (10,000, the old constant) per identity, and **`room.posts`** (120 a minute,
+  across rooms, under each room's own 120) per poster, from the services' moderation.
+- **New accounts** (`limits.NEW`): a group with no members, applied by age: for its `days` (7)
+  after a site was made here (`Host.born`, the record's `made`; sites from before have none, so
+  aren't new), an account takes New accounts' values in place of Everyone's where it sets them.
+  It's the one place a group gives less, so a server can start newcomers small; other groups still
+  give more. Moderation → Limits has its form.
+- **Invites with more room:** staff who set limits make invites that put the account in groups
+  (`Moderation.invite(groups=)`, the invites page's Joins boxes); the host adds the memberships
+  when the invite is used (logged as the operator's, the reason naming the invite).
 
 ### C.Q.10 Decided
 

@@ -345,13 +345,15 @@ class Admin:
                 "placeholder='Optional: they choose'></label>"
                 f"<label>Lasts <select name=days>{days}</select></label>"
                 "<label>Note <input name=note maxlength=200 placeholder='Optional: who it’s for'></label>"
-                "<button>Make an invite</button></form>")
+                f"{self._invite_groups()}<button>Make an invite</button></form>")
+        names = {g["id"]: g["name"] for g in self.mod.limits.groups()}
         rows = "".join(
             f"<tr><td>{_e(i['name']) if i.get('name') else '<span class=muted>any</span>'}</td>"
             f"<td>{_e(self.web.who(i['by'])) if i.get('by') else 'operator'}</td>"
             f"<td>{stamp(i['at']) if i.get('at') else ''}</td>"
             f"<td>{'until ' + stamp(i['until']) if i.get('until') else ''}</td>"
-            f"<td>{_e(i.get('note') or '')}</td><td>"
+            f"<td>{_e(i.get('note') or '')}"
+            f"{' · ' + _e(', '.join(names.get(g, '?') for g in i['groups'])) if i.get('groups') else ''}</td><td>"
             + button(sess, "admin/uninvite", "Revoke", "/app/admin/invites", ref=i["ref"],
                      confirm="Revoke this invite? Its link stops working.") + "</td></tr>"
             for i in self.web.host.invites())
@@ -368,6 +370,12 @@ class Admin:
                         f"<th>Note</th></tr>{used}</table>")
         return shown + form + pending
 
+    def _invite_groups(self) -> str:
+        """Limits groups a new invite's account joins (an invite with more room), when there are any."""
+        boxes = "".join(f"<label class=check><input type=checkbox name='g.{g['id']}' value=1> {_e(g['name'])}</label>"
+                        for g in self.mod.limits.groups())
+        return f"<fieldset><legend>Joins</legend>{boxes}</fieldset>" if boxes else ""
+
     def _make_invite(self, me: bytes | None, sess: Session | None, form: dict) -> None:
         """An admin's new invite (checked here and again by moderation), its link kept on
         the session to be shown once."""
@@ -381,7 +389,8 @@ class Admin:
         if days not in INVITE_DAYS:
             raise ModerationError(f"an invite lasts {', '.join(map(str, INVITE_DAYS))} days")
         host = self.web.host
-        code = self.mod.invite(me, host, name, days * DAY_MS, form.get("note", ""))
+        groups = [k[2:] for k, v in form.items() if k.startswith("g.") and v == "1"]
+        code = self.mod.invite(me, host, name, days * DAY_MS, form.get("note", ""), groups=groups)
         sess.invite = invite_link(self.web.public, host.key.public, code, name)
 
     def _revoke_invite(self, me: bytes | None, form: dict) -> None:

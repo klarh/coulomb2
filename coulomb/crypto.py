@@ -61,6 +61,7 @@ DOMAINS = frozenset(
         "sequencer-entry",
         "room-entry",
         "moderation-log",
+        "moderation-head",
     }
 )
 

@@ -13,6 +13,9 @@ coulomb_acme_email: ""
 coulomb_open: false          # any identity that lists this server may enroll (off: those with a site here still do)
 coulomb_open_signup: false   # the content host takes anyone, no invite needed
 coulomb_quota_mb: 1024
+coulomb_signups_hour: 100       # open sign-ups an hour on the server (0: no bound)
+coulomb_signups_source_day: 3   # open sign-ups a day from one address
+coulomb_budget_mb: 0            # open sign-up closes once the sites keep this much together (0: no budget)
 coulomb_relay_followers: 1   # the head relay carries a site elsewhere that names it once this many accounts here follow it (0: only this server's sites)
 coulomb_web: true            # the browser front end at /app/
 coulomb_web_remember_days: 30

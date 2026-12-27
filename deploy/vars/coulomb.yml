@@ -33,6 +33,9 @@ coulomb_config_base:
   host:
     open_signup: "{{ coulomb_open_signup | bool }}"
     quota_mb: "{{ coulomb_quota_mb | int }}"
+    signups_hour: "{{ coulomb_signups_hour | int }}"
+    signups_source_day: "{{ coulomb_signups_source_day | int }}"
+    budget_mb: "{{ coulomb_budget_mb | int }}"
     cdn: "{{ coulomb_cdn_spec }}"
     relay_followers: "{{ coulomb_relay_followers | int }}"
   web:

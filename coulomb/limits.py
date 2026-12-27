@@ -12,7 +12,10 @@ good or until a time. An account's value for an attribute is:
      any number, a bigger number beats a smaller one;
   3. else the attribute's default.
 
-So groups only ever give more; staff give less with an override. Owners and admins change
+So groups only ever give more; staff give less with an override. The one exception is "new"
+(New accounts): for its first days (the group's "days", 7 unless staff say) an account takes New
+accounts' values in place of Everyone's where New accounts sets them, so a server can give a
+newcomer less until it's been around a while (`born`: when an account was made, from the host). Owners and admins change
 groups (and "everyone"'s values); moderators, owners and admins put accounts in groups and set
 overrides. Every change is an entry in the moderation log, about the account (or the group).
 
@@ -20,7 +23,8 @@ Keys, in the namespace "limits": "group/<id>" {"id", "name", "attrs", "at"} ("ev
 group with id "everyone"), "member/<iid>/<id>" and "in/<id>/<iid>" {"at", "by", "until"} (an
 account's groups; a group's members), "user/<iid>" {attr: {"value", "until"}}, "ver" and
 "uver/<iid>" (counters: a process's cached answers are checked against them), and
-"used/<attr>/<iid>/<period>" (what a counted attribute has used this period).
+"used/<attr>/<iid>/<period>" (what a counted attribute has used this period: a minute, an hour,
+a day or a calendar month, UTC).
 
 For staff, "near/<attr>/<iid>" (a standing amount) and "near/<attr>/<period>/<iid>" (counted per
 period) list the accounts at NEAR of a limit or past it, or refused by it this month: kept as
@@ -41,6 +45,9 @@ from .codec import decode, encode
 NS = "limits"
 UNLIMITED = "unlimited"
 EVERYONE = "everyone"
+NEW = "new"  # (accounts in their first days: see the module's docstring)
+NEW_DAYS = 7
+DAY_MS = 86_400_000
 NAME_MAX = 60
 CACHE_MAX = 4096
 GROUP_ID = re.compile(r"^[0-9a-f]{16}$")
@@ -59,7 +66,7 @@ class Attr:
     label: str  # (what staff and the account are shown)
     kind: str  # "bytes" or "count"
     default: int | str  # a number, or UNLIMITED
-    per: str | None = None  # None: a standing amount (bytes stored); "month": used up each calendar month
+    per: str | None = None  # None: a standing amount (bytes stored); else used up each "minute", "hour", "day" or "month"
     hint: str = ""  # (for staff: what it covers)
 
 
@@ -75,7 +82,30 @@ ATTRS = (
     Attr("lookups.minute", "Handle lookups a minute", "count", 60,
          hint="Lookups of handles elsewhere the account may start in a minute, in posts, messages and "
               "people's pages (a message's worth at once). Answers already known don't count."),
+    Attr("host.files", "Files", "count", 100_000,
+         hint="Files the account's site keeps here: pages, records, packs, images. Each costs the server "
+              "more than its bytes (its index rows), so a gigabyte of tiny files costs far more than one file."),
+    Attr("host.writes", "Writes an hour", "count", 1200, per="hour",
+         hint="Write requests to the account's site an hour, from all its devices: a publish sends a few, "
+              "a client stuck in a loop many."),
+    Attr("web.posts", "Posts an hour", "count", 60, per="hour",
+         hint="Posts, articles, replies, pictures and comments a web account writes through this server an "
+              "hour (the server writes them for it, so it can count them)."),
+    Attr("web.media", "Uploads a day", "bytes", 512 * MB, per="day",
+         hint="Pictures and files a web account uploads through this server a day."),
+    Attr("web.keep", "Kept for it", "bytes", UNLIMITED,
+         hint="The most a web account's own folder on this server may keep of the posts and pictures of "
+              "those it follows: its keep setting can't go above it."),
+    Attr("inbox.items", "Inbox items", "count", 10_000,
+         hint="Messages and requests waiting in the account's inbox here until its devices collect them."),
+    Attr("room.posts", "Posts in rooms a minute", "count", 120, per="minute",
+         hint="Posts the account may point a room's or square's sequencer here at, a minute (each room has "
+              "its own limit too)."),
 )
+
+PER_WORD = {"minute": "a minute", "hour": "an hour", "day": "a day", "month": "a month"}
+THIS = {"minute": "this minute", "hour": "this hour", "day": "today", "month": "this month"}
+_KEEP_MS = {"minute": 120_000, "hour": 7_200_000, "day": 2 * DAY_MS}
 
 
 def _hx(iid: bytes) -> str:
@@ -133,9 +163,22 @@ def size(n: int) -> str:
     return f"{n} bytes"
 
 
-def period(now_ms: int) -> str:
+def period(now_ms: int, per: str = "month") -> str:
+    """The period `now_ms` is in (UTC): "2027-01", "2027-01-31", "2027-01-31T14", "2027-01-31T14:05"."""
     t = time.gmtime(now_ms / 1000)
-    return f"{t.tm_year:04d}-{t.tm_mon:02d}"
+    out = f"{t.tm_year:04d}-{t.tm_mon:02d}"
+    if per != "month":
+        out += f"-{t.tm_mday:02d}"
+    if per in ("hour", "minute"):
+        out += f"T{t.tm_hour:02d}"
+    if per == "minute":
+        out += f":{t.tm_min:02d}"
+    return out
+
+
+def keep_ms(per: str | None) -> int:
+    """How long a period's count is kept: a while past its end."""
+    return _KEEP_MS.get(per or "", MONTH_KEEP_MS)
 
 
 class Limits:
@@ -147,6 +190,7 @@ class Limits:
         self.attrs: dict[str, Attr] = {a.name: a for a in attrs}
         self._cache: dict[bytes, tuple] = {}  # iid -> (ver, uver, good_until, resolved, sources)
         self._lock = threading.Lock()
+        self.born: Callable[[bytes], int | None] | None = None  # (when an account was made: the host's)
 
     def register(self, attr: Attr):
         """An attribute and its default (the enforcing role's: e.g. the host's configured quota)."""
@@ -212,11 +256,14 @@ class Limits:
         g = self.kv.getc(NS, "group/" + gid)
         if g is None and gid == EVERYONE:
             return {"id": EVERYONE, "name": "Everyone", "attrs": {}, "at": None}
+        if gid == NEW:
+            return {"id": NEW, "name": "New accounts", "attrs": {}, "at": None, **(g or {}), "days": (g or {}).get("days")
+                    or NEW_DAYS}
         return g
 
     def groups(self) -> list[dict]:
-        """Every group but "everyone", by name."""
-        out = [g for _, g in self.kv.scanc(NS, "group/") if g["id"] != EVERYONE]
+        """Every group but "everyone" and "new", by name."""
+        out = [g for _, g in self.kv.scanc(NS, "group/") if g["id"] not in (EVERYONE, NEW)]
         return sorted(out, key=lambda g: g["name"].lower())
 
     def size_of(self, gid: str) -> int:
@@ -227,7 +274,7 @@ class Limits:
         name = " ".join((name or "").split())
         if not name or len(name) > NAME_MAX:
             raise LimitError(f"a group's name is 1-{NAME_MAX} characters")
-        if name.lower() == "everyone" or any(g["name"].lower() == name.lower() for g in self.groups()):
+        if name.lower() in ("everyone", "new accounts") or any(g["name"].lower() == name.lower() for g in self.groups()):
             raise LimitError(f"there's already a group called {name}")
         return name
 
@@ -240,17 +287,23 @@ class Limits:
                   attrs=g["attrs"])
         return g["id"]
 
-    def edit_group(self, actor, gid: str, name: str | None, attrs: dict, reason: str = "") -> None:
+    def edit_group(self, actor, gid: str, name: str | None, attrs: dict, reason: str = "",
+                   days: int | None = None) -> None:
         """Rename a group and set its values (all of them: those left out are unset); "everyone"
-        keeps its name."""
+        and "new" keep their names. `days`: how long an account counts as new ("new" only)."""
         self._may(actor, "groups")
         g = self.group(gid)
         if g is None:
             raise LimitError("there's no such group")
         new = {**g, "attrs": self._values(attrs)}
-        if gid != EVERYONE and name is not None and " ".join(name.split()).lower() != g["name"].lower():
+        fixed = gid in (EVERYONE, NEW)
+        if gid == NEW and days is not None:
+            if not isinstance(days, int) or isinstance(days, bool) or not 1 <= days <= 365:
+                raise LimitError("an account is new for 1 to 365 days")
+            new["days"] = days
+        if not fixed and name is not None and " ".join(name.split()).lower() != g["name"].lower():
             new["name"] = self._name(name)
-        elif gid != EVERYONE and name is not None:
+        elif not fixed and name is not None:
             new["name"] = " ".join(name.split())
         if new == g:
             return
@@ -263,7 +316,7 @@ class Limits:
         """Delete a group; its members leave it."""
         self._may(actor, "groups")
         g = self.kv.getc(NS, "group/" + gid)
-        if g is None or gid == EVERYONE:
+        if g is None or gid in (EVERYONE, NEW):
             raise LimitError("there's no such group")
         for k, _ in list(self.kv.scan(NS, f"in/{gid}/")):
             iid_hex = k.rsplit("/", 1)[1]
@@ -297,7 +350,7 @@ class Limits:
         """Put an account in a group (again: a new end date), for good or `until` a time."""
         self._may(actor, "limits")
         g = self.group(gid)
-        if g is None or gid == EVERYONE:
+        if g is None or gid in (EVERYONE, NEW):
             raise LimitError("there's no such group")
         m = {"at": self.clock(), "by": actor, "until": self._until(until)}
         ttl = m["until"] - self.clock() if m["until"] else None
@@ -372,7 +425,13 @@ class Limits:
             return hit[3], hit[4]
         values, sources, ends = {}, {}, []
         own = self.overrides(iid)
-        groups = [self.group(EVERYONE)] + self.groups_of(iid)
+        base = [self.group(EVERYONE)]
+        new = self.group(NEW)
+        born = self.born(iid) if self.born is not None and new["attrs"] else None
+        if born is not None and now < born + new["days"] * DAY_MS:  # (New accounts' values in Everyone's place)
+            base = [new, {**base[0], "attrs": {k: v for k, v in base[0]["attrs"].items() if k not in new["attrs"]}}]
+            ends.append(born + new["days"] * DAY_MS)
+        groups = base + self.groups_of(iid)
         ends += [g["until"] for g in groups if g.get("until")] + [o["until"] for o in own.values() if o.get("until")]
         for name, a in self.attrs.items():
             if name in own:
@@ -393,9 +452,12 @@ class Limits:
 
     # --- counted per period -----------------------------------------------------------------
 
+    def _used_key(self, a: Attr, iid: bytes) -> str:
+        return f"used/{a.name}/{_hx(iid)}/{period(self.clock(), a.per)}"
+
     def used(self, iid: bytes, name: str) -> int:
         a = self.attr(name)
-        raw = self.kv.get(NS, f"used/{name}/{_hx(iid)}/{period(self.clock())}") if a.per else None
+        raw = self.kv.get(NS, self._used_key(a, iid)) if a.per else None
         return int(raw) if raw is not None else 0
 
     def left(self, iid: bytes, name: str):
@@ -410,26 +472,29 @@ class Limits:
         if not a.per:
             raise LimitError(f"{name} isn't counted per period")
         limit = self.value(iid, name)
-        key = f"used/{name}/{_hx(iid)}/{period(self.clock())}"
+        if limit == UNLIMITED:
+            return
+        key = self._used_key(a, iid)
         while True:
             raw = self.kv.get(NS, key)
             cur = int(raw) if raw is not None else 0
-            if limit != UNLIMITED and cur + n > limit:
+            if cur + n > limit:
                 if limit:
                     self.watch(iid, name, cur, limit, refused=True)
-                raise LimitError(f"you've used your {a.label.lower()} ({show(a, limit)} a month)"
+                raise LimitError(f"you've used your {a.label.lower()} ({show(a, limit)} {PER_WORD[a.per]})"
                                  if limit else f"your account can't use this ({a.label.lower()}: none)")
             new = str(cur + n).encode()
             if raw is None:
-                if self.kv.add(NS, key, new, MONTH_KEEP_MS):
+                if self.kv.add(NS, key, new, keep_ms(a.per)):
                     break
             elif self.kv.cas(NS, key, new, raw):
                 break
-        self.watch(iid, name, cur + n, limit)
+        if a.per == "month" or self.close(cur + n, limit):  # (a short period's count: listed only near it)
+            self.watch(iid, name, cur + n, limit)
 
     def give_back(self, iid: bytes, name: str, n: int = 1) -> None:
         """Undo a `take` (what it was for didn't happen)."""
-        key = f"used/{name}/{_hx(iid)}/{period(self.clock())}"
+        key = self._used_key(self.attr(name), iid)
         while True:
             raw = self.kv.get(NS, key)
             if raw is None:
@@ -442,7 +507,7 @@ class Limits:
 
     def _near_key(self, name: str, iid: bytes | None = None) -> str:
         a = self.attr(name)
-        base = f"near/{name}/" + (f"{period(self.clock())}/" if a.per else "")
+        base = f"near/{name}/" + (f"{period(self.clock(), a.per)}/" if a.per else "")
         return base + (_hx(iid) if iid is not None else "")
 
     @staticmethod
@@ -467,7 +532,8 @@ class Limits:
                  "refused_at": now if refused else (old or {}).get("refused_at")}
         if old is not None and {**old, "at": now} == entry:
             return
-        self.kv.putc(NS, key, entry, MONTH_KEEP_MS if self.attr(name).per or n else None)
+        a = self.attr(name)
+        self.kv.putc(NS, key, entry, MONTH_KEEP_MS if a.per == "month" or n else keep_ms(a.per) if a.per else None)
 
     def near(self, name: str, limit: int = 500) -> list[dict]:
         """Accounts listed as near this limit (this period's, for a counted one): [{"iid",

@@ -148,7 +148,9 @@ def test_the_host_counts_a_batch_refused_partway(world, tmp_path):
     # under the limit: counted
     ta._call("apply", {"ops": [["put", "ok.bin", bytes(1000)]]})
     assert h.kv.getc(h.NS, "site/alice")["bytes"] == before + 1000 == h.recount("alice")[0][2]
-    assert h.usage("alice") == {"bytes": before + 1000, "limit": 200_000}
+    use = h.usage("alice")
+    assert {k: use[k] for k in ("bytes", "limit")} == {"bytes": before + 1000, "limit": 200_000}
+    assert use["files"] == h.kv.count("site/alice") + h.kv.count("size/alice")
 
 
 def test_a_full_site_can_still_move_its_head(world, tmp_path):

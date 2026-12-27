@@ -497,7 +497,9 @@ class Inbox(IdentityService):
                 metrics.limited("mailbox.strangers")
                 raise ServiceError("too many messages from unknown senders; try again later")
             self.kv.putc(ns, "strangers", [*recent, now])
-        if self.kv.count(ns, "i/") >= INBOX_ITEMS_MAX:
+        mod = getattr(self, "moderation", None)  # (its "inbox.items" limit, where staff set limits: C.Q.9)
+        most = mod.limits.value(to, "inbox.items") if mod is not None else INBOX_ITEMS_MAX
+        if most != "unlimited" and self.kv.count(ns, "i/") >= most:
             raise ServiceError("inbox full")
         item_id, secret = _h(data), os.urandom(16)
         self.kv.putc(ns, "i/" + item_id.hex(), {"id": item_id, "data": data, "at": now, "request": not trusted,
@@ -803,6 +805,14 @@ class Sequencer(Service):
         minute = now // 60_000
         if r["minute"] == minute and r["n"] >= ROOM_POSTS_PER_MINUTE:
             raise ServiceError("this room is busy; try again in a minute")
+        if self.mod is not None:  # (and each poster's own, across rooms: "room.posts", C.Q.9)
+            from .ids import owner_of
+            from .limits import LimitError
+
+            try:
+                self.mod.limits.take(owner_of(item), "room.posts")
+            except LimitError:
+                raise ServiceError("you've posted a lot just now; try again in a minute") from None
         r["minute"], r["n"] = minute, (r["n"] + 1 if r["minute"] == minute else 1)
         head = r["head"]
         h = _h(encode({"item": item, "loc": loc}))

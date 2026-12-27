@@ -29,6 +29,7 @@ import hashlib
 import os
 import re
 import threading
+import time
 import urllib.parse
 from collections.abc import Callable
 from typing import ClassVar
@@ -42,6 +43,8 @@ from .services import Service, ServiceError, call, now_ms, op
 
 NAME = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}$")
 FILE_MAX = 72 * 1024 * 1024  # one file (a pack can be 64 MB)
+SIGNUPS_HOUR = 100  # open sign-ups an hour on one server (0: no bound)
+SIGNUPS_SOURCE_DAY = 3  # open sign-ups a day from one address (an IPv6 one by its /64)
 REQUEST_MAX = FILE_MAX + 1024 * 1024
 BATCH_BYTES = 4 * 1024 * 1024  # what the client sends per request (more, if one file is bigger)
 QUOTA = 1024 * 1024 * 1024  # bytes per site, by default
@@ -261,8 +264,15 @@ class Host(Service):
     def __init__(self, key: SigningKey, kv: KV | None = None, clock: Callable[[], int] = now_ms, net=None,
                  base_url: str = "http://localhost:8080/", fetcher=None, quota: int = QUOTA,
                  open_signup: bool = False, sites_url: str | None = None, bucket=None, cdn=None,
-                 copy: str | os.PathLike | None = None, cache_bytes: int = CACHE_BYTES):
+                 copy: str | os.PathLike | None = None, cache_bytes: int = CACHE_BYTES,
+                 signups_hour: int = SIGNUPS_HOUR, signups_source_day: int = SIGNUPS_SOURCE_DAY,
+                 budget: int | None = None):
         super().__init__(key, kv, clock, net)
+        # Open sign-up (no invite), bounded (design C.Q.9): so many an hour on this server, so many a
+        # day from one address (`take_signup`; 0: no bound), and none once the sites here keep
+        # `budget` bytes together (None: no budget). Invites always work.
+        self.signups_hour, self.signups_source_day, self.budget = signups_hour, signups_source_day, budget
+        self._total: tuple[int, int] | None = None  # ((when, bytes): every site's, counted a minute ago at most)
         # A folder that gets a copy of every site as plain files (`<folder>/<name>/`), kept up to
         # date as they're written: to look at them as a static host would serve them. None: none.
         self.copy = SitesCopy(copy) if copy is not None else None
@@ -337,9 +347,10 @@ class Host(Service):
     # -- operator side (the CLI calls these directly on the store) --
 
     def invite(self, name: str | None = None, ttl_ms: int = INVITE_TTL_MS, by: bytes | None = None,
-               note: str | None = None) -> bytes:
+               note: str | None = None, groups: list[str] | tuple = ()) -> bytes:
         """A one-time invite code (for `name`, or any free name). `by`: the
-        identity that made it (None: the operator); `note`: who it's for."""
+        identity that made it (None: the operator); `note`: who it's for;
+        `groups`: the limits groups (coulomb.limits) the account it makes joins."""
         if name is not None and not NAME.match(name):
             raise ValueError("a site name is 1-32 of a-z, 0-9 and -")
         if name is not None and self.taken(name):
@@ -350,8 +361,65 @@ class Host(Service):
             inv["by"] = by
         if note:
             inv["note"] = note
+        if groups:
+            inv["groups"] = list(groups)
         self.kv.putc(self.NS, "inv/" + _h(code), inv, ttl_ms)
         return code
+
+    # --- open sign-up, bounded (design C.Q.9) -------------------------------------------------
+
+    def total_bytes(self) -> int:
+        """What every site here keeps, together (counted again a minute after the last time)."""
+        now = self.clock()
+        if self._total is None or now - self._total[0] > 60_000:
+            self._total = (now, sum(v.get("bytes", 0) for _, v in self.kv.scanc(self.NS, "site/")))
+        return self._total[1]
+
+    def signup_closed(self) -> str | None:
+        """Why open sign-up is closed now (None: it isn't): turned off, or the server's budget used."""
+        if not self.open_signup:
+            return "This server needs an invite to sign up: ask whoever runs it."
+        if self.budget is not None and self.total_bytes() >= self.budget:
+            return "This server is full for now: sign-up needs an invite."
+        return None
+
+    def _count(self, key: str, most: int, ttl_ms: int, back: bool = False) -> bool:
+        """Add one to a counter, unless it's at `most` already (compared and swapped); `back`:
+        take one off instead."""
+        while True:
+            raw = self.kv.get(self.NS, key)
+            n = int(raw) if raw is not None else 0
+            if back:
+                if raw is None or self.kv.cas(self.NS, key, str(max(0, n - 1)).encode(), raw):
+                    return True
+                continue
+            if n >= most:
+                return False
+            if (self.kv.add(self.NS, key, b"1", ttl_ms) if raw is None
+                    else self.kv.cas(self.NS, key, str(n + 1).encode(), raw)):
+                return True
+
+    def take_signup(self, source: str | None = None) -> None:
+        """Count one open sign-up (no invite), from `source` (a keyed hash of where it came from:
+        `Moderation.source_of`), or refuse it (ServiceError): closed, too many this hour, or too
+        many from there today."""
+        why = self.signup_closed()
+        if why:
+            raise ServiceError(why)
+        t = time.gmtime(self.clock() / 1000)
+        mine = f"signups/src/{source}/{t.tm_yday}" if source and self.signups_source_day else None
+        if mine and not self._count(mine, self.signups_source_day, 2 * 86_400_000):
+            raise ServiceError("Too many sign-ups from here today: try again tomorrow, or ask for an invite.")
+        if self.signups_hour and not self._count(f"signups/hour/{t.tm_yday}.{t.tm_hour}", self.signups_hour,
+                                                 7_200_000):
+            if mine:  # (refused: not counted against where it came from)
+                self._count(mine, 0, 0, back=True)
+            raise ServiceError("Too many sign-ups this hour: try again later, or ask for an invite.")
+
+    def born(self, iid: bytes) -> int | None:
+        """When this identity's site was made here (None: not here, or made before that was kept)."""
+        got = self._site_of(iid)
+        return got[1].get("made") if got else None
 
     def invites(self) -> list[dict]:
         """The unused invites, newest first: [{"ref": a short reference (not the
@@ -514,12 +582,15 @@ class Host(Service):
         inv = self.kv.getc(self.NS, "inv/" + _h(code)) if isinstance(code, bytes) else None
         if inv is None and not self.open_signup:
             raise ServiceError("this invite isn't valid (used, expired, or for another host)")
+        if inv is None:
+            self.take_signup()  # (open: counted, and refused when closed for now)
         name = a.get("name") or (inv or {}).get("name")
         if not (isinstance(name, str) and NAME.match(name)):
             raise ServiceError("a site name is 1-32 of a-z, 0-9 and -")
         if inv is not None and not self.kv.delete(self.NS, "inv/" + _h(code)):
             raise ServiceError("this invite was just used")
-        site = {"iid": iid, "claim": {"wid": wid, "key": dev}, "seen": None, "bytes": 0}
+        site = {"iid": iid, "claim": {"wid": wid, "key": dev}, "seen": None, "bytes": 0, "files": 0,
+                "made": self.clock()}
         if self.kv.get(self.NS, "alias/" + name) is not None or not self.kv.addc(self.NS, "site/" + name, site):
             if inv is not None:
                 left = inv["until"] - self.clock() if "until" in inv else INVITE_TTL_MS
@@ -528,6 +599,12 @@ class Host(Service):
         self.kv.put(self.NS, "iid/" + iid.hex(), name.encode())
         if inv is not None:  # (whose invite became which site: Moderation → Invites)
             self.kv.putc(self.NS, "used/" + _h(code)[:16], {**inv, "used": self.clock(), "site": name, "iid": iid})
+            for gid in inv.get("groups") or ():  # (an invite with more room: its groups)
+                if self.mod is not None:
+                    try:
+                        self.mod.limits.add(None, gid, iid, reason=f"invite {_h(code)[:16]}")
+                    except ValueError:
+                        pass  # (a group deleted since: the account is made anyway)
         return {"location": self.site_url(name), "name": name}
 
     def _authority(self, name: str, site: dict):
@@ -645,6 +722,7 @@ class Host(Service):
             raw = self.kv.get("size/" + name, path)
             old_n = int(raw) if raw is not None else 0
             delta = (0 if data is None else len(data)) - old_n
+            site["_fdelta"] = site.get("_fdelta", 0) + (data is not None) - (raw is not None)
             self._recent.drop((name, path))
             if data is None or self._verdict(name, site, path, data) is not None:
                 self.bucket.under(name + "/").delete(path)  # (withheld: kept here, out of the bucket)
@@ -692,6 +770,7 @@ class Host(Service):
                 raise
         site["bytes"] = max(0, site.get("bytes", 0) + delta)
         site["_delta"] = site.get("_delta", 0) + delta
+        site["_fdelta"] = site.get("_fdelta", 0) + (data is not None) - (old is not None)
         if self.copy is not None:
             self.copy.write(name, path, data)
         return True
@@ -729,35 +808,55 @@ class Host(Service):
         return None if v == UNLIMITED else v
 
     def usage(self, name: str) -> dict | None:
-        """{"bytes": what the site keeps here, "limit": its limit (None: none)}; None: no such site."""
+        """{"bytes": what the site keeps here, "limit": its limit (None: none), "files": how many
+        files it keeps}; None: no such site."""
         store = self.resolve(name)
         site = self.kv.getc(self.NS, "site/" + store)
-        return None if site is None else {"bytes": site.get("bytes", 0), "limit": self.limit_of(site["iid"])}
+        return None if site is None else {"bytes": site.get("bytes", 0), "limit": self.limit_of(site["iid"]),
+                                          "files": self.files_of(store, site)}
 
-    def _size_now(self, name: str, path: str) -> int:
+    def _size_now(self, name: str, path: str) -> int | None:
+        """A file's size here (None: there's no such file)."""
         if self._bulk(path):
             raw = self.kv.get("size/" + name, path)
-            return int(raw) if raw is not None else 0
+            return int(raw) if raw is not None else None
         old = self.kv.get("site/" + name, path)
-        return 0 if old is None else len(old)
+        return None if old is None else len(old)
+
+    def files_of(self, name: str, site: dict) -> int:
+        """How many files the site keeps here (counted from its rows once, for a site from before
+        they were counted)."""
+        if "files" in site:
+            return site["files"]
+        return self.kv.count("site/" + name) + self.kv.count("size/" + name)
+
+    def _files_limit(self, iid: bytes):
+        return self.mod.limits.value(iid, "host.files") if self.mod is not None else None
 
     def _reserve(self, name: str, site: dict, writes) -> int:
         """Reserve what these writes ([(path, data or None)], in order) add to the site; returns
         it. Refused (and nothing reserved) past the site's limit. Heads, the identity and the
         catalog may go SLACK past it, so a full site can still publish its deletions."""
-        sizes: dict[str, int] = {}
-        grow = grow_files = 0
+        from .limits import UNLIMITED
+
+        sizes: dict[str, int | None] = {}
+        grow = grow_files = new_files = 0
         for path, data in writes:
             old = sizes[path] if path in sizes else self._size_now(name, path)
-            new = 0 if data is None else len(data)
+            new = None if data is None else len(data)
             sizes[path] = new
-            if new > old:
-                grow += new - old
+            if (new or 0) > (old or 0):
+                grow += (new or 0) - (old or 0)
                 if not layout.is_mutable(path):
-                    grow_files += new - old
-        if grow == 0:
+                    grow_files += (new or 0) - (old or 0)
+            if old is None and new is not None:
+                new_files += 1
+            elif old is not None and new is None:
+                new_files -= 1  # (net: a batch that deletes one and adds one adds none)
+        if grow == 0 and new_files <= 0:
             return 0
         limit = self.limit_of(site["iid"])
+        most = self._files_limit(site["iid"]) if new_files > 0 else None
         while True:
             raw = self.kv.get(self.NS, "site/" + name)
             cur = decode(raw)
@@ -766,7 +865,12 @@ class Host(Service):
                 if self.mod is not None:  # (staff see who's hitting their limit)
                     self.mod.limits.watch(site["iid"], "host.bytes", have, limit, refused=True)
                 raise ServiceError("this site is full (its quota on this host)")
-            if self.kv.cas(self.NS, "site/" + name, encode({**cur, "bytes": have + grow}), raw):
+            files = self.files_of(name, cur)
+            if most not in (None, UNLIMITED) and files + new_files > most:
+                self.mod.limits.watch(site["iid"], "host.files", files, most, refused=True)
+                raise ServiceError("this site has as many files as it may keep here")
+            if grow == 0 or self.kv.cas(self.NS, "site/" + name, encode({**cur, "bytes": have + grow, "files": files}),
+                                        raw):
                 return grow
 
     def _done(self, name: str, site: dict, reserved: int = 0, ok: bool = True):
@@ -774,11 +878,15 @@ class Host(Service):
         they changed (compared and swapped: another process writing the same site at once isn't
         lost). `ok`: they all went through (else only the count is settled)."""
         delta = site.pop("_delta", 0) - reserved
+        fdelta = site.pop("_fdelta", 0)
         claimed = ok and self.kv.get("site/" + name, layout.IDENTITY) is not None
         while True:
             raw = self.kv.get(self.NS, "site/" + name)
             cur = decode(raw)
             new = {**cur, "bytes": max(0, cur.get("bytes", 0) + delta)}
+            if fdelta or "files" not in cur:
+                new["files"] = max(0, self.files_of(name, cur) + fdelta) if "files" in cur else \
+                    self.files_of(name, {})  # (a site from before: counted from its rows, now written)
             if claimed:
                 new["claim"] = None
             if new == cur or self.kv.cas(self.NS, "site/" + name, encode(new), raw):
@@ -808,10 +916,11 @@ class Host(Service):
                 continue
             total = sum(len(v) for _, v in self.kv.scan("site/" + store)) + \
                 sum(int(v) for _, v in self.kv.scan("size/" + store))
+            files = self.files_of(store, {})
             while True:
                 raw = self.kv.get(self.NS, k)
                 cur = decode(raw)
-                if self.kv.cas(self.NS, k, encode({**cur, "bytes": total}), raw):
+                if self.kv.cas(self.NS, k, encode({**cur, "bytes": total, "files": files}), raw):
                     break
             self._watch(cur, {**cur, "bytes": total}, always=True)
             out.append((self.public_name(store), cur.get("bytes", 0), total))
@@ -831,6 +940,7 @@ class Host(Service):
             raise ServiceError("the identity file can't be deleted")
         name, site = self._writer(req, ident)
         self._writable(site)
+        self._take_write(site)
         reserved = self._reserve(name, site, [(o[1], o[2] if o[0] == "put" else None) for o in ops])
         ok = False
         try:
@@ -855,6 +965,7 @@ class Host(Service):
             raise ServiceError("bad request")
         name, site = self._writer(req, data if path == layout.IDENTITY else None)
         self._writable(site)
+        self._take_write(site)
         reserved = self._reserve(name, site, [(path, data)])
         ok = False
         try:
@@ -901,6 +1012,20 @@ class Host(Service):
         return True
 
     @op
+    def log_head(self, req):
+        """The moderation log's head, signed (`Moderation.head`; None: no log here). Anyone may
+        keep it, and check later that the log still extends it (`moderation.check_head`)."""
+        return self.mod.head() if self.mod is not None else None
+
+    @op
+    def log_hashes(self, req):
+        """{"after": seq} -> the hashes of the entries after it (at most 1000)."""
+        after = req["args"].get("after")
+        if self.mod is None or not isinstance(after, int) or after < 0:
+            raise ServiceError("bad request")
+        return self.mod.hashes(after)
+
+    @op
     def get(self, req):
         """{"name", "path"} -> the file, or None (unsigned: sites are public)."""
         a = req["args"]
@@ -939,7 +1064,19 @@ class Host(Service):
         self.mod = mod
         base = next(a for a in ATTRS if a.name == "host.bytes")  # (the configured quota is its default)
         mod.limits.register(dataclasses.replace(base, default=self.quota))
+        mod.limits.born = self.born  # (New accounts: by when the site was made)
         mod.on_decision.append(self._decided)
+
+    def _take_write(self, site: dict) -> None:
+        """One write request against the site's writes an hour (design C.Q.9: a client stuck in a loop)."""
+        if self.mod is None:
+            return
+        from .limits import LimitError
+
+        try:
+            self.mod.limits.take(site["iid"], "host.writes")
+        except LimitError as e:
+            raise ServiceError(f"too many writes to this site just now ({e})") from None
 
     def withheld(self, name: str, path: str) -> bool:
         if self.mod is None:
