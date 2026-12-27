@@ -1467,6 +1467,21 @@
     arrange($("header.site nav.site"));
   }
 
+  // this device's display (display.js): the form shows what's kept, and a choice applies at once
+  function displays(root) {
+    const d = window.coulombDisplay;
+    if (!d) return;
+    for (const f of (root.matches && root.matches("[data-display]") ? [root] : $$("[data-display]", root))) {
+      const v = d.get();
+      for (const [k, opts] of Object.entries(d.CHOICES)) if (f.elements[k]) f.elements[k].value = v[k] || opts[0];
+    }
+  }
+  document.addEventListener("change", (e) => {
+    const f = e.target.closest && e.target.closest("[data-display]");
+    if (f && window.coulombDisplay) window.coulombDisplay.set(e.target.name, e.target.value);
+  });
+  document.addEventListener("submit", (e) => { if (e.target.matches("[data-display]")) e.preventDefault(); }, true);
+
   function menuEditors() {
     for (const box of $$("[data-menu-edit]")) menuEditor(box);
   }
@@ -1833,8 +1848,10 @@
       const app = "[data-install], [data-push]";  // (itself, or inside it)
       if (n.matches && (n.matches(app) || n.querySelector(app))) showApp();
       if (n.matches && (n.matches("[data-menu-edit]") || n.querySelector("[data-menu-edit]"))) menuEditors();
+      displays(n);
     }
   }).observe(document.body, {childList: true, subtree: true});
+  displays(document);
   restore(document);
   previews(document);
   wmShown(document);

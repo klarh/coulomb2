@@ -209,6 +209,7 @@ def test_the_files_for_a_folder(tmp_path):
     page = (out / "index.html").read_text()
     assert page == (out / "404.html").read_text() and 'window.coulombBase = "/coulomb/"' in page
     assert "src='/coulomb/static.js'" in page
+    assert "display.js" in names and page.index("src='/coulomb/display.js'") < page.index("style.css")  # (before it draws)
     config = json.loads((out / "worker.js").read_text().split("\n", 1)[0][len("const CONFIG = "):-1])
     zipped = config["bundle"]  # (beside the worker, wherever the folder is)
     assert zipped in names

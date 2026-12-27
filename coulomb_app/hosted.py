@@ -3138,7 +3138,7 @@ class Web:
         spaces = self._spaces(acct)[0]  # (circles and squares share one arrangement: a circle's links)
         circle = (f"<h3>In a circle or square</h3><div class=menu-edit data-menu-edit=circle><template>"
                   f"<nav>{''.join(self._circle_navs(spaces[0]['id']))}</nav></template></div>") if spaces else ""
-        return ("<h2>Install</h2><div data-install><p class=muted data-install-state>…</p>"
+        return (display_form() + "<h2>Install</h2><div data-install><p class=muted data-install-state>…</p>"
                 "<p><button type=button data-install-go hidden>Install</button></p></div>"
                 + self.notifier.section(acct, sess) + "<h2>Menu</h2><div class=menu-edit data-menu-edit=main></div>"
                 + circle)
@@ -3583,7 +3583,7 @@ class Web:
             meta += f"<meta name=coulomb-build content={self.build}>"
         page = (f"<!doctype html><html lang=en><head><meta charset=utf-8>{meta}"
                 f"<meta name=viewport content='width=device-width,initial-scale=1,interactive-widget=resizes-content'><title>{_e(title)} · Coulomb"
-                f"</title>{pwa.head(self._installs_as())}<link rel=stylesheet href={_v('/app/style.css')}><script src={_v('/app/emoji.js')} defer></script><script src={_v('/app/kdf.js')} defer></script><script src={_v('/app/passkey.js')} defer></script><script src={_v('/app/app.js')} defer></script></head><body{f" class='app{body_class}' data-me='{_e(acct.name)}'" if acct is not None else " class='app visitor'" if visitor else ''}>{header}<main{' class=wide' if wide else ''}>{banner}{flash}{body}{footer}</main>"
+                f"</title>{pwa.head(self._installs_as())}<script src={_v('/app/display.js')}></script><link rel=stylesheet href={_v('/app/style.css')}><script src={_v('/app/emoji.js')} defer></script><script src={_v('/app/kdf.js')} defer></script><script src={_v('/app/passkey.js')} defer></script><script src={_v('/app/app.js')} defer></script></head><body{f" class='app{body_class}' data-me='{_e(acct.name)}'" if acct is not None else " class='app visitor'" if visitor else ''}>{header}<main{' class=wide' if wide else ''}>{banner}{flash}{body}{footer}</main>"
                 f"</body></html>")
         return 200, dict(self.html_headers), page.encode()
 
@@ -3877,7 +3877,27 @@ LIVE_CSS = (  # (app.js's: a toast for what happened, "New posts", a message on 
     "body.chat-app .msg{max-width:min(80%,44rem)}"
     "@media(min-width:56rem){body.app.chat-app{display:grid;grid-template-rows:minmax(0,1fr)}"
     "body.app.chat-app>main{height:100%}}"
+    # this device's display (display.js: classes on <html>, chosen in Settings → App)
+    "html.dw-narrow main{max-width:34rem}html.dw-wide main{max-width:58rem}html.dw-full main{max-width:none}"
+    "html.ds-small{font-size:15px}html.ds-large{font-size:18px}html.ds-larger{font-size:20px}"
+    "html.ds-small body,html.ds-large body,html.ds-larger body{font-size:1rem}"
+    "html.dt-dark{color-scheme:dark;--fg:#e6e9ec;--muted:#98a2ad;--line:#2b3238;--bg:#14181c;--accent:#6aa5ff;--card:#1b2026;--chip:#222a31;--chip-mine:#1f3557;--err:#ff8a80;--ok:#7bd88f}"
+    "html.dt-light{color-scheme:light;--fg:#1d2329;--muted:#66717c;--line:#e3e7eb;--bg:#fff;--accent:#2a6fdb;--card:#f7f9fa;--chip:#eef2f6;--chip-mine:#dce8fb;--err:#b42318;--ok:#256c37}"
 )
+
+def display_form() -> str:
+    """This device's display (display.js keeps it; app.js fills and saves the form)."""
+    def sel(name, label, opts):
+        return (f"<label>{label} <select name={name}>"
+                + "".join(f"<option value={v}>{t}</option>" for v, t in opts) + "</select></label>")
+    return ("<h2>Display</h2><form data-display class=look-settings><div class=look-fields>"
+            + sel("width", "Column", (("normal", "Usual"), ("narrow", "Narrow"), ("wide", "Wide"),
+                                      ("full", "Full width")))
+            + sel("text", "Text", (("normal", "Usual"), ("small", "Smaller"), ("large", "Larger"),
+                                   ("larger", "Largest")))
+            + sel("theme", "Theme", (("system", "As the system"), ("light", "Light"), ("dark", "Dark")))
+            + "</div></form>")
+
 
 STATIC = {  # (public: needs no session)
     "/app/style.css": lambda: ("text/css; charset=utf-8", STYLE),
@@ -3885,6 +3905,7 @@ STATIC = {  # (public: needs no session)
     "/app/emoji.json": lambda: ("application/json", _emoji_json()),
     "/app/app.js": lambda: ("text/javascript; charset=utf-8", _asset("app.js")),
     "/app/kdf.js": lambda: ("text/javascript; charset=utf-8", _asset("kdf.js")),
+    "/app/display.js": lambda: ("text/javascript; charset=utf-8", _asset("display.js")),
     "/app/passkey.js": lambda: ("text/javascript; charset=utf-8", _asset("passkey.js")),
     **{p: (lambda a=a: ("application/manifest+json", pwa.manifest(a))) for p, a in pwa.MANIFESTS.items()},
     "/app/offline": lambda: ("text/html; charset=utf-8", pwa.offline(_v("/app/style.css"))),

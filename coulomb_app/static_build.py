@@ -52,7 +52,8 @@ def page(base: str | None = None, index: bool = True) -> str:
     """index.html (`index`) or 404.html: for the folder at `base`, or wherever it is (None)."""
     if base is None:
         head = (f"<script>(function(){{{_FIND % ('true' if index else 'false')}if(!b)return;window.coulombBase=b;"
-                "document.write('<link rel=stylesheet href=\"'+b+'style.css\"><script src=\"'+b+'static.js\"><\\/script>')"
+                "document.write('<script src=\"'+b+'display.js\"><\\/script><link rel=stylesheet href=\"'+b+'style.css\">"
+                "<script src=\"'+b+'static.js\"><\\/script>')"
                 "})()</script>")
         tail = ("<script>(function(){var b=window.coulombBase;"
                 "if(!b){document.querySelector('main').textContent='Not found.';return}"
@@ -62,7 +63,7 @@ def page(base: str | None = None, index: bool = True) -> str:
         me = "."
     else:
         b = html.escape(base, quote=True)
-        head = (f"<link rel=stylesheet href='{b}style.css'><script>window.coulombBase = {json.dumps(base)};</script>"
+        head = (f"<script src='{b}display.js'></script><link rel=stylesheet href='{b}style.css'><script>window.coulombBase = {json.dumps(base)};</script>"
                 f"<script src='{b}static.js'></script><script src='{b}emoji.js' defer></script>"
                 f"<script src='{b}app.js' defer></script>")
         tail, me = "", b
@@ -114,7 +115,7 @@ def files(base: str | None = None, pyodide: str = PYODIDE_CDN, apps=None, source
     bundle = Web._python_bundle(_Bundle())
     name = f"coulomb-{hashlib.sha256(bundle).hexdigest()[:12]}.zip"  # (a new one is fetched anew, not cached)
     out = {name: bundle, ".nojekyll": b"", "static.js": _asset("static.js")}
-    for path in ("/app/style.css", "/app/emoji.js", "/app/emoji.json", "/app/app.js"):
+    for path in ("/app/style.css", "/app/display.js", "/app/emoji.js", "/app/emoji.json", "/app/app.js"):
         out[path[len("/app/"):]] = STATIC[path]()[1]
     out["sw.js"] = _asset("static_sw.js")  # (installable: each projection an app, pwa.APPS)
     for a in [a for a in pwa.APPS if apps is None or a in apps]:

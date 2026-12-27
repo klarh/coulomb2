@@ -3083,3 +3083,17 @@ def test_the_head_relay_hears_whom_accounts_here_follow_and_wakes_them(tmp_path)
     finally:
         s.web.stop()
         agg.close()
+
+
+def test_this_devices_display(server):
+    """Column width, text size and theme: kept in the browser (display.js, before the page draws),
+    chosen in Settings → App; nothing is sent."""
+    alice = Browser(server)
+    alice.post("/app/signup", name="alice", password="correct horse")
+    _, page = alice.get("/app/settings/app")
+    assert "<form data-display" in page and "<option value=wide>Wide</option>" in page and "name=theme" in page
+    assert re.search(r"<script src=/app/display\.js\?v=\w+></script><link rel=stylesheet", page)
+    status, headers, js = respond(server.roles, "GET", "/app/display.js", web=server.web)
+    assert status == 200 and b"coulomb-display" in js and "javascript" in headers["Content-Type"]
+    css = respond(server.roles, "GET", "/app/style.css", web=server.web)[2]
+    assert b"html.dw-wide main{max-width:58rem}" in css and b"html.dt-dark{color-scheme:dark" in css
