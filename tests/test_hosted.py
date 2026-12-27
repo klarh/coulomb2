@@ -2843,7 +2843,7 @@ def test_each_parts_look_settings(tmp_path):
         alice.post("/app/gallery/post", text="grid", alt="dot", files=[("dot.png", PNG)])
         assert "g-fit-original" in alice.get("/app/gallery")[1]
         page = alice.get("/app/settings/posts")[1]
-        assert page.count("' selected>") == 2 and "<option value=in selected>" in page  # (the gallery's kept the posts')
+        assert page.count("' selected>") == 3 and "<option value=in selected>" in page  # (the gallery's kept the posts'; and Reading's "As each post says")
 
         alice.post("/app/chat/look", math="1", fit="square", back="/app/settings/chat")
         _, page = alice.get("/app/settings/chat")

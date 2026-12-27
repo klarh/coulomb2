@@ -4583,8 +4583,14 @@ and a picture post is not in the feed (2026-12-17, superseding the shared-record
     their actions; the rest of the gallery stays the server's, as the feed's posts do. A browser
     device's account gets no push for the gallery's notifications, as for the feed's (only its
     messages wake it).
-- **Not yet:** the `row` span, `srcset` from `variants`, `["hint", ...]` links, and the web
-  composer's controls for hints and articles (the API takes them).
+- **Layers 1 and 2 in the web app (2026-12-27):** Settings → Social → Reading ("Long posts":
+  as each says, collapsed, whole) and Settings → Gallery → Reading ("Posts with several
+  pictures": as each says, one tile, a tile for each) set the reader layer (`reader_look`,
+  this device, never published). A post's page has "On my pages" (long text, and "Featured" for
+  my own): a presentation record (`present`; `presentation` reads mine back), nothing chosen
+  deletes it. The composers already had hints and articles.
+- **Not yet:** the `row` span, `srcset` from `variants`, `["hint", ...]` links, and image looks
+  in a presentation from the web (the API takes them; the form keeps only post hints).
 
 ---
 

@@ -190,3 +190,11 @@ CSS = (
     "fieldset.pic-look{border:1px solid var(--line);border-radius:.3rem;margin:.6rem 0}"
     "fieldset.pic-look img{max-width:8rem;max-height:8rem;width:auto;height:auto;object-fit:contain;display:block}"
 )
+
+
+def set_reader(p, key: str, value):
+    """One reader preference (`key`: a hint, C.H.2's layer 1) set, or cleared with None; the others kept."""
+    h = {k: v for k, v in p.reader_look().items() if k != key}
+    if value is not None:
+        h[key] = value
+    p.set_reader_look(h or None)

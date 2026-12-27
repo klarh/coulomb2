@@ -300,6 +300,8 @@ class Gallery(Part):
             "gallery/report": (lambda: p().report(form["subject"], form.get("reason", ""), form.get("note") or None),
                                "Reported."),
             "gallery/look": (lambda: self._look(acct, form), "Saved."),
+            "gallery/reader-look": (lambda: web_look.set_reader(acct.p, "gallery.stack", {"1": True, "0": False}.get(
+                form.get("stack", ""))), "Saved."),
         }
         if not self._social():  # (circles are the social part's; without it, made and kept here)
             from .web_social import circle_actions
@@ -973,7 +975,18 @@ class Gallery(Part):
                 "A post with several pictures is one tile</label>"
                 f"<label>Pictures in the grid {web_look.pick('fit', FITS, web_look.FIT_NAMES, lk['gallery.fit'] or '', 'Square')}"
                 "</label><button>Save</button></form>"
-                "<p class=muted>Each post can say otherwise (Edit, on its page).</p>")
+                "<p class=muted>Each post can say otherwise (Edit, on its page).</p>" + self._reading_form(acct, sess))
+
+    @staticmethod
+    def _reading_form(acct: Account, sess: Session) -> str:
+        """How I like to see others' grids (layer 1 of C.H.2, this device)."""
+        cur = {True: "1", False: "0"}.get(acct.p.reader_look().get("gallery.stack"), "")
+        opts = "".join(f"<option value='{v}'{' selected' if v == cur else ''}>{n}</option>"
+                       for v, n in (("", "As each post says"), ("1", "One tile"), ("0", "A tile for each")))
+        return (f"<h2>Reading</h2><form method=post action=/app/gallery/reader-look>{csrf(sess)}"
+                "<input type=hidden name=back value=/app/settings/gallery>"
+                f"<label>Posts with several pictures <select name=stack>{opts}</select></label>"
+                "<button>Save</button></form>")
 
 
 def preview_button_gallery() -> str:

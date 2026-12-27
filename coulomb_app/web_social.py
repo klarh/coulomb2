@@ -134,7 +134,18 @@ class Social(Part):
                 f"<option value=apart{' selected' if not lk['articles_in_posts'] else ''}>Only in Articles</option>"
                 "</select></label></div>"
                 f"<fieldset><legend>Formatting</legend><div class=look-fields>{web_look.features_fields(lk['features_off'])}"
-                "</div></fieldset><button>Save</button></form>" + self._top_form(acct, sess) + self._order_form(acct, sess))
+                "</div></fieldset><button>Save</button></form>" + self._reading_form(acct, sess)
+                + self._top_form(acct, sess) + self._order_form(acct, sess))
+
+    @staticmethod
+    def _reading_form(acct: Account, sess: Session) -> str:
+        """How I like to read (layer 1 of C.H.2, this device), over what each post says."""
+        cur = acct.p.reader_look().get("microblog.collapse", "")
+        opts = "".join(f"<option value='{v}'{' selected' if v == cur else ''}>{n}</option>"
+                       for v, n in (("", "As each post says"), ("always", "Collapsed"), ("never", "Whole")))
+        return (f"<h2 id=reading>Reading</h2><form method=post action=/app/reader-look class=look-settings>"
+                f"{csrf(sess)}<input type=hidden name=back value=/app/settings/posts#reading>"
+                f"<label>Long posts <select name=collapse>{opts}</select></label><button>Save</button></form>")
 
     def _top_form(self, acct: Account, sess: Session) -> str:
         """My site's Top section: a weight per axis a site can rank by (design C.RK); all zero: none."""
@@ -248,6 +259,8 @@ class Social(Part):
             "unrepost": (lambda: p().repost(form["id"], False), None),
             "delete": (lambda: p().delete(form["id"]), "Deleted."),
             "edit": (lambda: self._do_edit(acct, form), "Saved."),
+            "reader-look": (lambda: web_look.set_reader(p(), "microblog.collapse", form.get("collapse") or None), "Saved."),
+            "present": (lambda: self._present(acct, form), "Saved."),
             "post-look": (lambda: p().set_post_look(form.get("collapse") or None, form.get("fit") or None,
                                                     web_look.features_off(form),
                                                     {"in": True, "apart": False}.get(form.get("articles", ""))) and None,
@@ -709,6 +722,31 @@ class Social(Part):
         other = OTHER_PAGES.get(((e.record or {}) if e is not None else {}).get("type"))
         return other[0] if other else None
 
+    @staticmethod
+    def _present(acct: Account, form: dict):
+        """How a post shows on my pages (a presentation record, C.H.2's layer 2)."""
+        p = acct.p
+        h = {k: v for k, v in p.presentation(form["id"]).items() if k not in ("microblog.collapse", "feature")}
+        if form.get("collapse") in COLLAPSE:
+            h["microblog.collapse"] = form["collapse"]
+        if form.get("feature") == "1":
+            h["feature"] = True
+        p.present(form["id"], h or None)
+
+    @staticmethod
+    def _present_form(acct: Account, sess: Session, eid: str, here: str, mine: bool) -> str:
+        cur = acct.p.presentation(eid)
+        col = cur.get("microblog.collapse", "")
+        opts = "".join(f"<option value='{v}'{' selected' if v == col else ''}>{n}</option>"
+                       for v, n in (("", "As written"), ("always", "Collapsed"), ("never", "Whole")))
+        feature = (f"<label><input type=checkbox name=feature value=1{' checked' if cur.get('feature') else ''}> "
+                   "Featured</label>") if mine else ""
+        return (f"<details class=present{' open' if cur else ''}><summary>On my pages</summary>"
+                f"<form method=post action=/app/present class=look-settings>{csrf(sess)}"
+                f"<input type=hidden name=id value='{_e(eid)}'><input type=hidden name=back value='{_e(here)}'>"
+                f"<label>Long text <select name=collapse>{opts}</select></label>{feature}<button>Save</button>"
+                "</form></details>")
+
     def _thread(self, acct: Account, sess: Session, eid: str) -> str:
         app = acct.p.app
         got = False  # (what my post got from elsewhere: read first, so replies deleted there are gone below)
@@ -756,6 +794,8 @@ class Social(Part):
                 for c in v["hidden"] if c.get("state") == "ok")
             hidden_html = (f"<section class='replies-section hidden'><h2 class=replies-head>Hidden by you</h2>{rows}"
                            "</section>") if rows else ""
+        if (v["focus"] or {}).get("state") == "ok":
+            focus += self._present_form(acct, sess, eid, here, mine)
         return ((f"<div class=ancestors>{anc}</div>" if anc else "") + f"<div class=focus>{focus}</div>"
                 + (self._compose(sess, here, reply_to=eid, placeholder="Write a reply")
                    if (v["focus"] or {}).get("state") == "ok" else "")
@@ -1200,6 +1240,7 @@ def members_html(acct, sess, cid: str, links: dict = CIRCLES) -> str:
                      if info.get("log_offered") or info.get("log") else ""))
     return (f"<h2>{len(info['members'])} members</h2><ul class=members>{''.join(people)}</ul>{manage}"
             f"<p>{button(sess, 'circles/leave', 'Leave this circle', home, 'danger', id=cid, confirm='Leave this circle?')}</p>")
+
 
 
 

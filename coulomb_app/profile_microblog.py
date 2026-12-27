@@ -241,6 +241,17 @@ class MicroblogAPI:
             self.app.set_articles_in_posts(articles_in_posts)
         return self.post_look()
 
+    @api(read_only=True, needs="read")
+    def presentation(self, eid: ObjectId) -> dict:
+        """How I've said a post shows on my pages (its hints; {}: as its author wrote it)."""
+        return self.app.presentation(eid)
+
+    @api(read_only=True, needs="read")
+    def reader_look(self) -> dict:
+        """How I like to read, on this device: hints over everyone's (e.g. "microblog.collapse",
+        "gallery.stack")."""
+        return self.app.reader_look()
+
     @api(needs="settings")
     def set_reader_look(self, hints: dict | None = None):
         """How I like to read, on this device (over everyone's hints)."""

@@ -655,6 +655,15 @@ class Microblog:
             t = tables[me] = rank.build_table(self.store, me, follows, now)
         return rank.order(eids, weights, t, rank.Features(self.store, me, follows, now), self.store)
 
+    def presentation(self, target: bytes) -> dict:
+        """How I've said `target` shows on my pages (my presentation record's hints; {}: as its
+        author wrote it)."""
+        if self.circle_posts.of(target) is not None:
+            got = self.circle_posts.presentation_of(target)
+            return look_mod.clean_hints((got[2] if got else {}).get("hints"))
+        old = self._mine("links", links_prefix("style", target), PRESENTATION)
+        return look_mod.clean_hints(old[0].record.get("hints")) if old else {}
+
     def present(self, target: bytes, hints: dict | None = None, images: list[dict] | None = None) -> bytes | None:
         """How `target` (mine or anyone's) shows on my pages, over its author's hints (the
         curator layer): hints, and a look for each image ([{"fit", "focus", "role"}], in order).
