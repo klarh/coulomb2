@@ -310,6 +310,12 @@ def _handle_fetch(url: str, most: int) -> bytes | None:
     return data if status == 200 and len(data) <= most else None
 
 
+def _iso(t: float) -> str:
+    import datetime
+
+    return datetime.datetime.fromtimestamp(t, datetime.UTC).isoformat()
+
+
 class StaticWeb(Web):
     settings_tabs = tuple(t for t in SETTINGS if t[0] not in ("archive", "limits"))  # (a server's: moving, its limits)
     def __init__(self, client: Client, apps=APPS, here: str | None = None):
@@ -439,10 +445,15 @@ class StaticWeb(Web):
         st = self.state()
         if st == "waiting":  # (the grant arrives with a sync: then the device is set up)
             acct = self.accounts["me"]
+            was = getattr(acct, "sync_error", None)
             try:
                 acct.p.check_grant()
+                acct.sync_error = None
             except Exception as e:  # noqa: BLE001 -- shown on the page, tried again
-                acct.sync_error = str(e)
+                acct.sync_error = str(e) or type(e).__name__
+            acct.checked = now
+            if acct.sync_error != was:
+                self.joined = True  # (the waiting page shows what went wrong, or that it's gone: it reloads)
             if acct.p.state() == "ready":
                 self.joining = None
                 self.joined = True  # (the waiting page's next ask says so: it reloads)
@@ -830,9 +841,13 @@ class StaticWeb(Web):
             words = f"<p class=check-words>{_e(j['words'])}</p>" if j.get("words") else ""
             req = ("" if j.get("sent", True) else
                    f"<p>Paste this on your other device:</p>{copyable(j.get('request', ''), 'textarea')}")
+            acct = self.accounts.get("me")
+            err, at = getattr(acct, "sync_error", None), getattr(acct, "checked", None)
+            when = (f"<p class=muted>Checked <time data-f=hm datetime='{_iso(at)}'></time></p>" if at else "")
+            when += f"<p class=err>{_e(err)}</p>" if err else ""
             return (flash + "<h2>Waiting for your other device</h2><p>Approve this browser there; check it shows "
                     f"the same:</p>{words}{req}<p class=muted data-wait=device>Waiting…</p>"
-                    f"<form method=post action=/app/setup/forget data-confirm='Start over? This browser forgets "
+                    + when + f"<form method=post action=/app/setup/forget data-confirm='Start over? This browser forgets "
                     f"this attempt.'>{csrf(sess)}<button>Start over</button></form>")
         pw = ("<label>Passphrase <input name=passphrase type=password minlength=8 autocomplete=new-password "
               "required></label><label>Again <input name=again type=password minlength=8 "

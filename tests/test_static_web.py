@@ -829,7 +829,7 @@ def test_a_second_browser_joins_a_github_pages_identity_by_pasting(tmp_path, mon
     assert b"from the second browser" in gh.files()["index.html"]
 
 
-def test_a_waiting_browser_starts_over(tmp_path):
+def test_a_waiting_browser_starts_over(tmp_path, monkeypatch):
     """A join that won't finish (its code gone, the other device changed): "Start over" forgets
     this browser's half, and a new code works."""
     gh = FakeGitHub(repo="alice/alice.github.io")
@@ -848,6 +848,16 @@ def test_a_waiting_browser_starts_over(tmp_path):
     phone = browser(tmp_path / "phone", Web(), github=Net(gh))
     page = post(phone, "setup/join", code=a.sess.pairing["code"], label="phone", passphrase=PASS, again=PASS)
     assert "action=/app/setup/forget" in page
+    from coulomb_app.profile import Profile
+
+    def fails(self):
+        raise OSError("GitHub said 401")
+
+    with monkeypatch.context() as m:
+        m.setattr(Profile, "check_grant", fails)
+        phone.tick(now=10**10)
+    page = get(phone, "/app/")
+    assert "GitHub said 401" in page and "Checked <time" in page  # (a check that fails says so)
     post(a, "devices/cancel", back="/app/settings/devices")  # (that code's gone: it can't finish)
     phone = browser(tmp_path / "phone", Web(), github=Net(gh))
     post(phone, "setup/unlock", passphrase=PASS)
