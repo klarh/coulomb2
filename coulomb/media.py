@@ -276,16 +276,19 @@ def _gif(d: bytes) -> bytes:
         i = j
 
 
-# --- video (MP4, QuickTime) -------------------------------------------------------------------
+# --- video (MP4, QuickTime, WebM) -------------------------------------------------------------
 
 VIDEO_MAX = 256 * 1024 * 1024
-VIDEO_MIMES = ("video/mp4", "video/quicktime")
+VIDEO_MIMES = ("video/mp4", "video/quicktime", "video/webm")
 _CONTAINERS = {b"moov", b"trak", b"mdia", b"minf", b"stbl", b"edts", b"dinf", b"moof", b"traf"}
 _DROP = {b"udta", b"meta"}  # (user data and metadata: where a phone writes its position, the device, the time)
 _XMP = bytes.fromhex("be7acfcb97a942e89c71999491e3afac")
 
 
 def sniff_video(data: bytes) -> str | None:
+    """A video's type from its first bytes (64 are enough for WebM's DocType), or None."""
+    if data[:4] == _EBML:
+        return "video/webm" if _doctype(bytes(data[:64])) == b"webm" else None  # (not other Matroska)
     if data[4:8] != b"ftyp":
         return None
     return "video/quicktime" if data[8:12] == b"qt  " else "video/mp4"
@@ -297,17 +300,23 @@ def clean_video(data: bytes) -> tuple[bytes, str]:
     MP4 and QuickTime keep a phone's position, model and times in "udta" and
     "meta" boxes (and XMP in a "uuid" box). Each is turned into a "free" box
     of the same size, its bytes zeroed: nothing moves, so the offsets into
-    the media data stay right. Frames are never decoded."""
+    the media data stay right. WebM keeps them in Tags and Attachments, and
+    the segment's date: each becomes a Void element of the same size; the
+    title, the apps that wrote it and the tracks' names are zeroed in place
+    (a string may end in zeros). Frames are never decoded."""
     if not isinstance(data, (bytes, bytearray)):
         raise MediaError("a video is bytes")
     if len(data) > VIDEO_MAX:
         raise MediaError(f"videos can be at most {VIDEO_MAX // (1024 * 1024)} MB")
-    mime = sniff_video(bytes(data[:16]))
+    mime = sniff_video(bytes(data[:64]))
     if mime is None:
-        raise MediaError("only MP4 and QuickTime videos can be posted")
+        raise MediaError("only MP4, QuickTime and WebM videos can be posted")
     out = bytearray(data)
     try:
-        _boxes(out, 0, len(out), 0)
+        if mime == "video/webm":
+            _ebml(out, 0, len(out), 0)
+        else:
+            _boxes(out, 0, len(out), 0)
     except (IndexError, struct.error, ValueError) as e:
         raise MediaError(f"that video file is damaged ({e})") from None
     return bytes(out), mime
@@ -333,3 +342,93 @@ def _boxes(d: bytearray, i: int, end: int, depth: int):
         elif kind in _CONTAINERS:
             _boxes(d, i + head, i + size, depth + 1)
         i += size
+
+
+# (WebM is Matroska: EBML elements, each an ID, a size and its data, the sizes variable-length)
+_EBML = b"\x1a\x45\xdf\xa3"
+_SEGMENT, _CLUSTER = 0x18538067, 0x1F43B675
+_WEBM_DESCEND = {_SEGMENT, 0x1549A966, 0x1654AE6B, 0xAE}  # (Segment, Info, Tracks, a TrackEntry)
+_WEBM_VOID = {0x1254C367, 0x1941A469, 0x4461, 0xBF}  # (Tags, Attachments, DateUTC; a CRC-32, wrong once zeroed)
+_WEBM_ZERO = {0x7BA9, 0x4D80, 0x5741, 0x536E}  # (Title, MuxingApp, WritingApp, a track's Name)
+_WEBM_TOP = {0x114D9B74, 0x1549A966, 0x1654AE6B, _CLUSTER, 0x1C53BB6B, 0x1043A770, 0x1254C367, 0x1941A469}
+_UNKNOWN = object()
+
+
+def _vint(d, i: int, keep_marker: bool):
+    """(value, width) of the variable-length integer at d[i]; a size of all ones is unknown."""
+    first = d[i]
+    if first == 0:
+        raise ValueError("a length is wrong")
+    w = 8 - first.bit_length() + 1
+    if i + w > len(d):
+        raise ValueError("an element is cut short")
+    v = int.from_bytes(d[i:i + w], "big")
+    if keep_marker:
+        return v, w
+    v &= (1 << (7 * w)) - 1
+    return (_UNKNOWN if v == (1 << (7 * w)) - 1 else v), w
+
+
+def _void(d: bytearray, i: int, end: int):
+    """Make d[i:end] one Void element (ID 0xEC), its data zeroed."""
+    n = end - i
+    w = 8 if n - 1 >= 9 else n - 1  # (a size of `w` bytes, the rest data)
+    if w < 1:
+        raise ValueError("an element is too small to remove")
+    data = n - 1 - w
+    d[i] = 0xEC
+    d[i + 1:i + 1 + w] = ((1 << (7 * w)) | data).to_bytes(w, "big")
+    d[i + 1 + w:end] = bytes(data)
+
+
+def _ebml(d: bytearray, i: int, end: int, depth: int, until_top: bool = False) -> int:
+    """Walk elements in d[i:end], removing metadata; returns where the walk stopped (an element of
+    unknown size ends where a sibling of its parent begins)."""
+    if depth > 8:
+        raise ValueError("elements nested too deep")
+    while i < end:
+        eid, iw = _vint(d, i, True)
+        if until_top and eid in _WEBM_TOP:
+            return i
+        size, sw = _vint(d, i + iw, False)
+        start = i + iw + sw
+        if size is _UNKNOWN:  # (a live recording's Segment or Cluster: it runs to what comes after it)
+            if eid == _SEGMENT:
+                i = _ebml(d, start, end, depth + 1)
+            elif eid == _CLUSTER:
+                i = _ebml(d, start, end, depth + 1, until_top=True)
+            else:
+                raise ValueError("an element of unknown size")
+            continue
+        stop = start + size
+        if stop > end:
+            raise ValueError("an element's size is wrong")
+        if eid in _WEBM_VOID:
+            _void(d, i, stop)
+        elif eid in _WEBM_ZERO:
+            d[start:stop] = bytes(size)
+        elif eid in _WEBM_DESCEND or (depth == 0 and eid == 0x1A45DFA3):
+            _ebml(d, start, stop, depth + 1)
+        i = stop
+    return i
+
+
+def _doctype(d: bytes) -> bytes | None:
+    """The DocType in the EBML header at the start of `d`, or None."""
+    try:
+        _, iw = _vint(d, 0, True)
+        size, sw = _vint(d, iw, False)
+        i = iw + sw
+        end = min(len(d), i + size) if size is not _UNKNOWN else len(d)
+        while i < end:
+            eid, iw = _vint(d, i, True)
+            n, sw = _vint(d, i + iw, False)
+            if n is _UNKNOWN:
+                return None
+            if eid == 0x4282:
+                return d[i + iw + sw:i + iw + sw + n].rstrip(b"\0")
+            i += iw + sw + n
+    except (ValueError, IndexError):
+        return None
+    return None
+

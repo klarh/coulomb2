@@ -36,6 +36,43 @@ def test_video_loses_where_it_was_made():
         media.clean_video(b"not a video at all")
 
 
+def el(eid: int, body: bytes, unknown: bool = False) -> bytes:
+    """An EBML element: its ID's bytes, an 8-byte size (or unknown), its data."""
+    size = b"\x01\xff\xff\xff\xff\xff\xff\xff" if unknown else (1 << 56 | len(body)).to_bytes(8, "big")
+    return eid.to_bytes((eid.bit_length() + 7) // 8, "big") + size + body
+
+
+def webm(live: bool = False) -> bytes:
+    """A WebM as a phone (or, `live`, a browser recording: sizes unknown) writes it."""
+    header = el(0x1A45DFA3, el(0x4286, b"\x01") + el(0x4282, b"webm") + el(0x4287, b"\x04"))
+    info = el(0x1549A966, el(0xBF, b"\x12\x34\x56\x78") + el(0x2AD7B1, b"\x0f\x42\x40") + el(0x4D80, b"Lavf60")
+              + el(0x5741, b"Pixel 8 camera") + el(0x4461, b"\x01" * 8) + el(0x7BA9, b"at home"))
+    tracks = el(0x1654AE6B, el(0xAE, el(0xD7, b"\x01") + el(0x536E, b"Pixel mic") + el(0x86, b"V_VP9")))
+    cluster = el(0x1F43B675, el(0xE7, b"\x00") + el(0xA3, b"frames" * 50), unknown=live)
+    tags = el(0x1254C367, el(0x7373, el(0x67C8, el(0x45A3, b"LOCATION") + el(0x4487, b"+48.8566+002.3522/"))))
+    return header + el(0x18538067, info + tracks + cluster + cluster + tags, unknown=live)
+
+
+@pytest.mark.parametrize("live", [False, True])
+def test_webm_loses_where_and_on_what_it_was_made(live):
+    raw = webm(live)
+    assert media.sniff_video(raw[:64]) == "video/webm"
+    out, mime = media.clean_video(raw)
+    assert mime == "video/webm" and len(out) == len(raw)
+    for secret in (b"+48.8566", b"LOCATION", b"Pixel", b"at home", b"Lavf", b"\x01" * 8, b"\x12\x34\x56\x78"):
+        assert secret in raw and secret not in out
+    assert out.count(b"frames" * 50) == 2 and b"V_VP9" in out and b"webm" in out  # (what plays, kept)
+    assert media.clean_video(out) == (out, mime)  # (nothing more to take)
+    with pytest.raises(media.MediaError):
+        i = raw.index(b"\x18\x53\x80\x67") + 4  # (the Segment's size)
+        media.clean_video(raw[:i] + b"\x00" + raw[i + 1:])  # (a length that can't be)
+    other = raw.replace(b"webm", b"mkvx", 1)  # (Matroska, but not WebM)
+    assert media.sniff_video(other[:64]) is None
+    if not live:
+        with pytest.raises(media.MediaError):
+            media.clean_video(raw[:-10])  # (cut short: an element runs past the end)
+
+
 def test_a_large_file_in_chunks(world):
     alice = world.identity("alice")
     data = os.urandom(2 * CHUNK + 1000)

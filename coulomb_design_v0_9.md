@@ -4254,10 +4254,14 @@ owner's devices), only until that time, and then forgets it (the owner may `revo
   one of the identity's blobs, cleaned as any image.
 - Every object an embed uses (`ids.embed_ids`: its id, chunks and versions) is referenced by the
   record, published, withheld, erased and expired with it.
-- **Video** (`media.clean_video`: MP4 and QuickTime): a phone writes its position, model and times
-  in `udta` and `meta` boxes (and XMP in a `uuid` box). Each becomes a `free` box of the same size,
-  zeroed, so nothing moves and the offsets into the media data stay right. Frames aren't decoded.
-  WebM isn't taken yet.
+- **Video** (`media.clean_video`: MP4, QuickTime and WebM): a phone writes its position, model and
+  times in `udta` and `meta` boxes (and XMP in a `uuid` box). Each becomes a `free` box of the same
+  size, zeroed, so nothing moves and the offsets into the media data stay right. WebM (DocType
+  `webm`; other Matroska isn't taken) keeps them in Tags, Attachments and the segment's date: each
+  becomes a Void element of the same size, and so does any CRC-32; the title, the muxing and
+  writing apps and the tracks' names are zeroed in place (EBML lets a string end in zeros). A live
+  recording's Segment and Clusters of unknown size are walked to where the next one begins. Frames
+  aren't decoded.
 
 ## C.H — How things look: hints, render features and layouts
 
