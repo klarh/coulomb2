@@ -24,6 +24,7 @@
       : {port: new Worker(A + "worker.js")};
     worker.port.onmessage = (m) => {
       const d = m.data || {};
+      if (d.event === "reload") { location.reload(); return; }  // (another tab reloaded the app)
       if (d.event) { if (wake) wake(); return; }
       if (d.step) { stepShown(d.step); return; }
       if (waiting.has(d.id)) stepShown(null);
@@ -152,6 +153,33 @@
     }
   }
 
+  // --- reloading the app (a [data-reload-app] button) -------------------------------------
+  // Its own files fetched anew past every cache (the bundle aside: its name says its content),
+  // the service worker's copies dropped, and the device, once what it's doing is done, closed:
+  // every tab of it reloads onto the new files. The keys and data stay as they are.
+  async function reloadApp() {
+    try {
+      const m = await (await realFetch(A + "version.json", {cache: "no-store"})).json();
+      const names = [...(m.files || []), "index.html", "404.html"].filter((f) => !/^coulomb-.*\.zip$/.test(f));
+      await Promise.all(names.map((f) => realFetch(A + f, {cache: "reload"}).catch(() => null)));
+    } catch { /* (offline, or not a copy that says: the reload alone) */ }
+    try { await caches.delete("coulomb-static"); } catch { /* (none) */ }
+    try {
+      const reg = navigator.serviceWorker && await navigator.serviceWorker.getRegistration(A);
+      if (reg) await reg.update();
+    } catch { /* (kept) */ }
+    try { await Promise.race([call("close"), sleep(10000)]); } catch { /* (gone already) */ }
+    location.reload();
+  }
+  document.addEventListener("click", (ev) => {
+    const b = ev.target.closest && ev.target.closest("[data-reload-app]");
+    if (!b || b.disabled) return;
+    b.disabled = true;
+    b.textContent = "Reloading…";
+    reloadApp();
+  });
+  const reloadButton = "<p><button type=button data-reload-app>Reload the app</button></p>";
+
   // --- starting ---------------------------------------------------------------------------
 
   async function start() {
@@ -164,7 +192,7 @@
         history.replaceState(null, "", A);  // (an image's address: the app instead)
       }
     } catch (e) {
-      main.innerHTML = "<p class=err></p>";
+      main.innerHTML = "<p class=err></p>" + reloadButton;  // (a device that won't start: new files may help)
       main.firstChild.textContent = e.message || String(e);
       return;
     }

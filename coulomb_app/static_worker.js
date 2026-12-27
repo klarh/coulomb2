@@ -51,6 +51,13 @@ function attach(port) {
   port.onmessage = async (m) => {
     const {id, method, args} = m.data || {};
     if (method === "bye") { ports.delete(port); return; }
+    if (method === "close") {  // (the app reloaded: once what's under way is done, every tab reloads)
+      await queue;
+      for (const p of ports) if (p !== port) p.postMessage({event: "reload"});
+      port.postMessage({id, ok: null});
+      self.close();
+      return;
+    }
     let out;
     try { out = {ok: await call(method, args)}; } catch (err) { out = {error: String(err.message || err)}; }
     port.postMessage({id, ...out});

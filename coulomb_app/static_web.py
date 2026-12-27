@@ -203,7 +203,8 @@ class Publish(Part):
             return ""
         here, latest = "/app/settings/publish", getattr(self, "latest", None)
         out = (f"<h2>This app</h2><p>Version {_e(mine['version'][:8])}"
-               + (f", from {_e(mine['source'])}" if mine.get("source") else "") + "</p>")
+               + (f", from {_e(mine['source'])}" if mine.get("source") else "") + "</p>"
+               "<p><button type=button data-reload-app>Reload the app</button></p>")
         if not mine.get("source"):
             return out
         repo = self._repo(mine)
@@ -845,7 +846,8 @@ class StaticWeb(Web):
                 site = None
             self._site_bundle = (time.time(), site)
         other = f" · on the site: {_e(short(site))}" if site and site != self.bundle else ""
-        return f"<p class='muted version'>Version {_e(short(self.bundle))}{other}</p>"
+        return (f"<p class='muted version'>Version {_e(short(self.bundle))}{other}</p>"
+                "<p><button type=button data-reload-app>Reload the app</button></p>")
 
     def _welcome_static(self, st: str, back: str = "/app/", query: dict | None = None) -> str:
         return self._welcome_page(st, back, query) + self._version_line()
