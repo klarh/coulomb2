@@ -687,6 +687,35 @@ class Repo:
         key = self.device_key
         return key is not None and self.authority.may_sign_authority(key, self.keys.get("admin_cert"))
 
+    @property
+    def controller_away(self) -> bool:
+        """Is the controller kept under a key this device has only when it's given one
+        (`keep_controller_with`: a passkey's, C.L.6), and not given it now?"""
+        return (self._holds_controller and not self.keys.get("controller") and callable(self._controller)
+                and self._controller() is None)
+
+    @property
+    def admin_now(self) -> bool:
+        """An admin that can sign now, without asking anyone (what background upkeep needs)."""
+        return self.is_admin and not self.controller_away
+
+    def keep_controller_with(self, opener):
+        """(C.L.6: the controller off the server.) From now on the controller key is sealed under
+        the vault `opener()` returns, which this device has only while someone gives it one (a
+        passkey's secret, for one action); and this device is no admin otherwise: its key's admin
+        power is revoked (it still publishes), so the admin cert that named it, kept anywhere, is
+        worth nothing, and it keeps none. `opener()` must return the vault now."""
+        if not self._holds_controller:
+            raise RepoError("this device doesn't hold the controller")
+        if opener() is None:
+            raise Locked("no key to keep the controller under")
+        ctl, cur, key = self._key("controller"), self.authority, self.device_key
+        if key not in cur.revoked:
+            self._publish_authority(revoked=sorted(set(cur.revoked) | {key}), controller=ctl)
+        self.keys.update(admin_cert=None, controller=ctl.seed, has_controller=True)
+        self._controller = opener
+        self._save_keys()
+
     def _authority_signer(self, gen: int):
         """(signing key, admin cert or None) for an authority of generation `gen`:
         the controller if it's open, else the admin cert, else the controller
@@ -1245,13 +1274,13 @@ class Repo:
             did = self._settle_pending()
             box = self.authority.box
             if box.get("stale") and not self.keys.get("box_pending"):
-                if self.is_admin:
+                if self.admin_now:
                     self._rotate_box(lambda b: self._publish_authority(box=b))
                 else:
                     self._propose_box()
                 did = True
             did = self._deliver_keyrings() or did
-        if self.is_admin and self.authority.box.get("stale"):
+        if self.admin_now and self.authority.box.get("stale"):
             did = self._adopt_proposal() or did
         self._upkept = (self.store.change_seq(), self.store.last_seen(self.iid), self.private_unlocked)
         return did

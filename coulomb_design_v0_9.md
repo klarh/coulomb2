@@ -2774,7 +2774,27 @@ devices or services needs the controller.
 | Homomorphic encryption | Everything | In principle, compute on ciphertext | **Impractical, plainly.** FHE is 10⁴–10⁶× slower than plaintext for this kind of work, can't produce signatures, and the result must still be decrypted to show you a page, so the browser does the real work anyway. No production system renders feeds or decrypts messages under FHE |
 
 **Recommendation.** First, keep the recovery key with the user (done). Next, move the controller
-into a passkey-derived key in the page, so the server holds a revocable, non-admin device. That
+into a passkey-derived key in the page, so the server holds a revocable, non-admin device.
+
+**The controller in a passkey (built, 2026-12-27).** Settings → Sign-in → "Keep it in a passkey"
+(offered once the account has a passkey with PRF). The page asks the passkey for a secret under a
+salt of its own (`coulomb-web/controller-prf`, not the one signing in uses, so the server never
+sees it at sign-in). The server makes a random key, keeps it wrapped by that secret
+(`controller-passkey.json`: which passkey, and the wrap), seals the controller under it
+(`Profile.keep_controller_away`, `Repo.keep_controller_with`), and revokes its own device key's
+admin power (it still publishes: `revoked` with the publisher grant kept), so no admin cert,
+kept anywhere, signs for it again. From then on an admin action (devices, services, addresses,
+handles, aggregation, box trust...) answers "Confirm with your passkey": the same form again,
+which the page sends with the secret; the server opens the controller for that action only
+(`Profile.controller_given`) and forgets it. Background upkeep that needs an admin waits
+(`Repo.admin_now`): a stale box is proposed for, not replaced. That passkey can't be removed
+while it keeps the controller; the recovery key still replaces the controller as before.
+
+What this buys, and what it doesn't: a copy of the server's disk, a backup, or its memory between
+actions can't add a device, move the identity or lock its owner out. The key is in the server's
+memory during an action, so a server compromised while its owner acts could act too, the same as
+the page's code that it serves could (C.L.6's trust in code delivery). Signing in the page would
+change only that, and needs the authority's encoding in JavaScript; not done. That
 is the biggest gain for little code. After that the honest line is the in-browser app: a server
 that renders your private pages can read them, so keeping it out means rendering in the browser.
 The derived-views rule (site HTML never on the app origin) stays either way. The web front end's

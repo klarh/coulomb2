@@ -71,6 +71,7 @@ from coulomb.mentions import AT_MAX
 from coulomb.mentions import written as written_handles
 from coulomb.moderation import ModerationError
 from coulomb.placement import OWNER_HEADER, NotOwner
+from coulomb.repo import Locked
 from coulomb.serve import PEER, hosted_invite, server_info
 from coulomb.services import Push, ServiceError
 from coulomb.transport import MirrorFetcher, polling
@@ -82,7 +83,7 @@ from microblog.text import render_text
 from . import choices, pwa, web_look, web_metrics
 from .browser_device import BrowserDevice, LeaseError, Reads
 from .controller import Client
-from .passkeys import Passkeys
+from .passkeys import Passkeys, b64u, unb64u
 from .secrets import (
     WEB_KDF,
     KeyMaster,
@@ -428,6 +429,8 @@ VISITOR_LOOKUPS = (6, 3)  # (handle lookups from one address not signed in: a mi
 KEY_CHECKS = (5, 5)  # (recovery key checks one account may make: a minute, at once)
 VISITOR_SEARCHES = (12, 4)  # (searches from one address not signed in: a minute, at once)
 UNCHECKED = (14.0, 10, 24.0)  # (C.P.7: days, posts, hours apart: --web-unchecked-*)
+CONTROLLER_FILE = "controller-passkey.json"  # (an account's: which passkey keeps its controller: C.L.6)
+CONTROLLER_AAD = b"coulomb-web/controller/"
 PASSKEY_RESET_S = 600  # (after signing in with a passkey: a new password without the old, this long)
 STANDIN_WAIT_DAYS = 3.0  # (a stand-in reset takes effect this long after an admin starts it)
 
@@ -485,6 +488,7 @@ class Session:
         self.passkey_at = 0.0  # (signed in with a passkey: a new password without the old, for a while)
         self.started = time.time()  # (when signed in: a passkey is added only soon after; restored: unknown)
         self.greet = False  # (just signed up: the page after says the operator's first_run text)
+        self.replay: tuple[str, dict] | None = None  # (an admin action that needs the controller's passkey)
 
 
 class Web:
@@ -1179,7 +1183,7 @@ class Web:
             raise NotOwner(None)  # (this worker is fenced off: see coulomb.placement)
         sess = self._session(headers)
         self._session_seen.set(sess)
-        if path.startswith("/app/passkey/") and method == "POST":  # (passkey.js: JSON)
+        if path.startswith("/app/passkey/") and method == "POST" and path != "/app/passkey/remove":  # (passkey.js: JSON)
             return self.passkey_pages.handle(path[len("/app/passkey/"):], body, sess, headers.get(PEER))
         if path.startswith("/app/private/") and method == "POST":
             if not self.browser_device:
@@ -1268,6 +1272,8 @@ class Web:
             return 303, {"Location": MOVED[route]}, b""
         if parts[0] == "settings":
             return self._settings(acct, sess, arg)
+        if route == "controller/confirm":
+            return self._page(sess, "Confirm with your passkey", self._controller_confirm(sess))
         if route == "recovery":
             keys, sess.recovery = sess.recovery, None  # (once: this server keeps no copy)
             if not keys:
@@ -1405,7 +1411,8 @@ class Web:
             "forgot/deny": (lambda: self.forgot.answer(acct, False), None),
             "recovery-contact": (lambda: self.forgot.set_contact(acct.name, form.get("email", ""),
                                                                  form.get("note", "")), None),
-            "passkey/remove": (lambda: Passkeys(self.base / acct.name).remove(form.get("id", "")), "Removed."),
+            "passkey/remove": (lambda: self._remove_passkey(acct, form.get("id", "")), "Removed."),
+            "controller/passkey": (lambda: self._controller_to_passkey(acct, form), None),
             "password/new": (lambda: self._new_password(acct, sess, form), None),
             "devices/signing": (lambda: self._set_signing(acct, sess, form), None),
             "password": (lambda: self._change_password(acct, sess, form), None),
@@ -1431,11 +1438,14 @@ class Web:
         cid = form.get("client_id", "")
         cid = cid if 8 <= len(cid) <= 64 and cid.replace("-", "").isalnum() else ""
 
+        given = self._controller_key(acct.name, form)  # (an admin action, with the controller's passkey)
+
         def act():
             # (sent again from the browser's outbox, its answer lost: done once)
             if cid and self._done_before(acct.name, cid):
                 return None
-            out = do()
+            with acct.p.controller_given(given) if given else contextlib.nullcontext():
+                out = do()
             if cid:
                 self._done(acct.name, cid)
             if route not in ("refresh", "devices/code", "devices/cancel", "devices/check-key", "password",
@@ -1453,6 +1463,13 @@ class Web:
             _card_first(acct, form)  # (the page a link post is about, read here: the account's thread never waits on it)
         try:
             got = acct.run(act)
+        except Locked as e:
+            self._give_back(acct, taken)
+            if given or "controller" not in str(e) or not acct.p.controller_kept_away:
+                raise
+            sess.replay = (route, {k: v for k, v in form.items() if isinstance(v, str) and k not in (
+                "csrf", "controller_secret", "controller_cred", "client_id")})
+            return 303, {"Location": "/app/controller/confirm"}, b""
         except Exception:
             self._give_back(acct, taken)  # (it didn't happen: not counted)
             raise
@@ -2698,8 +2715,92 @@ class Web:
         which signatures the keys make."""
         rare = _folds(self._keys_forms(sess) + self._recovery_forms(acct, sess))
         warn = "".join(f"<p class=err>{_e(w)}</p>" for w in acct.p.recovery_warnings())
-        return (self._password_form(sess) + "<h2>Recovery</h2><p class=muted>For a lost key or device.</p>" + warn + rare
+        return (self._password_form(sess) + self._controller_form(acct, sess)
+                + "<h2>Recovery</h2><p class=muted>For a lost key or device.</p>" + warn + rare
                 + self._signing_form(acct.p, sess))
+
+    # --- the controller in a passkey (C.L.6) ----------------------------------------------------
+    #
+    # The controller (adding and revoking devices, services, addresses, handles, replacing keys)
+    # is sealed under a random key kept here wrapped by a passkey's PRF secret, which the page
+    # asks for (a salt of its own: not the one signing in uses) only for an admin action and
+    # sends with it. The server opens the controller for that action and forgets the key, and is
+    # no admin otherwise (`Repo.keep_controller_with`): a copy of its disk can't add a device.
+
+    def _controller_rec(self, name: str) -> dict | None:
+        try:
+            got = json.loads((self.base / name / CONTROLLER_FILE).read_text())
+        except (OSError, ValueError):
+            return None
+        return got if isinstance(got, dict) else None
+
+    @staticmethod
+    def _ctl_wrap(secret: bytes) -> Vault:
+        return Vault(hmac.new(secret, b"coulomb-web/controller-wrap", hashlib.sha256).digest())
+
+    def _controller_key(self, name: str, form: dict) -> bytes | None:
+        """The controller's key, from the passkey secret an action came with (None: none came)."""
+        secret, cred = form.get("controller_secret", ""), form.get("controller_cred", "")
+        rec = self._controller_rec(name)
+        if not secret or rec is None:
+            return None
+        if cred != rec.get("cred"):
+            raise ValueError("Use the passkey that keeps your controller.")
+        try:
+            return self._ctl_wrap(unb64u(secret)).unseal(unb64u(rec["wrapped"]), CONTROLLER_AAD + cred.encode())
+        except (VaultError, ValueError, KeyError):
+            raise ValueError("That passkey didn't open it.") from None
+
+    def _controller_to_passkey(self, acct: Account, form: dict) -> dict:
+        secret, cred = form.get("controller_secret", ""), form.get("controller_cred", "")
+        if not secret or not cred or Passkeys(self.base / acct.name).find(cred) is None:
+            raise ValueError("Choose one of this account's passkeys.")
+        if acct.p.controller_kept_away:
+            raise ValueError("A passkey keeps it already.")
+        ck = os.urandom(32)
+        f = self.base / acct.name / CONTROLLER_FILE
+        write_atomic(f, json.dumps({"cred": cred, "wrapped": b64u(self._ctl_wrap(unb64u(secret)).seal(
+            ck, CONTROLLER_AAD + cred.encode()))}).encode(), mode=0o600)  # (first: never sealed under a key we lost)
+        try:
+            with acct.p.controller_given(ck):
+                acct.p.keep_controller_away()
+        except BaseException:
+            f.unlink()
+            raise
+        return {"go": "/app/settings/sign-in", "flash": "Your passkey keeps the controller now."}
+
+    def _remove_passkey(self, acct: Account, cred: str):
+        if (self._controller_rec(acct.name) or {}).get("cred") == cred and acct.p.controller_kept_away:
+            raise ValueError("This passkey keeps your controller: it can't be removed.")
+        Passkeys(self.base / acct.name).remove(cred)
+
+    def _controller_form(self, acct: Account, sess: Session) -> str:
+        if not acct.p.whoami()["controller"]:
+            return ""
+        if acct.p.controller_kept_away:
+            rec = self._controller_rec(acct.name) or {}
+            label = next((k.get("label") for k in Passkeys(self.base / acct.name).all() if k["id"] == rec.get("cred")),
+                         "a passkey")
+            return f"<h2>Controller</h2><p>Kept by your passkey “{_e(label or 'passkey')}”.</p>"
+        keys = [k["id"] for k in Passkeys(self.base / acct.name).all() if k.get("wrapped")]
+        if not keys:
+            return ""
+        return ("<h2>Controller</h2><p class=muted>Adding devices and changing where you live then needs your "
+                "passkey, and this server can't do them alone.</p>"
+                f"<form method=post action=/app/controller/passkey data-passkey-ids='{_e(json.dumps(keys))}'>"
+                f"{csrf(sess)}<input type=hidden name=back value=/app/settings/sign-in>"
+                "<button type=button data-passkey=controller>Keep it in a passkey</button></form>")
+
+    def _controller_confirm(self, sess: Session) -> str:
+        if sess.replay is None:
+            return "<p class=muted>Nothing to confirm.</p>"
+        route, fields = sess.replay
+        rec = self._controller_rec(sess.name) or {}
+        hidden = "".join(f"<input type=hidden name='{_e(k)}' value='{_e(v)}'>" for k, v in fields.items())
+        return ("<h2>Confirm with your passkey</h2><p>This needs your identity's controller, which your passkey "
+                f"keeps.</p><form method=post action='/app/{_e(route)}' "
+                f"data-passkey-ids='{_e(json.dumps([rec['cred']] if rec.get('cred') else []))}'>{csrf(sess)}{hidden}"
+                "<button type=button data-passkey=controller>Confirm</button></form>")
 
     def _handles_form(self, acct: Account, sess: Session) -> str:
         """Settings → Profile: the names the account answers to (coulomb.handles), each with
@@ -2797,7 +2898,7 @@ class Web:
             label = _e(d["label"] or "device")
             if d["this"]:
                 what = ["this one", "publishes" if me["publisher"] else "", "admin" if me["admin"] else ""]
-            elif not d["active"] or d["revoked"]:
+            elif not d["active"] or d["revoked"] and not d["publisher"]:  # (an admin key revoked, still publishing: not)
                 what = ["revoked"]
             else:
                 what = ["publishes" if d["publisher"] else ""]

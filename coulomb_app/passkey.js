@@ -2,6 +2,9 @@
 //   data-passkey=add     Settings → Sign-in: make one for this account (its label from the
 //                        form's "label"), with the PRF secret that opens its key copy
 //   data-passkey=login   sign in with one (any of this site's: the browser asks which)
+//   data-passkey=controller  (design C.L.6) the secret of one of the form's passkeys
+//                        (data-passkey-ids) under a salt of its own, added to the form, which
+//                        is then sent: it opens the identity's controller for this one action
 // Each asks the server for a one-time challenge, then posts the answer as JSON; the answer
 // says where to go. Without WebAuthn the buttons stay hidden (style.css).
 "use strict";
@@ -12,6 +15,7 @@
     .replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
   const unb64u = (s) => Uint8Array.from(atob(s.replace(/-/g, "+").replace(/_/g, "/")), (c) => c.charCodeAt(0));
   const SALT = enc.encode("coulomb-web/passkey-prf");  // (one for every passkey: the secret is each passkey's own)
+  const CONTROLLER = enc.encode("coulomb-web/controller-prf");  // (another secret: sent only with an admin action)
 
   async function post(path, body) {
     const r = await fetch(path, {method: "POST", headers: {"Content-Type": "application/json"},
@@ -64,6 +68,22 @@
       auth: b64u(r.authenticatorData), sig: b64u(r.signature), prf: prfOf(cred)});
   }
 
+  async function controller(btn) {
+    const form = btn.form, ids = JSON.parse(form.dataset.passkeyIds || "[]");
+    const cred = await navigator.credentials.get({publicKey: {
+      challenge: crypto.getRandomValues(new Uint8Array(32)), rpId: location.hostname, userVerification: "required",
+      allowCredentials: ids.map((id) => ({type: "public-key", id: unb64u(id)})),
+      extensions: {prf: {eval: {first: CONTROLLER}}}}});
+    const secret = prfOf(cred);
+    if (!secret) throw new Error("This passkey can't do that here.");
+    for (const [name, value] of [["controller_secret", secret], ["controller_cred", b64u(cred.rawId)]]) {
+      const i = form.elements[name] || form.appendChild(Object.assign(document.createElement("input"), {type: "hidden", name}));
+      i.value = value;
+    }
+    form.requestSubmit();
+    return null;
+  }
+
   function say(btn, msg) {
     let p = btn.parentNode.querySelector(".passkey-err");
     if (!p) {
@@ -81,8 +101,9 @@
     ev.preventDefault();
     if (btn.disabled) return;
     btn.disabled = true;
-    (btn.dataset.passkey === "add" ? add(btn) : login())
-      .then((got) => { location.href = got.go || location.href; })
+    const kind = btn.dataset.passkey;
+    (kind === "add" ? add(btn) : kind === "controller" ? controller(btn) : login())
+      .then((got) => { if (got) location.href = got.go || location.href; })
       .catch((e) => { if (e.name !== "NotAllowedError" && e.name !== "AbortError") say(btn, e.message); })
       .finally(() => { btn.disabled = false; });
   });

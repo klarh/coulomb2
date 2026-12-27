@@ -23,6 +23,7 @@ import os
 import shutil
 import sys
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
 from chat import Chat, attach
@@ -47,7 +48,7 @@ from coulomb.transport import (
     TargetConflict,
     round_fetcher,
 )
-from coulomb.vault import VaultError, write_atomic
+from coulomb.vault import Vault, VaultError, write_atomic
 from microblog.app import App
 
 from . import destinations as dst
@@ -136,12 +137,15 @@ def browser_offline() -> bool:
         return False
 
 
+CONTROLLER_AWAY = "controller.away"  # (in the device folder: its controller opens only with a key given: C.L.6)
+
 class Profile(ChatAPI, MicroblogAPI, GalleryAPI):
     def __init__(self, client, pid: str):
         self.client, self.pid = client, pid
         self.base = client.base / "profiles" / pid
         self.dir = self.base / "device"
         self._app: App | None = None
+        self._ctl_vault = None  # (the controller's key, while an action gives it: `controller_given`)
         self._scanned: dict = {}  # destination -> (what it depends on, journal seq scanned to, publishable paths)
 
     # --- files -------------------------------------------------------------------------------
@@ -221,16 +225,48 @@ class Profile(ChatAPI, MicroblogAPI, GalleryAPI):
     def _open(self) -> Repo:
         """The repo, its private tier open if the client's is (C.K.4)."""
         vault, private = self.client.vault(), self.client.private_vault(create=True)
+        away = {"controller_vault": lambda: self._ctl_vault} if self.controller_kept_away else {}
         try:
-            repo = Repo.open(self.dir, vault=vault, private_vault=private)
+            repo = Repo.open(self.dir, vault=vault, private_vault=private, **away)
         except VaultError:
             if private is None or private is SAME:
                 raise
-            repo = Repo.open(self.dir, vault=vault, private_vault=None)  # (sealed elsewhere: `private_missing`)
+            repo = Repo.open(self.dir, vault=vault, private_vault=None, **away)  # (sealed elsewhere: `private_missing`)
         self._keep_out_of_backups(repo)
         if self.client.home_files is not None:
             repo.store.files.home = self.client.home_files(repo.iid)
         return repo
+
+    # --- the controller kept away (C.L.6: a passkey's) -----------------------------------------
+
+    @property
+    def controller_kept_away(self) -> bool:
+        """Is this device's controller sealed under a key it's given only for an action?"""
+        return (self.dir / CONTROLLER_AWAY).exists()
+
+    @contextmanager
+    def controller_given(self, key: bytes):
+        """The controller's key, for what runs inside (an admin action), then forgotten."""
+        self._ctl_vault = Vault(key)
+        try:
+            yield
+        finally:
+            self._ctl_vault = None
+
+    def keep_controller_away(self):
+        """(Inside `controller_given`.) From now on this device opens its controller only with
+        that key, and is no admin otherwise (`Repo.keep_controller_with`)."""
+        if self._ctl_vault is None:
+            raise ValueError("no key given to keep the controller under")
+        if self.controller_kept_away:
+            raise ValueError("the controller is kept away already")
+        marker = self.dir / CONTROLLER_AWAY
+        marker.write_bytes(b"")  # (first: opened again after a crash, it's looked for under the new key)
+        try:
+            self.repo.keep_controller_with(lambda: self._ctl_vault)
+        except BaseException:
+            marker.unlink()
+            raise
 
     def _keep_out_of_backups(self, repo: Repo):
         """private/ stays out of platform backups (C.K.4): once per device."""
