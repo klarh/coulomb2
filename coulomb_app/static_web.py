@@ -318,8 +318,10 @@ def _iso(t: float) -> str:
 
 class StaticWeb(Web):
     settings_tabs = tuple(t for t in SETTINGS if t[0] not in ("archive", "limits"))  # (a server's: moving, its limits)
-    def __init__(self, client: Client, apps=APPS, here: str | None = None):
+    def __init__(self, client: Client, apps=APPS, here: str | None = None, bundle: str | None = None):
         # (none of the server's: no accounts directory, sessions, content host, moderation)
+        self.bundle = bundle  # (the running Python's file: coulomb-<hash>.zip)
+        self._site_bundle: tuple[float, str | None] = (0.0, None)
         self.client, self.base, self.public = client, client.base, "/"
         from .server_text import ServerText
 
@@ -824,7 +826,31 @@ class StaticWeb(Web):
         except (HttpError, FetchError, OSError) as e:  # (the site's status says what's wrong with the repository)
             print(f"static: Pages for {d['repo']}: {e}", file=sys.stderr)
 
+    def _version_line(self) -> str:
+        """The running version, at the foot of the opening screens; and the site's, when it has
+        another (this browser hasn't the new one yet). The site's is looked at once a minute."""
+        def short(name):
+            return name.removeprefix("coulomb-").removesuffix(".zip")[:8]
+        if not self.bundle:
+            return ""
+        at, site = self._site_bundle
+        if self.here and time.time() - at > 60:
+            from .deploy import manifest_of
+            from .static_build import MANIFEST
+
+            try:
+                files = manifest_of(self.fetch_url(self.here + MANIFEST)).get("files") or []
+                site = next((f for f in files if f.startswith("coulomb-") and f.endswith(".zip")), None)
+            except Exception:  # noqa: BLE001 -- offline, or not a copy that says: the running one only
+                site = None
+            self._site_bundle = (time.time(), site)
+        other = f" · on the site: {_e(short(site))}" if site and site != self.bundle else ""
+        return f"<p class='muted version'>Version {_e(short(self.bundle))}{other}</p>"
+
     def _welcome_static(self, st: str, back: str = "/app/", query: dict | None = None) -> str:
+        return self._welcome_page(st, back, query) + self._version_line()
+
+    def _welcome_page(self, st: str, back: str = "/app/", query: dict | None = None) -> str:
         sess = self.sess
         flash = ""
         if sess.flash:

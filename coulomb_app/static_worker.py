@@ -10,9 +10,10 @@ import json
 _web = None
 
 
-async def start(apps: str = "null", here: str | None = None) -> str:
+async def start(apps: str = "null", here: str | None = None, bundle: str | None = None) -> str:
     """`apps`: the build's choice of parts, JSON (null: all of them); `here`: the app's folder's
-    address (where its own files are: copying it, updating it)."""
+    address (where its own files are: copying it, updating it); `bundle`: the Python running
+    (its file's name, with its hash: the version shown)."""
     global _web
     from coulomb.webio import load
 
@@ -21,7 +22,7 @@ async def start(apps: str = "null", here: str | None = None) -> str:
     from .static_web import StaticWeb
 
     chosen = json.loads(apps)
-    _web = StaticWeb(Client(base), **({"apps": tuple(chosen)} if chosen else {}), here=here)
+    _web = StaticWeb(Client(base), **({"apps": tuple(chosen)} if chosen else {}), here=here, bundle=bundle)
     try:
         from js import (
             coulombStep,  # (static_worker.js: to every page, while a request goes on)

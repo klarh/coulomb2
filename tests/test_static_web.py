@@ -866,3 +866,18 @@ def test_a_waiting_browser_starts_over(tmp_path, monkeypatch):
     post(a, "devices/code", back="/app/settings/devices")
     page = post(phone, "setup/join", code=a.sess.pairing["code"], label="phone", passphrase=PASS, again=PASS)
     assert "Waiting for your other device" in page and phone.state() == "waiting"
+
+
+def test_the_opening_screen_says_its_version(tmp_path):
+    """The running Python's version at the foot (its bundle's hash), and the site's when it has
+    another: this browser hasn't picked the new one up yet."""
+    w = browser(tmp_path / "w", None)
+    assert "class='muted version'" not in get(w, "/app/")  # (not known: nothing said)
+    w.bundle, w.here = "coulomb-734c3d9ca9c9.zip", "https://alice.github.io/app/"
+    site = {"files": ["app.js", "coulomb-734c3d9ca9c9.zip"]}
+    w.fetch_url = lambda url: json.dumps(site).encode() if url.endswith("version.json") else None
+    page = get(w, "/app/")
+    assert "Version 734c3d9c</p>" in page
+    site["files"] = ["coulomb-9a8b7c6d5e4f.zip"]
+    w._site_bundle = (0.0, None)  # (a minute later)
+    assert "Version 734c3d9c · on the site: 9a8b7c6d" in get(w, "/app/")
