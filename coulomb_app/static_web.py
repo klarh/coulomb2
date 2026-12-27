@@ -666,8 +666,25 @@ class StaticWeb(Web):
         if what == "unlock":
             c.unlock(form.get("passphrase", ""))
             return 303, {"Location": _back(form)}, b""  # (the page that was opened)
+        if what == "check":  # (the other device approved it: look now, and say what's found)
+            if st == "waiting":
+                acct = self.accounts["me"]
+                got = acct.p.join_check()
+                if got == "granted":
+                    self.joining = None
+                    self._about(acct)
+                elif got == "approved":
+                    raise ValueError("Approved, but your site doesn't list this browser yet: open the other "
+                                     "device and let it publish")
+                else:
+                    raise ValueError("Not approved yet")
+            return 303, {"Location": "/app/"}, b""
         if what == "forget":  # (a join that won't finish: this browser's half of it gone, to start over)
             if st == "waiting":
+                try:
+                    self.accounts["me"].p.forget_join()
+                except Exception:  # noqa: BLE001, S110 -- left sealed: nobody can read it
+                    pass
                 acct = self.accounts.pop("me", None)
                 c.remove_identity(acct.pid if acct else c.overview()["active"])
                 self.joining = None
@@ -875,7 +892,9 @@ class StaticWeb(Web):
             when += f"<p class=err>{_e(err)}</p>" if err else ""
             return (flash + "<h2>Waiting for your other device</h2><p>Approve this browser there; check it shows "
                     f"the same:</p>{words}{req}<p class=muted data-wait=device>Waiting…</p>"
-                    + when + f"<form method=post action=/app/setup/forget data-confirm='Start over? This browser forgets "
+                    + when + f"<form method=post action=/app/setup/check>{csrf(sess)}"
+                    "<button class=primary>Check now</button></form>"
+                    f"<form method=post action=/app/setup/forget data-confirm='Start over? This browser forgets "
                     f"this attempt.'>{csrf(sess)}<button>Start over</button></form>")
         pw = ("<label>Passphrase <input name=passphrase type=password minlength=8 autocomplete=new-password "
               "required></label><label>Again <input name=again type=password minlength=8 "

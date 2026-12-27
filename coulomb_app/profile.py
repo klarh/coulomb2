@@ -515,7 +515,7 @@ class Profile(ChatAPI, MicroblogAPI, GalleryAPI):
             repo.store.close()
             return False
         app = self._new_app(repo)
-        repo.bootstrap(f, selections=app.own_selections())
+        repo.bootstrap(f, selections=app.own_selections(), resume=True)  # (one cut short before: on from there)
         self._app = app
         if self.client.service_net is not None:
             repo.dm.net = self.client.service_net
@@ -585,7 +585,15 @@ class Profile(ChatAPI, MicroblogAPI, GalleryAPI):
                 self.repo.dm._own(inbox, "fetch")
             except Exception:  # noqa: BLE001 -- unreachable or not published yet: pasting works anyway
                 inbox = None
-        return {"code": self._code(key), "id": pid, "inbox": inbox is not None or self._mailbox() is not None}
+        mb = self._mailbox()
+        if mb is not None:  # (requests for codes no longer open, left by joins given up: gone)
+            try:
+                stale = [n for n in mb.names() if n.endswith(".request") and n[:-len(".request")] not in self._pairings()]
+                if stale:
+                    mb.drop(stale)
+            except Exception:  # noqa: BLE001, S110 -- left sealed: nobody can read them
+                pass
+        return {"code": self._code(key), "id": pid, "inbox": inbox is not None or mb is not None}
 
     def _code(self, key: bytes) -> str:
         home = self._home()
@@ -719,10 +727,11 @@ class Profile(ChatAPI, MicroblogAPI, GalleryAPI):
                 sent = True
             except Exception:  # noqa: BLE001 -- unreachable: shown for pasting instead
                 sent = False
+        published = None
         mb = self._mailbox()
         if mb is not None:  # (the grant out now, then a note on the branch: the new device reads both at once)
             try:
-                self.flush()
+                published = self.flush()["published"]
                 mb.put(f"{pair_id}.grant", pairing.seal(key, {"cert": unb32(cert)} if cert else {"done": True}))
                 mb.delete(f"{pair_id}.request")
                 mb.finish()
@@ -737,7 +746,10 @@ class Profile(ChatAPI, MicroblogAPI, GalleryAPI):
             s = self.secrets()
             s["_admin_out"] = {"label": info["label"], "cert": cert}
             self._save_secrets(s)
-        return {"label": info["label"], "cert": None if sent or not cert else cert}
+        out = {"label": info["label"], "cert": None if sent or not cert else cert}
+        if published is False:  # (the new device waits for the site to list it: say it isn't yet)
+            out["unpublished"] = self.status()["summary"]
+        return out
 
     def send_join_request(self, key: bytes, request: str) -> dict:
         """(New device.) Send our device request back sealed with the code's
@@ -779,6 +791,28 @@ class Profile(ChatAPI, MicroblogAPI, GalleryAPI):
         raw = unb32(j["request"])
         return {"request": j["request"], "sent": bool(j.get("sent")), "words": pairing.check_words(raw),
                 "emoji": pairing.check_emoji(raw)}
+
+    @api(needs="sync")
+    def join_check(self) -> str:
+        """(New device.) Look now: "granted" (set up), "approved" (the other device approved it,
+        but the site doesn't list this one yet: that device hasn't published), or "waiting"."""
+        if self.check_grant():
+            return "granted"
+        j = self.settings.get("joining") or {}
+        mb = self._mailbox() if j.get("key") else None
+        if mb is not None:
+            key = unb32(j["key"])
+            data = mb.read(f"{b32(pairing.kid(key))}.grant")
+            if data and pairing.open_item([key], data):
+                return "approved"
+        return "waiting"
+
+    def forget_join(self):
+        """(New device, giving up.) Its request off the pairing branch."""
+        j = self.settings.get("joining") or {}
+        mb = self._mailbox() if j.get("key") else None
+        if mb is not None:
+            mb.drop([f"{b32(pairing.kid(unb32(j['key'])))}.request"])
 
     def _finish_join(self):
         """(New device, once granted.) Pick up an admin certificate the

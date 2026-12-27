@@ -1927,7 +1927,7 @@ class Repo:
     # --- shallow devices: start from a signed checkpoint ------------------------------------
 
     def bootstrap(self, fetcher: Fetcher, full: bool = False, selections: Iterable[Selection] = (),
-                  targets: Iterable[str] = ()) -> dict:
+                  targets: Iterable[str] = (), resume: bool = False) -> dict:
         """Start this (fresh) device from the identity's latest signed `mine`
         checkpoint instead of replaying history.
 
@@ -1941,26 +1941,32 @@ class Repo:
 
         Then pulls every writer's commits above the checkpoint frontier.
         `targets`: names of publish targets that already mirror the location
-        (so the first publish sends only what changes from here)."""
+        (so the first publish sends only what changes from here).
+        `resume`: a bootstrap that started here and stopped part way (its checkpoint saved, the
+        pull not done: the network went) goes on from there instead of refusing."""
         st = self.store
-        if st.covered(self.iid) or st.anchor(self.iid):
+        again = bool(st.covered(self.iid) or st.anchor(self.iid))
+        if again and not (resume and not full):
             raise RepoError("bootstrap needs a fresh device")
         self.fetcher = fetcher
         auth, base = self._fetch_own(fetcher)
-        cp, cpd = fetch_checkpoint(st, auth, base, fetcher)
         nf = NodeFetcher(st, base, fetcher, self.iid)
         if not full:
             st.remote_nodes = nf
-        report = {"checkpoint": cp["seq"], "entities": 0, "packs": 0}
-        with st.tx():
-            st.save_checkpoint(cp, cpd)
-            for r in cp["roots"].values():
-                st.pin_node(r)  # retention: what we fetch under these roots stays
-            if full:
-                report.update(self._load_state(cp, cpd, base, fetcher, nf))
-            else:
-                st.set_anchor(self.iid, cp, cpd, complete=False)
-                self._switch_roots(cp)
+        if again:  # (its checkpoint's in: the rest, below)
+            report = {"checkpoint": None, "entities": 0, "packs": 0, "resumed": True}
+        else:
+            cp, cpd = fetch_checkpoint(st, auth, base, fetcher)
+            report = {"checkpoint": cp["seq"], "entities": 0, "packs": 0}
+            with st.tx():
+                st.save_checkpoint(cp, cpd)
+                for r in cp["roots"].values():
+                    st.pin_node(r)  # retention: what we fetch under these roots stays
+                if full:
+                    report.update(self._load_state(cp, cpd, base, fetcher, nf))
+                else:
+                    st.set_anchor(self.iid, cp, cpd, complete=False)
+                    self._switch_roots(cp)
         self._save_anchor_info(selections)
         if selections:
             self.sync_self(list(selections))

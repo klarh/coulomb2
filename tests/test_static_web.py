@@ -882,3 +882,92 @@ def test_the_opening_screen_says_its_version(tmp_path):
     site["files"] = ["coulomb-9a8b7c6d5e4f.zip"]
     w._site_bundle = (0.0, None)  # (a minute later)
     assert "Version 734c3d9c · on the site: 9a8b7c6d" in get(w, "/app/")
+
+
+def test_check_now_and_an_approval_not_yet_published(tmp_path, monkeypatch):
+    """The phone's "Check now" says what it finds: not approved, approved but not on the site yet
+    (the desktop's publish failed: it says so too), or set up. Requests left by joins given up
+    don't stay on the pairing branch."""
+    from coulomb_app import profile
+
+    monkeypatch.setattr(profile, "MAIL_EVERY_S", 0.0)
+    gh = FakeGitHub(repo="alice/alice.github.io")
+    loc = "https://alice.github.io/"
+
+    class Web:
+        log: typing.ClassVar[list] = []
+
+        def get(self, url, mutable=False):
+            return gh.files().get(url[len(loc):]) if url.startswith(loc) else None
+
+    a = browser(tmp_path / "a", Web(), github=Net(gh))
+    post(a, "setup/create", name="Alice", repo=gh.repo, branch="gh-pages", token="t", location=loc,
+         passphrase=PASS, again=PASS)
+    post(a, "devices/code", back="/app/settings/devices")
+    old = browser(tmp_path / "old", Web(), github=Net(gh))  # (a join given up)
+    post(old, "setup/join", code=a.sess.pairing["code"], label="old", passphrase=PASS, again=PASS)
+    post(a, "devices/cancel", back="/app/settings/devices")
+    phone = browser(tmp_path / "phone", Web(), github=Net(gh))
+    post(a, "devices/code", back="/app/settings/devices")  # (a new code: the old request is cleared away)
+    assert "coulomb-pairing" not in gh.refs  # (nothing else on it: the branch went too)
+
+    page = post(phone, "setup/join", code=a.sess.pairing["code"], label="phone", passphrase=PASS, again=PASS)
+    assert "Check now" in page
+    assert "Not approved yet" in post(phone, "setup/check")
+
+    page = get(a, "/app/settings/devices")
+    request = re.search(r"name=request value='([^']+)'", page).group(1)
+    real = profile.Profile.flush
+    monkeypatch.setattr(profile.Profile, "flush", lambda self: {**self.status(), "published": False})
+    page = post(a, "devices/approve", published=False, pair_id=a.sess.pairing["id"], request=request,
+                back="/app/settings/devices")
+    assert "Added phone, but your site doesn't have it yet" in html.unescape(page)
+    assert "doesn't list this browser yet" in html.unescape(post(phone, "setup/check"))
+    monkeypatch.setattr(profile.Profile, "flush", real)
+    ticked(a)  # (the desktop publishes after all)
+    post(phone, "setup/check")
+    assert phone.state() == "ready"
+    phone.tick(now=10**10)  # (the note picked up: the branch is gone)
+    assert "coulomb-pairing" not in gh.refs
+
+
+def test_a_join_cut_short_carries_on(tmp_path, monkeypatch):
+    """The grant seen and the device's start from its checkpoint begun, then the network gone
+    before the pull: the next check goes on from there ("bootstrap needs a fresh device", stuck
+    for good, before)."""
+    from coulomb.repo import Repo
+    from coulomb_app import profile
+
+    monkeypatch.setattr(profile, "MAIL_EVERY_S", 0.0)
+    gh = FakeGitHub(repo="alice/alice.github.io")
+    loc = "https://alice.github.io/"
+
+    class Web:
+        log: typing.ClassVar[list] = []
+
+        def get(self, url, mutable=False):
+            return gh.files().get(url[len(loc):]) if url.startswith(loc) else None
+
+    a = browser(tmp_path / "a", Web(), github=Net(gh))
+    post(a, "setup/create", name="Alice", repo=gh.repo, branch="gh-pages", token="t", location=loc,
+         passphrase=PASS, again=PASS)
+    post(a, "post", text="before the phone")
+    post(a, "devices/code", back="/app/settings/devices")
+    phone = browser(tmp_path / "phone", Web(), github=Net(gh))
+    post(phone, "setup/join", code=a.sess.pairing["code"], label="phone", passphrase=PASS, again=PASS)
+    page = get(a, "/app/settings/devices")
+    post(a, "devices/approve", pair_id=a.sess.pairing["id"],
+         request=re.search(r"name=request value='([^']+)'", page).group(1), back="/app/settings/devices")
+
+    def offline(self, *args, **kw):
+        raise OSError("network went")
+
+    with monkeypatch.context() as m:
+        m.setattr(Repo, "pull", offline)
+        phone.tick(now=10**10)
+    assert phone.state() == "waiting" and "network went" in get(phone, "/app/")
+    phone = browser(tmp_path / "phone", Web(), github=Net(gh))  # (reopened later)
+    post(phone, "setup/unlock", passphrase=PASS)
+    post(phone, "setup/check")
+    assert phone.state() == "ready"
+    assert "before the phone" in get(phone, "/app/")

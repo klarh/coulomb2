@@ -2498,6 +2498,8 @@ class Web:
         sess.pairing = None
         if got.get("cert"):  # (no inbox to send it through: added, and it's pasted there to manage devices)
             sess.admin_cert = {"label": got["label"], "cert": got["cert"]}
+        if got.get("unpublished"):
+            return f"Added {got['label']}, but your site doesn't have it yet ({got['unpublished']}). Publish, then it can finish."
         return f"Added {got['label']}. It finishes setting up by itself."
 
     @staticmethod

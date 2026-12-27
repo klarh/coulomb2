@@ -1085,6 +1085,15 @@ class GitHubTarget:
                 return True
         raise PushRejected(f"branch kept moving ({getattr(self, 'refused', None) or 'refused'})")
 
+    def names(self) -> list[str]:
+        """The branch's top-level paths (under the prefix), at its tip: [] if there's no branch."""
+        tip = self._tip()
+        if tip is None:
+            return []
+        _, c = self._call("GET", f"/repos/{self.repo}/git/commits/{tip}")
+        _, t = self._call("GET", f"/repos/{self.repo}/git/trees/{c['tree']['sha']}")
+        return [e["path"][len(self.prefix):] for e in (t or {}).get("tree") or [] if e["path"].startswith(self.prefix)]
+
     def drop(self, paths: list[str]) -> None:
         """Remove `paths` from the branch, and the branch itself once nothing else is on it (a
         branch of short-lived files: the pairing mailbox). Top-level paths."""
