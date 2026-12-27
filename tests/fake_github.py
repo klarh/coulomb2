@@ -78,6 +78,10 @@ class FakeGitHub:
             tree = self.trees[self.commits[m[2]]["tree"]]
             s = tree.get(urllib.parse.unquote(m[1]))
             return (200, self.blobs[s]) if s else (404, b"")
+        if method == "GET" and (m := re.fullmatch(r"/git/trees/(\w+)", path)):
+            return 200, {"sha": m[1], "tree": [{"path": p, "sha": s} for p, s in self.trees[m[1]].items()]}
+        if method == "DELETE" and (m := re.fullmatch(r"/git/refs/heads/(.+)", path)):
+            return (204, b"") if self.refs.pop(m[1], None) else (422, {"message": "Reference does not exist"})
         if method == "GET" and (m := re.fullmatch(r"/git/commits/(\w+)", path)):
             return 200, {"sha": m[1], "tree": {"sha": self.commits[m[1]]["tree"]}}
         if method == "POST" and path == "/git/blobs":

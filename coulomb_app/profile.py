@@ -139,6 +139,9 @@ def browser_offline() -> bool:
 
 CONTROLLER_AWAY = "controller.away"  # (in the device folder: its controller opens only with a key given: C.L.6)
 
+PAIR_BRANCH = "coulomb-pairing"  # (a GitHub home's notes between a code's two devices: Profile._mailbox)
+MAIL_EVERY_S = 5.0
+
 class Profile(ChatAPI, MicroblogAPI, GalleryAPI):
     def __init__(self, client, pid: str):
         self.client, self.pid = client, pid
@@ -582,7 +585,7 @@ class Profile(ChatAPI, MicroblogAPI, GalleryAPI):
                 self.repo.dm._own(inbox, "fetch")
             except Exception:  # noqa: BLE001 -- unreachable or not published yet: pasting works anyway
                 inbox = None
-        return {"code": self._code(key), "id": pid, "inbox": inbox is not None}
+        return {"code": self._code(key), "id": pid, "inbox": inbox is not None or self._mailbox() is not None}
 
     def _code(self, key: bytes) -> str:
         home = self._home()
@@ -610,9 +613,45 @@ class Profile(ChatAPI, MicroblogAPI, GalleryAPI):
             self._save_secrets(s)
         return s.get("_admin_out")
 
+    def _mailbox(self):
+        """(A GitHub home, which has no inbox.) The repository's pairing branch: the code's two
+        devices leave each other notes there, read and written through the API (no Pages build: it
+        isn't the site's branch). Everything on it is sealed with the code's pairing key, the branch
+        is public; it starts as an orphan (no workflows of the site's to run) and goes when empty.
+        None for any other home."""
+        home = self._home()
+        if home is None or home.get("kind") != "github":
+            return None
+        cfg = {k: v for k, v in home.items() if k not in ("id", "prefix")}
+        return dst.build({**cfg, "branch": PAIR_BRANCH}, self.secrets().get(home["id"]), self.client.github_request)
+
+    @api(read_only=True, needs="read")
+    def requests_come_back(self) -> bool:
+        """Whether a new device's request comes back by itself (an inbox, or the pairing branch)."""
+        return self.repo.authority.service("inbox") is not None or self._mailbox() is not None
+
+    def _mail_read(self, mb, path: str) -> bytes | None:
+        """(At most every MAIL_EVERY_S a path: a page waiting on a code asks every few seconds, and
+        each read is two API calls.)"""
+        now, seen = time.time(), self.__dict__.setdefault("_mail_seen", {})
+        if path in seen and now - seen[path][0] < MAIL_EVERY_S:
+            return seen[path][1]
+        try:
+            got = mb.read(path)
+        except Exception:  # noqa: BLE001 -- out of reach: asked again later
+            got = None
+        seen[path] = (now, got)
+        return got
+
     @api(needs="devices")
     def cancel_device_code(self, pair_id: str):
         self._set_pairings({i: p for i, p in self._pairings().items() if i != pair_id})
+        mb = self._mailbox()
+        if mb is not None:
+            try:
+                mb.drop([f"{pair_id}.request"])
+            except Exception:  # noqa: BLE001, S110 -- left sealed: nobody can read it
+                pass
 
     @api(needs="devices")
     def device_requests(self) -> list[dict]:
@@ -634,6 +673,14 @@ class Profile(ChatAPI, MicroblogAPI, GalleryAPI):
                 continue
             seen.add(req)
             out.append({"id": keys[pairing.kid(got[0])][0], **self.inspect_request(b32(req)), "request": b32(req)})
+        mb = self._mailbox()
+        for i, p in (pend.items() if mb is not None else ()):
+            data = self._mail_read(mb, f"{i}.request")
+            got = data and pairing.open_item([unb32(p["key"])], data)
+            req = got and got[1].get("request")
+            if isinstance(req, bytes) and req not in seen:
+                seen.add(req)
+                out.append({"id": i, **self.inspect_request(b32(req)), "request": b32(req)})
         return out
 
     @api(needs="devices")
@@ -672,7 +719,17 @@ class Profile(ChatAPI, MicroblogAPI, GalleryAPI):
                 sent = True
             except Exception:  # noqa: BLE001 -- unreachable: shown for pasting instead
                 sent = False
-        self.cancel_device_code(pair_id)
+        mb = self._mailbox()
+        if mb is not None:  # (the grant out now, then a note on the branch: the new device reads both at once)
+            try:
+                self.flush()
+                mb.put(f"{pair_id}.grant", pairing.seal(key, {"cert": unb32(cert)} if cert else {"done": True}))
+                mb.delete(f"{pair_id}.request")
+                mb.finish()
+                sent = True
+            except Exception:  # noqa: BLE001, S110 -- out of reach: the certificate is shown for pasting
+                pass
+        self._set_pairings({i: p for i, p in self._pairings().items() if i != pair_id})
         dm = self.repo.dm
         dm.st["pair_inbox"] = [d for d in dm.st.get("pair_inbox", []) if pairing.open_item([key], d) is None]
         dm.save()
@@ -702,6 +759,13 @@ class Profile(ChatAPI, MicroblogAPI, GalleryAPI):
                     sent = False
         finally:
             repo.store.close()
+        mb = None if sent else self._mailbox()
+        if mb is not None:
+            try:
+                mb.put(f"{b32(pairing.kid(key))}.request", pairing.seal(key, {"request": raw}))
+                sent = mb.finish()
+            except Exception:  # noqa: BLE001 -- out of reach: the request is shown for pasting
+                sent = False
         self._save(joining={**self.settings["joining"], "sent": sent})
         return {"sent": sent, "words": pairing.check_words(raw), "emoji": pairing.check_emoji(raw)}
 
@@ -733,6 +797,16 @@ class Profile(ChatAPI, MicroblogAPI, GalleryAPI):
                 break
         dm.st["pair_inbox"] = [d for d in dm.st.get("pair_inbox", []) if pairing.open_item([key], d) is None]
         dm.save()
+        mb = self._mailbox() if j is not None else None
+        if mb is not None:
+            name = f"{b32(pairing.kid(key))}.grant"
+            data = mb.read(name)
+            got = data and pairing.open_item([key], data)
+            if got:
+                if isinstance(got[1].get("cert"), bytes):
+                    self.repo.install_admin(decode(got[1]["cert"]))
+                mb.drop([name])  # (and the branch, when it was the last)
+                j = None
         if j is None or int(time.time() * 1000) - j["at"] > pairing.PAIRING_TTL_MS:
             self._save(joining=None)
 

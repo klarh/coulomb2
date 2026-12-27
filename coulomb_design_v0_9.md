@@ -1059,6 +1059,23 @@ in `tests/test_add_device.py`).
   (`Repo.join`). With no other input, it sends its device request back sealed under the pairing
   key: an unsigned submission to the identity's own inbox, which only its devices read. Without
   an inbox, or if the inbox is unreachable, the request is shown for pasting, as before.
+- **A GitHub home with no inbox (2026-12-27):** the two devices leave each other notes on the
+  repository's `coulomb-pairing` branch (`Profile._mailbox`), read and written through the API
+  with the token the code carries, so no Pages build and no CDN stands between them. The new
+  device writes `<pairing id>.request`, the request sealed under the pairing key; the admin device
+  reads it while the code is open (at most every 5 s: two API calls a read) and shows it as from an
+  inbox. Approving publishes the grant at once rather than with the next batch, then writes
+  `<pairing id>.grant` (sealed: the admin certificate, or only "done") and removes the request. The
+  new device picks the note up after it sees the grant (at the next tick if open, else when next
+  opened: nothing needs to stay open), installs the certificate and removes the note, and the
+  branch with it once it's empty (`GitHubTarget.drop`).
+  - **Public, so sealed:** the branch is as public as the repository. Everything on it is sealed
+    with the pairing key, which only the code holds; the file names are the key's hash. The token
+    never leaves the code (a test checks no blob on GitHub holds it). The branch starts as an
+    orphan commit, so it carries none of the site's files or workflows (a push runs no Actions).
+  - **Fallbacks:** the code, the request and an unsent certificate are kept on each device, so a
+    reload or restart shows them again; where the branch can't be reached, both are pasted as
+    before (Devices → "Or paste what it shows", "Manage devices from here").
 - **Approving:**
   - The admin device picks pairing items out of its inbox; the message reader sets them aside
     (`st["pair_inbox"]`) instead of treating them as messages.

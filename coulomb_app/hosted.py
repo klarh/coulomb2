@@ -2921,7 +2921,7 @@ class Web:
                      "<input type=hidden name=back value=/app/settings/devices>"
                      "<label>What the new device shows <textarea name=request rows=3 required autocomplete=off>"
                      "</textarea></label><button>Next</button></form>")
-            out += paste if not inbox else f"<details><summary>Or paste what it shows</summary>{paste}</details>"
+            out += paste if not p.requests_come_back() else f"<details><summary>Or paste what it shows</summary>{paste}</details>"
         for r in reqs:
             approve = button(sess, "devices/approve", "They match: add it", "/app/settings/devices", "primary",
                                    pair_id=r["id"], request=r["request"])

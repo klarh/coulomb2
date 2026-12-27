@@ -714,10 +714,66 @@ def test_each_part_installs_from_a_copy(tmp_path):
     assert "<link rel=manifest href=/app/manifest.webmanifest" in get(w, "/app/")
 
 
-def test_a_second_browser_joins_a_github_pages_identity(tmp_path):
-    """No inbox (nothing but GitHub Pages): the new browser's request is pasted on the first, and the
-    admin certificate back on the new one. Each restarts between steps (a reload where the device runs
-    in the page): what's shown is kept."""
+def test_a_second_browser_joins_a_github_pages_identity(tmp_path, monkeypatch):
+    """No inbox (nothing but GitHub Pages): the request and the grant's note go by the repository's
+    pairing branch, sealed; the code is scanned, the words compared, one tap. The new browser needn't
+    stay open: it finishes when next opened. Nothing readable, and no token, goes to GitHub."""
+    from coulomb_app import profile
+
+    monkeypatch.setattr(profile, "MAIL_EVERY_S", 0.0)
+    token = "github_pat_DO_NOT_PUBLISH_0123456789"
+    gh = FakeGitHub(repo="alice/alice.github.io")
+    loc = "https://alice.github.io/"
+
+    class Web:
+        log: typing.ClassVar[list] = []
+
+        def get(self, url, mutable=False):
+            return gh.files().get(url[len(loc):]) if url.startswith(loc) else None
+
+    def restarted(name):
+        w = browser(tmp_path / name, Web(), github=Net(gh))
+        post(w, "setup/unlock", passphrase=PASS)
+        return w
+
+    a = browser(tmp_path / "a", Web(), github=Net(gh))
+    post(a, "setup/create", name="Alice", repo=gh.repo, branch="gh-pages", token=token, location=loc,
+         passphrase=PASS, again=PASS)
+    page = post(a, "devices/code", admin="1", back="/app/settings/devices")
+    assert "<details><summary>Or paste" in page  # (it comes back by itself: pasting, if not)
+    a2 = browser(tmp_path / "a2", Web(), github=Net(gh))
+    page = post(a2, "setup/join", code=a.sess.pairing["code"], label="laptop", passphrase=PASS, again=PASS)
+    assert "Waiting for your other device" in page and "Paste this" not in page
+    words = html.unescape(re.search(r"class=check-words>([^<]+)<", page).group(1))
+    note = gh.files("coulomb-pairing")
+    assert len(note) == 1 and b"laptop" not in next(iter(note.values()))  # (sealed)
+    assert ".github" not in "".join(note)  # (an orphan branch: nothing of the site's, no workflows)
+
+    a = restarted("a")  # (the first device reloaded meanwhile: the code and its request are still there)
+    page = get(a, "/app/settings/devices")
+    assert "laptop" in page and words in page and "They match" in page
+    pages_before = gh.refs["gh-pages"]
+    page = post(a, "devices/approve", pair_id=a.sess.pairing["id"], request=re.search(
+        r"name=request value='([^']+)'", page).group(1), back="/app/settings/devices")
+    assert "Added laptop" in page and "Let laptop manage" not in page  # (the certificate went by the branch)
+    assert gh.refs["gh-pages"] != pages_before  # (the grant published at once, not with the next batch)
+
+    a2 = restarted("a2")  # (closed after joining, opened later: it finishes by itself)
+    a2.tick(now=10**10)
+    assert a2.state() == "ready" and a2.accounts["me"].p.whoami()["admin"]
+    assert "coulomb-pairing" not in gh.refs  # (the branch is gone once read)
+    post(a2, "post", text="from the second browser")
+    assert b"from the second browser" in gh.files()["index.html"]
+    assert not any(token.encode() in b for b in gh.blobs.values())  # (the token never reached GitHub)
+
+
+def test_a_second_browser_joins_a_github_pages_identity_by_pasting(tmp_path, monkeypatch):
+    """No inbox and the pairing branch out of reach: the new browser's request is pasted on the
+    first, and the admin certificate back on the new one. Each restarts between steps (a reload where
+    the device runs in the page): what's shown is kept."""
+    from coulomb_app.profile import Profile
+
+    monkeypatch.setattr(Profile, "_mailbox", lambda self: None)
     gh = FakeGitHub(repo="alice/alice.github.io")
     loc = "https://alice.github.io/"
 

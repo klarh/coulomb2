@@ -73,7 +73,10 @@ def test_one_code_and_a_tap(tmp_path, admin):
     assert "from the phone" in site  # (the laptop's earlier post may be on the "older" page)
 
 
-def test_without_an_inbox_the_request_is_pasted_back(tmp_path):
+def test_without_an_inbox_the_request_is_pasted_back(tmp_path, monkeypatch):
+    from coulomb_app.profile import Profile
+
+    monkeypatch.setattr(Profile, "_mailbox", lambda self: None)  # (the pairing branch out of reach)
     gh = FakeGitHub(repo="alice/site")
     loc = "https://alice.github.io/site/"
 

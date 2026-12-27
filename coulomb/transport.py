@@ -1085,6 +1085,23 @@ class GitHubTarget:
                 return True
         raise PushRejected(f"branch kept moving ({getattr(self, 'refused', None) or 'refused'})")
 
+    def drop(self, paths: list[str]) -> None:
+        """Remove `paths` from the branch, and the branch itself once nothing else is on it (a
+        branch of short-lived files: the pairing mailbox). Top-level paths."""
+        tip = self._tip()
+        if tip is None:
+            return
+        _, c = self._call("GET", f"/repos/{self.repo}/git/commits/{tip}")
+        _, t = self._call("GET", f"/repos/{self.repo}/git/trees/{c['tree']['sha']}")
+        names = {e["path"] for e in (t or {}).get("tree") or []}
+        mine = {self.prefix + p for p in paths}
+        if names <= mine:  # (nothing else: the branch goes, rather than a commit of an empty tree)
+            self._call("DELETE", f"/repos/{self.repo}/git/refs/heads/{self.branch}", ok=(200, 204, 404, 422))
+        elif names & mine:
+            for p in paths:
+                self.delete(p)
+            self.finish()
+
     def put_if(self, path: str, data: bytes, expect: bytes | None, attempts: int = 8) -> bool:
         """Commit everything staged plus `path` iff `path` still holds `expect`."""
         for _ in range(attempts):
