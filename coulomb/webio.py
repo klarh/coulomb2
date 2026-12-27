@@ -1,10 +1,14 @@
 """HTTP inside a browser (Pyodide): synchronous XMLHttpRequest.
 
 The core is synchronous, and a browser has no sockets, so requests block on
-a sync XHR. Binary bodies come back intact through the x-user-defined
-charset trick (allowed on the main thread, where responseType can't be set
-for synchronous requests). Cross-origin reads need CORS: GitHub Pages and the
-GitHub API send it; S3 buckets must be configured to.
+a sync XHR. In a worker (where the app's Python runs) bodies come back as an
+ArrayBuffer, byte for byte. On a page's main thread, where a synchronous
+request can't set responseType, through the x-user-defined charset trick --
+which a body starting with a byte order mark (FF FE, FE FF, EF BB BF) defeats:
+the browser decodes it as UTF-16 or UTF-8 whatever the charset says (a sealed
+object starts so about once in 30,000; content-addressed reads then fail their
+check). Cross-origin reads need
+CORS: GitHub Pages and the GitHub API send it; S3 buckets must be configured to.
 """
 
 from __future__ import annotations
@@ -23,7 +27,12 @@ def xhr_fetch(method: str, url: str, headers: dict, body: bytes | None,
 
     req = XMLHttpRequest.new()
     req.open(method, url, False)
-    req.overrideMimeType("text/plain; charset=x-user-defined")
+    try:
+        req.responseType = "arraybuffer"  # (a worker: the bytes as they are)
+        binary = True
+    except Exception:  # noqa: BLE001 -- a page's main thread: as text, each byte one character
+        req.overrideMimeType("text/plain; charset=x-user-defined")
+        binary = False
     for k, v in headers.items():
         if k.lower() not in ("user-agent", "host", "content-length"):  # forbidden in browsers
             req.setRequestHeader(k, v)
@@ -38,6 +47,8 @@ def xhr_fetch(method: str, url: str, headers: dict, body: bytes | None,
         k, sep, v = line.partition(":")
         if sep:
             got[k.strip().lower()] = v.strip()
+    if binary:
+        return req.status, got, Uint8Array.new(req.response).to_bytes() if req.response else b""
     text = req.responseText
     return req.status, got, bytes(ord(c) & 0xFF for c in text)
 
