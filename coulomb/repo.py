@@ -352,6 +352,8 @@ class Repo:
                 "box": [ring_item], "own": [new_own_key(at)], "dbox": hpke.xwing_generate()}
         if spec[0] != 1:
             keys["sign"] = [spec[0], sorted(spec[1])]
+        if recovery_locations:  # (the unused policy's location factors: only the device that made it knows)
+            keys["factors"] = sorted(set(recovery_locations))
         repo = cls(path, store, keys, clock, vault, private_vault, controller_vault)
         repo._save_keys()
         return repo, rec
@@ -1438,6 +1440,7 @@ class Repo:
         prev = recovery_digest(chain[-1]) if chain else self.iid
         ev = make_recovery(self.iid, len(chain) + 1, prev, policy, new_controller.public, nxt,
                            [k.seed for k in keys], self.clock(), signers, old_ctl)
+        self.keys["factors"] = sorted({f["location"] for f in policy_leaves(nxt) if "location" in f})
         return chain + [ev], keys
 
     def grant_publisher(self, key: bytes, views=("*",)):
@@ -2246,6 +2249,75 @@ class Repo:
 
     # --- multi-device builders: pull-bump-push (C.D) ------------------------------------------
 
+    # --- recovery factor locations (C.P.3: the owner's devices check them) ----------------------
+
+    FACTOR_CHECK_MS = 86_400_000  # (how often a publishing device checks them)
+
+    def factor_locations(self) -> list[str]:
+        """Where a recovery must be served for readers to accept it: the location factors of the
+        newest recovery event's policy (first contact needs them serving it), and of the current,
+        unused one where this device knows them (it made it: the policy is sealed to its shares)."""
+        from .identity import chain_locations
+
+        env = self.store.envelope(self.iid)
+        chain = (env or {}).get("chain") or []
+        newest = chain_locations(env, len(chain) - 1) if chain else set()
+        return sorted(newest | set(self.keys.get("factors") or ()))
+
+    def check_factors(self, fetcher: Fetcher) -> list[dict]:
+        """Fetch the identity at each factor location: [{"location", "why"}] for those that don't
+        serve this chain (unreachable, nothing there, another identity, an older chain, or a
+        different one: disputed). Kept for `factor_problems`."""
+        from .sync import ENVELOPE_MAX
+        from .transport import FetchError
+
+        env = self.store.envelope(self.iid)
+        ours = [recovery_digest(e) for e in env["chain"]] if env else []
+        out = []
+        for loc in self.factor_locations():
+            try:
+                raw = fetcher.get(loc + layout.IDENTITY, mutable=True)
+            except FetchError:
+                out.append({"location": loc, "why": "unreachable"})
+                continue
+            try:
+                theirs = decode(raw, ENVELOPE_MAX) if raw else None
+                same = theirs is not None and identity_id(theirs["genesis"]) == self.iid
+                chain = [recovery_digest(e) for e in theirs["chain"]] if same else []
+            except (ValueError, KeyError, TypeError):
+                theirs, same = None, False
+            if theirs is None:
+                out.append({"location": loc, "why": "serves nothing"})
+            elif not same:
+                out.append({"location": loc, "why": "serves another identity"})
+            elif chain[:len(ours)] != ours[:len(chain)]:
+                out.append({"location": loc, "why": "serves a different recovery of it: disputed"})
+            elif len(chain) < len(ours):
+                out.append({"location": loc, "why": "serves an older copy"})
+        self.store.set_meta("factors_checked", {"at": self.clock(), "problems": out})
+        return out
+
+    def maybe_check_factors(self, fetcher: Fetcher, every_ms: int | None = None) -> list[dict]:
+        """`check_factors` once a day at most (a device with no factor locations fetches nothing);
+        the problems last found otherwise."""
+        got = self.store.get_meta("factors_checked") or {}
+        due = self.clock() - got.get("at", 0) >= (self.FACTOR_CHECK_MS if every_ms is None else every_ms)
+        if not due or not self.factor_locations():
+            return got.get("problems") or []
+        try:
+            return self.check_factors(fetcher)
+        except Exception:  # noqa: BLE001 -- a check that fails is tried again next time, never a failed publish
+            return got.get("problems") or []
+
+    def factor_problems(self) -> list[str]:
+        """What to tell the owner about factor locations, as last checked."""
+        import urllib.parse
+
+        got = self.store.get_meta("factors_checked") or {}
+        return [f"{urllib.parse.urlsplit(p['location']).netloc or p['location']} no longer serves your identity "
+                f"({p['why']}): rotate your recovery policy without it."
+                for p in got.get("problems") or ()]
+
     def sync_publish(self, fetcher: Fetcher, target: Target, render=None, max_rounds: int = 8,
                      backoff: float = 0.05) -> dict:
         """Publish this device's changes the multi-builder way: rounds of
@@ -2262,6 +2334,7 @@ class Repo:
             report["last"] = r
             report["written"] += r.get("written") or []
             if r["confirmed"]:
+                report["factors"] = self.maybe_check_factors(fetcher)
                 return report
             report["lost"] += 1
             if backoff:

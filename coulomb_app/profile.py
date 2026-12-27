@@ -1395,6 +1395,12 @@ class Profile(ChatAPI, MicroblogAPI, GalleryAPI):
         m = self.movers
         return archive.relink(self, m.known(), m.locate) if m is not None else 0
 
+    @api(read_only=True, needs="settings")
+    def recovery_warnings(self) -> list[str]:
+        """Recovery factor locations that no longer serve the identity, as this device last
+        checked them while publishing (C.P.3): each a sentence for the owner."""
+        return self.repo.factor_problems()
+
     @api(read_only=True, needs="secret")
     def check_recovery_key(self, recovery_key: str) -> bool:
         """Whether it's one of the identity's current recovery keys (the policy it opens,

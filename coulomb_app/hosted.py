@@ -2694,7 +2694,8 @@ class Web:
         """Signing in here, then what's for when something's lost (each opened when needed), then
         which signatures the keys make."""
         rare = _folds(self._keys_forms(sess) + self._recovery_forms(acct, sess))
-        return (self._password_form(sess) + "<h2>Recovery</h2><p class=muted>For a lost key or device.</p>" + rare
+        warn = "".join(f"<p class=err>{_e(w)}</p>" for w in acct.p.recovery_warnings())
+        return (self._password_form(sess) + "<h2>Recovery</h2><p class=muted>For a lost key or device.</p>" + warn + rare
                 + self._signing_form(acct.p, sess))
 
     def _handles_form(self, acct: Account, sess: Session) -> str:

@@ -117,6 +117,8 @@ def publish_round(repo: Repo, target, render=None, fetcher=None) -> dict:
     last = rep["last"]
     print(f"wrote {len(last.get('written', []))}, deleted {len(last.get('deleted', []))}"
           + (f" ({rep['rounds']} rounds)" if rep["rounds"] > 1 else ""))
+    for w in repo.factor_problems() if rep.get("factors") else ():
+        print("warning: " + w, file=sys.stderr)
     return rep
 
 

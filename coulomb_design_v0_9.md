@@ -1175,6 +1175,12 @@ replacement: pre-rotated, user-defined recovery policies.
 **Status.**
 - **Implemented:** C.P.1 policies (shares, locations, controller, thresholds; `Delayed` not
   yet), C.P.2 pre-rotation, and C.P.3 per-event location checks.
+  - **Device warnings** (2026-12-27): a device that publishes checks, once a day after a
+    confirmed round, every factor location of the newest recovery event's policy and of the
+    unused one (only the device that made a policy knows its locations: it's sealed to its
+    shares, so `keys["factors"]` keeps them). One that is unreachable, serves nothing, another
+    identity, an older chain or a different one is reported (`Repo.factor_problems`): the CLI
+    prints it after publishing, and the apps show it under Settings → Sign-in → Recovery.
   - Code: `coulomb/identity.py` (policies, the chain, verification) and
     `sync.served_by` (fetching factor locations, disputes).
   - Each policy is sealed to its shares, so a share alone finds it. It is sealed with the
@@ -1182,8 +1188,6 @@ replacement: pre-rotated, user-defined recovery policies.
 - **Not yet:**
   - **First contact with a lapsed location:** a lapsed factor location still fails, which is
     the safe direction.
-  - **Device warnings:** devices don't yet warn when a factor location stops serving the
-    chain.
   - C.P.4 delays, C.P.5 resets, and the app's policy editor.
 
 

@@ -362,3 +362,49 @@ def test_repo_self_recovery_and_new_shapes(world):
     new = alice.recover([alice.recovery_signer(keys[1].seed)], shares=1)  # (back to one key)
     assert len(new) == 1 and alice.authority.gen == 2 and len(alice.authority.unchecked) == 1
     alice.grant_publisher(SigningKey.generate().public, ["mine"])  # the new controller works
+
+
+def test_devices_warn_when_a_factor_location_stops_serving(world):
+    """The owner's devices check the recovery factor locations (C.P.3) once a day as they publish,
+    and say which no longer serve the identity: rotate the policy without it."""
+    second = world.url("alice-mirror")
+    alice = world.identity("alice", recovery=2, threshold=1, recovery_locations=[world.url("alice"), second])
+    assert alice.factor_locations() == sorted([world.url("alice"), second])  # (the unused policy's: this device's)
+    world.host("alice-mirror")
+    world.publish(alice, "alice")
+    assert {p["location"]: p["why"] for p in alice.check_factors(world.fetcher)} == {second: "serves nothing"}
+    assert alice.factor_problems() == [f"{second.split('/')[2]} no longer serves your identity (serves nothing): "
+                                       "rotate your recovery policy without it."]
+    world.publish(alice, "alice-mirror")
+    assert alice.maybe_check_factors(world.fetcher) != []  # (checked today: the problems kept, no fetch)
+    assert alice.maybe_check_factors(world.fetcher, every_ms=0) == [] and alice.factor_problems() == []
+
+    alice.recover(alice.recovery[:1])  # (the next policy keeps its locations)
+    world.publish(alice, "alice")
+    assert [p["why"] for p in alice.check_factors(world.fetcher)] == ["serves an older copy"]
+    world.publish(alice, "alice-mirror")
+    assert alice.check_factors(world.fetcher) == []
+    world.hosts["alice-mirror"].put(layout.IDENTITY, b"\xa0")
+    assert [p["why"] for p in alice.check_factors(world.fetcher)] == ["serves nothing"]  # (unreadable)
+    other = world.identity("bob")
+    world.hosts["alice-mirror"].put(layout.IDENTITY, encode(other.store.envelope(other.iid)))
+    assert [p["why"] for p in alice.check_factors(world.fetcher)] == ["serves another identity"]
+    assert world.identity("carol").factor_locations() == []  # (none: nothing to fetch)
+
+
+def test_the_sign_in_settings_say_when_a_factor_location_stops_serving(tmp_path):
+    from .test_hosted import Browser, Server
+
+    s = Server(tmp_path)
+    try:
+        a = Browser(s)
+        a.post("/app/signup", name="alice", password="correct horse")
+        acct = s.web.accounts["alice"]
+        _, page = a.get("/app/settings/sign-in")
+        assert "no longer serves" not in page
+        acct.run(lambda: acct.p.repo.store.set_meta("factors_checked", {"at": 1, "problems": [
+            {"location": "https://mirror.example/alice/", "why": "unreachable"}]}))
+        _, page = a.get("/app/settings/sign-in")
+        assert "<p class=err>mirror.example no longer serves your identity (unreachable)" in page
+    finally:
+        s.web.stop()
