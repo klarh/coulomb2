@@ -747,7 +747,10 @@ class StaticWeb(Web):
         if self.client.github_request is not None:  # (tests)
             return self.fetcher.get(url)
         from .deploy import _get
+        from .static_build import MANIFEST
 
+        if url.endswith("/" + MANIFEST):  # (asked for anew: GitHub Pages lets a browser keep it 10 minutes,
+            url += f"?t={time.time_ns()}"  # and a kept one says the site is a version behind what it is)
         return _get(url)
 
     def _uploaded_over(self) -> str | None:
