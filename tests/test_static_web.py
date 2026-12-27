@@ -2,6 +2,7 @@
 draws the pages, holds the keys behind a passphrase, and publishes."""
 
 import html
+import json
 import re
 import typing
 import urllib.parse
@@ -759,8 +760,11 @@ def test_a_second_browser_joins_a_github_pages_identity(tmp_path, monkeypatch):
     assert gh.refs["gh-pages"] != pages_before  # (the grant published at once, not with the next batch)
 
     a2 = restarted("a2")  # (closed after joining, opened later: it finishes by itself)
+    asked = lambda: json.loads(a2.handle("GET", "/app/events?c=devices", b"", {})[2])["devices"]
+    assert asked() == 0  # (the waiting page's ask: answered in JSON, not sent to the setup page)
     a2.tick(now=10**10)
     assert a2.state() == "ready" and a2.accounts["me"].p.whoami()["admin"]
+    assert asked() == 1 and asked() == 0  # (told once: the waiting page reloads)
     assert "coulomb-pairing" not in gh.refs  # (the branch is gone once read)
     post(a2, "post", text="from the second browser")
     assert b"from the second browser" in gh.files()["index.html"]

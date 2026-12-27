@@ -360,6 +360,7 @@ class StaticWeb(Web):
         self.accounts: dict[str, Account] = {}
         self.sess = Session("me", "static", b"")
         self.joining: dict | None = None  # (join_with_code's answer, shown until the grant comes)
+        self.joined = False  # (just granted: the waiting page is told once)
         self.retry_at, self.backoff = 0.0, RETRY_S[0]
         self.batch_quiet, self.batch_most = BATCH_S
         self._changes: tuple | None = None  # (journal top, last change seen at, first pending at)
@@ -444,6 +445,7 @@ class StaticWeb(Web):
                 acct.sync_error = str(e)
             if acct.p.state() == "ready":
                 self.joining = None
+                self.joined = True  # (the waiting page's next ask says so: it reloads)
                 self._about(acct)
             return {"wrote": True, "synced": 0}
         if st != "ready":
@@ -515,6 +517,8 @@ class StaticWeb(Web):
             st = self.state()
             if route.startswith("setup/") and method == "POST":
                 return self._setup(route, form, st, files)
+            if st == "waiting" and route == "events":  # (the waiting page asks: nothing yet, in JSON it reads)
+                return 200, {"Content-Type": "application/json"}, b'{"devices": 0}'
             if st != "ready":
                 if method == "POST" or (route and st != "locked"):  # (locked: unlocked here, to go on here)
                     return 303, {"Location": "/app/"}, b""
@@ -563,7 +567,8 @@ class StaticWeb(Web):
             part.watching(acct, query)
         out = {**acct.versions, "unread": acct.unread, "unseen": acct.unseen, "dots": acct.dots}
         if query.get("c") == "devices":
-            out["devices"] = len(acct.p.device_requests())
+            out["devices"] = len(acct.p.device_requests()) or int(self.joined)
+            self.joined = False
         return 200, {"Content-Type": "application/json"}, json.dumps(out).encode()
 
     def _page(self, sess, title, body, refresh=None, wide=False):
