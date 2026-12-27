@@ -19,6 +19,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import logging
 import os
 import shutil
 import sys
@@ -27,7 +28,8 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from chat import Chat, attach
-from coulomb import pairing, square_refs
+from coulomb import layout, pairing, square_refs
+from coulomb.checkpoint import CHECKPOINT_MAX
 from coulomb.codec import decode, encode
 from coulomb.identity import valid_location
 from coulomb.ids import (
@@ -140,7 +142,10 @@ def browser_offline() -> bool:
 CONTROLLER_AWAY = "controller.away"  # (in the device folder: its controller opens only with a key given: C.L.6)
 
 PAIR_BRANCH = "coulomb-pairing"  # (a GitHub home's notes between a code's two devices: Profile._mailbox)
-MAIL_EVERY_S = 5.0
+MAIL_EVERY_S = 15.0  # (a pairing note: each read is API calls, which a token's devices share)
+OWN_EVERY_S = 300  # the identity's other devices' writing: looked for this often (a Pages build takes minutes)
+OWN_BACKOFF_MOST_S = 3600  # (failing: twice as long each time, up to this)
+log = logging.getLogger("coulomb.sync")
 
 class Profile(ChatAPI, MicroblogAPI, GalleryAPI):
     def __init__(self, client, pid: str):
@@ -500,8 +505,9 @@ class Profile(ChatAPI, MicroblogAPI, GalleryAPI):
         home = self._home()
         if home is None:
             raise dst.DestinationError("no home destination: add the host your site is published from")
-        return round_fetcher(self.target(home), repo.keys.get("locations") or repo.authority.locations,
-                             self.client.fetcher)
+        locations = repo.keys.get("locations") or repo.authority.locations
+        return _SiteFirst(round_fetcher(self.target(home), locations, self.client.fetcher),
+                          self.client.fetcher, locations)
 
     @api(needs="sync")
     def check_grant(self) -> bool:
@@ -1870,6 +1876,23 @@ class Profile(ChatAPI, MicroblogAPI, GalleryAPI):
         auth = self.repo.dm.authority(iid)
         return {"mode": self.repo.dm.delivery(iid), "inbox": bool(auth and auth.service("inbox"))}
 
+    def _own_due(self, what: str, now: float) -> bool:
+        """Whether looking for the identity's other devices' writing (`what`) is due: every
+        OWN_EVERY_S, and after a failure twice as long each time (OWN_BACKOFF_MOST_S at most)."""
+        at, _wait = self.__dict__.setdefault("_own", {}).get(what, (0.0, 0.0))
+        return now >= at
+
+    def _own_done(self, what: str, now: float, error: Exception | None = None) -> None:
+        own = self.__dict__.setdefault("_own", {})
+        if error is None:
+            own[what] = (now + OWN_EVERY_S, 0.0)
+            self.__dict__.setdefault("own_errors", {}).pop(what, None)
+            return
+        wait = min(OWN_BACKOFF_MOST_S, max(OWN_EVERY_S, own.get(what, (0.0, 0.0))[1] * 2))
+        own[what] = (now + wait, wait)
+        self.__dict__.setdefault("own_errors", {})[what] = str(error) or type(error).__name__
+        log.warning("%s: %s (again in %d s)", what, self.own_errors[what], wait)
+
     def _pull_limited(self) -> bool:
         """(A publishing device.) What the identity's limited devices wrote
         (they don't build the site): pulled, so the next flush publishes it.
@@ -1879,33 +1902,48 @@ class Profile(ChatAPI, MicroblogAPI, GalleryAPI):
         repo, own = self.repo, self.repo.keys.get("wid")
         ws = [w for w, g in repo.authority.writers.items()
               if w != own and g.get("end") is None and ("scope" in g or g.get("inbox"))]
-        if not ws:
+        now = time.time()
+        if not ws or not self._own_due("limited devices", now):  # (through the home: API calls, on GitHub)
             return False
         try:
             got = repo.pull(self._home_fetcher(repo), writers=ws)
-        except Exception:  # noqa: BLE001 -- unreachable: at the next sync
+        except Exception as e:  # noqa: BLE001 -- unreachable: later
+            self._own_done("limited devices", now, e)
             return False
+        self._own_done("limited devices", now)
         return any((r or {}).get("new") for r in got.values())
 
     def _pull_devices(self) -> bool:
         """What the identity's other devices published since (else seen only at this one's next
-        publish), from the site as anyone reads it: not the home's API, which a GitHub token
-        allows so many calls an hour, shared by every device. True if anything arrived."""
+        publish). From the site as anyone reads it, not the home's API (a GitHub token's hourly
+        calls are shared by every device), and only when its `mine` head changed: the writers
+        it lists ahead of what's here. Every OWN_EVERY_S at most. True if anything arrived."""
         if self.state() != "ready":
             return False
-        repo, own = self.repo, self.repo.keys.get("wid")
-        limited = repo.is_publisher()  # (a publisher has the limited ones from the home: _pull_limited)
-        ws = [w for w, g in repo.authority.writers.items() if w != own and g.get("end") is None
-              and not (limited and ("scope" in g or g.get("inbox")))]
-        if not ws:
+        now = time.time()
+        if not self._own_due("other devices", now):
             return False
+        repo, own, st = self.repo, self.repo.keys.get("wid"), self.repo.store
+        base = st.get_meta("own_base") or repo.authority.locations[0]
         was = repo.fetcher  # (what reads on demand goes on as it was: pull keeps its fetcher)
         try:
-            got = repo.pull(self.client.fetcher, writers=ws)
-        except Exception:  # noqa: BLE001 -- unreachable: at the next sync
+            raw = self.client.fetcher.get(base + layout.view_head("mine"), mutable=True)
+            if raw is None or raw == self.__dict__.get("_own_head"):
+                self._own_done("other devices", now)
+                return False
+            cp = decode(raw, CHECKPOINT_MAX)  # (only which writers to ask for: what's pulled is checked)
+            limited = repo.is_publisher()  # (a publisher has the limited ones from the home: _pull_limited)
+            ws = [w for w, s, _d in cp.get("frontier") or [] if isinstance(w, bytes) and w != own
+                  and isinstance(s, int) and s > st.head_seq(repo.iid, w)
+                  and not (limited and ("scope" in (g := repo.authority.writers.get(w) or {}) or g.get("inbox")))]
+            got = repo.pull(self.client.fetcher, writers=ws) if ws else {}
+        except Exception as e:  # noqa: BLE001 -- unreachable, or a head that isn't one: later
+            self._own_done("other devices", now, e)
             return False
         finally:
             repo.fetcher = was or repo.fetcher
+        self._own_head = raw
+        self._own_done("other devices", now)
         return any((r or {}).get("new") for r in got.values())
 
     @api(needs="sync")
@@ -1931,6 +1969,32 @@ class Profile(ChatAPI, MicroblogAPI, GalleryAPI):
 
 
 
+
+
+class _SiteFirst:
+    """The home's fetcher, but a file that never changes (a commit, an object, a node: under its
+    hash) is asked of the site as anyone reads it first, and of the home (on GitHub: API calls,
+    which a token's devices share) only when the site hasn't got it yet (just published)."""
+
+    def __init__(self, home, site, locations: list[str]):
+        self.home, self.site = home, site
+        self.locations = [u if u.endswith("/") else u + "/" for u in locations]
+        self.log = getattr(home, "log", [])
+
+    def here(self, url: str) -> bool:
+        here = getattr(self.home, "here", None)
+        return here is not None and here(url)
+
+    def get(self, url: str, mutable: bool = False) -> bytes | None:
+        base = next((b for b in self.locations if url.startswith(b)), None)
+        if base is not None and not mutable and not layout.is_mutable(url[len(base):]):
+            try:
+                got = self.site.get(url)
+            except Exception:  # noqa: BLE001 -- not there (or out of reach): the home's copy
+                got = None
+            if got is not None:
+                return got
+        return self.home.get(url, mutable)
 
 
 def parse_recovery_key(text: str, what: str = "a recovery key") -> bytes:

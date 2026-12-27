@@ -56,6 +56,7 @@ from .webpage import (
 SYNC_EVERY_S = 20  # a page open: fetch what's new this often
 IDLE_SYNC_S = 120  # (the tab hidden: the browser slows the worker anyway)
 RETRY_S = (5, 300)  # publishing that failed: tried again after this, doubling
+WAIT_EVERY_S = 30  # joining: the grant looked for this often (API calls; "Check now" looks at once)
 UPDATE_S = 600  # how often a running copy looks at its site's version.json for a new bundle
 BATCH_S = (10, 60)  # changes published once quiet this long, or once the first has waited this long
                     # (each publish to GitHub is a commit and a Pages build: a few posts, one of each)
@@ -455,6 +456,8 @@ class StaticWeb(Web):
         st = self.state()
         if st == "waiting":  # (the grant arrives with a sync: then the device is set up)
             acct = self.accounts["me"]
+            if now - (getattr(acct, "checked", None) or 0.0) < WAIT_EVERY_S:
+                return {"wrote": False, "synced": 0}
             was = getattr(acct, "sync_error", None)
             try:
                 acct.p.check_grant()
@@ -548,7 +551,8 @@ class StaticWeb(Web):
                 return self._page(None, {"locked": "Unlock", "waiting": "Joining"}.get(st, "Start"),
                                   said + self._welcome_static(st, path + (f"?{qs}" if qs else ""), query))
             acct = self.accounts["me"]
-            acct.seen = time.time()
+            if not (route == "events" and query.get("hidden")):  # (a hidden tab's: synced as if closed)
+                acct.seen = time.time()
             if method == "POST":
                 return self._post(route, form, files, sess)
             from .deploy import at_root

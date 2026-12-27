@@ -984,12 +984,13 @@ def test_a_join_cut_short_carries_on(tmp_path, monkeypatch):
     assert "before the phone" in get(phone, "/app/")
 
 
-def test_devices_of_one_identity_see_each_others_posts(tmp_path, monkeypatch):
+def test_devices_of_one_identity_see_each_others_posts(tmp_path, monkeypatch, caplog):
     """Two browsers of one GitHub Pages identity: what one publishes the other has at its next sync
     (from the site, as anyone reads it), not only once it publishes itself."""
     from coulomb_app import profile
 
     monkeypatch.setattr(profile, "MAIL_EVERY_S", 0.0)
+    monkeypatch.setattr(profile, "OWN_EVERY_S", 0)
     gh = FakeGitHub(repo="alice/alice.github.io")
     loc = "https://alice.github.io/"
 
@@ -997,6 +998,7 @@ def test_devices_of_one_identity_see_each_others_posts(tmp_path, monkeypatch):
         log: typing.ClassVar[list] = []
 
         def get(self, url, mutable=False):
+            self.log.append(url)
             return gh.files().get(url[len(loc):]) if url.startswith(loc) else None
 
     a = browser(tmp_path / "a", Web(), github=Net(gh))
@@ -1011,11 +1013,36 @@ def test_devices_of_one_identity_see_each_others_posts(tmp_path, monkeypatch):
     b.tick(now=10**10)
     assert b.state() == "ready"
     post(a, "post", text="from the desktop")
+    reads, calls = len(Web.log), len(gh.calls)
     b.accounts["me"].p.sync()
-    calls = len(gh.calls)
-    b.accounts["me"].p.sync()  # (polled again: the site as anyone reads it, not the API)
-    assert gh.calls[calls:] == []
+    assert gh.calls[calls:] == []  # (the site as anyone reads it, not the API)
     assert "from the desktop" in get(b, "/app/")
+    b.accounts["me"].p.sync()  # (nothing new: the head alone, unchanged)
+    heads = [u for u in Web.log[reads:] if "/views/mine/" in u]
+    assert gh.calls[calls:] == [] and len(heads) == 2
+    monkeypatch.setattr(profile, "OWN_EVERY_S", 300)
+    b.accounts["me"].p.sync()
+    b.accounts["me"].p.sync()  # (not due again yet)
+    assert len([u for u in Web.log[reads:] if "/views/mine/" in u]) == 3
+    monkeypatch.setattr(profile, "OWN_EVERY_S", 0)
     post(b, "post", text="from the phone")
     a.accounts["me"].p.sync()
     assert "from the phone" in get(a, "/app/")
+    # out of reach: said (logged, and kept for the page), and asked again later, not at every sync
+    monkeypatch.setattr(profile, "OWN_EVERY_S", 300)
+    p = b.accounts["me"].p
+    p._own.clear()
+    monkeypatch.setattr(Web, "get", lambda self, url, mutable=False: (_ for _ in ()).throw(OSError("offline")))
+    with caplog.at_level("WARNING", logger="coulomb.sync"):
+        p.sync()
+    assert p.own_errors["other devices"] == "offline" and "offline" in caplog.text
+    assert p._own["other devices"][1] == 300
+    p._own["other devices"] = (0.0, 300.0)
+    p.sync()
+    assert p._own["other devices"][1] == 600  # (twice as long)
+    acct = b.accounts["me"]
+    acct.seen = 0.0
+    b.handle("GET", "/app/events?hidden=1", b"", {})  # (a hidden tab: not someone using it)
+    assert acct.seen == 0.0
+    b.handle("GET", "/app/events", b"", {})
+    assert acct.seen > 0

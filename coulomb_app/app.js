@@ -1614,6 +1614,7 @@
         const q = new URLSearchParams();
         watched = watch();
         if (watched) q.set("c", watched);
+        if (document.hidden) q.set("hidden", "1");  // (out of sight: the device syncs less often)
         if (seen) { q.set("chat", seen.chat); q.set("posts", seen.posts); }
         let got;
         try {
