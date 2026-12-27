@@ -982,3 +982,40 @@ def test_a_join_cut_short_carries_on(tmp_path, monkeypatch):
     post(phone, "setup/check")
     assert phone.state() == "ready"
     assert "before the phone" in get(phone, "/app/")
+
+
+def test_devices_of_one_identity_see_each_others_posts(tmp_path, monkeypatch):
+    """Two browsers of one GitHub Pages identity: what one publishes the other has at its next sync
+    (from the site, as anyone reads it), not only once it publishes itself."""
+    from coulomb_app import profile
+
+    monkeypatch.setattr(profile, "MAIL_EVERY_S", 0.0)
+    gh = FakeGitHub(repo="alice/alice.github.io")
+    loc = "https://alice.github.io/"
+
+    class Web:
+        log: typing.ClassVar[list] = []
+
+        def get(self, url, mutable=False):
+            return gh.files().get(url[len(loc):]) if url.startswith(loc) else None
+
+    a = browser(tmp_path / "a", Web(), github=Net(gh))
+    post(a, "setup/create", name="Alice", repo=gh.repo, branch="gh-pages", token="t", location=loc,
+         passphrase=PASS, again=PASS)
+    post(a, "devices/code", admin="1", back="/app/settings/devices")
+    b = browser(tmp_path / "b", Web(), github=Net(gh))
+    post(b, "setup/join", code=a.sess.pairing["code"], label="phone", passphrase=PASS, again=PASS)
+    page = get(a, "/app/settings/devices")
+    post(a, "devices/approve", pair_id=a.sess.pairing["id"], request=re.search(
+        r"name=request value='([^']+)'", page).group(1), back="/app/settings/devices")
+    b.tick(now=10**10)
+    assert b.state() == "ready"
+    post(a, "post", text="from the desktop")
+    b.accounts["me"].p.sync()
+    calls = len(gh.calls)
+    b.accounts["me"].p.sync()  # (polled again: the site as anyone reads it, not the API)
+    assert gh.calls[calls:] == []
+    assert "from the desktop" in get(b, "/app/")
+    post(b, "post", text="from the phone")
+    a.accounts["me"].p.sync()
+    assert "from the phone" in get(a, "/app/")

@@ -1887,6 +1887,27 @@ class Profile(ChatAPI, MicroblogAPI, GalleryAPI):
             return False
         return any((r or {}).get("new") for r in got.values())
 
+    def _pull_devices(self) -> bool:
+        """What the identity's other devices published since (else seen only at this one's next
+        publish), from the site as anyone reads it: not the home's API, which a GitHub token
+        allows so many calls an hour, shared by every device. True if anything arrived."""
+        if self.state() != "ready":
+            return False
+        repo, own = self.repo, self.repo.keys.get("wid")
+        limited = repo.is_publisher()  # (a publisher has the limited ones from the home: _pull_limited)
+        ws = [w for w, g in repo.authority.writers.items() if w != own and g.get("end") is None
+              and not (limited and ("scope" in g or g.get("inbox")))]
+        if not ws:
+            return False
+        was = repo.fetcher  # (what reads on demand goes on as it was: pull keeps its fetcher)
+        try:
+            got = repo.pull(self.client.fetcher, writers=ws)
+        except Exception:  # noqa: BLE001 -- unreachable: at the next sync
+            return False
+        finally:
+            repo.fetcher = was or repo.fetcher
+        return any((r or {}).get("new") for r in got.values())
+
     @api(needs="sync")
     def sync(self) -> int:
         """Fetch followed accounts; returns how many new entries arrived."""
@@ -1898,6 +1919,7 @@ class Profile(ChatAPI, MicroblogAPI, GalleryAPI):
                 pass
         changed = any(getattr(r, k, None) for r in reps.values() for k in ("added", "updated", "deleted"))
         changed = self._pull_limited() or changed
+        changed = self._pull_devices() or changed
         if changed and self.state() == "ready" and self.repo.is_publisher():  # (limited devices build no pages)
             # what arrived can change my pages (replies to my posts, reactions): render them, so the next
             # flush publishes them -- else they'd wait for my next change of my own
