@@ -156,3 +156,19 @@ def test_nothing_changed_is_no_commit():
     t3.put("a.txt", b"two")
     t3.finish()
     assert len(gh.commits) == n + 1 and gh.files("main")["a.txt"] == b"two"
+
+
+def test_reads_a_mostly_text_file_byte_for_byte():
+    """GitHub's contents API re-encodes a file it takes for text (mostly ASCII: a small record)
+    as UTF-8 from a Windows-1252 guess, so reads go by the file's blob instead. A profile record
+    as one was published, which came back 89 bytes for 79."""
+    record = bytes.fromhex(
+        "a3646e616d6578194d61747468657720286f6e206769746875622070616765732964747970657163"
+        "6f756c6f6d622e70726f66696c654031656e6f6e636550fdf903424917240f86f3d2ad3672f9da")
+    gh = FakeGitHub()
+    t = gh_target(gh)
+    t.put("coulomb/o/x", record)
+    t.finish()
+    assert gh("GET", f"raw:/repos/{gh.repo}/contents/coulomb/o/x?ref={t._tip()}")[1] != record  # (as GitHub does)
+    assert t.read("coulomb/o/x") == record
+    assert t.read("coulomb/o/missing") is None

@@ -8,6 +8,18 @@ import re
 import urllib.parse
 
 
+def _as_github_text(data: bytes) -> bytes:
+    """What GitHub's contents API gives of a file: one it takes for text (mostly ASCII) decoded
+    as Windows-1252 and sent as UTF-8; binary ones as they are."""
+    if not data or sum(b < 0x80 for b in data) / len(data) < 0.7:
+        return data
+    try:
+        data.decode("utf-8")
+        return data
+    except UnicodeDecodeError:
+        return data.decode("cp1252", "replace").encode("utf-8")
+
+
 class FakeGitHub:
     def __init__(self, repo="alice/site"):
         self.repo = repo
@@ -74,10 +86,20 @@ class FakeGitHub:
             sha = self.refs.get(m[1])
             return (200, {"object": {"sha": sha}}) if sha else (404, {"message": "Not Found"})
         if method == "GET" and (m := re.fullmatch(r"/contents/(.+)\?ref=(\w+)", path)):
-            assert raw
             tree = self.trees[self.commits[m[2]]["tree"]]
             s = tree.get(urllib.parse.unquote(m[1]))
-            return (200, self.blobs[s]) if s else (404, b"")
+            if not s:
+                return 404, ({"message": "Not Found"} if not raw else b"")
+            # (as GitHub: a file it takes for text comes back re-encoded, raw or in base64 -- read
+            # the blob for its bytes)
+            text = _as_github_text(self.blobs[s])
+            return (200, text) if raw else (200, {"type": "file", "sha": s,
+                                                  "content": base64.b64encode(text).decode()})
+        if method == "GET" and (m := re.fullmatch(r"/git/blobs/(\w+)", path)):
+            data = self.blobs.get(m[1])
+            if data is None:
+                return 404, {"message": "Not Found"}
+            return (200, data) if raw else (200, {"sha": m[1], "content": base64.b64encode(data).decode()})
         if method == "GET" and (m := re.fullmatch(r"/git/trees/(\w+)", path)):
             return 200, {"sha": m[1], "tree": [{"path": p, "sha": s} for p, s in self.trees[m[1]].items()]}
         if method == "DELETE" and (m := re.fullmatch(r"/git/refs/heads/(.+)", path)):

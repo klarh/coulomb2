@@ -973,7 +973,7 @@ class GitHubTarget:
 
         raw = path.startswith("raw:")
         url = self.api + (path[4:] if raw else path)
-        headers = {"Accept": "application/vnd.github.raw+json" if raw else "application/vnd.github+json",
+        headers = {"Accept": "application/vnd.github.raw" if raw else "application/vnd.github+json",
                    "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "coulomb"}
         if self.token:
             headers["Authorization"] = f"Bearer {self.token}"
@@ -1007,9 +1007,15 @@ class GitHubTarget:
     def _read_at(self, sha: str | None, path: str) -> bytes | None:
         if sha is None:
             return None
+        # The contents API only names the file's blob: what it returns of a file it takes for text
+        # (one mostly of ASCII bytes) it re-encodes to UTF-8, base64 or raw alike -- a Windows-1252
+        # guess, so 0x86 comes back as U+2020. The blobs API gives the bytes as stored.
         q = urllib.parse.quote(self.prefix + path, safe="/")
-        status, out = self._call("GET", f"raw:/repos/{self.repo}/contents/{q}?ref={sha}", ok=(200, 404))
-        return out if status == 200 and isinstance(out, bytes) else None
+        status, out = self._call("GET", f"/repos/{self.repo}/contents/{q}?ref={sha}", ok=(200, 404))
+        if status != 200 or not isinstance(out, dict) or out.get("type") != "file":
+            return None
+        _, data = self._call("GET", f"raw:/repos/{self.repo}/git/blobs/{out['sha']}")
+        return data if isinstance(data, bytes) else None
 
     def _commit(self, changes: dict[str, bytes | None], parent: str | None) -> bool:
         """Commit `changes` on `parent`; False if the branch moved (not a fast-forward)."""
