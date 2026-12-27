@@ -716,7 +716,8 @@ def test_each_part_installs_from_a_copy(tmp_path):
 
 def test_a_second_browser_joins_a_github_pages_identity(tmp_path):
     """No inbox (nothing but GitHub Pages): the new browser's request is pasted on the first, and the
-    admin certificate back on the new one."""
+    admin certificate back on the new one. Each restarts between steps (a reload where the device runs
+    in the page): what's shown is kept."""
     gh = FakeGitHub(repo="alice/alice.github.io")
     loc = "https://alice.github.io/"
 
@@ -726,13 +727,24 @@ def test_a_second_browser_joins_a_github_pages_identity(tmp_path):
         def get(self, url, mutable=False):
             return gh.files().get(url[len(loc):]) if url.startswith(loc) else None
 
+    def restarted(name):
+        w = browser(tmp_path / name, Web(), github=Net(gh))
+        post(w, "setup/unlock", passphrase=PASS)
+        return w
+
     a = browser(tmp_path / "a", Web(), github=Net(gh))
     post(a, "setup/create", name="Alice", repo=gh.repo, branch="gh-pages", token="t", location=loc,
          passphrase=PASS, again=PASS)
     page = post(a, "devices/code", admin="1", back="/app/settings/devices")
+    code = a.sess.pairing["code"]
+    a = restarted("a")
+    page = get(a, "/app/settings/devices")
     assert "name=request" in page and "<details><summary>Or paste" not in page  # (no inbox: the box, open)
+    assert a.sess.pairing["code"] == code
     a2 = browser(tmp_path / "a2", Web(), github=Net(gh))
-    page = post(a2, "setup/join", code=a.sess.pairing["code"], label="laptop", passphrase=PASS, again=PASS)
+    post(a2, "setup/join", code=code, label="laptop", passphrase=PASS, again=PASS)
+    a2 = restarted("a2")
+    page = get(a2, "/app/")
     assert "Waiting for your other device" in page and "Paste this on your other device" in page
     request = html.unescape(re.search(r"<textarea[^>]*>([^<]+)</textarea>", page).group(1))
     words = html.unescape(re.search(r"class=check-words>([^<]+)<", page).group(1))
@@ -740,12 +752,18 @@ def test_a_second_browser_joins_a_github_pages_identity(tmp_path):
     assert words in page and "They match" in page
     page = post(a, "devices/approve", pair_id=a.sess.pairing["id"], request=request, back="/app/settings/devices")
     assert "Added laptop" in page and "Let laptop manage devices" in page
-    cert = html.unescape(re.search(r"Let laptop manage devices.*?<textarea[^>]*>([^<]+)</textarea>", page, re.DOTALL).group(1))
+    a = restarted("a")
+    page = get(a, "/app/settings/devices")
+    assert "Make a code" in page  # (the code's used: none open)
+    cert = html.unescape(re.search(r"Let laptop manage devices.*?<textarea[^>]*>([^<]+)</textarea>", page,
+                                   re.DOTALL).group(1))
     a2.tick(now=10**10)
     assert a2.state() == "ready"
     page = get(a2, "/app/settings/devices")
     assert "Manage devices from here" in page
     page = post(a2, "devices/admin", cert=cert, back="/app/settings/devices")
     assert "may manage devices now" in page and "Manage devices from here" not in page
+    assert "Let laptop" not in post(a, "devices/cert-done", back="/app/settings/devices")
+    assert "Let laptop" not in get(restarted("a"), "/app/settings/devices")
     post(a2, "post", text="from the second browser")
     assert b"from the second browser" in gh.files()["index.html"]

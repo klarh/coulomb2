@@ -1398,7 +1398,7 @@ class Web:
             "devices/cancel": (lambda: self._cancel_code(acct, sess), "Code cancelled."),
             "devices/approve": (lambda: self._approve(acct, sess, form), None),
             "devices/pasted": (lambda: self._pasted(acct, sess, form), None),
-            "devices/cert-done": (lambda: setattr(sess, "admin_cert", None), None),
+            "devices/cert-done": (lambda: (p().admin_out(drop=True), setattr(sess, "admin_cert", None)), None),
             "devices/admin": (lambda: p().install_admin(form.get("cert", "")), "This device may manage devices now."),
             "devices/box": (lambda: p().set_device_box(form["wid"], form.get("on") == "1"), "Saved."),
             "devices/revoke": (lambda: p().revoke_device(form["wid"]), "Revoked."),
@@ -2875,6 +2875,9 @@ class Web:
         p = acct.p
         out = "<h2>Your devices</h2>" + self._device_rows(p, sess) + self._trust_form(acct, sess)
         inbox = p.repo.authority.service("inbox") is not None
+        if p.whoami()["admin"]:  # (what was being shown, kept: after a restart too)
+            sess.admin_cert = sess.admin_cert or p.admin_out()
+            sess.pairing = sess.pairing or p.open_code()
         if sess.admin_cert:
             out += (f"<h2>Let {_e(sess.admin_cert['label'])} manage devices</h2><p>Paste this on it, in Settings → "
                     f"Devices:</p>{copyable(sess.admin_cert['cert'], 'textarea')}"

@@ -815,7 +815,7 @@ class StaticWeb(Web):
                     f"value='{_e(back)}'><label>Passphrase <input name=passphrase type=password autocomplete=current-password "
                     "required autofocus></label><button>Unlock</button></form>")
         if st == "waiting":
-            j = self.joining or {}
+            j = self.joining or self.accounts["me"].p.joining() or {}  # (after a restart: kept)
             words = f"<p class=check-words>{_e(j['words'])}</p>" if j.get("words") else ""
             req = ("" if j.get("sent", True) else
                    f"<p>Paste this on your other device:</p>{copyable(j.get('request', ''), 'textarea')}")

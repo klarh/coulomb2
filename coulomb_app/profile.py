@@ -571,8 +571,6 @@ class Profile(ChatAPI, MicroblogAPI, GalleryAPI):
         home = self._home()
         if home is None:
             raise dst.DestinationError("publish your site somewhere first (Publish): a new device needs a home")
-        secret = {k: v for k, v in (self.secrets().get(home["id"]) or {}).items() if k != "invite"}
-        cfg = {k: v for k, v in home.items() if k != "id"}
         key = os.urandom(32)
         pid = b32(pairing.kid(key))
         self._set_pairings({**self._pairings(), pid: {"key": b32(key), "admin": bool(admin), "box": bool(box),
@@ -584,9 +582,33 @@ class Profile(ChatAPI, MicroblogAPI, GalleryAPI):
                 self.repo.dm._own(inbox, "fetch")
             except Exception:  # noqa: BLE001 -- unreachable or not published yet: pasting works anyway
                 inbox = None
-        return {"code": pairing.make_code(self.repo.iid, home.get("location") or self.repo.authority.locations[0],
-                                          [{**cfg, **secret}], key),
-                "id": pid, "inbox": inbox is not None}
+        return {"code": self._code(key), "id": pid, "inbox": inbox is not None}
+
+    def _code(self, key: bytes) -> str:
+        home = self._home()
+        secret = {k: v for k, v in (self.secrets().get(home["id"]) or {}).items() if k != "invite"}
+        cfg = {k: v for k, v in home.items() if k != "id"}
+        return pairing.make_code(self.repo.iid, home.get("location") or self.repo.authority.locations[0],
+                                 [{**cfg, **secret}], key)
+
+    @api(needs="devices")
+    def open_code(self) -> dict | None:
+        """The newest add-device code still open, made again ({"id", "code"}), or None: what was
+        being shown, after a restart."""
+        pend = self._pairings()
+        if not pend or self._home() is None:
+            return None
+        pid = max(pend, key=lambda i: pend[i]["at"])
+        return {"id": pid, "code": self._code(unb32(pend[pid]["key"]))}
+
+    @api(needs="devices")
+    def admin_out(self, drop: bool = False) -> dict | None:
+        """(Admin device, no inbox.) {"label", "cert"}: an admin certificate for a new device, kept
+        until it's pasted there (`drop`: it has been)."""
+        s = self.secrets()
+        if drop and s.pop("_admin_out", None) is not None:
+            self._save_secrets(s)
+        return s.get("_admin_out")
 
     @api(needs="devices")
     def cancel_device_code(self, pair_id: str):
@@ -654,6 +676,10 @@ class Profile(ChatAPI, MicroblogAPI, GalleryAPI):
         dm = self.repo.dm
         dm.st["pair_inbox"] = [d for d in dm.st.get("pair_inbox", []) if pairing.open_item([key], d) is None]
         dm.save()
+        if cert and not sent:  # (kept until it's pasted on the new device: admin_out)
+            s = self.secrets()
+            s["_admin_out"] = {"label": info["label"], "cert": cert}
+            self._save_secrets(s)
         return {"label": info["label"], "cert": None if sent or not cert else cert}
 
     def send_join_request(self, key: bytes, request: str) -> dict:
@@ -662,7 +688,7 @@ class Profile(ChatAPI, MicroblogAPI, GalleryAPI):
         from coulomb.services import HttpNet, call
 
         raw = unb32(request)
-        self._save(joining={"key": b32(key), "at": int(time.time() * 1000)})
+        self._save(joining={"key": b32(key), "at": int(time.time() * 1000), "request": request})
         repo = self._open()
         try:
             inbox = repo.authority.service("inbox")
@@ -676,7 +702,19 @@ class Profile(ChatAPI, MicroblogAPI, GalleryAPI):
                     sent = False
         finally:
             repo.store.close()
+        self._save(joining={**self.settings["joining"], "sent": sent})
         return {"sent": sent, "words": pairing.check_words(raw), "emoji": pairing.check_emoji(raw)}
+
+    @api(read_only=True, needs="read")
+    def joining(self) -> dict | None:
+        """(New device, not granted yet.) {"request", "sent", "words", "emoji"}: what it showed after
+        joining, again after a restart."""
+        j = self.settings.get("joining")
+        if not j or not j.get("request"):
+            return None
+        raw = unb32(j["request"])
+        return {"request": j["request"], "sent": bool(j.get("sent")), "words": pairing.check_words(raw),
+                "emoji": pairing.check_emoji(raw)}
 
     def _finish_join(self):
         """(New device, once granted.) Pick up an admin certificate the
