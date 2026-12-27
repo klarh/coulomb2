@@ -6,7 +6,9 @@
 //   account's posts and messages. With no network, the offline page shows.
 // - Where browsers run the account's device (design C.L.7), a Web Push
 //   wake-up carries nothing: an open page's device syncs and reads its
-//   inbox; with none in view, a notification says only that something came.
+//   inbox; with none in view, a notification shows what that device draws
+//   (as the chat settings say: who, what, or only that something came),
+//   never anything from the server. With no page open: only that something came.
 // The server puts PRECACHE first: the offline page and what it loads.
 "use strict";
 const CACHE = "coulomb-assets";
@@ -60,17 +62,36 @@ async function what() {
   return {};
 }
 
+// (where the browser runs the device: what an open page's device draws, the first to answer)
+function fromPages(open) {
+  return new Promise((done) => {
+    let left = open.length;
+    const t = setTimeout(() => done(null), 10000);
+    if (!left) { clearTimeout(t); return done(null); }
+    for (const c of open) {
+      const ch = new MessageChannel();
+      ch.port1.onmessage = (m) => {
+        const d = m.data;
+        if (d && typeof d.title === "string") { clearTimeout(t); done(d); }
+        else if (--left === 0) { clearTimeout(t); done(null); }
+      };
+      c.postMessage({event: "notice"}, [ch.port2]);
+    }
+  });
+}
+
 self.addEventListener("push", (e) => e.waitUntil((async () => {
   const open = await clients.matchAll({type: "window", includeUncontrolled: true});
   for (const c of open) c.postMessage({event: "woken"});
-  const w = await what();
+  let w = await what();
+  if (!w.title && open.length) w = (await fromPages(open)) || w;
   if (!w.test && open.some((c) => c.visibilityState === "visible")) return;
   // (one at a time, and a new one shown anew: some desktops update one with the same tag
   // in place without showing it, renotify or not)
   for (const n of await registration.getNotifications({tag: "coulomb-new"})) n.close();
   await registration.showNotification(w.title || "Coulomb", {
     body: w.body || "New message", tag: "coulomb-new", icon: "/app/icon-192.png",
-    data: {url: w.url || "/app/messages"}});
+    data: {url: typeof w.url === "string" && w.url.startsWith("/app/") ? w.url : "/app/messages"}});
 })()));
 
 self.addEventListener("notificationclick", (e) => {

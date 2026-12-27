@@ -321,6 +321,29 @@ class ChatAPI:
         return sum(1 for c in self.chat.chats() if (c["to_me"] if c["kind"] == "room" else c["new"]))
 
     @api(needs="settings")
+    def set_previews(self, mode: str) -> dict:
+        """What notifications show: "none", "who" or "text" (who and what)."""
+        self.chat.set_previews(mode)
+        return self.preferences()
+
+    @api(read_only=True, needs="read-private")
+    def notice(self) -> dict | None:
+        """What a notification says of new messages, as the "previews" preference has it:
+        {"title", "body", "kind", "id"} of the newest chat with something new for me (and how
+        many), or None."""
+        new = [c for c in self.chats() if (c["to_me"] if c["kind"] == "room" else c["new"])]
+        if not new:
+            return None
+        mode, c = self.chat.settings()["previews"], new[0]
+        title = "New messages" if len(new) > 1 else "New message"
+        body = f"{len(new)} unread chats" if len(new) > 1 else "1 unread chat"
+        if mode in ("who", "text"):
+            title = c["name"] or title
+            body = " ".join(str(c.get("last") or "").split())[:140] if mode == "text" else \
+                ("New message" if len(new) == 1 else f"New message (and {len(new) - 1} more chats)")
+        return {"title": title, "body": body, "kind": c["kind"], "id": c["id"]}
+
+    @api(needs="settings")
     def set_rooms_in_list(self, mode: str) -> dict:
         self.chat.set_rooms_in_list(mode)
         return self.preferences()

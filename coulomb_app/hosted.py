@@ -3379,7 +3379,9 @@ class Web:
                 + (f"<input type=hidden name=next value='{_e(next_)}'>" if next_ and _local(next_) else "")
                 + "<label>Site name <input name=name autocomplete=username autocapitalize=none required></label>"
                 "<label>Password <input name=password type=password autocomplete=current-password required>"
-                "</label><button>Sign in</button><p><button type=button data-passkey=login>Use a passkey</button> "
+                "</label>" + ("<label class=check><input type=checkbox name=remember value=1> "
+                              "Stay unlocked on this browser</label>" if self.browser_device else "")
+                + "<button>Sign in</button><p><button type=button data-passkey=login>Use a passkey</button> "
                 "<a href=/app/forgot>Forgot your password?</a></p></form>"
                 + signup_html + "</div>" + move_html + "</div>")
 

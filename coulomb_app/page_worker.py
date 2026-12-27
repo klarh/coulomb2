@@ -85,8 +85,17 @@ METHODS = {
     "render": lambda path, part="", since="", tz="": _shell().render(path, part, since, tz),
     "act": lambda route, form, files=(): _shell().act(route, form, files),
     "media": lambda path: _shell().media(path),
+    "notice": lambda: _notice(),
     "stage_rewrap": lambda hexkey: _device().stage_rewrap(bytes.fromhex(hexkey)) or True,
 }
+
+
+def _notice():
+    """What a notification shows, drawn here from what this device reads (the server never has
+    it): after a sync, the newest chat with something new, as the "previews" setting has it."""
+    _sync()
+    shell = _shell()
+    return shell.chat.notice(shell.p)
 
 
 def _routes():

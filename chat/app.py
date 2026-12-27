@@ -45,6 +45,7 @@ from .circles import circle_of
 MESSAGE = "microblog.message@1"
 POST_REF = re.compile(r"c1o[a-z2-7]{20,}\.[a-z2-7]{20,}")  # a post named in a message: shown with it
 BLOB_SLACK = 1 << 20  # (a sealed image is a little larger than the image: padding and the tag)
+PREVIEWS = ("none", "who", "text")  # (what notifications show: `set_previews`)
 SETTINGS = "chat.settings@1"  # {"message_backup"} in the box
 OLD_SETTINGS = "microblog.settings@1"  # (where message_backup was kept before)
 CHAT_FITS = ("original", "square")  # (how pictures in messages show: whole, or cropped square)
@@ -134,6 +135,7 @@ class Chat:
         lk = got.get("chat_look") if isinstance(got.get("chat_look"), dict) else {}
         return {"message_backup": bool(got.get("message_backup")),
                 "rooms_in_list": "to_me" if got.get("rooms_in_list") == "to_me" else "all",
+                "previews": got["previews"] if got.get("previews") in PREVIEWS else "none",
                 "chat_look": {"math": lk.get("math") is True,
                               "fit": lk["fit"] if lk.get("fit") in CHAT_FITS else "original"}}
 
@@ -152,6 +154,14 @@ class Chat:
         self._set(message_backup=bool(on))
         if on:
             self.repo.dm.backup()
+
+    def set_previews(self, mode: str):
+        """What a notification shows: "none" (only that something came), "who", or "text" (who
+        and what). Drawn on each device from what it reads itself (a browser device's: never by
+        the server); a lock screen shows it."""
+        if mode not in PREVIEWS:
+            raise ValueError(f"previews: {', '.join(PREVIEWS)}")
+        self._set(previews=mode)
 
     def set_rooms_in_list(self, mode: str):
         if mode not in ("all", "to_me"):

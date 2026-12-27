@@ -2905,10 +2905,14 @@ browser device; "posts" is the switch-over above. Going back to "full", the brow
 the box keyring and seals its history to the server's device, which then takes it in, revokes the
 browser device and replaces the box key it held.
 
-**Not done.** Home doesn't show circle posts for a switched-over account (the server can't open
-them; the circle's page does). With a worker per page, several tabs take the lease from each
-other in turn. The browser key lives per tab (sessionStorage): with every tab closed, the next
-visit asks for the password. (5) The switch-over (done, without moving history: no live server holds messages worth
+**Since done (2026-12-27).** Where there's no SharedWorker, one tab holds a Web Lock and runs the
+device's worker; the others ask it over a BroadcastChannel (and the next tab to take the lock
+starts it again with the key it keeps), so tabs no longer take the lease from each other. The
+browser key lives per browser session (sessionStorage) unless signing in with "Stay unlocked on
+this browser", which keeps it the same way (wrapped by the IndexedDB key) in localStorage until
+signing out: no password on the next visit, at the cost that whoever can open the browser's
+profile can open the messages, the user's choice. Signing out forgets it in either case. Home shows
+no circle posts for anyone (each circle's are on its page), so that's no gap of this mode. (5) The switch-over (done, without moving history: no live server holds messages worth
 keeping). Granting the browser device is the switch-over: the server's device drops its box trust
 (`set_device_box`, which now also deletes the device's messaging state, history and circle keys),
 the box goes stale, the browser device proposes a new key and the server adopts it. A device not
@@ -2918,8 +2922,12 @@ registers with it, and each change carries its mailbox, so a wake-up syncs the a
 open pages to look (their device syncs first: DMs come from its inbox, which it reads itself). The
 Chat badge counts from the device. With notifications turned on (a button on the chat list, where
 the browser can), the device's wake channel is this browser's Web Push subscription: the service
-worker (`/app/sw.js`) has open pages sync, or with none in view shows "New message" and nothing
-more. Later: previews, by a service worker that takes the lease. The same worker is registered on every server, with or without
+worker (`/app/sw.js`) has open pages sync, and with none in view asks them what to show: their
+device draws it from what it reads (`page_worker` "notice"), as the chat setting "previews" says
+(only that something came, the default; who it's from; or who and what: a lock screen shows it),
+and nothing of it reaches the server. With no page open, "New message" and nothing more (a worker
+can't unlock the device without one). Accounts the server holds use the same setting for what
+`/app/notify/what` answers. The same worker is registered on every server, with or without
 browser devices: it makes the front end installable (manifest, icons: `coulomb_app/pwa.py`), and
 it caches only hashed files (`?v=`) and an offline page, never a page. Offline reading would need
 the browser device's state, which is leased from the server, so it isn't offered.

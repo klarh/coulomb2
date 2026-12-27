@@ -2530,9 +2530,18 @@ def test_notifications_in_the_browser(server):
     server.web.sync_all(wait=True)
     assert [u for u, _ in sent] == ["https://push.example/alice-1"] and sent[0][1]["Authorization"].startswith("vapid ")
     what = json.loads(alice.get("/app/notify/what")[1])
-    assert what["title"] == "New message" and what["url"] == "/app/messages"
+    chat = "/app/messages/" + urllib.parse.quote(b_id)
+    assert what == {"title": "New message", "body": "1 unread chat", "url": chat}  # (by default: no more)
     server.web.sync_all(wait=True)  # (nothing more: no push again)
     assert len(sent) == 1
+    _, page = alice.get("/app/settings/chat")
+    assert "<option value=none selected>" in page
+    alice.post("/app/chat/previews", mode="who", back="/app/settings/chat")
+    bob_name = json.loads(alice.get("/app/notify/what")[1])["title"]
+    assert bob_name not in ("New message", "") and b"lunch" not in alice.get("/app/notify/what")[1]
+    alice.post("/app/chat/previews", mode="text", back="/app/settings/chat")
+    assert json.loads(alice.get("/app/notify/what")[1]) == {"title": bob_name, "body": "lunch?", "url": chat}
+    alice.post("/app/chat/previews", mode="none", back="/app/settings/chat")
 
     server.roles["/push"].platforms["webpush"].request = lambda *a: (410, b"")  # (the browser unsubscribed)
     bob.post("/app/send", identity=a_id, text="still there?", back="/app/messages/" + a_id)

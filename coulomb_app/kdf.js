@@ -111,7 +111,8 @@
       const kdf = await r.json();
       if (kdf.kdf !== "password") {  // ("password": from before: sent once)
         const k = await swap("password", "key", kdf);
-        if (page) await page.keep(k.browser).catch(() => {});
+        const stay = !!(form.elements.remember && form.elements.remember.checked);
+        if (page) await page.keep(k.browser, stay).catch(() => {});
       }
     } else if (mode === "signup") {
       const kdf = fresh(JSON.parse(form.dataset.kdfParams));

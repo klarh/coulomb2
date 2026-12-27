@@ -3,7 +3,10 @@
 // (kdf.js derives it at sign-in) stays in the worker's memory; for
 // reloads and new tabs within the browser session it's also kept in
 // sessionStorage, wrapped by a non-extractable AES-GCM key that lives in
-// IndexedDB (so sessionStorage alone doesn't give it away).
+// IndexedDB (so sessionStorage alone doesn't give it away). Signing in with
+// "Stay unlocked on this browser" keeps it in localStorage instead, the same
+// way, until signing out: the next visit needs no password, and whoever can
+// open this browser's profile can open the messages.
 "use strict";
 (() => {
   const STORE = "coulomb-browser-key";
@@ -32,15 +35,21 @@
   const unb64 = (s) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
   const hex = (u) => [...u].map((v) => v.toString(16).padStart(2, "0")).join("");
 
-  async function keep(browserKey) {  // (kdf.js, after deriving it)
+  async function keep(browserKey, stay) {  // (kdf.js, after deriving it; stay: past this browser session)
     const k = await idbKey(true);
     const iv = crypto.getRandomValues(new Uint8Array(12));
     const ct = new Uint8Array(await crypto.subtle.encrypt({name: "AES-GCM", iv}, k, browserKey));
-    sessionStorage.setItem(STORE, b64(iv) + "." + b64(ct));
+    unkeep();
+    (stay ? localStorage : sessionStorage).setItem(STORE, b64(iv) + "." + b64(ct));
+  }
+  function unkeep() {
+    sessionStorage.removeItem(STORE);
+    try { localStorage.removeItem(STORE); } catch { /* (storage off) */ }
   }
 
   async function kept() {
-    const v = sessionStorage.getItem(STORE);
+    let v = sessionStorage.getItem(STORE);
+    try { v = v || localStorage.getItem(STORE); } catch { /* (storage off) */ }
     if (!v) return null;
     const k = await idbKey(false);
     if (!k) return null;
@@ -52,30 +61,64 @@
     }
   }
 
-  let worker = null, n = 0;
+  // The device runs in one worker: a SharedWorker shared by the site's tabs; where browsers have
+  // none (Chrome on Android), a worker in the one tab holding a Web Lock, which the other tabs
+  // ask over a BroadcastChannel (so they don't take the lease from each other in turn).
+  let worker = null, n = 0, bc = null, leader = false;
   const waiting = new Map();
+  const tab = Math.random().toString(36).slice(2);
   const runs = () => !!(window.SharedWorker || window.Worker);
-  function connect() {
-    if (worker || !runs()) return worker;
-    // (one shared by the site's tabs; where there's none, Android's Chrome, one for this page)
+  function got(d) {  // an answer, or an event, from the device
+    if (d.event) return document.dispatchEvent(new CustomEvent("coulomb-" + d.event, {detail: d.detail}));
+    const w = waiting.get(d.id);
+    if (w) { waiting.delete(d.id); clearTimeout(w[3]); d.error ? w[1](Object.assign(new Error(d.error), {kind: d.kind})) : w[0](d.ok); }
+  }
+  function own() {  // this page's worker runs the device
     worker = window.SharedWorker ? new SharedWorker("/app/page-worker.js", {name: "coulomb-browser-device"})
       : {port: new Worker("/app/page-worker.js")};
     worker.port.onmessage = (m) => {
       const d = m.data || {};
-      if (d.event) return document.dispatchEvent(new CustomEvent("coulomb-" + d.event, {detail: d.detail}));
-      const w = waiting.get(d.id);
-      if (w) { waiting.delete(d.id); d.error ? w[1](Object.assign(new Error(d.error), {kind: d.kind})) : w[0](d.ok); }
+      if (typeof d.id === "string" && !d.id.startsWith(tab + ":")) return bc.postMessage(d);  // (another tab's)
+      if (bc && d.event) bc.postMessage(d);  // (the other tabs see events too)
+      got(d);
     };
     if (worker.port.start) worker.port.start();
     addEventListener("pagehide", () => worker.port.postMessage({method: "bye"}));
-    return worker;
+  }
+  async function lead() {  // (this tab runs it now: the key it keeps, then what it was waiting on)
+    leader = true;
+    own();
+    const csrf = document.querySelector("meta[name=csrf]");
+    const key = await kept();
+    if (csrf) {
+      await call("hello", csrf.content).catch(() => {});
+      if (key) await call("key", hex(key)).catch(() => {});
+    }
+    for (const [id, w] of waiting) {
+      if (!w[4]) { w[4] = true; worker.port.postMessage({id, method: w[2][0], args: w[2][1]}); }
+    }
+  }
+  function connect() {
+    if (worker || bc || !runs()) return worker || bc;
+    if (window.SharedWorker || !navigator.locks || !window.BroadcastChannel) { own(); return worker; }
+    bc = new BroadcastChannel("coulomb-browser-device");
+    bc.onmessage = (m) => {
+      const d = m.data || {};
+      if (d.ask) { if (leader) worker.port.postMessage({id: d.id, method: d.method, args: d.args}); }
+      else if (d.event) { if (!leader) got(d); }
+      else if (typeof d.id === "string" && d.id.startsWith(tab + ":")) got(d);
+    };
+    navigator.locks.request("coulomb-browser-device", () => { lead(); return new Promise(() => {}); });
+    return bc;
   }
   function call(method, ...args) {
     if (!connect()) return Promise.reject(new Error("no workers here"));
-    const id = ++n;
+    const id = worker && !bc ? ++n : `${tab}:${++n}`;
     return new Promise((ok, fail) => {
-      waiting.set(id, [ok, fail]);
-      worker.port.postMessage({id, method, args});
+      const t = bc ? setTimeout(() => { waiting.delete(id); fail(new Error("the device didn't answer")); }, 120000) : 0;
+      waiting.set(id, [ok, fail, [method, args], t, !!worker]);
+      if (worker) worker.port.postMessage({id, method, args});
+      else bc.postMessage({ask: true, id, method, args});
     });
   }
 
@@ -188,6 +231,11 @@
     if (!("serviceWorker" in navigator) || !window.PushManager) return;
     reg = await navigator.serviceWorker.register("/app/sw.js", {scope: "/app/"});
     navigator.serviceWorker.addEventListener("message", async (e) => {
+      if (e.data && e.data.event === "notice" && e.ports[0]) {  // (drawn here, from what the device reads)
+        const got = routes ? await call("notice").catch(() => null) : null;
+        e.ports[0].postMessage(got && {title: String(got.title), body: String(got.body), url: String(got.url)});
+        return;
+      }
       if (!e.data || e.data.event !== "woken") return;
       await synced(true);
       if (window.coulombApp) coulombApp.refresh();
@@ -228,7 +276,15 @@
   }
 
   window.coulombPage = {keep, kept, call, route, active,
-                        forget: () => { sessionStorage.removeItem(STORE); return call("forget"); }};
+                        forget: () => { unkeep(); return call("forget"); }};
+  // signing out forgets the key here too (kept or not)
+  document.addEventListener("submit", (e) => {
+    const f = e.target;
+    if (f && f.action && new URL(f.action, location.href).pathname === "/app/logout") {
+      unkeep();
+      if (worker) call("forget").catch(() => {});
+    }
+  }, true);
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", start);
   else start();
 })();

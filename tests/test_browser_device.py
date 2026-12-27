@@ -2,6 +2,8 @@
 its sealed state under a lease, its inbox, what it reads, and its feed.
 The browser device is played here by an ordinary Repo."""
 
+import urllib.parse
+
 import pytest
 
 from coulomb.box import SEALED
@@ -175,6 +177,13 @@ def test_a_message_reaches_the_browser_device(web, tmp_path):
         assert wp.missing(got, proto) == [], (type(got).__name__, proto.__name__)
     listed = shell.render("/app/messages")
     assert "hello, page" in listed["main"] and listed["wide"]
+    # a notification's preview: drawn here, as the chat settings say; the server's says nothing
+    assert shell.chat.notice(shell.p)["body"] == "1 unread chat"
+    assert "<option value=none selected>" in shell.render("/app/settings/chat")["main"]
+    shell.act("chat/previews", {"mode": "text", "back": "/app/settings/chat"})
+    got = shell.chat.notice(shell.p)
+    assert got["body"] == "hello, page" and got["url"] == "/app/messages/" + urllib.parse.quote(bob_id)
+    assert web.web.notifier.what(a) == {}
     page = shell.render("/app/messages/" + bob_id)
     assert "hello, page" in page["main"] and "chat-compose" in page["main"]
     assert shell.render("/app/people") is None  # (the server's)

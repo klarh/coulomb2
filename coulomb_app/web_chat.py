@@ -152,6 +152,7 @@ class Chat(Part):
             "messages/dismiss": (lambda: p.dismiss_unopened(form["id"]) and None, None),
             "chat/away-seen": (lambda: p.dismiss_away(), None),
             "chat/rooms-in-list": (lambda: p.set_rooms_in_list(form.get("mode", "all")) and None, "Saved."),
+            "chat/previews": (lambda: p.set_previews(form.get("mode", "none")) and None, "Saved."),
             "chat/look": (lambda: p.set_chat_look(form.get("math") == "1", form.get("fit") or "original") and None,
                           "Saved."),
             "chat/search-index": (lambda: p.set_search_policy(**_policy_form(form)) and None, "Saved."),
@@ -286,9 +287,28 @@ class Chat(Part):
                 f"<option value=to_me{' selected' if mode == 'to_me' else ''}>Only with replies to me</option>"
                 "</select></label><button>Save</button></form>"
                 + self._look_form(sess, p.preferences()["chat_look"])
+                + self._previews_form(sess, p.preferences()["previews"])
                 + self._index_form(sess, p.search_policy(), p.search_hosts())
                 + (self._storage_form(sess, p.storage()) if getattr(acct, "device", False) else "")
                 + self._notify())
+
+    @staticmethod
+    def _previews_form(sess: Session, mode: str) -> str:
+        opts = "".join(f"<option value={v}{' selected' if mode == v else ''}>{n}</option>"
+                       for v, n in (("none", "That something came"), ("who", "Who it's from"),
+                                    ("text", "Who, and what they said")))
+        return (f"<h2>Notifications</h2><form method=post action=/app/chat/previews>{csrf(sess)}"
+                "<input type=hidden name=back value=/app/settings/chat><label>Show "
+                f"<select name=mode>{opts}</select></label><button>Save</button></form>")
+
+    @staticmethod
+    def notice(p) -> dict | None:
+        """A notification of new messages ({"title", "body", "url"}), drawn from what `p` reads."""
+        got = p.notice()
+        if got is None:
+            return None
+        base = {"person": "/app/messages/", "group": "/app/groups/", "room": "/app/rooms/"}[got["kind"]]
+        return {"title": got["title"], "body": got["body"], "url": base + urllib.parse.quote(got["id"])}
 
     @staticmethod
     def _look_form(sess: Session, lk: dict) -> str:

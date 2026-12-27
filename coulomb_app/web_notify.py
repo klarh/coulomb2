@@ -145,6 +145,13 @@ class Notifier:
             return {"title": "Coulomb", "body": "Notifications work.", "url": "/app/settings/app", "test": True}
         n, m = acct.unread, acct.unseen
         if n:
+            chat = next((x for x in self.web.parts if hasattr(x, "notice")), None)
+            try:
+                got = acct.run(lambda: chat.notice(acct.p)) if chat is not None else None  # (on its thread)
+            except Exception:  # noqa: BLE001 -- the plain one instead
+                got = None
+            if got:
+                return got
             return {"title": "New messages" if n > 1 else "New message",
                     "body": f"{n} unread chats" if n > 1 else "1 unread chat", "url": "/app/messages"}
         if m:
