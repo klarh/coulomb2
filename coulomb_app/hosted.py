@@ -481,6 +481,7 @@ class Session:
         self.flash: tuple[str, str] | None = None
         self.reissue = False  # (its cookie is given anew with the next response: see Web._session)
         self.pairing: dict | None = None  # an add-device code being shown
+        self.admin_cert: dict | None = None  # (a new device's admin certificate, to paste there: no inbox)
         self.recovery: list[str] | None = None  # (shown once after signing up; never stored here)
         self.box_key: str | None = None  # (a new box backup key: shown once)
         self.invite: str | None = None  # (a new invite's link, made by an admin: shown once)
@@ -1396,6 +1397,9 @@ class Web:
             "devices/trust": (lambda: self.set_server_trust(acct, form.get("level", "")), "Saved."),
             "devices/cancel": (lambda: self._cancel_code(acct, sess), "Code cancelled."),
             "devices/approve": (lambda: self._approve(acct, sess, form), None),
+            "devices/pasted": (lambda: self._pasted(acct, sess, form), None),
+            "devices/cert-done": (lambda: setattr(sess, "admin_cert", None), None),
+            "devices/admin": (lambda: p().install_admin(form.get("cert", "")), "This device may manage devices now."),
             "devices/box": (lambda: p().set_device_box(form["wid"], form.get("on") == "1"), "Saved."),
             "devices/revoke": (lambda: p().revoke_device(form["wid"]), "Revoked."),
             "devices/backup": (lambda: self._box_backup(acct, sess), None),
@@ -1448,7 +1452,8 @@ class Web:
                 out = do()
             if cid:
                 self._done(acct.name, cid)
-            if route not in ("refresh", "devices/code", "devices/cancel", "devices/check-key", "password",
+            if route not in ("refresh", "devices/code", "devices/cancel", "devices/pasted", "devices/cert-done",
+                             "devices/check-key", "password",
                              "password/new", "passkey/remove", "recovery-contact", "forgot/approve", "forgot/deny",
                              "devices/standin-cancel"):
                 if self.publish_delay is None:
@@ -2488,9 +2493,21 @@ class Web:
     def _approve(self, acct: Account, sess: Session, form: dict) -> str:
         got = acct.p.approve_device(form["pair_id"], form["request"])
         sess.pairing = None
-        if got.get("cert"):
-            raise ValueError("couldn't reach the new device's inbox")
+        if got.get("cert"):  # (no inbox to send it through: added, and it's pasted there to manage devices)
+            sess.admin_cert = {"label": got["label"], "cert": got["cert"]}
         return f"Added {got['label']}. It finishes setting up by itself."
+
+    @staticmethod
+    def _pasted(acct: Account, sess: Session, form: dict):
+        """What the new device shows, pasted here (an identity with no inbox: it can't come back itself)."""
+        req = "".join(form.get("request", "").split())
+        if sess.pairing is None:
+            raise ValueError("Make a code first.")
+        try:
+            acct.p.inspect_request(req)
+        except Exception as e:  # (anything unreadable)
+            raise ValueError("That isn't what the new device shows.") from e
+        sess.pairing = {**sess.pairing, "pasted": req}
 
     # --- pages (each runs on the account's thread) ------------------------------------------
 
@@ -2856,8 +2873,19 @@ class Web:
         from . import qr
 
         p = acct.p
-        out = "<h2>Your devices</h2>" + self._device_rows(p, sess) + self._trust_form(acct, sess) \
-            + "<h2>Add a device</h2>"
+        out = "<h2>Your devices</h2>" + self._device_rows(p, sess) + self._trust_form(acct, sess)
+        inbox = p.repo.authority.service("inbox") is not None
+        if sess.admin_cert:
+            out += (f"<h2>Let {_e(sess.admin_cert['label'])} manage devices</h2><p>Paste this on it, in Settings → "
+                    f"Devices:</p>{copyable(sess.admin_cert['cert'], 'textarea')}"
+                    + button(sess, "devices/cert-done", "Done", "/app/settings/devices"))
+        me = p.whoami()
+        if not me["admin"] and not inbox:
+            out += (f"<h2>Manage devices from here</h2><form method=post action=/app/devices/admin>{csrf(sess)}"
+                    "<input type=hidden name=back value=/app/settings/devices>"
+                    "<label>What your other device shows <textarea name=cert rows=3 required autocomplete=off>"
+                    "</textarea></label><button>Use it</button></form>")
+        out += "<h2>Add a device</h2>"
         if sess.pairing is None:
             return out + (
                 "<p>On the other device choose <i>Add this browser to my identity</i>, then paste the code or "
@@ -2872,14 +2900,25 @@ class Web:
                 "from before</label><button>Make a code</button></form>"), False
         code = sess.pairing["code"]
         reqs = [r for r in p.device_requests() if r["id"] == sess.pairing["id"]]
-        png = base64.b64encode(qr.png(qr.encode(code.upper()), scale=4)).decode()
+        pasted = sess.pairing.get("pasted")
+        if pasted and not any(r["request"] == pasted for r in reqs):
+            reqs.append({"id": sess.pairing["id"], "request": pasted, **p.inspect_request(pasted)})
+        try:
+            png = base64.b64encode(qr.png(qr.encode(code.upper()), scale=4)).decode()
+        except qr.QRError:  # (too long for one: the text only)
+            png = None
         out += ("<p>The code works once, for an hour; it holds what's needed to publish your site, so show it "
                 "only to your own devices.</p>"
-                f"<img class=qr src='data:image/png;base64,{png}' alt='add-device code'>"
-                f"<details><summary>The code as text</summary>{copyable(code, 'textarea')}"
-                "</details>")
+                + (f"<img class=qr src='data:image/png;base64,{png}' alt='add-device code'>"
+                   f"<details><summary>The code as text</summary>{copyable(code, 'textarea')}</details>"
+                   if png else copyable(code, "textarea")))
         if not reqs:
             out += "<p class=muted data-wait=device>Waiting for the new device…</p>"
+            paste = (f"<form method=post action=/app/devices/pasted>{csrf(sess)}"
+                     "<input type=hidden name=back value=/app/settings/devices>"
+                     "<label>What the new device shows <textarea name=request rows=3 required autocomplete=off>"
+                     "</textarea></label><button>Next</button></form>")
+            out += paste if not inbox else f"<details><summary>Or paste what it shows</summary>{paste}</details>"
         for r in reqs:
             approve = button(sess, "devices/approve", "They match: add it", "/app/settings/devices", "primary",
                                    pair_id=r["id"], request=r["request"])
