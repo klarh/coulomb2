@@ -242,7 +242,10 @@
     if (el.matches("input[type=checkbox], input[type=radio]")) return el.checked !== el.defaultChecked;
     if (el.matches("textarea, input:not([type=hidden]):not([type=submit]):not([type=button])"))
       return el.value !== el.defaultValue;
-    if (el.matches("select")) return [...el.options].some(o => o.selected !== o.defaultSelected);
+    if (el.matches("select")) {  // (none marked selected: a single choice's default is its first)
+      const opts = [...el.options], marked = opts.some(o => o.defaultSelected);
+      return opts.some((o, i) => o.selected !== (marked ? o.defaultSelected : !el.multiple && i === 0));
+    }
     return false;
   }
 
