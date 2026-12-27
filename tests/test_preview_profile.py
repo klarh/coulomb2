@@ -31,17 +31,22 @@ def _pair(server):
     return alice, bob
 
 
+def _run(page):
+    """The longest run of x drawn (a count of every x would count the page's random tokens too)."""
+    return max(map(len, re.findall("x+", page)), default=0)
+
+
 def test_preview_draws_at_most_what_a_post_holds(server):
     alice, _ = _pair(server)
     long = "#tag " + "x" * (3 * TEXT_MAX)
     status, out = alice.post("/app/preview", text=long, **{"as": "post"})
     assert status == 200 and "Too long to post" in out and f"{TEXT_MAX:,}" in out
-    assert "x" * TEXT_MAX not in out and out.count("x") < TEXT_MAX  # (only the first TEXT_MAX drawn)
+    assert _run(out) < TEXT_MAX  # (only the first TEXT_MAX drawn)
     status, out = alice.post("/app/preview", text=long)  # (a message: the rest isn't sent)
     assert status == 200 and f"Only the first {TEXT_MAX:,} characters are sent" in out
-    assert out.count("x") < TEXT_MAX
+    assert _run(out) < TEXT_MAX
     status, out = alice.post("/app/preview", text="x" * TEXT_MAX, **{"as": "post"})  # (exactly fits)
-    assert status == 200 and "Too long" not in out and out.count("x") == TEXT_MAX
+    assert status == 200 and "Too long" not in out and _run(out) == TEXT_MAX
 
 
 def test_preview_asks_the_worker_only_for_handles(server, monkeypatch):
@@ -134,3 +139,33 @@ def test_whereabout():
     assert "<a " not in _whereabout("http://a.example/", ours) and "a.example" in _whereabout("http://a.example/")
     assert _whereabout("ftp://a.example/") == "" and _whereabout("data:text/html,x") == ""
     assert "&#x27;" in _whereabout("https://a.example/'onmouseover='x")  # (escaped)
+
+
+def test_webmentions_chosen_per_post_the_setting_its_default(server, monkeypatch):
+    from microblog import syndication
+
+    found = []
+    monkeypatch.setattr(syndication, "ENDPOINTS", syndication.Endpoints(
+        find=lambda t, public: found.append((t, public)) or ("https://wm.example/" if "takes" in t else None)))
+    alice, _ = _pair(server)
+    acct = server.web.accounts["alice"]
+    status, home = alice.get("/app/")
+    assert "name=wm_asked" in home and "name=wm value=1>" in home  # (unticked: the setting is off)
+    acct.run(lambda: acct.p.set_syndication(mentions=True))
+    status, home = alice.get("/app/")
+    assert "name=wm value=1 checked>" in home
+
+    status, out = alice.post("/app/preview", text="see https://takes.example/a and https://not.example/b",
+                             wm="1", **{"as": "post"})
+    assert status == 200 and "<p class=muted>Webmentions to takes.example</p>" in out
+    assert found == [("https://takes.example/a", True), ("https://not.example/b", True)]  # (public only)
+    status, out = alice.post("/app/preview", text="see https://not.example/b", wm="1", **{"as": "post"})
+    assert "No linked page takes webmentions" in out and len(found) == 2  # (kept)
+    status, out = alice.post("/app/preview", text="see https://takes.example/a", **{"as": "post"})
+    assert "Webmention" not in out  # (unticked: not looked up)
+
+    alice.post("/app/post", text="not this one https://takes.example/a", wm_asked="1", back="/app/")
+    alice.post("/app/post", text="nothing chosen https://takes.example/a", back="/app/")
+    chosen = acct.run(lambda: {c["text"].split(" https")[0]: acct.p.webmentions_default(c["id"])
+                               for c in acct.p.view(["home"])["cards"]})
+    assert chosen == {"not this one": False, "nothing chosen": True}

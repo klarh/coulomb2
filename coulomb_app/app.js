@@ -1643,6 +1643,8 @@
     if (form.querySelector(".draft-preview")) { unpreview(form); ta.focus(); return; }
     const body = new URLSearchParams({csrf: (form.elements.csrf || {}).value || "", text: ta.value});
     if (b.dataset.preview) body.set("as", b.dataset.preview);
+    const wm = form.querySelector("[data-wm]:not([hidden]) input[name=wm]:checked");
+    if (wm) body.set("wm", "1");  // (which linked pages take webmentions, said under it)
     const linked = form.querySelector("input[name=link_on]:checked") && form.elements.link;
     if (linked && linked.value.trim()) {  // (a link post: the server reads the page's card)
       body.set("link", linked.value.trim());
@@ -1672,6 +1674,19 @@
     }
   });
   document.addEventListener("submit", ev => unpreview(ev.target), true);
+
+  // --- a compose form's Webmention ([data-wm]): shown once the draft links somewhere ----------
+  const LINKED = /https?:\/\/\S/;
+  function wmShown(root) {
+    const forms = root.matches && root.matches("form") ? [root] : [...root.querySelectorAll("form")];
+    for (const form of forms) {
+      const box = form.querySelector("[data-wm]");
+      if (!box) continue;
+      const ta = form.querySelector("textarea[name=text]"), link = form.querySelector("input[name=link_on]");
+      box.hidden = !(LINKED.test(ta ? ta.value : "") || (link && link.checked));
+    }
+  }
+  for (const kind of ["input", "change"]) document.addEventListener(kind, ev => ev.target.form && wmShown(ev.target.form));
 
   // --- @mentions suggested as they're typed (a compose box's [data-mention]; POST /app/mentions:
   // who an @handle may mean, the people it would link; for a +name, the squares). Arrows choose, Enter or Tab takes, Escape
@@ -1814,6 +1829,7 @@
       outward(n);
       restore(n);
       previews(n);
+      wmShown(n);
       const app = "[data-install], [data-push]";  // (itself, or inside it)
       if (n.matches && (n.matches(app) || n.querySelector(app))) showApp();
       if (n.matches && (n.matches("[data-menu-edit]") || n.querySelector("[data-menu-edit]"))) menuEditors();
@@ -1821,6 +1837,7 @@
   }).observe(document.body, {childList: true, subtree: true});
   restore(document);
   previews(document);
+  wmShown(document);
   settle(location.hash);
   // Which app installing from here gives (each projection is one: pwa.APPS): the page's manifest,
   // icons and name, kept in step as pages change in place.

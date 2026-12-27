@@ -552,6 +552,7 @@ label.add-link:has(input:checked){background:var(--chip-mine);border-color:var(-
 .link-fields{display:none;flex-wrap:wrap;gap:.4rem .8rem;align-items:center;margin-top:.4rem}
 .compose:has(label.add-link input:checked) .link-fields{display:flex}
 .link-fields input[type=url]{flex:1 1 16rem;margin:0}.link-as{display:inline-flex;gap:.8rem}
+.compose-bar label.wm{margin:0;font-size:.9em}.compose-bar label.wm[hidden]{display:none}
 .link-as label{display:inline-flex;align-items:center;gap:.25rem;margin:0}
 .pic-list{display:flex;flex-direction:column;gap:.4rem;margin-top:.4rem}.pic-list:empty{display:none}
 .pic{display:flex;align-items:center;gap:.5rem;margin:0}

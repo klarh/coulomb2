@@ -26,13 +26,10 @@ def page(world, path):
 
 @pytest.fixture
 def alice(world, monkeypatch):
+    from tests.test_syndication import fake_net
+
     sent = []
-
-    def request(method, url, headers, body, timeout, allow=None):
-        sent.append((url, dict(urllib.parse.parse_qsl(body.decode()))))
-        return 202, b""
-
-    monkeypatch.setattr(syndication, "http_request", request)
+    fake_net(world, sent, monkeypatch)
     a = App(world.identity("alice"), world.fetcher)
     a.set_profile("Alice", "hi")
     a.sent = sent
@@ -72,7 +69,9 @@ def test_new_and_edited_posts_tell_the_pages_they_link_to(world, alice):
 
     alice.delete(b)
     world.publish_app(alice, "alice")
-    assert page(world, post_path(b)) is None and alice.sent == []  # (gone: nothing to tell)
+    assert page(world, post_path(b)) is None  # (gone: the page told of it hears so, and takes it down)
+    assert told(alice.sent, wm) == [base + post_path(b)]
+    alice.sent.clear()
     alice.edit_post(old, f"from before, edited {target}")
     world.publish_app(alice, "alice")
     assert told(alice.sent, wm) == [base + post_path(old)]  # (edited since it was turned on)

@@ -239,6 +239,22 @@ def _card_first(acct, form: dict) -> dict | None:
         return None
 
 
+def _webmention_pages(acct, text: str, link: str) -> str:
+    """For a preview: which of the pages a draft links to take webmentions (looked up on the
+    request's thread, kept a day and limited per account: microblog.syndication.ENDPOINTS)."""
+    from coulomb.ids import parse_identity
+    from microblog import syndication
+
+    pages = list(dict.fromkeys(([link] if link else []) + syndication.links_in(text)))
+    if not pages:
+        return ""
+    who = parse_identity(acct.identity) if acct.identity else None
+    takes = syndication.ENDPOINTS.which(pages, True, who)
+    hosts = list(dict.fromkeys(urllib.parse.urlsplit(t).hostname or t for t in takes))
+    return (f"<p class=muted>Webmentions to {_e(', '.join(hosts))}</p>" if hosts
+            else "<p class=muted>No linked page takes webmentions</p>")
+
+
 def _folds(html_: str) -> str:
     """Each <h2>'s section of `html_` closed, its heading the summary that opens it."""
     return "".join(f"<details class=fold><summary>{m.group(1)}</summary>{m.group(2)}</details>"
@@ -1510,6 +1526,8 @@ class Web:
                 web = {"rel": "reply" if form.get("link_as") == "reply" else "quote", "url": url,
                        **({"card": card} if card else {})}
                 out += render.link_card_html(web, render.Links())
+        if form.get("wm") == "1" and form.get("as") in ("post", "article"):
+            out += _webmention_pages(acct, text, link)
         return 200, {"Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store"}, (note + out).encode()
 
     def _done_before(self, name: str, cid: str) -> bool:
@@ -2498,7 +2516,7 @@ class Web:
                                       f"{' checked' if display == value else ''}> {label}</label>")
         return (f"<h2>Open web</h2><form method=post action=/app/syndication>{csrf(sess)}"
                 "<input type=hidden name=back value=/app/settings/sharing>"
-                + box("mentions", "Tell the pages my posts link to or reply to (webmentions)")
+                + box("mentions", "New posts tell the pages they link to or reply to (webmentions)")
                 + f"<label>WebSub hub <input name=websub value='{_e(s.get('websub') or '')}' placeholder=https://…></label>"
                 "<fieldset><legend>Replies, likes, reposts and mentions from other sites (webmentions)</legend>"
                 f"<label class=check><input type=checkbox name=read value=1{' checked' if got else ''}> "

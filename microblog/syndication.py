@@ -4,8 +4,15 @@ turns it on (`MicroblogApp.set_syndication`):
   * WebSub: the feeds name a hub, and after a publish that changed the feed the
     hub is pinged, so subscribed readers get new posts at once instead of polling.
   * Webmention: pages name a receiver (one the user signs up for, e.g.
-    webmention.io: a static site can't receive), and new posts notify the pages
-    they link to, which can show the post as a reply or mention.
+    webmention.io: a static site can't receive), and posts notify the pages
+    they link to, which can show the post as a reply or mention: each post as its
+    author chose when writing it, the setting being only the default. As the W3C
+    Recommendation asks of a sender: the endpoint is found in the page's HTTP Link
+    header first, then its HTML (the first <link> or <a rel=webmention>, comments
+    skipped), resolved against the page's final address after redirects; an edited
+    post is sent again to every page it was sent to before, those it no longer links
+    to included (so they can take it down), and a deleted one too, once its page
+    is gone (it answers 404/410).
   * Receiving: replies, likes and reposts from other sites come back as webmentions to a receiver,
     either this server's own (`coulomb.webmention`) or webmention.io; the app
     reads what it got from the receiver's jf2 feed (`microblog.fediverse`).
@@ -16,11 +23,22 @@ post stays sent to everyone else. Only public posts are ever sent."""
 from __future__ import annotations
 
 import re
+import threading
+import time
+import urllib.error
 import urllib.parse
+import urllib.request
+from collections import OrderedDict, deque
 
-from coulomb.transport import FetchError, http_request
+from coulomb.transport import FetchError, http_fetch, public_fetch
 
 LINKS_MAX = 10  # targets notified per post
+UA = "coulomb-webmention/0.9"
+TIMEOUT_S = 10
+PAGE_MAX = 512 * 1024  # bytes of a page read to find its endpoint
+REDIRECTS = 3
+_REDIRECT = (301, 302, 303, 307, 308)
+_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
 _LINK_RE = re.compile(r"<(?:link|a)\b[^>]*>", re.IGNORECASE)
 _ATTR_RE = re.compile(r'([a-z-]+)\s*=\s*(?:"([^"]*)"|\'([^\']*)\'|([^\s>]+))', re.IGNORECASE)
 _URL_RE = re.compile(r"\bhttps?://[^\s<>\"']+[^\s<>\"'.,;:!?)\]]", re.IGNORECASE)
@@ -126,18 +144,45 @@ def form_body(fields: dict) -> bytes:
     return urllib.parse.urlencode(fields).encode()
 
 
-def _post(url: str, fields: dict, allow=None) -> int:
-    if allow and not allow(url):  # (a page names its endpoint: never one inside the server's network)
-        raise FetchError(f"{url}: not allowed from here")
-    status, _ = http_request("POST", url, {"Content-Type": "application/x-www-form-urlencoded"},
-                             form_body(fields), 15, allow)
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None  # (answered as it is: the caller follows it, checked again)
+
+
+def fetch(method: str, url: str, headers: dict, body: bytes | None, public: bool) -> tuple[int, dict, bytes]:
+    """One request, redirects not followed: (status, lower-case headers, at most PAGE_MAX bytes).
+    `public` (a server): https only, to public addresses checked on the connection itself, so a
+    page can't name an endpoint inside the server's network, not even by a name that resolves
+    elsewhere when connecting (`coulomb.transport.public_fetch`). Else (a person's own device)
+    http too, anywhere: it's the device's own network."""
+    import sys
+
+    if public:
+        return public_fetch(method, url, headers, body, TIMEOUT_S, PAGE_MAX)
+    if not url.startswith(("https://", "http://")):
+        raise FetchError(f"{url}: not an http(s) address")
+    if sys.platform == "emscripten":  # (a browser follows redirects itself)
+        return http_fetch(method, url, headers, body, TIMEOUT_S)
+    req = urllib.request.Request(url, data=body, method=method, headers=headers)
+    try:
+        with urllib.request.build_opener(_NoRedirect).open(req, timeout=TIMEOUT_S) as r:
+            return r.status, {k.lower(): v for k, v in r.headers.items()}, r.read(PAGE_MAX)
+    except urllib.error.HTTPError as e:
+        return e.code, {k.lower(): v for k, v in (e.headers or {}).items()}, e.read(PAGE_MAX)
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError) as e:
+        raise FetchError(f"{method} {url}: {e}") from e
+
+
+def _post(url: str, fields: dict, public: bool) -> int:
+    status, _, _ = fetch("POST", url, {"Content-Type": "application/x-www-form-urlencoded", "User-Agent": UA},
+                         form_body(fields), public)
     return status
 
 
-def ping_hub(hub: str, topics: list[str], allow=None) -> None:
+def ping_hub(hub: str, topics: list[str], public: bool = False) -> None:
     """WebSub publish ping: the hub fetches the topics and pushes them to subscribers."""
     for t in topics:
-        status = _post(hub, {"hub.mode": "publish", "hub.url": t}, allow)
+        status = _post(hub, {"hub.mode": "publish", "hub.url": t}, public)
         if status >= 300:
             raise FetchError(f"{hub}: HTTP {status}")
 
@@ -148,26 +193,114 @@ def links_in(text: str) -> list[str]:
     return out[:LINKS_MAX]
 
 
-def discover(target: str, fetcher) -> str | None:
-    """A page's webmention endpoint, from its HTML (<link>/<a rel=webmention>),
-    resolved against the page. (HTTP Link headers aren't seen: the fetcher
-    returns bodies only, and most sites put the link in the HTML too.)"""
-    try:
-        body = fetcher.get(target)
-    except FetchError:
-        return None
-    if not body:
-        return None
-    html = body[:200_000].decode("utf-8", "replace")
-    for tag in _LINK_RE.findall(html):
-        attrs = {m.group(1).lower(): next(g for g in m.groups()[1:] if g is not None) for m in _ATTR_RE.finditer(tag)}
-        if "webmention" in attrs.get("rel", "").lower().split() and "href" in attrs:
-            url = urllib.parse.urljoin(target, attrs["href"])
-            return url if url.startswith(("https://", "http://")) else None
+def _rel_webmention(rel: str) -> bool:
+    return "webmention" in rel.lower().split()
+
+
+_LINK_HEADER_RE = re.compile(r'<([^>]*)>((?:\s*;\s*[A-Za-z0-9*!#$%&+.^_`|~-]+\s*=\s*(?:"[^"]*"|[^;,\s]*))*)')
+_PARAM_RE = re.compile(r';\s*([A-Za-z0-9*!#$%&+.^_`|~-]+)\s*=\s*("[^"]*"|[^;,\s]*)')
+
+
+def endpoint_in(page: str, headers: dict, body: bytes) -> str | None:
+    """The webmention endpoint a page names, resolved against `page` (its address after any
+    redirects): its HTTP Link header's first, else the first <link> or <a> in its HTML whose rel
+    says webmention (an empty href: the page itself). http(s) only."""
+    url = None
+    for m in _LINK_HEADER_RE.finditer(headers.get("link", "")):
+        params = {k.lower(): v.strip('"') for k, v in _PARAM_RE.findall(m.group(2))}
+        if _rel_webmention(params.get("rel", "")):
+            url = urllib.parse.urljoin(page, m.group(1))
+            break
+    kind = headers.get("content-type", "text/html").split(";")[0].strip().lower()
+    if url is None and kind in ("text/html", "application/xhtml+xml", ""):
+        html = _COMMENT_RE.sub("", body[:PAGE_MAX].decode("utf-8", "replace"))
+        for tag in _LINK_RE.findall(html):
+            attrs = {m.group(1).lower(): next(g for g in m.groups()[1:] if g is not None)
+                     for m in _ATTR_RE.finditer(tag)}
+            if _rel_webmention(attrs.get("rel", "")) and "href" in attrs:
+                url = urllib.parse.urljoin(page, attrs["href"])
+                break
+    return url if url and url.startswith(("https://", "http://")) else None
+
+
+def discover(target: str, public: bool = False) -> str | None:
+    """A page's webmention endpoint (`endpoint_in`), redirects followed (each checked again),
+    or None (none named, the page not there, too many redirects)."""
+    url = target
+    for _ in range(REDIRECTS + 1):
+        status, headers, body = fetch("GET", url, {"User-Agent": UA, "Accept": "text/html,application/xhtml+xml"},
+                                      None, public)
+        if status in _REDIRECT and headers.get("location"):
+            url = urllib.parse.urljoin(url, headers["location"])
+            continue
+        return endpoint_in(url, headers, body) if 200 <= status < 300 else None
     return None
 
 
-def send(source: str, target: str, endpoint: str, allow=None) -> None:
-    status = _post(endpoint, {"source": source, "target": target}, allow)
-    if status >= 300:
+def send(source: str, target: str, endpoint: str, public: bool = False) -> None:
+    status = _post(endpoint, {"source": source, "target": target}, public)
+    if not 200 <= status < 300:
         raise FetchError(f"{endpoint}: HTTP {status}")
+
+
+class Endpoints:
+    """Pages' endpoints, found once and kept a day (one per server process, shared by its
+    accounts): the composer's preview says which linked pages take webmentions, and sending
+    then finds them here. A preview's lookups are limited per account and per site, as link
+    cards' are (`microblog.linkcard`), so the server can't be made to fetch pages at will."""
+
+    KEEP_S, KEEP_MAX = 86400, 5000
+    PER_ACCOUNT, PER_SITE = (60, 3600), (10, 60)
+
+    def __init__(self, find=discover, clock=time.monotonic):
+        self.find, self.clock = find, clock
+        self._lock = threading.Lock()
+        self._kept: OrderedDict[str, tuple[float, str | None]] = OrderedDict()
+        self._times: dict[object, deque] = {}
+
+    def _allow(self, key, limit: tuple[int, int], now: float) -> bool:
+        n, per = limit
+        q = self._times.setdefault(key, deque())
+        while q and q[0] <= now - per:
+            q.popleft()
+        if len(q) >= n:
+            return False
+        q.append(now)
+        return True
+
+    def endpoint(self, target: str, public: bool, who: bytes | None = None, limited: bool = True) -> str | None:
+        """`target`'s endpoint (None: none, or, `limited`, not now). FetchError: couldn't tell."""
+        now = self.clock()
+        with self._lock:
+            hit = self._kept.get(target)
+            if hit is not None and now - hit[0] < self.KEEP_S:
+                return hit[1]
+            if limited:
+                host = urllib.parse.urlsplit(target).hostname or ""
+                if not self._allow(("site", host), self.PER_SITE, now) or \
+                        who is not None and not self._allow(("account", who), self.PER_ACCOUNT, now):
+                    return None
+                for k in [k for k in list(self._times) if not self._times[k]]:
+                    del self._times[k]
+        got = self.find(target, public)
+        with self._lock:
+            self._kept[target] = (now, got)
+            self._kept.move_to_end(target)
+            while len(self._kept) > self.KEEP_MAX:
+                self._kept.popitem(last=False)
+        return got
+
+    def which(self, targets: list[str], public: bool, who: bytes | None = None) -> list[str]:
+        """Of `targets`, those that take webmentions (as far as can be told now)."""
+        out = []
+        for t in targets[:LINKS_MAX]:
+            try:
+                found = self.endpoint(t, public, who)
+            except Exception:  # noqa: BLE001 -- best effort, also where there's no network (Pyodide)
+                found = None
+            if found:
+                out.append(t)
+        return out
+
+
+ENDPOINTS = Endpoints()

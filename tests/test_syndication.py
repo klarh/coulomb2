@@ -17,15 +17,26 @@ def page(world, path):
     return (world.hosts["alice"].root / path).read_text()
 
 
+def fake_net(world, sent, monkeypatch):
+    """Pages read from the world's hosts; what's posted, kept in `sent`."""
+
+    def request(method, url, headers, body, public):
+        assert public  # (an app sends only to public addresses unless its fetcher says otherwise)
+        if method == "GET":
+            got = world.fetcher.get(url)
+            return (200, {"content-type": "text/html"}, got) if got is not None else (404, {}, b"")
+        sent.append((url, dict(urllib.parse.parse_qsl(body.decode()))))
+        return 202, {}, b""
+
+    monkeypatch.setattr(syndication, "fetch", request)
+    monkeypatch.setattr(syndication, "ENDPOINTS", syndication.Endpoints())
+    return request
+
+
 @pytest.fixture
 def alice(world, monkeypatch):
     sent = []
-
-    def request(method, url, headers, body, timeout, allow=None):
-        sent.append((url, dict(urllib.parse.parse_qsl(body.decode()))))
-        return 202, b""
-
-    monkeypatch.setattr(syndication, "http_request", request)
+    fake_net(world, sent, monkeypatch)
     a = App(world.identity("alice"), world.fetcher)
     a.set_profile("Alice", "hi")
     a.sent = sent
@@ -103,12 +114,12 @@ def test_the_sending_runs_elsewhere_after_being_marked_done(world, alice):
 
 
 def test_a_hub_that_failed_is_pinged_again(world, alice, monkeypatch):
-    real = syndication.http_request
+    real = syndication.fetch
     alice.set_syndication("https://hub.example/")
-    monkeypatch.setattr(syndication, "http_request", lambda *a, **k: (503, b""))
+    monkeypatch.setattr(syndication, "fetch", lambda *a, **k: (503, {}, b""))
     alice.post("hello")
     world.publish_app(alice, "alice")
-    monkeypatch.setattr(syndication, "http_request", real)
+    monkeypatch.setattr(syndication, "fetch", real)
     jobs = []
     alice.syndicate(spawn=jobs.append)
     jobs[0]()
@@ -120,13 +131,105 @@ def test_a_failed_send_never_fails_the_publish(world, alice, monkeypatch):
         raise FetchError("down")
 
     alice.set_syndication("https://hub.example/", mentions=True)
-    monkeypatch.setattr(syndication, "http_request", down)
+    monkeypatch.setattr(syndication, "fetch", down)
     alice.post("hello")
     world.publish_app(alice, "alice")
     assert "hello" in page(world, "index.html")
 
 
-def test_endpoints_obey_the_fetch_policy(monkeypatch):
-    monkeypatch.setattr(syndication, "http_request", lambda *a, **k: pytest.fail("sent"))
-    with pytest.raises(FetchError):
-        syndication.send("https://a/1", "https://b/", "http://10.0.0.1/wm", allow=lambda u: "10.0.0" not in u)
+def test_endpoints_are_public_addresses_checked_on_the_connection():
+    for endpoint in ("http://10.0.0.1/wm", "https://10.0.0.1/wm", "https://127.0.0.1/wm", "https://[::1]/wm",
+                     "https://169.254.169.254/latest", "https://[::ffff:127.0.0.1]/wm"):
+        with pytest.raises(FetchError):  # (no request made: refused before connecting)
+            syndication.send("https://a.example/1", "https://b.example/", endpoint, public=True)
+        with pytest.raises(FetchError):
+            syndication.discover(endpoint, public=True)
+
+
+def test_endpoint_discovery_as_the_recommendation_asks():
+    find = syndication.endpoint_in
+    page = "https://b.example/a/post?x=1"
+    assert find(page, {"link": '<https://wm.example/x>; rel="webmention"'}, b"<link rel=webmention href=/no>") \
+        == "https://wm.example/x"  # (the header first)
+    assert find(page, {"link": '<https://x.example/>; rel="other", </wm?k=v>; rel="webmention other"'}, b"") \
+        == "https://b.example/wm?k=v"  # (one of several, its rel a list; relative, query kept)
+    assert find(page, {"link": "</wm>; rel=webmention"}, b"") == "https://b.example/wm"  # (unquoted)
+    html = b'<!-- <link rel="webmention" href="/commented"> --><a rel="webmention nofollow" href="wm2">x</a>' \
+           b'<link rel="webmention" href="/later">'
+    assert find(page, {"content-type": "text/html; charset=utf-8"}, html) == "https://b.example/a/wm2"
+    assert find(page, {}, b'<link rel="webmention" href="">') == page  # (empty: the page itself)
+    assert find(page, {"content-type": "application/json"}, b'<link rel="webmention" href="/x">') is None
+    assert find(page, {}, b'<link rel="webmention" href="javascript:x">') is None
+
+
+def test_discovery_follows_redirects_from_the_final_address(monkeypatch):
+    seen = []
+
+    def request(method, url, headers, body, public):
+        seen.append(url)
+        if url == "https://b.example/old":
+            return 301, {"location": "/new/"}, b""
+        return 200, {"content-type": "text/html"}, b'<link rel="webmention" href="wm">'
+
+    monkeypatch.setattr(syndication, "fetch", request)
+    assert syndication.discover("https://b.example/old", True) == "https://b.example/new/wm"
+    assert seen == ["https://b.example/old", "https://b.example/new/"]
+    monkeypatch.setattr(syndication, "fetch", lambda *a: (302, {"location": "https://b.example/loop"}, b""))
+    assert syndication.discover("https://b.example/loop", True) is None  # (too many redirects)
+
+
+def test_lookups_are_kept_and_limited():
+    calls = []
+    clock = [0.0]
+    ep = syndication.Endpoints(find=lambda t, public: calls.append(t) or "https://wm.example/", clock=lambda: clock[0])
+    pages = [f"https://b.example/{i}" for i in range(12)]
+    assert ep.which(pages, True, b"me") == pages[:10]  # (at most LINKS_MAX looked at)
+    assert ep.endpoint(pages[11], True, b"me") is None and len(calls) == 10  # (10 a minute from one site)
+    assert ep.endpoint(pages[11], True, limited=False) == "https://wm.example/"  # (sending isn't limited)
+    assert ep.which(pages[:3], True, b"me") == pages[:3] and len(calls) == 11  # (kept a day)
+    clock[0] += 61
+    assert ep.endpoint("https://b.example/x", True, b"me") and len(calls) == 12
+
+
+def bob_page(world, name="page.html", html='<html><link rel="webmention" href="/wm"><p>bob'):
+    (world.hosts.setdefault("bob", world.host("bob")).root / name).write_text(html)
+    return world.url("bob") + name
+
+
+def test_each_post_as_chosen_when_written(world, alice):
+    target, wm = bob_page(world), world.url("bob") + "wm"
+    alice.post(f"settings off, nothing chosen {target}")
+    p = alice.post(f"settings off, chosen on {target}", webmentions=True)
+    world.publish_app(alice, "alice")
+    src = world.url("alice") + post_path(p)
+    assert alice.sent == [(wm, {"source": src, "target": target})]
+    assert alice.webmentions_for(p) and not alice.webmentions_for()  # (a new one starts with the setting)
+    alice.sent.clear()
+    alice.set_syndication(mentions=True)
+    alice.post(f"settings on, chosen off {target}", webmentions=False)
+    a = alice.article("Settings on", f"nothing chosen {target}")
+    world.publish_app(alice, "alice")
+    assert alice.sent == [(wm, {"source": world.url("alice") + post_path(a), "target": target})]
+
+
+def test_an_edit_tells_every_page_told_before_and_a_delete_tells_them_its_gone(world, alice):
+    one, two = bob_page(world, "one.html"), bob_page(world, "two.html")
+    wm, mine = world.url("bob") + "wm", world.url("alice")
+    p = alice.post(f"see {one} and {mine}x.html", webmentions=True)  # (my own site isn't told)
+    world.publish_app(alice, "alice")
+    src = mine + post_path(p)
+    assert alice.sent == [(wm, {"source": src, "target": one})]
+    alice.sent.clear()
+    alice.edit_post(p, f"see {two} instead")
+    world.publish_app(alice, "alice")
+    assert sorted(t["target"] for _, t in alice.sent) == [one, two]  # (one, so it can take it down)
+    alice.sent.clear()
+    world.publish_app(alice, "alice")
+    assert alice.sent == []
+    alice.delete(p)
+    world.publish_app(alice, "alice")
+    assert not (world.hosts["alice"].root / post_path(p)).exists()  # (its page gone: it answers 404)
+    assert alice.sent == [(wm, {"source": src, "target": two})]
+    alice.sent.clear()
+    world.publish_app(alice, "alice")
+    assert alice.sent == []

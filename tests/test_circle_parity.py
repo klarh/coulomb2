@@ -35,7 +35,7 @@ def test_link_posts_in_a_circle(four, monkeypatch):  # noqa: F811
     world, apps = four
     a, b, c, d = apps.values()
     sent = []
-    monkeypatch.setattr(syndication, "http_request", lambda *x, **k: sent.append(x) or (202, b""))
+    monkeypatch.setattr(syndication, "fetch", lambda *x, **k: sent.append(x) or (202, {}, b""))
     cid = circle(world, apps, "bob", "carol")
     a.post("public, about the page", web=("quote", PAGE), card=CARD)
     q = a.post("family: worth a read", web=("quote", PAGE + "?utm_source=x"), card=CARD, circle=cid)

@@ -2652,12 +2652,36 @@ fetches A, checks that it really links to B, and can show it as a reply, like or
 the microformats to tell which, which is why the classes above matter. Sending fits our model: it
 runs after a publish, for public posts newer than the last ones sent, and starts from the moment
 it's turned on, so turning it on doesn't re-send old posts. Receiving needs a live endpoint, so a
-static site names a service such as webmention.io. Showing what it received would be a reader
-for that service's feed, which is not done yet.
+static site names a service such as webmention.io; the app reads either receiver's feed (C.AP.9).
 
-**Safety.** Only public posts are sent (circle posts never are). On a hosted server the endpoints
-named by a page or a hub URL obey the server's fetch policy, both for the first request and for
-redirects. That stops a page naming an endpoint inside the server's network. The hub and receiver
+**Sending, as the Recommendation asks of a sender (2026-12-27).**
+- **Each post as chosen.** The composer (posts, articles, the edit form, a reply elsewhere) has a
+  Webmention box, shown once the draft links somewhere (app.js; always without scripts), ticked as
+  the `mentions` setting says: the setting is only the default. What a post's author chose is kept
+  on the device that wrote it (`syndication.choice`; `App.post(..., webmentions=)`,
+  `App.webmentions_for`). A reply to a page elsewhere is ticked whatever the setting: telling that
+  page is what it's for. The Preview says which linked pages take webmentions ("Webmentions to
+  …"), found as sending finds them (`syndication.ENDPOINTS`: kept a day; a preview's lookups are
+  limited to 60 an hour per account and 10 a minute per site, like link cards).
+- **Discovery:** the page's HTTP `Link` header first, then the first `<link>` or `<a>` in its HTML
+  whose `rel` includes `webmention` (HTML comments skipped; an empty `href` is the page itself),
+  resolved against the page's address after redirects (at most 3, each checked again).
+- **Updates:** an edited post is sent again to every page it was sent to before, those it no longer
+  links to included, so they can take it down (`syndication.sent_to`, the pages last told of each
+  post, 5,000 posts kept). Pages of my own site aren't sent to.
+- **Deletes:** when a deleted post's page leaves the site, the pages told of it are told again; the
+  page answers 404 (a static host can't answer 410), which receivers take as gone (ours does).
+- Not done: a withhold by the server's moderators sends nothing (the host, not the account,
+  removes the page); a post edited or deleted on another of my devices than the one that sent it
+  re-sends only to the pages it links to now (what was sent is that device's).
+
+**Safety.** Only public posts are sent (circle posts never are). Every request a page or a hub URL
+names (finding the endpoint, each redirect, the POST) is https to a public address, checked on the
+connection itself (`transport.public_fetch`), so a page can't make a server post into its own
+network, not even through a name that resolves elsewhere when connecting. Before 2026-12-27 a
+hosted account's sends had no check at all (its fetcher had no `allow`), and discovery checked
+names separately from connections. A device that may reach its own network sets `private_ok` on
+its fetcher; none does yet. The hub and receiver
 addresses must be https. Everything is best effort: failures are logged and never fail a publish.
 Mention discovery runs in the publish round, so a slow linked page delays that account's next
 round by at most its timeout.
@@ -4892,7 +4916,8 @@ fediverse as alice, but can't touch her repository. Withdrawing the field makes 
 
 ### C.AP.6 Order of work
 
-0. **Fix today's Bridgy path** (small, no new services): send a webmention for edits (track the
+0. (Done for plain webmentions, 2026-12-27, C.L.4: edits, deletes, per-post choice; withholds
+   not.) **Fix today's Bridgy path** (small, no new services): send a webmention for edits (track the
    last-sent modified time per post, or walk changed posts from the publish round rather than the
    `time` index) and for deletes and withholds, after the page answers 404/410. Make sure a
    deleted post's page is removed from the site, not left as a stale file.
@@ -4928,9 +4953,8 @@ fediverse as alice, but can't touch her repository. Withdrawing the field makes 
   default "replies from people I don't follow need a tap to see" in the app.
 - **SSRF.** Every fetch of a URL named by a remote party (actor documents, keys, objects,
   webmention sources) goes through `public_request` (https, public addresses checked on the
-  connection itself, redirects re-checked), with size and time caps. Today's webmention sending
-  uses `http_request` with the URL-level `allow` check, which resolves names separately from the
-  connection; moving it to `public_request` closes the DNS-rebinding gap.
+  connection itself, redirects re-checked), with size and time caps. Webmention sending does since
+  2026-12-27 (C.L.4).
 - **Spoofing.** Never trust an `actor` or `attributedTo` that doesn't match the signing key's
   owner; never take an object's content from a third party's body (fetch by id); refuse
   activities whose ids are on a different host from their actor. Webmention sources are
@@ -4963,10 +4987,8 @@ itself). Both answer the same jf2 feed, so the app reads either alike.
 **Out.**
 - Each render notes the post pages it wrote or removed (device state `syndication.queue`), and
   `syndicate` sends a webmention for each post that is new or edited since the last one sent (its
-  modified time is newer), and for each removed page (it answers 404, so Bridgy Fed sends a
-  `Delete`). A page re-rendered for another reason (a reply arrived, the profile changed) isn't
-  sent: its post's time hasn't changed. Webmentions to linked pages (`mentions`) are sent for edits
-  too, not for deletes (what it linked to went with it). `microblog/app.py` (`render`,
+  modified time is newer). A page re-rendered for another reason (a reply arrived, the profile
+  changed) isn't sent: its post's time hasn't changed. Edits and deletes are sent as C.L.4 says. `microblog/app.py` (`render`,
   `_note_for_syndication`, `syndicate`).
 - A post can reply to, like or boost a page elsewhere: `post(text, web=("reply" | "like" |
   "repost", url))`, stored as a `reply-url`, `like-url` or `repost-url` link and rendered as
@@ -5061,8 +5083,8 @@ it. Decided with Matthew: drop it, and keep what works for every site.
   names its accounts by domain, so it may not suit a site at a path; untested), the app's From elsewhere,
   showing and hiding replies, `remote@1`, and posts that reply to, like or boost a page by its
   address. Those are sent as webmentions to that page when telling linked pages is on.
-- **Telling linked pages** now sends for new and edited posts only: a delete is no longer sent
-  (nothing reads it without Bridgy Fed).
+- **Telling linked pages** sent for new and edited posts only; since 2026-12-27 (C.L.4) a delete
+  is sent again, to the pages told of the post, as the Webmention Recommendation asks.
 - **Mastodon and Bluesky:** they don't send webmentions. Classic Brid.gy (`brid.gy`, not
   `fed.brid.gy`) signs in per person: when someone's Mastodon or Bluesky post links to their
   coulomb post, it polls for replies, likes and reposts (about every 30 minutes, the 30 newest

@@ -29,7 +29,8 @@ class MicroblogAPI:
     @api(needs="post")
     def post(self, text: str, reply_to: ObjectId | None = None, quote: ObjectId | None = None,
              images: list[dict] = (), circle: str | None = None, hints: dict | None = None,
-             link: str | None = None, link_as: str = "quote", square: ObjectId | None = None) -> str:
+             link: str | None = None, link_as: str = "quote", square: ObjectId | None = None,
+             webmentions: bool | None = None) -> str:
         """Commit a post on this device (instant, offline-safe); `flush`
         publishes it. images: [{"data": base64, "alt", "look": {"fit", "focus",
         "role"}}] -- checked and stripped of metadata, stored in this identity's
@@ -39,7 +40,8 @@ class MicroblogAPI:
         quotes (`link_as` "quote": shared with my followers) or replies to ("reply"); its
         title, site and description are read once now and kept on the post (design C.LK); in a
         circle, sealed in the post with the rest. `square`: put in that square (design C.SQ),
-        public like any post."""
+        public like any post. `webmentions`: whether the pages it links to or acts on are told
+        of it (None: as the settings say; `webmentions_default`, `webmention_pages`)."""
         web = card = None
         if link:
             if link_as not in ("quote", "reply"):
@@ -50,15 +52,33 @@ class MicroblogAPI:
         return object_text(self.app.post(text, reply_to,
                                          quote, _images(images),
                                          circle=_cid(circle) if circle else None, hints=hints or None,
-                                         web=web, card=card, square=square))
+                                         web=web, card=card, square=square,
+                                         webmentions=None if webmentions is None else bool(webmentions)))
 
     @api(needs="post")
     def article(self, title: str, text: str, images: list[dict] = (), hints: dict | None = None,
-                circle: str | None = None, square: ObjectId | None = None) -> str:
+                circle: str | None = None, square: ObjectId | None = None,
+                webmentions: bool | None = None) -> str:
         """Write an article: a titled long text, collapsed in feeds and whole on its own page.
-        `![alt](embed:N)` in the text places image N (from 0); images as in `post`."""
+        `![alt](embed:N)` in the text places image N (from 0); images and `webmentions` as in `post`."""
         return object_text(self.app.article(title, text, _images(images), hints or None,
-                                            circle=_cid(circle) if circle else None, square=square))
+                                            circle=_cid(circle) if circle else None, square=square,
+                                            webmentions=None if webmentions is None else bool(webmentions)))
+
+    @api(read_only=True, needs="read")
+    def webmentions_default(self, post: ObjectId | None = None) -> bool:
+        """Whether a post tells the pages it links to (webmentions): as chosen when it was
+        written; with no post, what a new one starts with (the setting)."""
+        return self.app.webmentions_for(post)
+
+    @api(read_only=True, needs="post")
+    def webmention_pages(self, text: str = "", link: str | None = None) -> list[str]:
+        """Of the pages a draft links to (and `link`, a link post's page), those that take
+        webmentions, as far as can be told now (looked up, kept a day, limited per account)."""
+        from microblog import syndication
+
+        pages = list(dict.fromkeys(([link] if link else []) + syndication.links_in(text)))
+        return syndication.ENDPOINTS.which(pages, not getattr(self.app.fetcher, "private_ok", False), self.app.me)
 
     @api(needs="post")
     def circle_hide(self, post: ObjectId, on: bool = True):
@@ -125,10 +145,12 @@ class MicroblogAPI:
 
     @api(needs="post")
     def edit_post(self, eid: ObjectId, text: str | None = None, hints: dict | None = None,
-                  images: list[dict] | None = None, title: str | None = None):
+                  images: list[dict] | None = None, title: str | None = None, webmentions: bool | None = None):
         """Change a post's text, hints, images' looks ([{"fit", "focus", "role"}], one per
-        image) or an article's title; what's left out stays."""
-        self.app.edit_post(eid, text, hints=hints, images=images, title=title)
+        image), an article's title or whether it tells the pages it links to (`webmentions`);
+        what's left out stays."""
+        self.app.edit_post(eid, text, hints=hints, images=images, title=title,
+                           webmentions=None if webmentions is None else bool(webmentions))
 
     @api(read_only=True, needs="read")
     def look_schema(self) -> dict:
@@ -298,12 +320,13 @@ class MicroblogAPI:
         return self.app.fediverse.hidden_list()
 
     @api(needs="post")
-    def post_elsewhere(self, what: str, url: str, text: str = "") -> str:
+    def post_elsewhere(self, what: str, url: str, text: str = "", webmentions: bool | None = True) -> str:
         """Reply to ("reply"), like ("like") or repost ("repost") a post elsewhere, such as
-        someone's blog post, by its address: a public post of mine that names it (sent there
-        as a webmention when sending webmentions to linked pages is turned on)."""
+        someone's blog post, by its address: a public post of mine that names it, sent there as
+        a webmention (`webmentions`: False, not; None: as the settings say)."""
         card = linkcard.CARDS.card(url, self.app.me) if what in ("reply", "quote") else None
-        return object_text(self.app.post(text, web=(what, url), card=card))
+        return object_text(self.app.post(text, web=(what, url), card=card,
+                                         webmentions=None if webmentions is None else bool(webmentions)))
 
     @api(needs="post")
     def save_draft(self, text: str, reply_to: ObjectId | None = None, quote: ObjectId | None = None,

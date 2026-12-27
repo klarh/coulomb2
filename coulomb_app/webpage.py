@@ -172,6 +172,18 @@ def link_fields(url: str = "") -> str:
             "<input type=radio name=link_as value=reply> Reply</label></span></div>")
 
 
+def webmention_box(on: bool) -> str:
+    """A compose form's Webmention: whether the pages the post links to are told of it, ticked as
+    the settings say. app.js shows it only once the draft links somewhere (shown without scripts)."""
+    return ("<label class='check wm' data-wm title='Tell the pages it links to'><input type=hidden name=wm_asked "
+            f"value=1><input type=checkbox name=wm value=1{' checked' if on else ''}> Webmention</label>")
+
+
+def webmentions_chosen(form: dict) -> bool | None:
+    """What a compose form chose for its post's webmentions (None: it didn't ask)."""
+    return form.get("wm") == "1" if form.get("wm_asked") == "1" else None
+
+
 def preview_button(post: bool = False) -> str:
     """A compose form's Preview: the draft drawn as it will be (app.js shows it, and asks
     /app/preview; `post`: its #tags and @mentions linked, as a post's are)."""

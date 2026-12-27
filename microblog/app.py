@@ -82,6 +82,8 @@ from .views import HEADER, RANK_TABLE, SQUARES_SHOWN, make_engine, post_path
 DAY_MS = 86_400_000
 QUEUE, QUEUE_MAX = "syndication.queue", 5000  # post pages written or removed since the last send: {path: "live" | "gone"}
 SENDING, SENDING_MAX = "syndication.sending", 500  # webmentions due, kept until tried: [[post address, [pages]]]
+SENT_TO, SENT_TO_MAX = "syndication.sent_to", 5000  # {post id (hex): the pages last told of it}: told again on an edit or a delete
+CHOICE, CHOICE_MAX = "syndication.choice", 5000  # {post id (hex): send webmentions or not}, as chosen when writing it
 KEPT = keep.Kind("public_text", "Posts you follow", False, sizes=False)  # (a time window read of each follow)
 MORE_TTL_S = 300  # replies from people not followed (an aggregator's): kept this long
 NOTIFY_RELS = ("reply", "quote", "mention", "like", "repost", "react", "follow")
@@ -279,7 +281,8 @@ class Microblog:
 
     def post(self, text: str, reply_to: bytes | None = None, quote: bytes | None = None,
              images: list[tuple] = (), circle: bytes | None = None, hints: dict | None = None,
-             web: tuple[str, str] | None = None, card: dict | None = None, square: bytes | None = None) -> bytes:
+             web: tuple[str, str] | None = None, card: dict | None = None, square: bytes | None = None,
+             webmentions: bool | None = None) -> bytes:
         """Create a post. images: [(bytes, mime, alt)]: each is checked and
         stripped of metadata (`media.clean`; the type comes from the bytes,
         the given mime is ignored) and stored as a blob of this identity, so
@@ -292,7 +295,8 @@ class Microblog:
         url): it acts on a page elsewhere, such as someone's blog post (C.AP, C.LK; in a circle
         only "quote" and "reply", kept in the circle and never sent to the page), with `card` (`schema.check_card`) the page as read when posting (`microblog.linkcard`).
         `square`: put in that square (a room's id, design C.SQ), public like any post; a reply to
-        a square's post is in its square."""
+        a square's post is in its square. `webmentions`: whether the pages it links to or acts on
+        are told of it (`syndicate`); None: as the settings say."""
         if len(images) > media.IMAGES_PER_POST:
             raise media.MediaError(f"at most {media.IMAGES_PER_POST} images per post")
         cleaned = _clean_images(images)
@@ -322,9 +326,9 @@ class Microblog:
         square = self._square_for(square, reply_to)
         embeds = [{"id": self.repo.put_blob(data), "mime": mime, "alt": alt, **look}
                   for data, mime, alt, look in cleaned]
-        return self._in_square(square, self.repo.create(
+        return self._chose(webmentions, self._in_square(square, self.repo.create(
             schema.post(text, reply_to, root, quote, mentions, embeds, at, hints, web, card, room=square,
-                        squares=self.square_refs(text))))
+                        squares=self.square_refs(text)))))
 
     def _square_for(self, square: bytes | None, reply_to: bytes | None = None) -> bytes | None:
         """The square a new post goes in: the one asked for, or its parent's (a reply stays in it)."""
@@ -354,10 +358,11 @@ class Microblog:
         return eid
 
     def article(self, title: str, text: str, images: list[tuple] = (), hints: dict | None = None,
-                circle: bytes | None = None, square: bytes | None = None) -> bytes:
+                circle: bytes | None = None, square: bytes | None = None, webmentions: bool | None = None) -> bytes:
         """Write an article: long text with a title, shown whole on its own page and collapsed
         in feeds (`microblog.collapse`). Its images are placed in the text by
-        `![alt](embed:N)` (N counts from 0); ones not placed show after the text."""
+        `![alt](embed:N)` (N counts from 0); ones not placed show after the text.
+        `webmentions` as for `post`."""
         if len(images) > media.ARTICLE_IMAGES:
             raise media.MediaError(f"at most {media.ARTICLE_IMAGES} images per article")
         cleaned = _clean_images(images)
@@ -369,8 +374,8 @@ class Microblog:
         square = self._square_for(square)
         embeds = [{"id": self.repo.put_blob(data), "mime": mime, "alt": alt, **look}
                   for data, mime, alt, look in cleaned]
-        return self._in_square(square, self.repo.create(schema.article(title, text, mentions, embeds, at, hints,
-                                                                       room=square, squares=self.square_refs(text))))
+        return self._chose(webmentions, self._in_square(square, self.repo.create(
+            schema.article(title, text, mentions, embeds, at, hints, room=square, squares=self.square_refs(text)))))
 
     # --- mentions ---------------------------------------------------------------------------
 
@@ -426,10 +431,12 @@ class Microblog:
         return core_mentions.resolve(text, self.handles, keep, lookup)
 
     def edit_post(self, eid: bytes, text: str | None = None, hints: dict | None = None,
-                  images: list[dict] | None = None, title: str | None = None) -> bytes:
+                  images: list[dict] | None = None, title: str | None = None,
+                  webmentions: bool | None = None) -> bytes:
         """Change a post's (or an article's) text, hints, images' looks ([{"fit", "focus",
         "role"}], one per image, in order) or title, keeping what it replies to, quotes and
-        shows (tags and mentions follow the new text). Readers see "edited". None: unchanged."""
+        shows (tags and mentions follow the new text). Readers see "edited". None: unchanged
+        (`webmentions` too: as chosen when it was written)."""
         cid = self.circle_posts.of(eid)
         if cid is not None:
             return self.circle_posts.edit(cid, eid, text, hints=hints, images=images, title=title)
@@ -438,6 +445,7 @@ class Microblog:
             raise ValueError("can only edit your own posts")
         out = self.repo.edit(eid, self._edited(e.record, text, hints, images, title))
         self._in_square(room_of(e.record), eid)  # (pointed at again: readers read it again)
+        self._chose(webmentions, eid)
         return out
 
     def _edited(self, old: dict, text, hints, images, title) -> dict:
@@ -713,19 +721,37 @@ class Microblog:
             out = max(out, e.entry["m"] if e else 0)
         return out
 
+    def _chose(self, on: bool | None, eid: bytes) -> bytes:
+        """Keep what was chosen for a post's webmentions (None: nothing chosen, the setting decides)."""
+        if on is not None and self.circle_posts.of(eid) is None:
+            choice = dict(self.store.state(CHOICE) or {})
+            choice.pop(eid.hex(), None)
+            choice[eid.hex()] = bool(on)
+            self.store.set_state(CHOICE, dict(list(choice.items())[-CHOICE_MAX:]))
+        return eid
+
+    def webmentions_for(self, eid: bytes | None = None) -> bool:
+        """Whether the pages a post links to or acts on are told of it: as chosen when it was
+        written, else as the settings say (also what a new post starts with: `eid` None)."""
+        if eid is not None:
+            chosen = (self.store.state(CHOICE) or {}).get(eid.hex())
+            if chosen is not None:
+                return bool(chosen)
+        return bool(self.settings()["syndication"].get("mentions"))
+
     def _note_for_syndication(self, changes: dict):
-        """After a render: the post pages it wrote, for `syndicate` to send
-        (a new or edited post). Pages re-rendered for another reason
+        """After a render: the post pages it wrote or removed, for `syndicate` to send
+        (a new, edited or deleted post). Pages re-rendered for another reason
         (a reply came, the profile changed) are told apart there by the post's own time."""
-        s = self.settings()["syndication"]
-        if not s.get("mentions"):
+        if not (self.settings()["syndication"].get("mentions") or self.store.state(CHOICE)
+                or self.store.state(SENT_TO)):
             return
-        paths = [p for p in changes if p.startswith("post/") and p.endswith(".html") and changes[p] is not None]
+        paths = [p for p in changes if p.startswith("post/") and p.endswith(".html")]
         if not paths:
             return
         q = self.store.state(QUEUE) or {}
         for path in paths:
-            q[path] = "live"
+            q[path] = "live" if changes[path] is not None else "gone"
         if len(q) > QUEUE_MAX:  # (a whole site re-rendered: the newest keys are kept, old ones are sent already)
             q = dict(list(q.items())[-QUEUE_MAX:])
         self.store.set_state(QUEUE, q)
@@ -751,9 +777,12 @@ class Microblog:
             self._syndicated(job)
         s = self.settings()["syndication"]
         base = self.store.config("microblog.base_url")
-        if not base or not s:
+        choice, sent_to = self.store.state(CHOICE) or {}, dict(self.store.state(SENT_TO) or {})
+        if not base or not (s or choice or sent_to):
             return out
-        allow = getattr(self.fetcher, "allow", None)
+        # (https to public addresses only, checked on the connection: a page can't make a server
+        # post into its own network. A device that may reach its LAN says so: `private_ok`.)
+        public = not getattr(self.fetcher, "private_ok", False)
         hub = digest = None
         if s.get("websub"):
             self.engine.refresh()
@@ -761,7 +790,7 @@ class Microblog:
             if self.store.state("syndication.feed") != digest:
                 hub = s["websub"]
         sends = list(self.store.state(SENDING) or [])  # ([a post's address, the pages it names]; kept till tried)
-        if s.get("mentions"):
+        if s.get("mentions") or choice or sent_to:
             upto = self.store.state("syndication.sent_upto", 0)
             live = []
             for path in self.store.state(QUEUE) or {}:
@@ -772,39 +801,47 @@ class Microblog:
                 if owner_of(eid) != self.me:
                     continue
                 e = self.store.entity(eid)
-                if e is not None and e.live and e.record and e.record.get("type") in WRITTEN and e.entry["m"] > upto:
-                    live.append(e)  # (new, or edited since it was sent)
+                if e is not None and e.live and e.record and e.record.get("type") in WRITTEN:
+                    if e.entry["m"] > upto:
+                        live.append(e)  # (new, or edited since it was sent)
+                elif eid.hex() in sent_to:  # (deleted, its page gone: the pages told of it hear it's gone)
+                    sends.append([base + post_path(eid), sent_to.pop(eid.hex())])
             for e in sorted(live, key=lambda e: e.entry["m"]):
+                upto = max(upto, e.entry["m"])
+                if not self.webmentions_for(e.id):
+                    continue
                 web = web_of(e.record)
                 links = syndication.links_in(str(e.record.get("text", "")))
-                targets = list(dict.fromkeys(([web["url"]] if web else []) + links))
-                if targets:
-                    sends.append([base + post_path(e.id), targets])
-                upto = max(upto, e.entry["m"])
+                now = [t for t in dict.fromkeys(([web["url"]] if web else []) + links) if not t.startswith(base)]
+                to = list(dict.fromkeys(sent_to.pop(e.id.hex(), []) + now))  # (those it no longer links to too)
+                if to:
+                    sends.append([base + post_path(e.id), to])
+                if now:
+                    sent_to[e.id.hex()] = now
             sends = sends[-SENDING_MAX:]
             self.store.set_state(SENDING, sends or None)
+            self.store.set_state(SENT_TO, dict(list(sent_to.items())[-SENT_TO_MAX:]) or None)
             self.store.set_state("syndication.sent_upto", upto)
             self.store.set_state(QUEUE, None)
         if not hub and not sends:
             return out
-        fetcher = self.fetcher
         job = {"done": False, "digest": None, "tried": 0}
 
         def network():
             try:
                 if hub:
                     try:
-                        syndication.ping_hub(hub, [base + "feed.xml", base + "feed.json"], allow)
+                        syndication.ping_hub(hub, [base + "feed.xml", base + "feed.json"], public)
                         out["pinged"], job["digest"] = True, digest
                     except FetchError as e:
                         log(f"hub: {e}")
                 for source, targets in sends:
                     for target in targets:
-                        endpoint = syndication.discover(target, fetcher)
-                        if not endpoint:
-                            continue
                         try:
-                            syndication.send(source, target, endpoint, allow)
+                            endpoint = syndication.ENDPOINTS.endpoint(target, public, limited=False)
+                            if not endpoint:
+                                continue
+                            syndication.send(source, target, endpoint, public)
                             out["sent"] += 1
                         except FetchError as ex:  # (tried: not again, as ever)
                             out["failed"] += 1

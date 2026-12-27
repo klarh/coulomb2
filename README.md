@@ -770,7 +770,9 @@ and writes 7 site files, byte-identical to a full render
 Every site has Atom and JSON feeds and microformats (h-card, h-entry), so feed readers and
 IndieWeb tools read it as posts. Under **Open web** in the app's settings (People in the web app),
 each of these is off until turned on: a WebSub hub to ping after publishing, a webmention receiver
-to name, and webmentions to the pages a post links to or replies to. Replies, likes and boosts
+to name, and webmentions to the pages a post links to or replies to (that setting is the default
+for each post: the composer's Webmention box chooses per post, and its Preview says which linked
+pages take them; an edited or deleted post tells those pages again). Replies, likes and boosts
 that other sites send as webmentions are received by the server's own receiver (`coulomb-serve`'s
 `webmention` role) or by webmention.io, as each account chooses; the app shows them under **From
 elsewhere**, and the author can show chosen replies on their site. Posts can reply to, like or

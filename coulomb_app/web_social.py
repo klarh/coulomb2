@@ -51,6 +51,8 @@ from .webpage import (
     square_href,
     stamp,
     view_head,
+    webmention_box,
+    webmentions_chosen,
     withheld_note,
 )
 
@@ -302,7 +304,8 @@ class Social(Part):
                     [{"data": base64.b64encode(d).decode(), "alt": a, **({"look": lk} if lk else {})}
                      for (_, _, d), a, lk in zip(images, alts, looks, strict=True)],
                     circle=form.get("circle") or None, hints=web_look.feed_hints(form) or None,
-                    link=link or None, link_as=link_as, square=form.get("square") or None)
+                    link=link or None, link_as=link_as, square=form.get("square") or None,
+                    webmentions=webmentions_chosen(form))
 
     def _images(self, files: list, most: int) -> list:
         from coulomb.media import IMAGE_MAX, sniff
@@ -329,7 +332,8 @@ class Social(Part):
             raise ValueError("not a circle")
         eid = acct.p.article(title, text, [{"data": base64.b64encode(d).decode(), "alt": a, **({"look": lk} if lk else {})}
                                            for (_, _, d), a, lk in zip(images, alts, looks, strict=True)],
-                             web_look.feed_hints(form) or None, circle=circle, square=form.get("square") or None)
+                             web_look.feed_hints(form) or None, circle=circle, square=form.get("square") or None,
+                             webmentions=webmentions_chosen(form))
         return {"go": "/app/post/" + urllib.parse.quote(eid), "flash": "Published."}
 
     def _do_edit(self, acct: Account, form: dict):
@@ -339,7 +343,8 @@ class Social(Part):
         n = len(c.get("embeds") or [])
         title = " ".join(form.get("title", "").split()) if c.get("kind") == "article" else None
         acct.p.edit_post(form["id"], _text(form, "text"), web_look.feed_hints(form, c.get("hints")),
-                         web_look.image_looks(form, n, feed=True) if n else None, title)
+                         web_look.image_looks(form, n, feed=True) if n else None, title,
+                         webmentions=webmentions_chosen(form))
 
     def _react(self, acct: Account, form: dict):
         key, on = _reaction(form), form.get("on") == "1"
@@ -491,7 +496,8 @@ class Social(Part):
             raise ValueError("reply or repost")
         if what == "reply" and not _text(form, "text").strip():
             raise ValueError("write something first")
-        acct.p.post_elsewhere(what, url, _text(form, "text") if what == "reply" else "")
+        acct.p.post_elsewhere(what, url, _text(form, "text") if what == "reply" else "",
+                              webmentions=webmentions_chosen(form))
 
     def _item_html(self, x: dict, sess: Session, here: str, mine_post: str = "") -> str:
         """One reply, like, repost or mention from elsewhere, with what I can do with it."""
@@ -539,7 +545,7 @@ class Social(Part):
         return (f"<form method=post action=/app/elsewhere class=compose>{csrf(sess)}"
                 f"<input type=hidden name=back value='{_e(back)}'>{fixed}"
                 "<textarea name=text data-mention rows=2 maxlength=5000 placeholder='Your reply (a repost needs none)'>"
-                "</textarea><div class=compose-bar><button>Post</button></div></form>")
+                f"</textarea><div class=compose-bar>{webmention_box(True)}<button>Post</button></div></form>")
 
     def _elsewhere(self, acct: Account, sess: Session) -> str:
         """Everything that came back from elsewhere, newest first, and a way to answer anything."""
@@ -558,10 +564,7 @@ class Social(Part):
         rows = "".join(f"<tr><td>{'Everything from ' if h['who'] else ''}<a href='{_e(h['key'])}' rel=nofollow>"
                        f"{_e(render.short_url(h['key']))}</a>{'' if h['public'] else ' (in your app only)'}</td>"
                        f"<td>{button(sess, 'fedi-unhide', 'Unhide', here, key=h['key'])}</td></tr>" for h in hidden)
-        told = "" if s.get("mentions") else (
-            "<p class=muted>The other site only hears about it if you turn on telling linked pages under "
-            "<a href='/app/settings/profile'>Open web</a>.</p>")
-        return (intro + body + "<h2>Reply to or repost a post elsewhere</h2>" + told
+        return (intro + body + "<h2>Reply to or repost a post elsewhere</h2>"
                 + self._elsewhere_form(sess, here)
                 + (f"<h2>Hidden</h2><table>{rows}</table>" if rows else ""))
 
@@ -612,12 +615,13 @@ class Social(Part):
                                     feed=True, place=article)
         title = (f"<input name=title class=title maxlength={TITLE_MAX} required aria-label=Title "
                  f"value='{_e(c.get('title') or '')}'>" if article else "")
+        wm = webmention_box(acct.p.app.webmentions_for(parse_object(eid)))
         return (f"<form method=post action=/app/edit class=compose>{csrf(sess)}"
                 f"<input type=hidden name=id value='{_e(eid)}'><input type=hidden name=back value='{_e(back)}'>"
                 f"{title}<textarea name=text data-mention rows={16 if article else 5} maxlength={ARTICLE_MAX if article else 5000} "
                 f"autofocus>{_e(c.get('text') or '')}</textarea>"
                 f"{web_look.feed_fields(c.get('hints'), folded=False, kind=not article)}{pics}"
-                f"<div class=compose-bar>{_preview_for(article)}<button>Save</button> "
+                f"<div class=compose-bar>{'' if c.get('circle') else wm}{_preview_for(article)}<button>Save</button> "
                 f"<a href='{_e(back)}'>Cancel</a></div></form>")
 
     def _write(self, acct: Account, sess: Session, query: dict) -> str:
@@ -636,7 +640,8 @@ class Social(Part):
                 f"<input name=title class=title maxlength={TITLE_MAX} required placeholder=Title aria-label=Title>"
                 f"<textarea name=text data-mention rows=16 maxlength={ARTICLE_MAX} aria-label=Text></textarea>"
                 f"{pics_list()}{web_look.image_template(feed=True, place=True)}{web_look.feed_fields(kind=False)}"
-                f"<div class=compose-bar>{pics_button(most=ARTICLE_IMAGES)}{_preview_for(True)}"
+                f"<div class=compose-bar>{pics_button(most=ARTICLE_IMAGES)}{'' if circle else self._wm_box(sess)}"
+                f"{_preview_for(True)}"
                 f"<a href='{back}'>Cancel</a><button>Publish</button></div></form>")
 
     def _compose(self, sess: Session, back: str, reply_to: str = "", quote: str = "",
@@ -657,8 +662,16 @@ class Social(Part):
                 f"<div class=compose-bar>{pics_button()}{link_button(bool(link)) if about else ''}"
                 + ("" if reply_to else f"<a class=write href='/app/write"
                    f"{'?circle=' + _e(circle) if circle else '?square=' + _e(square) if square else ''}'>Article</a>")
-                + f"{preview_button(True)}"
+                + f"{'' if circle else self._wm_box(sess)}{preview_button(True)}"
                 f"<button>{'Reply' if reply_to else 'Post'}</button></div></form>")
+
+    def _wm_box(self, sess: Session) -> str:
+        acct = self.web.accounts.get(sess.name)
+        try:
+            on = acct is not None and acct.p.app.webmentions_for()
+        except Exception:  # noqa: BLE001 -- (an account whose app isn't here: the box unticked)
+            on = False
+        return webmention_box(bool(on))
 
     def _card(self, c: dict, sess: Session, back: str, nested: bool = False, acct: Account | None = None) -> str:
         if acct is not None and acct.p.hidden is not None and _unhidden({"cards": [c]}, acct.p.hidden)["cards"] == []:
