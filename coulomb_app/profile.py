@@ -1241,7 +1241,8 @@ class Profile(ChatAPI, MicroblogAPI, GalleryAPI):
                    for i in r["members"]]
         members.sort(key=lambda m: (not m["admin"], m["name"].lower(), m["identity"]))
         return {"id": cid, "name": r["name"], "kind": r["kind"], "status": r["status"], "rotate": r["rotate"],
-                "me_admin": r["me_admin"], "members": members}
+                "me_admin": r["me_admin"], "members": members, "log": r["log"] is not None,
+                "log_offered": self.repo.authority.service("sequencer") is not None}
 
     @api(needs="message")
     def circle_create(self, name: str, kind: str = "posts") -> str:
@@ -1295,6 +1296,16 @@ class Profile(ChatAPI, MicroblogAPI, GalleryAPI):
     @api(needs="message")
     def circle_rotation(self, cid: CircleId, ms: int):
         self.repo.circles.set_rotation(cid, int(ms))
+
+    @api(needs="message")
+    def circle_log(self, cid: CircleId, on: bool = True):
+        """(Admins.) Whether the circle uses a log service (C.G.5): the one this identity lists
+        (its sequencer), for one order of roster steps, wake-ups and word of new posts. Members
+        who can't reach it lose nothing: everything is on the sites too."""
+        svc = self.repo.authority.service("sequencer") if on else None
+        if on and svc is None:
+            raise ValueError("this identity lists no log service")
+        self.repo.circles.set_log(cid, {"url": svc["url"], "key": svc["key"]} if svc else None)
 
     @api(needs="message")
     def circle_leave(self, cid: CircleId):

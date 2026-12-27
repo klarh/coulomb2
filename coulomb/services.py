@@ -878,7 +878,7 @@ class Sequencer(Service):
     def relay(self, req):
         self._group(req)
         a = req["args"]
-        data, gx = a.get("data"), a["group"].hex()
+        data, gx = a.get("data"), _gid(a).hex()
         if not isinstance(data, bytes) or len(data) > RELAY_ITEM_MAX:
             raise ServiceError("bad message")
         if self.kv.count(self.NS, f"r/{gx}/") >= RELAY_ITEMS_MAX:
@@ -894,7 +894,7 @@ class Sequencer(Service):
         """Messages after `after` (a cursor from an earlier answer, or "")."""
         self._group(req, any_key=True)
         a = req["args"]
-        gx, after = a["group"].hex(), a.get("after") or ""
+        gx, after = _gid(a).hex(), a.get("after") or ""
         if not isinstance(after, str) or (after and not after.startswith(f"r/{gx}/")):
             raise ServiceError("bad cursor")
         return [{"cursor": k, "at": v["at"], "data": v["data"]}
@@ -913,7 +913,7 @@ class Sequencer(Service):
 
     def _group(self, req: dict, key: bytes | None = None, any_key: bool = False) -> dict | None:
         a = req["args"]
-        gid = a.get("group")
+        gid = _gid(a)
         if not (isinstance(gid, bytes) and len(gid) == 16):
             raise ServiceError("bad group id")
         g = self.kv.getc(self.NS, "g/" + gid.hex())
@@ -935,14 +935,14 @@ class Sequencer(Service):
         if self.kv.count(self.NS, "g/") >= SEQ_GROUPS_MAX:
             raise ServiceError("this sequencer is full")
         g = {"key": key, "keys": [key], "head": 0, "base": 0, "chain": bytes(32)}
-        if not self.kv.addc(self.NS, "g/" + req["args"]["group"].hex(), g):
+        if not self.kv.addc(self.NS, "g/" + _gid(req["args"]).hex(), g):
             raise ServiceError("that group exists")
         return {"seq": 0, "chain": bytes(32)}
 
     @op
     def post(self, req):
         g, a = self._group(req), req["args"]
-        gx, head = a["group"].hex(), g["head"]
+        gx, head = _gid(a).hex(), g["head"]
         if a.get("after") != head:
             raise ServiceError(f"conflict: the group is at {head}")
         data, nxt = a.get("data"), a.get("next")
@@ -950,7 +950,7 @@ class Sequencer(Service):
             raise ServiceError("bad entry")
         h = hashlib.sha256(data).digest()
         chain = hashlib.sha256(g["chain"] + h).digest()
-        entry = self.key.sign_struct("sequencer-entry", {"group": a["group"], "seq": head + 1, "h": h,
+        entry = self.key.sign_struct("sequencer-entry", {"group": _gid(a), "seq": head + 1, "h": h,
                                                          "chain": chain, "at": self.clock()})
         if not self.kv.addc(self.NS, f"e/{gx}/{head + 1:012d}", {**entry, "data": data}):
             raise ServiceError(f"conflict: the group is past {head}")
@@ -969,8 +969,71 @@ class Sequencer(Service):
         g, after = self._group(req, any_key=True), req["args"].get("after")
         if not isinstance(after, int) or after < g["base"]:
             raise ServiceError(f"entries up to {g['base']} are gone")
-        gx = req["args"]["group"].hex()
+        gx = _gid(req["args"]).hex()
         return [e for _, e in self.kv.scanc(self.NS, f"e/{gx}/", after=f"e/{gx}/{after:012d}", limit=SEQ_FETCH_MAX)]
+
+
+class LogService(Sequencer):
+    """The log service (design C.G.5; a server's "sequencer" role is one): the sequencer's halves -- a scope's agreed order (MLS
+    handshakes, a circle's roster steps) and its relay (what members post, kept a week) -- as one
+    API, `log_open`, `log_append`, `log_read`, `log_watch`, over the same keys. A scope (16 bytes:
+    an MLS group's id, or a circle's `circle.log_scope`) is posted to with the current posting
+    key, so whoever a roster step removed can't; it's read with any key it had. It holds
+    pointers, ciphertext, steps and wake tokens, never a content key: it can delay or withhold,
+    never read or forge. Everything it adds, members also have without it (pull-only, C.G.7)."""
+
+    @op
+    def log_open(self, req):
+        """{"scope", "key"}, signed with `key`: a scope, its first posting key `key`. Opening one
+        that exists with its current key is no error (whoever's first opens it)."""
+        try:
+            return self.create(req)
+        except ServiceError as e:
+            if "exists" not in str(e):
+                raise
+            cur = self.kv.getc(self.NS, "g/" + _gid(req["args"]).hex())
+            if cur is None or cur["key"] != req["args"].get("key"):
+                raise
+            return {"seq": cur["head"], "chain": cur["chain"]}
+
+    @op
+    def log_append(self, req):
+        """{"scope", "data", ?"after", ?"next"}, signed with the current posting key. With
+        `after` (the head the author saw): ordered, refused if another got there first (a roster
+        step: `next` is the next epoch's posting key) -> {"seq"}; without: relayed in arrival
+        order, kept RELAY_TTL_MS -> {"cursor"}. Either wakes the scope's watchers."""
+        return self.post(req) if "after" in req["args"] else self.relay(req)
+
+    @op
+    def log_read(self, req):
+        """{"scope", ?"after": seq, ?"cursor"}, signed with any key the scope had -> {"head",
+        "base", "entries": ordered ones after `after`, "items": relayed ones after `cursor`}."""
+        st = self._group(req, any_key=True)
+        a = req["args"]
+        after = a.get("after", st["head"])
+        if not isinstance(after, int) or after < 0:
+            raise ServiceError("bad cursor")
+        gx = _gid(a).hex()
+        entries = [e for _, e in self.kv.scanc(self.NS, f"e/{gx}/", after=f"e/{gx}/{max(after, st['base']):012d}",
+                                               limit=SEQ_FETCH_MAX)]
+        cur = a.get("cursor") or ""
+        if not isinstance(cur, str) or (cur and not cur.startswith(f"r/{gx}/")):
+            raise ServiceError("bad cursor")
+        items = [{"cursor": k, "at": v["at"], "data": v["data"]}
+                 for k, v in self.kv.scanc(self.NS, f"r/{gx}/", after=cur or None, limit=SEQ_FETCH_MAX)]
+        return {"head": st["head"], "base": st["base"], "entries": entries, "items": items}
+
+    @op
+    def log_watch(self, req):
+        """{"scope", "wake", ?"replaces"}, signed with any key the scope had: woken at each append."""
+        self._group(req, any_key=True)
+        a = req["args"]
+        return self._watch(self.NS, f"w/{_gid(a).hex()}/", a.get("wake"), a.get("replaces"))
+
+
+def _gid(a: dict):
+    """A request's group: "group" (an MLS group's ops), or "scope" (the log's, C.G.5)."""
+    return a["group"] if "group" in a else a.get("scope")
 
 
 def check_entry(service_key: bytes, group: bytes, prev_seq: int, prev_chain: bytes, entry: dict) -> bool:

@@ -120,6 +120,7 @@ from .kv import KV, open_kv
 from .services import (
     IdentityService,
     Inbox,
+    LogService,
     Prekeys,
     Push,
     Sequencer,
@@ -162,7 +163,7 @@ def make_roles(key: SigningKey, kv: KV, fetcher, roles=ROLES, tenants=(), open: 
 
             out["/release"] = KeyRelease(key, fetcher, kv, clock, tenants=tenants, open=open, net=net)
         elif r == "sequencer":
-            out["/sequencer"] = Sequencer(key, kv, clock, net)
+            out["/sequencer"] = LogService(key, kv, clock, net)  # (the sequencer, with the log API: C.G.5)
         elif r == "witness":
             out["/witness"] = Witness(key, fetcher, kv, clock)
         elif r == "push":

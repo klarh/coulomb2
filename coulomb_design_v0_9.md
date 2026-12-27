@@ -3809,7 +3809,23 @@ Built so far:
   one is in, whatever its `kind`; `kind` only picks where the app lists it (`profile.circles()` lists
   spaces, `CircleChats.joined()` lists group chats and private rooms).
 
-Not built yet: **5** (the log service); MLS and static groups as circles (records sealed by
+- **5 (2026-12-27).** The log service is the sequencer (`services.LogService`, a server's
+  `sequencer` role): `log_open`, `log_append` (with `after`: ordered, a roster step, `next` the
+  next epoch's posting key; without: relayed a week), `log_read` (both, after a seq and a cursor)
+  and `log_watch`, over the same keys as MLS groups' ops, which stay. A circle names its log in its
+  roster (`Circles.set_log`, an admin's roster change; the app's `circle_log` with the log its
+  identity lists; Settings on the circle's members page). It posts with a key every holder of the
+  epoch key derives (`circle.post_key`), so a step that removes someone stops their posts there.
+  Each step goes to the log as soon as its author's device reaches it, after the head that
+  device read; with a log, `pick` takes the step the log ordered first, and the fork rules only
+  for steps it never ordered. A record sealed to the circle is announced (author, id) after it's
+  published; members read who posted (`Circles.due`) and register their wake token, and the log
+  wakes them on each append. Entries are checked as the sequencer's (signed, chained). A
+  device that can't reach the log keeps what waits for it (at most 200) and reads everything
+  from the sites as before: the log adds speed and one order, never records or access.
+
+Not built yet: relayed sealed records read in place of the sites (C.G.7 level 3); readers
+leaving circle heads out of head-relay queries (C.C.5) once circles have logs; MLS and static groups as circles (records sealed by
 `mls.encrypt` or pairwise slots inside a circle's envelope, one roster). The web chat has a
 circle's rooms as tabs above its chat, and makes new ones, private or not (`web_chat`'s
 `new-room` page).

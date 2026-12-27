@@ -1132,6 +1132,7 @@ def circle_actions(acct, form: dict, links: dict = CIRCLES) -> dict:
         "circles/join": (lambda: p().circle_join(form["id"]), "Joined."),
         "circles/admin": (lambda: p().circle_admin(form["id"], form["identity"], form.get("on") == "1"), None),
         "circles/rotation": (lambda: p().circle_rotation(form["id"], int(form.get("ms") or 0)), "Saved."),
+        "circles/log": (lambda: p().circle_log(form["id"], form.get("on") == "1"), "Saved."),
         "circles/leave": (lambda: {"go": links["home"], "flash": p().circle_leave(form["id"]) or "Left."}, None),
     }
 
@@ -1190,7 +1191,12 @@ def members_html(acct, sess, cid: str, links: dict = CIRCLES) -> str:
                   "<label><input type=checkbox name=admin value=1> admin</label><button>Add</button></form>"
                   f"<h2>Key</h2><form method=post action=/app/circles/rotation class=row>{csrf(sess)}"
                   f"<input type=hidden name=id value='{cid}'><input type=hidden name=back value='{here}'>"
-                  f"<label>A new key <select name=ms>{opts}</select></label><button>Save</button></form>")
+                  f"<label>A new key <select name=ms>{opts}</select></label><button>Save</button></form>"
+                  + ((f"<form method=post action=/app/circles/log class=row>{csrf(sess)}"
+                      f"<input type=hidden name=id value='{cid}'><input type=hidden name=back value='{here}'>"
+                      f"<label><input type=checkbox name=on value=1{' checked' if info['log'] else ''}> "
+                      "Use this server's log</label><button>Save</button></form>")
+                     if info.get("log_offered") or info.get("log") else ""))
     return (f"<h2>{len(info['members'])} members</h2><ul class=members>{''.join(people)}</ul>{manage}"
             f"<p>{button(sess, 'circles/leave', 'Leave this circle', home, 'danger', id=cid, confirm='Leave this circle?')}</p>")
 

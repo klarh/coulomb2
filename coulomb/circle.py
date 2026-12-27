@@ -71,6 +71,9 @@ OPENER = "coulomb.circles"  # the opener's place in the store's change log (a we
 OPENED = "circle.opened"  # items set: circle -> digest of the keys its records were opened with
 THREADS = "circle.threads"  # items config: the circles with opened records
 ADMINS = "circle.admins"  # items config: {circle id (hex): its admins} (what apps' rules read of rosters)
+LOG_CHECK_MS = 60_000  # (how often a device reads a circle's log when nothing woke it)
+LOG_WATCH_MS = DAY_MS  # (its wake token, registered again so it never lapses)
+LOG_OUT_MAX = 200  # (what waits to go to a log a device can't reach: the oldest go first)
 
 
 class CircleError(ValueError):
@@ -142,6 +145,25 @@ def _wraps(to: list, k: bytes, info: bytes) -> list:
     return [[*hpke.seal(pub, k, info=info), iid, n] for iid, pub, n in to]
 
 
+def log_of(roster: dict) -> dict | None:
+    """The log service a roster names ({"url", "key"}), or None."""
+    g = roster.get("log") if isinstance(roster, dict) else None
+    return g if isinstance(g, dict) and isinstance(g.get("url"), str) and isinstance(g.get("key"), bytes) else None
+
+
+def log_scope(cid: bytes) -> bytes:
+    """A circle's scope at its log (16 bytes: not its id, which the log needn't learn)."""
+    return hashlib.sha256(b"coulomb-circle-log-scope/v1" + cid).digest()[:16]
+
+
+def post_key(k: bytes):
+    """The key an epoch posts to the log with: every member holding the epoch key has it, so
+    one a step removed doesn't (C.G.5)."""
+    from .crypto import SigningKey
+
+    return SigningKey(hpke.hkdf(k, b"coulomb-circle-log/v1"))
+
+
 def step_hash(inner: dict) -> bytes:
     return hashlib.sha256(encode(inner)).digest()
 
@@ -156,7 +178,7 @@ def _admins(roster: dict) -> set[bytes]:
 
 def _same_but_box(a: dict, b: dict, author: bytes) -> bool:
     """`b` is `a`, but for the author's own box key number (a rotation)."""
-    if any(a.get(f) != b.get(f) for f in ("name", "kind", "rotate", "forget", "parent")) or len(a["members"]) != len(b["members"]):
+    if any(a.get(f) != b.get(f) for f in ("name", "kind", "rotate", "forget", "parent", "log")) or len(a["members"]) != len(b["members"]):
         return False
     for x, y in zip(a["members"], b["members"]):
         if x["iid"] != y["iid"] or bool(x.get("admin")) != bool(y.get("admin")):
@@ -188,8 +210,12 @@ def _beats(a: _Step, b: _Step) -> bool:
     return a.h < b.h
 
 
-def pick(cands: list[_Step]) -> _Step | None:
-    """The step everyone applies of those on one predecessor."""
+def pick(cands: list[_Step], order: dict | None = None) -> _Step | None:
+    """The step everyone applies of those on one predecessor: the one the circle's log ordered
+    first (`order`: {step hash (hex): its place}), else by the fork rules."""
+    logged = [c for c in cands if order and c.h.hex() in order]
+    if logged:
+        return min(logged, key=lambda c: order[c.h.hex()])
     for c in cands:
         if all(c is d or _beats(c, d) for d in cands):
             return c
@@ -435,6 +461,8 @@ class Circles:
             repo.create(seal(pk, me, tag, {"type": WRAPS, "step": h, "i": i, "wraps": chunk}))
         self._advance(c, h, e, kn, prev, roster, now, kn if change else _tb(c["keys"][prev.hex()]))
         c["mine"][h.hex()] = op
+        if log_of(self._roster_at(c, prev)) or log_of(roster):  # (ordered at the log, sent as soon as it can be)
+            self._log_out(c, {"t": "step", "h": h, "prev": prev})
         return h
 
     def _advance(self, c, h: bytes, e: int, k: bytes, prev: bytes, roster: dict, at: int, tb: bytes):
@@ -481,7 +509,7 @@ class Circles:
         c = self._c(cid, need="")
         r = self._roster(c)
         return {"name": r.get("name", ""), "kind": r.get("kind", "posts"), "rotate": r.get("rotate", 0),
-                "forget": r.get("forget", 0), "parent": r.get("parent"),
+                "forget": r.get("forget", 0), "parent": r.get("parent"), "log": log_of(r),
                 "members": _iids(r), "admins": sorted(_admins(r)),
                 "me_admin": self.repo.iid in _admins(r), "status": c["status"], "epoch": c["e"]}
 
@@ -507,11 +535,172 @@ class Circles:
     def seal(self, cid: bytes, inner: dict) -> bytes:
         """A record of mine, sealed to the circle; its entity id."""
         k, tag = self._sealing(cid)
-        return self.repo.create(seal(k, self.repo.iid, tag, inner))
+        eid = self.repo.create(seal(k, self.repo.iid, tag, inner))
+        self._item_out(cid, eid)
+        return eid
 
     def edit(self, cid: bytes, eid: bytes, inner: dict) -> bytes:
         k, tag = self._sealing(cid)
-        return self.repo.edit(eid, seal(k, self.repo.iid, tag, inner))
+        got = self.repo.edit(eid, seal(k, self.repo.iid, tag, inner))
+        self._item_out(cid, eid)
+        return got
+
+    # --- the circle's log, where it has one (C.G.5) ----------------------------------------
+    #
+    # Everything here is a help, never a need: steps and records are on their authors' sites
+    # whatever the log does, and a member who never reaches it reads them there (C.G.7). A log
+    # adds one order for roster steps (`pick`), wake-ups, and word of who has posted.
+
+    def set_log(self, cid: bytes, service: dict | None) -> bytes:
+        """(Admins.) The log service the circle uses ({"url", "key"}: a server's sequencer), or
+        none: a roster change, so every member learns it with the next key."""
+        c = self._c(cid)
+        roster = self._mine_admin(c)
+        if service is not None and not (isinstance(service.get("url"), str) and isinstance(service.get("key"), bytes)):
+            raise CircleError("a log service is {url, key}")
+        new = {"url": service["url"], "key": bytes(service["key"])} if service else None
+        if log_of(roster) == new:
+            return c["head"]
+        r = {k: v for k, v in roster.items() if k != "log"}
+        h = self._step(c, {**r, **({"log": new} if new else {})}, True, [], {"log": bool(new)})
+        self.save()
+        return h
+
+    def log(self, cid: bytes) -> dict | None:
+        return log_of(self._roster(self._c(cid)))
+
+    def _roster_at(self, c, h: bytes | None) -> dict:
+        kd = c["keys"].get(h.hex()) if h is not None else None
+        return kd["roster"] if kd else {}
+
+    def _lg(self, c) -> dict:
+        return c.setdefault("lg", {"after": 0, "chain": None, "cursor": "", "order": {}, "out": [],
+                                   "read": 0, "watched": 0, "due": []})
+
+    def _log_out(self, c, x: dict):
+        out = self._lg(c)["out"]
+        out.append(x)
+        del out[:-LOG_OUT_MAX]
+
+    def _item_out(self, cid: bytes, eid: bytes):
+        c = self.st["circles"].get(cid.hex())
+        if c is not None and log_of(self._roster(c)):
+            self._log_out(c, {"t": "item", "eid": eid, "head": c["head"]})
+            self.save()
+
+    def _log_call(self, c, op: str, args: dict, k: bytes):
+        from .services import call
+
+        on = args.pop("_on", None)
+        svc = log_of(self._roster(c)) or log_of(self._roster_at(c, on))
+        return call(self.repo.dm._net(), svc, op, {"scope": log_scope(c["cid"]), **args},
+                    signer=(post_key(k), self.repo.clock()))
+
+    def log_sync(self, c, force: bool = False) -> bool:
+        """Send what waits (steps first, in order; then word of my records, once they're
+        published), read what's new (the steps' order, who posted), and keep the wake token
+        registered. Failures wait for the next time. Whether the order changed."""
+        from .services import ServiceError
+        from .transport import FetchError
+
+        svc = log_of(self._roster(c))
+        if svc is None or c["status"] != "in":
+            return False
+        lg, now, me = self._lg(c), self.repo.clock(), self.repo.iid
+        k = self._key(c)
+        try:
+            self._log_call(c, "log_open", {"key": post_key(k).public}, k)
+        except ServiceError:
+            pass  # (opened before, under a key since: steps have moved it on)
+        except (FetchError, OSError):
+            return False
+        changed = self._log_read(c)
+        keep = []
+        for x in lg["out"]:
+            try:
+                if x["t"] == "step":
+                    kd = c["keys"].get(x["h"].hex())
+                    pk = c["keys"].get(x["prev"].hex())
+                    if kd is None or pk is None:
+                        continue
+                    got = self._log_call(c, "log_append", {"data": encode({"t": "step", "h": x["h"]}),
+                                                          "after": lg["after"], "next": post_key(kd["k"]).public,
+                                                          "_on": x["prev"]}, pk["k"])
+                    lg["order"][x["h"].hex()], lg["after"] = got["seq"], got["seq"]
+                    changed = True
+                elif x["t"] == "item":
+                    kd = c["keys"].get(x["head"].hex())
+                    if kd is not None:
+                        self._log_call(c, "log_append", {"data": encode({"t": "item", "by": me, "eid": x["eid"]})},
+                                       kd["k"])
+            except ServiceError:
+                continue  # (refused: another step came first, or the key moved on; the sites have it)
+            except (FetchError, OSError):
+                keep.append(x)
+        lg["out"] = keep
+        ref = self.repo.dm.wake_ref() if now - lg["watched"] > LOG_WATCH_MS else None
+        if ref is not None:
+            try:
+                self._log_call(c, "log_watch", {"wake": ref}, k)
+                lg["watched"] = now
+            except (ServiceError, FetchError, OSError):
+                pass
+        return changed
+
+    def _log_read(self, c) -> bool:
+        """The log's new entries: steps' places (checked: signed by the log, chained), and who
+        posted since (`due`)."""
+        from .services import ServiceError, check_entry
+        from .transport import FetchError
+
+        lg, svc = self._lg(c), log_of(self._roster(c))
+        got = None
+        for h in self._chain(c):  # (the newest key of mine it had: on a step that lost, the one before)
+            try:
+                got = self._log_call(c, "log_read", {"after": lg["after"], "cursor": lg["cursor"]},
+                                     c["keys"][h.hex()]["k"])
+                break
+            except ServiceError:
+                continue
+            except (FetchError, OSError):
+                return False
+        if got is None:
+            return False
+        changed = False
+        scope = log_scope(c["cid"])
+        for e in got.get("entries") or []:
+            if lg["chain"] is not None and not check_entry(svc["key"], scope, lg["after"], lg["chain"], e):
+                break  # (not the log's next entry: a lying or reset log is just not believed)
+            try:
+                x = decode(e["data"])
+            except ValueError:
+                x = {}
+            if isinstance(x, dict) and x.get("t") == "step" and isinstance(x.get("h"), bytes):
+                lg["order"].setdefault(x["h"].hex(), e["seq"])
+                changed = True
+            lg["after"], lg["chain"] = e["seq"], e["chain"]
+        for it in got.get("items") or []:
+            try:
+                x = decode(it["data"])
+            except ValueError:
+                continue
+            if isinstance(x, dict) and x.get("t") == "item" and isinstance(x.get("by"), bytes) \
+                    and x["by"] != self.repo.iid and x["by"] not in lg["due"]:
+                lg["due"].append(x["by"])
+            lg["cursor"] = it["cursor"]
+        lg["read"] = self.repo.clock()
+        return changed
+
+    def due(self) -> list[bytes]:
+        """Members whose circle records the logs say are new since this was last asked (read
+        them first, or now: a sync's `only`)."""
+        out = []
+        for c in self.st["circles"].values():
+            lg = c.get("lg")
+            if lg and lg["due"]:
+                out += lg["due"]
+                lg["due"] = []
+        return list(dict.fromkeys(out))
 
     def _sealing(self, cid: bytes) -> tuple[bytes, bytes]:
         c = self._c(cid)
@@ -707,7 +896,14 @@ class Circles:
         return out
 
     def after_publish(self):
-        pass
+        """Word of what was just published goes to the circles' logs."""
+        sent = False
+        for c in self.st["circles"].values():
+            if c.get("lg") and c["lg"]["out"]:
+                self.log_sync(c)
+                sent = True
+        if sent:
+            self.save()
 
     def upkeep(self):
         self.refresh()
@@ -722,6 +918,8 @@ class Circles:
             peers = [row[0] for row in self.repo.store.q("SELECT id FROM subs")]
         changed = self._welcomes([self.repo.iid, *peers])
         for c in list(self.st["circles"].values()):
+            if c["status"] == "in" and log_of(self._roster(c)):
+                changed |= self.log_sync(c)
             if c["status"] == "in":
                 changed |= self._follow_chain(c)
             if c["status"] == "in":
@@ -855,9 +1053,10 @@ class Circles:
         for _ in range(64):
             moved = False
             chain = self._chain(c)
+            order = (c.get("lg") or {}).get("order")
             for i in range(len(chain) - 1, 0, -1):  # a competing step seen late, oldest first
                 cands, _ = self._scan(c, chain[i])
-                w = pick(cands)
+                w = pick(cands, order)
                 if w is not None and w.h != chain[i - 1]:
                     r = self._apply(c, w)
                     if r != "ok":
@@ -866,7 +1065,7 @@ class Circles:
                     break
             if not moved:
                 cands, _ = self._scan(c, c["head"])
-                w = pick(cands)
+                w = pick(cands, order)
                 if w is None:
                     return changed
                 r = self._apply(c, w)
