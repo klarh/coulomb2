@@ -518,6 +518,7 @@ def test_a_copy_set_up_from_its_zip_and_updated(tmp_path):
 
     class Pages:
         def get(self, url, mutable=False):
+            url = url.split("?")[0]  # (as a static host: the query's ignored)
             if url.startswith(UP):
                 return upstream.get(url[len(UP):])
             if url.startswith(SITE):

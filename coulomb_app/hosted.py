@@ -1939,7 +1939,10 @@ class Web:
                          "Content-Disposition": "attachment; filename=coulomb-app.zip", **cors}, data
         if name not in got or name in static_build.pages():
             return 404, {"Content-Type": "text/plain", **cors}, b"not here"
-        fresh = "no-cache" if name == static_build.MANIFEST else "public, max-age=3600"
+        # (only the bundle's name says its content: every other file is asked for anew, or a copy
+        # updated after a redeploy gets the new version.json with a cached app.js, and refuses)
+        fresh = ("public, max-age=31536000, immutable" if name.startswith("coulomb-") and name.endswith(".zip")
+                 else "no-cache")
         ctype = mimetypes.guess_type(name)[0] or "application/octet-stream"
         return 200, {"Content-Type": ctype, "Cache-Control": fresh, **cors}, got[name]
 

@@ -3038,6 +3038,11 @@ def test_the_app_with_no_server_from_here(tmp_path):
         assert m["source"] == BASE + "static-app/"
         status, headers, _ = s.web.handle("GET", "/static-app/version.json", b"", {})
         assert status == 200 and headers["Access-Control-Allow-Origin"] == "*"
+        # (a file whose name doesn't say its content is asked for anew: a copy updated just after a
+        # redeploy gets the new one, not a cached one that fails the version check)
+        assert s.web.handle("GET", "/static-app/app.js", b"", {})[1]["Cache-Control"] == "no-cache"
+        bundle = next(n for n in m["files"] if n.endswith(".zip"))
+        assert "immutable" in s.web.handle("GET", f"/static-app/{bundle}", b"", {})[1]["Cache-Control"]
 
         def get(url):
             st, _, body = s.web.handle("GET", url.removeprefix(BASE.rstrip("/")), b"", {})

@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import json
 import re
+import time
 
 from coulomb.transport import GitHubTarget, HttpError, http_request
 
@@ -40,7 +41,7 @@ def fetch_app(url: str, get=None, progress=None) -> tuple[dict[str, bytes], str]
     bytes | None`; `progress(done, total)`."""
     get = get or _get
     url = url if url.endswith("/") else url + "/"
-    raw = get(url + MANIFEST)
+    raw = get(f"{url}{MANIFEST}?t={time.time_ns()}")
     try:
         m = json.loads(raw or b"")
         names = [n for n in m["files"] if isinstance(n, str) and "/" not in n and n not in (MANIFEST, *pages())]
@@ -52,7 +53,8 @@ def fetch_app(url: str, get=None, progress=None) -> tuple[dict[str, bytes], str]
             progress(i, len(names))
         # (.nojekyll: empty, whatever's there -- GitHub's uploader leaves out hidden files, and its
         # editor won't make an empty one)
-        data = b"" if n == ".nojekyll" else get(url + n)
+        # (asked for as of this version: a browser's cache can't answer with an older file)
+        data = b"" if n == ".nojekyll" else get(f"{url}{n}?v={m.get('version', '')}")
         if data is None:
             raise DeployError(f"{url}{n} isn't there")
         total += len(data)
