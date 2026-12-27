@@ -486,6 +486,8 @@ class Social(Part):
             got = app.with_mine(self.directory.about_link(url, *self._viewer(acct), PAGE))
         else:
             got = app.about_link(url, PAGE, everyone=everyone)
+        # (in the order of the feed it's like: Home's for those I follow, Everyone's for everyone's)
+        got = app.ranked_cards(got, (acct.p.everyone_order() if everyone else acct.p.home_order())["weights"])
         card = next(((c.get("web") or {}).get("card") for c in got if (c.get("web") or {}).get("card")), None)
         head = render.link_card_html({"rel": "", "url": url, **({"card": card} if card else {})}, render.Links())
         tabs = ""

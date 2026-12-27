@@ -664,6 +664,22 @@ class Microblog:
         old = self._mine("links", links_prefix("style", target), PRESENTATION)
         return look_mod.clean_hints(old[0].record.get("hints")) if old else {}
 
+    def ranked_cards(self, cards: list[dict], weights: dict) -> list[dict]:
+        """Cards, best first by `weights` (as `ranked`): those whose posts this store doesn't hold
+        after, as they came."""
+        if not weights or len(cards) < 2:
+            return cards
+        by: dict[bytes, dict] = {}
+        for c in cards:
+            try:
+                by.setdefault(parse_object(c["id"]) if isinstance(c.get("id"), str) else c.get("id"), c)
+            except ValueError:
+                continue
+        by.pop(None, None)
+        out = [by[e] for e in self.ranked(list(by), weights)]
+        seen = {id(c) for c in out}
+        return out + [c for c in cards if id(c) not in seen]
+
     def present(self, target: bytes, hints: dict | None = None, images: list[dict] | None = None) -> bytes | None:
         """How `target` (mine or anyone's) shows on my pages, over its author's hints (the
         curator layer): hints, and a look for each image ([{"fit", "focus", "role"}], in order).

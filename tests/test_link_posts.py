@@ -232,3 +232,21 @@ def test_a_draft_keeps_its_link(ab):
         alice.save_draft("x", link="ftp://nope.example/")
     alice.save_draft("plain", draft=d)
     assert "link" not in alice.drafts()[0][1]
+
+
+def test_the_link_page_follows_homes_order(server):
+    """Posts about a page are in the order of the feed they're like (Home's, design C.RK)."""
+    b = Browser(server)
+    b.post("/app/signup", name="alice", display="Alice", password="correct horse alice")
+    long = "A long look at it. " + "It goes on and on, as long reads do. " * 40
+    b.post("/app/post", text=long, link_on="1", link=PAGE, link_as="quote")
+    b.post("/app/post", text="short one", link_on="1", link=PAGE, link_as="quote")
+    about = "/app/link?u=" + urllib.parse.quote(PAGE, safe="")
+    _, linked = b.get(about)
+    assert linked.index("short one") < linked.index("A long look")  # (Latest: newest first)
+    b.post("/app/home-order", preset="long", back="/app/")
+    _, linked = b.get(about)
+    assert linked.index("A long look") < linked.index("short one")  # (Long reads: the long one first)
+    acct = server.web.accounts["alice"]
+    got = acct.run(lambda: acct.p.about_link(PAGE, ordered=True))
+    assert got[0]["text"].startswith("A long look") and acct.run(lambda: acct.p.about_link(PAGE))[0]["text"] == "short one"

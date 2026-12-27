@@ -87,11 +87,16 @@ class MicroblogAPI:
         self.app.circle_posts.hide(post, bool(on))
 
     @api(read_only=True, needs="read-private")
-    def about_link(self, url: str, everyone: bool = False, circle: str | None = None, n: int = 50) -> list[dict]:
+    def about_link(self, url: str, everyone: bool = False, circle: str | None = None, n: int = 50,
+                   ordered: bool = False) -> list[dict]:
         """Posts about a page elsewhere, newest first: by people I follow, everyone's
-        (`everyone`, through the aggregator), or one circle's (`circle`: its members')."""
-        return self.app.about_link(url, int(n), everyone=bool(everyone) and not circle,
-                                   circle=_cid(circle) if circle else None)
+        (`everyone`, through the aggregator), or one circle's (`circle`: its members').
+        `ordered`: in Home's order (Everyone's, for everyone's), as their feeds are (design C.RK)."""
+        got = self.app.about_link(url, int(n), everyone=bool(everyone) and not circle,
+                                  circle=_cid(circle) if circle else None)
+        if ordered and not circle:
+            got = self.app.ranked_cards(got, (self.everyone_order() if everyone else self.home_order())["weights"])
+        return got
 
     @api(read_only=True, needs="read-private")
     def view(self, route: list) -> dict:

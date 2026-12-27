@@ -5221,7 +5221,9 @@ A post about a page is a post; finding the others about the same page is a looku
 - **Preview and drafts.** The composer's Preview shows the card the post will carry (`/app/preview`
   with `link`, read through `link_card`, so posting then finds it kept). A draft keeps the page and
   Quote or Reply: in the tab, with the rest of the form, and in the box (`save_draft(link=, link_as=)`).
-- **Not done:** ranking (the order is by time); communities.
+- **Ranking (2026-12-27):** a page's posts are in the order of the feed they're like: Home's for
+  those I follow, Everyone's for everyone's (`App.ranked_cards`; `about_link(ordered=True)` in the
+  API); a circle's stay newest first. Not done: communities.
 
 ## C.CP — Circles have what public posts have (built, 2026-12-20)
 
@@ -5336,7 +5338,7 @@ records and table computes the same scores as the site.
 an author already placed higher loses 0.1 × Σ|w| (picked greedily), so one prolific account
 can't fill the slice. Recency's percentile is within the slice.
 
-### C.RK.6 Stored lists and merging (next)
+### C.RK.6 Stored lists and merging (built: C.RK.10, C.RK.11)
 
 The top N of a period is always within the merged top N of its parts (if N posts of a month
 beat a post, they beat it for the year too), so periods merge exactly with a heap in
