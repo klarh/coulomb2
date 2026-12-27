@@ -201,7 +201,7 @@ class GalleryAPI:
         prof = self.profile_of(identity_text(identity))
         me = identity == app.me
         f = None if me else self.followed(identity_text(identity))
-        return {**prof, "name": app.stranger_name(identity) if f is None and not me else (prof["name"] or app.name(identity)),
+        return {**prof, "name": app.stranger_name(identity) if f is None and not me else app.shown_name(identity),
                 "me": me, "followed": f is not None, "muted": bool(f and f.get("muted")) or identity in app.muted(),
                 "location": (f or {}).get("location")}
 
@@ -249,7 +249,7 @@ class GalleryAPI:
             from gallery.schema import COMMENT, ON
 
             marks = self.app.hidden_marks()
-            out["hidden"] = [{"id": c.id, "name": self.app.name(c.owner), "text": c.record.get("text") or "",
+            out["hidden"] = [{"id": c.id, "name": self.app.shown_name(c.owner), "text": c.record.get("text") or "",
                               "public": marks[c.id]["public"]}
                              for c in self.gallery._linking(ON, eid, COMMENT) if c.id in marks]
         return _texts(out)

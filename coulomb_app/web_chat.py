@@ -36,6 +36,8 @@ from .webpage import (
     Part,
     _avatar,
     _e,
+    _iid,
+    _pet,
     _short,
     _text,
     _who,
@@ -48,6 +50,7 @@ from .webpage import (
     gear,
     nav_link,
     new_tool,
+    petname_rows,
     pics_alts,
     pics_button,
     pics_list,
@@ -942,13 +945,15 @@ class Chat(Part):
         top = f"<p><a href='{back}'>← Back to the chat</a></p>"
         if kind == "person":
             following = {f["identity"]: f for f in p.following()}
-            name = _who(following.get(cid, {}).get("name", ""), cid, local)
+            name = _who(p.app.shown_name(_iid(cid)), cid, local)
             acts = (button(sess, "unfollow", "Unfollow", here, identity=cid) if cid in following else
                     button(sess, "follow", "Follow", here, "primary", identity=cid,
                            location=self.web.host.site_url(local[cid])) if cid in local else "")
             profile = f"<a href='/app/people/{urllib.parse.quote(cid)}'>Their posts</a> " if self.web.has("social") \
                 else ""
-            return (top + f"<h2>{_e(name)} {LOCK}</h2><p>{profile}{acts}</p><p class=muted><code>{_e(cid)}</code></p>")
+            return (top + f"<h2>{_e(name)} {LOCK}</h2><p>{profile}{acts}</p>"
+                    f"<dl class=whereabouts><dt>ID</dt><dd><code>{_e(cid)}</code></dd>"
+                    + petname_rows(sess, cid, *_pet(acct, cid), here) + "</dl>")
         if kind == "group":
             try:
                 g = p.group(cid, limit=1)  # (its members: no need for its messages)

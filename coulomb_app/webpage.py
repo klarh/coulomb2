@@ -410,6 +410,22 @@ def person_card(identity: str, href: str, name: str, handle: str = "", bio: str 
             + (f"<div class=acts>{acts}</div>" if acts else "") + "</div></li>")
 
 
+def petname_rows(sess, ident: str, pet: str | None, theirs: str | None, back: str) -> str:
+    """A person's head's rows (in its `whereabouts`) for what I call them (`coulomb.petnames`):
+    their own name when I call them otherwise, and the name to call them by."""
+    rows = f"<dt>Their name</dt><dd>{_e(theirs)}</dd>" if pet and theirs else ""
+    return rows + (f"<dt>You call them</dt><dd><form method=post action=/app/petname class=inline-form>{csrf(sess)}"
+                   f"<input type=hidden name=back value='{_e(back)}'><input type=hidden name=identity value='{_e(ident)}'>"
+                   f"<input name=name maxlength=64 value='{_e(pet or '')}' placeholder='{_e(theirs or '')}' "
+                   "aria-label='You call them'><button class=quiet>Save</button></form></dd>")
+
+
+def _pet(acct, ident: str) -> tuple[str | None, str | None]:
+    """(what I call them, what they call themselves) for `petname_rows`."""
+    got = acct.p.profile_of(ident)
+    return got.get("petname"), got.get("name")
+
+
 def short_text(identity: str) -> str:
     """`coulomb.mentions.short_id`, from an identity's text."""
     return identity[:3] + "…" + identity[5:11] if identity.startswith("c1i") else identity[:12] + "…"

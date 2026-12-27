@@ -214,13 +214,13 @@ class ChatAPI:
         "at", "notice"}] (all, or a page: as `conversation_page`), "older"}."""
         g = self.chat.group(gid)
         me = self.repo.iid
-        members = [{"identity": identity_text(i), "name": self.app.name(i) or "", "me": i == me}
+        members = [{"identity": identity_text(i), "name": self.app.shown_name(i) or "", "me": i == me}
                    for i in g["members"]]
         msgs = []
         got, more = self.chat.group_page(gid, limit, _cursor(before), _cursor(after))
         older, first = _cursor_of(got) if more else None, _cursor_of(got)
         for m in got:
-            name = self.app.name(m["from"]) or "" if "from" in m else None
+            name = self.app.shown_name(m["from"]) or "" if "from" in m else None
             m = self._msg(m)
             if name is not None:
                 m["name"] = name
@@ -359,7 +359,7 @@ class ChatAPI:
         r, room = self.chat.rooms, rid
         if room not in r.joined():
             raise ValueError("you're not in that room")
-        me, name = self.repo.iid, self.app.name
+        me, name = self.repo.iid, self.app.shown_name
         withheld = self._withheld(room)
         if withheld is not None and owner_of(room) != me:  # (its owner is shown it, and why)
             raise ValueError("Not available on this server.")
@@ -418,7 +418,7 @@ class ChatAPI:
         m = r.message(room, mid, hidden=bool(r.room(room)) and r.is_mod(room))
         if m is None or not m["mine"] and self._withheld(m["id"]) is not None:
             return None
-        name = self.app.name
+        name = self.app.shown_name
         return {"id": object_text(m["id"]), "from": identity_text(m["from"]), "name": name(m["from"]) or "",
                 "at": m["at"], "text": m["text"], "mine": m["mine"], "edited": m["edited"], "reactions": {},
                 "handles": m.get("handles") or {}, "squares": m.get("squares") or {},

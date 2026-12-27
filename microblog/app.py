@@ -37,6 +37,7 @@ from coulomb.ids import (
     identity_text,
     object_text,
     owner_of,
+    parse_identity,
     parse_object,
     prefix_range,
     unckey,
@@ -410,7 +411,10 @@ class Microblog:
         """Who an @handle being typed may mean (`coulomb.mentions.Index`): among the people
         `handles` knows, and `among` ({identity: their sites}: a chat's members, offered first);
         people I follow before the rest."""
-        return self._mention_index().suggest(prefix, among, self._called, n)
+        got = self._mention_index().suggest(prefix, among, self._called, n)
+        for o in got:  # (shown as I call them; what's inserted stays theirs: it's published)
+            o["name"] = self.host.shown(o["identity"], o["name"])
+        return got
 
     def resolve_mentions(self, text: str, keep: dict[str, bytes] | None = None,
                          typing: bool = False) -> tuple[list[bytes], dict]:
@@ -1317,10 +1321,10 @@ class Microblog:
 
         held = self.name(owner)
         if not held.startswith("c1i"):
-            return held
+            return self.host.shown(owner, held)
         hit = self.lookups.names.get(owner)
         if hit is not None and time.monotonic() - hit[1] < MORE_TTL_S:
-            return hit[0] or self.shown_name(owner, held)
+            return self.host.shown(owner, hit[0]) if hit[0] else self.shown_name(owner, held)
         name = None
         agg = self.aggregator or {}
         if agg.get("query"):
@@ -1338,7 +1342,7 @@ class Microblog:
             except (ServiceError, FetchError, OSError, ValueError):
                 pass
         self.lookups.names[owner] = (name, time.monotonic())
-        return name or self.shown_name(owner, held)
+        return self.host.shown(owner, name) if name else self.shown_name(owner, held)
 
     def everyone(self, n: int = 50, before: bytes | None = None) -> tuple[list[dict], bytes | None]:
         """Posts across the aggregator's set, newest first: ([card], the
@@ -1945,7 +1949,7 @@ class Microblog:
         card in it (a thread's tree, a page's list, a repost's target) is brought up to date; and
         a post it quotes or reposts that it doesn't hold (someone followed elsewhere), as my own
         store has it, if it does."""
-        if isinstance(x, list):
+        if isinstance(x, (list, tuple)):  # (a tuple: what a reader's function gave, its parts)
             for v in x:
                 self.with_mine(v)
         elif isinstance(x, dict):
@@ -1965,10 +1969,27 @@ class Microblog:
                     eid = None
                 if eid is not None:
                     _remark(x, self.marks(eid))
+            self._my_names(x)
             for v in x.values():
                 if isinstance(v, (dict, list)):
                     self.with_mine(v)
         return x
+
+    def _my_names(self, x: dict):
+        """A card's or a profile's names as I'd show them (`App.shown`: my petnames, tags), in
+        place of the other reader's."""
+        if not self.host.personal:
+            return
+        try:
+            if isinstance(x.get("owner"), str) and isinstance(x.get("name"), str) and "state" in x \
+                    and x.get("kind") != "remote":
+                x["name"] = self.host.shown(parse_identity(x["owner"]), x["name"])
+                if isinstance(x.get("reply_to"), str) and isinstance(x.get("reply_name"), str):
+                    x["reply_name"] = self.host.shown(owner_of(parse_object(x["reply_to"])), x["reply_name"])
+            elif isinstance(x.get("identity"), str) and isinstance(x.get("name"), str) and "bio" in x:
+                x["name"] = self.host.shown(parse_identity(x["identity"]), x["name"])
+        except ValueError:
+            pass
 
     def _moderate(self, out: dict, eid: bytes):
         """A card's labels and the strongest action they call for (C.A.5)."""
@@ -2030,12 +2051,13 @@ class Microblog:
 
     def shown_name(self, owner: bytes, name: str | None = None) -> str:
         """`name` (default: theirs as held), or when I don't hold their profile a short one:
-        @site here, @name@their.server, or a short tag (`coulomb.mentions.short_name`)."""
+        @site here, @name@their.server, or a short tag (`coulomb.mentions.short_name`); as the
+        app shows it to me (`App.shown`: my petname for them, a tag where names read alike)."""
         name = self.name(owner) if name is None else name
         if name != core_mentions.stand_in(owner):
-            return name
-        return core_mentions.short_name(owner, name, self.local_name,
-                                        lambda iid: self.engine.get("microblog.location@1", iid), self.here)
+            return self.host.shown(owner, name)
+        return self.host.shown(owner, core_mentions.short_name(
+            owner, name, self.local_name, lambda iid: self.engine.get("microblog.location@1", iid), self.here))
 
     # --- build and publish ----------------------------------------------------------------
 

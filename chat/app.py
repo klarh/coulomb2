@@ -433,7 +433,7 @@ class Chat:
         self.repo.dm.save()
 
     def _unopened(self, x: dict) -> dict:
-        who = "you" if x["from"] == self.me else (self.host.name(x["from"]) or "someone")
+        who = "you" if x["from"] == self.me else (self.host.shown(x["from"]) or "someone")
         why = "couldn't be opened" if x["inner"].get("why") == "expired" else "couldn't be opened yet"
         return {"id": x["id"], "at": x["at"], "notice": f"A message from {who} {why}", "unopened": True}
 
@@ -451,12 +451,12 @@ class Chat:
                "handles": {} if x.get("deleted") else
                {h: identity_text(i) for h, i in core_mentions.at_map(x["inner"], text).items()},
                "squares": {} if x.get("deleted") else square_refs.shown(x["inner"]),
-               "reactions": {k: {"n": len(v), "mine": self.me in v, "names": [self.host.name(i) or "someone" for i in v]}
+               "reactions": {k: {"n": len(v), "mine": self.me in v, "names": [self.host.shown(i) or "someone" for i in v]}
                              for k, v in x["reactions"].items()},
                "reply": None}
         r = x.get("reply_to")
         if r is not None:
-            out["reply"] = {"ref": r.get("ref"), "name": "You" if r["from"] == self.me else self.host.name(r["from"]),
+            out["reply"] = {"ref": r.get("ref"), "name": "You" if r["from"] == self.me else self.host.shown(r["from"]),
                             "text": preview(r)}
         elif isinstance(x["inner"].get("reply"), bytes):
             out["reply"] = {"ref": x["inner"]["reply"], "name": "", "text": "a message not on this device"}
@@ -471,13 +471,20 @@ class Chat:
             return "message deleted"
         return x["inner"].get("text", "") or ("an image" if x["inner"].get("embeds") else "")
 
+    def known_people(self) -> list[bytes]:
+        """Whom I've a conversation with (`coulomb.petnames`: names that read alike are tagged)."""
+        try:
+            return [c for c, _ in self.history.conversations() if isinstance(c, bytes)]
+        except Exception:  # noqa: BLE001 -- a device without its messaging keys yet: nobody
+            return []
+
     def conversations(self) -> list[dict]:
         """[{"peer", "name", "at", "last", "unread"}], newest first (1:1 conversations)."""
         out, h = [], self.history
         for conv, at in h.conversations():
             if not isinstance(conv, bytes):
                 continue
-            out.append({"peer": conv, "name": self.host.name(conv) or "", "at": at, "last": self._last(conv),
+            out.append({"peer": conv, "name": self.host.shown(conv) or "", "at": at, "last": self._last(conv),
                         "unread": h.unread(conv),
                         "request": conv not in self.host.follows.following() and h.request(conv)})
         return out
@@ -500,19 +507,19 @@ class Chat:
             if t == MESSAGE:
                 out.append({**self._shown(x), "via": x.get("via", "published"), "request": bool(x.get("request"))})
             elif t == RESET:
-                name = self.host.name(iid)
+                name = self.host.shown(iid)
                 who = ("This device" if x.get("wid") == self.repo.keys.get("wid") else "Your other device") \
                     if x["from"] == self.me else (f"{name}'s device" if name else "Their device")
                 out.append({"id": x["id"], "at": x["at"], "notice": f"{who} started a new session"})
             elif t == "coulomb.report@1":  # (C.A.6: to a labeler or moderator)
-                who = "You" if x["from"] == self.me else (self.host.name(iid) or "They")
+                who = "You" if x["from"] == self.me else (self.host.shown(iid) or "They")
                 what = "an account" if len(x["inner"].get("subject") or b"") <= 33 else "a post"
                 note = f": {x['inner']['note']}" if x["inner"].get("note") else ""
                 out.append({"id": x["id"], "at": x["at"],
                             "notice": f"{who} reported {what} ({x['inner'].get('reason', '')}){note}"})
             elif t == "coulomb.dm-device@1":
                 out.append({"id": x["id"], "at": x["at"],
-                            "notice": f"{self.host.name(iid) or 'they'} added a device ({x['inner'].get('label', '')})"})
+                            "notice": f"{self.host.shown(iid) or 'they'} added a device ({x['inner'].get('label', '')})"})
             elif t == UNOPENED:
                 out.append(self._unopened(x))
             elif t in (GROUP, MLS_WELCOME):
@@ -639,7 +646,7 @@ class Chat:
 
     def _members_notice(self, inner: dict) -> str:
         def names(ids):
-            return ", ".join(self.host.name(i) or "someone" for i in ids if i != self.me)
+            return ", ".join(self.host.shown(i) or "someone" for i in ids if i != self.me)
 
         added, removed = inner.get("added", []), inner.get("removed", [])
         parts = []

@@ -57,7 +57,7 @@ def _plain_when(ms):
 
 def _line(app: App, e, indent: str = "") -> str:
     rec = e.record or {}
-    head = f"{indent}{app.name(e.owner)} · {_plain_when(e.created)}"
+    head = f"{indent}{app.shown_name(e.owner)} · {_plain_when(e.created)}"
     if rec.get("type", "").endswith("repost@1"):
         from .schema import first_oid
 
@@ -116,7 +116,7 @@ def cmd_unfollow(args):
 def cmd_following(args):
     app = _app(args)
     for iid, locs in app.following().items():
-        print(f"{app.name(iid)}  {identity_text(iid)}  {' '.join(locs)}")
+        print(f"{app.shown_name(iid)}  {identity_text(iid)}  {' '.join(locs)}")
 
 
 def cmd_sync(args):
@@ -125,7 +125,7 @@ def cmd_sync(args):
         status = "unchanged" if r.unchanged else (
             f"+{len(r.added)} ~{len(r.updated)} -{len(r.deleted)}"
             + (f" ({len(r.unavailable)} unavailable)" if r.unavailable else ""))
-        print(f"{app.name(iid)}: {status}")
+        print(f"{app.shown_name(iid)}: {status}")
 
 
 def cmd_timeline(args):
@@ -144,7 +144,7 @@ def cmd_notifications(args):
             t = app.store.entity(n.target)
             what = f": “{((t.record or {}).get('text', '') if t else '')[:60]}”"
         text = (n.entity.record or {}).get("text")
-        print(f"{app.name(n.entity.owner)} {verbs[n.kind]}{what}" + (f"\n  {text[:200]}" if text else ""))
+        print(f"{app.shown_name(n.entity.owner)} {verbs[n.kind]}{what}" + (f"\n  {text[:200]}" if text else ""))
 
 
 def cmd_thread(args):

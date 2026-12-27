@@ -83,6 +83,7 @@ class Directory:
             repo = Repo.open(self.dir) if Repo.has_keys(self.dir) else \
                 Repo.new(self.dir, [where], label="directory")[0]
             self.app = App(repo, self.fetcher)
+            self.app.host.personal = False  # (what everyone reads here: no one's petnames, no tags by who it follows)
             self.app.local_name = self.host.site_name  # (someone here: @name, when their profile isn't read yet)
             self.app.here = urllib.parse.urlsplit(self.host.sites_url).hostname
             if self.with_gallery:

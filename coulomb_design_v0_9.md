@@ -938,13 +938,11 @@ The remaining selective cold-sync requests are almost all one object fetch per m
 
 The app needed no app-specific index. Replies, quotes, mentions, tags, likes, reposts and follows are all `links` relations, and feeds are `time` ranges. That is evidence the two generic core indexes are the right primitives.
 
-**Still not implemented:**
-- HTTP range reads;
-- a GitHub-API publish target (use `GitTarget` and push);
-- node packs for `full` views;
-- passphrase-protected key storage;
-- recovery-key rotation;
-- encrypted messages.
+**Since built:** a GitHub-API publish target (`transport.GitHubTarget`), node packs for `full`
+views (`pack`: view snapshots and deltas), passphrase-protected key storage (`coulomb.vault`),
+recovery-key rotation (C.P.2's pre-rotated policies) and encrypted messages (C.B).
+
+**Still not implemented:** HTTP range reads.
 
 ## C.F — Files as the source of truth; work proportional to change
 
@@ -3812,8 +3810,9 @@ Built so far:
   spaces, `CircleChats.joined()` lists group chats and private rooms).
 
 Not built yet: **5** (the log service); MLS and static groups as circles (records sealed by
-`mls.encrypt` or pairwise slots inside a circle's envelope, one roster); rooms in the web chat's UI
-beyond the default one.
+`mls.encrypt` or pairwise slots inside a circle's envelope, one roster). The web chat has a
+circle's rooms as tabs above its chat, and makes new ones, private or not (`web_chat`'s
+`new-room` page).
 
 ### C.G.10 Open
 
@@ -5443,9 +5442,32 @@ doesn't look up a handle still being typed at the end of the draft.
 - `[text](@handle)` shows its handle on hover. When the text itself reads as a handle
   that isn't the real one (`[@alice](@mallory)`), the real one is shown beside it.
 
+### C.N.1 Petnames and the short ID tag (built, 2026-12-27)
+
+**Petnames.** What I call someone is mine alone: a `coulomb.petname@1` record (`{"who", "name"}`,
+at most 64 characters, one line) sealed in the own box, so every device of mine has it and
+nobody else can read it (`coulomb/petnames.py`). Two of mine can't read the same, and I can't
+name myself. It's set from a person's page in every part (social, gallery, chat's info page:
+"You call them", with "Their name" beside it once set), and cleared by saving it empty.
+
+**Where it shows.** `App.shown(iid, name)` is what the app shows me for someone: my petname for
+them, else their name. Every part's names for people go through it: the microblog's
+`shown_name` and `stranger_name` (cards, threads, profiles, notifications, circles' and squares'
+posts, the people I follow), chat's (the list of chats, messages, reactions, replies, notices,
+group and room members), the gallery's (pictures, comments, its person pages), the people list,
+and what @ offers while writing. What another reader drew for me (the server's directory:
+someone's page, a thread, Everyone) is named as I'd name it (`with_mine`). It's never in what's
+published: the site's pages are drawn from people's own names, and a mention inserts their own
+name. A server's directory, which nobody reads as theirs, has `personal` off: no petnames, no tags.
+
+**The short ID tag.** A name shown for someone is followed by their `short_id` when it reads as
+someone else's I know (`handles.skeleton`: case, accents and common look-alikes folded), or when
+it mixes scripts. "Someone I know" is whoever I follow, have a conversation with (chat's
+`known_people`) or have a petname for, by that and by their own name, and me. So a stranger
+who calls themselves after a friend, by the friend's own name or by mine for them, is shown
+tagged; two people I follow who share a name are both tagged; a petname is never tagged.
+
 **Left for later:**
-- petnames (what I call you, kept on my device);
-- the short ID tag shown when two people share a name;
 - safety words;
 - devices other than a server's: no network lookups yet, so mentions by handle there go
   through the people the app knows only.

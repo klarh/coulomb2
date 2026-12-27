@@ -362,7 +362,7 @@ class MicroblogAPI:
     def labelers(self) -> list[dict]:
         """[{"identity", "name", "location", "actions"}]: whose labels I apply."""
         app = self.app
-        return [{"identity": identity_text(i), "name": app.name(i), "location": (v["locations"] or [""])[0],
+        return [{"identity": identity_text(i), "name": app.shown_name(i), "location": (v["locations"] or [""])[0],
                  "actions": v["actions"]} for i, v in app.labelers().items()]
 
     @api(needs="follow")
@@ -410,7 +410,7 @@ class MicroblogAPI:
             for x in h.messages(conv):
                 inner = x["inner"]
                 if inner.get("type") == REPORT and x["from"] != self.app.me and isinstance(inner.get("subject"), bytes):
-                    out.append({"from": identity_text(x["from"]), "name": self.app.name(x["from"]), "at": x["at"],
+                    out.append({"from": identity_text(x["from"]), "name": self.app.shown_name(x["from"]), "at": x["at"],
                                 "subject": _subject_text(inner["subject"]), "reason": str(inner.get("reason", "")),
                                 "note": str(inner.get("note", ""))})
         return sorted(out, key=lambda r: r["at"], reverse=True)
@@ -426,6 +426,6 @@ class MicroblogAPI:
         out = []
         for e in app.timeline(n):
             rec = e.record or {}
-            out.append(Post(object_text(e.id), app.name(e.owner), e.created or 0,
+            out.append(Post(object_text(e.id), app.shown_name(e.owner), e.created or 0,
                             str(rec.get("text", "↻ repost")), e.owner == app.me))
         return out

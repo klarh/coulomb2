@@ -31,6 +31,7 @@ from .webpage import (
     _e,
     _iid,
     _n,
+    _pet,
     _text,
     button,
     copyable,
@@ -42,6 +43,7 @@ from .webpage import (
     nav_link,
     new_tool,
     person_tabs,
+    petname_rows,
     pics_alts,
     pics_button,
     pics_list,
@@ -1103,7 +1105,8 @@ class Social(Part):
                 f"<div><h2>{_e(prof['name'])}</h2>"
                 + (f"<p class=bio>{_e(prof['bio'])}</p>" if prof["bio"] else "") + "</div></div>"
                 + f"<dl class=whereabouts><dt>ID</dt><dd>{copyable(ident)}</dd>"
-                + (f"<dt>Publishes to</dt><dd><ul class=plain>{where}</ul></dd>" if where else "") + "</dl>"
+                + (f"<dt>Publishes to</dt><dd><ul class=plain>{where}</ul></dd>" if where else "")
+                + (petname_rows(sess, ident, *_pet(acct, ident), base) if iid != me else "") + "</dl>"
                 + f"<div class=profile-acts>{acts}</div></section>{tabs}")
         return head + body
 
@@ -1280,7 +1283,7 @@ def square_people_html(acct, sess, sid: str) -> str:
         return out
 
     owner = (f"<li><a href='/app/people/{urllib.parse.quote(info['owner'])}'>"
-             f"{_e(acct.p.app.name(_iid(info['owner'])) or short_text(info['owner']))}</a> "
+             f"{_e(acct.p.app.shown_name(_iid(info['owner'])) or short_text(info['owner']))}</a> "
              "<span class=muted>owner</span></li>")
     team = "".join(f"<li>{who(m)} <span class=muted>{'admin' if m['admin'] else 'moderator'}</span> {tools(m, True)}</li>"
                    for m in info["mods"])

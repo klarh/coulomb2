@@ -691,12 +691,12 @@ class Gallery:
 
     def _stranger_name(self, owner: bytes, locs=()) -> str:
         mb = self._microblog()
-        return mb.stranger_name(owner, locs) if mb is not None else self.host.name(owner)
+        return mb.stranger_name(owner, locs) if mb is not None else self.host.shown(owner)
 
     def _name(self, owner: bytes) -> str:
         """Theirs, or a short one when their profile isn't held (microblog's `shown_name`)."""
         mb = self._microblog()
-        return mb.shown_name(owner) if mb is not None else self.host.name(owner)
+        return mb.shown_name(owner) if mb is not None else self.host.shown(owner)
 
     def _lookups(self):
         from coulomb.sync import LookupCache

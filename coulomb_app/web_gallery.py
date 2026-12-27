@@ -53,6 +53,7 @@ from .webpage import (
     _back,
     _e,
     _iid,
+    _pet,
     _text,
     button,
     copyable,
@@ -60,6 +61,7 @@ from .webpage import (
     gear,
     nav_link,
     person_tabs,
+    petname_rows,
     pics_alts,
     pics_button,
     pics_list,
@@ -871,7 +873,8 @@ class Gallery(Part):
         grid = note + grid
         head = (f"<section class='profile{' unchecked' if warn else ''}'><div class=who>{_avatar(who, ident, 56)}<div><h2>{_e(who['name'])}</h2>"
                 + (f"<p class=bio>{_e(who['bio'])}</p>" if who.get("bio") else "") + "</div></div>"
-                + f"<dl class=whereabouts><dt>ID</dt><dd>{copyable(ident)}</dd></dl>"
+                + f"<dl class=whereabouts><dt>ID</dt><dd>{copyable(ident)}</dd>"
+                + (petname_rows(sess, ident, *_pet(acct, ident), base) if not who["me"] else "") + "</dl>"
                 + f"<div class=profile-acts>{acts}</div></section>{tabs}")
         return head + grid
 

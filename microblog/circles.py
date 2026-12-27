@@ -401,13 +401,13 @@ class CirclePosts:
         quote = first_oid(inner, "quote")
         av = app._avatar_id(author)
         out = {"id": object_text(eid), "owner": identity_text(author), "state": "ok", "mine": author == me,
-               "url": None, **look_mod.written_fields(inner), "name": app.name(author), "created": r["created"] or 0,
+               "url": None, **look_mod.written_fields(inner), "name": app.shown_name(author), "created": r["created"] or 0,
                "avatar": object_text(av) if av else None,
                "edited": r.get("edited") not in (None, r["created"]), "text": inner.get("text") or "",
                "tags": [t for t in link_targets(inner, "tag") if isinstance(t, str)], "at": {h: identity_text(i) for h, i in at_map(inner).items()},
                "squares": {k: [object_text(r), site] for k, (r, site) in square_refs.of(inner).items()},
                "reply_to": object_text(parent) if parent else None,
-               "reply_name": app.name(owner_of(parent)) if parent else None,
+               "reply_name": app.shown_name(owner_of(parent)) if parent else None,
                "embeds": [{**look_mod.embed_fields(m), "id": object_text(m["id"]), "held": True}
                           for m in inner.get("embeds") or [] if isinstance(m, dict) and isinstance(m.get("id"), bytes)],
                "quote": self.card(quote, idx, True, viewer) if quote and not nested and quote in idx["posts"]

@@ -361,7 +361,18 @@ class Profile(ChatAPI, MicroblogAPI, GalleryAPI):
         can be fetched)}."""
         p = self.app.host.profiles.get(identity)
         return {"name": p["name"], "bio": p["bio"], "identity": identity_text(identity),
-                "avatar": object_text(p["picture"]) if p["picture"] else None, "index": p["index"]}
+                "avatar": object_text(p["picture"]) if p["picture"] else None, "index": p["index"],
+                "petname": self.app.host.petnames.get(identity)}
+
+    @api(read_only=True, needs="read-private")
+    def petname(self, identity: IdentityId) -> str | None:
+        """What I call `identity` (`coulomb.petnames`: mine alone, never published), or None."""
+        return self.app.host.petnames.get(identity)
+
+    @api(needs="follow")
+    def set_petname(self, identity: IdentityId, name: str | None = None):
+        """Call `identity` `name` in everything the app shows me (None or "": by their own name)."""
+        self.app.host.petnames.set(identity, name.strip() if name and name.strip() else None)
 
     @api(needs="post")
     def set_profile(self, name: str | None = None, bio: str | None = None, avatar: str | None = None,
@@ -1130,7 +1141,7 @@ class Profile(ChatAPI, MicroblogAPI, GalleryAPI):
         rec = r.room(rid) or {}
         if rec and not rec.get("square"):
             raise ValueError("that's a room, not a square")
-        me, name = self.repo.iid, self.app.name
+        me, name = self.repo.iid, self.app.shown_name
 
         def who(iids, admins=()):
             return sorted(({"identity": identity_text(i), "name": name(i) or "", "admin": i in admins} for i in iids),
@@ -1226,7 +1237,7 @@ class Profile(ChatAPI, MicroblogAPI, GalleryAPI):
         """{"id", "name", "kind", "status", "rotate", "me_admin", "members": [{"identity", "name", "admin", "me"}]}."""
         r = self.repo.circles.roster(_cid(cid))
         admins, app = set(r["admins"]), self.app
-        members = [{"identity": identity_text(i), "name": app.name(i) or "", "admin": i in admins, "me": i == app.me}
+        members = [{"identity": identity_text(i), "name": app.shown_name(i) or "", "admin": i in admins, "me": i == app.me}
                    for i in r["members"]]
         members.sort(key=lambda m: (not m["admin"], m["name"].lower(), m["identity"]))
         return {"id": cid, "name": r["name"], "kind": r["kind"], "status": r["status"], "rotate": r["rotate"],
@@ -1261,7 +1272,7 @@ class Profile(ChatAPI, MicroblogAPI, GalleryAPI):
         """[{"id", "name", "identity", "by"}]: circles I was added to and can't see yet."""
         have = {c["id"] for c in self.circles(None)}
         return [{"id": cid, "name": v["name"], "identity": identity_text(v["from"]),
-                 "by": self.app.name(v["from"]) or ""}
+                 "by": self.app.shown_name(v["from"]) or ""}
                 for cid, v in self.repo.dm.st.get("circle_invites", {}).items() if cid not in have]
 
     @api(needs="message")

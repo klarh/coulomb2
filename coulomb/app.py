@@ -39,6 +39,7 @@ from . import keep, layout, reading
 from .box import BoxError
 from .follows import Follows
 from .ids import identity_text
+from .petnames import Petnames
 from .profiles import Profiles
 from .repo import Repo
 from .sync import subscriptions
@@ -58,6 +59,8 @@ class App:
         self.aggregator: dict | None = None
         self.follows = Follows(self)
         self.profiles = Profiles(self)
+        self.petnames = Petnames(self)  # (not a part: it says what the app shows, not what they're called)
+        self.personal = True  # (False: an app no one person reads, such as a server's directory: no petnames, tags)
         self.parts: list = [repo.circles, self.follows, self.profiles]
 
     # --- parts ------------------------------------------------------------------------------
@@ -107,6 +110,14 @@ class App:
                 if got:
                     return got
         return identity_text(iid)[:12]
+
+    def shown(self, iid: bytes, name: str | None = None) -> str:
+        """What the app shows me for `iid` (`name`: what it'd show otherwise; default their name):
+        my petname for them, else their name, tagged when it reads as someone else's I know
+        (`coulomb.petnames`). Never for what's published: the site draws people as they call
+        themselves."""
+        name = self.name(iid) if name is None else name
+        return self.petnames.shown(iid, name) if self.personal else name
 
     @property
     def readers(self) -> list:

@@ -1385,6 +1385,7 @@ class Web:
             "notify/test": (lambda: self.notifier.test(acct, form.get("endpoint", "")), None),
             "follow": (lambda: p().follow(*self._who(form)), "Following."),
             "unfollow": (lambda: p().unfollow(form["identity"]), "Unfollowed."),
+            "petname": (lambda: p().set_petname(form["identity"], form.get("name") or None), "Saved."),
             "devices/code": (lambda: self._make_code(acct, sess, form), None),
             "devices/trust": (lambda: self.set_server_trust(acct, form.get("level", "")), "Saved."),
             "devices/cancel": (lambda: self._cancel_code(acct, sess), "Code cancelled."),
@@ -2521,6 +2522,7 @@ class Web:
                                 if q or after else "")
         message = (lambda ident: f"<a href='/app/messages/{urllib.parse.quote(ident)}'>Message</a>") \
             if self.has("chat") else (lambda ident: "")
+        shown, pets = p.app.host.shown, p.app.host.petnames  # (what I call them, tags: coulomb.petnames)
         cards = []
         for x in got:
             ident = identity_text(x["iid"])
@@ -2531,7 +2533,8 @@ class Web:
             else:
                 acts = button(sess, "follow", "Follow", here, "primary", identity=ident,
                               location=self.host.site_url(x["name"])) + message(ident)
-            cards.append(person_card(ident, self.person_href(x["name"], ident), x["called"], x["name"],
+            called = shown(x["iid"], x["called"]) if x["called"] else pets.get(x["iid"]) or ""
+            cards.append(person_card(ident, self.person_href(x["name"], ident), called, x["name"],
                                      x["bio"], x["avatar"], acts))
         box, listed = people_box(q), people_list(cards, q, after, more)
         elsewhere = "".join(
