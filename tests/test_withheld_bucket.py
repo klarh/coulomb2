@@ -192,7 +192,10 @@ def test_a_stand_in_goes_with_its_pack(bucketed):
     host, mod = s.roles["/host"], s.roles["/host"].mod
     bad = parse_object(_page(s, "the bad post")[len("post/"):-len(".html")])
     good = parse_object(_page(s, "hello world")[len("post/"):-len(".html")])
-    d, pack = make_pack([("record", host._file("alice", layout.obj(o))) for o in (bad, good)])
+    # (a blob of its own beside the records, so its stand-in is no pack the site wrote itself: when the
+    # two posts went out in two rounds, the site's first pack held "hello world" alone, the same bytes)
+    d, pack = make_pack([("record", host._file("alice", layout.obj(o))) for o in (bad, good)]
+                        + [("blob", b"only in this test's pack")])
     entry = {"d": d, "size": len(pack), "view": "mine", "kind": "records", "first": min(bad, good), "last": max(bad, good)}
     site = host.kv.getc(host.NS, "site/alice")
     for path, data in ((pack_path(d), pack), (CATALOG, make_catalog([entry]))):
