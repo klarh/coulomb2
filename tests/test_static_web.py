@@ -823,3 +823,32 @@ def test_a_second_browser_joins_a_github_pages_identity_by_pasting(tmp_path, mon
     assert "Let laptop" not in get(restarted("a"), "/app/settings/devices")
     post(a2, "post", text="from the second browser")
     assert b"from the second browser" in gh.files()["index.html"]
+
+
+def test_a_waiting_browser_starts_over(tmp_path):
+    """A join that won't finish (its code gone, the other device changed): "Start over" forgets
+    this browser's half, and a new code works."""
+    gh = FakeGitHub(repo="alice/alice.github.io")
+    loc = "https://alice.github.io/"
+
+    class Web:
+        log: typing.ClassVar[list] = []
+
+        def get(self, url, mutable=False):
+            return gh.files().get(url[len(loc):]) if url.startswith(loc) else None
+
+    a = browser(tmp_path / "a", Web(), github=Net(gh))
+    post(a, "setup/create", name="Alice", repo=gh.repo, branch="gh-pages", token="t", location=loc,
+         passphrase=PASS, again=PASS)
+    post(a, "devices/code", back="/app/settings/devices")
+    phone = browser(tmp_path / "phone", Web(), github=Net(gh))
+    page = post(phone, "setup/join", code=a.sess.pairing["code"], label="phone", passphrase=PASS, again=PASS)
+    assert "action=/app/setup/forget" in page
+    post(a, "devices/cancel", back="/app/settings/devices")  # (that code's gone: it can't finish)
+    phone = browser(tmp_path / "phone", Web(), github=Net(gh))
+    post(phone, "setup/unlock", passphrase=PASS)
+    page = post(phone, "setup/forget")
+    assert phone.state() == "new" and "Add this browser to my identity" in page
+    post(a, "devices/code", back="/app/settings/devices")
+    page = post(phone, "setup/join", code=a.sess.pairing["code"], label="phone", passphrase=PASS, again=PASS)
+    assert "Waiting for your other device" in page and phone.state() == "waiting"

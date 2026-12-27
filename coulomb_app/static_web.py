@@ -647,6 +647,12 @@ class StaticWeb(Web):
         if what == "unlock":
             c.unlock(form.get("passphrase", ""))
             return 303, {"Location": _back(form)}, b""  # (the page that was opened)
+        if what == "forget":  # (a join that won't finish: this browser's half of it gone, to start over)
+            if st == "waiting":
+                acct = self.accounts.pop("me", None)
+                c.remove_identity(acct.pid if acct else c.overview()["active"])
+                self.joining = None
+            return 303, {"Location": "/app/"}, b""
         if st != "new":
             return 303, {"Location": "/app/"}, b""
         passphrase = form.get("passphrase", "")
@@ -820,7 +826,9 @@ class StaticWeb(Web):
             req = ("" if j.get("sent", True) else
                    f"<p>Paste this on your other device:</p>{copyable(j.get('request', ''), 'textarea')}")
             return (flash + "<h2>Waiting for your other device</h2><p>Approve this browser there; check it shows "
-                    f"the same:</p>{words}{req}<p class=muted data-wait=device>Waiting…</p>")
+                    f"the same:</p>{words}{req}<p class=muted data-wait=device>Waiting…</p>"
+                    f"<form method=post action=/app/setup/forget data-confirm='Start over? This browser forgets "
+                    f"this attempt.'>{csrf(sess)}<button>Start over</button></form>")
         pw = ("<label>Passphrase <input name=passphrase type=password minlength=8 autocomplete=new-password "
               "required></label><label>Again <input name=again type=password minlength=8 "
               "autocomplete=new-password required></label>")
