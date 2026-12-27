@@ -197,8 +197,9 @@ def fetch_object(fetcher: Fetcher, base: str, oid: bytes, kind: str, max_size: i
         data = packed_record(fetcher, base, oid)  # older records live in record packs only
     if data is None or len(data) > max_size:
         return None
-    if object_id(owner, kind, data) != oid:
-        raise SyncError(f"object bytes do not match id at {base + layout.obj(oid)}")
+    if object_id(owner, kind, data) != oid:  # (what came, to tell a cut or changed copy from another file)
+        raise SyncError(f"object bytes do not match id at {base + layout.obj(oid)} "
+                        f"({len(data)} bytes, starting {data[:8].hex(' ')})")
     return data
 
 
