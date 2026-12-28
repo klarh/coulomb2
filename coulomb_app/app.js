@@ -641,13 +641,21 @@
     if (!tabHeld) lastSync();
   });
 
-  // Home's order menu: closed by a click elsewhere, or Escape.
+  // Home's order menu, a post's ⋯: closed by a click elsewhere, or Escape.
   document.addEventListener("click", ev => {
-    for (const d of $$("details.order[open]")) if (!d.contains(ev.target)) d.open = false;
+    for (const d of $$("details.order[open], details.more[open]")) if (!d.contains(ev.target)) d.open = false;
   });
   document.addEventListener("keydown", ev => {
-    if (ev.key === "Escape") for (const d of $$("details.order[open]")) d.open = false;
+    if (ev.key === "Escape") for (const d of $$("details.order[open], details.more[open]")) d.open = false;
   });
+  // a ⋯ near the left edge opens rightwards (else leftwards, off the page)
+  document.addEventListener("toggle", ev => {
+    const d = ev.target;
+    if (!d.matches || !d.matches("details.more") || !d.open) return;
+    d.classList.remove("left");
+    const m = d.querySelector(".more-menu");
+    if (m && m.getBoundingClientRect().left < 0) d.classList.add("left");
+  }, true);
   // (page.js: this page again, from the browser's device; what's new, after it syncs)
   window.coulombApp = {redraw: () => go(new URL(location.href), false), refresh: () => refresh(), badge: n => badge(n)};
 

@@ -59,6 +59,7 @@ from .webpage import (
     copyable,
     csrf,
     gear,
+    more_menu,
     nav_link,
     person_tabs,
     petname_rows,
@@ -675,7 +676,8 @@ class Gallery(Part):
                     f"<a href='{_e(person_href(c['owner']))}'>{_e(c['name'])}</a></span> "
                     f"<span class=muted>{stamp(c['created'])}{' · edited' if c.get('edited') else ''}</span>{team_hid}{text}"
                     f"{self._reactions(acct, sess, ci, c['reactions'], here, cid, can=not far)}"
-                    f"<div class=muted>{' '.join(acts)}</div>"
+                    f"<div class=muted>{' '.join(acts[:1] if top and not far else [])}"
+                    f"{more_menu(acts[1:] if top and not far else acts)}</div>"
                     + (f"<div class=g-replies>{subs}{form}</div>" if subs or form else "") + "</div>")
 
         thread = "".join(comment(c, True) for c in v["thread"])
@@ -695,7 +697,7 @@ class Gallery(Part):
         return (self._tabs(acct, "circles" if circle else "-") + step
                 + f"<article class=g-photo><p>{who}</p>{note}{body}"
                 f"{self._reactions(acct, sess, eid, v['reactions'], here, cid)}"
-                f"<div class='acts muted'>{' '.join(tools)}</div></article>"
+                f"<div class='acts muted'>{more_menu(tools)}</div></article>"
                 f"<section class=replies-section><h2 class=replies-head>"
                 f"{render.plural(v['comments'], 'comment', 'comments') if v['comments'] else 'Comments'}</h2>"
                 f"{thread}{self._comment_form(sess, eid, here) if not sq or sq.get('joined') else ''}</section>"

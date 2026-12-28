@@ -40,6 +40,7 @@ from .webpage import (
     link_button,
     link_fields,
     media_src,
+    more_menu,
     nav_link,
     new_tool,
     person_tabs,
@@ -1529,6 +1530,7 @@ class Links(render.Links):
             acts.append(button(sess, "unrepost" if c.get("reposted") else "repost",
                                ("Reposted" if c.get("reposted") else "Repost") + _n(n.get("repost")), here, id=cid))
         acts.append(f"<a href='/app/quote/{urllib.parse.quote(cid)}'>Quote</a>")
+        shown, acts = acts, []  # (the rest: behind ⋯)
         page = self._public_page(c, sealed)
         if page:
             acts.append(f"<a href='{_e(page)}' rel=noopener target=_blank>Public page</a>")
@@ -1566,7 +1568,7 @@ class Links(render.Links):
                                        "Leave it out of your site and app (it isn't deleted: it's theirs; "
                                        "others can see that you hid it)"))
                 acts.append(button(sess, "hide-reply", "Hide in my app only", self.back, id=cid, app="1"))
-        return f"<div class=acts>{''.join(acts)}</div>"
+        return f"<div class=acts>{''.join(shown)}{more_menu(acts)}</div>"
 
     def _to_me(self, c: dict) -> bool:
         if self.acct is None or not c.get("reply_to") or c.get("mine"):

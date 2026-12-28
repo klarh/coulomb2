@@ -360,6 +360,9 @@ def _squares_on_the_web(server, html, re, Browser, card_of):
     # the owner's team: hide for everyone, and name bob a moderator from the people page
     _, page = a.get(f"/app/square/{sid}")
     assert "Hide for everyone" in card_of(page, pid) and "Ban" in card_of(page, pid)
+    shown, menu = card_of(page, pid).split("<details class=more>")  # (moderation: behind ⋯, not by Reply)
+    assert "Hide for everyone" in menu and ">Ban</button>" in menu and "Report" in menu
+    assert "Quote" in shown and "Repost" in shown and "Ban" not in shown and "Hide" not in shown
     a.post("/app/squares/hide", square=sid, id=pid, on="1", back=f"/app/square/{sid}")
     _, page = a.get(f"/app/square/{sid}")
     assert "hidden by its team" in card_of(page, pid) and "Show again" in card_of(page, pid)
@@ -419,6 +422,8 @@ def _squares_on_the_web(server, html, re, Browser, card_of):
     server.web.sync_all(wait=True)
     _, page = a.get(f"/app/gallery/p/{sqpic}")  # (its owner: the team's buttons)
     assert "Hide for everyone" in page and ">Ban</button>" in page
+    menu = page.split("<details class=more>")[1].split("</details>")[0]  # (the picture's: behind ⋯)
+    assert "Hide for everyone" in menu and ">Ban</button>" in menu
     a.post("/app/squares/hide", square=sid, id=sqpic, on="1", back=f"/app/gallery/p/{sqpic}")
     assert "hidden by its team" in a.get(f"/app/gallery/p/{sqpic}")[1]
     server.web.sync_all(wait=True)

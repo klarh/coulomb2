@@ -379,6 +379,15 @@ def button(sess, action: str, label: str, back: str, cls: str = "quiet", tip: st
             f"<input type=hidden name=back value='{_e(back)}'><button class='{cls}'{title}>{label}</button></form>")
 
 
+def more_menu(items: list[str]) -> str:
+    """What's done less often to a post (edit, delete, report, hide, ban…): behind a ⋯, out of the
+    way of a stray tap."""
+    if not items:
+        return ""
+    return ("<details class=more><summary title=More aria-label=More>⋯</summary><div class=more-menu>"
+            + "".join(items) + "</div></details>")
+
+
 def _avatar(c: dict, identity: str, size: int) -> str:
     """Someone's picture if this server holds it, else their identicon."""
     from coulomb.ids import parse_identity

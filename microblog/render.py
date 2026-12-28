@@ -579,6 +579,19 @@ details.add-react{display:inline-block;position:relative}
 details.add-react>summary{list-style:none;padding:0 .5rem;line-height:1.6rem;border-radius:1rem;font-size:.85rem;
 border:1px dashed var(--line);color:var(--muted)}
 details.add-react>summary::-webkit-details-marker{display:none}
+details.more{display:inline-block;position:relative}
+details.more>summary{list-style:none;padding:0 .55rem;line-height:1.6rem;border-radius:1rem;color:var(--muted)}
+details.more>summary::-webkit-details-marker{display:none}
+details.more>summary:hover,details.more[open]>summary{color:var(--fg);background:var(--card)}
+.more-menu{position:absolute;right:0;top:100%;z-index:5;display:flex;flex-direction:column;min-width:11rem;
+padding:.3rem;background:var(--bg);border:1px solid var(--line);border-radius:.5rem;box-shadow:0 4px 16px #0003}
+details.more.left>.more-menu{right:auto;left:0}
+.more-menu form{margin:0;display:block}
+.more-menu button,.more-menu a{display:block;width:100%;box-sizing:border-box;text-align:left;margin:0;
+padding:.45rem .6rem;border:0;border-radius:.3rem;background:none;color:var(--fg);font:inherit;font-size:.95rem;
+white-space:nowrap}
+.more-menu button:hover,.more-menu a:hover{background:var(--card);text-decoration:none}
+.more-menu button.danger{color:var(--err);background:none}
 details.add-react[open]>.palette{position:absolute;z-index:2;left:0;top:1.9rem;background:var(--bg);
 border:1px solid var(--line);border-radius:.6rem;padding:.4rem;box-shadow:0 4px 16px #0003;width:15.5rem}
 .palette form{display:flex;flex-wrap:wrap;gap:.15rem}.palette button.quiet{font-size:1.25rem;padding:.1rem .25rem}
