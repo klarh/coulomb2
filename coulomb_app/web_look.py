@@ -87,7 +87,7 @@ def edit_images(images: list, own: list, img, feed: bool = False, place: bool = 
 
 def _shown(fields: str, folded: bool, open_: bool) -> str:
     fields = f"<div class=look-fields>{fields}</div>"
-    return f"<details class=look{' open' if open_ else ''}><summary>Look</summary>{fields}</details>" if folded else fields
+    return f"<details class=look{' open' if open_ else ''}><summary>Display options</summary>{fields}</details>" if folded else fields
 
 
 def feed_fields(hints: dict | None = None, folded: bool = True, kind: bool = True) -> str:
@@ -183,7 +183,7 @@ CSS = (
     "form.look-settings legend{font-size:.85rem;color:var(--muted)}"
     ".look-fields select{width:auto;margin:0}.look-fields label.check input{width:auto;display:inline;margin:0}"
     ".compose input.title{font-size:1.15rem;font-weight:600;margin-bottom:.4rem}"
-    ".compose-bar a.write{font-size:.9rem;align-self:center;margin-left:.6rem}"
+    ".compose-bar a.add-pics{text-decoration:none}"
     ".bar a.button{padding:.35rem .9rem;border-radius:.4rem;background:var(--accent);color:#fff}"
     ".bar a.button:hover{text-decoration:none;opacity:.9}"
     ".look-fields button[data-place]{font-size:.85rem}"

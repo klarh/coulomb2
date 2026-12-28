@@ -563,7 +563,7 @@ class Social(Part):
             "<option value=repost>Repost</option></select></label>")
         return (f"<form method=post action=/app/elsewhere class=compose>{csrf(sess)}"
                 f"<input type=hidden name=back value='{_e(back)}'>{fixed}"
-                "<textarea name=text data-mention rows=2 maxlength=5000 placeholder='Your reply (a repost needs none)'>"
+                "<textarea name=text data-mention rows=2 maxlength=5000 aria-label='Your reply (a repost needs none)' placeholder='Your reply (a repost needs none)'>"
                 f"</textarea><div class=compose-bar>{webmention_box(True)}<button>Post</button></div></form>")
 
     def _elsewhere(self, acct: Account, sess: Session) -> str:
@@ -605,7 +605,7 @@ class Social(Part):
                 card = self._card(x["card"], sess, here, nested=nested, acct=acct)
                 if nested:
                     card = f"<div class=quote>{card}</div>"
-            out.append(f"<section class=note><p>{who} {what} <span class=muted>{stamp(x['created'])}</span></p>"
+            out.append(f"<section class=note><p>{who} {what} <span class=muted>{stamp(x['created'], 'ago')}</span></p>"
                        f"{card}</section>")
         pager = (f"<nav class=pager><span></span><span><a href='/app/notifications?before={v['older'][1]}'>"
                  "older →</a></span></nav>" if v["older"] else "")
@@ -675,12 +675,13 @@ class Social(Part):
                          if v)
         return (f"<form method=post action=/app/post enctype=multipart/form-data class=compose id=compose data-outbox>"
                 f"{csrf(sess)}{hidden}"
-                f"<textarea name=text data-mention rows=3 maxlength=5000 placeholder=\"{_e(placeholder)}\">{_e(text)}</textarea>"
+                f"<textarea name=text data-mention rows=3 maxlength=5000 aria-label=\"{_e(placeholder)}\" placeholder=\"{_e(placeholder)}\">{_e(text)}</textarea>"
                 f"{link_fields(link) if about else ''}"
                 f"{pics_list()}{web_look.image_template(feed=True)}{'' if reply_to else web_look.feed_fields()}"
                 f"<div class=compose-bar>{pics_button()}{link_button(bool(link)) if about else ''}"
-                + ("" if reply_to else f"<a class=write href='/app/write"
-                   f"{'?circle=' + _e(circle) if circle else '?square=' + _e(square) if square else ''}'>Article</a>")
+                + ("" if reply_to else f"<a class='add-pics write' href='/app/write"
+                   f"{'?circle=' + _e(circle) if circle else '?square=' + _e(square) if square else ''}'>"
+                   f"{ICON['article']}<span>Article</span></a>")
                 + f"{'' if circle else self._wm_box(sess)}{preview_button(True)}"
                 f"<button>{'Reply' if reply_to else 'Post'}</button></div></form>")
 
@@ -744,7 +745,7 @@ class Social(Part):
                        for v, n in (("", "As written"), ("always", "Collapsed"), ("never", "Whole")))
         feature = (f"<label><input type=checkbox name=feature value=1{' checked' if cur.get('feature') else ''}> "
                    "Featured</label>") if mine else ""
-        return (f"<details class=present{' open' if cur else ''}><summary>On my pages</summary>"
+        return (f"<details class=present{' open' if cur else ''}><summary>Display on my site</summary>"
                 f"<form method=post action=/app/present class=look-settings>{csrf(sess)}"
                 f"<input type=hidden name=id value='{_e(eid)}'><input type=hidden name=back value='{_e(here)}'>"
                 f"<label>Long text <select name=collapse>{opts}</select></label>{feature}<button>Save</button>"
@@ -1194,7 +1195,7 @@ def circles_html(web, acct, sess, links: dict = CIRCLES) -> str:
             + (f"<ul class=circles>{rows}</ul>" if rows else "")
             + f"<form method=post action=/app/circles/create class=row>{csrf(sess)}"
             f"<input type=hidden name=back value='{_e(home)}'>"
-            f"<input name=name maxlength=100 required placeholder='New circle'><button>Create</button></form>")
+            f"<input name=name maxlength=100 required aria-label='New circle' placeholder='New circle'><button>Create</button></form>")
 
 
 def members_html(acct, sess, cid: str, links: dict = CIRCLES) -> str:
@@ -1230,7 +1231,7 @@ def members_html(acct, sess, cid: str, links: dict = CIRCLES) -> str:
                   f"<input type=hidden name=id value='{cid}'><input type=hidden name=back value='{here}'>"
                   + (f"<select name=pick><option value=''>Someone you follow…</option>{picks}</select>" if picks
                      else "")
-                  + "<input name=identity placeholder='or an identity (c1i…)'>"
+                  + "<input name=identity aria-label='Identity' placeholder='or an identity (c1i…)'>"
                   "<label><input type=checkbox name=history value=1 checked> sees earlier posts</label>"
                   "<label><input type=checkbox name=admin value=1> admin</label><button>Add</button></form>"
                   f"<h2>Key</h2><form method=post action=/app/circles/rotation class=row>{csrf(sess)}"
@@ -1300,12 +1301,13 @@ def squares_html(acct, sess) -> str:
             + (f"<h3>On this server</h3><ul class=circles>{found}</ul>" if found else "")
             + f"<form method=post action=/app/squares/create class=row>{csrf(sess)}"
             "<input type=hidden name=back value=/app/spaces>"
-            "<input name=name maxlength=80 required placeholder='New square'>"
-            "<input name=about maxlength=500 placeholder='What it’s about'>"
-            "<label><input type=checkbox name=listed value=1 checked> listed</label><button>Create</button></form>"
+            "<input name=name maxlength=80 required aria-label='New square' placeholder='New square'>"
+            "<input name=about maxlength=500 aria-label='What it’s about' placeholder='What it’s about'>"
+            "<label class=check><input type=checkbox name=listed value=1 checked> List it on this server</label>"
+            "<button>Create</button></form>"
             f"<form method=post action=/app/squares/join class=row>{csrf(sess)}"
             "<input type=hidden name=back value=/app/spaces>"
-            "<input name=code required placeholder='A square’s address (https://…#c1o…)'><button>Join</button></form>")
+            "<input name=code required aria-label='Square address' placeholder='A square’s address (https://…#c1o…)'><button>Join</button></form>")
 
 
 def square_people_html(acct, sess, sid: str) -> str:
@@ -1441,7 +1443,7 @@ class Links(render.Links):
         return self._can_cache
 
     def when(self, ms):
-        return stamp(ms) if ms is not None else ""
+        return stamp(ms, "ago") if ms is not None else ""
 
     def about(self, url: str, c: dict | None = None) -> str | None:
         circle = ((c or {}).get("circle") or {}).get("id")  # (a circle's post: the circle's posts on it)
@@ -1500,7 +1502,7 @@ class Links(render.Links):
         picks = "".join(f"<button class=quiet name=key value='{_e(k)}' title='React with {_e(k)}'>{_e(k)}</button>"
                         for k in quick)
         more = f"/app/emoji/{urllib.parse.quote(c['id'])}?" + urllib.parse.urlencode({"back": self._here(c)})
-        return (f"<details class=add-react><summary title='Add a reaction'>☺ +</summary><div class=palette>"
+        return (f"<details class=add-react><summary title='Add a reaction' aria-label='Add a reaction'>☺ +</summary><div class=palette>"
                 f"<form method=post action=/app/react>{hidden}{picks}</form>"
                 f"<form method=post action=/app/react class=custom>{hidden}"
                 f"<input name=custom maxlength={REACTION_MAX} required data-emoji-search autocomplete=off "
@@ -1517,7 +1519,7 @@ class Links(render.Links):
                      f"{csrf(sess)}"
                      f"<input type=hidden name=reply_to value='{_e(cid)}'>"
                      f"<input type=hidden name=back value='{_e(here)}'>"
-                     f"<textarea name=text data-mention rows=2 maxlength=5000 placeholder='Reply to {_e(c['name'])}'></textarea>"
+                     f"<textarea name=text data-mention rows=2 maxlength=5000 aria-label='Reply to {_e(c['name'])}' placeholder='Reply to {_e(c['name'])}'></textarea>"
                      f"{pics_list()}{web_look.image_template(feed=True)}"
                      f"<div class=compose-bar>{pics_button()}{preview_button(True)}<button>Reply</button></div>"
                      f"</form></details>")]

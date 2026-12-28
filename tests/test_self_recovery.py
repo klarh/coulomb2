@@ -116,7 +116,7 @@ def test_the_server_standing_in(tmp_path):
     try:
         a = Browser(s)
         page = a.get("/app/")[1]
-        assert "name=standin" in page and "The server can stand in for me" in page
+        assert "name=standin" in page and "Let this server reset my password" in page
         _, page = a.post("/app/signup", name="alice", display="Alice", password="correct horse", standin="1")
         mine = _key(page)
         alice = s.web.accounts["alice"]

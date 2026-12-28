@@ -451,7 +451,7 @@ class Gallery(Part):
         place = f"Add a caption for {name}" if circle else f"Post in {name}" if square else "Add a caption"
         return (f"<form method=post action=/app/gallery/post enctype=multipart/form-data class=compose id=compose "
                 f"data-outbox>{csrf(sess)}<input type=hidden name=back value='{_e(back)}'>"
-                f"<textarea name=text data-mention rows=2 maxlength=2200 placeholder='{_e(place)}'></textarea>"
+                f"<textarea name=text data-mention rows=2 maxlength=2200 aria-label='{_e(place)}' placeholder='{_e(place)}'></textarea>"
                 f"{pics_list()}{web_look.image_template()}{web_look.gallery_fields()}"
                 f"<div class=compose-bar>{pics_button(most=IMAGES_MAX)}{where}{preview_button_gallery()}"
                 "<button>Post</button></div></form>")
@@ -570,7 +570,7 @@ class Gallery(Part):
         picks = "".join(f"<button class=quiet name=key value='{_e(k)}' title='React with {_e(k)}'>{_e(k)}</button>"
                         for k in quick)
         more = f"{base_of(cid)}/emoji/{_q(eid)}?" + urllib.parse.urlencode({"back": back})
-        return (f"<details class=add-react><summary title='Add a reaction'>☺ +</summary><div class=palette>"
+        return (f"<details class=add-react><summary title='Add a reaction' aria-label='Add a reaction'>☺ +</summary><div class=palette>"
                 f"<form method=post action=/app/gallery/react>{hidden}{picks}</form>"
                 f"<form method=post action=/app/gallery/react class=custom>{hidden}"
                 f"<input name=custom maxlength={REACTION_MAX} required data-emoji-search autocomplete=off "
@@ -583,7 +583,7 @@ class Gallery(Part):
         return (f"<form method=post action=/app/gallery/comment class=compose data-outbox>{csrf(sess)}"
                 f"<input type=hidden name=on value='{_e(on)}'><input type=hidden name=back value='{_e(back)}'>{hidden}"
                 f"<textarea name=text data-mention rows=2 maxlength=2000 required{' autofocus' if reply_to else ''} "
-                f"placeholder='{'Write an answer' if reply_to else 'Add a comment'}'></textarea>"
+                f"aria-label='{'Write an answer' if reply_to else 'Add a comment'}' placeholder='{'Write an answer' if reply_to else 'Add a comment'}'></textarea>"
                 f"<div class=compose-bar>{preview_button_gallery()}"
                 f"<button>{'Answer' if reply_to else 'Comment'}</button></div></form>")
 
@@ -598,7 +598,7 @@ class Gallery(Part):
         here = f"{base_of(cid)}/p/{_q(eid)}"
         mod = v.get("moderation")
         who = (f"<a href='{_e(person_href(v['owner']))}'>{_e(v['name'])}</a> "
-               f"<span class=muted>{stamp(v['created'])}</span>" + (" · edited" if v.get("edited") else "")
+               f"<span class=muted>{stamp(v['created'], 'ago')}</span>" + (" · edited" if v.get("edited") else "")
                + (f" · <a href='{_e(base_of(cid))}'>🔒 {_e(circle['name'])}</a>" if circle else "")
                + (f" · <a href='{HOME}/square/{_e(sq['id'])}'>▢ {_e(sq['name'])}</a>" if (sq := v.get("square")) else ""))
         tools = []
@@ -674,7 +674,7 @@ class Gallery(Part):
                     text = f"<details class=warn><summary>{_e(_why(c))}</summary>{text}</details>"
             return (f"<div class=g-comment id='{anchor}'><span class=who>"
                     f"<a href='{_e(person_href(c['owner']))}'>{_e(c['name'])}</a></span> "
-                    f"<span class=muted>{stamp(c['created'])}{' · edited' if c.get('edited') else ''}</span>{team_hid}{text}"
+                    f"<span class=muted>{stamp(c['created'], 'ago')}{' · edited' if c.get('edited') else ''}</span>{team_hid}{text}"
                     f"{self._reactions(acct, sess, ci, c['reactions'], here, cid, can=not far)}"
                     f"<div class=muted>{' '.join(acts[:1] if top and not far else [])}"
                     f"{more_menu(acts[1:] if top and not far else acts)}</div>"

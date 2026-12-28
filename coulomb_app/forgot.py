@@ -122,7 +122,7 @@ class Forgot:
 
         return ("<div class=welcome><form class=card method=post action=/app/forgot><h2>Forgot your password?</h2>"
                 + (f"<p class=err>{_e(error)}</p>" if error else "")
-                + "<label>Site name <input name=name autocomplete=username autocapitalize=none required></label>"
+                + "<label>Username <input name=name autocomplete=username autocapitalize=none required></label>"
                 "<label>Message to the admins <textarea name=message maxlength=1000 "
                 "placeholder='Optional'></textarea></label><button>Ask</button></form>"
                 "<div class=card><button type=button data-passkey=login>Sign in with a passkey</button></div>"

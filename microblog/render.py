@@ -541,11 +541,11 @@ form.inline{display:inline}
 .compose{margin:.6rem 0}.compose button{margin-top:.4rem}
 .compose-bar{display:flex;align-items:center;justify-content:space-between;gap:.5rem;margin-top:.4rem}
 .compose-bar button{margin:0;min-height:2.5rem}
-label.add-pics{position:relative;display:inline-flex;align-items:center;gap:.4rem;margin:0;min-height:2.5rem;
+.add-pics{position:relative;display:inline-flex;align-items:center;gap:.4rem;margin:0;min-height:2.5rem;
 min-width:2.5rem;justify-content:center;padding:0 .8rem;border:1px solid var(--line);border-radius:1.25rem;
 color:var(--accent);cursor:pointer;user-select:none}
-label.add-pics:hover,label.add-pics:focus-within{border-color:var(--accent)}
-label.add-pics .icon{width:1.2rem;height:1.2rem}
+.add-pics:hover,.add-pics:focus-within{border-color:var(--accent)}
+.add-pics .icon{width:1.2rem;height:1.2rem}
 label.add-pics input{position:absolute;inset:0;width:100%;height:100%;opacity:0;cursor:pointer;margin:0;padding:0}
 label.add-pics.full{display:none}.sr{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
 label.add-link:has(input:checked){background:var(--chip-mine);border-color:var(--accent)}
@@ -580,7 +580,9 @@ details.add-react>summary{list-style:none;padding:0 .5rem;line-height:1.6rem;bor
 border:1px dashed var(--line);color:var(--muted)}
 details.add-react>summary::-webkit-details-marker{display:none}
 details.more{display:inline-block;position:relative}
-details.more>summary{list-style:none;padding:0 .55rem;line-height:1.6rem;border-radius:1rem;color:var(--muted)}
+details.more>summary{list-style:none;display:inline-flex;align-items:center;justify-content:center;
+min-width:2.25rem;min-height:2rem;border-radius:1rem;color:var(--muted);vertical-align:middle}
+details.more>summary .icon{width:1.15rem;height:1.15rem}
 details.more>summary::-webkit-details-marker{display:none}
 details.more>summary:hover,details.more[open]>summary{color:var(--fg);background:var(--card)}
 .more-menu{position:absolute;right:0;top:100%;z-index:5;display:flex;flex-direction:column;min-width:11rem;

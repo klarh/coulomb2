@@ -177,7 +177,7 @@ class Admin:
                 + (f"<input type=hidden name=report value='{_e(report)}'>" if report else "")
                 + "<input type=hidden name=back value='/app/admin'>"
                 f"<select name=action>{opts}</select>"
-                "<input name=reason maxlength=2000 required placeholder='Reason, for the author'>"
+                "<input name=reason maxlength=2000 required aria-label='Reason, for the author' placeholder='Reason, for the author'>"
                 f"{keep}<button>Decide</button></form>")
 
     def _author_action(self, iid: bytes) -> str:
@@ -212,7 +212,7 @@ class Admin:
                 f"<p>{_e(r['text'])}</p><div class=muted>{who}{contact}</div>{decide}"
                 f"<form method=post action=/app/admin/dismiss class=inline>{csrf(sess)}"
                 f"<input type=hidden name=id value='{_e(r['id'])}'><input type=hidden name=back value='/app/admin'>"
-                "<input name=note maxlength=500 placeholder=Note><button class=quiet>Dismiss</button></form></section>")
+                "<input name=note maxlength=500 aria-label=Note placeholder=Note><button class=quiet>Dismiss</button></form></section>")
         blocked = "".join(
             f"<tr><td><code>{b['source'][:8]}</code></td><td>{stamp(b['at'])}</td><td>until {stamp(b['until'])}</td>"
             f"<td>{_e(b['reason'])}</td><td>"
@@ -234,7 +234,7 @@ class Admin:
                 f"<form method=post action=/app/admin/lift class=inline>{csrf(sess)}"
                 f"<input type=hidden name=id value='{d['id']}'>"
                 "<input type=hidden name=back value='/app/admin/decisions'>"
-                "<input name=reason maxlength=2000 required placeholder=Reason><button class=quiet>Lift</button>"
+                "<input name=reason maxlength=2000 required aria-label=Reason placeholder=Reason><button class=quiet>Lift</button>"
                 "</form></section>")
         return "".join(rows) or "<p class=muted>Nothing decided.</p>"
 
@@ -469,7 +469,7 @@ class Admin:
             appeal = "" if n["lifted"] else (
                 f"<form method=post action=/app/notices/appeal>{csrf(sess)}"
                 f"<input type=hidden name=id value='{n['id']}'><input type=hidden name=back value=/app/notices>"
-                "<textarea name=text rows=2 maxlength=2000 required placeholder='Why this should be reconsidered'>"
+                "<textarea name=text rows=2 maxlength=2000 required aria-label='Why this should be reconsidered' placeholder='Why this should be reconsidered'>"
                 "</textarea><button class=quiet>Appeal</button></form>")
             rows.append(f"<section class=mod-item><p><b>{VERBS.get(n['action'], n['action'])}</b> · {what} · "
                         f"{stamp(n['at'])}</p><p>{_e(n['reason'])}</p>"

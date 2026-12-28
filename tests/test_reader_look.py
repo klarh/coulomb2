@@ -31,7 +31,7 @@ def test_reading_and_presenting_from_the_web(tmp_path):
         pid = re.search(r"/app/post/([^'\"?#]+)['\"][^>]*>[^<]*</a>(?:(?!</article>).)*from bob", home, re.DOTALL)
         pid = pid.group(1) if pid else re.findall(r"id=\"p-([^\"]+)\"", home)[0]
         _, page = a.get("/app/post/" + pid)
-        assert "<summary>On my pages</summary>" in page and "Featured" not in page  # (not mine: no feature)
+        assert "<summary>Display on my site</summary>" in page and "Featured" not in page  # (not mine: no feature)
         a.post("/app/present", id=pid, collapse="always", back="/app/post/" + pid)
         assert acct.run(lambda: acct.p.presentation(pid)) == {"microblog.collapse": "always"}
         assert "<details class=present open>" in a.get("/app/post/" + pid)[1]

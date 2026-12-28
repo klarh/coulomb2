@@ -2724,8 +2724,8 @@ class Web:
     def _profile_tab(self, acct: Account, sess: Session) -> str:
         me = acct.p.whoami()
         return (self._profile_form(acct, sess)
-                + f"<p class=muted>Your identity is {copyable(me['identity'])} and your site is "
-                f"{copyable(me['location'])}.</p>"
+                + f"<p class=muted>Your site: {copyable(me['location'])}</p>"
+                f"<details class=your-id><summary>Your ID</summary><p>{copyable(me['identity'])}</p></details>"
                 + self._handles_form(acct, sess))
 
     def _sharing_tab(self, acct: Account, sess: Session) -> str:
@@ -2985,16 +2985,16 @@ class Web:
                     + with_password("devices/self-recover", "Make a new recovery key",
                                     "Make a new recovery key without the old one?", " class=danger"))
         if self.stand.on(acct.name):
-            out += ("<h2>The server stands in for you</h2><p class=muted>It can reset your password and recovery "
-                    "key if you ask an admin, and open your account without you.</p>"
-                    + with_password("devices/standin-off", "Stop it", "Stop the server standing in for you? "
-                                    "You get a new recovery key."))
+            out += ("<h2>Password reset</h2><p class=muted>This server can reset your password and recovery key "
+                    "if you ask an admin. It can also open your account without you.</p>"
+                    + with_password("devices/standin-off", "Turn off", "Stop letting this server reset your "
+                                    "password? You'll get a new recovery key."))
         elif self.standin_offer != "off" and acct.trust == "full":
-            out += ("<h2>The server can stand in for you</h2><p class=muted>It could then reset your password and "
-                    "recovery key if you ask an admin, and open your account without you.</p>"
+            out += ("<h2>Password reset</h2><p class=muted>Let this server reset your password and recovery key "
+                    "if you ask an admin. It could then also open your account without you.</p>"
                     f"<form method=post action=/app/devices/standin-on>{csrf(sess)}{back}"
                     "<label>Recovery key <input name=key required autocomplete=off spellcheck=false "
-                    "autocapitalize=none></label><button>Let it</button></form>")
+                    "autocapitalize=none></label><button>Turn on</button></form>")
         return out
 
     @staticmethod
@@ -3103,7 +3103,7 @@ class Web:
         if self.standin_offer == "off" or acct.trust != "full":
             raise ValueError("This server can't stand in for you.")
         sess.recovery = self.stand.turn_on(acct, form.get("key", ""))
-        return {"go": "/app/recovery", "flash": "The server can stand in for you now."}
+        return {"go": "/app/recovery", "flash": "This server can now reset your password."}
 
     def _standin_off(self, acct: Account, sess: Session, form: dict) -> dict:
         self._password_ok(acct, sess, form)
@@ -3488,8 +3488,9 @@ class Web:
             signup_form = bool(code) or self.host.open_signup
         text = self.text
         coded = f"<input type=hidden name=code value='{_e(code)}'>" if code else ""
-        name_in = (f"<label>Site name <input name=name value='{_e(f.get('name', ''))}' "
-                   "pattern='[a-z0-9\\-]{1,32}' autocapitalize=none placeholder='a-z, 0-9 and -' required></label>")
+        name_in = (f"<label>Username <input name=name value='{_e(f.get('name', ''))}' "
+                   "pattern='[a-z0-9\\-]{1,32}' autocapitalize=none placeholder='e.g. jane-doe' "
+                   "required></label>")
         signup_html = (
             f"<form class=card method=post action=/app/signup data-kdf=signup data-kdf-params='{_e(json.dumps(WEB_KDF))}'>"
             "<h2>Sign up</h2>" + text.html("signup") + coded + name_in
@@ -3498,14 +3499,15 @@ class Web:
             "required></label>"
             + (("<label class=check><input type=checkbox name=standin value=1"
                 f"{' checked' if f.get('standin', '1' if self.standin_offer == 'default' else '') == '1' else ''}>"
-                " The server can stand in for me</label><p class=muted>It can then reset your password and "
-                "recovery key if you ask, and open your account without you.</p>")
+                " Let this server reset my password</label><p class=muted>If you forget your password, the "
+                "server can reset it for you. This also means it can open your account without you.</p>")
                if self.standin_offer != "off" else "")
-            + "<p class=muted>Otherwise the password also locks your keys: it can't be reset.</p>"
-            + "<details><summary>If you're ever locked out</summary>"
+            + "<p class=muted>Otherwise, you'll need a passkey or another signed-in device to get back "
+            "in.</p>"
+            + "<details><summary>Recovery contact (optional)</summary>"
             f"<label>Email <input type=email name=email value='{_e(f.get('email', ''))}' autocomplete=email "
             "maxlength=254></label><label>Note to the admins <textarea name=note maxlength=500 "
-            "placeholder='How else to reach you, or how they can tell it’s you'>"
+            "placeholder='Another way to reach you, or how they’d know it’s really you'>"
             f"{_e(f.get('note', ''))}</textarea></label></details>"
             + (f"<fieldset><legend>How much do you trust this server?</legend>"
                f"{self._trust_choice('posts' if f.get('level') == 'posts' else 'full')}</fieldset>"
@@ -3515,17 +3517,19 @@ class Web:
         move_html = (
             f"<details class=moving{' open' if moving else ''}><summary>Moving here from another server?</summary>"
             + text.html("moving") + "<form method=post action=/app/move-in enctype=multipart/form-data>"
-            "<p class=muted>The file its Move gave you.</p>" + coded + name_in
+            "<p class=muted>The account file you exported from your old server.</p>" + coded + name_in
             + "<label>Account file <input type=file name=account multiple required></label>"
             "<button>Continue</button></form></details>"
         ) if signup_form else ""
         host = urllib.parse.urlsplit(self.public).hostname or "Coulomb"
-        return (f"<div class=welcome><h1>{_e(host)}</h1>" + text.html("welcome")
+        welcome = text.html("welcome") or ("<p class=muted>Post, chat, and share photos. What you post also "
+                                            "shows up on your own website.</p>")
+        return (f"<div class=welcome><h1>{_e(host)}</h1>" + welcome
                 + (text.html("invite") if code else "")
                 + (f"<p class=err>{_e(error)}</p>" if error else "")
                 + "<div class=two><form class=card method=post action=/app/login data-kdf=login><h2>Sign in</h2>"
                 + (f"<input type=hidden name=next value='{_e(next_)}'>" if next_ and _local(next_) else "")
-                + "<label>Site name <input name=name autocomplete=username autocapitalize=none required></label>"
+                + "<label>Username <input name=name autocomplete=username autocapitalize=none required></label>"
                 "<label>Password <input name=password type=password autocomplete=current-password required>"
                 "</label>" + ("<label class=check><input type=checkbox name=remember value=1> "
                               "Stay unlocked on this browser</label>" if self.browser_device else "")
@@ -3629,7 +3633,7 @@ class Web:
         if getattr(self, "build", None):  # (an open page of an older build reloads: app.js; not the static app's)
             meta += f"<meta name=coulomb-build content={self.build}>"
         page = (f"<!doctype html><html lang=en><head><meta charset=utf-8>{meta}"
-                f"<meta name=viewport content='width=device-width,initial-scale=1,interactive-widget=resizes-content'><title>{_e(title)} · Coulomb"
+                f"<meta name=viewport content='width=device-width,initial-scale=1,interactive-widget=resizes-content'><title>{_e(title)}{'' if title == 'Coulomb' else ' · Coulomb'}"
                 f"</title>{pwa.head(self._installs_as())}<script src={_v('/app/display.js')}></script><link rel=stylesheet href={_v('/app/style.css')}><script src={_v('/app/emoji.js')} defer></script><script src={_v('/app/kdf.js')} defer></script><script src={_v('/app/passkey.js')} defer></script><script src={_v('/app/app.js')} defer></script></head><body{f" class='app{body_class}' data-me='{_e(acct.name)}'" if acct is not None else " class='app visitor'" if visitor else ''}>{header}<main{' class=wide' if wide else ''}>{banner}{flash}{body}{footer}</main>"
                 f"</body></html>")
         return 200, dict(self.html_headers), page.encode()
@@ -3782,7 +3786,7 @@ NAV_CSS = (  # (the account and where to go: a bar on top; on a wide screen, a s
     "header.app .me{display:flex;align-items:center;gap:.55rem;color:var(--fg);flex:none}"
     "header.app .me:hover{text-decoration:none}header.app .me .avatar~b{display:none}"
     "header.app nav.site{margin:0;flex:1;min-width:0;flex-wrap:nowrap;overflow-x:auto;gap:.2rem;font-size:.92rem;"
-    "justify-content:space-around}"
+    "justify-content:space-around;scrollbar-width:none}"
     # (this browser's arrangement of it, app.js: hidden until arranged, then faded in; shown anyway
     # after a moment, should the script not run)
     "header.app nav.site{transition:opacity .15s ease-out}header.app nav.site a[hidden]{display:none}"
@@ -3820,7 +3824,7 @@ NAV_CSS = (  # (the account and where to go: a bar on top; on a wide screen, a s
 )
 
 RAIL_CSS = (  # (spaces: public and each circle, as squares; the account's own at the bottom)
-    "nav.rail{display:flex;gap:.45rem;align-items:center;padding:.4rem .6rem;overflow-x:auto;"
+    "nav.rail{display:flex;gap:.45rem;align-items:center;padding:.4rem .6rem;overflow-x:auto;scrollbar-width:none;"
     "border-bottom:1px solid var(--line);background:var(--card)}"
     "nav.rail .rail-end{display:flex;gap:.45rem;align-items:center;margin-left:auto}"
     "nav.rail .space{flex:none;width:2.2rem;height:2.2rem;border-radius:.7rem;display:flex;align-items:center;"

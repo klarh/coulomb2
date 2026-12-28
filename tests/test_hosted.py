@@ -2776,7 +2776,7 @@ def test_a_posts_look_chosen_when_drafted_and_edited(tmp_path):
         alice = Browser(s)
         alice.post("/app/signup", name="alice", password="correct horse")
         _, page = alice.get("/app/")
-        assert "<details class=look><summary>Look</summary>" in page and "<template class=pic-look>" in page
+        assert "<details class=look><summary>Display options</summary>" in page and "<template class=pic-look>" in page
         assert "name=weight" in page and "name=fit>" in page and "Not in the grid" not in page
 
         _, page = alice.post("/app/post", text="a big one", alt="dot", weight="glance", feature="1",
@@ -2873,7 +2873,7 @@ def test_an_article_written_previewed_and_edited(every_part):
     alice = Browser(every_part)
     alice.post("/app/signup", name="alice", password="correct horse")
     _, page = alice.get("/app/")
-    assert "href='/app/write'>Article</a>" in page
+    assert "href='/app/write'>" in page
     _, page = alice.get("/app/write")
     assert "action=/app/article" in page and "name=title" in page and "data-preview=article" in page
     assert "data-place>Place in text</button>" in page and "data-max=16" in page and "name=weight" not in page
@@ -3102,3 +3102,19 @@ def test_this_devices_display(server):
     assert status == 200 and b"coulomb-display" in js and "javascript" in headers["Content-Type"]
     css = respond(server.roles, "GET", "/app/style.css", web=server.web)[2]
     assert b"html.dw-wide main{max-width:58rem}" in css and b"html.dt-dark{color-scheme:dark" in css
+
+
+def test_new_message_is_a_to_field_over_who_you_follow(server):
+    alice, bob = Browser(server), Browser(server)
+    alice.post("/app/signup", name="alice", password="correct horse")
+    bob.post("/app/signup", name="bob", display="Bob", password="battery staple")
+    _, page = alice.get("/app/new-chat")
+    assert "Find people" in page and "name=to" in page  # (following no one: where to find them)
+    follow_by_name(alice, "bob")
+    _, page = alice.get("/app/new-chat")
+    assert "<title>New message · Coulomb</title>" in page and "<label>To " in page
+    assert ">@bob</a></li>" in page and "New group" in page and "Join a room by address" in page
+    _, page = alice.get("/app/new-chat?to=BO")  # (without scripts: the form narrows it)
+    assert ">@bob</a></li>" in page and "to-none' hidden" in page
+    _, page = alice.get("/app/new-chat?to=zz")
+    assert ">@bob</a>" not in page and "No one by that name." in page and "to-none' hidden" not in page

@@ -61,14 +61,24 @@
   if (!hadTz) document.cookie = `${TZ}=${encodeURIComponent(tz)}; path=/; max-age=31536000; SameSite=Lax`;
   const FMT = {full: {dateStyle: "medium", timeStyle: "short"}, hm: {timeStyle: "short"}, date: {dateStyle: "medium"}};
 
+  // A post's time, short: "now", "5m", "3h", "2d", then the day ("Dec 28"; another year's with it).
+  function shortAgo(d) {
+    const s = (Date.now() - d) / 1000;
+    if (s < 60) return "now";
+    if (s < 3600) return `${Math.floor(s / 60)}m`;
+    if (s < 86400) return `${Math.floor(s / 3600)}h`;
+    if (s < 7 * 86400) return `${Math.floor(s / 86400)}d`;
+    const year = d.getFullYear() === new Date().getFullYear() ? {} : {year: "numeric"};
+    return d.toLocaleDateString(undefined, {month: "short", day: "numeric", ...year});
+  }
   function localize(root) {
     const all = root.matches && root.matches("time[data-f]") ? [root] : [];
     for (const t of [...all, ...root.querySelectorAll("time[data-f]")]) {
-      if (t.dataset.done) continue;
+      if (t.dataset.done && t.dataset.f !== "ago") continue;
       const d = new Date(t.getAttribute("datetime"));
       if (isNaN(d)) continue;
       try {
-        t.textContent = d.toLocaleString(undefined, FMT[t.dataset.f] || FMT.full);
+        t.textContent = t.dataset.f === "ago" ? shortAgo(d) : d.toLocaleString(undefined, FMT[t.dataset.f] || FMT.full);
         t.title = d.toLocaleString(undefined, FMT.full);
       } catch { /* (an old browser: the server's text stays) */ }
       t.dataset.done = "1";
@@ -641,12 +651,43 @@
     if (!tabHeld) lastSync();
   });
 
-  // Home's order menu, a post's ⋯: closed by a click elsewhere, or Escape.
-  document.addEventListener("click", ev => {
-    for (const d of $$("details.order[open], details.more[open]")) if (!d.contains(ev.target)) d.open = false;
+  setInterval(() => { if (!document.hidden) localize(document.body); }, 60000);  // ("5m" stays true)
+
+  // A list narrowed as its field is typed in (New message's To): the rows whose text has it.
+  document.addEventListener("input", ev => {
+    const f = ev.target;
+    if (!f.matches || !f.matches("input[data-filter]")) return;
+    const list = $(f.dataset.filter);
+    if (!list) return;
+    const want = f.value.trim().toLowerCase();
+    let shown = 0;
+    for (const li of list.children) {
+      li.hidden = !!want && !li.textContent.toLowerCase().includes(want);
+      if (!li.hidden) shown++;
+    }
+    const none = list.parentNode.querySelector(".to-none");
+    if (none) none.hidden = !(want && !shown);
   });
-  document.addEventListener("keydown", ev => {
-    if (ev.key === "Escape") for (const d of $$("details.order[open], details.more[open]")) d.open = false;
+  document.addEventListener("keydown", ev => {  // (Enter: the one row left, or the first)
+    const f = ev.target;
+    if (ev.key !== "Enter" || !f.matches || !f.matches("input[data-filter]")) return;
+    const first = [...($(f.dataset.filter) || {children: []}).children].find(li => !li.hidden);
+    const a = first && first.querySelector("a");
+    if (a) { ev.preventDefault(); a.click(); }
+  });
+
+  // Home's order menu, a post's ⋯: closed by a click elsewhere, or Escape.
+  const MENUS = "details.order[open], details.more[open], details.add-react[open]";
+  document.addEventListener("click", ev => {
+    for (const d of $$(MENUS)) if (!d.contains(ev.target)) d.open = false;
+  });
+  document.addEventListener("keydown", ev => {  // (focus back on what opened it, not the page's top)
+    if (ev.key !== "Escape") return;
+    for (const d of $$(MENUS)) {
+      const inside = d.contains(document.activeElement);
+      d.open = false;
+      if (inside) d.querySelector("summary").focus();
+    }
   });
   // a ⋯ near the left edge opens rightwards (else leftwards, off the page)
   document.addEventListener("toggle", ev => {

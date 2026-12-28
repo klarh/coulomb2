@@ -110,7 +110,7 @@ class Chat(Part):
         if parts[0] == "messages" and arg:
             return page("Chat", acct.run(self._conversation, acct, sess, arg, query))
         if parts == ["new-chat"]:
-            return page("New", acct.run(self._new_chat, acct, sess))
+            return page("New message", acct.run(self._new_chat, acct, sess, query.get("to", "")))
         if parts == ["groups", "new"]:
             return page("New group", acct.run(self._new_group, acct, sess))
         if parts[0] == "groups" and arg.startswith("new-room/"):
@@ -408,19 +408,33 @@ class Chat(Part):
             if f"{kind}.days" in form:
                 p.set_storage(kind, num(form[f"{kind}.days"]), num(form.get(f"{kind}.mb")))
 
-    def _new_chat(self, acct: Account, sess: Session) -> str:
+    def _new_chat(self, acct: Account, sess: Session, to: str = "") -> str:
+        """To: the people I follow, narrowed as it's typed (app.js; without scripts, by the form);
+        a group or a room instead; a room joined by its address."""
         p = acct.p
         local = self.web.local_names()
-        people = "".join(f"<li><a href='/app/messages/{urllib.parse.quote(f['identity'])}'>"
-                         f"{_e(_who(f['name'], f['identity'], local))}</a></li>" for f in p.following())
+        want = to.strip().lower()
+        who = [(_who(f["name"], f["identity"], local), f["identity"]) for f in p.following()]
+        people = "".join(f"<li><a href='/app/messages/{urllib.parse.quote(i)}'>{_e(n)}</a></li>"
+                         for n, i in sorted(who, key=lambda x: x[0].lower()) if want in n.lower())
         rooms = p.rooms()
-        return ("<h2>Message someone</h2>" + (f"<ul class=plain>{people}</ul>" if people else
-                                              "<p class=muted>Follow someone first (People).</p>")
-                + f"<h2>Start</h2><p>{LOCK} <a href=/app/groups/new>A group</a>"
-                + (f"<br>{GLOBE} <a href=/app/rooms/new>A room</a>" if rooms["can_create"] else "")
-                + "</p><h2>Rooms</h2><p>"
-                + ("<a href=/app/rooms/browse>Rooms on this server</a><br>" if rooms.get("listing") else "")
-                + "</p>" + self._join_page(sess, ""))
+        if not who:
+            found = "<p class=muted>You aren't following anyone yet. <a href=/app/people>Find people</a></p>"
+        else:
+            found = (f"<ul class='plain to-list'>{people}</ul>"
+                     f"<p class='muted to-none'{'' if want and not people else ' hidden'}>No one by that name.</p>")
+        others = [f"{LOCK} <a href=/app/groups/new>New group</a>"]
+        if rooms["can_create"]:
+            others.append(f"{GLOBE} <a href=/app/rooms/new>New room</a>")
+        if rooms.get("listing"):
+            others.append("<a href=/app/rooms/browse>Browse rooms</a>")
+        return ("<h2>New message</h2>"
+                "<form method=get action=/app/new-chat class=to-field><label>To "
+                f"<input type=search name=to value='{_e(to)}' autocomplete=off autofocus data-filter=.to-list "
+                "placeholder=Name></label></form>"
+                + found + f"<p class=to-others>{' · '.join(others)}</p>"
+                + "<details class=join-room><summary>Join a room by address</summary>"
+                + self._join_page(sess, "") + "</details>")
 
     # --- one conversation screen --------------------------------------------------------------
 
@@ -760,7 +774,7 @@ class Chat(Part):
                 + f"<form method=post action=/app/{action} class='compose chat-compose' id=compose "
                 "enctype=multipart/form-data"
                 f"{' data-edit' if editing is not None else ' data-outbox'}>{csrf(sess)}"
-                f"{hidden}{'' if editing is not None else pics_list()}<textarea name=text rows=2 placeholder='{_e(placeholder)}'"
+                f"{hidden}{'' if editing is not None else pics_list()}<textarea name=text rows=2 aria-label='{_e(placeholder)}' placeholder='{_e(placeholder)}'"
                 f" data-mention='{_e(next(f'{k}:{v}' for k, v in to.items()))}'"
                 f"{' autofocus' if banner else ''}>{_e(text)}</textarea>"
                 + ("" if editing is not None else
@@ -1156,6 +1170,8 @@ CSS = (".chat-health{margin:.2rem 0 .6rem;font-size:.9rem;color:var(--muted)}.ch
        "main.wide .chat-row:hover{text-decoration:none}"
        ".msg.hidden{opacity:.55}.mod-acts{margin-top:.3rem;border-top:1px solid var(--line);padding-top:.3rem}"
        "main.wide{max-width:64rem}"
+       ".to-field label{display:flex;align-items:center;gap:.6rem;margin:0}.to-field input{margin:0}"
+       ".to-list li a{display:block;padding:.4rem .2rem}.to-others{margin:1rem 0}"
        ".chat-top{display:flex;align-items:center;gap:1rem;margin:.6rem 0}.chat-top .new-chat{margin-left:auto}"
        ".chat-tabs{display:flex;gap:.9rem}.chat-tabs a{text-decoration:none}.chat-tabs a.on{font-weight:600;"
        "border-bottom:2px solid var(--accent)}"

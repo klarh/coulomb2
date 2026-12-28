@@ -117,6 +117,8 @@ ICON = {  # (drawn, not emoji: the same everywhere)
                         "<path d='M14 10a4.5 4.5 0 0 0-6.4 0l-3 3a4.5 4.5 0 0 0 6.4 6.4l1-1'/>"),
 }
 ICON["everyone"] = ICON["pub"]
+ICON["more"] = _SVG.format("<circle cx=5 cy=12 r=1.6 fill=currentColor /><circle cx=12 cy=12 r=1.6 "
+                           "fill=currentColor /><circle cx=19 cy=12 r=1.6 fill=currentColor />")
 
 
 def copyable(text: str, tag: str = "code", href: str | None = None) -> str:
@@ -215,8 +217,9 @@ def pics_alts(form: dict, n: int) -> list[str]:
     return [form.get(f"alt{i}", "").strip() or every for i in range(n)]
 
 # Settings (`/app/settings/<tab>`): the core's tabs; a part adds its own (`Part.settings`)
-SETTINGS = (("profile", "Profile"), ("sharing", "Sharing"), ("devices", "Devices"), ("sign-in", "Security"),
-            ("labels", "Labels"), ("archive", "Move"), ("limits", "Limits"), ("app", "App"))
+SETTINGS = (("profile", "Profile"), ("sharing", "Discovery"), ("devices", "Devices"), ("sign-in", "Security"),
+            ("labels", "Moderation"), ("archive", "Rename & move"), ("limits", "Usage limits"),
+            ("app", "This device"))
 # (fields that aren't a sign-in -- keys, codes, names, addresses -- say so to password managers too)
 NOT_LOGIN = "autocomplete=off data-1p-ignore data-lpignore=true data-bwignore data-form-type=other"
 _INPUT = re.compile(r"<(input|textarea)\b([^>]*)>", re.IGNORECASE)
@@ -384,7 +387,7 @@ def more_menu(items: list[str]) -> str:
     way of a stray tap."""
     if not items:
         return ""
-    return ("<details class=more><summary title=More aria-label=More>⋯</summary><div class=more-menu>"
+    return (f"<details class=more><summary title=More aria-label=More>{ICON['more']}</summary><div class=more-menu>"
             + "".join(items) + "</div></details>")
 
 
@@ -554,7 +557,7 @@ def _local(ms: int) -> datetime:
     return datetime.fromtimestamp((ms or 0) / 1000, UTC).astimezone(reader_zone.get())
 
 
-FORMATS = {"full": "%Y-%m-%d %H:%M", "hm": "%H:%M", "date": "%Y-%m-%d"}
+FORMATS = {"full": "%Y-%m-%d %H:%M", "hm": "%H:%M", "date": "%Y-%m-%d", "ago": "%Y-%m-%d %H:%M"}
 
 
 def withheld_note(reason: str, what: str = "Not shown on this server") -> str:
