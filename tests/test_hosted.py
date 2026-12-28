@@ -3110,7 +3110,9 @@ def test_new_message_is_a_to_field_over_who_you_follow(server):
     bob.post("/app/signup", name="bob", display="Bob", password="battery staple")
     _, page = alice.get("/app/new-chat")
     assert "Find people" in page and "name=to" in page  # (following no one: where to find them)
-    follow_by_name(alice, "bob")
+    bob_id = follow_by_name(alice, "bob")
+    _, page = alice.get("/app/messages/" + bob_id)  # (held, Send previews: app.js; a phone has no Preview)
+    assert "<button data-hold=preview>Send</button>" in page and "data-preview" in page
     _, page = alice.get("/app/new-chat")
     assert "<title>New message · Coulomb</title>" in page and "<label>To " in page
     assert ">@bob</a></li>" in page and "New group" in page and "Join a room by address" in page

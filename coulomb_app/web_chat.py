@@ -779,7 +779,8 @@ class Chat(Part):
                 f"{' autofocus' if banner else ''}>{_e(text)}</textarea>"
                 + ("" if editing is not None else
                    pics_button(label=False))
-                + preview_button() + f"<button>{'Save' if editing is not None else 'Send'}</button></form></div>")
+                + preview_button() + "<button data-hold=preview>"
+                + f"{'Save' if editing is not None else 'Send'}</button></form></div>")
 
     @staticmethod
     def _image(acct: Account, conv: str, ref: str, i: str):

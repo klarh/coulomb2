@@ -1769,6 +1769,69 @@
   });
   document.addEventListener("submit", ev => unpreview(ev.target), true);
 
+  // Held, a button whose form has a Preview ([data-hold=preview]: a chat's Send) previews instead
+  // of sending -- on a phone the Preview button makes room for the box. Tapping the preview goes
+  // back to the text. Until it's been used, a draft that preview would show differently (marks,
+  // a link, lines) says so beside it, a few times.
+  const HOLD_MS = 450, HINTS = "coulomb-hold-hint";
+  let hold = null, holdTimer = null;
+  function hintsLeft() { try { return 3 - Number(localStorage.getItem(HINTS) || 0); } catch { return 0; } }
+  function hinted(n) { try { localStorage.setItem(HINTS, String(n)); } catch { /* (no storage: no hints) */ } }
+  document.addEventListener("pointerdown", ev => {
+    const b = ev.target.closest && ev.target.closest("button[data-hold=preview]");
+    if (!b || ev.button) return;
+    const p = b.form && b.form.querySelector("[data-preview]");
+    if (!p) return;
+    hold = {b, x: ev.clientX, y: ev.clientY, fired: false};
+    clearTimeout(holdTimer);
+    holdTimer = setTimeout(() => {
+      if (!hold || hold.b !== b) return;
+      hold.fired = true;
+      if (navigator.vibrate) navigator.vibrate(10);
+      hinted(3);  // (found: no more hints)
+      const h = b.form.querySelector(".hold-hint");
+      if (h) h.remove();
+      p.click();
+    }, HOLD_MS);
+  });
+  for (const t of ["pointerup", "pointercancel", "pointerleave"]) {
+    document.addEventListener(t, () => clearTimeout(holdTimer), true);
+  }
+  document.addEventListener("pointermove", ev => {
+    if (hold && !hold.fired && Math.hypot(ev.clientX - hold.x, ev.clientY - hold.y) > 12) clearTimeout(holdTimer);
+  });
+  document.addEventListener("click", ev => {  // (the click that ends a hold doesn't send)
+    const b = ev.target.closest && ev.target.closest("button[data-hold=preview]");
+    if (b && hold && hold.b === b && hold.fired) { ev.preventDefault(); ev.stopImmediatePropagation(); }
+    if (b) hold = null;
+  }, true);
+  document.addEventListener("contextmenu", ev => {
+    if (ev.target.closest && ev.target.closest("button[data-hold=preview]")) ev.preventDefault();
+  });
+  document.addEventListener("click", ev => {  // (the preview, tapped: back to the text)
+    const box = ev.target.closest && ev.target.closest("form.chat-compose .draft-preview");
+    if (!box || ev.target.closest("a")) return;
+    const form = box.closest("form");
+    unpreview(form);
+    const t = form.querySelector("textarea[name=text]");
+    if (t) t.focus();
+  });
+  const SHOWS = /[*_`~#>$|]|https?:\/\/|\n/;
+  document.addEventListener("input", ev => {
+    const ta = ev.target, form = ta.form;
+    if (!form || !ta.matches("textarea[name=text]") || form.querySelector(".hold-hint")) return;
+    const b = form.querySelector("button[data-hold=preview]"), p = form.querySelector("[data-preview]");
+    if (!b || !p || getComputedStyle(p).display !== "none" || !SHOWS.test(ta.value)) return;
+    const left = hintsLeft();
+    if (left <= 0) return;
+    hinted(4 - left);
+    const h = document.createElement("span");
+    h.className = "hold-hint";
+    h.textContent = `Hold ${b.textContent.trim()} to preview`;
+    form.append(h);
+    setTimeout(() => h.remove(), 4000);
+  });
+
   // --- a compose form's Webmention ([data-wm]): shown once the draft links somewhere ----------
   const LINKED = /https?:\/\/\S/;
   function wmShown(root) {

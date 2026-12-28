@@ -3923,7 +3923,16 @@ LIVE_CSS = (  # (app.js's: a toast for what happened, "New posts", a message on 
     "form.chat-compose button{margin:0}"
     "textarea[hidden]{display:none}.compose-bar [data-preview]{margin-left:auto}.draft-preview{min-height:3rem;padding:.3rem .6rem;margin:0 0 .5rem;border:1px dashed var(--line);"
     "border-radius:.5rem;flex:1;overflow-wrap:anywhere}.draft-preview:empty::before{content:'…';color:var(--muted)}"
-    "form.chat-compose .draft-preview{margin:0}"
+    "form.chat-compose .draft-preview{margin:0;cursor:text}"
+    # (a phone: the box gets Preview's room; held, Send previews -- app.js, which says so at first)
+    "@media(max-width:40rem){form.chat-compose [data-preview]{display:none}"
+    "html body.chat-app>main.wide{padding-left:.6rem;padding-right:.6rem}form.chat-compose{gap:.35rem}"
+    "form.chat-compose label.add-pics{min-width:2.25rem;padding:0}form.chat-compose button{padding-left:.8rem;"
+    "padding-right:.8rem}}"
+    "button[data-hold]{-webkit-touch-callout:none;user-select:none;-webkit-user-select:none}"
+    "form.chat-compose{position:relative}.hold-hint{position:absolute;right:0;bottom:calc(100% + .35rem);"
+    "font-size:.8rem;padding:.25rem .55rem;border-radius:.4rem;background:var(--card);border:1px solid var(--line);"
+    "color:var(--muted);pointer-events:none;white-space:nowrap}"
     "body.chat-app>main.wide{max-width:none;padding-left:1.5rem;padding-right:1.5rem}"  # (a chat: the whole column)
     "body.chat-app .msg{max-width:min(80%,44rem)}"
     "@media(min-width:56rem){body.app.chat-app{display:grid;grid-template-rows:minmax(0,1fr)}"
