@@ -1832,15 +1832,53 @@
     setTimeout(() => h.remove(), 4000);
   });
 
-  // --- a compose form's Webmention ([data-wm]): shown once the draft links somewhere ----------
-  const LINKED = /https?:\/\/\S/;
+  // --- a compose form's Webmention ([data-wm]): shown once a page the draft links to takes them --
+  // (asked of the server a moment after the links change: POST /app/webmention-pages, its lookups
+  // kept a day; "Webmention to a.example". Not known, as when lookups are held back or can't be
+  // made: shown as before, plain. Posting sends to whatever takes them then, shown or not.)
+  const LINKS = /https?:\/\/[^\s<>"']+/g, WM_WAIT_MS = 900, wm = new WeakMap();
+  function wmApply(box, got) {
+    const to = box.querySelector(".wm-to");
+    if (!got) { box.hidden = true; return; }
+    box.hidden = !got.hosts.length && got.sure;
+    const more = got.hosts.length > 1 ? ` +${got.hosts.length - 1}` : "";
+    if (to) to.textContent = got.hosts.length ? `Webmention to ${got.hosts[0]}${more}` : "Webmention";
+    box.title = got.hosts.length ? `Tell ${got.hosts.join(", ")}` : "Tell the pages it links to";
+  }
   function wmShown(root) {
     const forms = root.matches && root.matches("form") ? [root] : [...root.querySelectorAll("form")];
     for (const form of forms) {
       const box = form.querySelector("[data-wm]");
       if (!box) continue;
-      const ta = form.querySelector("textarea[name=text]"), link = form.querySelector("input[name=link_on]");
-      box.hidden = !(LINKED.test(ta ? ta.value : "") || (link && link.checked));
+      const ta = form.querySelector("textarea[name=text]"), on = form.querySelector("input[name=link_on]");
+      const page = on && on.checked && form.elements.link ? form.elements.link.value.trim() : "";
+      const urls = [...new Set((ta ? ta.value : "").match(LINKS) || [])];
+      const key = [page, ...urls].join(" ").trim();
+      const st = wm.get(form) || {key: null, got: null};
+      wm.set(form, st);
+      if (key === st.key) { wmApply(box, st.got); continue; }
+      st.key = key;
+      st.got = null;
+      clearTimeout(st.timer);
+      if (st.ctl) st.ctl.abort();
+      wmApply(box, null);
+      if (!key) continue;
+      st.timer = setTimeout(async () => {
+        const body = new URLSearchParams({csrf: (form.elements.csrf || {}).value || "", text: ta ? ta.value : ""});
+        if (page) body.set("link", page);
+        const ctl = st.ctl = new AbortController();
+        let got = {hosts: [], sure: false};
+        try {
+          const res = await fetch(A + "webmention-pages", {method: "POST", body, headers: H, credentials: "same-origin",
+                                                            signal: ctl.signal});
+          if (res.ok && (res.headers.get("content-type") || "").startsWith("application/json")) got = await res.json();
+        } catch (e) {
+          if (ctl.signal.aborted) return;
+        }
+        if (st.key !== key) return;
+        st.got = got;
+        wmApply(box, got);
+      }, WM_WAIT_MS);
     }
   }
   for (const kind of ["input", "change"]) document.addEventListener(kind, ev => ev.target.form && wmShown(ev.target.form));

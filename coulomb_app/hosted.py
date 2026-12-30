@@ -242,6 +242,20 @@ def _card_first(acct, form: dict) -> dict | None:
         return None
 
 
+def _webmention_takers(acct, text: str, link: str) -> dict:
+    """For a draft as it's written (app.js): {"hosts": the sites of the pages it links to that take
+    webmentions, "sure": whether that's known (a lookup held back or failed: not)}."""
+    from coulomb.ids import parse_identity
+    from microblog import syndication
+
+    pages = list(dict.fromkeys(([link] if link else []) + syndication.links_in(text)))
+    if not pages:
+        return {"hosts": [], "sure": True}
+    who = parse_identity(acct.identity) if acct.identity else None
+    takes, sure = syndication.ENDPOINTS.takes(pages, True, who)
+    return {"hosts": list(dict.fromkeys(urllib.parse.urlsplit(t).hostname or t for t in takes)), "sure": sure}
+
+
 def _webmention_pages(acct, text: str, link: str) -> str:
     """For a preview: which of the pages a draft links to take webmentions (looked up on the
     request's thread, kept a day and limited per account: microblog.syndication.ENDPOINTS)."""
@@ -1364,6 +1378,12 @@ class Web:
             return self._preview(acct, form)
         if route == "mentions":
             return self._mention_options(acct, form)
+        if route == "webmention-pages":
+            from microblog.syndication import canonical_url
+
+            link = canonical_url((form.get("link") or "").strip()) or "" if form.get("link") else ""
+            got = _webmention_takers(acct, form.get("text") or "", link)
+            return 200, {"Content-Type": "application/json", "Cache-Control": "no-store"}, json.dumps(got).encode()
         if route == "archive/export":
             return self._export_archive(acct, sess, form)
         if route == "archive/export/part":

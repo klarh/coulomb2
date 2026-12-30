@@ -243,6 +243,10 @@ def send(source: str, target: str, endpoint: str, public: bool = False) -> None:
         raise FetchError(f"{endpoint}: HTTP {status}")
 
 
+class Busy(Exception):
+    """A lookup held back by its limits: whether the page takes webmentions isn't known now."""
+
+
 class Endpoints:
     """Pages' endpoints, found once and kept a day (one per server process, shared by its
     accounts): the composer's preview says which linked pages take webmentions, and sending
@@ -268,8 +272,10 @@ class Endpoints:
         q.append(now)
         return True
 
-    def endpoint(self, target: str, public: bool, who: bytes | None = None, limited: bool = True) -> str | None:
-        """`target`'s endpoint (None: none, or, `limited`, not now). FetchError: couldn't tell."""
+    def endpoint(self, target: str, public: bool, who: bytes | None = None, limited: bool = True,
+                 strict: bool = False) -> str | None:
+        """`target`'s endpoint (None: none, or, `limited`, not now; `strict`: Busy instead).
+        FetchError: couldn't tell."""
         now = self.clock()
         with self._lock:
             hit = self._kept.get(target)
@@ -279,6 +285,8 @@ class Endpoints:
                 host = urllib.parse.urlsplit(target).hostname or ""
                 if not self._allow(("site", host), self.PER_SITE, now) or \
                         who is not None and not self._allow(("account", who), self.PER_ACCOUNT, now):
+                    if strict:
+                        raise Busy(target)
                     return None
                 for k in [k for k in list(self._times) if not self._times[k]]:
                     del self._times[k]
@@ -301,6 +309,18 @@ class Endpoints:
             if found:
                 out.append(t)
         return out
+
+    def takes(self, targets: list[str], public: bool, who: bytes | None = None) -> tuple[list[str], bool]:
+        """For a draft as it's written: (of `targets`, those that take webmentions; whether that's
+        sure: False when a lookup was held back or failed, so others may take them too)."""
+        out, sure = [], True
+        for t in targets[:LINKS_MAX]:
+            try:
+                if self.endpoint(t, public, who, strict=True):
+                    out.append(t)
+            except Exception:  # noqa: BLE001 -- held back, unreachable, or no network (Pyodide)
+                sure = False
+        return out, sure
 
 
 ENDPOINTS = Endpoints()

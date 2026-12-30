@@ -176,9 +176,10 @@ def link_fields(url: str = "") -> str:
 
 def webmention_box(on: bool) -> str:
     """A compose form's Webmention: whether the pages the post links to are told of it, ticked as
-    the settings say. app.js shows it only once the draft links somewhere (shown without scripts)."""
+    the settings say. app.js shows it only once a page the draft links to takes them, naming it
+    (POST /app/webmention-pages; shown, plain, without scripts or when that isn't known)."""
     return ("<label class='check wm' data-wm title='Tell the pages it links to'><input type=hidden name=wm_asked "
-            f"value=1><input type=checkbox name=wm value=1{' checked' if on else ''}> Webmention</label>")
+            f"value=1><input type=checkbox name=wm value=1{' checked' if on else ''}> <span class=wm-to>Webmention</span></label>")
 
 
 def webmentions_chosen(form: dict) -> bool | None:

@@ -4,6 +4,7 @@ message holds and asks the account's worker only to look up @handles; a profile
 reads that one account's follow, not the whole list; and "Publishes to" links
 only https addresses (and this server's own), since anyone can say any address."""
 
+import json
 import re
 import urllib.parse
 
@@ -163,6 +164,22 @@ def test_webmentions_chosen_per_post_the_setting_its_default(server, monkeypatch
     assert "No linked page takes webmentions" in out and len(found) == 2  # (kept)
     status, out = alice.post("/app/preview", text="see https://takes.example/a", **{"as": "post"})
     assert "Webmention" not in out  # (unticked: not looked up)
+
+    # as it's written (app.js): which linked sites take them, from the same day-long answers
+    status, out = alice.post("/app/webmention-pages", text="see https://takes.example/a and https://not.example/b")
+    assert status == 200 and json.loads(out) == {"hosts": ["takes.example"], "sure": True} and len(found) == 2
+    got = json.loads(alice.post("/app/webmention-pages", text="just https://not.example/b")[1])
+    assert got == {"hosts": [], "sure": True}  # (none: the box isn't shown)
+    got = json.loads(alice.post("/app/webmention-pages", text="", link="https://Takes.example/c#x")[1])
+    assert got == {"hosts": ["takes.example"], "sure": True} and found[-1] == ("https://takes.example/c", True)
+    assert json.loads(alice.post("/app/webmention-pages", text="no links")[1]) == {"hosts": [], "sure": True}
+    held = syndication.Endpoints(find=lambda t, public: None)
+    held.PER_SITE = (0, 60)  # (every lookup held back: not known, so the box shows as before)
+    monkeypatch.setattr(syndication, "ENDPOINTS", held)
+    got = json.loads(alice.post("/app/webmention-pages", text="see https://other.example/x")[1])
+    assert got == {"hosts": [], "sure": False}
+    monkeypatch.setattr(syndication, "ENDPOINTS", syndication.Endpoints(
+        find=lambda t, public: found.append((t, public)) or ("https://wm.example/" if "takes" in t else None)))
 
     alice.post("/app/post", text="not this one https://takes.example/a", wm_asked="1", back="/app/")
     alice.post("/app/post", text="nothing chosen https://takes.example/a", back="/app/")

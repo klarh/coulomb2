@@ -594,7 +594,7 @@ button.quiet:hover{text-decoration:underline}
 button.chip{cursor:pointer;font:inherit;font-size:.85rem}button.chip:hover{border-color:var(--accent)}
 form.inline{display:inline}
 .compose{margin:.6rem 0}.compose button{margin-top:.4rem}
-.compose-bar{display:flex;align-items:center;justify-content:space-between;gap:.5rem;margin-top:.4rem}
+.compose-bar{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:.5rem;margin-top:.4rem}
 .compose-bar button{margin:0;min-height:2.5rem}
 .add-pics{position:relative;display:inline-flex;align-items:center;gap:.4rem;margin:0;min-height:2.5rem;
 min-width:2.5rem;justify-content:center;padding:0 .8rem;border:1px solid var(--line);border-radius:1.25rem;
@@ -607,7 +607,7 @@ label.add-link:has(input:checked){background:var(--chip-mine);border-color:var(-
 .link-fields{display:none;flex-wrap:wrap;gap:.4rem .8rem;align-items:center;margin-top:.4rem}
 .compose:has(label.add-link input:checked) .link-fields{display:flex}
 .link-fields input[type=url]{flex:1 1 16rem;margin:0}.link-as{display:inline-flex;gap:.8rem}
-.compose-bar label.wm{margin:0;font-size:.9em}.compose-bar label.wm[hidden]{display:none}
+.compose-bar label.wm{margin:0;font-size:.9em;min-width:0}.compose-bar label.wm[hidden]{display:none}.wm-to{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .link-as label{display:inline-flex;align-items:center;gap:.25rem;margin:0}
 .pic-list{display:flex;flex-direction:column;gap:.4rem;margin-top:.4rem}.pic-list:empty{display:none}
 .pic{display:flex;align-items:center;gap:.5rem;margin:0}
