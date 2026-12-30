@@ -330,6 +330,61 @@ def card_html(c: dict, links: Links, nested: bool = False, tree: bool = False, f
             f'<div class=body>{"".join(parts)}</div></article>')
 
 
+FEED_NOTE = {"reply": "In reply to", "like": "Liked", "repost": "Reposted"}  # (a post about a page elsewhere)
+
+
+def feed_html(c: dict, links: Links, nested: bool = False) -> str:
+    """A post as a feed reader shows it (the site's feeds): what it replies to, its text with
+    its pictures in place, the rest of its pictures, the page it's about and the post it quotes.
+    Plain HTML (a reader drops styles and scripts), every link absolute (`links`: the feed's).
+    An article's title is the entry's, not repeated here."""
+    parts = []
+    if c.get("reply_to"):
+        parts.append(f'<p>In reply to {a(links.post(c["reply_to"]), esc(c.get("reply_name") or "a post"))}</p>')
+    web = c.get("web") or {}
+    if web.get("url") and web.get("rel") in FEED_NOTE:
+        parts.append(f'<p>{FEED_NOTE[web["rel"]]} <a href="{esc(web["url"])}">{esc(short_url(web["url"]))}</a></p>')
+    embeds = c.get("embeds") or []
+    elooks = (c.get("look") or {}).get("embeds") or []
+    elook = [{**{k: e[k] for k in ("w", "h") if k in e}, **(elooks[i] if i < len(elooks) else {})}
+             for i, e in enumerate(embeds)]
+    placed: set[int] = set()
+
+    def picture(n: int, said: str = "") -> str | None:
+        src = links.image(c, embeds[n]) if 0 <= n < len(embeds) and n not in placed else None
+        if not src:
+            return None
+        placed.add(n)
+        alt = embeds[n].get("alt") or ""
+        size = f' width={int(elook[n]["w"])} height={int(elook[n]["h"])}' if elook[n].get("w") and elook[n].get("h") else ""
+        return (f'<figure><img src="{esc(src)}" alt="{esc(alt)}"{size}>'
+                + (f"<figcaption>{esc(said)}</figcaption>" if said else "") + "</figure>")
+
+    if c.get("text"):
+        feats = set(c.get("features") or ()) & set(c.get("syntax") or ())
+        parts.append(render_text(c["text"], links.tag_href(c), at_href=links.mention_href(c), features=feats,
+                                 image=picture, anchor=f'n{c["id"][-12:]}-'))
+    for i in range(len(embeds)):
+        got = None if i in placed else picture(i)
+        if got:
+            parts.append(got)
+        elif i not in placed and embeds[i].get("alt"):
+            parts.append(f'<p>[image: {esc(embeds[i]["alt"])}]</p>')
+    card = web.get("card") or {}
+    if web.get("url") and web.get("rel") in CARDED and (web["rel"] == "quote" or card.get("title") or card.get("description")):
+        title = esc(card.get("title") or short_url(web["url"]))
+        desc = f'<br>{esc(card["description"])}' if card.get("description") else ""
+        parts.append(f'<blockquote><p><a href="{esc(web["url"])}">{title}</a>{desc}</p></blockquote>')
+    q = c.get("quote")
+    if q and not nested:
+        if q.get("state") == "ok":
+            who = a(links.post(q["id"]), esc(q.get("name") or "a post"))
+            parts.append(f"<blockquote><p>{who}:</p>{feed_html(q, links, nested=True)}</blockquote>")
+        else:
+            parts.append("<blockquote><p>(a post that's gone)</p></blockquote>")
+    return "".join(parts)
+
+
 def branch(card: str, children: str, c: dict, links: Links, more: bool = False, rest: int = 0) -> str:
     """One reply in a tree: its card, then its own replies nested under it;
     [–] folds the branch. `more`: it has replies deeper than the tree goes

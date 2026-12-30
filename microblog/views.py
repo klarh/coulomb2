@@ -77,7 +77,7 @@ from .schema import (
 )
 from .schema import site_prefs as schema_site_prefs
 from .site_js import SITE_JS
-from .text import FEATURES, esc, identicon, render_text
+from .text import FEATURES, esc, identicon
 
 ME_NAME = "\ue000me\ue000"  # (my name in a card: the page it's on puts in its own, `page`)
 SQUARES_SHOWN = "microblog.squares.shown"  # (config: the squares this site has pages for: sorted room ids)
@@ -537,11 +537,22 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
             f'<meta name=coulomb-identity content="{identity_text(me)}">'
             f'<title>{esc(title)}</title><link rel=stylesheet href="{rel}style.css">'
             f'<script defer src="{rel}site.js"></script>'
-            f'<link rel=alternate type="application/atom+xml" href="{rel}feed.xml">'
-            f'<link rel=alternate type="application/feed+json" href="{rel}feed.json">{extra}'
+            + feed_links(rel, prof["name"], here == "articles") + extra
             + render.site_header(rel, prof["name"], avatar, prof["bio"], shown, here)
             + f'<main>{body.replace(ME_NAME, esc(prof["name"]))}</main></html>'
         )
+
+    def feed_links(rel: str, name: str, articles: bool) -> str:
+        """A page's feeds, as readers find them: the posts', and on the Articles pages the
+        articles' first."""
+        name = esc(name)
+        out = (f'<link rel=alternate type="application/atom+xml" title="{name}" href="{rel}feed.xml">'
+               f'<link rel=alternate type="application/feed+json" title="{name} (JSON Feed)" href="{rel}feed.json">')
+        if articles:
+            out = (f'<link rel=alternate type="application/atom+xml" title="{name} · Articles" href="{rel}articles.xml">'
+                   f'<link rel=alternate type="application/feed+json" title="{name} · Articles (JSON Feed)" '
+                   f'href="{rel}articles.json">') + out
+        return out
 
     # --- how the site is laid out (its public SITE record) ------------------------------
 
@@ -959,7 +970,7 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
 
     def feed_posts(ctx: Ctx, which=None):
         """(the newest public posts and articles, for the feeds: the site's Posts', or with
-        `which` "articles", its Articles'): [(entity, iso time, text)]."""
+        `which` "articles", its Articles'): [(entity, published, updated)], ISO times."""
         rows = []
         types = (ARTICLE,) if which == "articles" else WRITTEN if main_spec(ctx) == ["feed"] else (POST,)
         for t in types:
@@ -970,49 +981,120 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
         for _, k in sorted(rows, reverse=True)[:ATOM_ENTRIES]:
             e = ctx.entity(entity_of_key(k))
             if e and e.live and e.record:
-                out.append((e, datetime.fromtimestamp(e.entry["m"] / 1000, UTC).isoformat(),
-                            str(e.record.get("text", ""))))
+                out.append((e, iso_time(e.created), iso_time(e.entry["m"])))
         return out
+
+    def iso_time(ms: int) -> str:
+        return datetime.fromtimestamp(ms / 1000, UTC).isoformat()
 
     def feed_file(which, ext: str) -> str:
         return f"{'articles' if which == 'articles' else 'feed'}.{ext}"
 
-    @eng.rule("microblog.atom@1", revision=1)
+    class FeedLinks(SiteLinks):
+        """A feed's links: the site's, made absolute (a reader shows a post away from its site)."""
+
+        def __init__(self, ctx: Ctx, base: str):
+            super().__init__(ctx, 0)
+            self.base = base
+
+        def _abs(self, href: str | None) -> str | None:
+            return href if not href or "://" in href else self.base + href
+
+        def _abs_fn(self, fn):
+            return (lambda x: self._abs(fn(x))) if fn is not None else None
+
+        def post(self, cid):
+            return self._abs(super().post(cid))
+
+        def tag_href(self, c):
+            return self._abs_fn(super().tag_href(c))
+
+        def at_href(self, c):
+            return self._abs_fn(super().at_href(c))
+
+        def image(self, c, emb):
+            return self._abs(super().image(c, emb))
+
+        def square_ref(self, room: bytes, site: str) -> str | None:
+            return self._abs(super().square_ref(room, site))
+
+    def feed_entry(ctx: Ctx, e, links: FeedLinks, name: str) -> tuple[dict, str]:
+        """(a feed entry's post as the renderer takes it, and its HTML; `name`: mine, as the
+        pages put it in for ME_NAME)."""
+        c = card_dict(ctx, e.id, False)
+        return c, render.feed_html(c, links).replace(ME_NAME, esc(name))
+
+    def feed_parent(c: dict, links: FeedLinks) -> tuple[str, str | None] | None:
+        """What an entry replies to: (its id, its address), or None."""
+        if c.get("reply_to"):
+            return f'urn:coulomb:{c["reply_to"]}', links.post(c["reply_to"])
+        web = c.get("web") or {}
+        return (web["url"], web["url"]) if web.get("rel") == "reply" and web.get("url") else None
+
+    def feed_about(ctx: Ctx, base: str) -> dict:
+        """Who the feed is by, as a reader shows it: {"name", "bio", "icon" (my picture's address)}."""
+        prof = site_me(ctx, True)
+        h = ctx.config(HEADER, None)
+        av = h.get("avatar") if isinstance(h, dict) and isinstance(h.get("avatar"), str) else None
+        icon = base + av if base and av and _SAFE_PATH.fullmatch(av) and ".." not in av else None
+        return {**prof, "icon": icon}
+
+    @eng.rule("microblog.atom@1", revision=2)
     def atom(ctx: Ctx, which):
-        """The Atom feed: of the site's Posts (key None: feed.xml), or its Articles ("articles")."""
+        """The Atom feed: of the site's Posts (key None: feed.xml), or its Articles ("articles").
+        A post with no title has an empty one (a reader shows it as a note, not its first words
+        twice); a reply says what it answers (RFC 4685's thr:in-reply-to, and in its text)."""
         base = ctx.config("microblog.base_url") or ""
         hub = ctx.config("microblog.websub_hub")
-        prof = site_me(ctx, True)
+        prof = feed_about(ctx, base)
+        links = FeedLinks(ctx, base)
         title = prof["name"] + (" · Articles" if which == "articles" else "")
         entries, updated = [], None
-        for e, ts, text in feed_posts(ctx, which):
-            updated = max(updated or ts, ts)
+        for e, published, changed in feed_posts(ctx, which):
+            updated = max(updated or changed, changed)
+            c, html = feed_entry(ctx, e, links, prof["name"])
+            parent = feed_parent(c, links)
+            thr = (f'<thr:in-reply-to ref="{esc(parent[0])}"'
+                   + (f' href="{esc(parent[1])}"' if parent[1] else "") + "/>") if parent else ""
             entries.append(
-                f"<entry><id>urn:coulomb:{object_text(e.id)}</id><title>{esc(e.record.get('title') or text[:80])}</title>"
-                f'<link href="{esc(base + post_path(e.id))}"/><updated>{ts}</updated>'
-                f'<content type="html">{esc(render_text(text))}</content></entry>')
-        return ('<?xml version="1.0" encoding="utf-8"?><feed xmlns="http://www.w3.org/2005/Atom">'
+                f"<entry><id>urn:coulomb:{object_text(e.id)}</id><title>{esc(e.record.get('title') or '')}</title>"
+                f'<link href="{esc(base + post_path(e.id))}"/><published>{published}</published>'
+                f'<updated>{changed}</updated>{thr}<content type="html">{esc(html)}</content></entry>')
+        return ('<?xml version="1.0" encoding="utf-8"?><feed xmlns="http://www.w3.org/2005/Atom" '
+                'xmlns:thr="http://purl.org/syndication/thread/1.0">'
                 f"<id>urn:coulomb:{identity_text(me)}{':articles' if which == 'articles' else ''}</id>"
                 f"<title>{esc(title)}</title>"
-                f"<author><name>{esc(prof['name'])}</name>{f'<uri>{esc(base)}</uri>' if base else ''}</author>"
+                + (f"<subtitle>{esc(prof['bio'])}</subtitle>" if prof.get("bio") else "")
+                + (f"<icon>{esc(prof['icon'])}</icon><logo>{esc(prof['icon'])}</logo>" if prof["icon"] else "")
+                + f"<author><name>{esc(prof['name'])}</name>{f'<uri>{esc(base)}</uri>' if base else ''}</author>"
                 f'<link href="{esc(base)}"/>'
                 + (f'<link rel="self" href="{esc(base)}{feed_file(which, "xml")}"/>' if base else "")
                 + (f'<link rel="hub" href="{esc(hub)}"/>' if hub else "")
                 + f'<updated>{updated or "1970-01-01T00:00:00+00:00"}</updated>{"".join(entries)}</feed>')
 
-    @eng.rule("microblog.jsonfeed@1")
+    @eng.rule("microblog.jsonfeed@1", revision=1)
     def jsonfeed(ctx: Ctx, which):
-        """JSON Feed 1.1 (jsonfeed.org): the Atom feed's posts, for readers that prefer JSON."""
+        """JSON Feed 1.1 (jsonfeed.org): the Atom feed's posts, for readers that prefer JSON. What
+        a reply answers is also in "_coulomb" ({"in_reply_to": its address}: JSON Feed has no field)."""
         base = ctx.config("microblog.base_url") or ""
         hub = ctx.config("microblog.websub_hub")
-        prof = site_me(ctx, True)
+        prof = feed_about(ctx, base)
+        links = FeedLinks(ctx, base)
+        items = []
+        for e, published, changed in feed_posts(ctx, which):
+            c, html = feed_entry(ctx, e, links, prof["name"])
+            parent = feed_parent(c, links)
+            items.append({"id": f"urn:coulomb:{object_text(e.id)}", "url": base + post_path(e.id),
+                          **({"title": e.record["title"]} if e.record.get("title") else {}),
+                          "content_html": html, "date_published": published,
+                          **({"date_modified": changed} if changed != published else {}),
+                          **({"_coulomb": {"in_reply_to": parent[1]}} if parent and parent[1] else {})})
+        author = {"name": prof["name"], **({"url": base} if base else {}), **({"avatar": prof["icon"]} if prof["icon"] else {})}
         feed = {"version": "https://jsonfeed.org/version/1.1",
                 "title": prof["name"] + (" · Articles" if which == "articles" else ""),
-                "authors": [{"name": prof["name"], **({"url": base} if base else {})}],
-                "items": [{"id": f"urn:coulomb:{object_text(e.id)}", "url": base + post_path(e.id),
-                           **({"title": e.record["title"]} if e.record.get("title") else {}),
-                           "content_html": render_text(text), "date_published": ts}
-                          for e, ts, text in feed_posts(ctx, which)]}
+                **({"description": prof["bio"]} if prof.get("bio") else {}),
+                **({"icon": prof["icon"], "favicon": prof["icon"]} if prof["icon"] else {}),
+                "authors": [author], "items": items}
         if base:
             feed.update(home_page_url=base, feed_url=base + feed_file(which, "json"))
         if hub:

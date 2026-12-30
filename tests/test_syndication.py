@@ -7,6 +7,7 @@ import urllib.parse
 
 import pytest
 
+from coulomb.ids import object_text
 from coulomb.transport import FetchError
 from microblog import syndication
 from microblog.app import App
@@ -233,3 +234,53 @@ def test_an_edit_tells_every_page_told_before_and_a_delete_tells_them_its_gone(w
     alice.sent.clear()
     world.publish_app(alice, "alice")
     assert alice.sent == []
+
+
+def test_feeds_show_a_post_as_a_reader_should(world, alice):
+    """A reader sees what the site shows: pictures, links made absolute, what a reply answers
+    (in words and as thr:in-reply-to), a quoted post; a short post has no title of its own
+    words; an edit keeps the first publishing time; the feeds say who they're by."""
+    from .test_look import png
+
+    base = world.url("alice")
+    alice.set_profile(avatar=png(8, 8))
+    bob = App(world.identity("bob"), world.fetcher)
+    bob.set_profile("Bob", "")
+    bp = bob.post("bob's thought")
+    world.publish_app(bob, "bob")
+    alice.follow(bob.me, world.url("bob"))
+    pic = alice.post("a *short* one with #tag", images=[(png(4, 4), "image/png", "a dot")])
+    reply = alice.post("so true", reply_to=bp)
+    alice.post("look", quote=pic)
+    alice.post("nice page", web=("reply", "https://example.com/page"))
+    alice.edit_post(pic, "a *short* one with #tag, edited")
+    world.publish_app(alice, "alice")
+
+    feed = json.loads(page(world, "feed.json"))
+    items = {i["url"]: i for i in feed["items"]}
+    first = items[base + post_path(pic)]
+    assert "title" not in first and f'<img src="{base}coulomb/o/' in first["content_html"]
+    assert 'alt="a dot"' in first["content_html"] and f'href="{base}tag/' in first["content_html"]
+    assert first["date_modified"] > first["date_published"]
+    answer = items[base + post_path(reply)]
+    assert answer["content_html"].startswith(f'<p>In reply to <a href="{world.url("bob")}post/')
+    assert answer["_coulomb"]["in_reply_to"].endswith(post_path(bp))
+    quoting = next(i for i in feed["items"] if i["content_html"].startswith("<p>look</p>"))
+    assert "<blockquote><p><a" in quoting["content_html"] and ">Alice</a>:</p>" in quoting["content_html"]
+    page_reply = next(i for i in feed["items"] if "nice page" in i["content_html"])
+    assert page_reply["content_html"].count("example.com/page</a>") == 1  # (no card: said once)
+    assert feed["icon"].startswith(base) and feed["authors"][0]["avatar"] == feed["icon"]
+
+    atom = page(world, "feed.xml")
+    assert 'xmlns:thr="http://purl.org/syndication/thread/1.0"' in atom and "<title></title>" in atom
+    assert f'<thr:in-reply-to ref="urn:coulomb:{object_text(bp)}" href="{world.url("bob")}' in atom
+    assert '<thr:in-reply-to ref="https://example.com/page"' in atom and "<published>" in atom
+    assert f"<icon>{feed['icon']}</icon>" in atom and "<subtitle>hi</subtitle>" in atom
+
+    home = page(world, "index.html")
+    assert 'type="application/atom+xml" title="Alice" href="feed.xml"' in home
+    assert 'title="Alice (JSON Feed)" href="feed.json"' in home and "articles.xml" not in home
+    alice.article("An article", "Its text.")
+    world.publish_app(alice, "alice")
+    assert 'title="Alice · Articles" href="articles.xml"' in page(world, "articles.html")
+    assert "articles.xml" not in page(world, "index.html")
