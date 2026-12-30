@@ -284,3 +284,45 @@ def test_feeds_show_a_post_as_a_reader_should(world, alice):
     world.publish_app(alice, "alice")
     assert 'title="Alice · Articles" href="articles.xml"' in page(world, "articles.html")
     assert "articles.xml" not in page(world, "index.html")
+
+
+def test_feeds_hold_a_number_of_posts_and_a_span_of_days(world, alice):
+    """A feed holds at least the last N posts and every post from the D days before the newest
+    (the site's SITE record; 20 and 14 unless it says), FEED_MOST at most: a burst doesn't push
+    posts out before readers see them, and a quiet site still shows its last N."""
+    from microblog.schema import FEED_MOST, FEED_SPAN
+
+    day = 86_400_000
+
+    def held():
+        return len(json.loads(page(world, "feed.json"))["items"])
+
+    assert alice.feed_span() == FEED_SPAN == {"posts": 20, "days": 14}
+    for _ in range(30):  # (a quiet site: a post a month)
+        world.clock.t += 30 * day
+        alice.post("monthly")
+    world.publish_app(alice, "alice")
+    assert held() == 20
+    world.clock.t += 30 * day
+    for _ in range(40):  # (a burst: forty in an hour, all within the days)
+        world.clock.t += 60_000
+        alice.post("busy")
+    world.publish_app(alice, "alice")
+    assert held() == 40  # (more than 20: everything from the 14 days before the newest)
+
+    alice.set_feed_span(5, 1)
+    world.publish_app(alice, "alice")
+    assert alice.feed_span() == {"posts": 5, "days": 1} and held() == 40
+    world.clock.t += 2 * day
+    alice.post("later")  # (the burst is now more than a day before the newest)
+    world.publish_app(alice, "alice")
+    assert held() == 5
+
+    alice.set_feed_span(FEED_MOST, 365)
+    for _ in range(FEED_MOST):
+        alice.post("flood")
+    world.publish_app(alice, "alice")
+    assert held() == FEED_MOST  # (the most a feed holds, whatever the days take in)
+    for bad in ((0, 14), (20, 0), (FEED_MOST + 1, 14), (20, 366), (True, 14)):
+        with pytest.raises(ValueError):
+            alice.set_feed_span(*bad)

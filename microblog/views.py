@@ -62,6 +62,7 @@ from . import rank, render, squares
 from .render import FEED_DEPTH, FEED_WIDTH, HEART, TREE_DEPTH
 from .schema import (
     ARTICLE,
+    FEED_MOST,
     FOLLOW,
     POST,
     PRESENTATION,
@@ -86,7 +87,6 @@ HEADER = "microblog.site_header"  # (config: who the site is, as its pages' head
 RANK_TABLE = "microblog.rank_table"  # (config: the Top pages' reference, rank.Table.to_json: App makes it daily)
 _SAFE_PATH = re.compile(r"[A-Za-z0-9._/-]{1,200}")
 PAGE_TARGET = 16  # power of two: pages are runs between keys with mark_level >= log2(target)
-ATOM_ENTRIES = 20
 THREAD_DEPTH = 12
 
 CSS = render.CSS
@@ -556,7 +556,7 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
 
     # --- how the site is laid out (its public SITE record) ------------------------------
 
-    @eng.rule("microblog.site-prefs@1", revision=1)
+    @eng.rule("microblog.site-prefs@1", revision=2)
     def site_prefs(ctx: Ctx, owner: bytes) -> dict:
         """An account's public choices for its site: {"articles_in_posts"} (yes unless it says),
         and "rank": its Top pages' weights, {axis: thousandths} (empty: no Top; design C.RK)."""
@@ -969,19 +969,28 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
     # --- Atom ---------------------------------------------------------------------------
 
     def feed_posts(ctx: Ctx, which=None):
-        """(the newest public posts and articles, for the feeds: the site's Posts', or with
-        `which` "articles", its Articles'): [(entity, published, updated)], ISO times."""
+        """(the public posts and articles the feeds hold: the site's Posts', or with `which`
+        "articles", its Articles'): [(entity, published, updated)], ISO times, newest first. At
+        least the site's span (its SITE record's "feed"): its last "posts", and every one from the
+        "days" before the newest (counted from the newest, not from now: a feed changes only when
+        the site does, the same on every device), FEED_MOST at most."""
+        span = ctx.get("microblog.site-prefs@1", me)["feed"]
         rows = []
         types = (ARTICLE,) if which == "articles" else WRITTEN if main_spec(ctx) == ["feed"] else (POST,)
         for t in types:
             p = time_prefix(t)
             rows += [(k[len(p):], k) for k, _ in ctx.range("time", *prefix_range(p), owner=me, reverse=True,
-                                                         limit=ATOM_ENTRIES)]
-        out = []
-        for _, k in sorted(rows, reverse=True)[:ATOM_ENTRIES]:
+                                                         limit=FEED_MOST)]
+        out, since = [], None
+        for _, k in sorted(rows, reverse=True):
             e = ctx.entity(entity_of_key(k))
-            if e and e.live and e.record:
-                out.append((e, iso_time(e.created), iso_time(e.entry["m"])))
+            if not (e and e.live and e.record):
+                continue
+            if since is None:
+                since = e.created - span["days"] * 86_400_000
+            if len(out) >= FEED_MOST or (len(out) >= span["posts"] and e.created < since):
+                break
+            out.append((e, iso_time(e.created), iso_time(e.entry["m"])))
         return out
 
     def iso_time(ms: int) -> str:

@@ -220,15 +220,19 @@ class MicroblogAPI:
         lk = self.app.settings()["look"]
         d = lk["defaults"]
         return {"microblog.collapse": d.get("microblog.collapse"), "microblog.fit": d.get("microblog.fit"),
-                "features_off": lk["features_off"], "articles_in_posts": self.app.articles_in_posts()}
+                "features_off": lk["features_off"], "articles_in_posts": self.app.articles_in_posts(),
+                "feed": self.app.feed_span()}
 
     @api(needs="settings")
     def set_post_look(self, collapse: str | None = None, fit: str | None = None,
-                      features_off: list[str] | None = None, articles_in_posts: bool | None = None) -> dict:
+                      features_off: list[str] | None = None, articles_in_posts: bool | None = None,
+                      feed_posts: int | None = None, feed_days: int | None = None) -> dict:
         """My posts' defaults: collapsed in feeds, and their pictures' fit (None or "": as
         guessed); `features_off`: render features to leave off (None: unchanged). The gallery's
         defaults are kept. `articles_in_posts`: my articles among my posts, or only in Articles
-        (None: unchanged; public, so readers' apps show them alike)."""
+        (None: unchanged; public, so readers' apps show them alike). `feed_posts`, `feed_days`: my
+        feeds hold at least my last so many posts and every post from so many days before my newest
+        (MicroblogApp.set_feed_span; None: unchanged)."""
         from microblog.look import COLLAPSE, FITS
 
         if collapse and collapse not in COLLAPSE:
@@ -244,6 +248,12 @@ class MicroblogAPI:
         self.app.set_look(d, features_off)
         if articles_in_posts is not None and articles_in_posts != self.app.articles_in_posts():
             self.app.set_articles_in_posts(articles_in_posts)
+        if feed_posts is not None or feed_days is not None:
+            now = self.app.feed_span()
+            span = {"posts": now["posts"] if feed_posts is None else feed_posts,
+                    "days": now["days"] if feed_days is None else feed_days}
+            if span != now:
+                self.app.set_feed_span(span["posts"], span["days"])
         return self.post_look()
 
     @api(read_only=True, needs="read")

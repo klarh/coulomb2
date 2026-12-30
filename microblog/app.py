@@ -244,6 +244,22 @@ class Microblog:
         its feeds change with it: every page of them is laid out anew."""
         return self._put_site(articles_in_posts=on)
 
+    def feed_span(self) -> dict:
+        """What my site's feeds hold at least: {"posts", "days"} (schema.FEED_SPAN unless I said)."""
+        self.engine.refresh()
+        return dict(self.engine.get("microblog.site-prefs@1", self.me)["feed"])
+
+    def set_feed_span(self, posts: int, days: int) -> bytes:
+        """My feeds hold at least my last `posts` posts, and every post from the `days` before my
+        newest: a reader that looks at least that often misses nothing, a burst doesn't push
+        posts out before readers see them, and a quiet site still shows its last few. Both whole
+        numbers from 1 to schema.FEED_SPAN_MOST's; a feed holds schema.FEED_MOST entries at most."""
+        span = {"posts": posts, "days": days}
+        for k, v in span.items():
+            if not isinstance(v, int) or isinstance(v, bool) or not 1 <= v <= schema.FEED_SPAN_MOST[k]:
+                raise ValueError(f"{k} in feeds: a whole number from 1 to {schema.FEED_SPAN_MOST[k]}")
+        return self._put_site(feed=span)
+
     def site_rank(self) -> dict[str, float]:
         """My site's Top weights ({axis: weight}; none: no Top section), design C.RK. From the
         record itself, not the engine: `render` asks before the engine reads what changed."""
@@ -268,7 +284,7 @@ class Microblog:
         """My SITE record (one entity, edited), with `changes` and the rest as it was."""
         e = self._site_entity()
         now = {**schema.site_prefs(e.record if e else None), **changes}
-        rec = schema.site_record(now["articles_in_posts"], now["rank"])
+        rec = schema.site_record(now["articles_in_posts"], now["rank"], now["feed"])
         if e is None:
             return self.repo.create(rec)
         if e.record != rec:

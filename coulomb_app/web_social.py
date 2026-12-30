@@ -15,7 +15,7 @@ from coulomb.ids import identity_text, owner_of, parse_object
 from coulomb.sync import subscriptions
 from microblog import rank, render
 from microblog.look import COLLAPSE, FITS
-from microblog.schema import ARTICLE_MAX, REACTION_MAX, TITLE_MAX
+from microblog.schema import ARTICLE_MAX, FEED_SPAN_MOST, REACTION_MAX, TITLE_MAX
 from microblog.text import esc
 from microblog.views import post_path
 
@@ -64,6 +64,16 @@ PAGE = 50  # posts on a page of someone's
 
 if TYPE_CHECKING:
     from .hosted import Account, Session
+
+
+def _whole(value) -> int | None:
+    """A form's whole number (None: left empty; not a number: an error to show)."""
+    if value is None or not str(value).strip():
+        return None
+    try:
+        return int(str(value).strip())
+    except ValueError:
+        raise ValueError("Enter a whole number.") from None
 
 
 def _pager(base: str, older_page: bool, older: str | None) -> str:
@@ -134,6 +144,11 @@ class Social(Part):
                 f"<option value=in{'' if not lk['articles_in_posts'] else ' selected'}>Among posts</option>"
                 f"<option value=apart{' selected' if not lk['articles_in_posts'] else ''}>Only in Articles</option>"
                 "</select></label></div>"
+                "<fieldset><legend>Feeds hold at least</legend><div class=look-fields>"
+                f"<label>Posts <input type=number name=feed_posts min=1 max={FEED_SPAN_MOST['posts']} "
+                f"value={lk['feed']['posts']}></label>"
+                f"<label>Days <input type=number name=feed_days min=1 max={FEED_SPAN_MOST['days']} "
+                f"value={lk['feed']['days']}></label></div></fieldset>"
                 f"<fieldset><legend>Formatting</legend><div class=look-fields>{web_look.features_fields(lk['features_off'])}"
                 "</div></fieldset><button>Save</button></form>" + self._reading_form(acct, sess)
                 + self._top_form(acct, sess) + self._order_form(acct, sess))
@@ -264,7 +279,8 @@ class Social(Part):
             "present": (lambda: self._present(acct, form), "Saved."),
             "post-look": (lambda: p().set_post_look(form.get("collapse") or None, form.get("fit") or None,
                                                     web_look.features_off(form),
-                                                    {"in": True, "apart": False}.get(form.get("articles", ""))) and None,
+                                                    {"in": True, "apart": False}.get(form.get("articles", "")),
+                                                    _whole(form.get("feed_posts")), _whole(form.get("feed_days"))) and None,
                           "Saved."),
             "home-order": (lambda: self._home_order(p(), form) and None, None),
             "everyone-order": (lambda: p().set_everyone_order(form.get("preset", "")) and None, None),

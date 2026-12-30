@@ -2922,6 +2922,13 @@ def test_an_article_written_previewed_and_edited(every_part):
     assert "<option value=apart selected>" in alice.get("/app/settings/posts")[1]
     assert "A shorter read" not in alice.get(f"/app/people/{me}")[1] and "A shorter read" not in alice.get("/app/")[1]
     assert "A shorter read" in alice.get("/app/articles")[1] and "A shorter read" in alice.get(f"/app/people/{me}/articles")[1]
+    # what the site's feeds hold at least: posts and days (left empty: as they were)
+    assert "name=feed_posts min=1 max=100 value=20 " in alice.get("/app/settings/posts")[1]
+    alice.post("/app/post-look", feed_posts="50", feed_days="", back="/app/settings/posts")
+    _, page = alice.get("/app/settings/posts")
+    assert "name=feed_posts min=1 max=100 value=50 " in page and "name=feed_days min=1 max=365 value=14 " in page
+    _, page = alice.post("/app/post-look", feed_posts="lots", back="/app/settings/posts")
+    assert "Enter a whole number." in page and "value=50 " in alice.get("/app/settings/posts")[1]
 
 
 def test_home_order_chosen_from_presets_or_weights(server):

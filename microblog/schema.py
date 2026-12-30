@@ -284,9 +284,24 @@ def first_oid(record: dict | None, rel: str) -> bytes | None:
     return next((t for t in link_targets(record, rel) if isinstance(t, bytes) and is_oid(t)), None)
 
 
+FEED_SPAN = {"posts": 20, "days": 14}  # (what a site's feeds hold at least, unless its SITE record says)
+FEED_MOST = 100  # (entries in a feed at most, whatever the days take in: a burst can't make it huge, nor
+#   a device that holds only part of the site read much of it to draw its feeds)
+FEED_SPAN_MOST = {"posts": FEED_MOST, "days": 365}  # (the most a site may ask of each)
+
+
+def feed_span(value) -> dict:
+    """A feed span as a SITE record keeps it, checked: {"posts", "days"}, each a whole number from
+    1 to FEED_SPAN_MOST's (what's missing or wrong: FEED_SPAN's)."""
+    v = value if isinstance(value, dict) else {}
+    return {k: v[k] if isinstance(v.get(k), int) and not isinstance(v.get(k), bool)
+            and 1 <= v[k] <= FEED_SPAN_MOST[k] else d for k, d in FEED_SPAN.items()}
+
+
 def site_prefs(record) -> dict:
     """What a SITE record says, checked: {"articles_in_posts" (yes unless it says), "rank":
-    {axis: thousandths} of rank.SITE_AXES, each in [-1000, 1000] (empty: no Top)}."""
+    {axis: thousandths} of rank.SITE_AXES, each in [-1000, 1000] (empty: no Top), "feed": what
+    the site's feeds hold at least (`feed_span`)}."""
     from .rank import SITE_AXES
 
     rec = record if isinstance(record, dict) else {}
@@ -297,13 +312,17 @@ def site_prefs(record) -> dict:
                    and not isinstance(m, bool) and -1000 <= m <= 1000 and m}
         if len(weights) != len(r):
             weights = {}  # (anything it doesn't understand: no Top, rather than a part of one)
-    return {"articles_in_posts": v if isinstance(v, bool) else True, "rank": weights}
+    return {"articles_in_posts": v if isinstance(v, bool) else True, "rank": weights,
+            "feed": feed_span(rec.get("feed"))}
 
 
-def site_record(articles_in_posts: bool, rank: dict[str, int] | None = None) -> dict:
+def site_record(articles_in_posts: bool, rank: dict[str, int] | None = None, feed: dict | None = None) -> dict:
     """My site's public choices: whether my articles are among my posts (else only in Articles);
-    `rank`: the weights of its Top pages, {axis: thousandths} (design C.RK; none: no Top)."""
+    `rank`: the weights of its Top pages, {axis: thousandths} (design C.RK; none: no Top); `feed`:
+    what its feeds hold at least, {"posts", "days"} (as FEED_SPAN: left out)."""
     rec = {"type": SITE, "articles_in_posts": bool(articles_in_posts)}
     if rank:
         rec["rank"] = dict(rank)
+    if feed and feed_span(feed) != FEED_SPAN:
+        rec["feed"] = feed_span(feed)
     return rec
