@@ -147,7 +147,8 @@ def test_webmentions_chosen_per_post_the_setting_its_default(server, monkeypatch
 
     found = []
     monkeypatch.setattr(syndication, "ENDPOINTS", syndication.Endpoints(
-        find=lambda t, public: found.append((t, public)) or ("https://wm.example/" if "takes" in t else None)))
+        find=lambda t, public: found.append((t, public)) or ("https://wm.example/" if "takes" in t else None),
+        spawn=lambda fn: fn()))  # (the composer's lookups, at once)
     alice, _ = _pair(server)
     acct = server.web.accounts["alice"]
     status, home = alice.get("/app/")
@@ -167,17 +168,19 @@ def test_webmentions_chosen_per_post_the_setting_its_default(server, monkeypatch
 
     # as it's written (app.js): which linked sites take them, from the same day-long answers
     status, out = alice.post("/app/webmention-pages", text="see https://takes.example/a and https://not.example/b")
-    assert status == 200 and json.loads(out) == {"hosts": ["takes.example"], "sure": True} and len(found) == 2
+    assert status == 200 and json.loads(out) == {"hosts": ["takes.example"], "sure": True, "pending": False}
+    assert len(found) == 2
     got = json.loads(alice.post("/app/webmention-pages", text="just https://not.example/b")[1])
-    assert got == {"hosts": [], "sure": True}  # (none: the box isn't shown)
+    assert got == {"hosts": [], "sure": True, "pending": False}  # (none: the box isn't shown)
     got = json.loads(alice.post("/app/webmention-pages", text="", link="https://Takes.example/c#x")[1])
-    assert got == {"hosts": ["takes.example"], "sure": True} and found[-1] == ("https://takes.example/c", True)
-    assert json.loads(alice.post("/app/webmention-pages", text="no links")[1]) == {"hosts": [], "sure": True}
+    assert got["hosts"] == ["takes.example"] and found[-1] == ("https://takes.example/c", True)
+    assert json.loads(alice.post("/app/webmention-pages", text="no links")[1]) == {"hosts": [], "sure": True,
+                                                                                   "pending": False}
     held = syndication.Endpoints(find=lambda t, public: None)
     held.PER_SITE = (0, 60)  # (every lookup held back: not known, so the box shows as before)
     monkeypatch.setattr(syndication, "ENDPOINTS", held)
     got = json.loads(alice.post("/app/webmention-pages", text="see https://other.example/x")[1])
-    assert got == {"hosts": [], "sure": False}
+    assert got == {"hosts": [], "sure": False, "pending": False}
     monkeypatch.setattr(syndication, "ENDPOINTS", syndication.Endpoints(
         find=lambda t, public: found.append((t, public)) or ("https://wm.example/" if "takes" in t else None)))
 

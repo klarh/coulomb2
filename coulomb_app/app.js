@@ -1835,8 +1835,11 @@
   // --- a compose form's Webmention ([data-wm]): shown once a page the draft links to takes them --
   // (asked of the server a moment after the links change: POST /app/webmention-pages, its lookups
   // kept a day; "Webmention to a.example". Not known, as when lookups are held back or can't be
-  // made: shown as before, plain. Posting sends to whatever takes them then, shown or not.)
-  const LINKS = /https?:\/\/[^\s<>"']+/g, WM_WAIT_MS = 900, wm = new WeakMap();
+  // made: shown as before, plain. Posting sends to whatever takes them then, shown or not. While a
+  // field is being typed in, only its finished links count (a space or line after; the link
+  // field's, none): a half-typed address isn't looked up. Lookups still under way: asked again.)
+  const LINKS = /https?:\/\/[^\s<>"']+/g, DONE_LINKS = /https?:\/\/[^\s<>"']+(?=\s)/g;
+  const WM_WAIT_MS = 900, WM_AGAIN_MS = 2500, WM_TRIES = 4, wm = new WeakMap();
   function wmApply(box, got) {
     const to = box.querySelector(".wm-to");
     if (!got) { box.hidden = true; return; }
@@ -1851,8 +1854,9 @@
       const box = form.querySelector("[data-wm]");
       if (!box) continue;
       const ta = form.querySelector("textarea[name=text]"), on = form.querySelector("input[name=link_on]");
-      const page = on && on.checked && form.elements.link ? form.elements.link.value.trim() : "";
-      const urls = [...new Set((ta ? ta.value : "").match(LINKS) || [])];
+      const lf = form.elements.link, typing = document.activeElement;
+      const page = on && on.checked && lf && typing !== lf ? lf.value.trim() : "";
+      const urls = [...new Set((ta ? ta.value : "").match(typing === ta ? DONE_LINKS : LINKS) || [])];
       const key = [page, ...urls].join(" ").trim();
       const st = wm.get(form) || {key: null, got: null};
       wm.set(form, st);
@@ -1863,8 +1867,9 @@
       if (st.ctl) st.ctl.abort();
       wmApply(box, null);
       if (!key) continue;
-      st.timer = setTimeout(async () => {
-        const body = new URLSearchParams({csrf: (form.elements.csrf || {}).value || "", text: ta ? ta.value : ""});
+      let tries = 0;
+      const ask = async () => {
+        const body = new URLSearchParams({csrf: (form.elements.csrf || {}).value || "", text: urls.join(" ")});
         if (page) body.set("link", page);
         const ctl = st.ctl = new AbortController();
         let got = {hosts: [], sure: false};
@@ -1878,10 +1883,16 @@
         if (st.key !== key) return;
         st.got = got;
         wmApply(box, got);
-      }, WM_WAIT_MS);
+        if (got.pending && ++tries < WM_TRIES) st.timer = setTimeout(ask, WM_AGAIN_MS);
+      };
+      st.timer = setTimeout(ask, WM_WAIT_MS);
     }
   }
   for (const kind of ["input", "change"]) document.addEventListener(kind, ev => ev.target.form && wmShown(ev.target.form));
+  document.addEventListener("focusout", ev => {  // (a field left: its unfinished link counts now)
+    const form = ev.target.form;
+    if (form && form.querySelector("[data-wm]")) setTimeout(() => wmShown(form), 0);
+  });
 
   // --- @mentions suggested as they're typed (a compose box's [data-mention]; POST /app/mentions:
   // who an @handle may mean, the people it would link; for a +name, the squares). Arrows choose, Enter or Tab takes, Escape

@@ -22,6 +22,7 @@ post stays sent to everyone else. Only public posts are ever sent."""
 
 from __future__ import annotations
 
+import logging
 import re
 import threading
 import time
@@ -32,6 +33,7 @@ from collections import OrderedDict, deque
 
 from coulomb.transport import FetchError, http_fetch, public_fetch
 
+log = logging.getLogger("coulomb.webmention")
 LINKS_MAX = 10  # targets notified per post
 UA = "coulomb-webmention/0.9"
 TIMEOUT_S = 10
@@ -247,20 +249,43 @@ class Busy(Exception):
     """A lookup held back by its limits: whether the page takes webmentions isn't known now."""
 
 
+def _spawn(fn):
+    """Run `fn` on the lookups' own few threads (inline where there are none: Pyodide)."""
+    global _POOL
+    try:
+        if _POOL is None:
+            from concurrent.futures import ThreadPoolExecutor
+
+            _POOL = ThreadPoolExecutor(max_workers=LOOKUP_THREADS, thread_name_prefix="webmention-lookup")
+        _POOL.submit(fn)
+    except RuntimeError:  # (no threads here, or shutting down)
+        fn()
+
+
+_POOL = None
+LOOKUP_THREADS = 4  # (a server's background lookups at once: a slow site holds one, not a request)
+
+
 class Endpoints:
     """Pages' endpoints, found once and kept a day (one per server process, shared by its
-    accounts): the composer's preview says which linked pages take webmentions, and sending
-    then finds them here. A preview's lookups are limited per account and per site, as link
-    cards' are (`microblog.linkcard`), so the server can't be made to fetch pages at will."""
+    accounts): the composer says which linked pages take webmentions, and sending then finds
+    them here. The composer's lookups are limited per account and per site, as link cards'
+    are (`microblog.linkcard`), so the server can't be made to fetch pages at will; they run
+    in the background (`takes`), and one that failed isn't tried again for a few minutes
+    (sending always tries)."""
 
     KEEP_S, KEEP_MAX = 86400, 5000
+    FAILED_KEEP_S = 300
     PER_ACCOUNT, PER_SITE = (60, 3600), (10, 60)
+    PENDING_MAX = 100  # (background lookups waiting at once, server-wide)
 
-    def __init__(self, find=discover, clock=time.monotonic):
+    def __init__(self, find=discover, clock=time.monotonic, spawn=None):
         self.find, self.clock = find, clock
+        self.spawn = spawn or _spawn
         self._lock = threading.Lock()
-        self._kept: OrderedDict[str, tuple[float, str | None]] = OrderedDict()
+        self._kept: OrderedDict[str, tuple[float, str | None, bool]] = OrderedDict()  # (when, endpoint, failed)
         self._times: dict[object, deque] = {}
+        self._pending: set[str] = set()
 
     def _allow(self, key, limit: tuple[int, int], now: float) -> bool:
         n, per = limit
@@ -272,31 +297,61 @@ class Endpoints:
         q.append(now)
         return True
 
-    def endpoint(self, target: str, public: bool, who: bytes | None = None, limited: bool = True,
-                 strict: bool = False) -> str | None:
-        """`target`'s endpoint (None: none, or, `limited`, not now; `strict`: Busy instead).
-        FetchError: couldn't tell."""
+    def _known(self, target: str, now: float, failures: bool = True):
+        """(Under the lock.) What's kept about `target`: ("ok", endpoint), ("failed", None) (and
+        `failures`: a recent failure counts), or None (nothing current)."""
+        hit = self._kept.get(target)
+        if hit is None:
+            return None
+        when, got, failed = hit
+        if failed:
+            return ("failed", None) if failures and now - when < self.FAILED_KEEP_S else None
+        return ("ok", got) if now - when < self.KEEP_S else None
+
+    def _charge(self, target: str, who: bytes | None, now: float) -> bool:
+        """(Under the lock.) Whether a lookup of `target` is within its site's and account's limits."""
+        host = urllib.parse.urlsplit(target).hostname or ""
+        ok = self._allow(("site", host), self.PER_SITE, now) and \
+            (who is None or self._allow(("account", who), self.PER_ACCOUNT, now))
+        for k in [k for k in list(self._times) if not self._times[k]]:
+            del self._times[k]
+        return ok
+
+    def _look(self, target: str, public: bool) -> str | None:
+        """Find `target`'s endpoint now, and keep what came of it (a failure too: FetchError)."""
         now = self.clock()
+        try:
+            got = self.find(target, public)
+        except Exception:
+            self._keep(target, (now, None, True))
+            raise
+        self._keep(target, (now, got, False))
+        return got
+
+    def _keep(self, target: str, entry: tuple):
         with self._lock:
-            hit = self._kept.get(target)
-            if hit is not None and now - hit[0] < self.KEEP_S:
-                return hit[1]
-            if limited:
-                host = urllib.parse.urlsplit(target).hostname or ""
-                if not self._allow(("site", host), self.PER_SITE, now) or \
-                        who is not None and not self._allow(("account", who), self.PER_ACCOUNT, now):
-                    if strict:
-                        raise Busy(target)
-                    return None
-                for k in [k for k in list(self._times) if not self._times[k]]:
-                    del self._times[k]
-        got = self.find(target, public)
-        with self._lock:
-            self._kept[target] = (now, got)
+            self._kept[target] = entry
             self._kept.move_to_end(target)
             while len(self._kept) > self.KEEP_MAX:
                 self._kept.popitem(last=False)
-        return got
+
+    def endpoint(self, target: str, public: bool, who: bytes | None = None, limited: bool = True,
+                 strict: bool = False) -> str | None:
+        """`target`'s endpoint (None: none, or, `limited`, not now; `strict`: Busy instead).
+        FetchError: couldn't tell (`limited`: also when it failed a few minutes ago; sending,
+        not `limited`, tries again)."""
+        now = self.clock()
+        with self._lock:
+            known = self._known(target, now, failures=limited)
+            if known is not None:
+                if known[0] == "failed":
+                    raise FetchError(f"{target}: failed a moment ago")
+                return known[1]
+            if limited and not self._charge(target, who, now):
+                if strict:
+                    raise Busy(target)
+                return None
+        return self._look(target, public)
 
     def which(self, targets: list[str], public: bool, who: bytes | None = None) -> list[str]:
         """Of `targets`, those that take webmentions (as far as can be told now)."""
@@ -310,17 +365,44 @@ class Endpoints:
                 out.append(t)
         return out
 
-    def takes(self, targets: list[str], public: bool, who: bytes | None = None) -> tuple[list[str], bool]:
-        """For a draft as it's written: (of `targets`, those that take webmentions; whether that's
-        sure: False when a lookup was held back or failed, so others may take them too)."""
-        out, sure = [], True
-        for t in targets[:LINKS_MAX]:
-            try:
-                if self.endpoint(t, public, who, strict=True):
-                    out.append(t)
-            except Exception:  # noqa: BLE001 -- held back, unreachable, or no network (Pyodide)
+    def takes(self, targets: list[str], public: bool, who: bytes | None = None) -> dict:
+        """For a draft as it's written, at once: {"takes": those of `targets` known to take
+        webmentions, "sure": whether the rest are known not to, "pending": whether some are
+        being looked up now (ask again shortly)}. What isn't known yet is looked up in the
+        background, within the limits (held back: not known, nor pending); one that failed a
+        few minutes ago, or is too many to wait for, isn't known either."""
+        targets = list(dict.fromkeys(targets[:LINKS_MAX]))
+        now = self.clock()
+        start = []
+        with self._lock:
+            for t in targets:
+                if self._known(t, now) is not None or t in self._pending:
+                    continue
+                if len(self._pending) < self.PENDING_MAX and self._charge(t, who, now):
+                    self._pending.add(t)
+                    start.append(t)
+        for t in start:
+            self.spawn(lambda t=t: self._background(t, public))
+        out, sure, pending = [], True, False
+        with self._lock:
+            for t in targets:
+                known = self._known(t, now)
+                if known is not None and known[0] == "ok":
+                    if known[1]:
+                        out.append(t)
+                    continue
                 sure = False
-        return out, sure
+                pending = pending or t in self._pending
+        return {"takes": out, "sure": sure, "pending": pending}
+
+    def _background(self, target: str, public: bool):
+        try:
+            self._look(target, public)
+        except Exception as e:  # noqa: BLE001 -- kept as failed (_look): not known for a few minutes
+            log.debug("webmention lookup of %s: %s", target, e)
+        finally:
+            with self._lock:
+                self._pending.discard(target)
 
 
 ENDPOINTS = Endpoints()

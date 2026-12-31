@@ -192,6 +192,44 @@ def test_lookups_are_kept_and_limited():
     assert ep.endpoint("https://b.example/x", True, b"me") and len(calls) == 12
 
 
+def test_draft_lookups_answer_at_once_and_failures_wait():
+    """The composer's lookups (Endpoints.takes) answer from what's kept at once and look up the
+    rest in the background (pending: asked again); a failure isn't tried again by them for a few
+    minutes, but sending tries; held back by the limits: not known, nor pending."""
+    from coulomb.transport import FetchError
+
+    calls, jobs, clock = [], [], [0.0]
+
+    def find(t, public):
+        calls.append(t)
+        if "down" in t:
+            raise FetchError("unreachable")
+        return "https://wm.example/" if "takes" in t else None
+
+    ep = syndication.Endpoints(find=find, clock=lambda: clock[0], spawn=jobs.append)
+    pages = ["https://takes.example/a", "https://not.example/b", "https://down.example/c"]
+    assert ep.takes(pages, True, b"me") == {"takes": [], "sure": False, "pending": True} and calls == []
+    assert ep.takes(pages, True, b"me")["pending"] and len(jobs) == 3  # (already under way: not again)
+    for job in jobs:
+        job()
+    assert ep.takes(pages, True, b"me") == {"takes": [pages[0]], "sure": False, "pending": False}
+    assert ep.takes(pages[:2], True, b"me") == {"takes": [pages[0]], "sure": True, "pending": False}
+    assert len(calls) == 3 and len(jobs) == 3  # (kept; the failure too, for now)
+    with pytest.raises(FetchError):
+        ep.endpoint(pages[2], True, b"me")  # (Preview: failed a moment ago)
+    with pytest.raises(FetchError):
+        ep.endpoint(pages[2], True, limited=False)  # (sending tries again)
+    assert len(calls) == 4
+    clock[0] += ep.FAILED_KEEP_S + 1
+    assert ep.takes([pages[2]], True, b"me")["pending"] and len(jobs) == 4  # (a few minutes on: tried again)
+
+    held = syndication.Endpoints(find=find, clock=lambda: clock[0], spawn=jobs.append)
+    held.PER_SITE = (0, 60)
+    assert held.takes(["https://other.example/x"], True, b"me") == {"takes": [], "sure": False, "pending": False}
+    inline = syndication.Endpoints(find=find, clock=lambda: clock[0], spawn=lambda fn: fn())
+    assert inline.takes(pages[:2], True, b"me") == {"takes": [pages[0]], "sure": True, "pending": False}
+
+
 def bob_page(world, name="page.html", html='<html><link rel="webmention" href="/wm"><p>bob'):
     (world.hosts.setdefault("bob", world.host("bob")).root / name).write_text(html)
     return world.url("bob") + name
@@ -326,3 +364,26 @@ def test_feeds_hold_a_number_of_posts_and_a_span_of_days(world, alice):
     for bad in ((0, 14), (20, 0), (FEED_MOST + 1, 14), (20, 366), (True, 14)):
         with pytest.raises(ValueError):
             alice.set_feed_span(*bad)
+
+
+def test_draft_lookups_run_on_their_own_threads():
+    """A slow page is looked up on the lookups' threads: the composer's request answers at once."""
+    import threading
+
+    go, done = threading.Event(), threading.Event()
+
+    def slow(t, public):
+        go.wait(5)
+        done.set()
+        return "https://wm.example/"
+
+    ep = syndication.Endpoints(find=slow)
+    assert ep.takes(["https://slow.example/a"], True, b"me")["pending"]  # (returned while it waits)
+    go.set()
+    assert done.wait(5)
+    for _ in range(100):
+        if not ep.takes(["https://slow.example/a"], True, b"me")["pending"]:
+            break
+        threading.Event().wait(0.01)
+    assert ep.takes(["https://slow.example/a"], True, b"me") == {"takes": ["https://slow.example/a"], "sure": True,
+                                                                "pending": False}

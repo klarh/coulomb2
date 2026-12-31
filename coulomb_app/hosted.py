@@ -243,17 +243,19 @@ def _card_first(acct, form: dict) -> dict | None:
 
 
 def _webmention_takers(acct, text: str, link: str) -> dict:
-    """For a draft as it's written (app.js): {"hosts": the sites of the pages it links to that take
-    webmentions, "sure": whether that's known (a lookup held back or failed: not)}."""
+    """For a draft as it's written (app.js), at once: {"hosts": the sites of the pages it links to
+    known to take webmentions, "sure": whether the rest are known not to, "pending": whether some
+    are being looked up (app.js asks again shortly)}; `syndication.Endpoints.takes`."""
     from coulomb.ids import parse_identity
     from microblog import syndication
 
     pages = list(dict.fromkeys(([link] if link else []) + syndication.links_in(text)))
     if not pages:
-        return {"hosts": [], "sure": True}
+        return {"hosts": [], "sure": True, "pending": False}
     who = parse_identity(acct.identity) if acct.identity else None
-    takes, sure = syndication.ENDPOINTS.takes(pages, True, who)
-    return {"hosts": list(dict.fromkeys(urllib.parse.urlsplit(t).hostname or t for t in takes)), "sure": sure}
+    got = syndication.ENDPOINTS.takes(pages, True, who)
+    return {"hosts": list(dict.fromkeys(urllib.parse.urlsplit(t).hostname or t for t in got["takes"])),
+            "sure": got["sure"], "pending": got["pending"]}
 
 
 def _webmention_pages(acct, text: str, link: str) -> str:
