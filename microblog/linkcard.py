@@ -18,6 +18,7 @@ from collections import OrderedDict, deque
 from html.parser import HTMLParser
 
 from coulomb.transport import FetchError, public_fetch
+from coulomb.webmention import entry_of
 
 from .schema import check_card
 from .syndication import canonical_url
@@ -66,7 +67,9 @@ class _Head(HTMLParser):
 
 def parse(html: str) -> dict | None:
     """A card from a page's HTML: Open Graph first, then Twitter's names, then <title> and the
-    plain description (`schema.check_card`: plain text, cut short)."""
+    plain description (`schema.check_card`: plain text, cut short). A page that marks up a post
+    (an h-entry: most IndieWeb sites) adds who wrote it and what it says, which a short note's
+    tags rarely do (`webmention.entry_of`): the title is then the post's own, if it has one."""
     h = _Head()
     try:
         h.feed(html)
@@ -74,10 +77,13 @@ def parse(html: str) -> dict | None:
     except (AssertionError, ValueError):  # (HTMLParser on broken markup: what was read so far still counts)
         h.done = True
     m = h.meta
-    return check_card({"title": m.get("og:title") or m.get("twitter:title") or h.title,
-                       "site": m.get("og:site_name") or m.get("application-name"),
-                       "description": m.get("og:description") or m.get("twitter:description")
-                       or m.get("description")})
+    card = {"title": m.get("og:title") or m.get("twitter:title") or h.title,
+            "site": m.get("og:site_name") or m.get("application-name"),
+            "description": m.get("og:description") or m.get("twitter:description") or m.get("description")}
+    entry = entry_of(html, "") if "h-entry" in html else None
+    if entry and (entry["text"] or entry["name"]):
+        card.update(title=entry["name"], author=entry["author"].get("name"), text=entry["text"])
+    return check_card(card)
 
 
 def fetch_page(url: str) -> str | None:

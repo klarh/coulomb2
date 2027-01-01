@@ -507,7 +507,7 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
                 return _rel(self.depth) + square_path(rid)
             return square_where(self.ctx, rid)
 
-    @eng.rule("microblog.card@1", revision=5)
+    @eng.rule("microblog.card@1", revision=6)
     def card(ctx: Ctx, key):
         """One post (article, or repost) as HTML. key = [entity, depth, nested(, in a reply
         tree(, full: on its own page, so never collapsed))]."""
@@ -802,7 +802,21 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
         return len(rs) + (sum(ctx.get("microblog.tree-size@1", [r, level + 1]) for r in rs)
                           if level + 1 < TREE_DEPTH else 0)
 
-    @eng.rule("microblog.post@1", revision=3)
+    def comments(ctx: Ctx, replies: list) -> str:
+        """A post's direct replies as its microformats `u-comment`s, where each one is (its page,
+        or a reply from elsewhere's own address): what a site told of the post reads when it's
+        sent again (Salmention), to show the replies under its own post. Not shown: the
+        replies section draws them."""
+        links, out = SiteLinks(ctx, 1), []
+        for r in replies:
+            c = card_dict(ctx, r, False)
+            href = (c.get("remote") or {}).get("url") if c.get("kind") == "remote" else \
+                links.post(c["id"]) if c.get("state") == "ok" else None
+            if href:
+                out.append(f'<a class=u-comment href="{esc(href)}"></a>')
+        return f"<div hidden>{''.join(out)}</div>" if out else ""
+
+    @eng.rule("microblog.post@1", revision=4)
     def post_page(ctx: Ctx, eid: bytes):
         e = ctx.entity(eid)
         t = ctx.get("microblog.thread@1", eid)
@@ -815,8 +829,12 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
         # (a card a list shows collapsed, as a list shows it: site.js's for a list it fills)
         summary = f'<template class=summary>{ctx.get("microblog.card@1", [eid, 1, False])}</template>' \
             if render.collapsed(card_dict(ctx, eid, False), False) else ""
+        focus = ctx.get("microblog.card@1", [eid, 1, False, False, True])
+        said = comments(ctx, t["replies"])
+        if said and focus.endswith("</article>"):  # (inside the post's h-entry, so they're its u-comments)
+            focus = focus[:-len("</article>")] + said + "</article>"
         body = (f'<div class=ancestors>{anc}</div>' if anc else "") + \
-            f'<div class=focus>{ctx.get("microblog.card@1", [eid, 1, False, False, True])}</div>{summary}' + \
+            f'<div class=focus>{focus}</div>{summary}' + \
             (f'<section class=replies-section><h2 class=replies-head>{render.plural(n, "reply", "replies")}</h2>'
              f'<div class=tree>{tree}</div></section>' if tree else "")
         article = e is not None and e.live and (e.record or {}).get("type") == ARTICLE
@@ -1048,7 +1066,7 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
         icon = base + av if base and av and _SAFE_PATH.fullmatch(av) and ".." not in av else None
         return {**prof, "icon": icon}
 
-    @eng.rule("microblog.atom@1", revision=2)
+    @eng.rule("microblog.atom@1", revision=3)
     def atom(ctx: Ctx, which):
         """The Atom feed: of the site's Posts (key None: feed.xml), or its Articles ("articles").
         A post with no title has an empty one (a reader shows it as a note, not its first words
@@ -1081,7 +1099,7 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
                 + (f'<link rel="hub" href="{esc(hub)}"/>' if hub else "")
                 + f'<updated>{updated or "1970-01-01T00:00:00+00:00"}</updated>{"".join(entries)}</feed>')
 
-    @eng.rule("microblog.jsonfeed@1", revision=1)
+    @eng.rule("microblog.jsonfeed@1", revision=2)
     def jsonfeed(ctx: Ctx, which):
         """JSON Feed 1.1 (jsonfeed.org): the Atom feed's posts, for readers that prefer JSON. What
         a reply answers is also in "_coulomb" ({"in_reply_to": its address}: JSON Feed has no field)."""

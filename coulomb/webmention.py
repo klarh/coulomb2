@@ -4,6 +4,7 @@ sites (and by services such as Brid.gy, which turns Mastodon and Bluesky
 replies into webmentions).
 
     POST /wm/<site>                 source=…&target=…   (W3C Webmention)
+    GET  /wm/<site>/status/<id>     how one sent here went: queued, accepted, deleted, rejected
     GET  /wm/<site>/mentions.jf2    ?since=&sort-dir=up|down&per-page=&target=
 
 The feed is the same jf2 webmention.io answers, so an account's app reads
@@ -12,7 +13,10 @@ its settings (its pages then name it), and its server turns the receiver on
 for its site (`enable`); for any other site here it answers 404, and turning
 it off drops what was kept.
 
-Each webmention is checked when it arrives: the source is fetched (https, a
+A webmention is answered at once (201, with its status page in Location) and checked after,
+on the receiver's own few threads (LOOKUP_THREADS, at most PENDING_MAX waiting in a process),
+so a slow or hostile source holds one of those, never a request's. The same one sent again
+while it waits is the one waiting. Checking: the source is fetched (https, a
 public address checked on the connection, at most 3 redirects, each checked
 again, 1 MB), it must link to the target (or, plain text, name its address:
 a mention), and its microformats (h-entry) say what it is: a reply, like, repost, bookmark or mention, by whom, its text.
@@ -30,6 +34,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import threading
 import urllib.parse
 from datetime import UTC, datetime
 from html.parser import HTMLParser
@@ -49,6 +54,9 @@ URL_MAX = 2000
 REDIRECTS = 3
 PROPS = ("in-reply-to", "like-of", "repost-of", "bookmark-of")  # (what a source says it is, of the target)
 HOUR_MS = 3_600_000
+LOOKUP_THREADS = 2  # sources checked at once (per process)
+PENDING_MAX = 200  # webmentions waiting to be checked, per process: more are answered 503
+STATUS_TTL_MS = 86_400_000  # a webmention's status page is kept a day
 JF2 = {"Content-Type": "application/jf2feed+json; charset=utf-8", "Cache-Control": "no-cache",
        "Access-Control-Allow-Origin": "*"}
 TEXT = {"Content-Type": "text/plain; charset=utf-8", "Access-Control-Allow-Origin": "*"}
@@ -206,26 +214,79 @@ def parse(html: str, source: str, target: str) -> dict | None:
             break
     if p.get("u-url"):
         out["url"] = _u(p["u-url"][0], source) or source
-    author = {"type": "card", "name": ""}
-    for a in p.get("p-author", [])[:1]:
-        if _is_mf(a):
-            ap = _props(a)
-            author["name"] = (ap["p-name"][0].all_text() if ap.get("p-name") else a.all_text())[:200]
-            if ap.get("u-url"):
-                author["url"] = _u(ap["u-url"][0], source)
-            elif a.attrs.get("href"):
-                author["url"] = urllib.parse.urljoin(source, a.attrs["href"])
-        else:
-            author["name"] = a.all_text()[:200]
-            if a.attrs.get("href"):
-                author["url"] = urllib.parse.urljoin(source, a.attrs["href"])
-    out["author"] = author
+    out["author"] = _author(p, t.root, source)
     body = (p.get("e-content") or p.get("p-content") or ([] if prop in ("like-of", "repost-of")
                                                         else p.get("p-name") or []))
     out["content"] = {"text": body[0].all_text()[:TEXT_MAX] if body else ""}
     for d in p.get("dt-published", [])[:1]:
         out["published"] = (d.attrs.get("datetime") or d.all_text())[:40]
     out["wm-property"] = prop
+    return out
+
+
+def _card_of(a: _Node, source: str) -> dict:
+    """An author: an h-card's name and address, or a plain element's text and link."""
+    author = {"type": "card", "name": ""}
+    if _is_mf(a):
+        ap = _props(a)
+        author["name"] = (ap["p-name"][0].all_text() if ap.get("p-name") else a.all_text())[:200]
+        if ap.get("u-url"):
+            author["url"] = _u(ap["u-url"][0], source)
+        elif a.attrs.get("href"):
+            author["url"] = urllib.parse.urljoin(source, a.attrs["href"])
+    else:
+        author["name"] = a.all_text()[:200]
+        if a.attrs.get("href"):
+            author["url"] = urllib.parse.urljoin(source, a.attrs["href"])
+    return author
+
+
+def _page_card(n: _Node) -> _Node | None:
+    """The page's own h-card: the first one that isn't inside a post (h-entry)."""
+    for c in n.children:
+        if isinstance(c, _Node):
+            if "h-card" in c.classes:
+                return c
+            if "h-entry" not in c.classes:
+                got = _page_card(c)
+                if got is not None:
+                    return got
+    return None
+
+
+def _author(p: dict, root: _Node, source: str) -> dict:
+    """A post's author: its p-author, else the page's own h-card (a personal site often marks
+    its owner once, in the header, and not on each post)."""
+    a = (p.get("p-author") or [None])[0] or _page_card(root)
+    return _card_of(a, source) if a is not None else {"type": "card", "name": ""}
+
+
+def entry_of(html: str, url: str) -> dict | None:
+    """What a page's post (its first h-entry) says, for a card of it: {"name" (a title, when
+    it has one apart from its text), "author": {"name", ?"url"}, "text", ?"published"}; None
+    if the page marks up no post. Plain text only, as a receiver keeps it."""
+    t = _Tree()
+    try:
+        t.feed(html)
+        t.close()
+    except (ValueError, AssertionError):
+        pass  # (what was read so far still counts)
+    entry = _find(t.root, "h-entry")
+    if entry is None:
+        return None
+    p = _props(entry)
+    body = p.get("e-content") or p.get("p-content") or []
+    text = body[0].all_text()[:TEXT_MAX] if body else ""
+    name = p["p-name"][0].all_text()[:200] if p.get("p-name") else ""
+
+    def flat(s):
+        return " ".join(s.split())
+
+    if name and flat(text).startswith(flat(name).rstrip("…. ")):  # (a note's name is its text: no title)
+        name = ""
+    out = {"name": name, "author": _author(p, t.root, url), "text": text}
+    for d in p.get("dt-published", [])[:1]:
+        out["published"] = (d.attrs.get("datetime") or d.all_text())[:40]
     return out
 
 
@@ -266,11 +327,25 @@ class Webmentions(Service):
     kind = KIND
     public_path = "wm"  # (where it answers: /wm/<site>, not the role's own /webmention/)
 
-    def __init__(self, key, kv=None, clock=None, net=None, fetch=fetch_source):
+    def __init__(self, key, kv=None, clock=None, net=None, fetch=fetch_source, spawn=None):
         super().__init__(key, kv, *([clock] if clock else []), net=net)
         self.fetch = fetch
+        self.spawn = spawn  # (runs a check elsewhere: None, the receiver's own threads)
         self.host = None  # (the Host role: which sites are here; set by make_roles)
         self.moderation = None
+        self._lock = threading.Lock()
+        self._pending: set[str] = set()
+        self._pool = None
+
+    def _run(self, fn):
+        if self.spawn is not None:
+            return self.spawn(fn)
+        with self._lock:
+            if self._pool is None:
+                from concurrent.futures import ThreadPoolExecutor
+
+                self._pool = ThreadPoolExecutor(LOOKUP_THREADS, thread_name_prefix="webmention")
+        self._pool.submit(fn)
 
     # what a site is, here
     def _site(self, name: str) -> dict | None:
@@ -291,7 +366,7 @@ class Webmentions(Service):
             self.kv.putc(NS, f"on/{store}", True)
             return
         self.kv.delete(NS, f"on/{store}")
-        for prefix in (f"i/{name}/", f"s/{name}/", f"t/{name}/"):
+        for prefix in (f"i/{name}/", f"s/{name}/", f"t/{name}/", f"st/{name}/"):
             for k, _ in list(self.kv.scan(NS, prefix)):
                 self.kv.delete(NS, k)
 
@@ -312,8 +387,15 @@ class Webmentions(Service):
             return 404, TEXT, b"No such site here."
         if len(rest) == 1 and method == "POST":
             form = dict(urllib.parse.parse_qsl(body.decode("utf-8", "replace"), keep_blank_values=True))
-            status, msg = self.receive(name, form.get("source", ""), form.get("target", ""))
-            return status, TEXT, msg.encode()
+            status, msg, sid = self.accept(name, form.get("source", ""), form.get("target", ""))
+            where = {"Location": f"{self.host.base_url if self.host else '/'}wm/{name}/status/{sid}"} if sid else {}
+            return status, {**TEXT, **where}, msg.encode()
+        if len(rest) == 3 and rest[1] == "status" and method in ("GET", "HEAD"):
+            st = self.kv.getc(NS, f"st/{name}/{rest[2]}")
+            if st is None:
+                return 404, TEXT, b"No such webmention here."
+            out = json.dumps(st, separators=(",", ":")).encode()
+            return 200, {**JF2, "Content-Type": "application/json"}, out if method == "GET" else b""
         if len(rest) == 1 and method in ("GET", "HEAD"):
             return 200, TEXT, b"This is a webmention receiver: POST source and target here."
         if len(rest) == 2 and rest[1] == "mentions.jf2" and method in ("GET", "HEAD"):
@@ -332,8 +414,47 @@ class Webmentions(Service):
             self.kv.putc(NS + ".rate", key, n + 1, 2 * HOUR_MS)
         return False
 
-    def receive(self, name: str, source: str, target: str) -> tuple[int, str]:
-        """One webmention: checked now, kept (or updated, or deleted). (status, message)."""
+    def accept(self, name: str, source: str, target: str) -> tuple[int, str, str | None]:
+        """One webmention as sent: what can be told at once is (a bad address, too many), else it's
+        queued to be checked (`receive`) and answered 201 with its id, whose status page says how
+        it went. (status, message, id)."""
+        status, msg = self._first(name, source, target)
+        if status:
+            return status, msg, None
+        sid = _h(source, target)
+        with self._lock:
+            if sid in self._pending:
+                return 201, "queued", sid
+            if len(self._pending) >= PENDING_MAX:
+                return 503, "too many webmentions waiting: try again later", None
+            self._pending.add(sid)
+        if self._limited(name, source):
+            with self._lock:
+                self._pending.discard(sid)
+            return 429, "too many webmentions for this site just now", None
+        self._status(name, sid, source, target, "queued", "")
+
+        def check():
+            try:
+                code, said = self._check(name, source, target)
+                self._status(name, sid, source, target,
+                             "accepted" if code == 202 else "deleted" if said.startswith("deleted") else "rejected",
+                             said)
+            except Exception as e:  # noqa: BLE001 -- a check that broke: said so on its page
+                self._status(name, sid, source, target, "rejected", str(e)[:300])
+            finally:
+                with self._lock:
+                    self._pending.discard(sid)
+
+        self._run(check)
+        return 201, "queued", sid
+
+    def _status(self, name: str, sid: str, source: str, target: str, state: str, said: str):
+        self.kv.putc(NS, f"st/{name}/{sid}", {"status": state, "summary": said, "source": source, "target": target},
+                     STATUS_TTL_MS)
+
+    def _first(self, name: str, source: str, target: str) -> tuple[int, str]:
+        """What's wrong with a webmention before fetching anything: (status, message), or (0, "")."""
         if self._site(name) is None:
             return 404, "no such site here"
         if not all(isinstance(u, str) and u.startswith(("https://", "http://")) and len(u) <= URL_MAX
@@ -345,8 +466,21 @@ class Webmentions(Service):
             return 400, "target isn't a page of this site"
         if not source.startswith("https://"):
             return 400, "only https sources are checked here"
+        return 0, ""
+
+    def receive(self, name: str, source: str, target: str) -> tuple[int, str]:
+        """One webmention checked now, while the caller waits: kept (or updated, or deleted).
+        (status, message). What a POST does is `accept`: checked after, on the receiver's threads."""
+        status, msg = self._first(name, source, target)
+        if status:
+            return status, msg
         if self._limited(name, source):
             return 429, "too many webmentions for this site just now"
+        return self._check(name, source, target)
+
+    def _check(self, name: str, source: str, target: str) -> tuple[int, str]:
+        if self._site(name) is None:  # (turned off while it waited)
+            return 404, "no such site here"
         sid = _h(source, target)
         try:
             status, body = self.fetch(source)

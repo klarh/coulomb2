@@ -85,6 +85,7 @@ QUEUE, QUEUE_MAX = "syndication.queue", 5000  # post pages written or removed si
 SENDING, SENDING_MAX = "syndication.sending", 500  # webmentions due, kept until tried: [[post address, [pages]]]
 SENT_TO, SENT_TO_MAX = "syndication.sent_to", 5000  # {post id (hex): the pages last told of it}: told again on an edit or a delete
 CHOICE, CHOICE_MAX = "syndication.choice", 5000  # {post id (hex): send webmentions or not}, as chosen when writing it
+ANSWERS, ANSWERS_MAX = "syndication.answers", 5000  # {post id (hex): a digest of its replies when last sent}: Salmention
 KEPT = keep.Kind("public_text", "Posts you follow", False, sizes=False)  # (a time window read of each follow)
 MORE_TTL_S = 300  # replies from people not followed (an aggregator's): kept this long
 NOTIFY_RELS = ("reply", "quote", "mention", "like", "repost", "react", "follow")
@@ -463,6 +464,7 @@ class Microblog:
         e = self.store.entity(eid)
         if owner_of(eid) != self.me or e is None or not e.live or (e.record or {}).get("type") not in WRITTEN:
             raise ValueError("can only edit your own posts")
+        self._told_before(e)
         out = self.repo.edit(eid, self._edited(e.record, text, hints, images, title))
         self._in_square(room_of(e.record), eid)  # (pointed at again: readers read it again)
         self._chose(webmentions, eid)
@@ -551,6 +553,7 @@ class Microblog:
         if cid is not None:
             return self.circle_posts.delete(cid, eid)
         e = self.store.entity(eid)
+        self._told_before(e)
         self.repo.delete(eid)
         self._in_square(room_of((e.record if e is not None else None) or {}), eid)
 
@@ -784,6 +787,33 @@ class Microblog:
                 return bool(chosen)
         return bool(self.settings()["syndication"].get("mentions"))
 
+    def _targets(self, record: dict, base: str) -> list[str]:
+        """The pages elsewhere a post links to or acts on: those its webmentions go to."""
+        web = web_of(record)
+        links = syndication.links_in(str(record.get("text", "")))
+        return [t for t in dict.fromkeys(([web["url"]] if web else []) + links) if not t.startswith(base)]
+
+    def _told_before(self, e):
+        """Before this device edits or deletes a public post of mine: the pages it links to now are
+        kept with those told of it (SENT_TO), so they hear of the change even when another device
+        sent the post (what each device sent is its own). Its page changing then sends it."""
+        base = self.store.config("microblog.base_url")
+        if (e is None or not e.live or not e.record or e.record.get("type") not in WRITTEN or not base
+                or self.circle_posts.of(e.id) is not None or not self.webmentions_for(e.id)):
+            return
+        now = self._targets(e.record, base)
+        if now:
+            sent_to = dict(self.store.state(SENT_TO) or {})
+            was = sent_to.pop(e.id.hex(), [])
+            sent_to[e.id.hex()] = list(dict.fromkeys(was + now))
+            self.store.set_state(SENT_TO, dict(list(sent_to.items())[-SENT_TO_MAX:]))
+
+    def _answers(self, eid: bytes) -> str:
+        """A digest of a post's replies (from here and from elsewhere): when it changes, the pages
+        the post was sent to are sent it again (Salmention), so they can show the new reply too."""
+        replies = self.engine.get("microblog.replies@1", eid) or []
+        return hashlib.sha256(b"".join(sorted(replies))).hexdigest()[:16]
+
     def _note_for_syndication(self, changes: dict):
         """After a render: the post pages it wrote or removed, for `syndicate` to send
         (a new, edited or deleted post). Pages re-rendered for another reason
@@ -837,6 +867,7 @@ class Microblog:
         sends = list(self.store.state(SENDING) or [])  # ([a post's address, the pages it names]; kept till tried)
         if s.get("mentions") or choice or sent_to:
             upto = self.store.state("syndication.sent_upto", 0)
+            answers = dict(self.store.state(ANSWERS) or {})
             live = []
             for path in self.store.state(QUEUE) or {}:
                 try:
@@ -849,23 +880,30 @@ class Microblog:
                 if e is not None and e.live and e.record and e.record.get("type") in WRITTEN:
                     if e.entry["m"] > upto:
                         live.append(e)  # (new, or edited since it was sent)
+                    elif eid.hex() in sent_to and self.webmentions_for(eid):  # (its page changed: a reply?)
+                        got = self._answers(eid)
+                        if answers.get(eid.hex(), got) != got:
+                            sends.append([base + post_path(eid), sent_to[eid.hex()]])
+                        answers[eid.hex()] = got
                 elif eid.hex() in sent_to:  # (deleted, its page gone: the pages told of it hear it's gone)
                     sends.append([base + post_path(eid), sent_to.pop(eid.hex())])
+                    answers.pop(eid.hex(), None)
             for e in sorted(live, key=lambda e: e.entry["m"]):
                 upto = max(upto, e.entry["m"])
                 if not self.webmentions_for(e.id):
                     continue
-                web = web_of(e.record)
-                links = syndication.links_in(str(e.record.get("text", "")))
-                now = [t for t in dict.fromkeys(([web["url"]] if web else []) + links) if not t.startswith(base)]
+                now = self._targets(e.record, base)
                 to = list(dict.fromkeys(sent_to.pop(e.id.hex(), []) + now))  # (those it no longer links to too)
                 if to:
                     sends.append([base + post_path(e.id), to])
                 if now:
                     sent_to[e.id.hex()] = now
+                    answers.pop(e.id.hex(), None)
+                    answers[e.id.hex()] = self._answers(e.id)
             sends = sends[-SENDING_MAX:]
             self.store.set_state(SENDING, sends or None)
             self.store.set_state(SENT_TO, dict(list(sent_to.items())[-SENT_TO_MAX:]) or None)
+            self.store.set_state(ANSWERS, dict(list(answers.items())[-ANSWERS_MAX:]) or None)
             self.store.set_state("syndication.sent_upto", upto)
             self.store.set_state(QUEUE, None)
         if not hub and not sends:

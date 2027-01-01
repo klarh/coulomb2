@@ -125,6 +125,40 @@ def test_parsing_a_pages_card():
     assert linkcard.parse("<html><head><title>x") == {"title": "x"}  # (cut off: what was read)
 
 
+NOTE = ('<html><head><title>Bob\'s notes</title><meta property="og:title" content="Sure, but the '
+        'second…"><meta property="og:site_name" content="Bob\'s notes"></head><body>'
+        '<header class=h-card><a class="p-name u-url" href="/">Bob Example</a></header>'
+        '<article class=h-entry><div class="p-name e-content">Sure, but the <b>second</b> point\n'
+        'is better.</div><a class=u-url href="/n/1"><time class=dt-published datetime="2026-12-30">'
+        'Dec 30</time></a></article></body></html>')
+ARTICLE = ('<html><body><article class=h-entry><h1 class=p-name>On gardens</h1><a class="p-author h-card" '
+           'href="https://carol.example/">Carol</a><div class=e-content><p>Dig first.</p></div></article>')
+
+
+def test_a_card_says_who_wrote_the_post_and_what_it_says(ab):
+    """A page that marks up a post (h-entry) gives its author and its words, not just a title;
+    a note's text isn't shown twice as a title; the card on a reply is text, not microformats
+    (it's inside the reply's own h-entry)."""
+    assert linkcard.parse(NOTE) == {"site": "Bob's notes", "author": "Bob Example",
+                                    "text": "Sure, but the second point is better."}
+    assert linkcard.parse(ARTICLE) == {"title": "On gardens", "author": "Carol", "text": "Dig first."}
+    world, alice, _ = ab
+    r = alice.post("I think so too", web=("reply", PAGE), card=linkcard.parse(NOTE))
+    q = alice.post("", web=("quote", PAGE), card=linkcard.parse(ARTICLE))
+    world.publish_app(alice, "alice")
+    html = page(world, "alice", post_path(r))
+    card = html[html.index('<div class="link-card">'):]
+    card = card[:card.index("</div>") + 6]
+    assert card == (f'<div class="link-card"><a href="{PAGE}" rel="nofollow noopener noreferrer"><b>Bob Example</b>'
+                    "<span class=site>Bob&#x27;s notes · blog.example</span></a>"
+                    "<p>Sure, but the second point is better.</p></div>")
+    html = page(world, "alice", post_path(q))
+    assert "<b class=p-name>On gardens</b><span class=site>Carol · blog.example</span>" in html
+    assert '<p class=e-content>Dig first.</p>' in html  # (a quote's h-cite: its own microformats)
+    feed = page(world, "alice", "feed.xml")
+    assert "Bob Example&lt;/a&gt;&lt;br&gt;Sure, but the second point is better." in feed
+
+
 def test_cards_are_kept_and_limited():
     fetched, now = [], [0.0]
 

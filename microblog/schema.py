@@ -7,7 +7,8 @@ me", ... with verified range reads, and selective sync can subscribe to them.
     post     {"text", ?"links", ?"embeds", ?"hints"}  rels: reply, root, quote, mention, tag, syntax, media,
              and at most one of reply-url, quote-url, like-url, repost-url (a page elsewhere, by its
              canonical address); a reply or quote of one may carry ?"web_card" {"title", "site",
-             "description"}: the page as the author's device read it when posting (design C.LK)
+             "description", "author", "text"}: the page as the author's device read it when posting
+             (design C.LK; "author" and "text" from its microformats, when it marks up a post)
     remote   {"links": [["reply", post], ["root", root]], "url", "source", "who", "text", "at", "via"}
              a reply from elsewhere that I chose to show on my site (design C.AP.3)
     article  {"title", "text", ?"links", ?"embeds", ?"hints"}  long text: the same rels (design C.H.3)
@@ -52,7 +53,8 @@ REMOTE = f"{NS}.remote@1"  # (someone elsewhere's reply, shown on my site becaus
 WEB_RELS = {"reply": "reply-url", "quote": "quote-url", "like": "like-url",
             "repost": "repost-url"}  # (acting on a page elsewhere)
 CARDED = ("reply", "quote")  # (the web relations whose post shows the page as a card)
-CARD_FIELDS = {"title": 200, "site": 100, "description": 300}  # (a web_card's text, at most this long)
+CARD_FIELDS = {"title": 200, "site": 100, "description": 300, "author": 100,
+               "text": 500}  # (a web_card's text, at most this long)
 REMOTE_TEXT_MAX = 2000
 REACTION_MAX = 16  # characters in a reaction key: any emoji (the longest is 10), or a word or two (a poll)
 

@@ -62,9 +62,14 @@ def test_new_and_edited_posts_tell_the_pages_they_link_to(world, alice):
     assert told(alice.sent, wm) == [base + post_path(a)]
     alice.sent.clear()
 
-    alice.post("a reply to myself", reply_to=b)  # (b's page changes, but b didn't)
+    alice.set_profile("Alice B.", "hi")  # (every page changes, but no post did)
     world.publish_app(alice, "alice")
-    assert base + post_path(b) not in told(alice.sent, wm)
+    assert alice.sent == []
+    r = alice.post("a reply to myself", reply_to=b)  # (b didn't change, but it got a reply: Salmention)
+    world.publish_app(alice, "alice")
+    assert told(alice.sent, wm) == [base + post_path(b)]
+    assert f'<div hidden><a class=u-comment href="../{post_path(r)}"></a></div></article>' in \
+        page(world, post_path(b))  # (in its h-entry: what bob's page reads when told again)
     alice.sent.clear()
 
     alice.delete(b)
@@ -75,6 +80,32 @@ def test_new_and_edited_posts_tell_the_pages_they_link_to(world, alice):
     alice.edit_post(old, f"from before, edited {target}")
     world.publish_app(alice, "alice")
     assert told(alice.sent, wm) == [base + post_path(old)]  # (edited since it was turned on)
+
+
+def test_another_device_tells_the_pages_a_post_it_changes_linked_to(world, alice):
+    """What was sent is each device's own: a device that deletes (or edits) a post another one
+    sent keeps the pages it links to as told of it first, so they hear of the change too."""
+    from microblog.app import App as Microblog
+    from tests.test_multidevice import join
+
+    target = world.url("bob") + "note.html"
+    (world.host("bob").root / "note.html").write_text('<html><link rel="webmention" href="/wm"><p>bob')
+    wm, base = world.url("bob") + "wm", world.url("alice")
+    alice.set_syndication(mentions=True)
+    a = alice.post(f"first {target}")
+    b = alice.post(f"second {target}")
+    world.publish_app(alice, "alice")
+    assert told(alice.sent, wm) == [base + post_path(a), base + post_path(b)]
+    alice.sent.clear()
+
+    phone = join(world, alice.repo, "phone")  # (it never published: nothing it sent)
+    phone.bootstrap(world.fetcher)
+    papp = Microblog(phone, world.fetcher)
+    papp.edit_post(a, "first, no link now")
+    papp.delete(b)
+    world.publish_app(papp, "alice")
+    assert page(world, post_path(b)) is None
+    assert sorted(told(alice.sent, wm)) == sorted([base + post_path(a), base + post_path(b)])
 
 
 def test_a_site_that_had_bridgy_fed_on_loses_it(world, alice):
@@ -180,22 +211,29 @@ def test_the_servers_receiver_from_receiving_to_the_site(server):
     pages = {}
     wm = server.roles["/webmention"]
     wm.fetch = lambda url: (200, pages[url].encode()) if url in pages else (410, b"")
+    wm.spawn = lambda fn: fn()  # (checked before the answer, here: its status page says how)
     src = "https://fed.example/convert/1"
 
     def send(source, tgt):
+        """How a webmention went: an error at once, else its status page's {"status", "summary"}."""
         from coulomb.serve import respond
 
         body = urllib.parse.urlencode({"source": source, "target": tgt}).encode()
-        return respond(server.roles, "POST", "/wm/alice", body, {"content-type": "application/x-www-form-urlencoded"})
+        status, headers, msg = respond(server.roles, "POST", "/wm/alice", body,
+                                       {"content-type": "application/x-www-form-urlencoded"})
+        if status != 201:
+            return status, msg
+        assert msg == b"queued" and headers["Location"].startswith(BASE + "wm/alice/status/")
+        return json.loads(respond_get(server, headers["Location"][len(BASE) - 1:]))
 
     assert send(src, "https://elsewhere.example/x")[0] == 400  # (not a page of this site)
     assert send(src, BASE + "s/bob/post/x.html")[0] == 400
-    assert send("https://fed.example/none", target)[0] == 200  # (gone: nothing to keep)
+    assert send("https://fed.example/none", target)["status"] == "rejected"  # (gone: nothing to keep)
     pages[src] = "<p>no link here</p>"
-    assert send(src, target)[0] == 400
+    assert send(src, target) == {"status": "rejected", "summary": "the source doesn't link to the target",
+                                 "source": src, "target": target}
     pages[src] = REPLY.format(t=target)
-    status, _, msg = send(src, target)
-    assert status == 202, msg
+    assert send(src, target)["status"] == "accepted"
     feed = json.loads(respond_get(server, "/wm/alice/mentions.jf2?sort-dir=up"))
     (e,) = feed["children"]
     assert e["wm-property"] == "in-reply-to" and e["content"]["text"] == "Hi there"  # (no script, no markup)
@@ -217,25 +255,38 @@ def test_the_servers_receiver_from_receiving_to_the_site(server):
 
     # a plain-text source that names the post's address: a mention (as the spec suggests)
     pages["https://text.example/note.txt"] = f"I wrote about this: {target}."
-    status, _, msg = send("https://text.example/note.txt", target)
-    assert status == 202, msg
+    assert send("https://text.example/note.txt", target)["status"] == "accepted"
     pages["https://text.example/other.txt"] = "nothing about it"
-    assert send("https://text.example/other.txt", target)[0] == 400
+    assert send("https://text.example/other.txt", target)["status"] == "rejected"
     got = [x for x in json.loads(respond_get(server, "/wm/alice/mentions.jf2"))["children"]
            if x["url"] == "https://text.example/note.txt"]
     assert [x["wm-property"] for x in got] == ["mention-of"]
     del pages["https://text.example/note.txt"]
-    assert send("https://text.example/note.txt", target)[2] == b"deleted"
+    assert send("https://text.example/note.txt", target)["status"] == "deleted"
 
     # its sender deletes it: the webmention comes again, and the source answers 410
     del pages[src]
-    assert send(src, target)[2] == b"deleted"
+    assert send(src, target)["status"] == "deleted"
     assert json.loads(respond_get(server, "/wm/alice/mentions.jf2"))["children"] == []
     acct.run(acct.p.app.fediverse._cache.clear)
     _, thread = alice.get("/app/post/" + pid)  # (looked at again: it's gone from my site too)
     assert 'class="card remote' not in thread
     acct.run(acct.p.flush)
     assert "Hi there" not in server.roles["/host"].serve("alice/" + target.split("/s/alice/")[1])[2].decode()
+
+
+def test_a_reply_without_its_own_author_is_the_sites_owners():
+    """A personal site often marks its owner once (an h-card in its header), not on each post."""
+    html = ('<header><a class="h-card" href="https://dan.example/">Dan</a></header><main>'
+            f'<article class="h-entry"><a class="u-in-reply-to" href="{T}">re</a>'
+            '<p class="e-content">Agreed.</p></article></main>')
+    got = parse(html, "https://dan.example/1", T)
+    assert got["author"] == {"type": "card", "name": "Dan", "url": "https://dan.example/"}
+    assert got["wm-property"] == "in-reply-to" and "Agreed." in got["content"]["text"]
+    inner = ('<header><a class="h-card" href="https://dan.example/">Dan</a></header>'
+             f'<article class="h-entry"><a class="p-author h-card" href="https://eve.example/">Eve</a>'
+             f'<a class="u-in-reply-to" href="{T}">re</a></article>')
+    assert parse(inner, "https://dan.example/2", T)["author"]["name"] == "Eve"  # (its own, when it says)
 
 
 def test_plain_text_sources():
@@ -266,6 +317,50 @@ def test_the_receiver_limits_what_one_source_can_make_it_fetch(server):
     assert len(fetched) == 30 and status == 429  # (WM_SOURCE_HOUR from one source host an hour)
     assert wm.receive("nobody", "https://a.example/", BASE + "s/nobody/")[0] == 404  # (no such site here)
     assert respond_get_status(server, "/wm/nobody/mentions.jf2") == 404
+
+
+def test_the_receiver_answers_at_once_and_checks_after(server, monkeypatch):
+    """A webmention is queued and answered 201 with its status page; checking it (fetching the
+    source) happens on the receiver's own threads, so a slow source holds none of the server's
+    requests. Sent again while it waits, it's the same one; too many waiting, 503."""
+    import threading
+
+    from coulomb import webmention
+
+    signup(server, "alice")
+    wm = server.roles["/webmention"]
+    wm.enable("alice")
+    target = BASE + "s/alice/post/x.html"
+    gate, fetched = threading.Event(), []
+
+    def slow(url):
+        fetched.append(url)
+        gate.wait(5)
+        return 200, f'<a href="{target}">re</a>'.encode()
+
+    wm.fetch = slow
+    wm.spawn = None  # (its own threads, as when serving)
+    status, msg, sid = wm.accept("alice", "https://slow.example/1", target)
+    assert (status, msg) == (201, "queued")  # (answered while the source hasn't answered)
+    assert wm.accept("alice", "https://slow.example/1", target) == (201, "queued", sid)
+    st = json.loads(respond_get(server, f"/wm/alice/status/{sid}"))
+    assert st["status"] == "queued"
+    gate.set()
+    wm._pool.shutdown(wait=True)
+    wm._pool = None
+    assert fetched == ["https://slow.example/1"]  # (once, though sent twice)
+    assert json.loads(respond_get(server, f"/wm/alice/status/{sid}"))["status"] == "accepted"
+    assert respond_get_status(server, "/wm/alice/status/nothere") == 404
+
+    held = []
+    wm.spawn = held.append  # (checks that never start: the queue fills)
+    monkeypatch.setattr(webmention, "PENDING_MAX", 5)
+    for i in range(5):
+        assert wm.accept("alice", f"https://many.example/{i}", target)[0] == 201
+    assert wm.accept("alice", "https://one-more.example/", target)[:2] == \
+        (503, "too many webmentions waiting: try again later")
+    wm.enable("alice", False)
+    assert wm.kv.getc("wm", f"st/alice/{sid}") is None  # (turned off: its statuses go too)
 
 
 def respond_get_status(server, path):

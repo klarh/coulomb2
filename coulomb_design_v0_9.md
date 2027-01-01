@@ -2690,9 +2690,18 @@ static site names a service such as webmention.io; the app reads either receiver
   post, 5,000 posts kept). Pages of my own site aren't sent to.
 - **Deletes:** when a deleted post's page leaves the site, the pages told of it are told again; the
   page answers 404 (a static host can't answer 410), which receivers take as gone (ours does).
+- **Another device's change (2027-01-01).** What was sent is each device's own, so before a device
+  edits or deletes a public post it adds the pages the post links to then to those told of it
+  (`App._told_before`): a post sent from the phone and deleted on the laptop still tells its pages.
+- **Salmention (2027-01-01).** A post page lists its direct replies, mine, those I follow and those
+  from elsewhere I show, as hidden `u-comment` links inside its h-entry. When they change (a
+  digest of `microblog.replies@1`, `syndication.answers`), the pages the post was sent to are sent
+  it again, so a page it replied to can show the reply to the reply. A page re-rendered for any
+  other reason (the profile, the look) sends nothing.
 - Not done: a withhold by the server's moderators sends nothing (the host, not the account,
-  removes the page); a post edited or deleted on another of my devices than the one that sent it
-  re-sends only to the pages it links to now (what was sent is that device's).
+  removes the page); an edit by a limited device, which doesn't publish, is sent by the one that
+  does, which knows only the pages the post links to now; whether to send (`syndication.choice`)
+  is still the writing device's: another one goes by the setting.
 
 **Safety.** Only public posts are sent (circle posts never are). Every request a page or a hub URL
 names (finding the endpoint, each redirect, the POST) is https to a public address, checked on the
@@ -5110,8 +5119,14 @@ itself). Both answer the same jf2 feed, so the app reads either alike.
   webmention.io's jf2 shape. It's public, like Bridgy Fed's own notifications page: it holds
   what the sources publish.
 - Limits: 5,000 items a site for a year (oldest dropped), 120 webmentions a site an hour and 30
-  from one source host. Items aren't counted toward the site's storage (C.Q.2). Verification is
-  done while the sender waits (Bridgy Fed allows that); a queue is a later improvement.
+  from one source host. Items aren't counted toward the site's storage (C.Q.2).
+- **Queued (2027-01-01).** A POST that passes the checks needing no fetch is answered 201 at
+  once, its status page (`/wm/<site>/status/<id>`: queued, accepted, deleted or rejected, kept a
+  day) in `Location`, and checked on the receiver's own threads (2 per process, at most 200
+  waiting, then 503): a slow or hostile source holds one of those, never a request. The same one
+  sent again while it waits is that one.
+- **Authorship:** a post with no `p-author` is its page's owner's, the page's h-card outside any
+  post (a personal site often marks its owner once, in its header).
 
 **In: the app** (`microblog/fediverse.py`).
 - Settings (`set_syndication(..., receive, feed, token)`, in the box with the rest):
@@ -5228,6 +5243,11 @@ A post about a page is a post; finding the others about the same page is a looku
   https only, public addresses checked on the connection, each of up to 3 redirects checked again,
   512 kB, HTML only, 30 cards an hour per account and 10 fetches a minute per site, each address
   kept a day. Never a picture. Any failure: the post goes without a card.
+  A page that marks up a post (an h-entry: most IndieWeb sites) also gives its author and text
+  (`author`, `text`: 100 and 500 characters, `webmention.entry_of`, 2027-01-01): a note's card
+  shows who said what, where its tags gave only a site name, and its title isn't its text again.
+  A reply's card carries no microformats (it sits inside the reply's own h-entry, whose name, URL
+  and author they'd become); a quote's is an `h-cite` with its own.
 - **Composer.** A Link button beside Images makes the post a link post: the page's address, and
   Quote (the default) or Reply.
 - **Other posts on a page** (`App.about_link`; `/app/link?u=`): the posts that quote, reply to or

@@ -48,15 +48,29 @@ def link_card_html(web: dict, links: Links, c: dict | None = None) -> str:
     the post's card (a circle's links to the posts about the page in its circle)."""
     url, card = web["url"], web.get("card") or {}
     host = short_url(url).split("/", 1)[0]
-    site = esc(card["site"]) + " · " + esc(host) if card.get("site") else esc(host)
-    title = (f'<b class=p-name>{esc(card["title"])}</b>' if card.get("title")
-             else f"<b>{esc(short_url(url))}</b>")
-    desc = f'<p class=p-summary>{esc(card["description"])}</p>' if card.get("description") else ""
+    cite = web.get("rel") == "quote"  # (microformats only in a quote's h-cite: a reply's card would be the post's own)
+
+    def mf(cls: str) -> str:
+        return "" if not cite else f' class="{cls}"' if " " in cls else f" class={cls}"
+
+    title, author = card_title(card), card.get("author")
+    site = " · ".join(esc(x) for x in ((author,) if author and title else ()) + (card.get("site"), host) if x)
+    title = (f'<b{mf("p-name")}>{esc(title)}</b>' if title
+             else f'<b{mf("p-author h-card")}>{esc(author)}</b>' if author else f"<b>{esc(short_url(url))}</b>")
+    desc = (f'<p{mf("e-content")}>{esc(card["text"])}</p>' if card.get("text")
+            else f'<p{mf("p-summary")}>{esc(card["description"])}</p>' if card.get("description") else "")
     about = links.about(url, c)
     more = f'<div class=link-more>{a(about, "Other posts on this link")}</div>' if about else ""
-    cls = "link-card h-cite u-quotation-of" if web.get("rel") == "quote" else "link-card"
-    return (f'<div class="{cls}"><a class=u-url href="{esc(url)}" rel="nofollow noopener noreferrer">'
+    cls = "link-card h-cite u-quotation-of" if cite else "link-card"
+    return (f'<div class="{cls}"><a{mf("u-url")} href="{esc(url)}" rel="nofollow noopener noreferrer">'
             f'{title}<span class=site>{site}</span></a>{desc}{more}</div>')
+
+
+def card_title(card: dict) -> str:
+    """A link card's title, unless it only repeats the start of the post's text (a note's)."""
+    title, text = card.get("title") or "", card.get("text") or ""
+    start = " ".join(title.split()).rstrip("…. ")
+    return "" if text and start and " ".join(text.split()).startswith(start) else title
 
 
 def short_url(url: str) -> str:
@@ -371,9 +385,11 @@ def feed_html(c: dict, links: Links, nested: bool = False) -> str:
         elif i not in placed and embeds[i].get("alt"):
             parts.append(f'<p>[image: {esc(embeds[i]["alt"])}]</p>')
     card = web.get("card") or {}
-    if web.get("url") and web.get("rel") in CARDED and (web["rel"] == "quote" or card.get("title") or card.get("description")):
-        title = esc(card.get("title") or short_url(web["url"]))
-        desc = f'<br>{esc(card["description"])}' if card.get("description") else ""
+    if web.get("url") and web.get("rel") in CARDED and (web["rel"] == "quote" or card.get("title")
+                                                         or card.get("description") or card.get("text")):
+        title = esc(card_title(card) or (card.get("author") if card.get("text") else "") or short_url(web["url"]))
+        said = card.get("text") or card.get("description")
+        desc = f'<br>{esc(said)}' if said else ""
         parts.append(f'<blockquote><p><a href="{esc(web["url"])}">{title}</a>{desc}</p></blockquote>')
     q = c.get("quote")
     if q and not nested:
