@@ -1444,14 +1444,15 @@ class Links(render.Links):
 
     def sent(self, c: dict) -> str:
         """How my post's webmentions went (this device's sends): one small mark, the worst of
-        them (not sent, sending, sent, not taken), with a line per page on hover."""
+        them (not sent, sending, sent), with a line per page on hover. None when its pages take
+        no webmentions: there was nothing to send."""
         if self.acct is None:
             return ""
         try:
             got = self.acct.p.app.delivery(parse_object(c["id"]))
         except ValueError:
             return ""
-        if not got:
+        if all(how == "none" for how, _ in got.values()):  # (nothing to say: those pages take none)
             return ""
         lines = []
         for target, (how, why) in got.items():
@@ -1459,8 +1460,8 @@ class Links(render.Links):
             lines.append({"pending": f"Sending a webmention to {host}", "sent": f"Webmention sent to {host}",
                           "none": f"{host} doesn't take webmentions",
                           "failed": f"Couldn't send a webmention to {host}" + (f" ({why})" if why else "")}[how])
-        worst = next(h for h in ("failed", "pending", "sent", "none") if any(v[0] == h for v in got.values()))
-        mark = {"failed": "!", "pending": "…", "sent": "✓", "none": "○"}[worst]
+        worst = next(h for h in ("failed", "pending", "sent") if any(v[0] == h for v in got.values()))
+        mark = {"failed": "!", "pending": "…", "sent": "✓"}[worst]
         say = _e("\n".join(lines))
         return f"<span class='wm-st {worst}' title='{say}' aria-label='{say}' role=img>{mark}</span>"
 

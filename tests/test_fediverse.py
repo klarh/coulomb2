@@ -135,8 +135,9 @@ def test_the_app_marks_how_a_posts_webmentions_went(world, alice, monkeypatch):
 
     quiet = alice.post("no links")
     r = alice.post("a reply", web=("reply", bob))
+    untaken = alice.post("a reply", web=("reply", carol))
     world.publish_app(alice, "alice")
-    assert mark(quiet) == ""
+    assert mark(quiet) == "" and mark(untaken) == ""  # (nothing sent: no mark)
     assert mark(r) == (f"<span class='wm-st sent' title='Webmention sent to {world.url('bob')[8:-1]}' "
                        f"aria-label='Webmention sent to {world.url('bob')[8:-1]}' role=img>✓</span>")
     three = alice.post(f"see {carol} and {dan}", web=("reply", bob))
