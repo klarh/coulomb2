@@ -398,6 +398,16 @@ def test_the_receiver_answers_at_once_and_checks_after(server, monkeypatch):
     assert fetched == ["https://slow.example/1"]  # (once, though sent twice)
     assert json.loads(respond_get(server, f"/wm/alice/status/{sid}"))["status"] == "accepted"
     assert respond_get_status(server, "/wm/alice/status/nothere") == 404
+    from coulomb.webmention import _h
+    assert sid not in (_h("https://slow.example/1", target), _h("alice", "https://slow.example/1", target))
+
+    def broken(url):  # (a check that breaks: its page doesn't say how)
+        raise RuntimeError("/srv/coulomb/secret.py: 10.0.0.7 refused")
+
+    wm.fetch, wm.spawn = broken, lambda fn: fn()
+    _, _, sid2 = wm.accept("alice", "https://slow.example/2", target)
+    st = json.loads(respond_get(server, f"/wm/alice/status/{sid2}"))
+    assert (st["status"], st["summary"]) == ("rejected", "couldn't check it")
 
     held = []
     wm.spawn = held.append  # (checks that never start: the queue fills)

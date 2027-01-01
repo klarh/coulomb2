@@ -33,13 +33,17 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import re
+import secrets
 import threading
 import urllib.parse
 from datetime import UTC, datetime
 from html.parser import HTMLParser
 
 from .services import Service
+
+log = logging.getLogger("coulomb.webmention")
 from .transport import FetchError, public_fetch
 
 KIND = "webmention"
@@ -337,7 +341,7 @@ class Webmentions(Service):
         self.host = None  # (the Host role: which sites are here; set by make_roles)
         self.moderation = None
         self._lock = threading.Lock()
-        self._pending: set[str] = set()
+        self._pending: dict[str, str] = {}  # (source and target's hash: its status page's id)
         self._pool = None
 
     def _run(self, fn):
@@ -420,20 +424,21 @@ class Webmentions(Service):
     def accept(self, name: str, source: str, target: str) -> tuple[int, str, str | None]:
         """One webmention as sent: what can be told at once is (a bad address, too many), else it's
         queued to be checked (`receive`) and answered 201 with its id, whose status page says how
-        it went. (status, message, id)."""
+        it went. (status, message, id). The id is random, so only its sender can find its page: one
+        made from the addresses would tell anyone whether a given site's mention was turned away."""
         status, msg = self._first(name, source, target)
         if status:
             return status, msg, None
-        sid = _h(source, target)
+        key = _h(name, source, target)
         with self._lock:
-            if sid in self._pending:
-                return 201, "queued", sid
+            if key in self._pending:
+                return 201, "queued", self._pending[key]
             if len(self._pending) >= PENDING_MAX:
                 return 503, "too many webmentions waiting: try again later", None
-            self._pending.add(sid)
+            sid = self._pending[key] = secrets.token_urlsafe(16)
         if self._limited(name, source):
             with self._lock:
-                self._pending.discard(sid)
+                self._pending.pop(key, None)
             return 429, "too many webmentions for this site just now", None
         self._status(name, sid, source, target, "queued", "")
 
@@ -443,11 +448,12 @@ class Webmentions(Service):
                 self._status(name, sid, source, target,
                              "accepted" if code == 202 else "deleted" if said.startswith("deleted") else "rejected",
                              said)
-            except Exception as e:  # noqa: BLE001 -- a check that broke: said so on its page
-                self._status(name, sid, source, target, "rejected", str(e)[:300])
+            except Exception:  # (a check that broke: the log has why, its page only that)
+                log.exception("checking a webmention for %s from %s", name, source)
+                self._status(name, sid, source, target, "rejected", "couldn't check it")
             finally:
                 with self._lock:
-                    self._pending.discard(sid)
+                    self._pending.pop(key, None)
 
         self._run(check)
         return 201, "queued", sid

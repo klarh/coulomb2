@@ -5130,7 +5130,9 @@ itself). Both answer the same jf2 feed, so the app reads either alike.
   once, its status page (`/wm/<site>/status/<id>`: queued, accepted, deleted or rejected, kept a
   day) in `Location`, and checked on the receiver's own threads (2 per process, at most 200
   waiting, then 503): a slow or hostile source holds one of those, never a request. The same one
-  sent again while it waits is that one.
+  sent again while it waits is that one. The page's id is random, so only its sender can find it
+  (one made from the two addresses would let anyone look up whether a site's mention was turned
+  away), and a check that breaks says "couldn't check it" there; the server log has why.
 - **Authorship:** a post with no `p-author` is its page's owner's, the page's h-card outside any
   post (a personal site often marks its owner once, in its header).
 
