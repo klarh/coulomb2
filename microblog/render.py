@@ -601,7 +601,11 @@ a.mention.odd{text-decoration:underline wavy var(--err)}.text .handle{color:var(
 
 # What the web front end adds: forms and buttons.
 APP_CSS = """\
-.wm-st{color:var(--muted);font-size:.85em;cursor:default}.wm-st.failed{color:var(--err)}
+.wm-st{display:inline-block;color:var(--muted);font-size:.85em}.wm-st.failed{color:var(--err)}
+.wm-st>summary{list-style:none;cursor:pointer;padding:0 .2rem}.wm-st>summary::-webkit-details-marker{display:none}
+.meta:has(>.wm-st){position:relative}
+.wm-say{position:absolute;left:0;top:100%;z-index:5;width:max-content;max-width:min(20rem,100%);white-space:pre-line;
+background:var(--bg);color:var(--fg);border:1px solid var(--line);border-radius:.4rem;padding:.3rem .5rem;font-size:.85rem}
 label{display:block;margin:.5rem 0}label.check{display:flex;gap:.5rem;align-items:center}
 label.check input{width:auto;display:inline;margin:0}
 input,textarea{display:block;width:100%;font:inherit;padding:.4rem .5rem;margin-top:.15rem;color:var(--fg);

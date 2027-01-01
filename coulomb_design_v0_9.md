@@ -2696,7 +2696,8 @@ static site names a service such as webmention.io; the app reads either receiver
 - **How it went (2027-01-01).** The app marks my post with how its webmentions went, from this
   device's sends (`App.delivery`, device state `syndication.delivery`, 2,000 posts): one small
   muted mark after its time, the worst of its pages' ("!" not sent, "…" sending, "✓" sent), and a
-  line per page on hover. None when its pages take no webmentions. Only the pages it links to
+  line per page on hover, or tapped (a `details`: a phone has no hover; closed as the ⋯ menu is).
+  None when its pages take no webmentions. Only the pages it links to
   now; never on the site.
 - **Salmention (2027-01-01).** A post page lists its direct replies, mine, those I follow and those
   from elsewhere I show, as hidden `u-comment` links inside its h-entry. When they change (a

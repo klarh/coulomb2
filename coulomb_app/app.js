@@ -676,8 +676,8 @@
     if (a) { ev.preventDefault(); a.click(); }
   });
 
-  // Home's order menu, a post's ⋯: closed by a click elsewhere, or Escape.
-  const MENUS = "details.order[open], details.more[open], details.add-react[open]";
+  // Home's order menu, a post's ⋯, a post's webmention mark: closed by a click elsewhere, or Escape.
+  const MENUS = "details.order[open], details.more[open], details.add-react[open], details.wm-st[open]";
   document.addEventListener("click", ev => {
     for (const d of $$(MENUS)) if (!d.contains(ev.target)) d.open = false;
   });

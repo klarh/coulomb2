@@ -138,18 +138,19 @@ def test_the_app_marks_how_a_posts_webmentions_went(world, alice, monkeypatch):
     untaken = alice.post("a reply", web=("reply", carol))
     world.publish_app(alice, "alice")
     assert mark(quiet) == "" and mark(untaken) == ""  # (nothing sent: no mark)
-    assert mark(r) == (f"<span class='wm-st sent' title='Webmention sent to {world.url('bob')[8:-1]}' "
-                       f"aria-label='Webmention sent to {world.url('bob')[8:-1]}' role=img>✓</span>")
+    said = f"Webmention sent to {world.url('bob')[8:-1]}"
+    assert mark(r) == (f"<details class='wm-st sent'><summary title='{said}' aria-label='{said}'>✓</summary>"
+                       f"<span class=wm-say>{said}</span></details>")  # (on hover, or tapped)
     three = alice.post(f"see {carol} and {dan}", web=("reply", bob))
     world.publish_app(alice, "alice")
     got = mark(three)
-    assert "wm-st failed" in got and ">!</span>" in got  # (the worst of them)
+    assert "wm-st failed" in got and ">!</summary>" in got  # (the worst of them)
     assert "doesn&#x27;t take webmentions" in got and "Couldn&#x27;t send a webmention to" in got
     assert "HTTP 500" in got and "Webmention sent to" in got
     alice.edit_post(three, f"only {carol} now")
     world.publish_app(alice, "alice")
     got = mark(three)  # (what it links to now: bob's, still its reply, and carol's)
-    assert ">✓</span>" in got and "doesn&#x27;t take webmentions" in got and world.url("dan")[8:-1] not in got
+    assert ">✓</summary>" in got and "doesn&#x27;t take webmentions" in got and world.url("dan")[8:-1] not in got
     assert "wm-st" not in page(world, post_path(r))  # (the app's alone)
 
 
