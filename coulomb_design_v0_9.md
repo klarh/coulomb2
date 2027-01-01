@@ -5246,8 +5246,23 @@ A post about a page is a post; finding the others about the same page is a looku
   A page that marks up a post (an h-entry: most IndieWeb sites) also gives its author and text
   (`author`, `text`: 100 and 500 characters, `webmention.entry_of`, 2027-01-01): a note's card
   shows who said what, where its tags gave only a site name, and its title isn't its text again.
-  A reply's card carries no microformats (it sits inside the reply's own h-entry, whose name, URL
-  and author they'd become); a quote's is an `h-cite` with its own.
+  A card's microformats are its own `h-cite`'s (inside the post's h-entry, loose ones would become
+  the post's name, URL and author).
+- **The page itself (2027-01-01).** A post about a page names where its link leads: the address
+  after redirects, or the one the page gives itself on the same site (its `rel=canonical`, else
+  its post's `u-url`), read with its card (`linkcard.Cards.address`). A feed reader's or a share's
+  link is often a redirect or another form of it, and a webmention to that isn't one the page's
+  receiver takes. Another site's address (a copy naming the original) is never taken, nor a
+  redirect to plain http.
+- **Reply context.** A reply's card is its `u-in-reply-to`, an `h-cite` with the page's title,
+  author and words, as a quote's is its `u-quotation-of`: a receiver or reader shows what it
+  answers. The "replying to" line above it is a plain link.
+- **Sharing from anywhere.** The installed app's share target (`/app/share`; a static app's
+  `share`, beside it) opens the link page on where the link leads (`hosted.shared`), with the
+  rest of what was shared in the box, unless it's only the page's title; `as=reply` starts it as
+  a reply. Settings › App offers the same address as a bookmarklet (the page and its selected
+  text) and for a feed reader's "send to" (`…/share?url=` and the page's address), so any
+  reader, whatever it reads, hands its pages to the app.
 - **Composer.** A Link button beside Images makes the post a link post: the page's address, and
   Quote (the default) or Reply.
 - **Other posts on a page** (`App.about_link`; `/app/link?u=`): the posts that quote, reply to or

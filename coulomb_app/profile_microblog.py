@@ -48,7 +48,8 @@ class MicroblogAPI:
                 raise ValueError("a link post quotes or replies to its page")
             if reply_to or (quote and link_as == "quote"):
                 raise ValueError("a link post is about its page alone")
-            web, card = (link_as, link), linkcard.CARDS.card(link, self.app.me)
+            card = linkcard.CARDS.card(link, self.app.me)
+            web = (link_as, linkcard.CARDS.address(link, self.app.me))  # (where it leads: what's told of it)
         return object_text(self.app.post(text, reply_to,
                                          quote, _images(images),
                                          circle=_cid(circle) if circle else None, hints=hints or None,
@@ -349,9 +350,11 @@ class MicroblogAPI:
     def post_elsewhere(self, what: str, url: str, text: str = "", webmentions: bool | None = True) -> str:
         """Reply to ("reply"), like ("like") or repost ("repost") a post elsewhere, such as
         someone's blog post, by its address: a public post of mine that names it, sent there as
-        a webmention (`webmentions`: False, not; None: as the settings say)."""
-        card = linkcard.CARDS.card(url, self.app.me) if what in ("reply", "quote") else None
-        return object_text(self.app.post(text, web=(what, url), card=card,
+        a webmention (`webmentions`: False, not; None: as the settings say). It names the page
+        where its link leads (`linkcard.Cards.address`: after redirects, or its own address)."""
+        card = linkcard.CARDS.card(url, self.app.me)  # (read for a like or a repost too: where it leads)
+        url = linkcard.CARDS.address(url, self.app.me)
+        return object_text(self.app.post(text, web=(what, url), card=card if what in ("reply", "quote") else None,
                                          webmentions=None if webmentions is None else bool(webmentions)))
 
     @api(needs="post")

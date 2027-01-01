@@ -132,7 +132,8 @@ def test_reply_like_and_repost_a_post_elsewhere(world, alice):
     with pytest.raises(ValueError):
         alice.post("x", web=("like", "javascript:alert(1)"))
     world.publish_app(alice, "alice")
-    assert f'class="u-in-reply-to" href="{there}"' in page(world, post_path(r))
+    assert f'<div class="link-card h-cite u-in-reply-to"><a class=u-url href="{there}"' in page(world, post_path(r))
+    assert parse(page(world, post_path(r)), world.url("alice") + post_path(r), there)["wm-property"] == "in-reply-to"
     assert f'class="u-like-of" href="{there}"' in page(world, post_path(lk))
     assert f'class="u-repost-of" href="{there}"' in page(world, post_path(bo))
     card = alice.card(r)

@@ -162,16 +162,17 @@ def link_button(on: bool = False) -> str:
             f"<input type=checkbox name=link_on value=1{' checked' if on else ''}></label>")
 
 
-def link_fields(url: str = "") -> str:
+def link_fields(url: str = "", as_: str = "quote") -> str:
     """The page a link post is about, and whether it quotes it (shared with my followers: the
-    other site may list it as a mention) or replies to it (a comment on it there)."""
+    other site may list it as a mention) or replies to it (a comment on it there): `as_`."""
     v = f" value='{_e(url)}'" if url else ""
+    q, r = (" checked", "") if as_ != "reply" else ("", " checked")
     return ("<div class=link-fields><input type=url name=link maxlength=2000 placeholder='https://… (the page)' "
             f"aria-label='The page this post is about'{v}>"
             "<span class=link-as><label title='Share it with your followers'>"
-            "<input type=radio name=link_as value=quote checked> Quote</label>"
+            f"<input type=radio name=link_as value=quote{q}> Quote</label>"
             "<label title='A comment on that page: its site may show it under the page'>"
-            "<input type=radio name=link_as value=reply> Reply</label></span></div>")
+            f"<input type=radio name=link_as value=reply{r}> Reply</label></span></div>")
 
 
 def webmention_box(on: bool) -> str:

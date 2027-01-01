@@ -263,7 +263,8 @@ def _author(p: dict, root: _Node, source: str) -> dict:
 
 def entry_of(html: str, url: str) -> dict | None:
     """What a page's post (its first h-entry) says, for a card of it: {"name" (a title, when
-    it has one apart from its text), "author": {"name", ?"url"}, "text", ?"published"}; None
+    it has one apart from its text), "author": {"name", ?"url"}, "text", ?"published", ?"url"
+    (its own address)}; None
     if the page marks up no post. Plain text only, as a receiver keeps it."""
     t = _Tree()
     try:
@@ -285,6 +286,8 @@ def entry_of(html: str, url: str) -> dict | None:
     if name and flat(text).startswith(flat(name).rstrip("…. ")):  # (a note's name is its text: no title)
         name = ""
     out = {"name": name, "author": _author(p, t.root, url), "text": text}
+    if p.get("u-url"):
+        out["url"] = _u(p["u-url"][0], url) or ""
     for d in p.get("dt-published", [])[:1]:
         out["published"] = (d.attrs.get("datetime") or d.all_text())[:40]
     return out

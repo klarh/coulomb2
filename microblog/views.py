@@ -507,7 +507,7 @@ def make_engine(store: Store, me: bytes, page_target: int = PAGE_TARGET) -> Engi
                 return _rel(self.depth) + square_path(rid)
             return square_where(self.ctx, rid)
 
-    @eng.rule("microblog.card@1", revision=6)
+    @eng.rule("microblog.card@1", revision=7)
     def card(ctx: Ctx, key):
         """One post (article, or repost) as HTML. key = [entity, depth, nested(, in a reply
         tree(, full: on its own page, so never collapsed))]."""

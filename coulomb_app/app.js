@@ -999,6 +999,15 @@
         apple ? "Share, then Add to Home Screen." : "From the browser's menu: Install app, or Add to Home screen.";
       state.hidden = !state.textContent;
     }
+    // Sharing from anywhere: the share target's address (next to this page's folder: a server's
+    // /app/share, a static app's own), as a bookmarklet and as a feed reader's "send to" address.
+    for (const box of $$("[data-share-to]")) {
+      const at = new URL("../share", location.href).href;
+      $("[data-bookmarklet]", box).href = "javascript:void(open('" + encodeURI(at) + "?url='+encodeURIComponent(" +
+        "location.href)+'&text='+encodeURIComponent(String(getSelection()))))";
+      $("[data-share-url]", box).textContent = at + "?url=";
+      box.hidden = false;
+    }
     pushState().catch(() => {});
   }
 
@@ -1031,6 +1040,7 @@
   const unb64url = s => Uint8Array.from(atob(s.replace(/-/g, "+").replace(/_/g, "/")), c => c.charCodeAt(0));
   document.addEventListener("click", async ev => {
     const t = ev.target.closest && ev.target;
+    if (t && t.closest("[data-bookmarklet]")) { ev.preventDefault(); return; }  // (for the bookmarks bar, not here)
     if (t && t.closest("[data-install-go]") && installer) {
       const asked = installer;
       installer = null;
@@ -2036,7 +2046,7 @@
       restore(n);
       previews(n);
       wmShown(n);
-      const app = "[data-install], [data-push]";  // (itself, or inside it)
+      const app = "[data-install], [data-push], [data-share-to]";  // (itself, or inside it)
       if (n.matches && (n.matches(app) || n.querySelector(app))) showApp();
       if (n.matches && (n.matches("[data-menu-edit]") || n.querySelector("[data-menu-edit]"))) menuEditors();
       displays(n);

@@ -40,6 +40,7 @@ class _Head(HTMLParser):
         super().__init__(convert_charrefs=True)
         self.meta: dict[str, str] = {}
         self.title, self._in_title, self.done = "", False, False
+        self.canonical = ""
 
     def handle_starttag(self, tag, attrs):
         if self.done:
@@ -53,6 +54,10 @@ class _Head(HTMLParser):
             key = (a.get("property") or a.get("name") or "").lower()
             if key and "content" in a:
                 self.meta.setdefault(key, a["content"])
+        elif tag == "link":
+            a = {k.lower(): v or "" for k, v in attrs}
+            if "canonical" in a.get("rel", "").lower().split() and a.get("href") and not self.canonical:
+                self.canonical = a["href"]
 
     def handle_endtag(self, tag):
         if tag == "title":
@@ -70,6 +75,14 @@ def parse(html: str) -> dict | None:
     plain description (`schema.check_card`: plain text, cut short). A page that marks up a post
     (an h-entry: most IndieWeb sites) adds who wrote it and what it says, which a short note's
     tags rarely do (`webmention.entry_of`): the title is then the post's own, if it has one."""
+    return read(html, "")[0]
+
+
+def read(html: str, url: str) -> tuple[dict | None, str]:
+    """(The card, the page's own address): `url` (where it was read, after redirects), or the
+    address the page names for itself (its rel=canonical, else its post's u-url) on the same
+    site, as a reply or a quote should name it (a feed reader's or a share's link is often
+    another form of it). Another site's is never taken: a page can't send replies elsewhere."""
     h = _Head()
     try:
         h.feed(html)
@@ -80,14 +93,22 @@ def parse(html: str) -> dict | None:
     card = {"title": m.get("og:title") or m.get("twitter:title") or h.title,
             "site": m.get("og:site_name") or m.get("application-name"),
             "description": m.get("og:description") or m.get("twitter:description") or m.get("description")}
-    entry = entry_of(html, "") if "h-entry" in html else None
+    entry = entry_of(html, url) if "h-entry" in html else None
     if entry and (entry["text"] or entry["name"]):
         card.update(title=entry["name"], author=entry["author"].get("name"), text=entry["text"])
-    return check_card(card)
+    where = canonical_url(url) if url else None
+    if where:
+        for named in (h.canonical, (entry or {}).get("url")):
+            own = canonical_url(urllib.parse.urljoin(url, named)) if named else None
+            if own and own.startswith("https://") and \
+                    urllib.parse.urlsplit(own).hostname == urllib.parse.urlsplit(where).hostname:
+                where = own
+                break
+    return check_card(card), where or url
 
 
-def fetch_page(url: str) -> str | None:
-    """The HTML at `url`, or None (not found, not HTML, too many redirects)."""
+def fetch_page(url: str) -> tuple[str, str | None]:
+    """(Where it was read, after redirects; the HTML there, or None: not found, not HTML)."""
     for _ in range(REDIRECTS + 1):
         status, headers, body = public_fetch("GET", url, {"User-Agent": "coulomb-linkcard/0.9",
                                                           "Accept": "text/html,application/xhtml+xml"},
@@ -97,16 +118,16 @@ def fetch_page(url: str) -> str | None:
             continue
         kind = headers.get("content-type", "").split(";")[0].strip().lower()
         if status != 200 or kind not in HTML:
-            return None
+            return url, None
         charset = "utf-8"
         for part in headers.get("content-type", "").split(";")[1:]:
             k, _, v = part.strip().partition("=")
             if k.lower() == "charset" and v:
                 charset = v.strip("\"'")
         try:
-            return body.decode(charset, "replace")
+            return url, body.decode(charset, "replace")
         except LookupError:
-            return body.decode("utf-8", "replace")
+            return url, body.decode("utf-8", "replace")
     raise FetchError("too many redirects")
 
 
@@ -116,7 +137,7 @@ class Cards:
     def __init__(self, fetch=fetch_page, clock=time.monotonic):
         self.fetch, self.clock = fetch, clock
         self._lock = threading.Lock()
-        self._kept: OrderedDict[str, tuple[float, dict | None]] = OrderedDict()
+        self._kept: OrderedDict[str, tuple[float, dict | None, str]] = OrderedDict()
         self._times: dict[object, deque] = {}
 
     def _allow(self, key, limit: tuple[int, int], now: float) -> bool:
@@ -131,32 +152,43 @@ class Cards:
 
     def card(self, url: str, who: bytes | None = None) -> dict | None:
         """The card for `url` (None: none, or not now), fetched for account `who`."""
+        return self._read(url, who)[0]
+
+    def address(self, url: str, who: bytes | None = None) -> str:
+        """The address a post about `url` should name: where its link leads (after redirects), or
+        the one the page gives itself on the same site (`read`); `url` if that isn't known."""
+        return self._read(url, who)[1] or url
+
+    def _read(self, url: str, who: bytes | None) -> tuple[dict | None, str | None]:
         url = canonical_url(url)
         if url is None or not url.startswith("https://"):
-            return None
+            return None, None
         host = urllib.parse.urlsplit(url).hostname or ""
         now = self.clock()
         with self._lock:
             hit = self._kept.get(url)
             if hit is not None and now - hit[0] < KEEP_S:
-                return hit[1]
+                return hit[1], hit[2]
             if not self._allow(("site", host), PER_SITE, now):
-                return None
+                return None, None
             if who is not None and not self._allow(("account", who), PER_ACCOUNT, now):
-                return None
+                return None, None
             for k in [k for k in list(self._times) if not self._times[k]]:  # (forget the idle)
                 del self._times[k]
         try:
-            html = self.fetch(url)
+            got = self.fetch(url)
         except Exception:  # noqa: BLE001 -- best effort, also where there's no network to fetch with (Pyodide)
-            return None
-        card = parse(html) if html else None
+            return None, None
+        at, html = got if isinstance(got, tuple) else (url, got)
+        card, where = read(html, at) if html else (None, canonical_url(at) or url)
+        if not (where or "").startswith("https://"):  # (a redirect to plain http: the address as given)
+            where = url
         with self._lock:
-            self._kept[url] = (now, card)
+            self._kept[url] = (now, card, where)
             self._kept.move_to_end(url)
             while len(self._kept) > KEEP_MAX:
                 self._kept.popitem(last=False)
-        return card
+        return card, where
 
 
 CARDS = Cards()

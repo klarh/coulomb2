@@ -37,18 +37,20 @@ NOTE = {"reply": "replied", "quote": "quoted you", "mention": "mentioned you", "
         "repost": "reposted", "react": "reacted", "follow": "followed you"}  # (a notification: "<name> <this>")
 
 
-WEB_NOTE = {"reply": ("replying to", "u-in-reply-to"), "like": ("❤️ liked", "u-like-of"),
+WEB_NOTE = {"reply": ("replying to", ""), "like": ("❤️ liked", "u-like-of"),  # (a reply's is its card's)
             "repost": ("↻ reposted", "u-repost-of")}  # (a post acting on a page elsewhere: C.AP)
 
 
 def link_card_html(web: dict, links: Links, c: dict | None = None) -> str:
     """The page a reply or a quote of a page elsewhere is about (design C.LK): its title, site
-    and description as the author's device read them, else its address; a quote's card is the
-    post's `u-quotation-of` (a reply's page is already its `u-in-reply-to`). Text only. `c`:
-    the post's card (a circle's links to the posts about the page in its circle)."""
+    and description as the author's device read them, else its address; its author and words
+    when it marks up a post. It's an `h-cite`: the post's `u-quotation-of` or `u-in-reply-to`,
+    so a reader shows what it answers (a reply context). Text only. `c`: the post's card (a
+    circle's links to the posts about the page in its circle)."""
     url, card = web["url"], web.get("card") or {}
     host = short_url(url).split("/", 1)[0]
-    cite = web.get("rel") == "quote"  # (microformats only in a quote's h-cite: a reply's card would be the post's own)
+    prop = {"quote": "u-quotation-of", "reply": "u-in-reply-to"}.get(web.get("rel"))
+    cite = prop is not None  # (else, in a list of posts about it: none, it's no post's)
 
     def mf(cls: str) -> str:
         return "" if not cite else f' class="{cls}"' if " " in cls else f" class={cls}"
@@ -61,7 +63,7 @@ def link_card_html(web: dict, links: Links, c: dict | None = None) -> str:
             else f'<p{mf("p-summary")}>{esc(card["description"])}</p>' if card.get("description") else "")
     about = links.about(url, c)
     more = f'<div class=link-more>{a(about, "Other posts on this link")}</div>' if about else ""
-    cls = "link-card h-cite u-quotation-of" if cite else "link-card"
+    cls = f"link-card h-cite {prop}" if cite else "link-card"
     return (f'<div class="{cls}"><a{mf("u-url")} href="{esc(url)}" rel="nofollow noopener noreferrer">'
             f'{title}<span class=site>{site}</span></a>{desc}{more}</div>')
 

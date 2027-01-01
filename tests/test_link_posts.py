@@ -6,6 +6,7 @@ import urllib.parse
 
 import pytest
 
+from coulomb import webmention
 from coulomb.ids import parse_object
 from microblog import linkcard, schema, syndication
 from microblog.app import App
@@ -75,7 +76,10 @@ def test_quote_and_reply_to_a_page_with_its_card(ab):
     assert "<b class=p-name>Some notes</b>" in html and "A blog · blog.example" in html
     assert "Other posts on this link" not in html  # (a published site lists only its owner's)
     html = page(world, "alice", post_path(r))
-    assert f'class="u-in-reply-to" href="{PAGE}"' in html and '<div class="link-card">' in html
+    assert f'<div class="link-card h-cite u-in-reply-to"><a class=u-url href="{PAGE}"' in html
+    got = webmention.parse(html, world.url("alice") + post_path(r), PAGE)  # (as the page's receiver reads it)
+    assert got["wm-property"] == "in-reply-to" and got["url"] == world.url("alice") + post_path(r)
+    assert got["author"]["name"] == "Alice" and got["content"]["text"] == "I disagree"
     assert "u-quotation-of" not in html
 
 
@@ -137,8 +141,8 @@ ARTICLE = ('<html><body><article class=h-entry><h1 class=p-name>On gardens</h1><
 
 def test_a_card_says_who_wrote_the_post_and_what_it_says(ab):
     """A page that marks up a post (h-entry) gives its author and its words, not just a title;
-    a note's text isn't shown twice as a title; the card on a reply is text, not microformats
-    (it's inside the reply's own h-entry)."""
+    a note's text isn't shown twice as a title; the card on a reply is its reply context (an
+    h-cite), whose author and words are the page's, not the reply's."""
     assert linkcard.parse(NOTE) == {"site": "Bob's notes", "author": "Bob Example",
                                     "text": "Sure, but the second point is better."}
     assert linkcard.parse(ARTICLE) == {"title": "On gardens", "author": "Carol", "text": "Dig first."}
@@ -147,11 +151,14 @@ def test_a_card_says_who_wrote_the_post_and_what_it_says(ab):
     q = alice.post("", web=("quote", PAGE), card=linkcard.parse(ARTICLE))
     world.publish_app(alice, "alice")
     html = page(world, "alice", post_path(r))
-    card = html[html.index('<div class="link-card">'):]
+    card = html[html.index('<div class="link-card h-cite u-in-reply-to">'):]
     card = card[:card.index("</div>") + 6]
-    assert card == (f'<div class="link-card"><a href="{PAGE}" rel="nofollow noopener noreferrer"><b>Bob Example</b>'
+    assert card == (f'<div class="link-card h-cite u-in-reply-to"><a class=u-url href="{PAGE}" '
+                    'rel="nofollow noopener noreferrer"><b class="p-author h-card">Bob Example</b>'
                     "<span class=site>Bob&#x27;s notes · blog.example</span></a>"
-                    "<p>Sure, but the second point is better.</p></div>")
+                    "<p class=e-content>Sure, but the second point is better.</p></div>")
+    got = webmention.parse(html, world.url("alice") + post_path(r), PAGE)
+    assert got["author"]["name"] == "Alice" and got["content"]["text"] == "I think so too"  # (its own, not Bob's)
     html = page(world, "alice", post_path(q))
     assert "<b class=p-name>On gardens</b><span class=site>Carol · blog.example</span>" in html
     assert '<p class=e-content>Dig first.</p>' in html  # (a quote's h-cite: its own microformats)
@@ -188,6 +195,29 @@ def test_cards_are_kept_and_limited():
         raise OSError("no network here")
 
     assert linkcard.Cards(broken).card(PAGE, b"alice") is None  # (best effort: no card)
+
+
+def test_a_post_names_the_page_its_link_leads_to():
+    """A reader's or a share's link is often a redirect, or another form of the page's address: a
+    post about it names the page itself (where the redirects end, or the address the page gives
+    itself on the same site), so its webmention reaches the page and its receiver takes it."""
+    pages = {
+        "https://feeds.example/~r/blog/1": ("https://blog.example/2026/notes.html?utm_source=rss", HTML),
+        "https://blog.example/amp/notes": ("https://blog.example/amp/notes",
+                                          '<head><link rel="canonical" href="/2026/notes.html"></head>'),
+        "https://blog.example/n/1": ("https://blog.example/n/1", ('<article class=h-entry><a class=u-url '
+                                     'href="https://blog.example/2026/notes.html">#</a><p class=e-content>hi</p>')),
+        "https://copy.example/notes": ("https://copy.example/notes",
+                                      '<head><link rel=canonical href="https://blog.example/2026/notes.html">'),
+        "https://feeds.example/plain": ("http://blog.example/2026/notes.html", HTML),
+    }
+    cards = linkcard.Cards(lambda url: pages[url])
+    for given in list(pages)[:3]:
+        assert cards.address(given, b"alice") == PAGE, given
+    assert cards.card("https://feeds.example/~r/blog/1", b"alice")["title"] == "Some notes"
+    assert cards.address("https://copy.example/notes") == "https://copy.example/notes"  # (another site's: never)
+    assert cards.address("https://feeds.example/plain") == "https://feeds.example/plain"  # (not to plain http)
+    assert linkcard.Cards(lambda url: 1 / 0).address(PAGE + "#x") == PAGE + "#x"  # (not known: as given)
 
 
 # --- the web app ----------------------------------------------------------------------------------
@@ -242,6 +272,33 @@ def test_the_link_button_and_the_link_page(server):
     assert "isn't a page's address" in bad
 
 
+def test_sharing_a_link_from_a_reader(tmp_path, monkeypatch):
+    """A reader's "send to" (or the bookmarklet, or the share sheet) opens the link page on the
+    page the link leads to, as a reply if it asks, without text that's only the page's title;
+    posting names that page. Settings › App offers the bookmarklet and the address."""
+    monkeypatch.setattr(linkcard, "CARDS", linkcard.Cards(
+        lambda url: (PAGE, HTML) if url.startswith("https://feeds.example/") else (url, None)))
+    s = Server(tmp_path)
+    try:
+        b = Browser(s)
+        b.post("/app/signup", name="alice", display="Alice", password="correct horse alice")
+        q = urllib.parse.urlencode({"url": "https://feeds.example/r/1", "as": "reply"})
+        _, linked = b.get("/app/share?" + q)
+        assert "name=link_as value=reply checked" in linked and f"value='{PAGE}'" in linked
+        assert "feeds.example" not in linked
+        q = urllib.parse.urlencode({"title": "Some notes", "text": "Some notes https://feeds.example/r/2"})
+        _, linked = b.get("/app/share?" + q)
+        assert "></textarea>" in linked and "name=link_as value=quote checked" in linked  # (only its title: left out)
+        b.post("/app/post", text="I think so", link_on="1", link="https://feeds.example/r/3", link_as="reply")
+        acct = s.web.accounts["alice"]
+        rec = acct.run(lambda: acct.p.app.timeline(1)[0].record)
+        assert schema.web_of(rec)["url"] == PAGE
+        _, tab = b.get("/app/settings/app")
+        assert "<div data-share-to hidden><h2>Post about a page</h2>" in tab and "data-bookmarklet" in tab
+    finally:
+        s.web.stop()
+
+
 def test_the_preview_shows_the_card(server):
     b = Browser(server)
     b.post("/app/signup", name="alice", display="Alice", password="correct horse alice")
@@ -251,7 +308,7 @@ def test_the_preview_shows_the_card(server):
     assert '<div class="link-card h-cite u-quotation-of">' in out and "<b class=p-name>Some notes</b>" in out
     assert f'href="{PAGE}"' in out and "Other posts on this link" not in out
     _, out = b.post("/app/preview", text="no", link=PAGE, link_as="reply", **{"as": "post"})
-    assert '<div class="link-card">' in out
+    assert '<div class="link-card h-cite u-in-reply-to">' in out
     _, out = b.post("/app/preview", text="x", link="javascript:alert(1)", **{"as": "post"})
     assert "isn't a page's http(s) address" in out and "link-card" not in out
     _, out = b.post("/app/preview", text="a message", link=PAGE)  # (not a post: no card)

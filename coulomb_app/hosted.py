@@ -230,7 +230,7 @@ def _card_first(acct, form: dict) -> dict | None:
 
     if form.get("link_on") == "1":
         url = (form.get("link") or "").strip()
-    elif form.get("what") in ("reply", "quote"):
+    elif form.get("what") in ("reply", "quote", "like", "repost"):  # (a like's too: where it leads)
         url = (form.get("url") or "").strip()
     else:
         return None
@@ -240,6 +240,15 @@ def _card_first(acct, form: dict) -> dict | None:
         return linkcard.CARDS.card(url, parse_identity(acct.identity) if acct.identity else None)
     except Exception:  # noqa: BLE001 -- best effort: posting reads it itself, as ever
         return None
+
+
+def _address(acct, url: str) -> str:
+    """Where a shared link leads, read on the request's thread into the cards' cache (as
+    `_card_first`), so the link page and the post name the page itself."""
+    from coulomb.ids import parse_identity
+    from microblog import linkcard
+
+    return linkcard.CARDS.address(url, parse_identity(acct.identity) if acct.identity else None)
 
 
 def _webmention_takers(acct, text: str, link: str) -> dict:
@@ -281,10 +290,13 @@ def _folds(html_: str) -> str:
 _SHARED_URL = re.compile(r"https?://[^\s<>\"']+")
 
 
-def shared(query: dict) -> str | None:
+def shared(query: dict, address=None) -> str | None:
     """Where something shared to the app goes (its share target: title, text, url): the page of
     the link it carries, with the rest of its text in the post box. Apps differ in where they
-    put the link (many in `text`): `url` if it's one, else the first in `text`. None: no link."""
+    put the link (many in `text`): `url` if it's one, else the first in `text`. Text that's only
+    the page's title is left out (its card shows it). `as=reply` (a reader's "send to" address,
+    say) starts it as a reply. `address(url)`: where the link leads (`linkcard.Cards.address`:
+    a reader's link often goes through a redirect). None: no link."""
     text = (query.get("text") or "").strip()
     url = (query.get("url") or "").strip()
     if not _SHARED_URL.fullmatch(url):
@@ -293,7 +305,13 @@ def shared(query: dict) -> str | None:
             return None
         url = m.group(0).rstrip(".,;:!?)]}")  # (the sentence's, not the link's)
         text = (text[:m.start()] + " " + text[m.end():]).strip()
-    out = {"u": url, **({"t": text[:5000]} if text and text != url else {})}
+    title = " ".join((query.get("title") or "").split())
+    if title and " ".join(text.split()).strip(" -–—|:") == title:
+        text = ""
+    if address is not None:  # (best effort: the link as shared when it can't be read)
+        url = address(url) or url
+    out = {"u": url, **({"t": text[:5000]} if text and text != url else {}),
+           **({"as": "reply"} if query.get("as") == "reply" else {})}
     return "/app/link?" + urllib.parse.urlencode(out)
 
 
@@ -1271,7 +1289,8 @@ class Web:
         if route == "events":
             return self._events(acct, query or {})
         if route == "share":  # (the PWA's share target; before the page is drawn, wherever that is)
-            to = shared(query or {}) if any(p.name == "social" for p in self.parts) else None
+            to = shared(query or {}, lambda u: _address(acct, u)) if any(p.name == "social" for p in self.parts) \
+                else None
             if to is None:
                 sess.flash = ("err", "Nothing to post about: no link in what was shared.")
             return 303, {"Location": to or "/app/"}, b""
@@ -3207,8 +3226,13 @@ class Web:
         spaces = self._spaces(acct)[0]  # (circles and squares share one arrangement: a circle's links)
         circle = (f"<h3>In a circle or square</h3><div class=menu-edit data-menu-edit=circle><template>"
                   f"<nav>{''.join(self._circle_navs(spaces[0]['id']))}</nav></template></div>") if spaces else ""
+        share = ("<div data-share-to hidden><h2>Post about a page</h2>"
+                 "<p><a data-bookmarklet draggable=true>Post about it</a> "
+                 "<span class=muted>Drag it to your bookmarks.</span></p>"
+                 "<p class=muted>A feed reader's “send to”: <code data-share-url></code> and the page's address</p>"
+                 "</div>") if self._part("social") else ""
         return (display_form() + "<h2>Install</h2><div data-install><p class=muted data-install-state>…</p>"
-                "<p><button type=button data-install-go hidden>Install</button></p></div>"
+                "<p><button type=button data-install-go hidden>Install</button></p></div>" + share
                 + self.notifier.section(acct, sess) + "<h2>Menu</h2><div class=menu-edit data-menu-edit=main></div>"
                 + circle)
 

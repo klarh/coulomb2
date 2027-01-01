@@ -2406,6 +2406,10 @@ def test_sharing_a_link_to_the_app(server):
         "/app/link?u=https%3A%2F%2Fexample.com%2Fa%3Fx%3D1&t=Look%3A"
     assert shared({"text": "https://example.com/"}) == "/app/link?u=https%3A%2F%2Fexample.com%2F"
     assert shared({"text": "no link here", "url": "javascript:alert(1)"}) is None
+    assert shared({"title": "A  page", "text": "A page — https://example.com/a"}) == \
+        "/app/link?u=https%3A%2F%2Fexample.com%2Fa"  # (only the title: the card shows it)
+    assert shared({"url": "https://t.example/x", "as": "reply"}, lambda u: "https://example.com/a") == \
+        "/app/link?u=https%3A%2F%2Fexample.com%2Fa&as=reply"
 
     a = Browser(server)
     a.post("/app/signup", name="sharer", password="12345678")

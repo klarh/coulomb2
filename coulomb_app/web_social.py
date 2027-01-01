@@ -494,7 +494,7 @@ class Social(Part):
             cards = "".join(self._card(c, sess, here, acct=acct) for c in got)
             return (head + f"<p class=muted>Posts about it in <a href='/app/circle/{circle}'>🔒 {_e(name)}</a></p>"
                     + self._compose(sess, here, placeholder=f"What do you think of it? (to {name})", link=url,
-                                    circle=circle, text=query.get("t", "")[:5000])
+                                    circle=circle, text=query.get("t", "")[:5000], link_as=query.get("as", ""))
                     + (cards or "<p class=muted>No posts about it in this circle yet.</p>"))
         here = f"/app/link?u={q}"
         can_all = bool(self.directory or (app.aggregator or {}).get("query"))
@@ -514,13 +514,14 @@ class Social(Part):
                 for x, label, on in (("", "People you follow", not everyone), ("&all=1", "Everyone", everyone)))
                 + "</nav>")
         cards = "".join(self._card(c, sess, here + ("&all=1" if everyone else ""), acct=acct) for c in got)
-        shared = f"&t={urllib.parse.quote(query['t'][:5000], safe='')}" if query.get("t") else ""
+        shared = (f"&t={urllib.parse.quote(query['t'][:5000], safe='')}" if query.get("t") else "") + \
+            ("&as=reply" if query.get("as") == "reply" else "")
         spaces = [c for c in acct.p.circles() if c["status"] == "in"]
         to_circles = ("<p class=muted>Or in a circle: " + ", ".join(  # (what was shared goes along)
             f"<a href='{here}&circle={_e(c['id'])}{shared}'>🔒 {_e(c['name'])}</a>" for c in spaces) + "</p>"
             if spaces else "")
         return (head + self._compose(sess, here, placeholder="What do you think of it?", link=url,
-                                     text=query.get("t", "")[:5000]) + to_circles + tabs
+                                     text=query.get("t", "")[:5000], link_as=query.get("as", "")) + to_circles + tabs
                 + (cards or "<p class=muted>No posts about it yet.</p>"))
 
     # --- from elsewhere: other sites, by webmention (design C.AP) --------------------------------
@@ -681,9 +682,10 @@ class Social(Part):
 
     def _compose(self, sess: Session, back: str, reply_to: str = "", quote: str = "",
                  placeholder: str = "What's happening?", circle: str = "", link: str = "", text: str = "",
-                 square: str = "") -> str:
+                 square: str = "", link_as: str = "quote") -> str:
         """`circle`: posts go to that circle; `square`: to that square; `link`: a post about that page
-        (Link ticked); `text`: in the box to start with (what was shared with it)."""
+        (Link ticked), quoting it or replying to it (`link_as`); `text`: in the box to start with
+        (what was shared with it)."""
         about = not (reply_to or quote)  # (a link post is about its page alone; in a circle, kept in it)
         hidden = "".join(f"<input type=hidden name={k} value='{_e(v)}'>"
                          for k, v in (("reply_to", reply_to), ("quote", quote), ("back", back), ("circle", circle),
@@ -692,7 +694,7 @@ class Social(Part):
         return (f"<form method=post action=/app/post enctype=multipart/form-data class=compose id=compose data-outbox>"
                 f"{csrf(sess)}{hidden}"
                 f"<textarea name=text data-mention rows=3 maxlength=5000 aria-label=\"{_e(placeholder)}\" placeholder=\"{_e(placeholder)}\">{_e(text)}</textarea>"
-                f"{link_fields(link) if about else ''}"
+                f"{link_fields(link, link_as) if about else ''}"
                 f"{pics_list()}{web_look.image_template(feed=True)}{'' if reply_to else web_look.feed_fields()}"
                 f"<div class=compose-bar>{pics_button()}{link_button(bool(link)) if about else ''}"
                 + ("" if reply_to else f"<a class='add-pics write' href='/app/write"
