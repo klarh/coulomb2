@@ -108,6 +108,50 @@ def test_another_device_tells_the_pages_a_post_it_changes_linked_to(world, alice
     assert sorted(told(alice.sent, wm)) == sorted([base + post_path(a), base + post_path(b)])
 
 
+def test_the_app_marks_how_a_posts_webmentions_went(world, alice, monkeypatch):
+    """A small mark on my post in the app (never on my site): sending, sent, not taken, or not
+    sent, with a line per page on hover; only the pages it links to now."""
+    from types import SimpleNamespace
+
+    from coulomb_app.web_social import Links
+    from microblog import syndication
+
+    bob, carol, dan = (world.url(n) + "note.html" for n in ("bob", "carol", "dan"))
+    (world.host("bob").root / "note.html").write_text('<html><link rel="webmention" href="/wm"><p>bob')
+    (world.host("carol").root / "note.html").write_text("<html><p>no endpoint")
+    (world.host("dan").root / "note.html").write_text('<html><link rel="webmention" href="/wm"><p>dan')
+    fetch = syndication.fetch
+
+    def broken(method, url, headers, body, public):
+        return (500, {}, b"") if method == "POST" and url.startswith(world.url("dan")) else \
+            fetch(method, url, headers, body, public)
+
+    monkeypatch.setattr(syndication, "fetch", broken)
+    alice.set_syndication(mentions=True)
+    links = Links(None, None, "/app/", SimpleNamespace(p=SimpleNamespace(app=alice)))
+
+    def mark(eid):
+        return links.sent({"id": object_text(eid), "mine": True})
+
+    quiet = alice.post("no links")
+    r = alice.post("a reply", web=("reply", bob))
+    world.publish_app(alice, "alice")
+    assert mark(quiet) == ""
+    assert mark(r) == (f"<span class='wm-st sent' title='Webmention sent to {world.url('bob')[8:-1]}' "
+                       f"aria-label='Webmention sent to {world.url('bob')[8:-1]}' role=img>✓</span>")
+    three = alice.post(f"see {carol} and {dan}", web=("reply", bob))
+    world.publish_app(alice, "alice")
+    got = mark(three)
+    assert "wm-st failed" in got and ">!</span>" in got  # (the worst of them)
+    assert "doesn&#x27;t take webmentions" in got and "Couldn&#x27;t send a webmention to" in got
+    assert "HTTP 500" in got and "Webmention sent to" in got
+    alice.edit_post(three, f"only {carol} now")
+    world.publish_app(alice, "alice")
+    got = mark(three)  # (what it links to now: bob's, still its reply, and carol's)
+    assert ">✓</span>" in got and "doesn&#x27;t take webmentions" in got and world.url("dan")[8:-1] not in got
+    assert "wm-st" not in page(world, post_path(r))  # (the app's alone)
+
+
 def test_a_site_that_had_bridgy_fed_on_loses_it(world, alice):
     """Bridgy Fed was dropped (it needs a site at a whole domain): what was saved goes quietly."""
     alice._set_setting(syndication={"bridgy": True, "mentions": True})

@@ -86,6 +86,7 @@ SENDING, SENDING_MAX = "syndication.sending", 500  # webmentions due, kept until
 SENT_TO, SENT_TO_MAX = "syndication.sent_to", 5000  # {post id (hex): the pages last told of it}: told again on an edit or a delete
 CHOICE, CHOICE_MAX = "syndication.choice", 5000  # {post id (hex): send webmentions or not}, as chosen when writing it
 ANSWERS, ANSWERS_MAX = "syndication.answers", 5000  # {post id (hex): a digest of its replies when last sent}: Salmention
+DELIVERY, DELIVERY_MAX = "syndication.delivery", 2000  # {post's address: {page: [how it went, why]}}: this device's sends
 KEPT = keep.Kind("public_text", "Posts you follow", False, sizes=False)  # (a time window read of each follow)
 MORE_TTL_S = 300  # replies from people not followed (an aggregator's): kept this long
 NOTIFY_RELS = ("reply", "quote", "mention", "like", "repost", "react", "follow")
@@ -884,10 +885,12 @@ class Microblog:
                         got = self._answers(eid)
                         if answers.get(eid.hex(), got) != got:
                             sends.append([base + post_path(eid), sent_to[eid.hex()]])
+                            self._delivered([(base + post_path(eid), t, "pending", "") for t in sent_to[eid.hex()]])
                         answers[eid.hex()] = got
                 elif eid.hex() in sent_to:  # (deleted, its page gone: the pages told of it hear it's gone)
                     sends.append([base + post_path(eid), sent_to.pop(eid.hex())])
                     answers.pop(eid.hex(), None)
+                    self._delivered([(base + post_path(eid), None, None, "")])
             for e in sorted(live, key=lambda e: e.entry["m"]):
                 upto = max(upto, e.entry["m"])
                 if not self.webmentions_for(e.id):
@@ -896,6 +899,8 @@ class Microblog:
                 to = list(dict.fromkeys(sent_to.pop(e.id.hex(), []) + now))  # (those it no longer links to too)
                 if to:
                     sends.append([base + post_path(e.id), to])
+                    self._delivered([(base + post_path(e.id), None, None, ""),  # (what it links to now)
+                                     *((base + post_path(e.id), t, "pending", "") for t in now)])
                 if now:
                     sent_to[e.id.hex()] = now
                     answers.pop(e.id.hex(), None)
@@ -908,7 +913,7 @@ class Microblog:
             self.store.set_state(QUEUE, None)
         if not hub and not sends:
             return out
-        job = {"done": False, "digest": None, "tried": 0}
+        job = {"done": False, "digest": None, "tried": 0, "results": []}
 
         def network():
             try:
@@ -923,11 +928,14 @@ class Microblog:
                         try:
                             endpoint = syndication.ENDPOINTS.endpoint(target, public, limited=False)
                             if not endpoint:
+                                job["results"].append((source, target, "none", ""))
                                 continue
                             syndication.send(source, target, endpoint, public)
                             out["sent"] += 1
+                            job["results"].append((source, target, "sent", ""))
                         except FetchError as ex:  # (tried: not again, as ever)
                             out["failed"] += 1
+                            job["results"].append((source, target, "failed", str(ex)[:200]))
                             log(f"webmention to {target}: {ex}")
                     job["tried"] += 1
             finally:
@@ -945,10 +953,44 @@ class Microblog:
         """(The account's thread.) What a finished run did, kept: the feed the hub was told of,
         and the sends it tried taken off SENDING."""
         self._syndicating = None
+        self._delivered(job["results"])
         if job["digest"]:
             self.store.set_state("syndication.feed", job["digest"])
         if job["tried"]:
             self.store.set_state(SENDING, (self.store.state(SENDING) or [])[job["tried"]:] or None)
+
+    def _delivered(self, results):
+        """Keep how sending went ([(post's address, page, "pending" | "sent" | "none" | "failed",
+        why)]; a page of None: forget the post), for `delivery`. Only the pages a post links to
+        are kept ("pending" when it's queued): a page told that it no longer does isn't shown."""
+        if not results:
+            return
+        kept = dict(self.store.state(DELIVERY) or {})
+        for source, target, how, why in results:
+            if target is None:
+                kept.pop(source, None)
+                continue
+            got = dict(kept.pop(source, {}))
+            if how == "pending" or target in got:
+                got[target] = [how, why]
+            if got:
+                kept[source] = got
+        self.store.set_state(DELIVERY, dict(list(kept.items())[-DELIVERY_MAX:]) or None)
+
+    def delivery(self, eid: bytes) -> dict[str, tuple[str, str]]:
+        """How this device's webmentions for a post of mine went: {page: (how, why)}, how being
+        "pending" (not tried yet), "sent" (its site took it), "none" (it takes no webmentions)
+        or "failed" (why). {}: none sent from here."""
+        base = self.store.config("microblog.base_url")
+        if not base:
+            return {}
+        source = base + post_path(eid)
+        out = {t: (v[0], v[1]) for t, v in ((self.store.state(DELIVERY) or {}).get(source) or {}).items()}
+        job = getattr(self, "_syndicating", None)  # (a run still going, or done and not yet kept)
+        for src, target, how, why in list((job or {}).get("results") or ()):
+            if src == source and target in out:
+                out[target] = (how, why)
+        return out
 
     def set_labeling(self, on: bool):
         """Offer a Label action on others' posts and accounts (I'm a labeler)."""

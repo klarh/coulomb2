@@ -1442,6 +1442,28 @@ class Links(render.Links):
             return ""
         return withheld_note(why) if why is not None else ""
 
+    def sent(self, c: dict) -> str:
+        """How my post's webmentions went (this device's sends): one small mark, the worst of
+        them (not sent, sending, sent, not taken), with a line per page on hover."""
+        if self.acct is None:
+            return ""
+        try:
+            got = self.acct.p.app.delivery(parse_object(c["id"]))
+        except ValueError:
+            return ""
+        if not got:
+            return ""
+        lines = []
+        for target, (how, why) in got.items():
+            host = render.short_url(target).split("/", 1)[0]
+            lines.append({"pending": f"Sending a webmention to {host}", "sent": f"Webmention sent to {host}",
+                          "none": f"{host} doesn't take webmentions",
+                          "failed": f"Couldn't send a webmention to {host}" + (f" ({why})" if why else "")}[how])
+        worst = next(h for h in ("failed", "pending", "sent", "none") if any(v[0] == h for v in got.values()))
+        mark = {"failed": "!", "pending": "…", "sent": "✓", "none": "○"}[worst]
+        say = _e("\n".join(lines))
+        return f"<span class='wm-st {worst}' title='{say}' aria-label='{say}' role=img>{mark}</span>"
+
     def _public_page(self, c: dict, sealed: bool) -> str:
         """My post's page on my public site (its address, to share or to name in a
         webmention), or "" (someone else's, a circle's, a repost)."""

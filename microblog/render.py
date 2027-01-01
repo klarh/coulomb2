@@ -189,6 +189,11 @@ class Links:
         """Anything the viewer should know about this post (a server's decision on it)."""
         return ""
 
+    def sent(self, c: dict) -> str:
+        """How the webmentions for my post went, as a small mark with its words on hover (the
+        app's: "" on a published page)."""
+        return ""
+
     def about(self, url: str, c: dict | None = None) -> str | None:
         """Where other posts on a page elsewhere are listed (None: nowhere; a published site).
         `c`: the card that names the page (a circle's: its circle's posts on it)."""
@@ -252,6 +257,8 @@ def card_html(c: dict, links: Links, nested: bool = False, tree: bool = False, f
             a(links.post(c["id"]), links.when(c.get("created")), "u-url")]
     if c.get("edited"):
         meta.append("edited")
+    if c.get("mine") and (sent := links.sent(c)):
+        meta.append(sent)
     if warn and (act := links.unchecked_action(c)):
         meta.append(act)
     if c.get("circle"):
@@ -594,6 +601,7 @@ a.mention.odd{text-decoration:underline wavy var(--err)}.text .handle{color:var(
 
 # What the web front end adds: forms and buttons.
 APP_CSS = """\
+.wm-st{color:var(--muted);font-size:.85em;cursor:default}.wm-st.failed{color:var(--err)}
 label{display:block;margin:.5rem 0}label.check{display:flex;gap:.5rem;align-items:center}
 label.check input{width:auto;display:inline;margin:0}
 input,textarea{display:block;width:100%;font:inherit;padding:.4rem .5rem;margin-top:.15rem;color:var(--fg);
